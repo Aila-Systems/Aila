@@ -86,16 +86,7 @@ pub(super) fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 }
                 continue;
             }
-            '0'..='9' => {
-                let mut number = ch.to_string();
-                while cursor.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                    number.push(cursor.next().unwrap());
-                }
-                let value = number
-                    .parse()
-                    .map_err(|_| span.error("integer literal exceeds 4294967295"))?;
-                Kind::Number(value)
-            }
+            '0'..='9' => Kind::Number(cursor.number(ch, span)?),
             'a'..='z' | 'A'..='Z' | '_' | '$' => {
                 let mut word = ch.to_string();
                 while cursor
@@ -123,6 +114,22 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
+    fn number(&mut self, first: char, start: Span) -> Result<u32, String> {
+        let (radix, mut digits) = if first == '0' && (self.take('x') || self.take('X')) {
+            (16, String::new())
+        } else {
+            (10, first.to_string())
+        };
+        while self.peek().is_some_and(|ch| ch.is_digit(radix)) {
+            digits.push(self.next().unwrap());
+        }
+        if digits.is_empty() {
+            return Err(start.error("hexadecimal literal requires a digit"));
+        }
+        u32::from_str_radix(&digits, radix)
+            .map_err(|_| start.error("integer literal exceeds 4294967295"))
+    }
+
     fn peek(&mut self) -> Option<char> {
         self.chars.peek().copied()
     }

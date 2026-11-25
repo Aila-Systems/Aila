@@ -239,9 +239,7 @@ impl Compiler {
                 self.emit(Op::Lit, [target, *value, 0]);
             }
             Text(_) => {
-                return Err(
-                    span.error("a string literal is only supported as the argument of `write`")
-                );
+                return Err(span.error("a string literal requires `write` or `copyBytes`"));
             }
             Variable(name) => {
                 let register = self.binding(name, span)?.register;
@@ -324,6 +322,10 @@ impl Compiler {
         span: Span,
     ) -> Result<(), String> {
         match name {
+            "fail" => {
+                check_arity(name, 0, args.len(), span)?;
+                self.emit(Op::Fail, [0; 3]);
+            }
             "read" => {
                 check_arity(name, 0, args.len(), span)?;
                 self.emit(Op::Read, [target, 0, 0]);
@@ -340,6 +342,24 @@ impl Compiler {
                     self.emit(Op::Write, [target, 0, 0]);
                 }
                 self.emit(Op::Lit, [target, 0, 0]);
+            }
+            "copyBytes" => {
+                check_arity(name, 2, args.len(), span)?;
+                let ExpressionKind::Text(text) = &args[1].kind else {
+                    return Err(args[1].span.error("`copyBytes` expects a string literal"));
+                };
+                self.expression(&args[0], target)?;
+                if !text.is_empty() {
+                    let byte = self.register(span)?;
+                    let one = self.register(span)?;
+                    self.emit(Op::Lit, [one, 1, 0]);
+                    for value in text.bytes() {
+                        self.emit(Op::Lit, [byte, u32::from(value), 0]);
+                        self.emit(Op::Store, [target, byte, 0]);
+                        self.emit(Op::Add, [target, target, one]);
+                    }
+                }
+                self.emit(Op::Lit, [target, text.len() as u32, 0]);
             }
             _ => {
                 let function = self

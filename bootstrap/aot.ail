@@ -1,0 +1,488 @@
+// AILang AOT backend. Read validated Core records from stdin, emit ELF64 to stdout.
+// Shared memory: 0..3 counters, 64+ labels, 40000+ Core records,
+// 110000+ displacement fixups, 250000+ packed machine bytes, 900000+ message scratch.
+
+function loadCore() {
+    const signature = 900000;
+    const length = copyBytes(signature, "AILCORE");
+    let index = 0;
+    while (index < length) {
+        if (requiredByte() !== memory[signature + index]) { fail(); }
+        index = index + 1;
+    }
+    if (requiredByte() !== 1) { fail(); }
+    let count = 0;
+    while (true) {
+        const first = read();
+        if (first < 0) { break; }
+        if (count >= 16384) { fail(); }
+        const record = 40000 + count * 4;
+        memory[record] = first + 256 * requiredByte() + 65536 * requiredByte()
+            + 16777216 * requiredByte();
+        memory[record + 1] = readWord();
+        memory[record + 2] = readWord();
+        memory[record + 3] = readWord();
+        count = count + 1;
+    }
+    if (count === 0) { fail(); }
+    memory[3] = count;
+    memory[1] = count + 10;
+}
+
+function requiredByte() {
+    const value = read();
+    if (value < 0) { fail(); }
+    return value;
+}
+
+function readWord() {
+    return requiredByte() + 256 * requiredByte() + 65536 * requiredByte()
+        + 16777216 * requiredByte();
+}
+
+function operandRoles(op) {
+    // Base 4 digits: unused, register, integer, branch target.
+    if (op === 0 || op === 1 || op === 14) { return 0; }
+    if (op === 2) { return 9; }
+    if (op === 3 || op === 17 || op === 18) { return 5; }
+    if (op >= 4 && op <= 10) { return 21; }
+    if (op === 11 || op === 13 || op === 19) { return 3; }
+    if (op === 12) { return 13; }
+    if (op === 15 || op === 16) { return 1; }
+    fail();
+}
+
+function checkOperand(role, value) {
+    if (role === 0 && value !== 0) { fail(); }
+    if (role === 1 && value >= 64) { fail(); }
+    if (role === 3 && value >= memory[3]) { fail(); }
+}
+
+function page() { return 4096; }
+function imageBase() { return 0x400000; }
+function dataBase() { return 0x600000; }
+function stackTop() { return dataBase() + 0x2802000; }
+
+function label() {
+    const id = memory[1];
+    if (id >= 39936) { fail(); }
+    memory[1] = id + 1;
+    return id;
+}
+
+function bind(id) { memory[64 + id] = memory[0] + 1; }
+function haltLabel() { return 0; }
+function failLabel() { return 1; }
+function readLabel() { return 2; }
+function writeLabel() { return 3; }
+function emptyStackLabel() { return 4; }
+function deepStackLabel() { return 5; }
+function addressErrorLabel() { return 6; }
+function divisionErrorLabel() { return 7; }
+function remainderErrorLabel() { return 8; }
+function fallthroughLabel() { return 9; }
+function instructionLabel(index) { return 10 + index; }
+
+function byteScale(index) {
+    const slot = index % 4;
+    if (slot === 0) { return 1; }
+    if (slot === 1) { return 256; }
+    if (slot === 2) { return 65536; }
+    return 16777216;
+}
+
+function codeByte(index) {
+    return memory[250000 + index / 4] / byteScale(index) % 256;
+}
+
+function setCodeByte(index, value) {
+    const cell = 250000 + index / 4;
+    const scale = byteScale(index);
+    const old = memory[cell] / scale % 256;
+    memory[cell] = memory[cell] + (value - old) * scale;
+}
+
+function emitByte(value) {
+    const index = memory[0];
+    if (index >= dataBase() - imageBase() - page()) { fail(); }
+    setCodeByte(index, value);
+    memory[0] = index + 1;
+}
+
+function emitBytes(word, count) {
+    let index = 0;
+    while (index < count) {
+        emitByte(word % 256);
+        word = word / 256;
+        index = index + 1;
+    }
+}
+
+function relative(target) {
+    const count = memory[2];
+    if (count >= 70000) { fail(); }
+    const pair = 110000 + count * 2;
+    memory[pair] = memory[0];
+    memory[pair + 1] = target;
+    memory[2] = count + 1;
+    emitBytes(0, 4);
+}
+
+function jump(target) { emitByte(0xe9); relative(target); }
+function call(target) { emitByte(0xe8); relative(target); }
+function branch(condition, target) {
+    emitByte(0x0f);
+    emitByte(condition);
+    relative(target);
+}
+
+function patchBranches() {
+    let index = 0;
+    while (index < memory[2]) {
+        const pair = 110000 + 2 * index;
+        const offset = memory[pair];
+        const target = memory[64 + memory[pair + 1]];
+        if (target === 0) { fail(); }
+        let displacement = target - 1 - (offset + 4);
+        if (displacement < 0) { displacement = displacement + 4294967295 + 1; }
+        let byte = 0;
+        while (byte < 4) {
+            setCodeByte(offset + byte, displacement % 256);
+            displacement = displacement / 256;
+            byte = byte + 1;
+        }
+        index = index + 1;
+    }
+}
+
+function movImmediate(register, value) {
+    emitByte(0xb8 + register);
+    emitBytes(value, 4);
+}
+
+function syscall(number) {
+    movImmediate(0, number);
+    emitBytes(0x050f, 2);
+}
+
+function exit(status) {
+    movImmediate(7, status);
+    syscall(60);
+    emitBytes(0x0b0f, 2); // ud2 if exit returns
+}
+
+function loadRegister(cpu, source) {
+    emitBytes(0x8b49, 2);
+    emitByte(0x84 + cpu * 8);
+    emitByte(0x24);
+    emitBytes(source * 8, 4);
+}
+
+function storeRegister(target) {
+    emitBytes(0x24848949, 4);
+    emitBytes(target * 8, 4);
+}
+
+function division(op) {
+    let error = divisionErrorLabel();
+    if (op === 8) { error = remainderErrorLabel(); }
+    const divide = label();
+    emitBytes(0xc98548, 3); // test rcx, rcx
+    branch(0x84, error);
+    emitBytes(0xfff98348, 4); // cmp rcx, -1
+    branch(0x85, divide);
+    emitBytes(0xba48, 2); // mov rdx, INT64_MIN
+    emitBytes(0, 4);
+    emitBytes(0x80000000, 4);
+    emitBytes(0xd03948, 3); // cmp rax, rdx
+    branch(0x84, error);
+    bind(divide);
+    emitBytes(0x9948, 2); // cqo
+    emitBytes(0xf9f748, 3); // idiv rcx
+    if (op === 8) { emitBytes(0xd08948, 3); } // mov rax, rdx
+}
+
+function binary(op, target, left, right) {
+    loadRegister(0, left);
+    loadRegister(1, right);
+    if (op === 4) { emitBytes(0xc80148, 3); } // add rax, rcx
+    if (op === 5) { emitBytes(0xc82948, 3); } // sub rax, rcx
+    if (op === 6) { emitBytes(0xc1af0f48, 4); } // imul rax, rcx
+    if (op === 7 || op === 8) { division(op); }
+    if (op === 9 || op === 10) {
+        emitBytes(0xc83948, 3); // cmp rax, rcx
+        if (op === 9) { emitBytes(0xc0940f, 3); } // sete al
+        if (op === 10) { emitBytes(0xc09c0f, 3); } // setl al
+        emitBytes(0xc0b60f, 3); // movzx eax, al
+    }
+    storeRegister(target);
+}
+
+function coreCall(target, save) {
+    emitBytes(0xfd8141, 3); // cmp r13d, 65536
+    emitBytes(65536, 4);
+    branch(0x83, deepStackLabel());
+    emitBytes(0xc5ff41, 3); // inc r13d
+    if (save) {
+        emitBytes(0xec8148, 3); // sub rsp, snapshot size
+        emitBytes(504, 4);
+        emitBytes(0x24748d49, 4); emitByte(8); // lea rsi, [r12 + 8]
+        emitBytes(0xe78948, 3); // mov rdi, rsp
+        movImmediate(1, 63);
+        emitBytes(0xa548f3, 3); // rep movsq
+    }
+    call(target);
+    if (save) {
+        emitBytes(0xe68948, 3); // mov rsi, rsp
+        emitBytes(0x247c8d49, 4); emitByte(8); // lea rdi, [r12 + 8]
+        movImmediate(1, 63);
+        emitBytes(0xa548f3, 3); // rep movsq
+        emitBytes(0xc48148, 3); // add rsp, snapshot size
+        emitBytes(504, 4);
+    }
+    emitBytes(0xcdff41, 3); // dec r13d
+}
+
+function memoryOperation(op, a, b) {
+    const load = op === 17;
+    if (load) { loadRegister(0, b); } else { loadRegister(0, a); }
+    emitBytes(0x3d48, 2); // cmp rax, memory size
+    emitBytes(1048576, 4);
+    branch(0x83, addressErrorLabel());
+    if (load) {
+        emitBytes(0xc3048b48, 4); // mov rax, [rbx + rax*8]
+        storeRegister(a);
+    } else {
+        loadRegister(1, b);
+        emitBytes(0xc30c8948, 4); // mov [rbx + rax*8], rcx
+    }
+}
+
+function coreInstruction(op, a, b, c) {
+    if (op === 0) { jump(haltLabel()); }
+    else if (op === 1) { jump(failLabel()); }
+    else if (op === 2) { movImmediate(0, b); storeRegister(a); }
+    else if (op === 3) { loadRegister(0, b); storeRegister(a); }
+    else if (op >= 4 && op <= 10) { binary(op, a, b, c); }
+    else if (op === 11) { jump(instructionLabel(a)); }
+    else if (op === 12) {
+        loadRegister(0, a);
+        emitBytes(0xc08548, 3); // test rax, rax
+        branch(0x84, instructionLabel(b));
+    } else if (op === 13 || op === 19) {
+        coreCall(instructionLabel(a), op === 19);
+    } else if (op === 14) {
+        emitBytes(0xed8545, 3); // test r13d, r13d
+        branch(0x84, emptyStackLabel());
+        emitByte(0xc3);
+    } else if (op === 15) { call(readLabel()); storeRegister(a); }
+    else if (op === 16) { loadRegister(0, a); call(writeLabel()); }
+    else { memoryOperation(op, a, b); }
+}
+
+function entry() {
+    emitBytes(0xbc41, 2); emitBytes(dataBase(), 4); // mov r12d, registers
+    movImmediate(3, dataBase() + page()); // mov ebx, Core memory
+    movImmediate(4, stackTop()); // mov esp, stack top
+    emitBytes(0xfced3145, 4); // xor r13d, r13d; cld
+    emitBytes(0xff31, 2); // xor edi, edi
+    syscall(12);
+    emitBytes(0xc68949, 3); // mov r14, rax (stdout base)
+    emitBytes(0xc78949, 3); // mov r15, rax (stdout cursor)
+    emitBytes(0xc08949, 3); // mov r8, rax (stdout limit)
+    jump(instructionLabel(0));
+}
+
+function readByteRuntime(error) {
+    const retry = label();
+    const eof = label();
+    bind(readLabel());
+    emitBytes(0xff31, 2); // xor edi, edi
+    movImmediate(6, dataBase() + 512);
+    movImmediate(2, 1);
+    bind(retry);
+    syscall(0);
+    emitBytes(0xfcf883, 3); // cmp eax, -EINTR
+    branch(0x84, retry);
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x88, error);
+    branch(0x84, eof);
+    emitBytes(0x84b60f41, 4); emitByte(0x24); emitBytes(512, 4);
+    emitByte(0xc3);
+    bind(eof);
+    emitBytes(0xffc88348, 4); // or rax, -1
+    emitByte(0xc3);
+}
+
+function appendByteRuntime(invalid, allocationError) {
+    const store = label();
+    bind(writeLabel());
+    emitBytes(0x3d48, 2); emitBytes(255, 4); // cmp rax, 255
+    branch(0x87, invalid);
+    emitBytes(0xc7394d, 3); // cmp r15, r8
+    branch(0x85, store);
+    emitBytes(0xc289, 2); // mov edx, eax
+    emitBytes(0xb88d49, 3); emitBytes(page(), 4); // lea rdi, [r8 + page size]
+    syscall(12);
+    emitBytes(0xf83948, 3); // cmp rax, rdi
+    branch(0x85, allocationError);
+    emitBytes(0xc08949, 3); // mov r8, rax
+    emitBytes(0xd089, 2); // mov eax, edx
+    bind(store);
+    emitBytes(0x078841, 3); // mov [r15], al
+    emitBytes(0xc7ff49, 3); // inc r15
+    emitByte(0xc3);
+}
+
+function haltRuntime(writeAll, error) {
+    bind(haltLabel());
+    movImmediate(7, 1); // stdout
+    emitBytes(0xf6894c, 3); // mov rsi, r14
+    emitBytes(0xfa894c, 3); // mov rdx, r15
+    emitBytes(0xf2294c, 3); // sub rdx, r14
+    call(writeAll);
+    emitBytes(0xc085, 2); // test eax, eax
+    branch(0x85, error);
+    exit(0);
+}
+
+function writeRuntime(start) {
+    const done = label();
+    const error = label();
+    bind(start);
+    emitBytes(0xd28548, 3); // test rdx, rdx
+    branch(0x84, done);
+    syscall(1);
+    emitBytes(0xfcf883, 3); // cmp eax, -EINTR
+    branch(0x84, start);
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x8e, error);
+    emitBytes(0xc60148, 3); // add rsi, rax
+    emitBytes(0xc22948, 3); // sub rdx, rax
+    jump(start);
+    bind(done);
+    emitBytes(0xc031, 2); // xor eax, eax
+    emitByte(0xc3);
+    bind(error);
+    movImmediate(0, 1);
+    emitByte(0xc3);
+}
+
+function runtimeMessage(start, report, count) {
+    const message = label();
+    bind(start);
+    emitBytes(0x358d48, 3); relative(message); // lea rsi, [rip + message]
+    movImmediate(2, count);
+    jump(report);
+    bind(message);
+    let index = 0;
+    while (index < count) {
+        emitByte(memory[900000 + index]);
+        index = index + 1;
+    }
+}
+
+function emitRuntime() {
+    const inputError = label();
+    const outputError = label();
+    const invalidByte = label();
+    const allocationError = label();
+    const writeAll = label();
+    const report = label();
+    entry();
+    readByteRuntime(inputError);
+    appendByteRuntime(invalidByte, allocationError);
+    haltRuntime(writeAll, outputError);
+    writeRuntime(writeAll);
+
+    bind(report);
+    movImmediate(7, 2); // stderr
+    call(writeAll);
+    exit(2);
+    runtimeMessage(failLabel(), report, copyBytes(900000, "program rejected its input (fail)\n"));
+    runtimeMessage(emptyStackLabel(), report, copyBytes(900000, "return with an empty call stack\n"));
+    runtimeMessage(deepStackLabel(), report, copyBytes(900000, "call stack overflow\n"));
+    runtimeMessage(addressErrorLabel(), report, copyBytes(900000, "memory address out of range\n"));
+    runtimeMessage(divisionErrorLabel(), report, copyBytes(900000, "division by zero or overflow\n"));
+    runtimeMessage(remainderErrorLabel(), report, copyBytes(900000, "remainder by zero or overflow\n"));
+    runtimeMessage(fallthroughLabel(), report, copyBytes(900000, "execution reached the end without halt\n"));
+    runtimeMessage(invalidByte, report, copyBytes(900000, "write expects a byte in 0..256\n"));
+    runtimeMessage(allocationError, report, copyBytes(900000, "cannot grow stdout buffer\n"));
+    runtimeMessage(inputError, report, copyBytes(900000, "cannot read stdin\n"));
+    runtimeMessage(outputError, report, copyBytes(900000, "cannot write stdout\n"));
+}
+
+function putLittleEndian(value, bytes) {
+    while (bytes > 0) {
+        write(value % 256);
+        value = value / 256;
+        bytes = bytes - 1;
+    }
+}
+
+function zeros(count) {
+    while (count > 0) { write(0); count = count - 1; }
+}
+
+function segment(kind, flags, offset, address, fileSize, memorySize, alignment) {
+    putLittleEndian(kind, 4);
+    putLittleEndian(flags, 4);
+    putLittleEndian(offset, 8);
+    putLittleEndian(address, 8);
+    putLittleEndian(address, 8); // physical address field
+    putLittleEndian(fileSize, 8);
+    putLittleEndian(memorySize, 8);
+    putLittleEndian(alignment, 8);
+}
+
+function emitElf() {
+    const textEnd = page() + memory[0];
+    const dataOffset = (textEnd + page() - 1) / page() * page();
+    const elfHeaderSize = 64;
+    const programHeaderSize = 56;
+    const headers = 3;
+    write(0x7f); write("ELF");
+    write(2); write(1); write(1); zeros(9); // ELF64, little endian, current version
+    putLittleEndian(2, 2); // ET_EXEC
+    putLittleEndian(62, 2); // EM_X86_64
+    putLittleEndian(1, 4); // EV_CURRENT
+    putLittleEndian(imageBase() + page(), 8);
+    putLittleEndian(elfHeaderSize, 8);
+    zeros(12); // section offset and flags
+    putLittleEndian(elfHeaderSize, 2);
+    putLittleEndian(programHeaderSize, 2);
+    putLittleEndian(headers, 2);
+    zeros(6); // no section table
+    segment(1, 5, 0, imageBase(), textEnd, textEnd, page());
+    segment(1, 6, dataOffset, dataBase(), 0, stackTop() - dataBase(), page());
+    segment(0x6474e551, 6, 0, 0, 0, 0, 16); // GNU_STACK
+    zeros(page() - elfHeaderSize - headers * programHeaderSize);
+    let index = 0;
+    while (index < memory[0]) { write(codeByte(index)); index = index + 1; }
+    zeros(dataOffset - textEnd);
+}
+
+function emitExecutable() {
+    emitRuntime();
+    let index = 0;
+    while (index < memory[3]) {
+        const position = 40000 + 4 * index;
+        const op = memory[position];
+        const a = memory[position + 1];
+        const b = memory[position + 2];
+        const c = memory[position + 3];
+        const roles = operandRoles(op);
+        checkOperand(roles % 4, a);
+        checkOperand(roles / 4 % 4, b);
+        checkOperand(roles / 16 % 4, c);
+        bind(instructionLabel(index));
+        coreInstruction(op, a, b, c);
+        index = index + 1;
+    }
+    jump(fallthroughLabel());
+    patchBranches();
+    emitElf();
+}
+
+loadCore();
+emitExecutable();

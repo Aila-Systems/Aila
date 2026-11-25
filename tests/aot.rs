@@ -208,3 +208,48 @@ fn stage0_builds_a_native_core_compiler_from_source_and_bytecode() {
     assert_eq!(fs::read(&image).unwrap(), fs::read(&from_bytecode).unwrap());
     assert_success(run(&image, &source), &fs::read(&bytecode).unwrap());
 }
+
+#[test]
+fn ailang_backend_matches_rust_and_checks_input_records() {
+    let work = Workspace::new();
+    let backend_source = work.write("aot.ail", include_str!("../bootstrap/aot.ail"));
+    let backend = work.compile(&backend_source, None, "backend");
+    for (name, source, core) in [
+        ("hello", include_str!("../examples/script/hello.ail"), false),
+        ("echo", include_str!("../examples/script/echo.ail"), false),
+        ("compiler", include_str!("../bootstrap/compiler.ail"), true),
+    ] {
+        let source = work.write("program.ail", source);
+        let bytecode = work.0.join("program.alc");
+        let mut producer = Command::new(env!("CARGO_BIN_EXE_ailang"));
+        if core {
+            producer.arg("core");
+        }
+        assert_success(
+            producer
+                .arg("compile")
+                .arg(&source)
+                .arg(&bytecode)
+                .output()
+                .unwrap(),
+            b"",
+        );
+        let expected = work.compile(&bytecode, Some("--bytecode"), name);
+        assert_success(run(&backend, &bytecode), &fs::read(expected).unwrap());
+    }
+
+    let mut record = b"AILCORE\x01".to_vec();
+    for field in [11_u32, 1, 0, 0] {
+        record.extend_from_slice(&field.to_le_bytes());
+    }
+    for bytes in [
+        b"AILCORE\x01".as_slice(),
+        b"AILCORE\x01\x02",
+        record.as_slice(),
+    ] {
+        let corrupt = work.write("bad.alc", bytes);
+        let result = run(&backend, &corrupt);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+    }
+}

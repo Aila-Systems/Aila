@@ -68,3 +68,19 @@ readelf -dW "$work/hello"
 Код программы и среды выполнения генерируется заранее. Результат содержит сегменты для машинного кода и данных. Linux загружает ELF напрямую, без JIT, загрузчика `.alc` или динамических библиотек. Вывод Core сохраняется до `halt`. При ошибке Core программа выдаёт диагностику в stderr и завершается с кодом `2`. Системная ошибка при записи уже после `halt` может оставить ранее записанный префикс.
 
 `cargo test --locked --test aot` сравнивает нативное исполнение с JIT на арифметике, рекурсии, памяти, вызовах, ошибках и двоичном вводе и выводе. Тест также проверяет, что одинаковый исходник даёт одинаковый ELF, а нативный компилятор Core выдаёт эталонный `.alc` из своего исходника. Самосборка `ailangc` с нативным выходом остаётся следующим этапом. [Беклог](BACKLOG.md)
+
+## Генератор ELF на AILang
+
+Генератор [bootstrap/aot.ail](../bootstrap/aot.ail) написан на читаемом AILang. Стартовый `ailangc` собирает его в нативную программу. Она читает `.alc` из stdin, проверяет команды и операнды, генерирует код x86-64 и пишет ELF в stdout.
+
+```bash
+cargo build --locked --bins
+work=$(mktemp -d)
+target/debug/ailangc bootstrap/aot.ail -o "$work/emit-elf"
+target/debug/ailang compile examples/script/hello.ail "$work/hello.alc"
+"$work/emit-elf" < "$work/hello.alc" > "$work/hello"
+chmod +x "$work/hello"
+"$work/hello"
+```
+
+Тест `ailang_backend_matches_rust_and_checks_input_records` сравнивает выпущенные ELF побайтно и проверяет отказ при некорректном `.alc`. Текущий генератор принимает Core. Для самосборки `ailangc` нужен фронтенд на AILang, который превратит читаемый исходник в те же записи.
