@@ -86,17 +86,23 @@ def check_loopback(work):
             assert idle.recv(1) == b"", "incomplete request should expire"
             assert time.monotonic() - started >= 2
         assert request_status(port, "/missing") == (404, b"")
+        (work / "config").write_text("x" * 33)
+        assert request_status(port) == (503, b"")
+        (work / "config").unlink()
+        assert request_status(port) == (503, b"")
+        (work / "config").write_text("up\n")
+        assert request_status(port) == (200, b'{"tunnel":"up"}\n')
 
     original = journal_events(work)
     expected = {"event": "status_read", "result": "ok"}
-    assert original == [expected, expected]
+    assert original == [expected, expected, expected]
     (work / "config").write_text("paused\n")
     with serve_probe(work, "127.0.0.1", "lo") as port:
         status, body = request_status(port)
         assert status == 200 and json.loads(body) == {"tunnel": "paused"}
     assert journal_events(work) == original + [expected]
-    assert (work / "journal").read_bytes() == b'{"event":"status_read","result":"ok"}\n' * 3
-    print("Native HTTP status, slow clients, request expiry and journal restart verified.")
+    assert (work / "journal").read_bytes() == b'{"event":"status_read","result":"ok"}\n' * 4
+    print("Native HTTP status, config errors and recovery, slow clients, request expiry and journal restart verified.")
 
 
 if __name__ == "__main__":

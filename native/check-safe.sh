@@ -52,6 +52,8 @@ cat > "$work/low.ail" <<'AILANG'
 export { ffiPointer as raw } from "std/ffi";
 AILANG
 reject "SAFE002 standard library export has no safe interface 'ffiPointer'" --safe --check "$work/main.ail"
+printf '%s\n' 'import { bytesFromCells } from "std/bytes";' > "$work/raw-bytes.ail"
+reject "SAFE002 standard library export has no safe interface 'bytesFromCells'" --safe --check "$work/raw-bytes.ail"
 
 printf 'AILCORE' > "$work/legacy.alc"
 printf '%s\n' 'import { raw } from "./legacy.alc"; raw();' > "$work/core.ail"
@@ -59,10 +61,16 @@ reject 'expected a relative .ail source path' --safe "$work/core.ail" -o "$work/
 reject 'SAFE004 safe compilation rejects the raw FFI bridge' --safe --ffi "$work/raw.ail" -o "$work/rejected"
 
 cat > "$work/values.ail" <<'AILANG'
-import { appendBytes, byteAt, freeze } from "std/bytes";
+import { appendBytes, bufferByteAt, bufferLength, byteAt, clearBuffer, freeze } from "std/bytes";
 record Cell { value: i64 }
 state Cells[i64]: Cell;
 const buffer = Buffer.bytes(1);
+appendBytes(use buffer, Bytes("A"));
+if (bufferByteAt(use buffer, 0) !== 65) { fail(); }
+clearBuffer(use buffer);
+if (bufferLength(use buffer) !== 0) { fail(); }
+try { bufferByteAt(use buffer, 0); fail(); }
+catch (error) { if (error !== -2101) { throw error; } }
 appendBytes(use buffer, Bytes("Q"));
 Cells.seed(0, Cell { value: byteAt(freeze(give buffer), 0) });
 if (Cells[0].value !== 81) { fail(); }
@@ -98,7 +106,7 @@ grep -Fq "$work/dependency/src/lib.ail:1:" "$work/error"
 
 mkdir -p "$work/package/src"
 cat > "$work/package/src/main.ail" <<'AILANG'
-import { appendBytes, bufferLength, close, freeze, openAppend, openRead, readBytes, readInto, writeBytes } from "std/bytes";
+import { appendBytes, bufferLength, close, freeze, openAppend, openRead, readBytes, readInto, sync, writeBytes } from "std/bytes";
 const file = openRead(Bytes("packet.bin"));
 const buffer = Buffer.bytes(4);
 const neighbor = Buffer.bytes(1);
@@ -113,7 +121,7 @@ const line = Bytes("[ok]");
 try { writeBytes(use output, line, 1, 4); fail(); }
 catch (error) { if (error !== -2101) { throw error; } }
 if (writeBytes(use output, line, 4, 0) !== 0) { fail(); }
-if (writeBytes(use output, line, 1, 2) !== 2 || close(give output) !== 0) { fail(); }
+if (writeBytes(use output, line, 1, 2) !== 2 || sync(use output) !== 0 || close(give output) !== 0) { fail(); }
 if (readBytes(Bytes("log.bin"), 16) !== Bytes("ok")) { fail(); }
 write("safe file adapter ok\n");
 AILANG
