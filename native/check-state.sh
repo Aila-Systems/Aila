@@ -163,14 +163,15 @@ export function testLargeRecord(count) { return recordNew(count); }
 AILANG
 cat > "$work/stdlib/src/state-test.ail" <<'AILANG'
 export { seedState, snapshotState, versionState, beginState, readState, stageState,
-    commitState, testValue, testField, testLargeRecord } from "./internal/state.ail";
+    commitState, hasState, hasStateInTransaction, hadStateInTransaction, insertState,
+    testValue, testField, testLargeRecord } from "./internal/state.ail";
 AILANG
 "$work/ailangc" tests/native/state-concurrency.ail -o "$work/concurrency"
 [ "$(timeout 15 "$work/concurrency")" = 'state conflicts ok' ]
 
 cat > "$work/allocation.ail" <<'AILANG'
 import { seedState, snapshotState, versionState, beginState, stageState, commitState,
-    testValue, testField, testLargeRecord } from "std/state-test";
+    hasState, insertState, testValue, testField, testLargeRecord } from "std/state-test";
 seedState(1, 7, testValue(10));
 seedState(1, 8, testValue(20));
 const large = testLargeRecord(150000);
@@ -180,10 +181,54 @@ stageState(tx, 1, 8, testValue(21));
 try { commitState(tx); fail(); } catch (error) { if (error !== -12) { throw error; } }
 if (testField(snapshotState(1, 7)) !== 10 || testField(snapshotState(1, 8)) !== 20
     || versionState(1, 7) !== 1 || versionState(1, 8) !== 1) { fail(); }
+const insertions = beginState();
+insertState(insertions, 1, 9, large);
+insertState(insertions, 1, 10, testValue(23));
+stageState(insertions, 1, 8, testValue(24));
+try { commitState(insertions); fail(); } catch (error) { if (error !== -12) { throw error; } }
+if (hasState(1, 9) || hasState(1, 10) || versionState(1, 8) !== 1) { fail(); }
 const retry = beginState();
 stageState(retry, 1, 8, testValue(22));
 if (commitState(retry) !== 1 || testField(snapshotState(1, 8)) !== 22) { fail(); }
 AILANG
 "$work/ailangc" "$work/allocation.ail" -o "$work/allocation"
 (ulimit -v 47000; "$work/allocation")
+
+cat > "$work/invalid.ail" <<'AILANG'
+record Item { value: i64 }
+state Items[i64]: Item;
+transition writeOnly(key: i64)
+    writes Items[key].value
+{ Items.insert(key, Item { value: 5 }); }
+AILANG
+reject "STATE008 transition contract does not cover this path 'Items'"
+
+cat > "$work/invalid.ail" <<'AILANG'
+record Item { value: i64 }
+state Items[i64]: Item;
+Items.insert(1, Item { value: 5 });
+AILANG
+reject "STATE005 operation is outside its transition context 'Items'"
+
+cat > "$work/insert-property.ail" <<'AILANG'
+record Item { value: i64 }
+state Items[i64]: Item;
+transition addItems(first: i64, second: i64, value: i64)
+    reads Items[first], Items[second]
+    inserts Items[first], Items[second]
+{
+    Items.insert(first, Item { value: value });
+    Items.insert(second, Item { value: value });
+}
+property positive_insert on addItems(first, second, value)
+    require !before.Items.has(first) && after.Items[second].value > 0;
+try { addItems(1, 2, 0); fail(); } catch (error) { if (error !== -2205) { throw error; } }
+if (Items.has(1) || Items.has(2)) { fail(); }
+addItems(1, 2, 5);
+try { addItems(3, 2, 6); fail(); } catch (error) { if (error !== -2204) { throw error; } }
+if (Items.has(3) || Items[1].value !== 5 || Items[2].value !== 5 || Items.version(2) !== 1) { fail(); }
+AILANG
+"$compiler" --safe "$work/insert-property.ail" -o "$work/insert-property"
+"$work/insert-property" 2> "$work/error"
+grep -Fxq 'StateProperty: positive_insert' "$work/error"
 printf '%s\n' 'Named state, transition rights, properties, version conflicts and replay comparison verified.'

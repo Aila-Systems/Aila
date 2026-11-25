@@ -141,6 +141,15 @@ function prepareSnapshot(record) {
     return block;
 }
 
+function publishStateRow(row, state, key, snapshot) {
+    storeShared(row, sharedCell(2));
+    storeShared(row + 1, state);
+    storeShared(row + 2, key);
+    storeShared(row + 3, 1);
+    storeShared(row + 4, snapshot);
+    storeShared(2, row);
+}
+
 export function seedState(state, key, record) {
     const status = valueIo(61, 0, 0);
     if (status < 0) { throw status; }
@@ -148,19 +157,21 @@ export function seedState(state, key, record) {
     try {
         if (findState(state, key) !== 0) { throw -2204; }
         snapshot = prepareSnapshot(record);
-        const row = allocateShared(5);
-        storeShared(row, sharedCell(2));
-        storeShared(row + 1, state);
-        storeShared(row + 2, key);
-        storeShared(row + 3, 1);
-        storeShared(row + 4, snapshot);
-        storeShared(2, row);
+        publishStateRow(allocateShared(5), state, key, snapshot);
     } catch (error) {
         if (snapshot !== 0) { releaseSnapshot(snapshot); }
         valueIo(62, 0, 0);
         throw error;
     }
     valueIo(62, 0, 0);
+}
+
+export function hasState(state, key) {
+    const status = valueIo(61, 0, 0);
+    if (status < 0) { throw status; }
+    const found = findState(state, key) !== 0;
+    valueIo(62, 0, 0);
+    return found;
 }
 
 export function snapshotState(state, key) {
@@ -189,7 +200,8 @@ export function versionState(state, key) {
 }
 
 // Transaction-local entries cache the version and original value for every
-// read. A pending value shadows the original within the transaction.
+// read or insertion attempt. A missing key has row, version and original zero.
+// A pending value shadows the original within the transaction.
 export function beginState() {
     const transaction = valueAllocate(3, 0);
     storeCell(transaction, true);
@@ -202,10 +214,12 @@ function captureState(entry, state, key) {
     const status = valueIo(61, 0, 0);
     if (status < 0) { throw status; }
     try {
-        const row = requireState(state, key);
-        storeCell(entry + 3, row);
-        storeCell(entry + 4, sharedCell(row + 3));
-        storeCell(entry + 5, cloneSnapshot(sharedCell(row + 4) + 2));
+        const row = findState(state, key);
+        if (row !== 0) {
+            storeCell(entry + 3, row);
+            storeCell(entry + 4, sharedCell(row + 3));
+            storeCell(entry + 5, cloneSnapshot(sharedCell(row + 4) + 2));
+        }
     } catch (error) {
         valueIo(62, 0, 0);
         throw error;
@@ -241,18 +255,41 @@ function requireTransaction(transaction) {
 }
 
 export function beforeState(transaction, state, key) {
-    return readCell(transactionEntry(transaction, state, key) + 5);
+    const before = readCell(transactionEntry(transaction, state, key) + 5);
+    if (before === 0) { throw -2201; }
+    return before;
 }
 
-export function readState(transaction, state, key) {
-    const entry = transactionEntry(transaction, state, key);
+function visibleState(entry) {
     const pending = readCell(entry + 6);
     if (pending !== 0) { return pending; }
     return readCell(entry + 5);
 }
 
+export function hasStateInTransaction(transaction, state, key) {
+    return visibleState(transactionEntry(transaction, state, key)) !== 0;
+}
+
+export function hadStateInTransaction(transaction, state, key) {
+    return readCell(transactionEntry(transaction, state, key) + 5) !== 0;
+}
+
+export function readState(transaction, state, key) {
+    const current = visibleState(transactionEntry(transaction, state, key));
+    if (current === 0) { throw -2201; }
+    return current;
+}
+
+export function insertState(transaction, state, key, record) {
+    const entry = transactionEntry(transaction, state, key);
+    if (visibleState(entry) !== 0) { throw -2204; }
+    storeCell(entry + 6, record);
+}
+
 export function stageState(transaction, state, key, record) {
-    storeCell(transactionEntry(transaction, state, key) + 6, record);
+    const entry = transactionEntry(transaction, state, key);
+    if (visibleState(entry) === 0) { throw -2201; }
+    storeCell(entry + 6, record);
 }
 
 export function patchStateField(record, offset, value, nested) {
@@ -273,19 +310,27 @@ export function patchStateField(record, offset, value, nested) {
 function prepareChanges(first) {
     let entry = first;
     while (entry !== 0) {
-        if (readCell(entry + 4) !== sharedCell(readCell(entry + 3) + 3)) { throw -2202; }
+        const row = readCell(entry + 3);
+        if (row === 0) {
+            if (findState(readCell(entry + 1), readCell(entry + 2))) { throw -2202; }
+        } else if (readCell(entry + 4) !== sharedCell(row + 3)) { throw -2202; }
         entry = readCell(entry);
     }
+    let insertions = 0;
     entry = first;
     while (entry !== 0) {
         const pending = readCell(entry + 6);
-        if (pending !== 0 && !recordEqual(readCell(entry + 5), pending)) {
+        const original = readCell(entry + 5);
+        if (pending !== 0 && (original === 0 || !recordEqual(original, pending))) {
             const version = readCell(entry + 4);
             if (version === 4294967295 * 2147483648 + 2147483647) { throw -2206; }
             storeCell(entry + 7, prepareSnapshot(pending));
+            if (original === 0) { insertions = insertions + 1; }
         }
         entry = readCell(entry);
     }
+    if (insertions) { return allocateShared(5 * insertions); }
+    return 0;
 }
 
 function releaseChanges(first) {
@@ -297,17 +342,22 @@ function releaseChanges(first) {
     }
 }
 
-function publishChanges(first) {
+function publishChanges(first, nextRow) {
     let changed = 0;
     let entry = first;
     while (entry !== 0) {
         const snapshot = readCell(entry + 7);
         if (snapshot !== 0) {
             const row = readCell(entry + 3);
-            const previous = sharedCell(row + 4);
-            storeShared(row + 3, readCell(entry + 4) + 1);
-            storeShared(row + 4, snapshot);
-            releaseSnapshot(previous);
+            if (row === 0) {
+                publishStateRow(nextRow, readCell(entry + 1), readCell(entry + 2), snapshot);
+                nextRow = nextRow + 5;
+            } else {
+                const previous = sharedCell(row + 4);
+                storeShared(row + 3, readCell(entry + 4) + 1);
+                storeShared(row + 4, snapshot);
+                releaseSnapshot(previous);
+            }
             changed = changed + 1;
         }
         entry = readCell(entry);
@@ -321,14 +371,15 @@ export function commitState(transaction) {
     const first = readCell(transaction + 1);
     const status = valueIo(61, 0, 0);
     if (status < 0) { throw status; }
-    try { prepareChanges(first); }
+    let nextRow = 0;
+    try { nextRow = prepareChanges(first); }
     catch (error) {
         releaseChanges(first);
         valueIo(62, 0, 0);
         throw error;
     }
     // All bounds and versions were checked and all allocations completed.
-    const changed = publishChanges(first);
+    const changed = publishChanges(first, nextRow);
     valueIo(62, 0, 0);
     return changed;
 }
@@ -425,17 +476,20 @@ function reportChanges(name, entry, info, registry, failed) {
         const field = recordGet(fields, index);
         const offset = recordGet(field, 1);
         const nested = recordGet(field, 2);
-        const old = recordGet(before, offset);
         const new = recordGet(pending, offset);
-        let equal = old === new;
-        if (nested && !equal) { equal = recordEqual(old, new); }
+        let old = 0;
+        if (before) { old = recordGet(before, offset); }
+        let equal = before !== 0 && old === new;
+        if (before && nested && !equal) { equal = recordEqual(old, new); }
         if (!equal) {
             reportPrefix(name);
             if (failed) { writeError("draft\t"); }
             else { writeError("delta\t"); }
             reportKey(entry, info); writeError("\t");
             reportText(recordGet(field, 0)); writeError("\t");
-            reportValue(old, nested, registry); writeError("\t");
+            if (before) { reportValue(old, nested, registry); }
+            else { writeError("absent"); }
+            writeError("\t");
             reportValue(new, nested, registry); writeError("\n");
         }
         index = index + 1;
@@ -513,29 +567,44 @@ export function cachedOracleRegistry() {
 
 export function cacheOracleRegistry(registry) { storeCell(14, registry); }
 
-function capturedEntry(entry, row) {
-    while (entry !== 0 && readCell(entry + 3) !== row) { entry = readCell(entry); }
+function capturedEntry(entry, state, key) {
+    while (entry !== 0) {
+        if (readCell(entry + 1) === state && readCell(entry + 2) === key) { return entry; }
+        entry = readCell(entry);
+    }
     return entry;
 }
 
+// Marker 2 represents an observed missing key. Its draft flag still says
+// whether the transaction intends to publish a value there.
+function writeOracleRow(types, state, key, original, pending, shared) {
+    let marker = 1;
+    if (original === 0) { marker = 2; }
+    writeOracleCell(marker, 1);
+    writeOracleText(recordGet(state, 0));
+    writeOracleText(recordGet(state, 1));
+    writeOracleValue(types, key, recordGet(state, 2), false);
+    const type = recordGet(state, 3);
+    if (original) { writeOracleValue(types, original, type, shared); }
+    writeOracleCell(pending !== 0, 1);
+    if (pending) { writeOracleValue(types, pending, type, false); }
+}
+
 function writeOracleRows(tx, states, types) {
+    const first = readCell(tx + 1);
+    let entry = first;
+    while (entry) {
+        const state = recordGet(states, (readCell(entry + 1) - 1) / 6);
+        writeOracleRow(types, state, readCell(entry + 2), readCell(entry + 5), readCell(entry + 6), false);
+        entry = readCell(entry);
+    }
     let row = sharedCell(2);
     while (row > 0) {
-        const state = recordGet(states, (sharedCell(row + 1) - 1) / 6);
-        const type = recordGet(state, 3);
-        writeOracleCell(1, 1);
-        writeOracleText(recordGet(state, 0));
-        writeOracleText(recordGet(state, 1));
-        writeOracleValue(types, sharedCell(row + 2), recordGet(state, 2), false);
-        const entry = capturedEntry(readCell(tx + 1), row);
-        if (entry) {
-            writeOracleValue(types, readCell(entry + 5), type, false);
-            const pending = readCell(entry + 6);
-            writeOracleCell(pending !== 0, 1);
-            if (pending) { writeOracleValue(types, pending, type, false); }
-        } else {
-            writeOracleValue(types, sharedCell(row + 4) + 2, type, true);
-            writeOracleCell(0, 1);
+        const id = sharedCell(row + 1);
+        const key = sharedCell(row + 2);
+        if (!capturedEntry(first, id, key)) {
+            const state = recordGet(states, (id - 1) / 6);
+            writeOracleRow(types, state, key, sharedCell(row + 4) + 2, 0, true);
         }
         row = sharedCell(row);
     }

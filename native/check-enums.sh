@@ -64,15 +64,15 @@ record Reply schema "offer.reply" version 1 { offer @1: i64, answer @2: Answer }
 state Latest[i64]: Reply;
 transition receive(reply: Reply)
     reads Latest[reply.offer]
-    writes Latest[reply.offer].{answer}
+    inserts Latest[reply.offer]
 {
-    change Latest[reply.offer] as draft { draft.answer = reply.answer; }
+    Latest.insert(reply.offer, reply);
 }
 property preserves_answer on receive(reply)
-    require after.Latest[reply.offer].answer === reply.answer;
+    given !before.Latest.has(reply.offer)
+    require after.Latest.has(reply.offer) && after.Latest[reply.offer].answer === reply.answer;
 while (trace.more()) {
     const reply = trace.read(Reply);
-    Latest.seed(reply.offer, Reply { offer: reply.offer, answer: Answer.No });
     receive(reply);
     trace.write(Latest[reply.offer]);
 }
@@ -80,6 +80,12 @@ AILANG
 AILANGC="$compiler" sh native/ailang compare "$work/replay.ail" "$work/replay.ail" "$work/answers.trace" > "$work/compare"
 grep -Fxq 'Baseline properties PASSED ON TRACE.' "$work/compare"
 grep -Fxq 'No behavioral difference observed on this trace.' "$work/compare"
+AILANGC="$compiler" sh native/ailang run "$work/replay.ail" "$work/answers.trace" --explain > "$work/replayed.trace" 2> "$work/explain"
+cmp "$work/answers.trace" "$work/replayed.trace"
+awk -F '\t' '
+    $1 == "AILSTATE" && $2 == 3 && $6 == "delta" && $12 == "answer" && $13 == "absent" && $14 == 3 { inserted=1 }
+    END { exit !inserted }
+' "$work/explain"
 
 reject_trace() {
     expected=$1
