@@ -253,3 +253,71 @@ fn ailang_backend_matches_rust_and_checks_input_records() {
         assert!(result.stdout.is_empty());
     }
 }
+
+#[test]
+fn ailang_lexer_preserves_tokens_and_source_locations() {
+    let work = Workspace::new();
+    let driver = r#"
+        function tokenWord(value) {
+            let bytes = 4;
+            if (value < 0) { value = value + 4294967295 + 1; }
+            while (bytes > 0) {
+                write(value % 256);
+                value = value / 256;
+                bytes = bytes - 1;
+            }
+        }
+        lexStart();
+        while (true) {
+            const kind = lexNext();
+            tokenWord(kind);
+            tokenWord(lexLine());
+            tokenWord(lexColumn());
+            if (kind === 2) { tokenWord(lexValue()); }
+            if (kind === 1 || kind === 3) {
+                tokenWord(lexLength());
+                let index = 0;
+                while (index < lexLength()) {
+                    write(memory[lexValue() + index]);
+                    index = index + 1;
+                }
+            }
+            if (kind <= 0) { break; }
+        }
+    "#;
+    let program = work.write(
+        "lex.ail",
+        [include_str!("../bootstrap/lexer.ail"), driver].concat(),
+    );
+    let lexer = work.compile(&program, None, "lexer");
+    let input = work.write(
+        "source.ail",
+        "\u{2003}/* ё */\nlet item = 0xAf; // a comment\nwrite(\"ё\\n\");\n",
+    );
+    let mut expected = Vec::new();
+    for (kind, line, column, extra) in [
+        (1_i32, 2_i32, 1_i32, b"\x03\0\0\0let".as_slice()),
+        (1, 2, 5, b"\x04\0\0\0item"),
+        (61, 2, 10, b""),
+        (2, 2, 12, b"\xaf\0\0\0"),
+        (59, 2, 16, b""),
+        (1, 3, 1, b"\x05\0\0\0write"),
+        (40, 3, 6, b""),
+        (3, 3, 7, b"\x03\0\0\0\xd1\x91\n"),
+        (41, 3, 12, b""),
+        (59, 3, 13, b""),
+        (0, 4, 1, b""),
+    ] {
+        for field in [kind, line, column] {
+            expected.extend_from_slice(&field.to_le_bytes());
+        }
+        expected.extend_from_slice(extra);
+    }
+    assert_success(run(&lexer, &input), &expected);
+
+    let invalid = work.write("invalid.ail", b"  0x");
+    assert_success(
+        run(&lexer, &invalid),
+        b"\xff\xff\xff\xff\x01\0\0\0\x03\0\0\0",
+    );
+}
