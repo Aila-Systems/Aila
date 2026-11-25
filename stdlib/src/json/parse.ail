@@ -1,0 +1,205 @@
+import { moveBytes, textSpan, utf8Decode, utf8Encode, utf8Width } from "../text.ail";
+import { jsonAllocate, jsonAppendNode, jsonArenaStart, jsonInit, jsonOverlaps, jsonSetNode } from "./arena.ail";
+
+function parseError(arena, code) {
+    memory[arena + 2] = memory[arena + 5];
+    throw code;
+}
+
+function allocate(arena, cells) {
+    const address = jsonAllocate(arena, cells);
+    if (address < 0) { parseError(arena, address); }
+    return address;
+}
+
+function peek(arena) {
+    const index = memory[arena + 5];
+    if (index >= memory[arena + 4]) { return -1; }
+    const ch = memory[memory[arena + 3] + index];
+    if (ch < 0 || ch > 255) { parseError(arena, -84); }
+    return ch;
+}
+
+function next(arena) { memory[arena + 5] = memory[arena + 5] + 1; }
+
+function take(arena, expected) {
+    if (peek(arena) !== expected) { return false; }
+    next(arena);
+    return true;
+}
+
+function expect(arena, expected) {
+    if (!take(arena, expected)) { parseError(arena, -22); }
+}
+
+function space(arena) {
+    while (true) {
+        const ch = peek(arena);
+        if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) { return; }
+        next(arena);
+    }
+}
+
+function hexQuad(arena) {
+    let value = 0;
+    let i = 0;
+    while (i < 4) {
+        const ch = peek(arena);
+        let digit = 0;
+        if (ch >= 48 && ch <= 57) { digit = ch - 48; }
+        else if (ch >= 65 && ch <= 70) { digit = ch - 55; }
+        else if (ch >= 97 && ch <= 102) { digit = ch - 87; }
+        else { parseError(arena, -22); }
+        value = value * 16 + digit;
+        i = i + 1;
+        next(arena);
+    }
+    return value;
+}
+
+function unicodeEscape(arena) {
+    const high = hexQuad(arena);
+    if (high < 0xd800 || high > 0xdfff) { return high; }
+    if (high > 0xdbff || !take(arena, 92) || !take(arena, 117)) { parseError(arena, -84); }
+    const low = hexQuad(arena);
+    if (low < 0xdc00 || low > 0xdfff) { parseError(arena, -84); }
+    return 0x10000 + (high - 0xd800) * 1024 + low - 0xdc00;
+}
+
+function escape(arena) {
+    const ch = peek(arena);
+    if (ch < 0) { parseError(arena, -22); }
+    next(arena);
+    if (ch === 34 || ch === 92 || ch === 47) { return ch; }
+    if (ch === 98) { return 8; }
+    if (ch === 102) { return 12; }
+    if (ch === 110) { return 10; }
+    if (ch === 114) { return 13; }
+    if (ch === 116) { return 9; }
+    if (ch === 117) { return unicodeEscape(arena); }
+    memory[arena + 5] = memory[arena + 5] - 1;
+    parseError(arena, -22);
+}
+
+function string(arena) {
+    expect(arena, 34);
+    const first = memory[arena];
+    while (!take(arena, 34)) {
+        const ch = peek(arena);
+        if (ch < 32) { parseError(arena, -22); }
+        if (ch === 92) {
+            next(arena);
+            const value = escape(arena);
+            const width = utf8Width(value);
+            utf8Encode(allocate(arena, width), width, value);
+        } else if (ch < 128) {
+            memory[allocate(arena, 1)] = ch;
+            next(arena);
+        } else {
+            const cursor = memory[arena + 5];
+            const input = memory[arena + 3] + cursor;
+            const value = utf8Decode(input, memory[arena + 4] - cursor);
+            if (value < 0) { parseError(arena, value); }
+            const width = utf8Width(value);
+            moveBytes(input, allocate(arena, width), width);
+            memory[arena + 5] = cursor + width;
+        }
+    }
+    return first;
+}
+
+function digit(ch) { return ch >= 48 && ch <= 57; }
+
+function digits(arena) {
+    if (!digit(peek(arena))) { parseError(arena, -22); }
+    while (digit(peek(arena))) { next(arena); }
+}
+
+function number(arena, node) {
+    const first = memory[arena + 5];
+    take(arena, 45);
+    if (!take(arena, 48)) { digits(arena); }
+    if (take(arena, 46)) { digits(arena); }
+    if (take(arena, 101) || take(arena, 69)) {
+        if (!take(arena, 43)) { take(arena, 45); }
+        digits(arena);
+    }
+    const size = memory[arena + 5] - first;
+    const data = allocate(arena, size);
+    moveBytes(memory[arena + 3] + first, data, size);
+    memory[node] = 4;
+    memory[node + 1] = data;
+    memory[node + 2] = size;
+}
+
+function literal(arena, word, size) {
+    while (size > 0) {
+        expect(arena, word % 256);
+        word = word / 256;
+        size = size - 1;
+    }
+}
+
+function collection(arena, node, depth, object) {
+    if (depth >= 128) { parseError(arena, -7); }
+    let closing = 93;
+    memory[node] = 6;
+    if (object) { closing = 125; memory[node] = 7; }
+    next(arena);
+    space(arena);
+    if (take(arena, closing)) { return; }
+    while (true) {
+        let key = 0;
+        let size = 0;
+        if (object) {
+            space(arena);
+            key = string(arena);
+            size = memory[arena] - key;
+            space(arena); expect(arena, 58);
+        }
+        jsonAppendNode(node, value(arena, depth + 1, key, size));
+        space(arena);
+        if (take(arena, closing)) { return; }
+        expect(arena, 44);
+    }
+}
+
+function value(arena, depth, key, keySize) {
+    space(arena);
+    const ch = peek(arena);
+    const node = allocate(arena, 7);
+    jsonSetNode(node, 1, key, keySize);
+    if (ch === 123 || ch === 91) { collection(arena, node, depth, ch === 123); }
+    else if (ch === 34) {
+        const address = string(arena);
+        memory[node] = 5;
+        memory[node + 1] = address;
+        memory[node + 2] = memory[arena] - address;
+    } else if (ch === 45 || digit(ch)) { number(arena, node); }
+    else if (take(arena, 110)) { literal(arena, 0x6c6c75, 3); } // null
+    else if (take(arena, 102)) { literal(arena, 0x65736c61, 4); memory[node] = 2; } // false
+    else if (take(arena, 116)) { literal(arena, 0x657572, 3); memory[node] = 3; } // true
+    else { parseError(arena, -22); }
+    return node;
+}
+
+export function jsonParse(input, size, arena, capacity) {
+    if (!textSpan(input, size) || !textSpan(arena, capacity) || jsonOverlaps(input, size, arena, capacity)) { return -22; }
+    const initialized = jsonInit(arena, capacity);
+    if (initialized < 0) { return initialized; }
+    memory[arena + 3] = input;
+    memory[arena + 4] = size;
+    let root = 0;
+    try {
+        root = value(arena, 0, 0, 0);
+        space(arena);
+        if (memory[arena + 5] !== size) { parseError(arena, -22); }
+    } catch (code) {
+        memory[arena] = jsonArenaStart(arena);
+        root = code;
+    }
+    memory[arena + 3] = 0;
+    memory[arena + 4] = 0;
+    memory[arena + 5] = 0;
+    return root;
+}

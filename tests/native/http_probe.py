@@ -68,7 +68,7 @@ def check_loopback(work):
         with socket.create_connection(("127.0.0.1", port), timeout=1.5) as slow:
             slow.sendall(b"GET /status HTTP/1.1\r\nHost")
             status, body = request_status(port)
-            assert status == 200 and json.loads(body) == {"tunnel": "ready"}
+            assert status == 200 and body == b'{"tunnel":"ready"}\n'
             slow.settimeout(0.1)
             try:
                 unexpected = slow.recv(1)
@@ -95,6 +95,7 @@ def check_loopback(work):
         status, body = request_status(port)
         assert status == 200 and json.loads(body) == {"tunnel": "paused"}
     assert journal_events(work) == original + [expected]
+    assert (work / "journal").read_bytes() == b'{"event":"status_read","result":"ok"}\n' * 3
     print("Native HTTP status, slow clients, request expiry and journal restart verified.")
 
 
