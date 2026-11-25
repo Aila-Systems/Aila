@@ -29,7 +29,7 @@ function loadCore() {
     }
     if (count === 0) { fail(); }
     memory[3] = count;
-    memory[1] = count + 15;
+    memory[1] = count + runtimeLabelCount();
 }
 
 function requiredByte() {
@@ -45,13 +45,13 @@ function readWord() {
 
 function operandRoles(op) {
     // Base 4 digits: unused, register, integer, branch target.
-    if (op === 0 || op === 1 || op === 14) { return 0; }
+    if (op === 0 || op === 1 || op === 14 || op === 26) { return 0; }
     if (op === 2) { return 9; }
-    if (op === 3 || op === 17 || op === 18) { return 5; }
-    if ((op >= 4 && op <= 10) || op === 21 || op === 24) { return 21; }
-    if (op === 11 || op === 13 || op === 19) { return 3; }
+    if (op === 3 || op === 17 || op === 18 || op === 29 || op === 32) { return 5; }
+    if ((op >= 4 && op <= 10) || op === 21 || op === 24 || op === 30 || op === 31) { return 21; }
+    if (op === 11 || op === 13 || op === 19 || op === 25 || op === 28) { return 3; }
     if (op === 12) { return 13; }
-    if (op === 15 || op === 16 || op === 20 || op === 22 || op === 23) { return 1; }
+    if (op === 15 || op === 16 || op === 20 || op === 22 || op === 23 || op === 27) { return 1; }
     fail();
 }
 
@@ -66,10 +66,20 @@ function imageBase() { return 0x400000; }
 function dataBase() { return 0x600000; }
 function coreBase() { return dataBase() + 15 * page(); }
 function stackTop() { return coreBase() + 0x2801000; }
-function inputPath() { return dataBase() + page(); }
-function outputPath() { return dataBase() + 2 * page(); }
 function ffiMode() { return memory[50] !== 0; }
 function ffiDispatchPointer() { return dataBase() + 1536; }
+
+// Offsets in each native thread context, after the 64 Core registers.
+function byteScratch() { return 512; }
+function originalStack() { return 520; }
+function inputFd() { return 528; }
+function activeHandler() { return 536; }
+function activeApply() { return 544; }
+function stackFloor() { return 552; }
+function workerSlot() { return 560; }
+function workerResult() { return 568; }
+function workerFailed() { return 576; }
+function workerOutput() { return 584; } // address, length, capacity
 
 function label() {
     const id = memory[1];
@@ -94,7 +104,17 @@ function argumentLabel() { return 11; }
 function inputFileLabel() { return 12; }
 function outputFileLabel() { return 13; }
 function ioLabel() { return 14; }
-function instructionLabel(index) { return 15 + index; }
+function raiseLabel() { return 15; }
+function uncaughtLabel() { return 16; }
+function malformedTryLabel() { return 17; }
+function spawnLabel() { return 18; }
+function joinLabel() { return 19; }
+function workerExitLabel() { return 20; }
+function mainOnlyLabel() { return 21; }
+function ioArgsLabel() { return 22; }
+function liveTasksLabel() { return 23; }
+function runtimeLabelCount() { return 24; }
+function instructionLabel(index) { return runtimeLabelCount() + index; }
 
 function byteScale(index) {
     const slot = index % 4;
@@ -175,6 +195,10 @@ function movImmediate(register, value) {
     emitBytes(value, 4);
 }
 
+function negativeResult(code) {
+    emitBytes(0xc0c748, 3); emitBytes(0xffffffff + 1 + code, 4); // mov rax, signed imm32
+}
+
 function syscall(number) {
     movImmediate(0, number);
     emitBytes(0x050f, 2);
@@ -188,21 +212,25 @@ function exit(status) {
         ffiBridgeCall();
     }
     movImmediate(7, status);
-    if (ffiMode()) { syscall(231); } else { syscall(60); }
+    syscall(231); // exit_group
     emitBytes(0x0b0f, 2); // ud2 if exit returns
 }
 
-function loadRegister(cpu, source) {
-    emitBytes(0x8b49, 2);
-    emitByte(0x84 + cpu * 8);
+function contextOperand(op, cpu, offset, wide) {
+    let rex = 0x41 + cpu / 8 * 4;
+    if (wide) { rex = rex + 8; }
+    emitByte(rex);
+    emitByte(op);
+    emitByte(0x84 + cpu % 8 * 8);
     emitByte(0x24);
-    emitBytes(source * 8, 4);
+    emitBytes(offset, 4);
 }
 
-function storeRegister(target) {
-    emitBytes(0x24848949, 4);
-    emitBytes(target * 8, 4);
-}
+function loadContext(cpu, offset) { contextOperand(0x8b, cpu, offset, true); }
+function saveContext(cpu, offset) { contextOperand(0x89, cpu, offset, true); }
+function contextAddress(cpu, offset) { contextOperand(0x8d, cpu, offset, true); }
+function loadRegister(cpu, source) { loadContext(cpu, source * 8); }
+function storeRegister(target) { saveContext(0, target * 8); }
 
 function division(op) {
     let error = divisionErrorLabel();
@@ -243,25 +271,79 @@ function coreCall(target, save) {
     emitBytes(0xfd8141, 3); // cmp r13d, 65536
     emitBytes(65536, 4);
     branch(0x83, deepStackLabel());
+    checkNativeStack();
     emitBytes(0xc5ff41, 3); // inc r13d
     if (save) {
         emitBytes(0xec8148, 3); // sub rsp, snapshot size
-        emitBytes(504, 4);
-        emitBytes(0x24748d49, 4); emitByte(8); // lea rsi, [r12 + 8]
-        emitBytes(0xe78948, 3); // mov rdi, rsp
+        emitBytes(512, 4);
+        loadContext(1, activeApply());
+        emitBytes(0x240c8948, 4); // mov [rsp], rcx (prior apply frame)
+        saveContext(4, activeApply());
+        contextAddress(6, 8);
+        emitBytes(0x247c8d48, 4); emitByte(8); // lea rdi, [rsp + 8]
         movImmediate(1, 63);
         emitBytes(0xa548f3, 3); // rep movsq
     }
     call(target);
     if (save) {
-        emitBytes(0xe68948, 3); // mov rsi, rsp
-        emitBytes(0x247c8d49, 4); emitByte(8); // lea rdi, [r12 + 8]
+        emitBytes(0x240c8b48, 4); // mov rcx, [rsp]
+        saveContext(1, activeApply());
+        emitBytes(0x24748d48, 4); emitByte(8); // lea rsi, [rsp + 8]
+        contextAddress(7, 8);
         movImmediate(1, 63);
         emitBytes(0xa548f3, 3); // rep movsq
         emitBytes(0xc48148, 3); // add rsp, snapshot size
-        emitBytes(504, 4);
+        emitBytes(512, 4);
     }
     emitBytes(0xcdff41, 3); // dec r13d
+}
+
+function checkNativeStack() {
+    contextOperand(0x3b, 4, stackFloor(), true); // cmp rsp, [r12 + stackFloor]
+    branch(0x82, deepStackLabel());
+}
+
+function beginTry(target) {
+    checkNativeStack();
+    loadContext(0, activeHandler()); emitByte(0x50); // push prior handler
+    loadContext(0, activeApply()); emitByte(0x50); // push enclosing apply
+    emitBytes(0x5541, 2); // push r13 (call depth)
+    emitBytes(0x058d48, 3); relative(target); // lea rax, [rip + catch]
+    emitByte(0x50);
+    saveContext(4, activeHandler());
+}
+
+function endTry() {
+    contextOperand(0x3b, 4, activeHandler(), true);
+    branch(0x85, malformedTryLabel());
+    emitBytes(0x24448b48, 4); emitByte(24); // mov rax, [rsp + 24]
+    saveContext(0, activeHandler());
+    emitBytes(0x20c48348, 4); // add rsp, 32
+}
+
+function coreReturn() {
+    emitBytes(0xed8545, 3); // test r13d, r13d
+    branch(0x84, emptyStackLabel());
+    const done = label();
+    loadContext(0, activeHandler());
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x84, done);
+    emitBytes(0x0868394c, 4); // cmp [rax + 8], r13
+    branch(0x84, malformedTryLabel());
+    bind(done);
+    emitByte(0xc3);
+}
+
+function atomicMemory(op, target, address, value) {
+    loadRegister(0, address);
+    emitBytes(0x3d48, 2); emitBytes(1048576, 4);
+    branch(0x83, addressErrorLabel());
+    loadRegister(1, value);
+    if (op === 30) {
+        emitBytes(0xc10f48f0, 4); emitBytes(0xc30c, 2); // lock xadd [rbx + rax*8], rcx
+    } else { emitBytes(0xc30c8748, 4); } // xchg [rbx + rax*8], rcx (implicitly locked)
+    emitBytes(0xc88948, 3); // mov rax, rcx (previous value)
+    storeRegister(target);
 }
 
 function memoryOperation(op, a, b) {
@@ -292,11 +374,8 @@ function coreInstruction(op, a, b, c) {
         branch(0x84, instructionLabel(b));
     } else if (op === 13 || op === 19) {
         coreCall(instructionLabel(a), op === 19);
-    } else if (op === 14) {
-        emitBytes(0xed8545, 3); // test r13d, r13d
-        branch(0x84, emptyStackLabel());
-        emitByte(0xc3);
-    } else if (op === 15) { call(readLabel()); storeRegister(a); }
+    } else if (op === 14) { coreReturn(); }
+    else if (op === 15) { call(readLabel()); storeRegister(a); }
     else if (op === 16) { loadRegister(0, a); call(writeLabel()); }
     else if (op === 20) { loadRegister(0, a); call(diagnosticLabel()); }
     else if (op === 21 || op === 24) {
@@ -306,13 +385,30 @@ function coreInstruction(op, a, b, c) {
         storeRegister(a);
     } else if (op === 22) { loadRegister(0, a); call(inputFileLabel()); }
     else if (op === 23) { loadRegister(0, a); call(outputFileLabel()); }
+    else if (op === 25) { beginTry(instructionLabel(a)); }
+    else if (op === 26) { endTry(); }
+    else if (op === 27) { loadRegister(0, a); call(raiseLabel()); jump(uncaughtLabel()); }
+    else if (op === 28) {
+        if (ffiMode()) { fail(); }
+        emitBytes(0x058d48, 3); relative(instructionLabel(a));
+        call(spawnLabel());
+        storeRegister(0);
+    } else if (op === 29) {
+        if (ffiMode()) { fail(); }
+        loadRegister(0, b);
+        call(joinLabel());
+        storeRegister(a);
+    } else if (op === 30 || op === 31) { atomicMemory(op, a, b, c); }
+    else if (op === 32) { loadRegister(0, b); call(ioArgsLabel()); storeRegister(a); }
     else { memoryOperation(op, a, b); }
 }
 
 function entry(allocationError, ffiInitializationError) {
     emitBytes(0xbc41, 2); emitBytes(dataBase(), 4); // mov r12d, registers
     movImmediate(3, coreBase()); // mov ebx, Core memory
-    emitBytes(0x24a48949, 4); emitBytes(520, 4); // save initial stack with argv
+    saveContext(4, originalStack());
+    movImmediate(0, coreBase() + 8 * 1048576 + page());
+    saveContext(0, stackFloor());
     movImmediate(4, stackTop()); // mov esp, stack top
     emitBytes(0xfced3145, 4); // xor r13d, r13d; cld
     if (ffiMode()) {
@@ -322,7 +418,7 @@ function entry(allocationError, ffiInitializationError) {
         ffiBridgeCall();
         emitBytes(0xc08548, 3); // test rax, rax
         branch(0x85, ffiInitializationError);
-        ffiOutputStart(allocationError);
+        mappedOutputStart(allocationError);
     } else {
         emitBytes(0xff31, 2); // xor edi, edi
         syscall(12);
@@ -337,8 +433,8 @@ function readByteRuntime(error) {
     const retry = label();
     const eof = label();
     bind(readLabel());
-    emitBytes(0x24bc8b49, 4); emitBytes(528, 4); // mov rdi, input descriptor
-    movImmediate(6, dataBase() + 512);
+    loadContext(7, inputFd());
+    contextAddress(6, byteScratch());
     movImmediate(2, 1);
     bind(retry);
     syscall(0);
@@ -347,7 +443,7 @@ function readByteRuntime(error) {
     emitBytes(0xc08548, 3); // test rax, rax
     branch(0x88, error);
     branch(0x84, eof);
-    emitBytes(0x84b60f41, 4); emitByte(0x24); emitBytes(512, 4);
+    emitBytes(0x84b60f41, 4); emitByte(0x24); emitBytes(byteScratch(), 4);
     emitByte(0xc3);
     bind(eof);
     emitBytes(0xffc88348, 4); // or rax, -1
@@ -361,8 +457,15 @@ function appendByteRuntime(invalid, allocationError) {
     branch(0x87, invalid);
     emitBytes(0xc7394d, 3); // cmp r15, r8
     branch(0x85, store);
-    if (ffiMode()) { ffiOutputGrow(allocationError); }
+    if (ffiMode()) { mappedOutputGrow(allocationError); }
     else {
+        const heap = label();
+        loadContext(1, workerSlot());
+        emitBytes(0xc98548, 3); // test rcx, rcx
+        branch(0x84, heap);
+        mappedOutputGrow(allocationError);
+        jump(store);
+        bind(heap);
         emitBytes(0xc289, 2); // mov edx, eax
         emitBytes(0xb88d49, 3); emitBytes(page(), 4); // lea rdi, [r8 + page size]
         syscall(12);
@@ -377,15 +480,19 @@ function appendByteRuntime(invalid, allocationError) {
     emitByte(0xc3);
 }
 
-// Use a private mapping for stdout when foreign code owns the process heap.
-function ffiOutputStart(allocationError) {
+function anonymousMapping(size) {
     emitBytes(0xff31, 2); // xor edi, edi
-    movImmediate(6, page());
+    movImmediate(6, size);
     movImmediate(2, 3); // PROT_READ | PROT_WRITE
     emitBytes(0xba41, 2); emitBytes(0x22, 4); // MAP_PRIVATE | MAP_ANONYMOUS
     emitBytes(0xc0c749, 3); emitBytes(0xffffffff, 4); // mov r8, -1
     emitBytes(0xc93145, 3); // xor r9d, r9d
     syscall(9); // mmap
+}
+
+// FFI code uses the process heap. Workers own separate output mappings.
+function mappedOutputStart(allocationError) {
+    anonymousMapping(page());
     emitBytes(0xc08548, 3); // test rax, rax
     branch(0x88, allocationError);
     emitBytes(0xc68949, 3); // mov r14, rax
@@ -393,7 +500,7 @@ function ffiOutputStart(allocationError) {
     emitBytes(0x808d4c, 3); emitBytes(page(), 4); // lea r8, [rax+page]
 }
 
-function ffiOutputGrow(allocationError) {
+function mappedOutputGrow(allocationError) {
     emitByte(0x50); // push rax
     emitBytes(0xf7894c, 3); // mov rdi, r14 (current mapping)
     emitBytes(0xc6894c, 3); // mov rsi, r8
@@ -426,7 +533,12 @@ function haltRuntime(writeAll, error, openFile, openError) {
     const stdout = label();
     const flush = label();
     bind(haltLabel());
-    movImmediate(7, outputPath());
+    loadContext(0, workerSlot());
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x85, malformedTryLabel());
+    emitBytes(0x253c8148, 4); emitBytes(taskCountAddress(), 4); emitBytes(0, 4);
+    branch(0x85, liveTasksLabel());
+    contextAddress(7, 2 * page());
     emitBytes(0x003f80, 3); // cmp byte [rdi], 0
     branch(0x84, stdout);
     movImmediate(6, 0x241); // O_WRONLY | O_CREAT | O_TRUNC
@@ -470,13 +582,21 @@ function writeRuntime(start) {
     emitByte(0xc3);
 }
 
-function runtimeMessage(start, report, count) {
+function runtimeMessage(start, report, count, code) {
     const message = label();
     bind(start);
+    if (code !== 0) {
+        negativeResult(code);
+        call(raiseLabel());
+    }
     emitBytes(0x358d48, 3); relative(message); // lea rsi, [rip + message]
     movImmediate(2, count);
     jump(report);
     bind(message);
+    emitMessageBytes(count);
+}
+
+function emitMessageBytes(count) {
     let index = 0;
     while (index < count) {
         emitByte(memory[980000 + index]);
@@ -489,13 +609,15 @@ function diagnosticRuntime(writeAll, invalidByte) {
     bind(diagnosticLabel());
     emitBytes(0x3d48, 2); emitBytes(255, 4); // cmp rax, 255
     branch(0x87, invalidByte);
-    emitBytes(0x24848841, 4); emitBytes(512, 4); // mov [r12 + input scratch], al
-    movImmediate(6, dataBase() + 512);
+    contextOperand(0x88, 0, byteScratch(), false);
+    contextAddress(6, byteScratch());
     movImmediate(7, 2);
     movImmediate(2, 1);
     call(writeAll);
     emitBytes(0xc085, 2);
     branch(0x84, done);
+    negativeResult(-1016); // cannot write the diagnostic stream
+    call(raiseLabel());
     exit(2);
     bind(done);
     emitByte(0xc3);
@@ -506,7 +628,7 @@ function argumentRuntime() {
     const next = label();
     const done = label();
     bind(argumentLabel());
-    emitBytes(0x24948b49, 4); emitBytes(520, 4); // mov rdx, original stack
+    loadContext(2, originalStack());
     emitBytes(0x023b48, 3); // cmp rax, [rdx] (argc)
     branch(0x83, missing);
     emitBytes(0xc2748b48, 4); emitByte(8); // mov rsi, [rdx + 8*rax + 8]
@@ -552,9 +674,9 @@ function copyPathRuntime(copyPath, invalidByte, badPath) {
 function inputFileRuntime(copyPath, openFile, openError) {
     const ready = label();
     bind(inputFileLabel());
-    movImmediate(7, inputPath());
+    contextAddress(7, page());
     call(copyPath);
-    movImmediate(7, inputPath());
+    contextAddress(7, page());
     emitBytes(0xd231f631, 4); // xor esi, esi; xor edx, edx
     call(openFile);
     emitBytes(0xc08548, 3); // test rax, rax
@@ -571,9 +693,10 @@ function inputFileRuntime(copyPath, openFile, openError) {
 
 // File operations use packed byte buffers distinct from Core memory.
 function fileIoRuntime() {
-    const pathA = dataBase() + 3 * page();
-    const pathB = dataBase() + 4 * page();
-    const buffer = dataBase() + 5 * page();
+    const pathA = 3 * page();
+    const pathB = 4 * page();
+    const buffer = 5 * page();
+    const dispatch = label();
     const invalid = label();
     const done = label();
     const openRead = label();
@@ -605,12 +728,18 @@ function fileIoRuntime() {
     const span = label();
     const network = label();
 
+    bind(ioArgsLabel());
+    loadRegister(7, 1);
+    loadRegister(6, 2);
+    loadRegister(2, 3);
+    jump(dispatch);
     bind(ioLabel());
     emitBytes(0xf98148, 3); emitBytes(1048576 - 4, 4); // cmp rcx, last frame
     branch(0x87, invalid);
     emitBytes(0xcb3c8b48, 4); // mov rdi, [rbx+rcx*8]
     emitBytes(0xcb748b48, 4); emitByte(8); // mov rsi, [rbx+rcx*8+8]
     emitBytes(0xcb548b48, 4); emitByte(16); // mov rdx, [rbx+rcx*8+16]
+    bind(dispatch);
     ioDispatch(1, openRead);
     ioDispatch(2, openAppend);
     ioDispatch(3, openCreate);
@@ -642,11 +771,11 @@ function fileIoRuntime() {
     emitBytes(0xb941, 2); emitBytes(0xb0000, 4);
     bind(open);
     emitBytes(0xf88948, 3); // mov rax, rdi
-    movImmediate(7, pathA);
+    contextAddress(7, pathA);
     call(path);
     emitBytes(0xc08548, 3); // test rax, rax
     branch(0x85, done);
-    movImmediate(7, pathA);
+    contextAddress(7, pathA);
     emitBytes(0xce8944, 3); // mov esi, r9d
     movImmediate(2, 384);
     bind(openRetry);
@@ -668,7 +797,7 @@ function fileIoRuntime() {
     emitBytes(0xc08548, 3);
     branch(0x85, done);
     emitBytes(0xf18949, 3); // mov r9, rsi (Core address)
-    movImmediate(6, buffer);
+    contextAddress(6, buffer);
     bind(readRetry);
     syscall(0);
     retryInterrupted(readRetry);
@@ -692,7 +821,7 @@ function fileIoRuntime() {
     branch(0x85, done);
     emitBytes(0xf98949, 3); // mov r9, rdi (fd)
     emitBytes(0xf3348d48, 4); // lea rsi, [rbx+rsi*8]
-    movImmediate(7, buffer);
+    contextAddress(7, buffer);
     emitBytes(0xd18948, 3); // mov rcx, rdx
     emitBytes(0xc98548, 3); // test rcx, rcx
     branch(0x84, writeReady);
@@ -707,7 +836,7 @@ function fileIoRuntime() {
     branch(0x85, writeCopy);
     bind(writeReady);
     emitBytes(0xcf894c, 3); // mov rdi, r9
-    movImmediate(6, buffer);
+    contextAddress(6, buffer);
     bind(writeRetry);
     syscall(1);
     retryInterrupted(writeRetry);
@@ -725,13 +854,13 @@ function fileIoRuntime() {
     emitBytes(0xd28949, 3); // mov r10, rdx (new path)
     copyIoEntry(path, done, pathA);
     emitBytes(0xd0894c, 3); // mov rax, r10
-    movImmediate(7, pathB);
+    contextAddress(7, pathB);
     call(path);
     emitBytes(0xc08548, 3);
     branch(0x85, done);
     emitBytes(0xcf894c, 3); // mov rdi, r9 (old directory fd)
     emitBytes(0xca894c, 3); // mov rdx, r9 (new directory fd)
-    emitBytes(0xba41, 2); emitBytes(pathB, 4); // mov r10d, new path
+    contextAddress(10, pathB);
     syscall(264); // renameat
     emitByte(0xc3);
 
@@ -745,7 +874,7 @@ function fileIoRuntime() {
     call(statCall);
     emitBytes(0xc08548, 3);
     branch(0x85, done);
-    emitBytes(0x25048b, 3); emitBytes(buffer + 24, 4); // mov eax, st_mode
+    contextOperand(0x8b, 0, buffer + 24, false); // st_mode
     emitByte(0xc3);
 
     bind(lock);
@@ -758,11 +887,11 @@ function fileIoRuntime() {
     call(statCall);
     emitBytes(0xc08548, 3);
     branch(0x85, done);
-    emitBytes(0x25048b48, 4); emitBytes(buffer + 48, 4); // mov rax, st_size
+    loadContext(0, buffer + 48); // st_size
     emitByte(0xc3);
 
     bind(statCall);
-    movImmediate(6, buffer);
+    contextAddress(6, buffer);
     syscall(5); // fstat
     retryInterrupted(statCall);
     emitByte(0xc3);
@@ -812,12 +941,12 @@ function fileIoRuntime() {
 function copyIoEntry(path, done, pathA) {
     emitBytes(0xf98949, 3); // mov r9, rdi
     emitBytes(0xf08948, 3); // mov rax, rsi
-    movImmediate(7, pathA);
+    contextAddress(7, pathA);
     call(path);
     emitBytes(0xc08548, 3);
     branch(0x85, done);
     emitBytes(0xcf894c, 3); // mov rdi, r9
-    movImmediate(6, pathA);
+    contextAddress(6, pathA);
 }
 
 function ioDispatch(service, target) {
@@ -832,7 +961,7 @@ function retryInterrupted(target) {
 
 // Socket operations stage kernel arguments outside the Core register file.
 function netIoRuntime(start, invalid, done) {
-    const payload = dataBase() + 6 * page();
+    const payload = 6 * page();
     const control = payload + 8 * page();
     const addressLength = control + 128;
     const clockAddress = control + 1024;
@@ -935,7 +1064,8 @@ function netIoRuntime(start, invalid, done) {
     emitBytes(0x3d48, 2); emitBytes(1048576, 4);
     branch(0x87, invalid);
     emitBytes(0xfb3c8d48, 4); // lea rdi, [rbx+rdi*8]
-    emitBytes(0xc68148, 3); emitBytes(payload, 4); // add rsi, packed base
+    contextAddress(1, payload);
+    emitBytes(0xce0148, 3); // add rsi, rcx (packed base)
     emitBytes(0xc031, 2);
     emitByte(0xc3);
 
@@ -1003,7 +1133,7 @@ function netIoRuntime(start, invalid, done) {
     emitBytes(0x31455041, 4); emitByte(0xc0); // push r8; xor r8d, r8d
     emitBytes(0xc9854d, 3); // test r9, r9
     branch(0x84, sendReady);
-    emitBytes(0xb841, 2); emitBytes(control, 4); // mov r8d, endpoint
+    contextAddress(8, control);
     bind(sendReady);
     socketCallSaved(44);
 
@@ -1017,8 +1147,8 @@ function netIoRuntime(start, invalid, done) {
     emitBytes(0xd2854d, 3); // test r10, r10
     branch(0x84, receiveReady);
     emitBytes(0xba41, 2); emitBytes(0x20, 4); // MSG_TRUNC
-    emitBytes(0xb841, 2); emitBytes(control, 4);
-    emitBytes(0xb941, 2); emitBytes(addressLength, 4);
+    contextAddress(8, control);
+    contextAddress(9, addressLength);
     storeU32(addressLength, 128);
     bind(receiveReady);
     socketCallSaved(45);
@@ -1029,7 +1159,7 @@ function netIoRuntime(start, invalid, done) {
     call(getOption);
     emitBytes(0xc08548, 3);
     branch(0x85, done);
-    emitBytes(0x25048b, 3); emitBytes(control, 4); // mov eax, [optval]
+    contextOperand(0x8b, 0, control, false); // optval
     emitBytes(0xd8f748, 3); // neg rax
     emitByte(0xc3);
 
@@ -1039,21 +1169,21 @@ function netIoRuntime(start, invalid, done) {
     call(getOption);
     emitBytes(0xc08548, 3);
     branch(0x85, done);
-    emitBytes(0x25048b, 3); emitBytes(control + 4, 4); // mov eax, ucred.uid
+    contextOperand(0x8b, 0, control + 4, false); // ucred.uid
     emitByte(0xc3);
 
     bind(getOption);
-    emitBytes(0x253489, 3); emitBytes(addressLength, 4); // mov [optlen], esi
+    contextOperand(0x89, 6, addressLength, false); // optlen
     movImmediate(6, 1); // SOL_SOCKET
-    emitBytes(0xba41, 2); emitBytes(control, 4);
+    contextAddress(10, control);
     emitBytes(0x5041, 2);
-    emitBytes(0xb841, 2); emitBytes(addressLength, 4);
+    contextAddress(8, addressLength);
     socketCallSaved(55);
 
     bind(localAddress);
     storeU32(addressLength, 128);
-    movImmediate(6, control);
-    movImmediate(2, addressLength);
+    contextAddress(6, control);
+    contextAddress(2, addressLength);
     syscall(51);
     emitByte(0xc3);
 
@@ -1064,7 +1194,7 @@ function netIoRuntime(start, invalid, done) {
     branch(0x87, invalid);
     emitBytes(0xf289, 2); // mov edx, esi (timeout)
     emitBytes(0xfe8948, 3); // mov rsi, rdi (count)
-    movImmediate(7, control);
+    contextAddress(7, control);
     syscall(7);
     emitByte(0xc3);
 
@@ -1074,7 +1204,7 @@ function netIoRuntime(start, invalid, done) {
     bind(realTime);
     emitBytes(0xff31, 2); // xor edi, edi (CLOCK_REALTIME)
     bind(clockCall);
-    movImmediate(6, clockAddress);
+    contextAddress(6, clockAddress);
     syscall(228);
     emitBytes(0xc08548, 3);
     branch(0x85, done);
@@ -1099,14 +1229,14 @@ function netIoRuntime(start, invalid, done) {
     emitBytes(0xf08941, 3); // mov r8d, esi (optlen)
     movImmediate(6, 1); // SOL_SOCKET
     movImmediate(2, 25); // SO_BINDTODEVICE
-    emitBytes(0xba41, 2); emitBytes(control, 4);
+    contextAddress(10, control);
     socketCallSaved(54);
 
     bind(random);
     emitBytes(0xff8148, 3); emitBytes(page(), 4);
     branch(0x87, invalid);
     emitBytes(0xfe8948, 3); // mov rsi, rdi (count)
-    movImmediate(7, payload);
+    contextAddress(7, payload);
     emitBytes(0xd231, 2); // flags
     syscall(318); // getrandom
     emitByte(0xc3);
@@ -1133,7 +1263,7 @@ function tunIoRuntime(start, invalid, done, request) {
     branch(0x84, invalid);
     emitBytes(0x0fff8348, 4); // cmp rdi, IFNAMSIZ - 1
     branch(0x87, invalid);
-    movImmediate(0, request);
+    contextAddress(0, request);
     emitBytes(0x003804c6, 4); // mov byte [rax+rdi], 0
     storeU32(request + 16, 0x9001); // IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL
     let offset = 20;
@@ -1145,7 +1275,7 @@ function tunIoRuntime(start, invalid, done, request) {
     storeU32(path + 4, 0x74656e2f); // /net
     storeU32(path + 8, 0x6e75742f); // /tun
     storeU32(path + 12, 0);
-    movImmediate(7, path);
+    contextAddress(7, path);
     movImmediate(6, 0xa0802); // O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW
     emitBytes(0xd231, 2); // xor edx, edx
     bind(openRetry);
@@ -1156,7 +1286,7 @@ function tunIoRuntime(start, invalid, done, request) {
     emitBytes(0xc18949, 3); // mov r9, rax
     emitBytes(0xc78948, 3); // mov rdi, rax
     movImmediate(6, 0x400454ca); // TUNSETIFF
-    movImmediate(2, request);
+    contextAddress(2, request);
     syscall(16); // ioctl
     emitBytes(0xc08548, 3); // test rax, rax
     branch(0x88, failed);
@@ -1181,14 +1311,14 @@ function socketAddress(invalid, control) {
     emitBytes(0xfe8148, 3); emitBytes(128, 4);
     branch(0x87, invalid);
     emitBytes(0xf289, 2); // mov edx, esi
-    movImmediate(6, control);
+    contextAddress(6, control);
 }
 
 function payloadArgument(invalid, payload) {
     emitBytes(0xfe8148, 3); emitBytes(8 * page(), 4);
     branch(0x87, invalid);
     emitBytes(0xf28948, 3); // mov rdx, rsi
-    movImmediate(6, payload);
+    contextAddress(6, payload);
 }
 
 function socketCallSaved(number) {
@@ -1198,8 +1328,304 @@ function socketCallSaved(number) {
 }
 
 function storeU32(address, value) {
-    emitBytes(0x2504c7, 3); emitBytes(address, 4); // mov dword [address], value
+    contextOperand(0xc7, 0, address, false); // mov dword [r12 + address], imm32
     emitBytes(value, 4);
+}
+
+function raiseRuntime() {
+    const worker = label();
+    const main = label();
+    const next = label();
+    const transfer = label();
+    bind(raiseLabel()); // rax is the error. Return only for an uncaught error on main.
+    loadContext(10, activeHandler());
+    emitBytes(0xd2854d, 3); // test r10, r10
+    branch(0x84, worker);
+    emitBytes(0x104a8b4d, 4); // mov r9, [r10 + 16] (apply at handler entry)
+    loadContext(2, activeApply());
+    emitBytes(0xd13949, 3); // cmp r9, rdx
+    branch(0x84, transfer);
+    bind(next);
+    emitBytes(0x08728d48, 4); // lea rsi, [rdx + 8] (caller registers)
+    emitBytes(0x128b48, 3); // mov rdx, [rdx] (previous apply)
+    emitBytes(0xd13949, 3);
+    branch(0x85, next);
+    contextAddress(7, 8);
+    movImmediate(1, 63);
+    emitBytes(0xa548f3, 3); // rep movsq
+    bind(transfer);
+    saveContext(9, activeApply());
+    storeRegister(0);
+    emitBytes(0xd4894c, 3); // mov rsp, r10
+    emitByte(0x59); // pop rcx (catch target)
+    emitBytes(0x5d41, 2); // pop r13 (call depth)
+    emitBytes(0x08c48348, 4); // skip the saved apply pointer
+    emitByte(0x5a); // pop rdx (previous handler)
+    saveContext(2, activeHandler());
+    emitBytes(0xe1ff, 2); // jmp rcx
+    bind(worker);
+    loadContext(1, workerSlot());
+    emitBytes(0xc98548, 3);
+    branch(0x84, main);
+    movImmediate(2, 1); // mark the result as an exception, even for throw 0
+    jump(workerExitLabel());
+    bind(main);
+    emitByte(0xc3);
+}
+
+function taskLimit() { return 64; }
+function taskTable() { return dataBase() + 2048; }
+function taskCountAddress() { return dataBase() + 1792; }
+function nextTaskAddress() { return dataBase() + 1800; }
+function workerMappingSize() { return 15 * page() + 0x2801000; }
+
+function requireMainThread() {
+    loadContext(1, workerSlot());
+    emitBytes(0xc98548, 3); // test rcx, rcx
+    branch(0x85, mainOnlyLabel());
+}
+
+// Slots contain the unique handle, context pointer and kernel TID word.
+// Main owns the table. The kernel clears the TID when the worker exits.
+function spawnRuntime(allocationError) {
+    const search = label();
+    const available = label();
+    const rejected = label();
+    const mapError = label();
+    const cloneError = label();
+    const child = label();
+    const childAllocationError = label();
+    bind(spawnLabel()); // rax: worker entry address
+    requireMainThread();
+    emitBytes(0xb941, 2); emitBytes(taskTable(), 4); // mov r9d, first slot
+    bind(search);
+    emitBytes(0x00398349, 4); // cmp qword [r9], 0
+    branch(0x84, available);
+    emitBytes(0x18c18349, 4); // add r9, 24
+    emitBytes(0xf98149, 3); emitBytes(taskTable() + taskLimit() * 24, 4);
+    branch(0x82, search);
+    negativeResult(-11); // EAGAIN
+    jump(rejected);
+
+    bind(available);
+    emitByte(0x50); // push rax (entry)
+    emitBytes(0x5041, 2); // push r8 (output limit)
+    emitBytes(0x5141, 2); // push r9 (slot)
+    anonymousMapping(workerMappingSize());
+    emitBytes(0x5941, 2); // pop r9
+    emitBytes(0xc08548, 3);
+    branch(0x88, mapError);
+    emitBytes(0x08418949, 4); // mov [r9 + 8], rax
+    emitBytes(0xc28948, 3); // mov rdx, rax (worker context)
+    emitBytes(0x8a894c, 3); emitBytes(workerSlot(), 4); // mov [rdx + workerSlot], r9
+    loadContext(1, originalStack());
+    emitBytes(0x8a8948, 3); emitBytes(originalStack(), 4); // mov [rdx + originalStack], rcx
+    emitBytes(0x8a8d48, 3); emitBytes(16 * page(), 4); // lea rcx, [rdx + scratch + slack]
+    emitBytes(0x8a8948, 3); emitBytes(stackFloor(), 4);
+    emitBytes(0x087a8d48, 4); // lea rdi, [rdx + 8]
+    contextAddress(6, 8);
+    movImmediate(1, 8);
+    emitBytes(0xa548f3, 3); // rep movsq (copy the eight argument registers)
+    emitBytes(0xb28d48, 3); emitBytes(workerMappingSize() - 16, 4); // child rsp
+    emitBytes(0x168948, 3); // mov [rsi], rdx (context)
+    emitBytes(0x24448b48, 4); emitByte(8); // mov rax, [rsp + 8] (entry)
+    emitBytes(0x08468948, 4); // mov [rsi + 8], rax
+    emitBytes(0x10518d49, 4); // lea rdx, [r9 + 16] (parent TID)
+    emitBytes(0xd28949, 3); // mov r10, rdx (child clear-TID)
+    movImmediate(7, 0x350f00); // VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | PARENT_SETTID | CHILD_CLEARTID
+    syscall(56); // clone
+    emitBytes(0xc08548, 3);
+    branch(0x84, child);
+    branch(0x88, cloneError);
+    emitBytes(0x2504ff48, 4); emitBytes(taskCountAddress(), 4); // inc qword [live tasks]
+    emitBytes(0x2504ff48, 4); emitBytes(nextTaskAddress(), 4); // inc qword [next handle]
+    emitBytes(0x25048b48, 4); emitBytes(nextTaskAddress(), 4); // mov rax, [next handle]
+    emitBytes(0x018949, 3); // mov [r9], rax
+    emitBytes(0x5841, 2); // pop r8
+    emitBytes(0x08c48348, 4); // discard entry
+    emitByte(0xc3);
+
+    bind(cloneError);
+    emitBytes(0xc28949, 3); // mov r10, rax (save errno)
+    emitBytes(0x08798b49, 4); // mov rdi, [r9 + 8]
+    movImmediate(6, workerMappingSize());
+    syscall(11); // munmap
+    emitBytes(0xd0894c, 3); // mov rax, r10
+    bind(mapError);
+    emitBytes(0x5841, 2);
+    emitBytes(0x08c48348, 4);
+    bind(rejected);
+    call(raiseLabel());
+    jump(uncaughtLabel());
+
+    bind(child);
+    emitBytes(0x5c41, 2); // pop r12 (context)
+    emitBytes(0xf63145, 3); // xor r14d, r14d
+    emitBytes(0xff3145, 3); // xor r15d, r15d
+    emitByte(0x58); // pop rax (entry)
+    emitByte(0x50); // preserve across mmap
+    mappedOutputStart(childAllocationError);
+    emitByte(0x58);
+    emitBytes(0xbd41, 2); emitBytes(1, 4); // mov r13d, 1
+    emitBytes(0xd0ff, 2); // call rax
+    loadRegister(0, 0);
+    emitBytes(0xd231, 2); // xor edx, edx (success)
+    jump(workerExitLabel());
+    bind(childAllocationError);
+    emitBytes(0xc03145, 3); // xor r8d, r8d (no output mapping)
+    jump(allocationError);
+}
+
+function workerExitRuntime() {
+    const finish = label();
+    bind(workerExitLabel()); // rax: result or exception; rdx: exception flag
+    saveContext(0, workerResult());
+    saveContext(2, workerFailed());
+    saveContext(14, workerOutput());
+    emitBytes(0xf7294d, 3); // sub r15, r14 (byte count)
+    emitBytes(0xf0294d, 3); // sub r8, r14 (capacity)
+    saveContext(15, workerOutput() + 8);
+    saveContext(8, workerOutput() + 16);
+    loadContext(7, inputFd());
+    emitBytes(0x02ff83, 3); // cmp edi, 2
+    branch(0x86, finish);
+    syscall(3);
+    bind(finish);
+    emitBytes(0xff31, 2);
+    syscall(60); // kernel clears the TID and wakes join
+    emitBytes(0x0b0f, 2);
+}
+
+function joinRuntime(allocationError) {
+    const search = label();
+    const invalidHandle = label();
+    const rejected = label();
+    const wait = label();
+    const ready = label();
+    const copy = label();
+    const release = label();
+    const stack = label();
+    const done = label();
+    bind(joinLabel()); // rax: unique task handle
+    requireMainThread();
+    emitBytes(0xc08548, 3);
+    branch(0x84, invalidHandle);
+    emitBytes(0xb941, 2); emitBytes(taskTable(), 4);
+    bind(search);
+    emitBytes(0x013b49, 3); // cmp rax, [r9]
+    branch(0x84, wait);
+    emitBytes(0x18c18349, 4); // add r9, 24
+    emitBytes(0xf98149, 3); emitBytes(taskTable() + taskLimit() * 24, 4);
+    branch(0x82, search);
+    bind(invalidHandle);
+    negativeResult(-22); // EINVAL
+    bind(rejected);
+    call(raiseLabel());
+    jump(uncaughtLabel());
+
+    bind(wait);
+    emitBytes(0x10518b41, 4); // mov edx, [r9 + 16] (kernel TID)
+    emitBytes(0xd285, 2);
+    branch(0x84, ready);
+    emitBytes(0x10798d49, 4); // lea rdi, [r9 + 16]
+    emitBytes(0xf631, 2); // xor esi, esi (FUTEX_WAIT)
+    emitBytes(0xd23145, 3); // xor r10d, r10d (no timeout)
+    syscall(202);
+    retryInterrupted(wait);
+    emitBytes(0xf5f883, 3); // cmp eax, -EAGAIN (TID changed before wait)
+    branch(0x84, wait);
+    emitBytes(0xc08548, 3);
+    branch(0x84, wait);
+    jump(rejected);
+
+    bind(ready);
+    emitBytes(0x08518b49, 4); // mov rdx, [r9 + 8] (worker context)
+    emitBytes(0xba8348, 3); emitBytes(workerFailed(), 4); emitByte(0); // cmp qword [rdx + failure], 0
+    branch(0x85, release);
+    emitBytes(0x8a8b48, 3); emitBytes(workerOutput() + 8, 4); // mov rcx, length
+    emitBytes(0x0f3c8d49, 4); // lea rdi, [r15 + rcx] (new end)
+    emitBytes(0xc7394c, 3); // cmp rdi, r8
+    branch(0x86, copy);
+    emitBytes(0xc78148, 3); emitBytes(page() - 1, 4); // round up to a page
+    emitBytes(0xe78148, 3); emitBytes(0xffffffff + 1 - page(), 4);
+    syscall(12); // brk; a failed reserve leaves the task valid for retry
+    emitBytes(0xf83948, 3);
+    branch(0x85, allocationError);
+    emitBytes(0xc08949, 3); // mov r8, rax
+    emitBytes(0x8a8b48, 3); emitBytes(workerOutput() + 8, 4); // syscall clobbered rcx
+    bind(copy);
+    emitBytes(0xb28b48, 3); emitBytes(workerOutput(), 4); // mov rsi, buffer
+    emitBytes(0xff894c, 3); // mov rdi, r15
+    emitBytes(0xa4f3, 2); // rep movsb
+    emitBytes(0xff8949, 3); // mov r15, rdi
+
+    bind(release);
+    emitBytes(0xb2ff, 2); emitBytes(workerResult(), 4); // push qword [rdx + result]
+    emitBytes(0xb2ff, 2); emitBytes(workerFailed(), 4); // push qword [rdx + failure]
+    emitBytes(0xd28949, 3); // mov r10, rdx
+    emitBytes(0xb28b48, 3); emitBytes(workerOutput() + 16, 4); // mov rsi, capacity
+    emitBytes(0xf68548, 3);
+    branch(0x84, stack);
+    emitBytes(0xba8b48, 3); emitBytes(workerOutput(), 4); // mov rdi, buffer
+    syscall(11);
+    bind(stack);
+    emitBytes(0xd7894c, 3); // mov rdi, r10
+    movImmediate(6, workerMappingSize());
+    syscall(11);
+    emitBytes(0x01c749, 3); emitBytes(0, 4); // mov qword [r9], 0 (free slot)
+    emitBytes(0x250cff48, 4); emitBytes(taskCountAddress(), 4); // dec qword [live tasks]
+    emitByte(0x5a); // pop rdx (failure)
+    emitByte(0x58); // pop rax (result)
+    emitBytes(0xd28548, 3);
+    branch(0x84, done);
+    jump(rejected);
+    bind(done);
+    emitByte(0xc3);
+}
+
+function uncaughtRuntime(writeAll) {
+    const length = copyBytes(980000, "uncaught exception: ");
+    const message = label();
+    const unsigned = label();
+    const digit = label();
+    const ready = label();
+    bind(uncaughtLabel());
+    emitByte(0x50); // push rax (exception code)
+    emitBytes(0x358d48, 3); relative(message); // lea rsi, [rip + message]
+    movImmediate(7, 2);
+    movImmediate(2, length);
+    call(writeAll);
+    emitByte(0x58);
+    emitBytes(0x20ec8348, 4); // sub rsp, 32
+    emitBytes(0x24748d48, 4); emitByte(31); // lea rsi, [rsp + 31]
+    emitBytes(0x0a06c6, 3); // mov byte [rsi], newline
+    emitBytes(0xc93145, 3); // xor r9d, r9d (sign)
+    emitBytes(0xc08548, 3);
+    branch(0x89, unsigned);
+    emitBytes(0xc1ff41, 3); // inc r9d
+    emitBytes(0xd8f748, 3); // neg rax; magnitude is unsigned, including INT64_MIN
+    bind(unsigned);
+    movImmediate(1, 10);
+    bind(digit);
+    emitBytes(0xd231, 2); // xor edx, edx
+    emitBytes(0xf1f748, 3); // div rcx
+    emitBytes(0x30c280, 3); // add dl, '0'
+    emitBytes(0xceff48, 3); // dec rsi
+    emitBytes(0x1688, 2); // mov [rsi], dl
+    emitBytes(0xc08548, 3);
+    branch(0x85, digit);
+    emitBytes(0xc98545, 3);
+    branch(0x84, ready);
+    emitBytes(0xceff48, 3);
+    emitBytes(0x2d06c6, 3); // mov byte [rsi], '-'
+    bind(ready);
+    emitBytes(0x24548d48, 4); emitByte(32); // lea rdx, [rsp + 32]
+    emitBytes(0xf22948, 3); // sub rdx, rsi
+    movImmediate(7, 2);
+    call(writeAll);
+    exit(2);
+    bind(message);
+    emitMessageBytes(length);
 }
 
 function emitRuntime() {
@@ -1225,7 +1651,8 @@ function emitRuntime() {
     copyPathRuntime(copyPath, invalidByte, badPath);
     inputFileRuntime(copyPath, openFile, openError);
     bind(outputFileLabel());
-    movImmediate(7, outputPath());
+    requireMainThread();
+    contextAddress(7, 2 * page());
     jump(copyPath);
     bind(openFile);
     syscall(2);
@@ -1233,26 +1660,34 @@ function emitRuntime() {
     branch(0x84, openFile);
     emitByte(0xc3);
     fileIoRuntime();
+    raiseRuntime();
+    workerExitRuntime();
+    spawnRuntime(allocationError);
+    joinRuntime(allocationError);
+    uncaughtRuntime(writeAll);
 
     bind(report);
     movImmediate(7, 2); // stderr
     call(writeAll);
     exit(2);
-    runtimeMessage(failLabel(), report, copyBytes(980000, "program rejected its input (fail)\n"));
-    runtimeMessage(emptyStackLabel(), report, copyBytes(980000, "return with an empty call stack\n"));
-    runtimeMessage(deepStackLabel(), report, copyBytes(980000, "call stack overflow\n"));
-    runtimeMessage(addressErrorLabel(), report, copyBytes(980000, "memory address out of range\n"));
-    runtimeMessage(divisionErrorLabel(), report, copyBytes(980000, "division by zero or overflow\n"));
-    runtimeMessage(remainderErrorLabel(), report, copyBytes(980000, "remainder by zero or overflow\n"));
-    runtimeMessage(fallthroughLabel(), report, copyBytes(980000, "execution reached the end without halt\n"));
-    runtimeMessage(invalidByte, report, copyBytes(980000, "write expects a byte in 0..256\n"));
-    runtimeMessage(allocationError, report, copyBytes(980000, "cannot grow stdout buffer\n"));
-    runtimeMessage(inputError, report, copyBytes(980000, "cannot read stdin\n"));
-    runtimeMessage(outputError, report, copyBytes(980000, "cannot write stdout\n"));
-    runtimeMessage(badPath, report, copyBytes(980000, "empty file path or path too long\n"));
-    runtimeMessage(openError, report, copyBytes(980000, "cannot open file\n"));
+    runtimeMessage(failLabel(), report, copyBytes(980000, "program rejected its input (fail)\n"), -1001);
+    runtimeMessage(emptyStackLabel(), report, copyBytes(980000, "return with an empty call stack\n"), -1002);
+    runtimeMessage(deepStackLabel(), report, copyBytes(980000, "call stack overflow\n"), -1003);
+    runtimeMessage(addressErrorLabel(), report, copyBytes(980000, "memory address out of range\n"), -1004);
+    runtimeMessage(divisionErrorLabel(), report, copyBytes(980000, "division by zero or overflow\n"), -1005);
+    runtimeMessage(remainderErrorLabel(), report, copyBytes(980000, "remainder by zero or overflow\n"), -1006);
+    runtimeMessage(fallthroughLabel(), report, copyBytes(980000, "execution reached the end without halt\n"), -1007);
+    runtimeMessage(invalidByte, report, copyBytes(980000, "write expects a byte in 0..256\n"), -1008);
+    runtimeMessage(allocationError, report, copyBytes(980000, "cannot grow stdout buffer\n"), -1009);
+    runtimeMessage(inputError, report, copyBytes(980000, "cannot read stdin\n"), -1010);
+    runtimeMessage(outputError, report, copyBytes(980000, "cannot write stdout\n"), -1011);
+    runtimeMessage(badPath, report, copyBytes(980000, "empty file path or path too long\n"), -1012);
+    runtimeMessage(openError, report, copyBytes(980000, "cannot open file\n"), -1013);
+    runtimeMessage(mainOnlyLabel(), report, copyBytes(980000, "operation requires the main thread\n"), -1014);
+    runtimeMessage(liveTasksLabel(), report, copyBytes(980000, "main exited with unjoined tasks\n"), 0);
+    runtimeMessage(malformedTryLabel(), report, copyBytes(980000, "invalid Core control flow across a try block\n"), -1015);
     if (ffiMode()) {
-        runtimeMessage(ffiInitializationError, report, copyBytes(980000, "cannot initialize the FFI runtime\n"));
+        runtimeMessage(ffiInitializationError, report, copyBytes(980000, "cannot initialize the FFI runtime\n"), 0);
     }
 }
 

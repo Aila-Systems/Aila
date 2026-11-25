@@ -6,6 +6,7 @@ sh bootstrap/verify-native.sh "$seed"
 sh native/check-core.sh "$seed"
 sh native/check-files.sh "$seed"
 sh native/check-sockets.sh "$seed"
+sh native/check-concurrency.sh "$seed"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 

@@ -52,6 +52,23 @@ core run "$work/calls.ail" > "$work/actual"
 printf 'BBC' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+cat > "$work/concurrency.ail" <<'AILANG'
+lit 1 65
+spawn worker
+try handled
+join 1 0
+endtry
+fail
+rule handled
+write 0
+halt
+rule worker
+throw 1
+AILANG
+core run "$work/concurrency.ail" > "$work/actual"
+printf 'A' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 printf 'jmp absent\n' > "$work/bad.ail"
 check_failure 'line 1: unknown Core rule' compile "$work/bad.ail" "$work/bad.alc"
 [ ! -e "$work/bad.alc" ]
@@ -78,6 +95,8 @@ printf 'lit 0 256\nwrite 0\nhalt\n' > "$work/bad.ail"
 check_failure 'write expects a byte in 0..256' run "$work/bad.ail"
 printf 'ret\n' > "$work/bad.ail"
 check_failure 'return with an empty call stack' run "$work/bad.ail"
+printf 'endtry\nhalt\n' > "$work/bad.ail"
+check_failure 'invalid Core control flow across a try block' run "$work/bad.ail"
 printf 'rule recurse\napply recurse\nhalt\n' > "$work/bad.ail"
 check_failure 'call stack overflow' run "$work/bad.ail"
 printf 'lit 0 65\n' > "$work/bad.ail"
