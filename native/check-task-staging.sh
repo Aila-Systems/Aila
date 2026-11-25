@@ -108,10 +108,10 @@ appendBytes(use buffer, Bytes("buffer"));
 const file = openRead(Bytes("file"));
 const fd = fileDescriptorForTest(use file);
 const args = mixedArgsForTest(use buffer, use file, Bytes("value"));
-const staged = prepareTaskArguments(args, 57); // buffer, file, immutable record
+const staged = prepareTaskArguments(args, 209); // buffer, file, immutable record
 const task = spawn consume(recordGet(staged, 0), recordGet(staged, 1), recordGet(staged, 2));
 atomicAdd(0, 1);
-commitTaskArguments(task, args, 57);
+commitTaskArguments(task, args, 209);
 try { signalStagedTask(task, 2); fail(); } catch (error) { if (error !== -22) { throw error; } }
 if (awaitTaskResult(task) !== 1) { fail(); }
 try { join(task); fail(); } catch (error) { if (error !== 77) { throw error; } }

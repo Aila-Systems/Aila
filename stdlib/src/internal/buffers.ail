@@ -4,16 +4,22 @@ import { firstValueCell, readCell, storeCell, valueAllocate, recordNew, recordGe
     copyTaskValue } from "./records.ail";
 
 // The slot stores the free link, generation, payload size or descriptor,
-// capacity, length, kind, owner frame, scope, and owner list links.
+// capacity, length (or socket protocol), kind, owner frame, scope and links.
 function bufferData(slot) { return slot + 10; }
 function bufferKind() { return 1; }
 function fileKind() { return 2; }
+function socketKind() { return 4; }
+function descriptorKind(kind) { return kind === fileKind() || kind === socketKind(); }
+function resourceFreeList(kind) {
+    if (kind === bufferKind()) { return 5; }
+    return 6; // files and sockets have the same slot layout
+}
 function bufferTokenBase() { return 4294967295 + 1; }
 function maximumGeneration() { return 2147483647; }
 function boundsError() { throw -2101; }
 
 function allocateResource(kind, capacity) {
-    let previous = 4 + kind;
+    let previous = resourceFreeList(kind);
     let slot = readCell(previous);
     while (slot > 0 && kind === bufferKind() && readCell(slot + 2) < capacity) {
         previous = slot;
@@ -26,11 +32,11 @@ function allocateResource(kind, capacity) {
     } else {
         slot = valueAllocate(10 + capacity * 2, 4294967295);
         storeCell(slot + 2, capacity);
-        storeCell(slot + 5, kind);
     }
     storeCell(slot + 1, generation);
     storeCell(slot + 3, capacity);
     storeCell(slot + 4, 0);
+    storeCell(slot + 5, kind);
     return generation * bufferTokenBase() + slot;
 }
 
@@ -78,7 +84,7 @@ function retireResource(slot, kind) {
     const generation = readCell(slot + 1);
     storeCell(slot + 1, 0 - generation);
     if (generation < maximumGeneration()) {
-        const head = 4 + kind;
+        const head = resourceFreeList(kind);
         storeCell(slot, readCell(head));
         storeCell(head, slot);
     }
@@ -86,7 +92,7 @@ function retireResource(slot, kind) {
 
 function releaseResource(slot, kind) {
     retireResource(slot, kind);
-    if (kind === fileKind()) { return linuxIo(7, readCell(slot + 2), 0, 0); }
+    if (descriptorKind(kind)) { return linuxIo(7, readCell(slot + 2), 0, 0); }
     return 0;
 }
 
@@ -99,7 +105,7 @@ function stageTaskResource(token, kind) {
     const staged = allocateStagedCells(10 + capacity * 2, 4294967295);
     storeStagedCell(staged + 1, 1); // first generation in the new heap
     let payload = capacity;
-    if (kind === fileKind()) { payload = readCell(slot + 2); }
+    if (descriptorKind(kind)) { payload = readCell(slot + 2); }
     storeStagedCell(staged + 2, payload);
     storeStagedCell(staged + 3, capacity);
     storeStagedCell(staged + 4, length);
@@ -111,7 +117,7 @@ function stageTaskResource(token, kind) {
     if (previous) { storeStagedCell(previous + 8, staged); }
     storeStagedCell(7, staged);
     let index = 0;
-    while (index < length) {
+    while (kind === bufferKind() && index < length) {
         const value = readCell(bufferData(slot) + 2 * index + 1);
         storeStagedCell(bufferData(staged) + 2 * index + 1, value);
         index = index + 1;
@@ -119,26 +125,27 @@ function stageTaskResource(token, kind) {
     return bufferTokenBase() + staged;
 }
 
-// Each argument has a two-bit kind: number, buffer, file, or immutable value.
+// Three bits per argument encode a number, buffer, file, immutable value or socket.
 function requireTaskArguments(args, kinds) {
     const count = readCell(args);
     if (count < 0 || count > 8 || kinds < 0) { throw -22; }
     const encoding = kinds;
     let index = 0;
     while (index < count) {
-        const kind = kinds % 4;
-        if (kind === bufferKind() || kind === fileKind()) {
+        const kind = kinds % 8;
+        if (kind > socketKind()) { throw -22; }
+        if (kind === bufferKind() || descriptorKind(kind)) {
             const token = recordGet(args, index);
             liveResource(token, kind);
             let previous = 0;
             let priorKinds = encoding;
             while (previous < index) {
-                if (priorKinds % 4 === kind && recordGet(args, previous) === token) { throw -2102; }
+                if (priorKinds % 8 === kind && recordGet(args, previous) === token) { throw -2102; }
                 previous = previous + 1;
-                priorKinds = priorKinds / 4;
+                priorKinds = priorKinds / 8;
             }
         }
-        kinds = kinds / 4;
+        kinds = kinds / 8;
         index = index + 1;
     }
     if (kinds !== 0) { throw -22; }
@@ -153,12 +160,12 @@ export function prepareTaskArguments(args, kinds) {
         allocateStagedCells(1, 0); // install the gate even with only scalar arguments
         let index = 0;
         while (index < count) {
-            const kind = kinds % 4;
+            const kind = kinds % 8;
             let value = recordGet(args, index);
             if (kind === 3) { value = stageTaskValue(value); }
             else if (kind !== 0) { value = stageTaskResource(value, kind); }
             recordInitialize(staged, index, value, false);
-            kinds = kinds / 4;
+            kinds = kinds / 8;
             index = index + 1;
         }
     } catch (error) { discardTaskStaging(); throw error; }
@@ -170,11 +177,11 @@ export function commitTaskArguments(task, args, kinds) {
     const count = requireTaskArguments(args, kinds);
     let index = 0;
     while (index < count) {
-        const kind = kinds % 4;
-        if (kind === bufferKind() || kind === fileKind()) {
+        const kind = kinds % 8;
+        if (kind === bufferKind() || descriptorKind(kind)) {
             retireResource(liveResource(recordGet(args, index), kind), kind);
         }
-        kinds = kinds / 4;
+        kinds = kinds / 8;
         index = index + 1;
     }
     signalStagedTask(task, 2);
@@ -193,14 +200,14 @@ function copyTaskResource(task, kind) {
     const source = returnedResourceSlot(task, kind);
     const capacity = returnedCell(task, source + 3);
     const length = returnedCell(task, source + 4);
-    if (capacity < 0 || length < 0 || length > capacity
+    if (capacity < 0 || length < 0 || (kind === bufferKind() && length > capacity)
         || capacity > (returnedCell(task, 0) - bufferData(source)) / 2) { throw -2102; }
     const token = allocateResource(kind, capacity);
     const local = liveResource(token, kind);
-    if (kind === fileKind()) { storeCell(local + 2, returnedCell(task, source + 2)); }
+    if (descriptorKind(kind)) { storeCell(local + 2, returnedCell(task, source + 2)); }
     storeCell(local + 4, length);
     let index = 0;
-    while (index < length) {
+    while (kind === bufferKind() && index < length) {
         const offset = 2 * index + 1;
         storeCell(bufferData(local) + offset, returnedCell(task, bufferData(source) + offset));
         index = index + 1;
@@ -228,7 +235,7 @@ function taskCleanupDiagnostic(code) {
 export function discardCheckedTask(task, kind) {
     if (task === 0) { return; }
     try {
-        if (awaitTaskResult(task) === 0 && kind === fileKind()) {
+        if (awaitTaskResult(task) === 0 && descriptorKind(kind)) {
             const slot = returnedResourceSlot(task, kind);
             const status = linuxIo(7, returnedCell(task, slot + 2), 0, 0);
             if (status < 0) { taskCleanupDiagnostic(status); }
@@ -266,7 +273,10 @@ export function dropResources(frame, scope, unwinding) {
         const innerFrame = owner !== 0 && (frame === 0 || owner < frame);
         if ((sameFrame && readCell(slot + 7) >= scope) || (unwinding && innerFrame)) {
             if (releaseResource(slot, readCell(slot + 5)) < 0) {
-                try { writeError("error closing an owned file during cleanup\n"); }
+                try {
+                    if (readCell(slot + 5) === socketKind()) { writeError("error closing an owned socket during cleanup\n"); }
+                    else { writeError("error closing an owned file during cleanup\n"); }
+                }
                 catch (ignored) {}
             }
         }
@@ -284,6 +294,50 @@ function openOwned(path, operation) {
     }
     storeCell(slot + 2, fd);
     return token;
+}
+
+export function createSocketResource(operation, input) {
+    let protocol = input;
+    let payload = input;
+    if (operation === 25) {
+        payload = socketDescriptor(input, 0, 1);
+        protocol = readCell(liveResource(input, socketKind()) + 4);
+    }
+    const token = allocateResource(socketKind(), 0);
+    const slot = liveResource(token, socketKind());
+    const fd = linuxIo(operation, payload, 0, 0);
+    if (fd < 0) { retireResource(slot, socketKind()); throw fd; }
+    storeCell(slot + 2, fd);
+    storeCell(slot + 4, protocol);
+    return token;
+}
+
+export function socketDescriptor(token, family, transport) {
+    const slot = liveResource(token, socketKind());
+    const protocol = readCell(slot + 4);
+    if ((family === 1 && protocol !== 1) || (family === 2 && protocol === 1)) { throw -97; }
+    if ((transport === 1 && protocol === 3) || (transport === 2 && protocol !== 3)) { throw -93; }
+    return readCell(slot + 2);
+}
+
+export function closeSocketResource(token) { return releaseResource(liveResource(token, socketKind()), socketKind()); }
+export function socketPayloadLimit() { return 32768; }
+
+export function receiveSocketBytes(fd, token, count, datagram) {
+    const slot = liveBuffer(token);
+    const length = readCell(slot + 4);
+    if (count < 0 || count > readCell(slot + 3) - length) { boundsError(); }
+    if (!datagram && count === 0) { return 0; }
+    let block = count;
+    if (block > socketPayloadLimit()) { block = socketPayloadLimit(); }
+    const actual = linuxIo(28, fd, block, datagram);
+    if (actual < 0) { throw actual; }
+    let copied = actual;
+    if (copied > block) { copied = block; }
+    const status = valueIo(81, 0, bufferData(slot) + length * 2, copied);
+    if (status < 0) { throw status; }
+    storeCell(slot + 4, length + copied);
+    return actual;
 }
 
 function readOwned(file, buffer, count) {
