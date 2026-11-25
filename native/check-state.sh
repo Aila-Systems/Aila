@@ -2,13 +2,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 compiler=$(realpath "${1:-target/native/ailangc}")
-builder=${AILANGBUILD:-$(dirname -- "$compiler")/ailang-build}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-if [ ! -x "$builder" ]; then
-    builder=$work/ailang-build
-    "$compiler" --package --manifest-path tools/build/ailang.toml -o "$builder"
-fi
 
 "$compiler" tests/native/state-permissions.ail -o "$work/permissions"
 [ "$("$work/permissions")" = 'state permissions ok' ]
@@ -24,7 +19,7 @@ variant() {
 package() {
     action=$1
     shift
-    AILANGC="$compiler" AILANGBUILD="$builder" sh native/ailang "$action" \
+    AILANGC="$compiler" sh native/ailang "$action" \
         --manifest-path examples/state-transport/ailang.toml --target-dir "$work/transport-build" "$@"
 }
 package run -- --emit > "$work/packets.ailtr"

@@ -6,8 +6,8 @@ compiler=$(realpath "${1:-target/native/ailangc}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export AILANGC="$compiler"
-export AILANGBUILD="$work/ailang-build"
-"$compiler" --package --manifest-path tools/build/ailang.toml -o "$AILANGBUILD"
+native/ailang build --manifest-path tools/build/ailang.toml --target-dir "$work/builder"
+export AILANGBUILD="$work/builder/debug/ailang-build"
 "$compiler" tests/native/process.ail -o "$work/process-test"
 "$work/process-test" "$work/process-output" 2> "$work/process-error" || { cat "$work/process-error" >&2; exit 1; }
 "$work/process-test" "$work/process-output-closed" 0<&- 1>&- 2> "$work/process-error" || { cat "$work/process-error" >&2; exit 1; }
@@ -75,7 +75,7 @@ printf 'arguments ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 cp "$compiler" "$work/ailangc"
 bwrap --unshare-all --die-with-parent --clearenv --bind "$work" / --chdir /sample/src \
-    /ailang-build /ailangc run -- 'hello world' '' > "$work/actual"
+    /builder/debug/ailang-build /ailangc run -- 'hello world' '' > "$work/actual"
 cmp "$work/expected" "$work/actual"
 cli "$work/sample" run --release -- 'hello world' '' > "$work/actual"
 cmp "$work/expected" "$work/actual"

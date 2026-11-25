@@ -41,8 +41,7 @@ sh bootstrap/install-native.sh "$work/ailangc" "$work/missing-seed" > "$work/ins
 [ "$status" = 1 ]
 cmp "$seed" "$work/ailangc"
 
-"$seed" tools/rule-text/tests/lexer.ail -o "$work/lexer" --manifest-path tools/rule-text/ailang.toml
-(cd tools/rule-text && "$work/lexer")
+run_native test --manifest-path tools/rule-text/ailang.toml --target-dir "$work/lexer-build"
 
 cat > "$work/language.ail" <<'AILANG'
 function fib(n) {

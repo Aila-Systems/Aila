@@ -5,13 +5,7 @@ policy=examples/monitor/policy.ail
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 project=$PWD
-compiler=${AILANGC:-$project/target/native/ailangc}
-builder=${AILANGBUILD:-$(dirname -- "$compiler")/ailang-build}
-if [ ! -x "$builder" ]; then
-    "$compiler" --package --manifest-path tools/build/ailang.toml -o "$work/ailang-build"
-    builder=$work/ailang-build
-fi
-AILANGC="$compiler" AILANGBUILD="$builder" unshare --user --map-root-user --net sh -c '
+unshare --user --map-root-user --net sh -c '
     set -eu
     ip link set lo up
     exec "$@"
@@ -71,7 +65,7 @@ catch (error) {
 }
 if (!rejected || bufferBytes(use state, 0, bufferLength(use state)) !== committed) { fail(); }
 AILANG
-AILANGC="$compiler" AILANGBUILD="$builder" native/ailang test --manifest-path "$rollback/ailang.toml" \
+native/ailang test --manifest-path "$rollback/ailang.toml" \
     > "$work/rollback.out" 2> "$work/rollback.err"
 grep -Fxq 'PASS rollback.ail' "$work/rollback.err"
 grep -Fxq 'Property no_duplicate_open violated by open_incident on candidate at event 4 (fail, before Down, after Down, IncidentOpened)' "$work/rollback.err"

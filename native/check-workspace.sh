@@ -6,8 +6,8 @@ compiler=$(realpath "${1:-target/native/ailangc}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export AILANGC="$compiler"
-export AILANGBUILD="$work/ailang-build"
-"$compiler" --package --manifest-path tools/build/ailang.toml -o "$AILANGBUILD"
+native/ailang build --manifest-path tools/build/ailang.toml --target-dir "$work/builder"
+export AILANGBUILD="$work/builder/debug/ailang-build"
 
 workspace=$work'/work with "quotes"'
 mkdir -p "$workspace/apps/client/src" "$workspace/apps/client/tests" \

@@ -42,17 +42,19 @@ isolated /stage1 --package --manifest-path /compiler/ailang.toml -o /stage2
 isolated /stage2 --package --manifest-path /compiler/ailang.toml -o /stage3
 cmp "$root/stage2" "$root/stage3"
 if [ "$installed" = 1 ]; then cmp "$root/stage3" "$root/seed"; fi
-isolated /stage3 --package --manifest-path /tools/build/ailang.toml -o /ailang-build
-check_image "$root/ailang-build"
+isolated /stage3 /tools/build/src/main.ail -o /bootstrap-build
+isolated /bootstrap-build /stage3 build --manifest-path /tools/build/ailang.toml
+builder=/tools/build/target/debug/ailang-build
+check_image "$root$builder"
 printf '%s\n' '[package]' 'name = "probe"' 'version = "0.1.0"' > "$root/toolchain-probe/ailang.toml"
 cp examples/script/hello.ail "$root/toolchain-probe/src/main.ail"
 printf '%s\n' 'write("native test ok\n");' > "$root/toolchain-probe/tests/case.ail"
-isolated /ailang-build /stage3 build --manifest-path /toolchain-probe/ailang.toml 2> "$root/builder.log"
+isolated "$builder" /stage3 build --manifest-path /toolchain-probe/ailang.toml 2> "$root/builder.log"
 check_image "$root/toolchain-probe/target/debug/probe"
 isolated /toolchain-probe/target/debug/probe > "$root/built.actual"
 printf 'Привет, AILang!\n' > "$root/built.expected"
 cmp "$root/built.expected" "$root/built.actual"
-isolated /ailang-build /stage3 test --manifest-path /toolchain-probe/ailang.toml \
+isolated "$builder" /stage3 test --manifest-path /toolchain-probe/ailang.toml \
     > "$root/builder.test" 2>> "$root/builder.log"
 grep -Fxq 'native test ok' "$root/builder.test"
 grep -Fxq 'PASS case.ail' "$root/builder.log"
@@ -74,8 +76,8 @@ for package in tools/packet examples/packet; do
 done
 cp examples/packet/position.ail examples/packet/position-regression.ail \
     examples/packet/late-packet.trace "$root/examples/packet/"
-isolated /ailang-build /stage3 build --manifest-path /tools/packet/ailang.toml
-isolated /ailang-build /stage3 build --manifest-path /examples/packet/ailang.toml
+isolated "$builder" /stage3 build --manifest-path /tools/packet/ailang.toml
+isolated "$builder" /stage3 build --manifest-path /examples/packet/ailang.toml
 packet=/examples/packet
 replay=$packet/target/debug/packet-replay
 isolated "$replay" "$packet/late-packet.trace" "$packet/position.ail" "$packet/position-regression.ail" \

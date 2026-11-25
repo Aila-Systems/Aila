@@ -73,6 +73,7 @@ cmp "$first/program" "$first/explicit"
 isolated "$first" /app/src /ailangc --check --package > "$work/actual"
 [ ! -s "$work/actual" ]
 isolated "$first" /left/src /ailangc --check --package
+cp -R stdlib "$first/stdlib"
 AILANGC="$first/ailangc" native/ailang check --manifest-path "$first/app/ailang.toml"
 cp -a "$first" "$work/second"
 isolated "$work/second" / /ailangc --manifest-path /app/ailang.toml -o /rebuilt

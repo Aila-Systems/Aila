@@ -14,7 +14,7 @@ isolated() {
 }
 isolated /ailangc /files.ail -o /files
 
-"$work/ailangc" --package --manifest-path tools/build/ailang.toml -o "$work/ailang-build"
+AILANGC="$seed" native/ailang build --manifest-path tools/build/ailang.toml --target-dir "$work/builder"
 mkdir -p "$work/application/src"
 printf '%s\n' '[package]' 'name = "files-sdk"' 'version = "0.1.0"' > "$work/application/ailang.toml"
 cat > "$work/application/src/main.ail" <<'AILANG'
@@ -23,12 +23,12 @@ copyBytes(3000, "/absent\0");
 if (fileOpen(3000) !== -2) { fail(); }
 write("std works\n");
 AILANG
-isolated /ailang-build /ailangc build --manifest-path /application/ailang.toml
+isolated /builder/debug/ailang-build /ailangc build --manifest-path /application/ailang.toml
 isolated /application/target/debug/files-sdk > "$work/result"
 printf 'std works\n' > "$work/expected"
 cmp "$work/result" "$work/expected"
 printf '%s\n' '// SDK implementation changed' >> "$work/stdlib/src/fs.ail"
-isolated /ailang-build /ailangc build --manifest-path /application/ailang.toml 2> "$work/rebuild"
+isolated /builder/debug/ailang-build /ailangc build --manifest-path /application/ailang.toml 2> "$work/rebuild"
 grep -Fxq 'rebuild: /stdlib/src/fs.ail' "$work/rebuild"
 isolated /application/target/debug/files-sdk > "$work/result"
 cmp "$work/result" "$work/expected"

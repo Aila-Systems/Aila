@@ -20,16 +20,21 @@ fi
 candidate=$work/stage3/ailangc
 cp -R stdlib "$work/install-sdk"
 "$candidate" examples/script/hello.ail -o "$work/hello"
-"$candidate" --package --manifest-path tools/build/ailang.toml -o "$work/ailang-build"
+"$candidate" tools/build/src/main.ail -o "$work/bootstrap-build"
+AILANGC="$candidate" AILANGBUILD="$work/bootstrap-build" native/ailang build \
+    --manifest-path tools/build/ailang.toml --target-dir "$work/builder"
+builder=$work/builder/debug/ailang-build
 "$work/hello" > "$work/hello.actual"
 printf 'Привет, AILang!\n' > "$work/hello.expected"
 cmp "$work/hello.expected" "$work/hello.actual"
-readelf -lW "$candidate" > "$work/headers"
-readelf -dW "$candidate" > "$work/dynamic"
-if grep -q INTERP "$work/headers" || grep -q NEEDED "$work/dynamic"; then
-    printf '%s\n' 'Candidate requires a dynamic interpreter or library.' >&2
-    exit 1
-fi
+for image in "$candidate" "$builder"; do
+    readelf -lW "$image" > "$work/headers"
+    readelf -dW "$image" > "$work/dynamic"
+    if grep -q INTERP "$work/headers" || grep -q NEEDED "$work/dynamic"; then
+        printf '%s requires a dynamic interpreter or library.\n' "$image" >&2
+        exit 1
+    fi
+done
 
 sdk_sum=$(cd "$work/install-sdk" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
 sdk_name=.stdlib-${sdk_sum%% *}
@@ -40,5 +45,5 @@ ln -s "$sdk_name" "$work/stdlib-link"
 mv -fT -- "$work/stdlib-link" "$directory/stdlib"
 
 mv -fT -- "$candidate" "$destination"
-mv -fT -- "$work/ailang-build" "$directory/ailang-build"
+mv -fT -- "$builder" "$directory/ailang-build"
 sha256sum "$destination"
