@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-out=${1:-target/native-bootstrap}
+seed=${1:-target/native/ailangc}
+if [ "$#" -eq 0 ] && [ ! -x "$seed" ]; then seed=target/native-bootstrap/stage3/ailangc; fi
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 
-cp "$out/stage3/ailangc" "$root/seed"
-cp "$out/compiler.ail" "$root/compiler.ail"
+cp "$seed" "$root/seed"
+cat bootstrap/lexer.ail bootstrap/frontend.ail bootstrap/aot.ail bootstrap/ailangc.ail > "$root/compiler.ail"
 cp examples/script/hello.ail examples/script/echo.ail "$root/"
 printf 'AILang\000\377\n' > "$root/input"
 
@@ -38,5 +39,22 @@ cmp "$root/result" "$root/expected"
 isolated /echo < "$root/input" > "$root/result"
 cmp "$root/result" "$root/input"
 check_image "$root/stage3"
+
+cp examples/position.ail examples/position-regression.ail examples/late-packet.trace "$root/"
+cat bootstrap/lexer.ail native/packet-text.ail > "$root/packet-common.ail"
+cat "$root/packet-common.ail" native/packet-compile.ail > "$root/packet-compile.ail"
+isolated /stage3 /packet-compile.ail -o /packet-compile
+isolated /packet-compile /position.ail /position-regression.ail > "$root/predicates.ail"
+cat "$root/packet-common.ail" "$root/predicates.ail" native/packet-replay.ail > "$root/packet-replay.ail"
+isolated /stage3 /packet-replay.ail -o /packet-replay
+isolated /packet-replay /late-packet.trace /position.ail /position-regression.ail > "$root/packet.actual"
+IFS= read -r status < "$root/packet.actual"
+[ "$status" = 1 ]
+grep -Fxq 'First behavioral difference at event 2: 11:55 12:02 P2' "$root/packet.actual"
+grep -Fxq 'candidate: position_stays_fresh VIOLATED at event 2 (after.measured_at >= before.measured_at)' "$root/packet.actual"
+grep -Fxq '  12:00 12:01 P1' "$root/packet.actual"
+grep -Fxq '  11:55 12:02 P2' "$root/packet.actual"
+check_image "$root/packet-compile"
+check_image "$root/packet-replay"
 sha256sum "$root/stage2" "$root/stage3"
-printf '%s\n' 'Native self-hosting verified in a container with only AILang binaries and test data.'
+printf '%s\n' 'Native self-hosting and Packet replay verified in a container with only AILang binaries and test data.'

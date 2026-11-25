@@ -11,11 +11,11 @@ greet();
 ```
 
 ```bash
-cargo run --locked -- run examples/script/hello.ail
-printf 'AILang\n' | cargo run --locked -- run examples/script/echo.ail --input -
+native/ailang run examples/script/hello.ail
+printf 'AILang\n' | native/ailang run examples/script/echo.ail --input -
 ```
 
-Аргумент `--input` принимает файл или `-` для stdin. Без него вход пуст. `ailang compile <script.ail> <program.alc>` сохраняет байткод, который можно запустить через `ailang core exec <program.alc> [input-file|-]`.
+Аргумент `--input` принимает файл или `-` для stdin. Без него вход пуст. `native/ailang compile <script.ail> <program>` сохраняет исполняемый ELF. Команды используют установленный нативный `ailangc`. [Установка](BOOTSTRAP.md#установка-и-пересборка)
 
 ## Выражения и управление
 
@@ -29,4 +29,4 @@ printf 'AILang\n' | cargo run --locked -- run examples/script/echo.ail --input -
 - `argument(index, address)` копирует аргумент процесса в память с завершающим нулём и возвращает длину. При отсутствии аргумента возвращает `-1`. Индекс `0` относится к имени запуска.
 - `inputFrom(address)` открывает файл для последующих `read()`. `outputTo(address)` назначает файл для накопленного вывода. Запись начинается только при нормальном завершении программы. Пути задаются байтами в ячейках памяти с завершающим нулём.
 
-Скрипты и исходники Core используют один JIT. Вход `ailang run <program.ail> <trace>` по-прежнему запускает правила `Packet` с трассой. [Архитектура AILang](ARCHITECTURE.md)
+Команда `native/ailang run <program.ail> <trace>` компилирует правила `Packet` и запускает обработку трассы. [Архитектура AILang](ARCHITECTURE.md)
