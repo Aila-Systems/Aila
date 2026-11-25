@@ -8,8 +8,9 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
-from vpn_probe import client_namespace, command, service
+from http_probe import command, serve_probe
 
 
 DEVICE = "ailt0"
@@ -34,6 +35,22 @@ def tunnel_peer(binary, enter, local, port, peer, peer_port):
             assert diagnostic == b"tunnel ready\n", diagnostic
             yield
             assert process.poll() is None, process.stderr.read()
+        finally:
+            process.terminate()
+            process.wait(4)
+
+
+@contextlib.contextmanager
+def client_namespace():
+    with subprocess.Popen(["unshare", "--net", "sleep", "infinity"]) as process:
+        try:
+            child = Path(f"/proc/{process.pid}/ns/net")
+            parent = Path("/proc/self/ns/net").readlink()
+            deadline = time.monotonic() + 3
+            while child.readlink() == parent:
+                assert time.monotonic() < deadline, "cannot enter client network namespace"
+                time.sleep(0.01)
+            yield process.pid
         finally:
             process.terminate()
             process.wait(4)
@@ -126,7 +143,7 @@ def check_traffic(work, binary):
             command(*client, "ping", "-n", "-c", "1", "-W", "2", "-M", "do", "-s", "1372", TUN_A)
             command("ping", "-n", "-c", "1", "-W", "2", TUN_B)
             (work / "config").write_text("ready\n")
-            with service(work, TUN_A, DEVICE) as port:
+            with serve_probe(work, TUN_A, DEVICE) as port:
                 request = [
                     *client, "curl", "--noproxy", "*", "--silent", "--fail", "--max-time", "3",
                     f"http://{TUN_A}:{port}/status",
