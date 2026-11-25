@@ -146,4 +146,63 @@ cp "$work/manifest" "$manifest"
 cp "$pkg/native/libupper.so" "$work/liboutside.so"
 sed -i 's@native/libupper.so@../liboutside.so@' "$manifest"
 reject "FFI library must be a regular file inside the package '../liboutside.so'"
+
+source_pkg=$work/source-package
+mkdir -p "$source_pkg/src" "$source_pkg/native"
+cat > "$source_pkg/ailang.toml" <<'TOML'
+[package]
+name = "source-adapter"
+version = "0.1.0"
+mode = "safe"
+trusted-adapters = ["std/ffi-bytes"]
+[ffi]
+bridge = "toolchain"
+[ffi.adapters]
+compiled = { library = "libcompiled.so", source = "native/compiled.cpp" }
+TOML
+cat > "$source_pkg/native/compiled.cpp" <<'CXX'
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include "result.hpp"
+
+extern "C" std::int64_t ailang_bytes_v1(const std::uint8_t *, std::size_t,
+                                        std::uint8_t *out, std::size_t capacity)
+{
+    if (capacity == 0) return -ENOSPC;
+    out[0] = RESULT;
+    return 1;
+}
+CXX
+cat > "$source_pkg/src/main.ail" <<'AILANG'
+import { bufferByteAt } from "std/bytes";
+import { callBytes } from "std/ffi-bytes";
+const output = Buffer.bytes(1);
+if (callBytes(Bytes("compiled"), Bytes(""), 0, 0, use output, 1) !== 1) { fail(); }
+write(bufferByteAt(use output, 0));
+AILANG
+source_build() {
+    AILANGC="$compiler" "$project/native/ailang" build --manifest-path "$source_pkg/ailang.toml"
+}
+printf '%s\n' '#define RESULT 65' > "$source_pkg/native/result.hpp"
+source_build 2> "$work/source-build"
+grep -Fxq 'Trusted native adapter: compiled native/compiled.cpp -> libcompiled.so' "$work/source-build"
+artifact=$source_pkg/target/debug/source-adapter
+[ "$("$artifact")" = A ]
+original=$(readlink -- "$artifact")
+source_build 2> "$work/source-build"
+[ "$(readlink -- "$artifact")" = "$original" ]
+printf '%s\n' '#define RESULT 66' > "$source_pkg/native/result.hpp"
+source_build 2> "$work/source-build"
+[ "$("$artifact")" = B ]
+updated=$(readlink -- "$artifact")
+[ "$updated" != "$original" ]
+printf '%s\n' '#error rejected header' > "$source_pkg/native/result.hpp"
+status=0
+source_build 2> "$work/source-build" || status=$?
+[ "$status" = 2 ]
+grep -Fq 'build FFI adapter failed:' "$work/source-build"
+[ "$(readlink -- "$artifact")" = "$updated" ]
+[ "$("$artifact")" = B ]
+
 printf '%s\n' 'Typed C and C++ byte adapters, declared bindings and pre-call bounds verified.'

@@ -4,8 +4,15 @@ cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/gtk"
-cp -R examples/gtk/ailang.toml examples/gtk/src "$work/gtk/"
+cp -R examples/gtk/ailang.toml examples/gtk/src examples/gtk/native examples/gtk/tests "$work/gtk/"
 native/ailang build --manifest-path "$work/gtk/ailang.toml"
+native/ailang test --manifest-path "$work/gtk/ailang.toml"
+status=0
+env -u DISPLAY -u WAYLAND_DISPLAY GDK_BACKEND=x11 "$work/gtk/target/debug/window" \
+    > "$work/no-display.out" 2> "$work/no-display.err" || status=$?
+[ "$status" = 2 ]
+[ ! -s "$work/no-display.out" ]
+grep -Fxq 'GTK could not open a display' "$work/no-display.err"
 timeout 15s xvfb-run -a sh -c '
     set -eu
     GDK_BACKEND=x11 "$1/gtk/target/debug/window" > "$1/output" 2> "$1/error" &
