@@ -122,17 +122,29 @@ core link "$work/growing.alc" "$work/growing"
 cmp "$work/expected" "$work/actual"
 
 awk 'BEGIN {
-    for (i = 0; i < 26000; i++) print "consume(1);";
-    print "function consume(value) { return value; }";
+    for (i = 0; i < 26000; i++) print "f(1);";
+    print "function f(value) { return value; }";
     print "write(65);";
 }' > "$work/script.ail"
 "$seed" "$work/script.ail" -o "$work/script"
 "$work/script" > "$work/actual"
 cmp "$work/expected" "$work/actual"
 
-status=0
-(ulimit -v 50000; "$seed" "$work/script.ail" -o "$work/limited") 2> "$work/error" || status=$?
-[ "$status" = 2 ]
-[ ! -e "$work/limited" ]
-grep -Fxq 'cannot grow the compiler work area' "$work/error"
+reject_allocation() {
+    status=0
+    (ulimit -v 50000; "$seed" "$1" -o "$work/limited") 2> "$work/error" || status=$?
+    [ "$status" = 2 ]
+    [ ! -e "$work/limited" ]
+    grep -Fxq "$2" "$work/error"
+}
+
+# Short names make the repeated calls exercise the compiler tables. A single
+# long literal fills the text arena without producing many syntax nodes.
+reject_allocation "$work/script.ail" 'cannot grow the compiler work area'
+{
+    printf 'write("'
+    head -c 6291456 /dev/zero | tr '\000' x
+    printf '");\n'
+} > "$work/long-text.ail"
+reject_allocation "$work/long-text.ail" 'cannot grow compiler text storage'
 printf '%s\n' 'Core assembly, bytecode validation, growing tables and large native images passed.'
