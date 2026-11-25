@@ -57,9 +57,63 @@ awk -F '\t' '
 AILANGC="$compiler" sh native/ailang run "$source" "$work/prefix.ailtr" --explain > /dev/null 2> "$work/prefix.err"
 awk -F '\t' '$6 == "delta" && $7 == "Latest" && $10 == 7 && $11 == 1 && $12 == "point" && $13 == "[0,0]" && $14 == "[70,1]" { ok=1 } END { exit !ok }' "$work/prefix.err"
 
+sed '/^property equal_time_keeps_point/,/^[[:blank:]]*require /d' "$work/regression.ail" > "$work/removed.ail"
+status=0
+compare "$work/removed.ail" --prefix "$work/removed-prefix.ailtr" > "$work/diff" 2> "$work/diagnostics" || status=$?
+[ "$status" = 1 ]
+cmp "$work/prefix.ailtr" "$work/removed-prefix.ailtr"
+grep -Fxq 'Baseline property violation on the candidate draft.' "$work/diagnostics"
+awk -F '\t' '$1 == "AILPROPERTY" && $2 == 2 && $4 == "violated" && $5 == -2205 { ok=1 } END { exit !ok }' "$work/diagnostics"
+grep -Fxq 'StateProperty: equal_time_keeps_point' "$work/diagnostics"
+grep -Fxq 'First transition difference at event 2.' "$work/diff"
+grep -Fxq -- '-property accept_fix.equal_time_keeps_point' "$work/diff"
+
+mkdir "$work/baseline-unit" "$work/candidate-unit"
+for folder in baseline-unit candidate-unit; do
+    sed -e '1a import { unchanged } from "./predicate.ail";' \
+        -e 's/^    require .*/    require unchanged(after.Latest[fix.vehicle].point.x, before.Latest[fix.vehicle].point.x);/' \
+        "$source" > "$work/$folder/main.ail"
+done
+sed -i 's/fix.measured_at > position.measured_at/fix.measured_at >= position.measured_at/' "$work/candidate-unit/main.ail"
+printf '%s\n' 'export function unchanged(after, before) { return after === before; }' > "$work/baseline-unit/predicate.ail"
+printf '%s\n' 'export function unchanged(after, before) { return true; }' > "$work/candidate-unit/predicate.ail"
+status=0
+AILANGC="$compiler" sh native/ailang compare "$work/baseline-unit/main.ail" "$work/candidate-unit/main.ail" \
+    "$work/packets.ailtr" > "$work/diff" 2> "$work/diagnostics" || status=$?
+[ "$status" = 1 ]
+grep -Fxq 'Baseline property violation on the candidate draft.' "$work/diagnostics"
+grep -Fxq 'StateProperty: equal_time_keeps_point' "$work/diagnostics"
+grep -Fxq 'First transition difference at event 2.' "$work/diff"
+
+sed 's/^    reads Latest\[fix.vehicle\]$/    reads Latest[fix.vehicle], Latest[VehicleId(8)]/' "$source" > "$work/other-key.ail"
+cat >> "$work/other-key.ail" <<'AILANG'
+
+property other_vehicle_keeps_confirmation on accept_fix(fix)
+    given fix.vehicle === VehicleId(7)
+    require before.Latest[VehicleId(8)].confirmed === after.Latest[VehicleId(8)].confirmed;
+AILANG
+status=0
+AILANGC="$compiler" sh native/ailang compare "$work/other-key.ail" "$source" "$work/packets.ailtr" \
+    > "$work/diff" 2> "$work/diagnostics" || status=$?
+[ "$status" = 1 ]
+grep -Fxq 'Baseline properties PASSED ON TRACE.' "$work/diff"
+grep -Fxq 'No behavioral difference observed on this trace.' "$work/diff"
+[ ! -s "$work/diagnostics" ]
+
+sed -e 's/Coordinates { x: i64, y: i64 }/Coordinates { x: i64 }/' \
+    -e 's/Coordinates { x: fix.point.x, y: fix.point.y }/Coordinates { x: fix.point.x }/' \
+    -e 's/Coordinates { x: 0, y: 0 }/Coordinates { x: 0 }/g' "$work/removed.ail" > "$work/incompatible.ail"
+status=0
+compare "$work/incompatible.ail" > "$work/diff" 2> "$work/diagnostics" || status=$?
+[ "$status" = 2 ]
+grep -Fxq 'Baseline properties could not be checked on the full trace.' "$work/diagnostics"
+awk -F '\t' '$1 == "AILPROPERTY" && $2 == 2 && $4 == "unchecked" && $5 == -2251 { ok=1 } END { exit !ok }' "$work/diagnostics"
+if grep -Fq 'PASSED ON TRACE' "$work/diff"; then exit 1; fi
+
 sed -e 's/Coordinates { x: i64, y: i64 }/Coordinates { y: i64, x: i64 }/' \
     -e 's/measured_at: MeasuredAt, point: Coordinates, confirmed: i64/confirmed: i64, point: Coordinates, measured_at: MeasuredAt/' "$source" > "$work/reordered.ail"
 compare "$work/reordered.ail" > "$work/diff"
+grep -Fxq 'Baseline properties PASSED ON TRACE.' "$work/diff"
 grep -Fxq 'No behavioral difference observed on this trace.' "$work/diff"
 
 sed 's/{measured_at, point}/{measured_at, point, confirmed}/' "$source" > "$work/rights.ail"
