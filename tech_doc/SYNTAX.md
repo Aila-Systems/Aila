@@ -25,5 +25,6 @@ printf 'AILang\n' | cargo run --locked -- run examples/script/echo.ail --input -
 - `if` поддерживает `else` и `else if`. В `while` можно использовать `break` и `continue`. `return expr;` возвращает значение из функции. Выход из функции без значения даёт `0`.
 - `memory[index]` читает или записывает целое число в общей памяти. `read()` читает байт или даёт `-1` в конце входа. `write(value)` пишет байт, а `write("строка")` выводит литерал в UTF-8.
 - `copyBytes(address, "строка")` записывает байты литерала UTF-8 в последовательные ячейки памяти и возвращает их количество. `fail()` завершает выполнение с ошибкой Core.
+- `writeError(value)` пишет байт в stderr, а `writeError("строка")` пишет литерал в UTF-8. Диагностика сохраняется при последующем `fail()`.
 
 Скрипты и исходники Core используют один JIT. Вход `ailang run <program.ail> <trace>` по-прежнему запускает правила `Packet` с трассой. [Архитектура AILang](ARCHITECTURE.md)

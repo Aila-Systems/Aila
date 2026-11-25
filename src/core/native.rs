@@ -1,3 +1,5 @@
+use std::io::{self, Write as _};
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, UserFuncName, Value, types,
@@ -159,10 +161,12 @@ impl Lowering<'_> {
                 let address = self.checked_host(Service::PopReturn, zero, zero);
                 self.builder.ins().jump(self.return_to, &[address.into()]);
             }
-            Write | Store => {
+            Write | Diagnostic | Store => {
                 let first = self.read_register(a);
                 if op == Write {
                     self.checked_host(Service::Write, first, first);
+                } else if op == Diagnostic {
+                    self.checked_host(Service::Diagnostic, first, first);
                 } else {
                     let second = self.read_register(b);
                     self.checked_host(Service::Store, first, second);
@@ -271,6 +275,7 @@ enum Service {
     PopReturn,
     Fail,
     FellOff,
+    Diagnostic,
 }
 
 #[repr(C)]
@@ -311,8 +316,8 @@ impl<'a> Host<'a> {
     ) -> Result<i64, &'static str> {
         use Service::*;
 
-        const SERVICES: [Service; 10] = [
-            Read, Write, Load, Store, Div, Rem, PushReturn, PopReturn, Fail, FellOff,
+        const SERVICES: [Service; 11] = [
+            Read, Write, Load, Store, Div, Rem, PushReturn, PopReturn, Fail, FellOff, Diagnostic,
         ];
         match *SERVICES
             .get(service as usize)
@@ -328,6 +333,14 @@ impl<'a> Host<'a> {
             Write => {
                 self.output
                     .push(u8::try_from(first).map_err(|_| "write expects a byte in 0..256")?);
+                Ok(0)
+            }
+            Diagnostic => {
+                let byte = u8::try_from(first).map_err(|_| "write expects a byte in 0..256")?;
+                io::stderr()
+                    .lock()
+                    .write_all(&[byte])
+                    .map_err(|_| "cannot write stderr")?;
                 Ok(0)
             }
             Load => Ok(*self.memory.get(memory_index(first)?).unwrap_or(&0)),

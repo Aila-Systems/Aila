@@ -21,6 +21,7 @@ pub(super) struct Runtime {
     pub bad_division: Label,
     pub bad_remainder: Label,
     pub fell_off: Label,
+    pub diagnostic: Label,
 }
 
 impl Runtime {
@@ -36,6 +37,7 @@ impl Runtime {
             bad_division: code.label(),
             bad_remainder: code.label(),
             fell_off: code.label(),
+            diagnostic: code.label(),
         }
     }
 
@@ -51,6 +53,7 @@ impl Runtime {
         append_byte(code, self.write, invalid_byte, allocation_error);
         flush_and_exit(code, self.halt, write_all, output_error);
         emit_write_all(code, write_all);
+        write_diagnostic(code, self.diagnostic, write_all, invalid_byte);
 
         code.bind(report);
         code.imm32(0xbf, 2); // mov edi, stderr
@@ -73,6 +76,24 @@ impl Runtime {
             error_message(code, label, report, message);
         }
     }
+}
+
+fn write_diagnostic(code: &mut Machine, start: Label, write_all: Label, invalid_byte: Label) {
+    code.bind(start);
+    code.imm32_64(&[0x48, 0x3d], 255); // cmp rax, 255
+    code.branch(ABOVE, invalid_byte);
+    code.bytes(&[0x41, 0x88, 0x84, 0x24]); // mov [r12 + input scratch], al
+    code.bytes(&INPUT_BYTE.to_le_bytes());
+    code.imm32(0xbe, DATA_BASE + INPUT_BYTE);
+    code.imm32(0xbf, 2);
+    code.imm32(0xba, 1);
+    code.call(write_all);
+    code.bytes(&[0x85, 0xc0]); // test eax, eax
+    let done = code.label();
+    code.branch(EQUAL, done);
+    exit(code, 2);
+    code.bind(done);
+    code.bytes(RET);
 }
 
 // r12 addresses the Core registers, rbx addresses the Core memory, r13d

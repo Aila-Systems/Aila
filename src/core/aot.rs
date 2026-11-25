@@ -70,6 +70,10 @@ fn emit_instruction(
             code.load(0, a);
             code.call(runtime.write);
         }
+        Diagnostic => {
+            code.load(0, a);
+            code.call(runtime.diagnostic);
+        }
         Load | Store => {
             let load = instruction.op == Load;
             code.load(0, if load { b } else { a });

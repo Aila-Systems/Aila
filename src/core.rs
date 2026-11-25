@@ -116,6 +116,7 @@ enum Op {
     Load,
     Store,
     Apply,
+    Diagnostic,
 }
 
 #[derive(Clone, Copy)]
@@ -126,7 +127,7 @@ enum Operand {
 }
 
 impl Op {
-    const TABLE: [(Self, &str, &'static [Operand]); 20] = {
+    const TABLE: [(Self, &str, &'static [Operand]); 21] = {
         use Operand::{Literal as N, Register as R, Target as T};
         [
             (Self::Halt, "halt", &[]),
@@ -149,6 +150,7 @@ impl Op {
             (Self::Load, "load", &[R, R]),
             (Self::Store, "store", &[R, R]),
             (Self::Apply, "apply", &[T]),
+            (Self::Diagnostic, "diag", &[R]),
         ]
     };
 }

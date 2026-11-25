@@ -76,11 +76,26 @@ readelf -dW "$work/hello"
 ```bash
 cargo build --locked --bins
 work=$(mktemp -d)
-target/debug/ailangc bootstrap/aot.ail -o "$work/emit-elf"
+cat bootstrap/aot.ail bootstrap/emit-elf.ail | target/debug/ailangc - -o "$work/emit-elf"
 target/debug/ailang compile examples/script/hello.ail "$work/hello.alc"
 "$work/emit-elf" < "$work/hello.alc" > "$work/hello"
 chmod +x "$work/hello"
 "$work/hello"
 ```
 
-Тест `ailang_backend_matches_rust_and_checks_input_records` сравнивает выпущенные ELF побайтно и проверяет отказ при некорректном `.alc`. Текущий генератор принимает Core. Для самосборки `ailangc` нужен фронтенд на AILang, который превратит читаемый исходник в те же записи.
+Тест `ailang_backend_matches_rust_and_checks_input_records` сравнивает выпущенные ELF побайтно и проверяет отказ при некорректном `.alc`.
+
+## Самосборка нативного компилятора
+
+Лексер, парсер, проверка имён и генерация Core написаны на AILang. Они передают записи Core генератору ELF в том же процессе. Команда собирает экземпляры `stage0`–`stage3`, сравнивает последние два файла побайтно и сохраняет версии и контрольные суммы в `target/native-bootstrap/provenance.txt`.
+
+```bash
+sh bootstrap/build.sh
+target/native-bootstrap/stage3/ailangc < examples/script/hello.ail > target/native-bootstrap/hello
+chmod +x target/native-bootstrap/hello
+target/native-bootstrap/hello
+```
+
+Нативный компилятор читает исходник из stdin и пишет только исполняемый образ в stdout. Диагностика со строкой и столбцом идёт в stderr. Ошибка компиляции даёт код выхода `2`.
+
+`sh bootstrap/verify-native.sh` повторяет самосборку и запуск `hello` и `echo` через Bubblewrap. В изолированном корне доступны только скопированные AILang ELF, исходники и тестовые данные. `readelf` снаружи проверяет отсутствие динамического загрузчика и библиотек.

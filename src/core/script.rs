@@ -239,7 +239,9 @@ impl Compiler {
                 self.emit(Op::Lit, [target, *value, 0]);
             }
             Text(_) => {
-                return Err(span.error("a string literal requires `write` or `copyBytes`"));
+                return Err(
+                    span.error("a string literal requires `write`, `writeError` or `copyBytes`")
+                );
             }
             Variable(name) => {
                 let register = self.binding(name, span)?.register;
@@ -330,16 +332,21 @@ impl Compiler {
                 check_arity(name, 0, args.len(), span)?;
                 self.emit(Op::Read, [target, 0, 0]);
             }
-            "write" => {
+            "write" | "writeError" => {
                 check_arity(name, 1, args.len(), span)?;
+                let op = if name == "write" {
+                    Op::Write
+                } else {
+                    Op::Diagnostic
+                };
                 if let ExpressionKind::Text(text) = &args[0].kind {
                     for byte in text.bytes() {
                         self.emit(Op::Lit, [target, u32::from(byte), 0]);
-                        self.emit(Op::Write, [target, 0, 0]);
+                        self.emit(op, [target, 0, 0]);
                     }
                 } else {
                     self.expression(&args[0], target)?;
-                    self.emit(Op::Write, [target, 0, 0]);
+                    self.emit(op, [target, 0, 0]);
                 }
                 self.emit(Op::Lit, [target, 0, 0]);
             }

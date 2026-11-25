@@ -1,6 +1,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,6 +29,12 @@ impl Workspace {
     fn write(&self, name: &str, data: impl AsRef<[u8]>) -> PathBuf {
         let path = self.0.join(name);
         fs::write(&path, data).unwrap();
+        path
+    }
+
+    fn executable(&self, name: &str, data: &[u8]) -> PathBuf {
+        let path = self.write(name, data);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
     }
 
@@ -212,7 +219,14 @@ fn stage0_builds_a_native_core_compiler_from_source_and_bytecode() {
 #[test]
 fn ailang_backend_matches_rust_and_checks_input_records() {
     let work = Workspace::new();
-    let backend_source = work.write("aot.ail", include_str!("../bootstrap/aot.ail"));
+    let backend_source = work.write(
+        "aot.ail",
+        concat!(
+            include_str!("../bootstrap/aot.ail"),
+            "\n",
+            include_str!("../bootstrap/emit-elf.ail")
+        ),
+    );
     let backend = work.compile(&backend_source, None, "backend");
     for (name, source, core) in [
         ("hello", include_str!("../examples/script/hello.ail"), false),
@@ -320,4 +334,85 @@ fn ailang_lexer_preserves_tokens_and_source_locations() {
         run(&lexer, &invalid),
         b"\xff\xff\xff\xff\x01\0\0\0\x03\0\0\0",
     );
+}
+
+#[test]
+fn native_compiler_rebuilds_itself_and_preserves_readable_semantics() {
+    let work = Workspace::new();
+    let source = work.write(
+        "compiler.ail",
+        concat!(
+            include_str!("../bootstrap/lexer.ail"),
+            include_str!("../bootstrap/frontend.ail"),
+            include_str!("../bootstrap/aot.ail"),
+            include_str!("../bootstrap/ailangc.ail")
+        ),
+    );
+    let stage1 = work.compile(&source, None, "stage1");
+    let second = run(&stage1, &source);
+    assert!(second.status.success(), "{:?}", second.stderr);
+    let stage2 = work.executable("stage2", &second.stdout);
+    assert_success(run(&stage2, &source), &second.stdout);
+
+    let input = work.write("data", b"!");
+    let script = work.write(
+        "program.ail",
+        r#"
+        function twice(n,) { return increment(n) + increment(2); }
+        function increment(n) { return n + 1; }
+        function countdown(n) {
+            if (n === 0) { return 0; }
+            return countdown(n - 1) + 1;
+        }
+        const size = copyBytes(0, "Hi\0");
+        let i = 0;
+        while (i < size) {
+            const byte = memory[i];
+            i = i + 1;
+            if (!byte) { continue; }
+            { const i = byte; write(i); }
+        }
+        if (false && read()) { write("bad"); }
+        else if (twice(60) >= 64 && countdown(65) === 65) { write(65); }
+        else { write("incorrect"); }
+        write(read());
+        writeError("diagnostic\n");
+    "#,
+    );
+    let native = run(&stage2, &script);
+    assert!(native.status.success(), "{:?}", native.stderr);
+    let image = work.executable("program", &native.stdout);
+    for result in [run(&image, &input), run_jit(&script, &input, false)] {
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert_eq!(result.stdout, b"HiA!");
+        assert_eq!(result.stderr, b"diagnostic\n");
+    }
+
+    for (source, diagnostic) in [
+        (
+            "const value = 1;\nvalue = 2;",
+            "2:1: cannot assign to const 'value'",
+        ),
+        ("write(absent());", "1:7: unknown function 'absent'"),
+        ("let x = 1;\nlet x = 2;", "2:1: duplicate variable 'x'"),
+        (
+            "function f(a) {}\nf();",
+            "2:1: wrong number of arguments 'f'",
+        ),
+        (
+            "while (true) {",
+            "1:15: unexpected punctuation or end of input",
+        ),
+        ("continue;", "1:1: break or continue outside a loop"),
+        ("let x = 0x;", "1:9: invalid token"),
+    ] {
+        let script = work.write("error.ail", source);
+        let error = run(&stage2, &script);
+        assert_eq!(error.status.code(), Some(2));
+        assert!(error.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&error.stderr).lines().next(),
+            Some(diagnostic)
+        );
+    }
 }
