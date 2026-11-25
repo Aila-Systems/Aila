@@ -38,6 +38,9 @@ pub(super) fn emit(code: &mut Machine, start: Label) {
     let unlink = code.label();
     let stat = code.label();
     let lock = code.label();
+    let size = code.label();
+    let stat_call = code.label();
+    let truncate = code.label();
     let path = code.label();
     let path_next = code.label();
     let path_end = code.label();
@@ -63,6 +66,8 @@ pub(super) fn emit(code: &mut Machine, start: Label) {
         (10, unlink),
         (11, stat),
         (12, lock),
+        (13, size),
+        (14, truncate),
     ] {
         code.bytes(&[0x48, 0x83, 0xf8, service]); // cmp rax, service
         code.branch(EQUAL, target);
@@ -184,8 +189,7 @@ pub(super) fn emit(code: &mut Machine, start: Label) {
     code.bytes(RET);
 
     code.bind(stat);
-    code.imm32(0xbe, BUFFER);
-    syscall(code, 5); // fstat
+    code.call(stat_call);
     code.bytes(&[0x48, 0x85, 0xc0]);
     code.branch(NOT_EQUAL, done);
     code.imm32_64(&[0x8b, 0x04, 0x25], BUFFER + 24); // mov eax, st_mode
@@ -195,6 +199,24 @@ pub(super) fn emit(code: &mut Machine, start: Label) {
     code.imm32(0xbe, 6); // LOCK_EX | LOCK_NB
     syscall(code, 73); // flock
     retry_interrupted(code, lock);
+    code.bytes(RET);
+
+    code.bind(size);
+    code.call(stat_call);
+    code.bytes(&[0x48, 0x85, 0xc0]);
+    code.branch(NOT_EQUAL, done);
+    code.imm32_64(&[0x48, 0x8b, 0x04, 0x25], BUFFER + 48); // mov rax, st_size
+    code.bytes(RET);
+
+    code.bind(stat_call);
+    code.imm32(0xbe, BUFFER);
+    syscall(code, 5); // fstat
+    retry_interrupted(code, stat_call);
+    code.bytes(RET);
+
+    code.bind(truncate);
+    syscall(code, 77); // ftruncate
+    retry_interrupted(code, truncate);
     code.bytes(RET);
 
     // rax: Core path, rdi: staging buffer. Preserve r9 for the caller.

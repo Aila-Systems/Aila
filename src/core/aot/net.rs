@@ -43,6 +43,9 @@ pub(super) fn emit(code: &mut Machine, start: Label, invalid: Label, done: Label
     let bind_device = code.label();
     let peer_user = code.label();
     let get_option = code.label();
+    let real_time = code.label();
+    let clock_call = code.label();
+    let random = code.label();
 
     code.bind(start);
     for (service, target) in [
@@ -62,6 +65,8 @@ pub(super) fn emit(code: &mut Machine, start: Label, invalid: Label, done: Label
         (33, shutdown),
         (34, bind_device),
         (35, peer_user),
+        (36, real_time),
+        (37, random),
     ] {
         code.bytes(&[0x48, 0x83, 0xf8, service]); // cmp rax, service
         code.branch(EQUAL, target);
@@ -244,6 +249,10 @@ pub(super) fn emit(code: &mut Machine, start: Label, invalid: Label, done: Label
 
     code.bind(clock);
     code.imm32(0xbf, 1); // CLOCK_MONOTONIC
+    code.jump(clock_call);
+    code.bind(real_time);
+    code.bytes(&[0x31, 0xff]); // xor edi, edi (CLOCK_REALTIME)
+    code.bind(clock_call);
     code.imm32(0xbe, CLOCK);
     syscall(code, 228);
     code.bytes(&[0x48, 0x85, 0xc0]);
@@ -271,6 +280,15 @@ pub(super) fn emit(code: &mut Machine, start: Label, invalid: Label, done: Label
     code.imm32(0xba, 25); // SO_BINDTODEVICE
     code.imm32_64(&[0x41, 0xba], CONTROL);
     socket_call_saved(code, 54);
+
+    code.bind(random);
+    code.imm32_64(&[0x48, 0x81, 0xff], PAGE as u32);
+    code.branch(ABOVE, invalid);
+    code.bytes(&[0x48, 0x89, 0xfe]); // mov rsi, rdi (count)
+    code.imm32(0xbf, PAYLOAD);
+    code.bytes(&[0x31, 0xd2]); // flags
+    syscall(code, 318); // getrandom
+    code.bytes(RET);
 }
 
 fn advance_copy(code: &mut Machine, next: Label) {

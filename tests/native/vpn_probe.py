@@ -6,7 +6,9 @@ import http.client
 import json
 import os
 from pathlib import Path
+import resource
 import selectors
+import signal
 import socket
 import struct
 import subprocess
@@ -226,6 +228,75 @@ def check_controller_ipc(work, wg):
     print("Native Unix controller, private key mode, restart and capability isolation verified.")
 
 
+def check_config(work, wg):
+    (work / "runtime").mkdir(mode=0o770)
+    state = work / "state"
+    state.mkdir(mode=0o700)
+    write_key(work / "private.bin", base64.b64decode(command(wg, "genkey").strip(), validate=True))
+    peers = [key_pair(wg, work / f"test-peer-{index}.key") for index in (1, 2)]
+    for index, key in enumerate(peers, start=1):
+        write_key(work / f"peer{index}.bin", base64.b64decode(key, validate=True))
+
+    def step(number):
+        result = command(
+            "bwrap", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--cap-drop", "ALL",
+            "--clearenv", "--bind", str(work), "/", "--chdir", "/", "/configuration", str(number),
+        )
+        assert result == b"config ok\n", result
+
+    step(1)
+    desired = state / "desired.bin"
+    assert desired.stat().st_mode & 0o777 == 0o600
+    assert struct.unpack("<4sHHI", desired.read_bytes()[:12]) == (b"AVPN", 1, 2, 2)
+    (state / "desired.next").write_bytes(b"incomplete temporary data")
+    with controller(work, 0):
+        step(2)
+        assert not (state / "desired.next").exists()
+        assert set(command(wg, "show", "ailang-wg", "peers").decode().split()) == set(peers)
+        step(3)
+        assert command(wg, "show", "ailang-wg", "peers").decode().strip() == peers[1]
+        assert struct.unpack("<4sHHI", desired.read_bytes()[:12]) == (b"AVPN", 1, 1, 3)
+        damaged = bytearray(desired.read_bytes())
+        damaged[4] = 2
+        desired.write_bytes(damaged)
+        step(4)
+        assert command(wg, "show", "ailang-wg", "peers").decode().strip() == peers[1]
+    print("Durable desired state, overlap validation and reconciliation after restart verified.")
+
+
+def check_audit(work):
+    state = work / "state"
+    state.mkdir(mode=0o700)
+    journal = state / "journal.jsonl"
+    archive = state / "journal.jsonl.1"
+    argv = [
+        "bwrap", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--cap-drop", "ALL",
+        "--clearenv", "--bind", str(work), "/", "--chdir", "/", "/audit",
+    ]
+    assert command(*argv, "1") == b"audit ok\n"
+    assert all(path.stat().st_size <= 512 and path.stat().st_mode & 0o777 == 0o600 for path in (journal, archive))
+    records = [json.loads(line) for path in (archive, journal) for line in path.read_text().splitlines()]
+    assert records[-1]["event"] == "handshake" and records[-1]["operation_id"] == 8
+    assert all(0 < item["time_ms"] <= time.time_ns() // 1_000_000 for item in records)
+    assert all(item["peer"] == "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=" for item in records)
+    with journal.open("ab") as file:
+        file.write(b'{"incomplete"')
+    assert command(*argv, "2") == b"audit ok\n"
+    assert json.loads(journal.read_text().splitlines()[-1])["event"] == "reconciled"
+
+    previous = b"{}\n" * 333
+    journal.write_bytes(previous)
+
+    def file_limit():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+
+    failed_write = subprocess.run([*argv, "3"], capture_output=True, check=True, preexec_fn=file_limit, timeout=8)
+    assert failed_write.stdout == b"audit ok\n"
+    assert journal.read_bytes() == previous
+    print("Journal rotation, recovery of an incomplete append and partial-write rollback verified.")
+
+
 def check_wireguard(work, wg, native_control):
     (work / "config").write_text("ready\n")
     server_key = str(work / "server.key")
@@ -297,6 +368,10 @@ if __name__ == "__main__":
             check_wireguard(Path(directory), wireguard, native_control=mode == "native-control")
         elif mode == "controller-ipc":
             check_controller_ipc(Path(directory), wireguard)
+        elif mode == "config":
+            check_config(Path(directory), wireguard)
+        elif mode == "audit":
+            check_audit(Path(directory))
         else:
             raise ValueError(mode)
     except subprocess.CalledProcessError as error:
