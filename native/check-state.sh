@@ -7,6 +7,8 @@ trap 'rm -rf -- "$work"' EXIT
 
 "$compiler" tests/native/state-permissions.ail -o "$work/permissions"
 [ "$("$work/permissions")" = 'state permissions ok' ]
+"$compiler" tests/native/state-helpers.ail -o "$work/helpers"
+[ "$("$work/helpers")" = 'helper rights ok' ]
 
 source=examples/state-transport.ail
 "$compiler" "$source" -o "$work/transport"
@@ -20,14 +22,45 @@ event 4 vehicle 7 version 2 measured 10 point 70
 EOF
 cmp "$work/expected" "$work/replay"
 
-compare() { AILANGC="$compiler" sh native/ailang compare "$source" "$1" "$work/packets.ailtr"; }
+sed '/^const mode = /,$d' "$source" > "$work/switch-input.ail"
+cat >> "$work/switch-input.ail" <<'AILANG'
+if (!trace.more() || argument(1, 1000) < 0) { fail(); }
+inputFrom(1000);
+replay();
+AILANG
+"$compiler" "$work/switch-input.ail" -o "$work/switch-input"
+printf 'X' | "$work/switch-input" "$work/packets.ailtr" > "$work/switch.out"
+cmp "$work/expected" "$work/switch.out"
+
+compare() {
+    candidate=$1
+    shift
+    AILANGC="$compiler" sh native/ailang compare "$source" "$candidate" "$work/packets.ailtr" "$@"
+}
 
 sed 's/fix.measured_at > position.measured_at/fix.measured_at >= position.measured_at/' "$source" > "$work/regression.ail"
 status=0
-compare "$work/regression.ail" > "$work/diff" 2> "$work/diagnostics" || status=$?
+compare "$work/regression.ail" --prefix "$work/prefix.ailtr" > "$work/diff" 2> "$work/diagnostics" || status=$?
 [ "$status" = 1 ]
 grep -Fxq 'StateProperty: equal_time_keeps_point' "$work/diagnostics"
 grep -Eq '^First output difference at byte [0-9]+, line 2$' "$work/diff"
+grep -Fxq 'First transition difference at event 2.' "$work/diff"
+grep -Eq '^Replay prefix: [0-9]+ bytes through event 2\.$' "$work/diff"
+AILANGC="$compiler" sh native/ailang run "$work/regression.ail" "$work/prefix.ailtr" --explain > "$work/prefix.out" 2> "$work/prefix.err"
+[ "$(wc -l < "$work/prefix.out")" -eq 2 ]
+grep -Fxq 'event 2 vehicle 7 version 2 measured 10 point 70 StateProperty' "$work/prefix.out"
+awk -F '\t' '
+    $1 == "AILSTATE" && $2 == 2 && $6 == "result" && $7 == -2205 && $8 == "aborted" { rejected=1 }
+    $1 == "AILSTATE" && $2 == 2 && $6 == "draft" && $12 == "point" && $13 == "[70,1]" && $14 == "[99,1]" { draft=1 }
+    END { exit !(rejected && draft) }
+' "$work/prefix.err"
+AILANGC="$compiler" sh native/ailang run "$source" "$work/prefix.ailtr" --explain > /dev/null 2> "$work/prefix.err"
+awk -F '\t' '$6 == "delta" && $7 == "Latest" && $10 == 7 && $11 == 1 && $12 == "point" && $13 == "[0,0]" && $14 == "[70,1]" { ok=1 } END { exit !ok }' "$work/prefix.err"
+
+sed -e 's/Coordinates { x: i64, y: i64 }/Coordinates { y: i64, x: i64 }/' \
+    -e 's/measured_at: MeasuredAt, point: Coordinates, confirmed: i64/confirmed: i64, point: Coordinates, measured_at: MeasuredAt/' "$source" > "$work/reordered.ail"
+compare "$work/reordered.ail" > "$work/diff"
+grep -Fxq 'No behavioral difference observed on this trace.' "$work/diff"
 
 sed 's/{measured_at, point}/{measured_at, point, confirmed}/' "$source" > "$work/rights.ail"
 status=0
@@ -48,11 +81,19 @@ reject() {
 
 sed 's/{measured_at, point}/measured_at/' "$source" > "$work/invalid.ail"
 reject "STATE008 transition contract does not cover this path 'point'"
-sed 's/position.point = fix.point;/external();/' "$source" > "$work/invalid.ail"
+sed 's/position.point = Coordinates .*/external();/' "$source" > "$work/invalid.ail"
 printf '\nfunction external() { write(65); }\n' >> "$work/invalid.ail"
 reject 'STATE011 transition reaches an external effect'
 printf '%s\n' 'import { stageState } from "std/internal/state";' > "$work/invalid.ail"
 reject 'invalid standard library unit name'
+
+helper=tests/native/state-helpers.ail
+sed 's/writes Latest\[fix.vehicle\].x/writes Latest[fix.vehicle].y/' "$helper" > "$work/invalid.ail"
+reject "STATE014 helper rights are outside the caller contract 'setPosition'"
+sed 's/writes Latest\[event.vehicle\].x/writes Latest[event.other].x/' "$helper" > "$work/invalid.ail"
+reject "STATE014 helper rights are outside the caller contract 'setPosition'"
+sed 's/^accept(fix);/setPosition(fix, 0);/' "$helper" > "$work/invalid.ail"
+reject "STATE013 state helper call requires an active transition 'setPosition'"
 
 cp "$compiler" "$work/ailangc"
 cp -R "$(realpath "$(dirname "$compiler")/stdlib")" "$work/stdlib"

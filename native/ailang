@@ -11,8 +11,8 @@ usage() {
         '       ailang run [--manifest-path ailang.toml] [--release] [-- args...]' \
         '       ailang ffi compile source.ail program' \
         '       ailang run source.ail [--input file|-]' \
-        '       ailang run program.ail trace' \
-        '       ailang compare baseline.ail candidate.ail trace' \
+        '       ailang run program.ail trace [--explain]' \
+        '       ailang compare baseline.ail candidate.ail trace [--prefix file.ailtr]' \
         '       ailang core compile source.ail program.alc' \
         '       ailang core link program.alc program' \
         '       ailang core run source.ail [input-file|-]' \
@@ -121,15 +121,60 @@ is_record_trace() {
 }
 
 show_replay_diagnostics() {
-    if [ -s "$work/$1.err" ]; then
+    awk -F '\t' '$1 != "AILSTATE"' "$work/$1.err" > "$work/$1.diagnostics"
+    if [ -s "$work/$1.diagnostics" ]; then
         printf '%s\n' "$1 replay:" >&2
-        cat "$work/$1.err" >&2
+        cat "$work/$1.diagnostics" >&2
+    fi
+}
+
+first_transition_difference() {
+    tab=$(printf '\t')
+    for side in baseline candidate; do
+        awk -F '\t' '$1 == "AILSTATE" && ($6 == "result" || $6 == "delta")' "$work/$side.err" |
+            LC_ALL=C sort -t "$tab" -k2,2n -k4,4n > "$work/$side.observations"
+    done
+    awk -F '\t' '
+        $1 == "AILSTATE" && ($6 == "result" || $6 == "delta") {
+            if (FILENAME == ARGV[1]) {
+                baseline[++left]=$0; leftEvent[left]=$2; leftEnd[left]=$3
+            } else {
+                candidate[++right]=$0; rightEvent[right]=$2; rightEnd[right]=$3
+            }
+        }
+        END {
+            for (i=1; i<=left || i<=right; i++) {
+                if (i<=left && i<=right && baseline[i]==candidate[i]) continue
+                if (i<=left && (i>right || leftEvent[i]+0<=rightEvent[i]+0))
+                    print leftEvent[i], leftEnd[i]
+                else print rightEvent[i], rightEnd[i]
+                break
+            }
+        }
+    ' "$work/baseline.observations" "$work/candidate.observations"
+}
+
+report_transition_difference() {
+    printf 'First transition difference at event %s.\n' "$1"
+    for peer in baseline candidate; do
+        printf '%s transition report:\n' "$peer"
+        awk -F '\t' -v frame="$1" '$1 == "AILSTATE" && $2 == frame' "$work/$peer.err"
+    done
+    if [ "$2" -gt 0 ]; then
+        printf 'Replay prefix: %s bytes through event %s.\n' "$2" "$1"
+        if [ -n "$4" ]; then
+            (set -C; head -c "$2" -- "$3" > "$4") || return 2
+            printf 'Replay prefix saved to %s.\n' "$4"
+        fi
+    elif [ -n "$4" ]; then
+        printf '%s\n' 'The differing transition has no recorded stdin boundary.' >&2
+        return 2
     fi
 }
 
 compare_record_trace() {
-    "$compiler" "$1" -o "$work/baseline"
-    "$compiler" "$2" -o "$work/candidate"
+    "$compiler" --transition-report "$1" -o "$work/baseline"
+    "$compiler" --transition-report "$2" -o "$work/candidate"
     "$compiler" --contracts "$1" > "$work/baseline.rights"
     "$compiler" --contracts "$2" > "$work/candidate.rights"
     LC_ALL=C sort -u "$work/baseline.rights" > "$work/baseline.contracts"
@@ -147,11 +192,20 @@ compare_record_trace() {
     run_image "$work/candidate" "$3" > "$work/candidate.out" 2> "$work/candidate.err" || right=$?
     show_replay_diagnostics baseline
     show_replay_diagnostics candidate
+    transition_change=0
+    divergence=$(first_transition_difference)
+    if [ -n "$divergence" ]; then
+        transition_change=1
+        report_transition_difference "${divergence% *}" "${divergence#* }" "$3" "${4:-}" || return 2
+    elif [ -n "${4:-}" ]; then
+        printf '%s\n' 'No differing transition on this trace produced a replay prefix.' >&2
+    fi
     if [ "$left" -ne 0 ] || [ "$right" -ne 0 ]; then
         printf 'Trace replay failed (baseline exit %s, candidate exit %s).\n' "$left" "$right" >&2
         return 2
     fi
     if cmp -s "$work/baseline.out" "$work/candidate.out"; then
+        if [ "$transition_change" = 1 ]; then return 1; fi
         printf '%s\n' 'No behavioral difference observed on this trace.'
         return "$contract_change"
     fi
@@ -170,9 +224,14 @@ case "$command:$#" in
         "$work/program" < /dev/null
         ;;
     run:3)
-        [ "$2" = --input ] || usage
-        "$compiler" "$1" -o "$work/program"
-        run_image "$work/program" "$3"
+        if [ "$3" = --explain ] && is_record_trace "$2"; then
+            "$compiler" --transition-report "$1" -o "$work/program"
+            run_image "$work/program" "$2"
+        else
+            [ "$2" = --input ] || usage
+            "$compiler" "$1" -o "$work/program"
+            run_image "$work/program" "$3"
+        fi
         ;;
     run:2)
         [ "$2" != --input ] || usage
@@ -184,10 +243,16 @@ case "$command:$#" in
             report "$2" "$1"
         fi
         ;;
-    compare:3)
+    compare:3|compare:5)
         if is_record_trace "$3"; then
-            compare_record_trace "$1" "$2" "$3"
+            prefix=
+            if [ "$#" -eq 5 ]; then
+                [ "$4" = --prefix ] && [ -n "$5" ] && [ "$5" != - ] || usage
+                prefix=$5
+            fi
+            compare_record_trace "$1" "$2" "$3" "$prefix"
         else
+            [ "$#" -eq 3 ] || usage
             packet_program "$1" "$2"
             report "$3" "$1" "$2"
         fi
