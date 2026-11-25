@@ -42,6 +42,23 @@ def main(directory):
     ), stdout
     replay = subprocess.run([monitor, "replay", trace], capture_output=True, check=True, timeout=5)
     assert replay.stdout == stdout and not replay.stderr, replay
+
+    legacy = directory / "legacy.trace"
+    # The first byte of the Unicode space is at the end of a read block.
+    prefix = b"#" + b"x" * 4093 + b"\n" + "\u2003".encode()
+    legacy.write_bytes(prefix + b"fail\r\nfail # old comment\nfail\nfail\nok\nok\nok")
+    link = directory / "legacy-link.trace"
+    link.symlink_to(legacy.name)
+    replay = subprocess.run([monitor, "replay", link], capture_output=True, check=True, timeout=5)
+    assert replay.stdout == stdout and not replay.stderr, replay
+
+    for data, problem in ((b"\xff", b"invalid UTF-8"), (b"bad", b"expected ok or fail"),
+                          (b"a b c d e", b"too many words")):
+        legacy.write_bytes(b"# first line\n\n" + data)
+        bad = subprocess.run([monitor, "replay", link], capture_output=True, timeout=5)
+        assert bad.returncode == 2 and not bad.stdout, bad
+        assert bytes(link) + b":3: " + problem in bad.stderr, bad
+
     retry = subprocess.run(args, capture_output=True, timeout=5)
     assert retry.returncode == 2 and b"create trace failed, errno 17" in retry.stderr, retry
     assert trace.read_bytes() == b"fail\n" * 4 + b"ok\n" * 3

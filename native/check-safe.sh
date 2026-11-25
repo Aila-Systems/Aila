@@ -110,7 +110,7 @@ grep -Fq "$work/dependency/src/lib.ail:1:" "$work/error"
 
 mkdir -p "$work/package/src"
 cat > "$work/package/src/main.ail" <<'AILANG'
-import { appendBytes, bufferLength, close, freeze, openAppend, openRead, readBytes, readInto, sync,
+import { appendBytes, bufferLength, close, freeze, openAppend, openCreate, openRead, openReadFollowing, readBytes, readInto, sync,
     writeBuffer, writeBytes } from "std/bytes";
 const file = openRead(Bytes("packet.bin"));
 const buffer = Buffer.bytes(4);
@@ -121,6 +121,12 @@ catch (error) { if (error !== -2101) { throw error; } }
 if (bufferLength(use buffer) !== 0 || freeze(give neighbor) !== Bytes("z")) { fail(); }
 if (readInto(use file, use buffer, 4) !== 4 || freeze(give buffer) !== Bytes("abcd")) { fail(); }
 if (close(give file) !== 0) { fail(); }
+try { const existing = openCreate(Bytes("packet.bin")); fail(); }
+catch (error) { if (error !== -17) { throw error; } }
+const followed = openReadFollowing(Bytes("packet-link.bin"));
+const data = Buffer.bytes(4);
+if (readInto(use followed, use data, 4) !== 4 || freeze(give data) !== Bytes("abcd")
+    || close(give followed) !== 0) { fail(); }
 const output = openAppend(Bytes("log.bin"));
 const line = Bytes("[ok]");
 try { writeBytes(use output, line, 1, 4); fail(); }
@@ -135,6 +141,7 @@ if (readBytes(Bytes("log.bin"), 16) !== Bytes("ok")) { fail(); }
 write("safe file adapter ok\n");
 AILANG
 printf abcd > "$work/package/packet.bin"
+ln -s packet.bin "$work/package/packet-link.bin"
 printf ok > "$work/package/expected.log"
 manifest=$work/package/ailang.toml
 cat > "$manifest" <<'TOML'

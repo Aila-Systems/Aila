@@ -1,10 +1,12 @@
-import { fileCall, fileClose, fileSync } from "std/fs";
+import { byteLength, bytesFromCells, close, openCreate, openReadFollowing, sync, writeBytes } from "std/bytes";
 import { fileWriteAll } from "std/io";
-import { netParseDecimal, netParseIpv4, socketClose, socketConnect, socketConnectStatus, socketIpv4Address, socketWait, tcpSocket } from "std/net";
-import { formatI64 } from "std/text";
+import { netParseDecimal, netParseIpv4, socketWait } from "std/net";
+import { close as closeSocket, connectIpv4, finishConnect, tcp4, waitSocket } from "std/socket";
+import { cStringLength, equalBytes, formatI64, moveBytes } from "std/text";
 import { monotonicMillis } from "std/time";
 import { monitorAdvance, monitorComparing, monitorFrame, monitorInitialize, monitorName } from "probe_policy";
-import { textEqual, textErrorBytes, textErrorNumber, textMatch, textOpen, textReadLine } from "rule_text";
+import { textErrorBytes, textErrorNumber } from "rule_text";
+import { traceBufferSize, traceLine } from "./trace.ail";
 
 // The live path writes each probe to the trace, then applies the same step
 // used by replay and comparison. FDs and clocks stay outside of the rules.
@@ -34,21 +36,36 @@ function monitorLog(fd, buffer, count) {
     monitorCheck(fileWriteAll(fd, buffer, count), 21000);
 }
 
-function monitorProbe(deadline) {
+function probeSocket() -> Socket {
     copyBytes(21000, "create socket\0");
-    const fd = monitorCheck(tcpSocket(), 21000);
-    let result = socketConnect(fd, 22000, 16);
-    if (result === -115 || result === -4) { // EINPROGRESS or EINTR
-        memory[22032] = fd;
-        memory[22033] = 4; // POLLOUT (errors also wake the poll)
-        const ready = socketWait(22032, 1, deadline, 22048);
-        if (ready < 0) { socketClose(fd); copyBytes(21000, "wait for probe\0"); monitorCheck(ready, 21000); }
-        result = -110; // ETIMEDOUT
-        if (ready > 0) { result = socketConnectStatus(fd); }
+    try {
+        const socket = tcp4();
+        return give socket;
+    } catch (error) { monitorCheck(error, 21000); throw error; }
+}
+
+function monitorProbe(ip, port, deadline) {
+    const socket = probeSocket();
+    let connected = false;
+    let pending = false;
+    try {
+        connected = connectIpv4(use socket, ip, port);
+        pending = !connected;
+    } catch (error) { pending = error === -4; }
+    if (pending) {
+        let remaining = deadline - monitorNow();
+        if (remaining < 0) { remaining = 0; }
+        let ready = 0;
+        try { ready = waitSocket(use socket, 4, remaining); }
+        catch (error) { copyBytes(21000, "wait for probe\0"); monitorCheck(error, 21000); }
+        if (ready > 0) {
+            try { finishConnect(use socket); connected = true; }
+            catch (error) { connected = false; }
+        }
     }
     copyBytes(21000, "close socket\0");
-    monitorCheck(socketClose(fd), 21000);
-    return result === 0;
+    monitorCheck(closeSocket(give socket), 21000);
+    return connected;
 }
 
 function appendMonitorNumber(address, value) {
@@ -59,11 +76,8 @@ function appendMonitorNumber(address, value) {
 
 function appendMonitorName(address, id) {
     const source = monitorName(id);
-    let size = 0;
-    while (memory[source + size] !== 0) {
-        memory[address + size] = memory[source + size];
-        size = size + 1;
-    }
+    const size = cStringLength(source, 64);
+    if (size < 0 || moveBytes(source, address, size) !== size) { fail(); }
     return address + size;
 }
 
@@ -126,24 +140,51 @@ function cliLive() {
     const countSize = argument(6, address);
     if (countSize >= 0) { count = netParseDecimal(address, countSize); }
     if (interval < 1 || interval > 60000 || count < 0 || argument(7, address) >= 0) { monitorUsage(); }
-    monitorLive(ip, port, path, interval, count, 1);
+    monitorLive(ip, port, bytesFromCells(path, length), interval, count, 1);
 }
 
-export function monitorLive(ip, port, path, interval, count, output) {
+function monitorTraceFile(path: Bytes, creating) -> File {
+    try {
+        if (creating) {
+            const file = openCreate(path);
+            return give file;
+        }
+        const file = openReadFollowing(path);
+        return give file;
+    } catch (error) {
+        if (creating) { copyBytes(21000, "create trace\0"); }
+        else { copyBytes(21000, "open trace\0"); }
+        monitorCheck(error, 21000);
+        throw error;
+    }
+}
+
+function appendTrace(use trace: File, result: Bytes) {
+    const count = byteLength(result);
+    let written = 0;
+    try {
+        while (written < count) {
+            const step = writeBytes(use trace, result, written, count - written);
+            if (step === 0) { throw -5; }
+            written = written + step;
+        }
+    } catch (error) { copyBytes(21000, "write log\0"); monitorCheck(error, 21000); }
+    try { sync(use trace); }
+    catch (error) { copyBytes(21000, "sync trace\0"); monitorCheck(error, 21000); }
+}
+
+export function monitorLive(ip, port, path: Bytes, interval, count, output) {
     resetMonitor();
-    copyBytes(21000, "create trace\0");
-    const trace = monitorCheck(fileCall(3, -100, path, 0), 21000); // exclusive openat, AT_FDCWD
-    socketIpv4Address(22000, ip, port);
+    const trace = monitorTraceFile(path, true);
+    const success = Bytes("ok\n");
+    const failure = Bytes("fail\n");
     const frame = monitorFrame(0);
     let event = 1;
     while (count === 0 || event <= count) {
         const started = monitorNow();
-        const ok = monitorProbe(started + 500);
-        let size = 0;
-        if (ok) { size = copyBytes(22700, "ok\n"); }
-        else { size = copyBytes(22700, "fail\n"); }
-        monitorLog(trace, 22700, size);
-        copyBytes(21000, "sync trace\0"); monitorCheck(fileSync(trace), 21000);
+        const ok = monitorProbe(ip, port, started + 500);
+        if (ok) { appendTrace(use trace, success); }
+        else { appendTrace(use trace, failure); }
         monitorAlert(output, frame, event, monitorAdvance(frame, 0, event, ok));
         event = event + 1;
         if (count === 0 || event <= count) {
@@ -151,14 +192,15 @@ export function monitorLive(ip, port, path, interval, count, output) {
             monitorCheck(socketWait(22032, 0, started + interval, 22048), 21000);
         }
     }
-    copyBytes(21000, "close trace\0"); monitorCheck(fileClose(trace), 21000);
+    copyBytes(21000, "close trace\0"); monitorCheck(close(give trace), 21000);
 }
 
-function monitorTraceResult(words) {
-    if (words === 1 && textMatch(0, copyBytes(1500, "ok"))) { return true; }
-    if (words === 1 && textMatch(0, copyBytes(1500, "fail"))) { return false; }
-    textErrorBytes(memory[1201]); writeError(":"); textErrorNumber(memory[1200]);
-    writeError(": expected ok or fail\n"); fail();
+function monitorTraceError(path, line, result) {
+    textErrorBytes(path); writeError(":"); textErrorNumber(line); writeError(": ");
+    if (result === -84) { writeError("invalid UTF-8\n"); }
+    else if (result === -3) { writeError("too many words\n"); }
+    else { writeError("expected ok or fail\n"); }
+    fail();
 }
 
 function cliReplay(comparing) {
@@ -172,16 +214,25 @@ export function monitorReplay(path, comparing, output) {
     if (comparing && !monitorComparing()) {
         writeError("build with two policy files to compare\n"); fail();
     }
-    textOpen(path);
+    const trace = monitorTraceFile(bytesFromCells(path, cStringLength(path, 4096)), false);
+    const buffer = Buffer.bytes(traceBufferSize());
+    const cursor = 22800;
+    memory[cursor] = 0;
+    memory[cursor + 1] = 0;
     const frame = monitorFrame(0);
     const other = monitorFrame(1);
     let event = 0;
+    let line = 0;
     let differences = 0;
     while (true) {
-        memory[24] = 600000; // discard tokens from the previous record
-        const words = textReadLine();
-        if (words === 0) { break; }
-        const ok = monitorTraceResult(words);
+        line = line + 1;
+        let result = 0;
+        try { result = traceLine(use trace, use buffer, cursor); }
+        catch (error) { copyBytes(21000, "read trace\0"); monitorCheck(error, 21000); }
+        if (result === -1) { break; }
+        if (result === -2) { continue; }
+        if (result < 0) { monitorTraceError(path, line, result); }
+        const ok = result === 1;
         event = event + 1;
         const ruleId = monitorAdvance(frame, 0, event, ok);
         if (comparing) {
@@ -189,6 +240,7 @@ export function monitorReplay(path, comparing, output) {
             if (monitorComparison(output, frame, event, ruleId, other, otherRule)) { differences = differences + 1; }
         } else { monitorAlert(output, frame, event, ruleId); }
     }
+    copyBytes(21000, "close trace\0"); monitorCheck(close(give trace), 21000);
     if (event === 0) { writeError("trace has no probe results\n"); fail(); }
     if (comparing) {
         const start = 22500;
@@ -216,8 +268,8 @@ function resetMonitor() {
 
 export function monitorMain() {
     if (argument(1, 45000) <= 0) { monitorUsage(); }
-    if (textEqual(45000, 23000, copyBytes(23000, "live\0"))) { cliLive(); }
-    else if (textEqual(45000, 23000, copyBytes(23000, "replay\0"))) { cliReplay(false); }
-    else if (textEqual(45000, 23000, copyBytes(23000, "compare\0"))) { cliReplay(true); }
+    if (equalBytes(45000, 23000, copyBytes(23000, "live\0"))) { cliLive(); }
+    else if (equalBytes(45000, 23000, copyBytes(23000, "replay\0"))) { cliReplay(false); }
+    else if (equalBytes(45000, 23000, copyBytes(23000, "compare\0"))) { cliReplay(true); }
     else { monitorUsage(); }
 }
