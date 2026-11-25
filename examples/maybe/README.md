@@ -22,3 +22,27 @@ sh native/ailang run --manifest-path examples/maybe/ailang.toml
 | Приглашение в поп-дуэт | Связь участника с поп-музыкой, включая ещё отсутствующую связь |
 
 Каждый запуск фиксируется в `ForecastAttempts`. `EstimateChanges` получает запись, когда меняется прогноз. Отзыв связи представлен значением `Withdrawn`, а отсутствие прогноза — `EstimateValue.Missing`. Ошибка вычисления записывается в попытке и сохраняет последний прогноз. Все обновления одной попытки публикуются атомарно. [Код демо](src/offers.ail) · [Проверка](../../native/check-maybe.sh)
+
+## Трасса и сравнение правил
+
+Сохраните исходный поток событий и воспроизведите его с объяснением.
+
+```sh
+sh native/ailang run examples/maybe/emit-trace.ail > offers.ailtr
+sh native/ailang run examples/maybe/replay.ail offers.ailtr --explain
+```
+
+Строки `AILOBS` показывают входной кадр, идентификаторы события и предложения, участника, вид записи, источник, правило, значение до и после, исход и причину. `Missing` означает отсутствие значения. `keepPlate=1` отмечает создание намерения. `recordedRules` в исходном потоке хранит версию правил при записи событий.
+
+Скопируйте каталог примера и измените правила в копии. `compare` воспроизводит обе версии на одном потоке, показывает первое расхождение и проверяет исходные свойства на переходах кандидата. `--prefix` сохраняет исходные кадры до расхождения включительно.
+
+```sh
+sh native/ailang compare examples/maybe/replay.ail candidate/replay.ail offers.ailtr --prefix difference.ailtr
+```
+
+Для журнала добавляйте результаты воспроизведения в отдельный файл. Каждый кадр результата содержит исходное событие с его `recordedRules` и применённую версию `appliedRules`. Исходный `offers.ailtr` задаёт полный порядок событий, включая события без наблюдаемого результата.
+
+```sh
+sh native/ailang run examples/maybe/history.ail offers.ailtr >> history.ailtr
+sh native/ailang run candidate/history.ail offers.ailtr --explain >> history.ailtr
+```

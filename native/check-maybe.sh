@@ -6,7 +6,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 mkdir "$work/example"
-cp -R examples/maybe/ailang.toml examples/maybe/src "$work/example/"
+cp -R examples/maybe/ailang.toml examples/maybe/src examples/maybe/emit-trace.ail \
+    examples/maybe/replay.ail examples/maybe/history.ail "$work/example/"
 manifest=$work/example/ailang.toml
 AILANGC="$compiler" sh native/ailang run --manifest-path "$manifest" > "$work/actual"
 cat > "$work/expected" <<'EOF'
@@ -28,4 +29,79 @@ offers.ail::forecast inserts Estimates[$1.offer]
 EOF
 cmp "$work/expected" "$work/forecast"
 
-printf '%s\n' 'Maybe replies, scoped fact subscriptions, estimate changes and forecast errors verified.'
+export AILANGC="$compiler"
+cli() { sh native/ailang "$@"; }
+
+replay=$work/example/replay.ail
+original=$work/example/src/offers.ail
+input=$work/input.ailtr
+cli run "$work/example/emit-trace.ail" > "$input"
+cli run "$replay" "$input" --explain > "$work/actual" 2> "$work/explain"
+[ ! -s "$work/actual" ]
+grep -Fq 'kind=Forecast, source=Hunger, rule=RiceBeerOrHunger, previous=Maybe, current=Missing, outcome=Changed' "$work/explain"
+grep -Fq 'event=42, offer=17, person=1, kind=Reply, source=Reply, rule=AcceptReply, previous=Missing, current=Maybe, outcome=Recorded, reason=None, keepPlate=1' "$work/explain"
+
+sed 's/emitFixture(false)/emitFixture(true)/' "$work/example/emit-trace.ail" > "$work/example/emit-other.ail"
+cli run "$work/example/emit-other.ail" > "$work/other-input.ailtr"
+cli run "$replay" "$work/other-input.ailtr" --explain > "$work/actual" 2> "$work/other-explain"
+grep -Fq 'source=Beer, rule=RiceBeerOrHunger, previous=Maybe, current=Maybe, outcome=Unchanged, reason=Hunger' "$work/other-explain"
+if grep -Fq 'current=Missing' "$work/other-explain"; then exit 1; fi
+
+mkdir "$work/candidate"
+cp -R "$work/example/ailang.toml" "$work/example/src" "$replay" "$work/example/history.ail" "$work/candidate/"
+candidate=$work/candidate/src/offers.ail
+compare() { cli compare "$replay" "$work/candidate/replay.ail" "$input" "$@"; }
+
+sed 's/function activeRuleVersion() { return 1; }/function activeRuleVersion() { return 2; }/' "$original" > "$candidate"
+compare > "$work/comparison"
+grep -Fxq 'Baseline properties PASSED ON TRACE.' "$work/comparison"
+grep -Eq '^Checked baseline transition .*receiveReply \(2 executions\)\.$' "$work/comparison"
+grep -Fxq 'No behavioral difference observed on this trace.' "$work/comparison"
+cli run "$work/example/history.ail" "$input" > "$work/history.ailtr"
+original_bytes=$(wc -c < "$work/history.ailtr")
+sha256sum "$input" > "$work/input.sum"
+cli run "$work/candidate/history.ail" "$input" --explain >> "$work/history.ailtr" 2> "$work/history-explain"
+sha256sum -c "$work/input.sum" >/dev/null
+cli run "$work/example/history.ail" "$input" > "$work/old-history.ailtr"
+head -c "$original_bytes" "$work/history.ailtr" > "$work/history-prefix.ailtr"
+cmp "$work/old-history.ailtr" "$work/history-prefix.ailtr"
+grep -Fq 'recordedRules=1}, appliedRules=2, observation={event=42, offer=17' "$work/history-explain"
+
+sed 's/threshold = volume >= 2000/threshold = volume >= 1900/' "$original" > "$candidate"
+status=0
+compare > "$work/comparison" 2> "$work/diagnostics" || status=$?
+[ "$status" = 1 ]
+grep -Fxq 'First transition difference at event 5.' "$work/comparison"
+grep -Fq 'previous=Maybe, current=Missing, outcome=Changed' "$work/comparison"
+grep -Fq 'previous=Maybe, current=Maybe, outcome=Unchanged' "$work/comparison"
+cli run "$work/candidate/replay.ail" "$input" --explain > "$work/actual" 2> "$work/candidate-explain"
+for report in "$work/explain" "$work/candidate-explain"; do
+    grep -Eq '^AILOBS.*event=14, offer=17, person=1, kind=Forecast,.*current=Maybe' "$report"
+    grep -Eq '^AILOBS.*event=43, offer=17, person=1, kind=Reply,.*current=No' "$report"
+done
+
+sed 's/kind: ObservedKind.Reply,/kind: ObservedKind.Forecast,/' "$original" > "$candidate"
+status=0
+compare --prefix "$work/observation-prefix.ailtr" > "$work/comparison" 2> "$work/diagnostics" || status=$?
+[ "$status" = 1 ]
+grep -Fxq 'First observation difference at event 7.' "$work/comparison"
+grep -Fq 'event=42, offer=17, person=1, kind=Forecast, source=Reply' "$work/comparison"
+
+sed -e '/^property journal_preserves_actor/,/^    require /d' \
+    -e '/^        && after.ReplyHistory/d' \
+    -e '/^    const reply = Reply {/i\    let answer = input.answer;\n    if (answer === Answer.Maybe) { answer = Answer.No; }' \
+    -e '/^    const reply = Reply {/s/answer: input.answer/answer: answer/' "$original" > "$candidate"
+status=0
+compare --prefix "$work/reply-prefix.ailtr" > "$work/comparison" 2> "$work/diagnostics" || status=$?
+[ "$status" = 1 ]
+cmp "$work/observation-prefix.ailtr" "$work/reply-prefix.ailtr"
+grep -Fxq 'First transition difference at event 7.' "$work/comparison"
+grep -Fq 'kind=Reply, source=Reply, rule=AcceptReply, previous=Missing, current=Maybe, outcome=Recorded, reason=None, keepPlate=1' "$work/comparison"
+grep -Fq 'kind=Reply, source=Reply, rule=AcceptReply, previous=Missing, current=No, outcome=Recorded, reason=None, keepPlate=0' "$work/comparison"
+grep -Fxq 'Baseline property violation on the candidate draft.' "$work/diagnostics"
+grep -Fq 'StateProperty: journal_preserves_actor' "$work/diagnostics"
+cli run "$replay" "$work/reply-prefix.ailtr" --explain > "$work/actual" 2> "$work/prefix-explain"
+grep -Eq '^AILOBS.*event=42, offer=17, person=1, kind=Reply,.*current=Maybe' "$work/prefix-explain"
+if grep -Eq '^AILOBS.*event=43,' "$work/prefix-explain"; then exit 1; fi
+
+printf '%s\n' 'Maybe replies, reactive estimates, versioned history and first replay differences verified.'

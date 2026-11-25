@@ -10,14 +10,19 @@ enum Cause { Opening, Beer, Hunger, PopLink }
 enum Affinity { Withdrawn, Possible, Likes, Dislikes }
 enum EstimateValue { Missing, Yes, No, Maybe }
 enum EvaluationError { None, InvalidBeer }
+enum Reason { None, Hunger, BeerThreshold, FixedRejection, PopAffinity, InvalidBeer }
+enum OfferEventKind { Open, Observe, Beer, Hunger, PopLink, Reply, Close }
+enum ObservedKind { Forecast, Reply }
+enum Rule { SaladBeer, RiceBeerOrHunger, Chicken, PopPreference, AcceptReply }
+enum Outcome { Changed, Unchanged, Failed, Recorded, Duplicate, Forbidden, Closed, ConflictingEvent }
 
 record Offer { participant: PersonId, subject: Subject, closed: i64 }
 record Estimate { value: EstimateValue }
 record EvaluationKey { offer: OfferId, person: PersonId }
-record Evaluation { value: EstimateValue, error: EvaluationError }
+record Evaluation { value: EstimateValue, error: EvaluationError, reason: Reason }
 record ForecastAttempt {
     offer: OfferId, person: PersonId, cause: Cause,
-    previous: EstimateValue, current: EstimateValue, error: EvaluationError
+    previous: EstimateValue, current: EstimateValue, error: EvaluationError, reason: Reason
 }
 record BeerFact { milliliters: i64 }
 record HungerFact { hungry: i64 }
@@ -27,6 +32,18 @@ record ObservationHead { first: OfferId }
 record ReplyInput { offer: OfferId, event: EventId, answer: Answer }
 record Reply { offer: OfferId, author: PersonId, event: EventId, answer: Answer }
 record KeepPlate { offer: OfferId, event: EventId }
+record OfferEvent schema "maybe.offer.event" version 1 {
+    event @1: EventId, kind @2: OfferEventKind, offer @3: OfferId, person @4: PersonId,
+    subject @5: Subject, amount @6: i64, affinity @7: Affinity, answer @8: Answer, recordedRules @9: i64
+}
+record OfferObservation schema "maybe.offer.observation" version 1 {
+    event @1: EventId, offer @2: OfferId, person @3: PersonId, kind @4: ObservedKind,
+    source @5: OfferEventKind, rule @6: Rule, previous @7: EstimateValue, current @8: EstimateValue,
+    outcome @9: Outcome, reason @10: Reason, keepPlate @11: i64
+}
+record OfferHistory schema "maybe.offer.history" version 1 {
+    input @1: OfferEvent, appliedRules @2: i64, observation @3: OfferObservation
+}
 
 state Offers[OfferId]: Offer;
 state Estimates[OfferId]: Estimate;
@@ -54,18 +71,21 @@ function evaluate(input: EvaluationKey, subject: Subject) -> Evaluation
     reads Beer[input.person], Hunger[input.person], PopLinks[input.person]
 {
     let value = EstimateValue.Missing;
+    let reason = Reason.None;
     let threshold = false;
     if (dependsOn(subject, Cause.Beer) && Beer.has(input.person)) {
         const volume = Beer[input.person].milliliters;
-        if (volume < 0) { return Evaluation { value: value, error: EvaluationError.InvalidBeer }; }
+        if (volume < 0) { return Evaluation { value: value, error: EvaluationError.InvalidBeer, reason: Reason.InvalidBeer }; }
         threshold = volume >= 2000;
     }
+    if (threshold) { value = EstimateValue.Maybe; reason = Reason.BeerThreshold; }
     if (dependsOn(subject, Cause.Hunger) && Hunger.has(input.person) && Hunger[input.person].hungry) {
         value = EstimateValue.Maybe;
+        reason = Reason.Hunger;
     }
-    if (threshold) { value = EstimateValue.Maybe; }
-    if (subject === Subject.Chicken) { value = EstimateValue.No; }
+    if (subject === Subject.Chicken) { value = EstimateValue.No; reason = Reason.FixedRejection; }
     if (dependsOn(subject, Cause.PopLink) && PopLinks.has(input.person)) {
+        reason = Reason.PopAffinity;
         match PopLinks[input.person].affinity {
             Affinity.Withdrawn { value = EstimateValue.Missing; }
             Affinity.Possible { value = EstimateValue.Maybe; }
@@ -73,7 +93,7 @@ function evaluate(input: EvaluationKey, subject: Subject) -> Evaluation
             Affinity.Dislikes { value = EstimateValue.No; }
         }
     }
-    return Evaluation { value: value, error: EvaluationError.None };
+    return Evaluation { value: value, error: EvaluationError.None, reason: reason };
 }
 
 function updateEstimate(input: EvaluationKey, cause: Cause) -> ForecastAttempt
@@ -94,7 +114,7 @@ function updateEstimate(input: EvaluationKey, cause: Cause) -> ForecastAttempt
         else { Estimates.insert(input.offer, Estimate { value: current }); }
     }
     return ForecastAttempt { offer: input.offer, person: input.person, cause: cause, previous: previous,
-        current: current, error: evaluation.error };
+        current: current, error: evaluation.error, reason: evaluation.reason };
 }
 
 transition forecast(input: EvaluationKey) -> ForecastAttempt
@@ -175,13 +195,13 @@ transition receiveReply(input: ReplyInput, author: PersonId) -> Delivery
     if (offer.closed) { return Delivery.Closed; }
 
     const hasReply = Replies.has(input.offer);
-    const enteredMaybe = input.answer === Answer.Maybe
+    const enteredMaybe = reply.answer === Answer.Maybe
         && (!hasReply || Replies[input.offer].answer !== Answer.Maybe);
     ReplyHistory.insert(input.event, reply);
     if (hasReply) {
         change Replies[input.offer] as current {
             current.event = input.event;
-            current.answer = input.answer;
+            current.answer = reply.answer;
         }
     } else { Replies.insert(input.offer, reply); }
     if (enteredMaybe) {
@@ -255,6 +275,116 @@ function fromLina(input: ReplyInput) -> Delivery { return receiveReply(input, li
 
 function event(offer: OfferId, number: i64, answer: Answer) -> ReplyInput {
     return ReplyInput { offer: offer, event: EventId(number), answer: answer };
+}
+
+function activeRuleVersion() { return 1; }
+
+function policyRule(subject: Subject) -> Rule {
+    match subject {
+        Subject.Salad { return Rule.SaladBeer; }
+        Subject.Rice { return Rule.RiceBeerOrHunger; }
+        Subject.Chicken { return Rule.Chicken; }
+        Subject.PopInvite { return Rule.PopPreference; }
+    }
+}
+
+function replyValue(offer: OfferId) -> EstimateValue {
+    if (!Replies.has(offer)) { return EstimateValue.Missing; }
+    match Replies[offer].answer {
+        Answer.Yes { return EstimateValue.Yes; }
+        Answer.No { return EstimateValue.No; }
+        Answer.Maybe { return EstimateValue.Maybe; }
+    }
+}
+
+function deliveryOutcome(delivery: Delivery) -> Outcome {
+    match delivery {
+        Delivery.Recorded { return Outcome.Recorded; }
+        Delivery.Duplicate { return Outcome.Duplicate; }
+        Delivery.Forbidden { return Outcome.Forbidden; }
+        Delivery.Closed { return Outcome.Closed; }
+        Delivery.ConflictingEvent { return Outcome.ConflictingEvent; }
+    }
+}
+
+function reportOffer(input: OfferEvent, observation: OfferObservation, history: i64) {
+    if (history) {
+        const row = OfferHistory { input: input, appliedRules: activeRuleVersion(), observation: observation };
+        trace.write(row);
+        trace.observe(row);
+    } else { trace.observe(observation); }
+}
+
+function reportForecast(input: OfferEvent, attempt: ForecastAttempt, history: i64) {
+    let outcome = Outcome.Unchanged;
+    if (attempt.error !== EvaluationError.None) { outcome = Outcome.Failed; }
+    else if (attempt.previous !== attempt.current) { outcome = Outcome.Changed; }
+    reportOffer(input, OfferObservation {
+        event: input.event, offer: attempt.offer, person: attempt.person, kind: ObservedKind.Forecast,
+        source: input.kind, rule: policyRule(Offers[attempt.offer].subject), previous: attempt.previous,
+        current: attempt.current, outcome: outcome, reason: attempt.reason, keepPlate: false
+    }, history);
+}
+
+function replayReply(input: OfferEvent, history: i64) {
+    const previous = replyValue(input.offer);
+    // Replayed credentials come from the recorded session envelope.
+    const delivery = receiveReply(ReplyInput { offer: input.offer, event: input.event, answer: input.answer }, input.person);
+    reportOffer(input, OfferObservation {
+        event: input.event, offer: input.offer, person: input.person, kind: ObservedKind.Reply,
+        source: input.kind, rule: Rule.AcceptReply, previous: previous, current: replyValue(input.offer),
+        outcome: deliveryOutcome(delivery), reason: Reason.None,
+        keepPlate: delivery === Delivery.Recorded && KeepPlateIntents.has(input.event)
+    }, history);
+}
+
+function applyOfferEvent(input: OfferEvent, serial: i64, history: i64) {
+    match input.kind {
+        OfferEventKind.Open { seedOffer(input.offer, input.person, input.subject); }
+        OfferEventKind.Observe { return observe(input.offer, serial); }
+        OfferEventKind.Beer { return publishBeer(input.person, input.amount, serial); }
+        OfferEventKind.Hunger { return publishHunger(input.person, input.amount, serial); }
+        OfferEventKind.PopLink { return publishPopLink(input.person, input.affinity, serial); }
+        OfferEventKind.Reply { replayReply(input, history); }
+        OfferEventKind.Close { closeOffer(input.offer); }
+    }
+    return serial;
+}
+
+export function replayOffers(history: i64) {
+    let serial = 1;
+    while (trace.more()) {
+        const input = trace.read(OfferEvent);
+        const next = applyOfferEvent(input, serial, history);
+        while (serial < next) {
+            reportForecast(input, ForecastAttempts[RevisionId(serial)], history);
+            serial = serial + 1;
+        }
+    }
+}
+
+function writeFixtureEvent(number: i64, kind: OfferEventKind, amount: i64, answer: Answer) {
+    trace.write(OfferEvent {
+        event: EventId(number), kind: kind, offer: OfferId(17), person: sasha(), subject: Subject.Rice,
+        amount: amount, affinity: Affinity.Withdrawn, answer: answer, recordedRules: activeRuleVersion()
+    });
+}
+
+export function emitFixture(beerFirst: i64) {
+    writeFixtureEvent(10, OfferEventKind.Open, 0, Answer.No);
+    writeFixtureEvent(11, OfferEventKind.Hunger, true, Answer.No);
+    writeFixtureEvent(12, OfferEventKind.Beer, 1900, Answer.No);
+    writeFixtureEvent(13, OfferEventKind.Observe, 0, Answer.No);
+    if (beerFirst) {
+        writeFixtureEvent(14, OfferEventKind.Beer, 2000, Answer.No);
+        writeFixtureEvent(15, OfferEventKind.Hunger, false, Answer.No);
+    } else {
+        writeFixtureEvent(15, OfferEventKind.Hunger, false, Answer.No);
+        writeFixtureEvent(14, OfferEventKind.Beer, 2000, Answer.No);
+    }
+    writeFixtureEvent(42, OfferEventKind.Reply, 0, Answer.Maybe);
+    writeFixtureEvent(43, OfferEventKind.Reply, 0, Answer.No);
+    writeFixtureEvent(16, OfferEventKind.Close, 0, Answer.No);
 }
 
 export function runDemo() {
