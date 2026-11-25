@@ -14,7 +14,7 @@ mkdir -p "$out/stage0" "$out/stage1" "$out/stage2" "$out/stage3"
 
 cp "$seed" "$out/stage0/ailangc"
 sed 's/^export function /function /' bootstrap/lexer.ail > "$out/compiler.ail"
-cat bootstrap/frontend.ail bootstrap/types.ail bootstrap/records.ail bootstrap/trace.ail bootstrap/units.ail bootstrap/packages.ail bootstrap/generation.ail bootstrap/stdlib.ail bootstrap/aot.ail bootstrap/ailangc.ail >> "$out/compiler.ail"
+cat bootstrap/frontend.ail bootstrap/types.ail bootstrap/records.ail bootstrap/trace.ail bootstrap/migrations.ail bootstrap/units.ail bootstrap/packages.ail bootstrap/generation.ail bootstrap/stdlib.ail bootstrap/aot.ail bootstrap/ailangc.ail >> "$out/compiler.ail"
 "$out/stage0/ailangc" "$out/compiler.ail" -o "$out/stage1/ailangc"
 "$out/stage1/ailangc" < "$out/compiler.ail" > "$out/stage2/ailangc"
 chmod +x "$out/stage2/ailangc"
