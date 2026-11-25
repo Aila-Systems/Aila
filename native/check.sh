@@ -27,6 +27,7 @@ sh native/check-maybe.sh "$seed"
 sh native/check-packages.sh "$seed"
 sh native/check-build.sh "$seed"
 sh native/check-workspace.sh "$seed"
+sh native/check-package-edit.sh "$seed"
 sh native/check-generation.sh "$seed"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
