@@ -4,6 +4,21 @@ cd "$(dirname "$0")/../.."
 policy=examples/monitor/policy.ail
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+project=$PWD
+compiler=${AILANGC:-$project/target/native/ailangc}
+builder=${AILANGBUILD:-$(dirname -- "$compiler")/ailang-build}
+if [ ! -x "$builder" ]; then
+    "$compiler" tools/build/main.ail -o "$work/ailang-build"
+    builder=$work/ailang-build
+fi
+AILANGC="$compiler" AILANGBUILD="$builder" unshare --user --map-root-user --net sh -c '
+    set -eu
+    ip link set lo up
+    exec "$@"
+' sh "$project/native/ailang" test --manifest-path "$project/examples/monitor/ailang.toml" \
+    > "$work/native-test.out" 2> "$work/native-test.err"
+grep -Fxq 'PASS live.ail' "$work/native-test.err"
+grep -Fxq 'Compared 7 probes; 2 differences' "$work/native-test.out"
 sh examples/monitor/build.sh "$work/ail-monitor"
 readelf -lW "$work/ail-monitor" > "$work/headers"
 if grep -q INTERP "$work/headers"; then exit 1; fi
@@ -48,6 +63,6 @@ status=0
 sh examples/monitor/build.sh "$work/malformed" "$work/malformed.ail" 2> "$work/error" || status=$?
 [ "$status" = 2 ]
 [ ! -e "$work/malformed" ]
-grep -Fq 'malformed.ail:3: invalid comparison value' "$work/error"
+grep -Fq 'policy.ail:3: invalid comparison value' "$work/error"
 
 printf '%s\n' 'Probe comparison, baseline properties and conflicting rules verified.'

@@ -12,7 +12,8 @@ root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 
 cp "$seed" "$root/seed"
-cat bootstrap/lexer.ail bootstrap/frontend.ail bootstrap/units.ail bootstrap/packages.ail bootstrap/generation.ail bootstrap/stdlib.ail bootstrap/aot.ail bootstrap/ailangc.ail > "$root/compiler.ail"
+sed 's/^export function /function /' bootstrap/lexer.ail > "$root/compiler.ail"
+cat bootstrap/frontend.ail bootstrap/units.ail bootstrap/packages.ail bootstrap/generation.ail bootstrap/stdlib.ail bootstrap/aot.ail bootstrap/ailangc.ail >> "$root/compiler.ail"
 cp examples/script/hello.ail examples/script/echo.ail "$root/"
 printf 'AILang\000\377\n' > "$root/input"
 
@@ -48,7 +49,7 @@ cmp "$root/result" "$root/input"
 check_image "$root/stage3"
 
 cp examples/position.ail examples/position-regression.ail examples/late-packet.trace "$root/"
-cat bootstrap/lexer.ail native/packet-text.ail > "$root/packet-common.ail"
+sh bootstrap/rules-source.sh > "$root/packet-common.ail"
 cat "$root/packet-common.ail" native/packet-compile.ail > "$root/packet-compile.ail"
 isolated /stage3 /packet-compile.ail -o /packet-compile
 isolated /packet-compile /position.ail /position-regression.ail > "$root/predicates.ail"

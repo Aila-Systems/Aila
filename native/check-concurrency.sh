@@ -10,8 +10,9 @@ timeout 10 "$work/try" > "$work/actual"
 printf 'try ok\n' > "$work/expected"
 cmp "$work/actual" "$work/expected"
 
-cat native/files.ail native/sockets.ail tests/native/threads.ail > "$work/threads.ail"
-"$compiler" "$work/threads.ail" -o "$work/threads"
+cp "$compiler" "$work/ailangc"
+cp -R stdlib "$work/stdlib"
+"$work/ailangc" tests/native/threads.ail -o "$work/threads"
 printf A > "$work/a"
 printf B > "$work/b"
 timeout 10 bwrap --unshare-all --die-with-parent --clearenv --bind "$work" / --chdir / \

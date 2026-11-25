@@ -6,9 +6,9 @@
 
 ```sh
 sh bootstrap/install-native.sh
-sh examples/monitor/build.sh
-target/monitor/ail-monitor live 127.0.0.1 8080 target/monitor/probes.trace 1000 10
-target/monitor/ail-monitor replay target/monitor/probes.trace
+native/ailang build --manifest-path examples/monitor/ailang.toml
+examples/monitor/target/debug/ail-monitor live 127.0.0.1 8080 examples/monitor/target/probes.trace 1000 10
+examples/monitor/target/debug/ail-monitor replay examples/monitor/target/probes.trace
 ```
 
 Сборка создаёт самостоятельный ELF для Linux x86-64. В команде `live` последние два аргумента задают интервал в миллисекундах и число проверок. Интервал по умолчанию равен 1000 мс. Число проверок `0` или пропущенный аргумент означают непрерывную работу. Отдельная попытка подключения ждёт до 500 мс. Успешное TCP-подключение считается доступностью порта.
@@ -17,22 +17,20 @@ target/monitor/ail-monitor replay target/monitor/probes.trace
 
 ## Правила и свойства
 
-Условия и пороги лежат в [policy.ail](policy.ail). Компилятор правил на AILang превращает `given` и `require` в функции. `replace status` и `emit` задают состояние и уведомление, которые правило предлагает для этого события.
+Условия и пороги лежат в [policy.ail](../probe-policy/policy.ail). Сборщик читает [манифест библиотеки `probe-policy`](../probe-policy/ailang.toml), компилирует генератор правил и передаёт ему обе политики. Генератор превращает `given` и `require` в функции, а библиотека импортирует результат из `generated/policy.ail`. `replace status` и `emit` задают предложенное состояние и уведомление.
 
 На каждой проверке `probe.failures` и `probe.successes` учитывают текущую попытку и длину непрерывной серии. `probe.result` принимает `Ok` или `Failed`. В правилах доступно исходное состояние `before.status`. Свойства также видят `after.status` и `emitted.incident`. Если совпали два правила, монитор сообщает их имена и номер события. Если нарушено свойство, он сообщает имя свойства, правило и состояния до и после. Проверка выполняется до сохранения перехода и публикации уведомления.
 
 ## Сравнение правил
 
 ```sh
-sed 's/probe.failures >= 3/probe.failures >= 2/' examples/monitor/policy.ail > target/monitor/earlier.ail
-sh examples/monitor/build.sh target/monitor/compare-monitor examples/monitor/policy.ail target/monitor/earlier.ail
-target/monitor/compare-monitor compare target/monitor/probes.trace
+examples/monitor/target/debug/ail-monitor compare examples/monitor/target/probes.trace
 ```
 
-`compare` показывает номера проверок, на которых различаются состояние или уведомление. Он проверяет свойства исходной политики на обеих версиях и дополнительно проверяет свойства кандидата. При нарушении свойства или конфликте правил процесс завершается с кодом `2`. Отчёт об отличиях при выполненных свойствах завершается с кодом `0`.
+В пакете есть [кандидат с порогом 2](../probe-policy/policy-earlier.ail). `compare` показывает номера проверок, на которых различаются состояние или уведомление. Он проверяет свойства исходной политики на обеих версиях и дополнительно проверяет свойства кандидата. При нарушении свойства или конфликте правил процесс завершается с кодом `2`. Отчёт об отличиях при выполненных свойствах завершается с кодом `0`. Команда `sh examples/monitor/build.sh <выход> <исходная-политика> [кандидат]` собирает вариант из указанных файлов в отдельном рабочем каталоге.
 
 ```sh
 sh examples/monitor/check.sh
 ```
 
-Проверка запускает монитор в отдельном сетевом пространстве имён. Она открывает реальный TCP-порт во время выполнения, сверяет уведомления живого монитора с `replay`, сравнивает пороги открытия и проверяет, что повторное открытие и конфликт правил отклоняются.
+Сценарий запускает `ailang test` в отдельном сетевом пространстве имён и дополнительно проверяет CLI-процессы. Нативный тест открывает реальный TCP-порт во время выполнения, сверяет уведомления `live` с `replay`, сравнивает пороги и проверяет отклонение повторного открытия.

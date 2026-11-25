@@ -41,13 +41,15 @@ cat > "$work/rules/ailang.toml" <<'TOML'
 [package]
 name = "rules"
 version = "0.1.0"
+[dependencies]
+rule_text = { path = "../rule-text" }
 [generate.probe]
-tool = "src/probe-compiler.ail"
+tool = "src/policy-compile.ail"
 inputs = ["policy.ail"]
 output = "policy.ail"
 TOML
-cat bootstrap/lexer.ail native/packet-text.ail examples/monitor/model.ail \
-    examples/monitor/policy-compile.ail > "$work/rules/src/probe-compiler.ail"
+cp -R tools/rule-text "$work/"
+cp examples/probe-policy/src/model.ail examples/probe-policy/src/policy-compile.ail "$work/rules/src/"
 cp examples/monitor/policy.ail "$work/rules/policy.ail"
 cat > "$work/rules/src/lib.ail" <<'AILANG'
 import { monitorGiven } from "generated/policy.ail";

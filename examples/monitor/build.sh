@@ -5,7 +5,6 @@ compiler=${AILANGC:-$project/target/native/ailangc}
 example=$project/examples/monitor
 output=${1:-target/monitor/ail-monitor}
 if [ "$#" -gt 0 ]; then shift; fi
-if [ "$#" -eq 0 ]; then set -- "$example/policy.ail"; fi
 if [ "$#" -gt 2 ]; then
     printf '%s\n' 'usage: build.sh [output [baseline [candidate]]]' >&2
     exit 2
@@ -18,12 +17,28 @@ for policy do
 done
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-cat "$project/bootstrap/lexer.ail" "$project/native/packet-text.ail" "$example/model.ail" \
-    "$example/policy-compile.ail" > "$work/compiler.ail"
-"$compiler" "$work/compiler.ail" -o "$work/policy-compile"
-"$work/policy-compile" "$@" > "$work/policy.ail"
-cat "$project/native/files.ail" "$project/native/sockets.ail" "$project/bootstrap/lexer.ail" \
-    "$project/native/packet-text.ail" "$example/model.ail" "$work/policy.ail" \
-    "$example/state.ail" "$example/monitor.ail" > "$work/monitor.ail"
+builder=${AILANGBUILD:-$(dirname -- "$compiler")/ailang-build}
+if [ ! -x "$builder" ]; then
+    "$compiler" "$project/tools/build/main.ail" -o "$work/ailang-build"
+    builder=$work/ailang-build
+fi
+if [ "$#" -gt 0 ]; then
+    # Construct an independent manifest for explicit baseline and candidate files.
+    mkdir -p "$work/examples/monitor" "$work/examples/probe-policy" "$work/tools"
+    cp -R "$example/src" "$example/ailang.toml" "$work/examples/monitor/"
+    cp -R "$project/examples/probe-policy/src" "$work/examples/probe-policy/"
+    cp -R "$project/tools/rule-text" "$work/tools/"
+    rules=$work/examples/probe-policy
+    cp "$1" "$rules/policy.ail"
+    inputs='["policy.ail"]'
+    if [ "$#" -eq 2 ]; then
+        cp "$2" "$rules/candidate.ail"
+        inputs='["policy.ail", "candidate.ail"]'
+    fi
+    sed "s/^inputs = .*/inputs = $inputs/" "$project/examples/probe-policy/ailang.toml" > "$rules/ailang.toml"
+    example=$work/examples/monitor
+fi
+"$builder" "$compiler" build --manifest-path "$example/ailang.toml"
 mkdir -p -- "$(dirname -- "$output")"
-"$compiler" "$work/monitor.ail" -o "$output"
+artifact=$example/target/debug/ail-monitor
+if [ ! "$artifact" -ef "$output" ]; then install -m 0755 -- "$artifact" "$output"; fi

@@ -6,7 +6,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 cp "$seed" "$work/ailangc"
-cat native/files.ail native/sockets.ail native/netlink.ail tests/native/netlink.ail > "$work/netlink.ail"
+cp -R stdlib "$work/stdlib"
+cp tests/native/netlink.ail "$work/netlink.ail"
 bwrap --unshare-all --die-with-parent --clearenv --bind "$work" / --chdir / \
     /ailangc /netlink.ail -o /netlink
 

@@ -18,11 +18,11 @@
 
 ```sh
 sh bootstrap/install-native.sh
-sh examples/tunnel/build.sh
+native/ailang build --manifest-path examples/tunnel/ailang.toml
 sh examples/tunnel/check.sh
 ```
 
-Сборка создаёт `target/tunnel/ail-tunnel` нативным `ailangc`. Проверка запускает два процесса в отдельных сетевых пространствах имён, соединённых `veth`. Она сверяет байты формата, отбрасывание ошибочных датаграмм и фильтрацию постороннего UDP-порта. Ping проходит в обе стороны, включая IPv4-пакет размером ровно 1400 байтов. [HTTP-сервис AILang](../http/README.md) отвечает по адресу туннеля. Скрипт завершает процессы и проверяет удаление интерфейсов.
+Сборка создаёт `examples/tunnel/target/debug/ail-tunnel` с импортами `std/net` и `std/os/linux`. Проверка запускает два процесса в отдельных сетевых пространствах имён, соединённых `veth`. Она сверяет байты формата, отбрасывание ошибочных датаграмм и фильтрацию постороннего UDP-порта. Ping проходит в обе стороны, включая IPv4-пакет размером ровно 1400 байтов. [HTTP-сервис AILang](../http/README.md) отвечает по адресу туннеля. Скрипт завершает процессы и проверяет удаление интерфейсов.
 
 Для проверки нужны Linux x86-64 с `/dev/net/tun` и пользовательскими пространствами имён, iproute2, Python 3, Bubblewrap, ping и curl. Создание TUN требует `CAP_NET_ADMIN` в своём сетевом пространстве имён. [Документация Linux TUN/TAP](https://docs.kernel.org/networking/tuntap.html)
 
