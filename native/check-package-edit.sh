@@ -111,6 +111,19 @@ source.write_text("transition changeState() { write(1); }\n")
 d = error(cli("check", "--diagnostics=json", cwd=app, status=2), "STATE011")
 assert d["related"][0]["message"] == "effect 'write' in 'changeState'"
 
+suffix = ' "quote"\\slash\ttab\nline'
+compiler_app = package("compiler" + suffix, "compiler-app", "export function broken() { absent(); }\n")
+builder_app = package("builder" + suffix, "builder-app")
+(builder_app / "src/main.ail").mkdir()
+for project, code, path in ((compiler_app, "AIL011", "src/lib.ail"),
+                            (builder_app, "BUILD002", "src/main.ail")):
+    graph = cli("tree", "--json", cwd=project)
+    diagnostic = cli("check", "--diagnostics=json", cwd=project, status=2)
+    assert json.loads(graph.stdout)["packages"][0]["manifest"] == str(project / "ailang.toml")
+    assert error(diagnostic, code)["path"] == str(project / path)
+    for text in (graph.stdout, diagnostic.stderr):
+        assert all(escape in text for escape in (r'\"quote\"', r'\\slash', r'\u0009', r'\u000a')), text
+
 workspace = root / "ailang.toml"
 workspace.write_text('[workspace]\nmembers = ["second", "third"]\n')
 error(cli("check", "-p", "absent", "--diagnostics=json", status=2), "WORK006")
