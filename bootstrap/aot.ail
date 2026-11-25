@@ -131,6 +131,8 @@ function ownsStateLock() { return 616; }
 function passedTransaction() { return 624; }
 function traceInputOffset() { return 632; }
 function sharedStateMapping() { return dataBase() + 896; } // base, byte length, lock word
+function taskStaging() { return 928; } // mapping and byte length in the launching thread
+function workerStart() { return 944; } // 0 raw, 1 pending, 2 released, 3 cancelled
 function resourceStackSize() {
     if (memory[110] === 0) { return 0; }
     return 8 * page();
@@ -1263,12 +1265,17 @@ function arenaRuntime(entry, done) {
     const mapped = label();
     const traceOffset = label();
     const oracleOutput = label();
+    const staging = label();
+    const discardStaging = label();
+    const signalWorker = label();
+    const workerReturn = label();
     const reserve = label();
     const allocate = label();
     const update = label();
     const load = label();
     const success = label();
     const invalid = label();
+    const tasks = memory[88] !== 0;
 
     bind(entry);
     loadContext(1, workerSlot());
@@ -1290,6 +1297,16 @@ function arenaRuntime(entry, done) {
     if (memory[116]) { ioDispatch(67, oracleOutput); }
     ioDispatch(68, writeBytes);
     ioDispatch(69, appendBytes);
+    if (tasks) {
+        ioDispatch(70, staging);
+        ioDispatch(71, staging);
+        ioDispatch(72, staging);
+        ioDispatch(73, discardStaging);
+        ioDispatch(74, signalWorker);
+        ioDispatch(75, workerReturn);
+        ioDispatch(76, workerReturn);
+        ioDispatch(77, workerReturn);
+    }
     emitBytes(0x38f88348, 4); // cmp rax, 56
     branch(0x82, invalid);
     emitBytes(0x3af88348, 4); // cmp rax, 58
@@ -1297,6 +1314,16 @@ function arenaRuntime(entry, done) {
     movImmediate(7, 15);
     loadRegister(6, 1);
     loadRegister(2, 2);
+    jump(select);
+
+    if (tasks) {
+        bind(staging);
+        emitBytes(0x0ee883, 3); // sub eax, 14 (staging operations share the arena implementation)
+        contextAddress(9, taskStaging());
+        loadRegister(6, 1);
+        loadRegister(2, 2);
+        jump(mapped);
+    }
 
     bind(select);
     emitBytes(0x04e7c148, 4); // shl rdi, 4
@@ -1388,6 +1415,21 @@ function arenaRuntime(entry, done) {
         emitBytes(0xd03948, 3); // cmp rax, rdx
         branch(0x85, invalid);
         jump(success);
+    }
+    if (tasks) {
+        bind(discardStaging);
+        loadContext(7, taskStaging());
+        emitBytes(0xff8548, 3); // test rdi, rdi
+        branch(0x84, success);
+        loadContext(6, taskStaging() + 8);
+        syscall(11); // munmap
+        emitBytes(0xc08548, 3);
+        branch(0x85, done);
+        saveContext(0, taskStaging());
+        saveContext(0, taskStaging() + 8);
+        emitByte(0xc3);
+        workerSignalRuntime(signalWorker, invalid);
+        workerReturnRuntime(workerReturn, invalid);
     }
 }
 
@@ -2177,6 +2219,146 @@ function requireMainThread() {
     branch(0x85, mainOnlyLabel());
 }
 
+function installTaskStaging() {
+    const direct = label();
+    loadContext(0, taskStaging());
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x84, direct);
+    emitBytes(0x828948, 3); emitBytes(880, 4); // mov [rdx+record mapping], rax
+    loadContext(0, taskStaging() + 8);
+    emitBytes(0x828948, 3); emitBytes(888, 4);
+    emitBytes(0x82c7, 2); emitBytes(workerStart(), 4); emitBytes(1, 4);
+    bind(direct);
+}
+
+function waitForWorkerRelease(cancelled) {
+    const retry = label();
+    const ready = label();
+    const direct = label();
+    bind(retry);
+    contextOperand(0x8b, 2, workerStart(), false); // mov edx, [r12+workerStart]
+    emitBytes(0xd285, 2); // test edx, edx
+    branch(0x84, direct);
+    emitBytes(0x01fa83, 3); // cmp edx, 1
+    branch(0x85, ready);
+    contextAddress(7, workerStart());
+    movImmediate(6, 128); // FUTEX_WAIT_PRIVATE
+    emitBytes(0xd23145, 3); // xor r10d, r10d (no timeout)
+    syscall(202);
+    jump(retry);
+    bind(ready);
+    emitBytes(0x02fa83, 3); // cmp edx, 2
+    branch(0x85, cancelled);
+    bind(direct);
+}
+
+function findWorkerSlot(invalid) {
+    const search = label();
+    const found = label();
+    loadContext(1, workerSlot());
+    emitBytes(0xc98548, 3);
+    branch(0x85, invalid);
+    loadRegister(0, 1); // task handle
+    emitBytes(0xc08548, 3);
+    branch(0x8e, invalid);
+    emitBytes(0xb941, 2); emitBytes(taskTable(), 4); // mov r9d, first slot
+    bind(search);
+    emitBytes(0x013b49, 3); // cmp rax, [r9]
+    branch(0x84, found);
+    emitBytes(0x18c18349, 4); // add r9, 24
+    emitBytes(0xf98149, 3); emitBytes(taskTable() + taskLimit() * 24, 4);
+    branch(0x82, search);
+    jump(invalid);
+    bind(found);
+}
+
+function workerSignalRuntime(signal, invalid) {
+    const finish = label();
+    const wake = label();
+    bind(signal);
+    findWorkerSlot(invalid);
+    loadRegister(2, 2); // inspect, release or cancel
+    emitBytes(0x01fa8348, 4); // cmp rdx, 1
+    branch(0x82, invalid);
+    emitBytes(0x03fa8348, 4);
+    branch(0x87, invalid);
+    emitBytes(0x08798b49, 4); // mov rdi, [r9+8] (context)
+    emitBytes(0xbf8d48, 3); emitBytes(workerStart(), 4);
+    emitBytes(0x013f83, 3); // cmp dword [rdi], 1
+    branch(0x85, invalid);
+    emitBytes(0x01fa83, 3); // cmp edx, 1
+    branch(0x84, finish);
+    emitBytes(0x1789, 2); // mov [rdi], edx
+    movImmediate(6, 129); // FUTEX_WAKE_PRIVATE
+    movImmediate(2, 1);
+    bind(wake);
+    syscall(202);
+    retryInterrupted(wake);
+    bind(finish);
+    emitBytes(0xc031, 2); // xor eax, eax
+    emitByte(0xc3);
+}
+
+function waitForTaskFinish(wait, ready, rejected) {
+    bind(wait);
+    emitBytes(0x10518b41, 4); // mov edx, [r9 + 16] (kernel TID)
+    emitBytes(0xd285, 2);
+    branch(0x84, ready);
+    emitBytes(0x10798d49, 4); // lea rdi, [r9 + 16]
+    emitBytes(0xf631, 2); // xor esi, esi (FUTEX_WAIT)
+    emitBytes(0xd23145, 3); // xor r10d, r10d (no timeout)
+    syscall(202);
+    retryInterrupted(wait);
+    emitBytes(0xf5f883, 3); // cmp eax, -EAGAIN (TID changed before wait)
+    branch(0x84, wait);
+    emitBytes(0xc08548, 3);
+    branch(0x84, wait);
+    jump(rejected);
+}
+
+function workerReturnRuntime(service, invalid) {
+    const wait = label();
+    const ready = label();
+    const rejected = label();
+    const result = label();
+    bind(service);
+    emitBytes(0xc28949, 3); // mov r10, rax (operation)
+    findWorkerSlot(invalid);
+    emitBytes(0x08518b49, 4); // mov rdx, [r9+8] (context)
+    emitBytes(0xba83, 2); emitBytes(workerStart(), 4); emitByte(2);
+    branch(0x85, invalid); // only released staged workers have a typed result
+    emitBytes(0x4bfa8341, 4); // cmp r10d, 75 (await)
+    branch(0x84, wait);
+    emitBytes(0x10798341, 4); emitByte(0); // cmp dword [r9+16], 0
+    branch(0x85, invalid);
+    emitBytes(0xba8348, 3); emitBytes(workerFailed(), 4); emitByte(0);
+    branch(0x85, invalid);
+    emitBytes(0x4dfa8341, 4); // cmp r10d, 77 (return value)
+    branch(0x84, result);
+    emitBytes(0x8a8b48, 3); emitBytes(880, 4); // mov rcx, [rdx+record mapping]
+    emitBytes(0xc98548, 3);
+    branch(0x84, invalid);
+    emitBytes(0x928b4c, 3); emitBytes(888, 4); // mov r10, [rdx+mapping length]
+    emitBytes(0x03eac149, 4); // shr r10, 3
+    loadRegister(6, 2);
+    emitBytes(0xd6394c, 3); // cmp rsi, r10
+    branch(0x83, invalid);
+    emitBytes(0x313b48, 3); // cmp rsi, [rcx] (allocation cursor)
+    branch(0x83, invalid);
+    emitBytes(0xf1048b48, 4); // mov rax, [rcx+rsi*8]
+    emitByte(0xc3);
+
+    bind(result);
+    emitBytes(0x828b48, 3); emitBytes(workerResult(), 4);
+    emitByte(0xc3);
+    waitForTaskFinish(wait, ready, rejected);
+    bind(ready);
+    emitBytes(0x08518b49, 4); // mov rdx, [r9+8]
+    emitBytes(0x828b48, 3); emitBytes(workerFailed(), 4);
+    bind(rejected);
+    emitByte(0xc3);
+}
+
 // Slots contain the unique handle, context pointer and kernel TID word.
 // Main owns the table. The kernel clears the TID when the worker exits.
 function spawnRuntime(allocationError) {
@@ -2186,6 +2368,7 @@ function spawnRuntime(allocationError) {
     const mapError = label();
     const cloneError = label();
     const child = label();
+    const cancelled = label();
     const childAllocationError = label();
     bind(spawnLabel()); // rax: worker entry address
     requireMainThread();
@@ -2214,6 +2397,7 @@ function spawnRuntime(allocationError) {
     emitBytes(0x8a8948, 3); emitBytes(originalStack(), 4); // mov [rdx + originalStack], rcx
     emitBytes(0x8a8d48, 3); emitBytes(16 * page() + resourceStackSize(), 4);
     emitBytes(0x8a8948, 3); emitBytes(stackFloor(), 4);
+    installTaskStaging();
     emitBytes(0x087a8d48, 4); // lea rdi, [rdx + 8]
     contextAddress(6, 8);
     movImmediate(1, 8);
@@ -2229,6 +2413,9 @@ function spawnRuntime(allocationError) {
     emitBytes(0xc08548, 3);
     branch(0x84, child);
     branch(0x88, cloneError);
+    emitBytes(0xc031, 2); // successful clone takes the staging mapping
+    saveContext(0, taskStaging());
+    saveContext(0, taskStaging() + 8);
     emitBytes(0x2504ff48, 4); emitBytes(taskCountAddress(), 4); // inc qword [live tasks]
     emitBytes(0x2504ff48, 4); emitBytes(nextTaskAddress(), 4); // inc qword [next handle]
     emitBytes(0x25048b48, 4); emitBytes(nextTaskAddress(), 4); // mov rax, [next handle]
@@ -2255,13 +2442,20 @@ function spawnRuntime(allocationError) {
     emitBytes(0xf63145, 3); // xor r14d, r14d
     emitBytes(0xff3145, 3); // xor r15d, r15d
     emitByte(0x58); // pop rax (entry)
-    emitByte(0x50); // preserve across mmap
+    emitByte(0x50); // preserve across the gate and mmap
+    waitForWorkerRelease(cancelled);
     mappedOutputStart(childAllocationError);
     emitByte(0x58);
     emitBytes(0xbd41, 2); emitBytes(1, 4); // mov r13d, 1
     emitBytes(0xd0ff, 2); // call rax
     loadRegister(0, 0);
     emitBytes(0xd231, 2); // xor edx, edx (success)
+    jump(workerExitLabel());
+    bind(cancelled);
+    emitByte(0x58); // discard entry without unwinding the staged resources
+    emitBytes(0xc03145, 3); // xor r8d, r8d
+    negativeResult(-125); // ECANCELED
+    movImmediate(2, 1);
     jump(workerExitLabel());
     bind(childAllocationError);
     emitBytes(0xc03145, 3); // xor r8d, r8d (no output mapping)
@@ -2279,11 +2473,20 @@ function workerExitRuntime() {
     emitBytes(0xf0294d, 3); // sub r8, r14 (capacity)
     saveContext(15, workerOutput() + 8);
     saveContext(8, workerOutput() + 16);
+    const release = label();
+    emitBytes(0xd28548, 3); // test rdx, rdx (exception)
+    branch(0x85, release);
+    contextOperand(0x83, 7, workerStart(), false); emitByte(2);
+    branch(0x84, input); // keep the successful staged worker's heap until join
+    bind(release);
     loadContext(7, 880); // the worker's record mapping
     emitBytes(0xff8548, 3); // test rdi, rdi
     branch(0x84, input);
     loadContext(6, 888);
     syscall(11); // munmap
+    emitBytes(0xc031, 2); // clear the mapping before the joining thread observes it
+    saveContext(0, 880);
+    saveContext(0, 888);
     bind(input);
     loadContext(7, inputFd());
     emitBytes(0x02ff83, 3); // cmp edi, 2
@@ -2303,6 +2506,7 @@ function joinRuntime(allocationError) {
     const ready = label();
     const copy = label();
     const release = label();
+    const releaseOutput = label();
     const stack = label();
     const done = label();
     bind(joinLabel()); // rax: unique task handle
@@ -2322,20 +2526,7 @@ function joinRuntime(allocationError) {
     call(raiseLabel());
     jump(uncaughtLabel());
 
-    bind(wait);
-    emitBytes(0x10518b41, 4); // mov edx, [r9 + 16] (kernel TID)
-    emitBytes(0xd285, 2);
-    branch(0x84, ready);
-    emitBytes(0x10798d49, 4); // lea rdi, [r9 + 16]
-    emitBytes(0xf631, 2); // xor esi, esi (FUTEX_WAIT)
-    emitBytes(0xd23145, 3); // xor r10d, r10d (no timeout)
-    syscall(202);
-    retryInterrupted(wait);
-    emitBytes(0xf5f883, 3); // cmp eax, -EAGAIN (TID changed before wait)
-    branch(0x84, wait);
-    emitBytes(0xc08548, 3);
-    branch(0x84, wait);
-    jump(rejected);
+    waitForTaskFinish(wait, ready, rejected);
 
     bind(ready);
     emitBytes(0x08518b49, 4); // mov rdx, [r9 + 8] (worker context)
@@ -2362,6 +2553,12 @@ function joinRuntime(allocationError) {
     emitBytes(0xb2ff, 2); emitBytes(workerResult(), 4); // push qword [rdx + result]
     emitBytes(0xb2ff, 2); emitBytes(workerFailed(), 4); // push qword [rdx + failure]
     emitBytes(0xd28949, 3); // mov r10, rdx
+    emitBytes(0xba8b48, 3); emitBytes(880, 4); // mov rdi, [rdx+record mapping]
+    emitBytes(0xff8548, 3);
+    branch(0x84, releaseOutput);
+    emitBytes(0xb28b48, 3); emitBytes(888, 4); // mov rsi, [rdx+mapping length]
+    syscall(11);
+    bind(releaseOutput);
     emitBytes(0xb28b48, 3); emitBytes(workerOutput() + 16, 4); // mov rsi, capacity
     emitBytes(0xf68548, 3);
     branch(0x84, stack);
