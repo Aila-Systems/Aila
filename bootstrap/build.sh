@@ -11,6 +11,10 @@ if [ ! -x "$seed" ]; then
     exit 1
 fi
 mkdir -p "$out/stage0" "$out/stage1" "$out/stage2" "$out/stage3"
+sdk=$(pwd -P)/stdlib
+for stage in 0 1 2 3; do
+    ln -sfnT "$sdk" "$out/stage$stage/stdlib"
+done
 
 cp "$seed" "$out/stage0/ailangc"
 for stage in 0 1 2; do
