@@ -80,6 +80,44 @@ printf '%s\n' 'import { value } from "./statements.ail";' > "$first/bad.ail"
 printf '%s\n' 'export function value() { return 65; }' 'write(65);' > "$first/statements.ail"
 check_failure "$first/bad.ail" 'statements.ail:2:1: imported unit may contain only declarations'
 
+mkdir -p "$work/recursive/src"
+manifest=$work/recursive/ailang.toml
+cat > "$manifest" <<'TOML'
+[package]
+name = "recursive"
+version = "0.1.0"
+recursive-units = false
+TOML
+cat > "$work/recursive/src/main.ail" <<'AILANG'
+import { even } from "./even.ail";
+export function sentinel() { return 65; }
+if (!even(8) || even(9)) { fail(); }
+write("mutual imports ok\n");
+AILANG
+cat > "$work/recursive/src/even.ail" <<'AILANG'
+import { odd } from "./odd.ail";
+export function even(value) { return value === 0 || odd(value - 1); }
+AILANG
+cat > "$work/recursive/src/odd.ail" <<'AILANG'
+import { even } from "./even.ail";
+export function odd(value) { return value !== 0 && even(value - 1); }
+AILANG
+reject_package() {
+    status=0
+    "$first/ailangc" --check --manifest-path "$manifest" > "$work/stdout" 2> "$work/error" || status=$?
+    [ "$status" = 2 ]
+    grep -Fq "$1" "$work/error"
+}
+reject_package 'cyclic unit import'
+sed -i 's/recursive-units = false/recursive-units = true/' "$manifest"
+"$first/ailangc" --manifest-path "$manifest" -o "$work/recursive-program"
+[ "$("$work/recursive-program")" = 'mutual imports ok' ]
+printf '%s\n' 'import { sentinel } from "./main.ail";' >> "$work/recursive/src/odd.ail"
+reject_package 'cyclic unit import'
+printf '%s\n' 'export { even } from "./odd.ail";' > "$work/recursive/src/even.ail"
+printf '%s\n' 'export { even } from "./even.ail";' > "$work/recursive/src/odd.ail"
+reject_package 'cyclic re-export'
+
 cp "$first/lib/shared.ail" "$work/shared.ail"
 status=0
 "$first/ailangc" "$first/main.ail" -o "$first/alias.ail" 2> "$work/error" || status=$?
