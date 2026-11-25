@@ -59,6 +59,29 @@ policy = { path = "../probe-policy" }
 
 Для вызова функций из динамических библиотек C и C++ используйте [режим FFI](FFI.md).
 
+## Номинальные числовые типы
+
+`type Name = distinct Base;` объявляет отдельный тип поверх `i64` или ранее объявленного номинального типа. `id Name;` сокращает `type Name = distinct i64;`. Имя типа служит конструктором и принимает значение его непосредственного базового типа. `value as Base` явно извлекает этот базовый тип.
+
+```js
+type Instant = distinct i64;
+type MeasuredAt = distinct Instant;
+type ReceivedAt = distinct Instant;
+
+function newest(left: MeasuredAt, right: MeasuredAt) -> MeasuredAt {
+    if (left > right) { return left; }
+    return right;
+}
+
+const measured: MeasuredAt = newest(MeasuredAt(Instant(20)), MeasuredAt(Instant(21)));
+const received = ReceivedAt(Instant(23));
+const latency = (received as Instant as i64) - (measured as Instant as i64);
+```
+
+Присваивание, передача аргумента, возврат и сравнение требуют совпадения типов. Арифметика, условия, адреса и значения `memory[]` принимают `i64`. Для функции с номинальным результатом укажите значение на каждом пути нормального завершения. Компилятор проверяет типы и у вызовов, которые идут перед объявлением функции или через импорт.
+
+Имена типов видны в юните, где они объявлены. Вызывающая сторона может выводить тип по результату импортированной функции и передавать этот результат другой функции с той же сигнатурой. [Проверки номинальных типов](../native/check-nominal.sh)
+
 ## Обработка ошибок
 
 ```js
