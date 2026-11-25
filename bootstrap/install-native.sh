@@ -10,7 +10,10 @@ trap 'rm -rf -- "$work"' EXIT
 if [ "$#" -ge 2 ]; then
     sh bootstrap/build.sh "$work" "$2" > "$work/build.log"
 elif [ -x "$destination" ]; then
-    sh bootstrap/build.sh "$work" "$destination" > "$work/build.log"
+    if ! sh bootstrap/build.sh "$work" "$destination" > "$work/build.log" 2> "$work/build.error"; then
+        printf '%s\n' 'Installed compiler could not rebuild the current sources. Retrying with the repository seed.' >&2
+        sh bootstrap/build.sh "$work" > "$work/build.log"
+    fi
 else
     sh bootstrap/build.sh "$work" > "$work/build.log"
 fi

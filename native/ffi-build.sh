@@ -20,13 +20,8 @@ fi
 mkdir -p -- "$directory"
 work=$(mktemp -d "$directory/.ailang-ffi.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-cat "$project/native/files.ail" "$project/native/ffi.ail" "$1" > "$work/program.ail"
-"$compiler" "$work/program.ail" -o "$work/program" --ffi
+"$compiler" "$1" -o "$work/program" --ffi --ffi-prelude
 
-ffi_cflags=$(pkg-config --cflags libffi)
-ffi_libs=$(pkg-config --libs libffi)
-"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC -fvisibility=hidden \
-    -Wl,-soname,libailang-ffi.so,-z,relro,-z,now \
-    $ffi_cflags "$project/native/ffi.c" $ffi_libs -ldl -o "$work/libailang-ffi.so"
+sh "$project/stdlib/native/build-ffi.sh" "$project/stdlib/native/ffi.c" "$work/libailang-ffi.so"
 mv -fT -- "$work/libailang-ffi.so" "$directory/libailang-ffi.so"
 mv -fT -- "$work/program" "$2"

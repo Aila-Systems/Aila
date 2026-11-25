@@ -16,9 +16,62 @@ LC_ALL=C awk 'BEGIN { for (byte = 0; byte < 22000; byte++) printf "%c", 65 + byt
 printf '%s\n' 'C++ finalizer' >> "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+mkdir -p "$work/package/src" "$work/package/native" "$work/package/tests"
+cp tests/native/ffi.ail "$work/package/src/main.ail"
+cp "$work/libfixture.so" "$work/package/native/"
+cat > "$work/package/ailang.toml" <<'TOML'
+[package]
+name = "ffi-demo"
+version = "0.1.0"
+[ffi]
+bridge = "toolchain"
+libraries = ["native/libfixture.so"]
+TOML
+cat > "$work/package/tests/smoke.ail" <<'AILANG'
+import { ffiClose, ffiOpen } from "std/ffi";
+copyBytes(500, "$ORIGIN/libfixture.so\0");
+const library = ffiOpen(500);
+if (library < 0 || ffiClose(library) < 0) { fail(); }
+AILANG
+manifest=$work/package/ailang.toml
+artifact=$work/package/target/debug/ffi-demo
+CC=false native/ailang check --manifest-path "$manifest"
+[ ! -e "$work/package/target" ]
+native/ailang build --manifest-path "$manifest"
+bundle=$(readlink "$artifact")
+native/ailang run --manifest-path "$manifest" -- '$ORIGIN/libfixture.so' > "$work/actual"
+cmp "$work/expected" "$work/actual"
+[ "$(readlink "$artifact")" = "$bundle" ]
+native/ailang test --manifest-path "$manifest" 2> "$work/test-result"
+grep -Fxq 'PASS smoke.ail' "$work/test-result"
+
+printf '%s\n' '// rebuild the application' >> "$work/package/src/main.ail"
+status=0
+CC=false native/ailang build --manifest-path "$manifest" 2> "$work/failed" || status=$?
+[ "$status" = 2 ]
+grep -Fxq 'build FFI bridge failed' "$work/failed"
+[ "$(readlink "$artifact")" = "$bundle" ]
+"$artifact" '$ORIGIN/libfixture.so' > "$work/actual"
+cmp "$work/expected" "$work/actual"
+sed -i '$d' "$work/package/src/main.ail"
+
+test_bridge=$(dirname "$(realpath "$artifact")")/libailang-ffi.so
+cp "$test_bridge" "$work/package/native/bridge.so"
+printf 'incomplete' > "$test_bridge"
+native/ailang build --manifest-path "$manifest" 2> "$work/rebuilt"
+grep -Fxq 'rebuild: libailang-ffi.so' "$work/rebuilt"
+[ "$(readlink "$artifact")" != "$bundle" ]
+sed -i 's|bridge = "toolchain"|bridge = "native/bridge.so"|' "$manifest"
+CC=false native/ailang run --manifest-path "$manifest" -- '$ORIGIN/libfixture.so' > "$work/actual"
+cmp "$work/expected" "$work/actual"
+
+printf '%s\n' 'if (ffiVoid() !== 0 || fileClose(-1) !== -9) { fail(); }' > "$work/legacy.ail"
+native/ailang ffi compile "$work/legacy.ail" "$work/legacy"
+"$work/legacy"
+
 printf '%s\n' 'if (linuxIo(39, 0) !== -38) { fail(); }' > "$work/static.ail"
 native/ailang compile "$work/static.ail" "$work/static"
 "$work/static"
 readelf -lW "$work/static" > "$work/headers"
 if grep -q INTERP "$work/headers"; then exit 1; fi
-printf '%s\n' 'C and C++ FFI, mixed types, buffers, invalid inputs and static isolation verified.'
+printf '%s\n' 'C and C++ FFI, package bundles, cache repair, failed builds and static isolation verified.'

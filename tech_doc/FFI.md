@@ -1,10 +1,23 @@
 # Вызовы C и C++ из AILang
 
-`native/ailang ffi compile source.ail program` добавляет функции из `native/ffi.ail`, собирает ELF с опцией `--ffi` и помещает `libailang-ffi.so` рядом с исполняемым файлом. Для этого режима нужны Linux x86-64 с glibc, компилятор C, pkg-config и заголовки libffi. При запуске перемещайте исполняемый файл вместе с библиотекой. Обычная сборка `native/ailang compile` выпускает статический ELF.
+Программа импортирует функции из `std/ffi`. Раздел `[ffi]` в `ailang.toml` включает динамический ELF для приложения и его тестов. Обычные пакеты продолжают выпускать статический ELF.
+
+```toml
+[ffi]
+bridge = "toolchain"
+libraries = ["native/libbridge.so"]
+```
+
+`bridge = "toolchain"` собирает `libailang-ffi.so` из поставляемого исходника. Нужны Linux x86-64 с glibc, C-компилятор, `pkg-config` и заголовки libffi. Вместо `toolchain` можно указать путь внутри пакета к готовой прослойке с экспортом `ailang_ffi_dispatch`. Необязательный массив `libraries` перечисляет готовые C- или C++-библиотеки внутри пакета. Сборщик помещает их рядом с ELF, а `ffiOpen` принимает путь вида `$ORIGIN/libbridge.so`. Системные библиотеки можно открыть по имени, как `libgtk-3.so.0`.
+
+`ailang check` проверяет исходники и манифест. `ailang build`, `ailang run` и `ailang test` подготавливают прослойку для запуска. `target/debug/<имя>` указывает на опубликованный каталог с ELF и библиотеками. При переносе результата используйте весь каталог, адрес которого можно получить через `realpath`. Прежняя однофайловая команда `native/ailang ffi compile source.ail program` по-прежнему выпускает ELF и библиотеку рядом с ним.
 
 Программа называет библиотеку и функцию, а также задаёт сигнатуру. Прослойка загружает динамическую библиотеку, разрешает символ и вызывает функцию по ABI платформы. [Документация libffi](https://github.com/libffi/libffi/blob/master/doc/libffi.texi)
 
 ```js
+import { ffiArgument, ffiCString, ffiCall, ffiClose, ffiOpen, ffiPrepare,
+    ffiResult, ffiSymbol, ffiU64 } from "std/ffi";
+
 copyBytes(0, "libc.so.6\0");
 const libc = ffiOpen(0);
 if (libc < 0) { fail(); }
@@ -44,7 +57,7 @@ if (ffiClose(libc) < 0) { fail(); }
 c++ -std=c++17 -O2 -shared -fPIC bridge.cpp -o libbridge.so
 ```
 
-Передайте путь `./libbridge.so` в `ffiOpen`, а экспортированное имя функции в `ffiSymbol`.
+Укажите `libbridge.so` в `libraries`. Передайте `$ORIGIN/libbridge.so` в `ffiOpen`, а экспортированное имя функции в `ffiSymbol`.
 
 `ffiAddress(symbol)` даёт нативный адрес уже существующей C-функции. Пример GTK передаёт такой адрес как обработчик сигнала кнопки «Закрыть». Окно создаётся вызовами GTK из AILang, и AILang обслуживает цикл событий. [Пример GTK](../examples/gtk/README.md)
 

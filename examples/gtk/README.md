@@ -4,9 +4,11 @@
 
 ```sh
 sh bootstrap/install-native.sh
-sh examples/gtk/build.sh
-target/gtk/window
+native/ailang build --manifest-path examples/gtk/ailang.toml
+examples/gtk/target/debug/window
 ```
+
+Манифест подключает FFI-прослойку из SDK. Для её сборки нужны C-компилятор, `pkg-config` и заголовки libffi. Для запуска нужна установленная GTK 3.
 
 Для автоматической проверки нужны Xvfb, xvfb-run и xdotool. Тест явно запускает GTK через X11 внутри виртуального дисплея.
 
