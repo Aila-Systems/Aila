@@ -12,7 +12,7 @@ root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 
 cp "$seed" "$root/seed"
-cat bootstrap/lexer.ail bootstrap/frontend.ail bootstrap/units.ail bootstrap/aot.ail bootstrap/ailangc.ail > "$root/compiler.ail"
+cat bootstrap/lexer.ail bootstrap/frontend.ail bootstrap/units.ail bootstrap/packages.ail bootstrap/aot.ail bootstrap/ailangc.ail > "$root/compiler.ail"
 cp examples/script/hello.ail examples/script/echo.ail "$root/"
 printf 'AILang\000\377\n' > "$root/input"
 

@@ -8,6 +8,7 @@ sh native/check-files.sh "$seed"
 sh native/check-sockets.sh "$seed"
 sh native/check-concurrency.sh "$seed"
 sh native/check-units.sh "$seed"
+sh native/check-packages.sh "$seed"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
