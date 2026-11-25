@@ -145,6 +145,44 @@ const sample = trace.read(Sample);
 
 `Bytes("строка")` создаёт неизменяемую последовательность UTF-8 из строкового литерала. Экранирование `\0` добавляет байт со значением ноль. `Bytes` можно передать функции, сохранить в локальной записи или скопировать обычным присваиванием. `===` и `!==` сравнивают длину и содержимое. `std/bytes` предоставляет `byteLength(value)`, чтение байта по индексу с нуля через `byteAt(value, index)` и защищённый файловый ввод. [API стандартной библиотеки](../stdlib/README.md#неизменяемые-байты)
 
+## Состояние и переходы
+
+```js
+id VehicleId;
+type MeasuredAt = distinct i64;
+record Position { measured_at: MeasuredAt, x: i64 }
+record Fix { vehicle: VehicleId, measured_at: MeasuredAt, x: i64 }
+state Latest[VehicleId]: Position;
+
+transition accept_fix(fix: Fix)
+    reads Latest[fix.vehicle]
+    writes Latest[fix.vehicle].{measured_at, x}
+{
+    change Latest[fix.vehicle] as position {
+        if (fix.measured_at > position.measured_at) {
+            position.measured_at = fix.measured_at;
+            position.x = fix.x;
+        }
+    }
+}
+
+property equal_time_keeps_position on accept_fix(fix)
+    given fix.measured_at === before.Latest[fix.vehicle].measured_at
+    require after.Latest[fix.vehicle].x === before.Latest[fix.vehicle].x;
+
+Latest.seed(VehicleId(7), Position { measured_at: MeasuredAt(0), x: 0 });
+accept_fix(Fix { vehicle: VehicleId(7), measured_at: MeasuredAt(10), x: 42 });
+const snapshot = Latest[VehicleId(7)];
+```
+
+`state` задаёт именованное хранилище с числовым ключом и типом записи. `.seed(key, value)` регистрирует ключ с версией 1. Точечное чтение возвращает неизменяемый снимок. `.version(key)` возвращает текущую версию. Ключ в контракте или обращении внутри перехода имеет форму литерала, параметра или прямого поля параметра.
+
+`reads` разрешает чтение записи целиком, а `writes` перечисляет доступные для записи поля. `change` открывает черновик, видимый внутри перехода. До публикации среда проверяет свойства и версии всех прочитанных ключей, включая ключи с единственным чтением. Исключение, которое выходит из перехода, отменяет черновики. Нарушение прав отменяет публикацию даже после обработки исключения внутри тела. Переход с пустой разницей сохраняет версию.
+
+Код `-2201` обозначает отсутствующий ключ, `-2202` устаревшую версию, `-2203` нарушение прав, `-2204` повторную регистрацию ключа, `-2205` нарушение свойства. Внутри перехода действуют чистые вспомогательные функции. Компилятор проверяет достижимые эффекты и отклоняет вложенный вызов другого перехода.
+
+`ailangc --contracts source.ail` выводит пути чтения и записи. `ailang compare` сравнивает контракты и результаты воспроизведения AILTR. Добавление права видно и при одинаковом выводе программ. Транспортный пример пишет одну строку на входное событие, поэтому номер первой различающейся строки указывает пакет. [Пример с двумя машинами](../examples/state-transport.ail) · [Проверки состояния](../native/check-state.sh)
+
 ## Владение файлом и буфером
 
 ```js
