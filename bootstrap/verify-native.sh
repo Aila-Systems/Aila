@@ -13,7 +13,7 @@ trap 'rm -rf -- "$root"' EXIT
 
 cp "$seed" "$root/seed"
 sed 's/^export function /function /' bootstrap/lexer.ail > "$root/compiler.ail"
-cat bootstrap/frontend.ail bootstrap/types.ail bootstrap/ownership.ail bootstrap/tasks.ail bootstrap/records.ail bootstrap/state.ail bootstrap/state-replay.ail bootstrap/trace.ail bootstrap/migrations.ail bootstrap/units.ail bootstrap/packages.ail bootstrap/ffi-adapters.ail bootstrap/safe.ail bootstrap/generation.ail bootstrap/stdlib.ail bootstrap/aot.ail bootstrap/ailangc.ail >> "$root/compiler.ail"
+cat bootstrap/frontend.ail bootstrap/types.ail bootstrap/enums.ail bootstrap/ownership.ail bootstrap/tasks.ail bootstrap/records.ail bootstrap/state.ail bootstrap/state-replay.ail bootstrap/trace.ail bootstrap/migrations.ail bootstrap/units.ail bootstrap/packages.ail bootstrap/ffi-adapters.ail bootstrap/safe.ail bootstrap/generation.ail bootstrap/stdlib.ail bootstrap/aot.ail bootstrap/ailangc.ail >> "$root/compiler.ail"
 cp examples/script/hello.ail examples/script/echo.ail "$root/"
 printf 'AILang\000\377\n' > "$root/input"
 
