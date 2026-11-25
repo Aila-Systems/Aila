@@ -120,6 +120,7 @@ enum Op {
     Argument,
     InputFile,
     OutputFile,
+    Io,
 }
 
 #[derive(Clone, Copy)]
@@ -130,7 +131,7 @@ enum Operand {
 }
 
 impl Op {
-    const TABLE: [(Self, &str, &'static [Operand]); 24] = {
+    const TABLE: [(Self, &str, &'static [Operand]); 25] = {
         use Operand::{Literal as N, Register as R, Target as T};
         [
             (Self::Halt, "halt", &[]),
@@ -157,6 +158,7 @@ impl Op {
             (Self::Argument, "argv", &[R, R, R]),
             (Self::InputFile, "input", &[R]),
             (Self::OutputFile, "out", &[R]),
+            (Self::Io, "io", &[R, R, R]),
         ]
     };
 }

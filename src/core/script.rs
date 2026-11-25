@@ -332,11 +332,16 @@ impl Compiler {
                 check_arity(name, 0, args.len(), span)?;
                 self.emit(Op::Read, [target, 0, 0]);
             }
-            "argument" => {
+            "argument" | "linuxIo" => {
                 check_arity(name, 2, args.len(), span)?;
                 self.expression(&args[0], target)?;
                 let address = self.value(&args[1])?;
-                self.emit(Op::Argument, [target, target, address]);
+                let op = if name == "argument" {
+                    Op::Argument
+                } else {
+                    Op::Io
+                };
+                self.emit(op, [target, target, address]);
             }
             "inputFrom" | "outputTo" => {
                 check_arity(name, 1, args.len(), span)?;

@@ -32,6 +32,7 @@ pub(super) struct Runtime {
     pub argument: Label,
     pub input_file: Label,
     pub output_file: Label,
+    pub io: Label,
 }
 
 impl Runtime {
@@ -51,6 +52,7 @@ impl Runtime {
             argument: code.label(),
             input_file: code.label(),
             output_file: code.label(),
+            io: code.label(),
         }
     }
 
@@ -89,6 +91,8 @@ impl Runtime {
         code.bytes(&[0x83, 0xf8, 0xfc]); // cmp eax, -EINTR
         code.branch(EQUAL, open_file);
         code.bytes(RET);
+
+        super::io::emit(code, self.io);
 
         code.bind(report);
         code.imm32(0xbf, 2); // mov edi, stderr

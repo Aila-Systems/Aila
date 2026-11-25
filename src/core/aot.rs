@@ -1,4 +1,5 @@
 mod elf;
+mod io;
 mod runtime;
 
 use super::{CALL_DEPTH, Instruction, MEMORY_WORDS, Op, Program};
@@ -78,6 +79,12 @@ fn emit_instruction(
             code.load(0, b);
             code.load(1, c);
             code.call(runtime.argument);
+            code.store(a);
+        }
+        Io => {
+            code.load(0, b);
+            code.load(1, c);
+            code.call(runtime.io);
             code.store(a);
         }
         InputFile | OutputFile => {

@@ -1,7 +1,7 @@
 pub(super) const PAGE: usize = 4096;
 pub(super) const IMAGE_BASE: u32 = 0x0040_0000;
 pub(super) const DATA_BASE: u32 = 0x0060_0000;
-pub(super) const CORE_MEMORY: u32 = DATA_BASE + 3 * PAGE as u32;
+pub(super) const CORE_MEMORY: u32 = DATA_BASE + 6 * PAGE as u32;
 pub(super) const STACK_TOP: u32 = CORE_MEMORY
     + (super::MEMORY_WORDS * 8) as u32
     + (super::CALL_DEPTH * super::super::REGISTERS * 8) as u32

@@ -197,7 +197,7 @@ impl Lowering<'_> {
                 self.checked_host(service, address, address);
                 self.builder.ins().jump(next, &[]);
             }
-            Lit | Mov | Add | Sub | Mul | Div | Rem | Eq | Lt | Read | Load | Argument => {
+            Lit | Mov | Add | Sub | Mul | Div | Rem | Eq | Lt | Read | Load | Argument | Io => {
                 let value = self.result(op, b, c);
                 self.builder.ins().store(
                     MemFlagsData::trusted(),
@@ -214,6 +214,7 @@ impl Lowering<'_> {
         use Op::*;
 
         match op {
+            Io => self.constant(-38), // Linux ENOSYS. The native ELF implements the I/O ABI.
             Lit => self.constant(i64::from(b)),
             Mov => self.read_register(b),
             Read => {

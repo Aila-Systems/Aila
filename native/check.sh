@@ -3,6 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 seed=${AILANGC:-target/native/ailangc}
 sh bootstrap/verify-native.sh "$seed"
+sh native/check-files.sh "$seed"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 

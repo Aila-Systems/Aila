@@ -231,6 +231,7 @@ fn ailang_backend_matches_rust_and_checks_input_records() {
     for (name, source, core) in [
         ("hello", include_str!("../examples/script/hello.ail"), false),
         ("echo", include_str!("../examples/script/echo.ail"), false),
+        ("linux-io", "write(linuxIo(55, 100) + 38);", false),
         ("compiler", include_str!("../bootstrap/compiler.ail"), true),
     ] {
         let source = work.write("program.ail", source);

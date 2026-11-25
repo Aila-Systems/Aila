@@ -297,7 +297,7 @@ impl Parser {
 
     fn name(&mut self) -> Result<(String, Span), String> {
         let span = self.peek().span;
-        if !matches!(&self.peek().kind, Kind::Word(word) if !is_keyword(word) && !matches!(word.as_str(), "memory" | "read" | "write" | "writeError" | "fail" | "copyBytes" | "argument" | "inputFrom" | "outputTo"))
+        if !matches!(&self.peek().kind, Kind::Word(word) if !is_keyword(word) && !matches!(word.as_str(), "memory" | "read" | "write" | "writeError" | "fail" | "copyBytes" | "argument" | "inputFrom" | "outputTo" | "linuxIo"))
         {
             return Err(span.error("expected an identifier"));
         }
