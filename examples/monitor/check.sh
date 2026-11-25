@@ -8,7 +8,7 @@ project=$PWD
 compiler=${AILANGC:-$project/target/native/ailangc}
 builder=${AILANGBUILD:-$(dirname -- "$compiler")/ailang-build}
 if [ ! -x "$builder" ]; then
-    "$compiler" tools/build/main.ail -o "$work/ailang-build"
+    "$compiler" --package --manifest-path tools/build/ailang.toml -o "$work/ailang-build"
     builder=$work/ailang-build
 fi
 AILANGC="$compiler" AILANGBUILD="$builder" unshare --user --map-root-user --net sh -c '

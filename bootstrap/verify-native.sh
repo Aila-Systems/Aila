@@ -15,7 +15,7 @@ cp "$seed" "$root/seed"
 mkdir -p "$root/bootstrap/src" "$root/tools/build/src" "$root/tools/rule-text/src" \
     "$root/toolchain-probe/src" "$root/toolchain-probe/tests"
 cp bootstrap/ailang.toml bootstrap/*.ail "$root/bootstrap/"
-cp bootstrap/src/main.ail "$root/bootstrap/src/"
+cp bootstrap/src/*.ail "$root/bootstrap/src/"
 cp tools/build/ailang.toml tools/build/*.ail "$root/tools/build/"
 cp tools/build/src/main.ail "$root/tools/build/src/"
 cp tools/rule-text/ailang.toml "$root/tools/rule-text/"
@@ -69,21 +69,25 @@ isolated /echo < "$root/input" > "$root/result"
 cmp "$root/result" "$root/input"
 check_image "$root/stage3"
 
-cp examples/position.ail examples/position-regression.ail examples/late-packet.trace "$root/"
-sh bootstrap/rules-source.sh > "$root/packet-common.ail"
-cat "$root/packet-common.ail" native/packet-compile.ail > "$root/packet-compile.ail"
-isolated /stage3 /packet-compile.ail -o /packet-compile
-isolated /packet-compile /position.ail /position-regression.ail > "$root/predicates.ail"
-cat "$root/packet-common.ail" "$root/predicates.ail" native/packet-replay.ail > "$root/packet-replay.ail"
-isolated /stage3 /packet-replay.ail -o /packet-replay
-isolated /packet-replay /late-packet.trace /position.ail /position-regression.ail > "$root/packet.actual"
+for package in tools/packet examples/packet; do
+    mkdir -p "$root/$package"
+    cp -R "$package/ailang.toml" "$package/src" "$root/$package/"
+done
+cp examples/packet/position.ail examples/packet/position-regression.ail \
+    examples/packet/late-packet.trace "$root/examples/packet/"
+isolated /ailang-build /stage3 build --manifest-path /tools/packet/ailang.toml
+isolated /ailang-build /stage3 build --manifest-path /examples/packet/ailang.toml
+packet=/examples/packet
+replay=$packet/target/debug/packet-replay
+isolated "$replay" "$packet/late-packet.trace" "$packet/position.ail" "$packet/position-regression.ail" \
+    > "$root/packet.actual"
 IFS= read -r status < "$root/packet.actual"
 [ "$status" = 1 ]
 grep -Fxq 'First behavioral difference at event 2: 11:55 12:02 P2' "$root/packet.actual"
 grep -Fxq 'candidate: position_stays_fresh VIOLATED at event 2 (after.measured_at >= before.measured_at)' "$root/packet.actual"
 grep -Fxq '  12:00 12:01 P1' "$root/packet.actual"
 grep -Fxq '  11:55 12:02 P2' "$root/packet.actual"
-check_image "$root/packet-compile"
-check_image "$root/packet-replay"
+check_image "$root/tools/packet/target/debug/packet-compile"
+check_image "$root$replay"
 sha256sum "$root/stage2" "$root/stage3"
 printf '%s\n' 'Modular native self-hosting, package builds and Packet replay verified in an isolated root.'

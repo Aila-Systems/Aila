@@ -19,7 +19,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 builder=${AILANGBUILD:-$(dirname -- "$compiler")/ailang-build}
 if [ ! -x "$builder" ]; then
-    "$compiler" "$project/tools/build/main.ail" -o "$work/ailang-build"
+    "$compiler" --package --manifest-path "$project/tools/build/ailang.toml" -o "$work/ailang-build"
     builder=$work/ailang-build
 fi
 if [ "$#" -gt 0 ]; then
@@ -27,7 +27,10 @@ if [ "$#" -gt 0 ]; then
     mkdir -p "$work/examples/monitor" "$work/examples/probe-policy" "$work/tools"
     cp -R "$example/src" "$example/ailang.toml" "$work/examples/monitor/"
     cp -R "$project/examples/probe-policy/src" "$work/examples/probe-policy/"
-    cp -R "$project/tools/rule-text" "$work/tools/"
+    for tool in probe rule-text; do
+        mkdir -p "$work/tools/$tool"
+        cp -R "$project/tools/$tool/ailang.toml" "$project/tools/$tool/src" "$work/tools/$tool/"
+    done
     rules=$work/examples/probe-policy
     cp "$1" "$rules/policy.ail"
     inputs='["policy.ail"]'

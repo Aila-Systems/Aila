@@ -41,9 +41,9 @@ sh bootstrap/install-native.sh "$work/ailangc" "$work/missing-seed" > "$work/ins
 [ "$status" = 1 ]
 cmp "$seed" "$work/ailangc"
 
-cat bootstrap/lexer.ail tests/native/lexer.ail > "$work/lexer.ail"
+"$seed" tools/rule-text/fixtures/lexer-check.ail -o "$work/lexer" --manifest-path tools/rule-text/ailang.toml
 printf '%s\n' ' /* ё */' 'let item = 0xAf; // a comment' 'write("ё\n");' > "$work/lexer.input"
-run_native run "$work/lexer.ail" --input "$work/lexer.input"
+"$work/lexer" < "$work/lexer.input"
 
 cat > "$work/language.ail" <<'AILANG'
 function fib(n) {
@@ -142,4 +142,12 @@ run_native run examples/position.ail "$work/invalid.trace" > "$work/bad.out" 2> 
 [ "$status" = 2 ]
 [ ! -s "$work/bad.out" ]
 grep -Fxq "$work/invalid.trace:1: invalid time, expected HH:MM" "$work/bad.err"
+
+invalid_policy="$work/invalid [rules].ail"
+printf 'malformed Packet policy\n' > "$invalid_policy"
+status=0
+run_native compare examples/position.ail "$invalid_policy" examples/late-packet.trace > "$work/bad.out" 2> "$work/bad.err" || status=$?
+[ "$status" = 2 ]
+[ ! -s "$work/bad.out" ]
+grep -Fq "$invalid_policy:1:" "$work/bad.err"
 printf '%s\n' 'Native run, comparison, invariant checks and diagnostics passed.'
