@@ -137,7 +137,6 @@ match Answer.Maybe { Answer.Yes {} Answer.No {} Answer.Maybe {} Answer.Maybe {} 
 AILANG
 reject 'ENUM004 all match arms must use the same enum' <<'AILANG'
 enum Answer { Yes, No, Maybe }
-enum Truth3 { Yes, No, Maybe }
 match Answer.Maybe { Answer.Yes {} Answer.No {} Truth3.Maybe {} }
 AILANG
 reject 'ENUM005 use a named enum variant' <<'AILANG'
