@@ -247,6 +247,35 @@ try {
 
 ## Потоки
 
+### Задачи с владением
+
+```js
+import { appendBytes, freeze } from "std/bytes";
+
+function append(take buffer: Buffer<Byte>, suffix: Bytes) -> Buffer<Byte> {
+    appendBytes(use buffer, suffix);
+    return give buffer;
+}
+
+const buffer = Buffer.bytes(64);
+match spawn append(give buffer, Bytes("payload")) {
+    Started(task) {
+        const result = join(give task);
+        const data = freeze(give result);
+    }
+    NotStarted(error, restored) {
+        const data = freeze(give restored);
+        writeError("Не удалось запустить задачу\n");
+    }
+}
+```
+
+`match spawn` требует обе ветви. Аргументы вычисляются слева направо. Значения передаются рабочему потоку как снимки, а ресурсы передаются через `give` параметрам `take`. После получения любого исхода исходное имя ресурса погашено. В `NotStarted` после ошибки объявляется по одному новому владельцу на каждый `give` в порядке аргументов. `use` ограничен синхронными вызовами.
+
+`Started` связывает дескриптор `Task`. `join(give task)` потребляет его и возвращает значение или ресурс, указанный в типе результата worker, либо передаёт исключение worker вызывающему коду. Повторный `join` и нормальный выход из ветви с живой задачей отклоняет компилятор. При исключении среда дожидается задачи, освобождает оставленный результат и пишет вторичную ошибку в stderr. Запуск задач поддерживает самостоятельный ELF. Запуск из рабочего потока даёт `NotStarted(-1014, …)`, а заполнение всех 64 слотов даёт `NotStarted(-11, …)`. [Проверки задач](../native/check-tasks.sh)
+
+### Потоки в режиме raw
+
 ```js
 function count(address, steps) {
     let index = 0;
