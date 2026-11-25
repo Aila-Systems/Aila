@@ -18,26 +18,36 @@ version = "0.1.0"
 rules = { path = "../rules" }
 [generate.prefix]
 tool = "src/generator.ail"
-args = ["two words", ""]
-inputs = ["prefix.txt"]
+args = ["two words", "", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17"]
+inputs = ["prefix.txt", "input1", "input2", "input3", "input4", "input5", "input6", "input7", "input8", "input9", "input10", "input11", "input12", "input13", "input14", "input15", "last.txt"]
 output = "prefix.ail"
 TOML
 cat > "$work/monitor/src/generator.ail" <<'AILANG'
 import { fileAppend, fileClose } from "std/fs";
 import { fileWriteAll } from "std/io";
 
-if (argument(1, 1000) !== 9 || argument(2, 2000) !== 0 || argument(3, 3000) < 1) { fail(); }
+if (argument(1, 1000) !== 9 || argument(2, 2000) !== 0 || argument(17, 3000) !== 2) { fail(); }
 if (memory[1003] !== 32) { fail(); }
+if (memory[3000] !== 49 || memory[3001] !== 55 || argument(18, 3000) < 1) { fail(); }
 copyBytes(8000, "prefix.txt\0");
 if (linuxIo(42, 8000, 0, 0) < 0) { fail(); }
 inputFrom(3000);
 if (read() !== 88) { fail(); }
+if (argument(34, 3000) < 1) { fail(); }
+inputFrom(3000);
+if (read() !== 90) { fail(); }
 copyBytes(8000, "prefix-runs\0");
 const count = fileAppend(8000);
 if (count < 0 || fileWriteAll(count, 8100, copyBytes(8100, "x")) < 0 || fileClose(count) < 0) { fail(); }
 write("export function prefix() { return 88; }\n");
 AILANG
 printf X > "$work/monitor/prefix.txt"
+printf Z > "$work/monitor/last.txt"
+i=1
+while [ "$i" -le 15 ]; do
+    : > "$work/monitor/input$i"
+    i=$((i + 1))
+done
 cat > "$work/monitor/src/main.ail" <<'AILANG'
 import { prefix } from "generated/prefix.ail";
 import { checkOpen } from "rules";
