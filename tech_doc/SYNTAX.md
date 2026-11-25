@@ -31,4 +31,6 @@ printf 'AILang\n' | native/ailang run examples/script/echo.ail --input -
 
 Для нескольких одновременно открытых файлов используйте [библиотеку файлового ввода-вывода](IO.md).
 
+Для вызова функций из динамических библиотек C и C++ используйте [режим FFI](FFI.md).
+
 Команда `native/ailang run <program.ail> <trace>` компилирует правила `Packet` и запускает обработку трассы. [Архитектура AILang](ARCHITECTURE.md)

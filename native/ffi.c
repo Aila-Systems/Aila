@@ -1,0 +1,397 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <ffi.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    CORE_CELLS = 1048572,
+    STRING_BYTES = 4096,
+    MAX_ARGUMENTS = 16,
+    MAX_LIBRARIES = 64,
+    MAX_SYMBOLS = 1024,
+    MAX_BUFFERS = 64,
+    MAX_BUFFER_BYTES = 1048576,
+};
+
+enum value_type {
+    VOID, I32, U32, I64, U64, POINTER, F32, F64, CSTRING, I8, U8, I16, U16,
+};
+
+struct library {
+    int64_t id;
+    void *handle;
+};
+
+struct symbol {
+    int64_t id;
+    int64_t library_id;
+    void *address;
+};
+
+struct buffer {
+    unsigned char *bytes;
+    size_t size;
+};
+
+union value {
+    ffi_arg word;
+    int64_t i64;
+    uint64_t u64;
+    int32_t i32;
+    uint32_t u32;
+    int16_t i16;
+    uint16_t u16;
+    int8_t i8;
+    uint8_t u8;
+    void *pointer;
+    float f32;
+    double f64;
+};
+
+static struct library libraries[MAX_LIBRARIES];
+static struct symbol symbols[MAX_SYMBOLS];
+static struct buffer buffers[MAX_BUFFERS];
+static int64_t next_id = 1;
+static char last_error[1024];
+
+static bool core_span(int64_t start, int64_t count)
+{
+    return start >= 0 && start <= CORE_CELLS && count >= 0 && count <= CORE_CELLS - start;
+}
+
+static int copy_string(const int64_t *core, int64_t start, char text[STRING_BYTES])
+{
+    if (!core_span(start, 1))
+        return -EINVAL;
+    for (int64_t index = 0; index < STRING_BYTES && index < CORE_CELLS - start; index++) {
+        int64_t byte = core[start + index];
+        if (byte < 0 || byte > UINT8_MAX)
+            return -EINVAL;
+        text[index] = (char)byte;
+        if (byte == 0)
+            return 0;
+    }
+    return -ENAMETOOLONG;
+}
+
+static int64_t loader_error(const char *message, int error)
+{
+    snprintf(last_error, sizeof(last_error), "%s", message == NULL ? "dynamic loader error" : message);
+    return -error;
+}
+
+static struct library *find_library(int64_t id)
+{
+    for (size_t index = 0; id > 0 && index < MAX_LIBRARIES; index++) {
+        if (libraries[index].id == id)
+            return &libraries[index];
+    }
+    return NULL;
+}
+
+static struct symbol *find_symbol(int64_t id)
+{
+    for (size_t index = 0; id > 0 && index < MAX_SYMBOLS; index++) {
+        if (symbols[index].id == id)
+            return &symbols[index];
+    }
+    return NULL;
+}
+
+static struct buffer *find_buffer(int64_t address)
+{
+    for (size_t index = 0; address != 0 && index < MAX_BUFFERS; index++) {
+        if ((intptr_t)buffers[index].bytes == address)
+            return &buffers[index];
+    }
+    return NULL;
+}
+
+static int64_t open_library(const int64_t *core, int64_t start)
+{
+    char name[STRING_BYTES];
+    int copied = copy_string(core, start, name);
+    if (copied < 0)
+        return copied;
+    for (size_t index = 0; index < MAX_LIBRARIES; index++) {
+        if (libraries[index].id != 0)
+            continue;
+        if (next_id == INT64_MAX)
+            return -EOVERFLOW;
+        void *handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+        if (handle == NULL)
+            return loader_error(dlerror(), ENOENT);
+        libraries[index] = (struct library){next_id++, handle};
+        return libraries[index].id;
+    }
+    return -EMFILE;
+}
+
+static int64_t lookup_symbol(const int64_t *core, int64_t id, int64_t start)
+{
+    struct library *library = find_library(id);
+    if (library == NULL)
+        return -EBADF;
+    char name[STRING_BYTES];
+    int copied = copy_string(core, start, name);
+    if (copied < 0)
+        return copied;
+    dlerror();
+    void *address = dlsym(library->handle, name);
+    const char *failure = dlerror();
+    if (failure != NULL)
+        return loader_error(failure, ENOENT);
+    if (address == NULL)
+        return -ENOENT;
+    struct symbol *available = NULL;
+    for (size_t index = 0; index < MAX_SYMBOLS; index++) {
+        struct symbol *entry = &symbols[index];
+        if (entry->library_id == id && entry->address == address)
+            return entry->id;
+        if (available == NULL && entry->id == 0)
+            available = entry;
+    }
+    if (available == NULL)
+        return -ENOSPC;
+    if (next_id == INT64_MAX)
+        return -EOVERFLOW;
+    *available = (struct symbol){next_id++, id, address};
+    return available->id;
+}
+
+static int close_library(int64_t id)
+{
+    struct library *library = find_library(id);
+    if (library == NULL)
+        return -EBADF;
+    if (dlclose(library->handle) != 0)
+        return (int)loader_error(dlerror(), EIO);
+    *library = (struct library){0};
+    for (size_t index = 0; index < MAX_SYMBOLS; index++) {
+        if (symbols[index].library_id == id)
+            symbols[index] = (struct symbol){0};
+    }
+    return 0;
+}
+
+static ffi_type *c_type(int64_t type)
+{
+    switch (type) {
+    case VOID: return &ffi_type_void;
+    case I32: return &ffi_type_sint32;
+    case U32: return &ffi_type_uint32;
+    case I64: return &ffi_type_sint64;
+    case U64: return &ffi_type_uint64;
+    case POINTER: case CSTRING: return &ffi_type_pointer;
+    case F32: return &ffi_type_float;
+    case F64: return &ffi_type_double;
+    case I8: return &ffi_type_sint8;
+    case U8: return &ffi_type_uint8;
+    case I16: return &ffi_type_sint16;
+    case U16: return &ffi_type_uint16;
+    default: return NULL;
+    }
+}
+
+static int write_argument(union value *target, int64_t type, int64_t raw, const int64_t *core, char *text)
+{
+    uint32_t bits32 = (uint32_t)raw;
+    switch (type) {
+    case I32:
+        if (raw < INT32_MIN || raw > INT32_MAX) return -ERANGE;
+        target->i32 = (int32_t)raw; return 0;
+    case U32:
+        if (raw < 0 || raw > UINT32_MAX) return -ERANGE;
+        target->u32 = bits32; return 0;
+    case I64: target->i64 = raw; return 0;
+    case U64: target->u64 = (uint64_t)raw; return 0;
+    case POINTER: target->pointer = (void *)(uintptr_t)raw; return 0;
+    case F32:
+        if (raw < 0 || raw > UINT32_MAX) return -ERANGE;
+        memcpy(&target->f32, &bits32, sizeof(bits32)); return 0;
+    case F64: memcpy(&target->f64, &raw, sizeof(raw)); return 0;
+    case I8:
+        if (raw < INT8_MIN || raw > INT8_MAX) return -ERANGE;
+        target->i8 = (int8_t)raw; return 0;
+    case U8:
+        if (raw < 0 || raw > UINT8_MAX) return -ERANGE;
+        target->u8 = (uint8_t)raw; return 0;
+    case I16:
+        if (raw < INT16_MIN || raw > INT16_MAX) return -ERANGE;
+        target->i16 = (int16_t)raw; return 0;
+    case U16:
+        if (raw < 0 || raw > UINT16_MAX) return -ERANGE;
+        target->u16 = (uint16_t)raw; return 0;
+    case CSTRING:
+        target->pointer = text;
+        return copy_string(core, raw, text);
+    default: return -EINVAL;
+    }
+}
+
+static int64_t read_result(const union value *result, int64_t type)
+{
+    uint32_t real32;
+    int64_t bits;
+    switch (type) {
+    case I8: return (int8_t)result->word;
+    case U8: return (uint8_t)result->word;
+    case I16: return (int16_t)result->word;
+    case U16: return (uint16_t)result->word;
+    case I32: return (int32_t)result->word;
+    case U32: return (uint32_t)result->word;
+    case I64: return result->i64;
+    case U64: memcpy(&bits, &result->u64, sizeof(bits)); return bits;
+    case POINTER: return (intptr_t)result->pointer;
+    case F32: memcpy(&real32, &result->f32, sizeof(real32)); return real32;
+    case F64: memcpy(&bits, &result->f64, sizeof(bits)); return bits;
+    default: return 0;
+    }
+}
+
+static int invoke(int64_t *core, int64_t start)
+{
+    if (!core_span(start, 4))
+        return -EINVAL;
+    int64_t *frame = core + start;
+    int64_t count = frame[2];
+    if (count < 0 || count > MAX_ARGUMENTS || !core_span(start, 4 + 2 * count))
+        return -EINVAL;
+    const struct symbol *symbol = find_symbol(frame[0]);
+    if (symbol == NULL)
+        return -EBADF;
+    int64_t result_type = frame[1];
+    ffi_type *result = c_type(result_type);
+    if (result == NULL || result_type == CSTRING)
+        return -EINVAL;
+
+    ffi_type *types[MAX_ARGUMENTS];
+    void *arguments[MAX_ARGUMENTS];
+    union value values[MAX_ARGUMENTS];
+    char strings[MAX_ARGUMENTS][STRING_BYTES];
+    for (int64_t index = 0; index < count; index++) {
+        int64_t type = frame[4 + index * 2];
+        types[index] = c_type(type);
+        if (types[index] == NULL || type == VOID)
+            return -EINVAL;
+        int status = write_argument(&values[index], type, frame[5 + index * 2], core, strings[index]);
+        if (status < 0)
+            return status;
+        arguments[index] = &values[index];
+    }
+
+    ffi_cif call;
+    if (ffi_prep_cif(&call, FFI_DEFAULT_ABI, (unsigned int)count, result, types) != FFI_OK)
+        return -EINVAL;
+    union value returned = {0};
+    ffi_call(&call, FFI_FN(symbol->address), &returned, arguments);
+    frame[3] = read_result(&returned, result_type);
+    return 0;
+}
+
+static int64_t allocate_buffer(int64_t size)
+{
+    if (size < 1 || size > MAX_BUFFER_BYTES)
+        return -EINVAL;
+    for (size_t index = 0; index < MAX_BUFFERS; index++) {
+        if (buffers[index].bytes != NULL)
+            continue;
+        unsigned char *bytes = calloc((size_t)size, 1);
+        if (bytes == NULL)
+            return -ENOMEM;
+        buffers[index] = (struct buffer){bytes, (size_t)size};
+        return (intptr_t)bytes;
+    }
+    return -ENOSPC;
+}
+
+static int release_buffer(int64_t address)
+{
+    struct buffer *buffer = find_buffer(address);
+    if (buffer == NULL)
+        return -EBADF;
+    free(buffer->bytes);
+    *buffer = (struct buffer){0};
+    return 0;
+}
+
+static int transfer_buffer(int64_t *core, int64_t start, bool into_native)
+{
+    if (!core_span(start, 4))
+        return -EINVAL;
+    int64_t offset = core[start + 1];
+    int64_t address = core[start + 2];
+    int64_t count = core[start + 3];
+    const struct buffer *buffer = find_buffer(core[start]);
+    if (buffer == NULL)
+        return -EBADF;
+    if (!core_span(address, count) || offset < 0 || (uint64_t)offset > buffer->size
+        || (uint64_t)count > buffer->size - (size_t)offset)
+        return -EINVAL;
+    unsigned char *bytes = buffer->bytes + offset;
+    if (into_native) {
+        for (int64_t index = 0; index < count; index++) {
+            if (core[address + index] < 0 || core[address + index] > UINT8_MAX)
+                return -EINVAL;
+        }
+        for (int64_t index = 0; index < count; index++)
+            bytes[index] = (unsigned char)core[address + index];
+    } else {
+        for (int64_t index = 0; index < count; index++)
+            core[address + index] = bytes[index];
+    }
+    return 0;
+}
+
+static int64_t copy_error(int64_t *core, int64_t start, int64_t capacity)
+{
+    if (!core_span(start, capacity) || capacity < 1)
+        return -EINVAL;
+    size_t count = strlen(last_error);
+    if ((uint64_t)capacity <= count)
+        count = (size_t)capacity - 1;
+    for (size_t index = 0; index < count; index++)
+        core[start + (int64_t)index] = (unsigned char)last_error[index];
+    core[start + (int64_t)count] = 0;
+    return (int64_t)count;
+}
+
+__attribute__((visibility("default")))
+int64_t ailang_ffi_dispatch(int64_t operation, int64_t first, int64_t second, int64_t *core)
+{
+    switch (operation) {
+    case 0: exit((int)first);
+    case 1: last_error[0] = 0; return open_library(core, first);
+    case 2: last_error[0] = 0; return lookup_symbol(core, first, second);
+    case 3: return invoke(core, first);
+    case 4: last_error[0] = 0; return close_library(first);
+    case 5: return allocate_buffer(first);
+    case 6: return release_buffer(first);
+    case 7: return transfer_buffer(core, first, true);
+    case 8: return transfer_buffer(core, first, false);
+    case 9: {
+        const struct symbol *symbol = find_symbol(first);
+        return symbol == NULL ? -EBADF : (intptr_t)symbol->address;
+    }
+    case 10: return copy_error(core, first, second);
+    case 11: {
+        const union value value = {.f32 = (float)first};
+        return read_result(&value, F32);
+    }
+    case 12: {
+        const union value value = {.f64 = (double)first};
+        return read_result(&value, F64);
+    }
+    case 13:
+        if (first == 0 || atexit((void (*)(void))(uintptr_t)first) == 0)
+            return 0;
+        return -ENOMEM;
+    default: return -ENOSYS;
+    }
+}

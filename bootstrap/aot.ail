@@ -68,6 +68,8 @@ function coreBase() { return dataBase() + 15 * page(); }
 function stackTop() { return coreBase() + 0x2801000; }
 function inputPath() { return dataBase() + page(); }
 function outputPath() { return dataBase() + 2 * page(); }
+function ffiMode() { return memory[50] !== 0; }
+function ffiDispatchPointer() { return dataBase() + 1536; }
 
 function label() {
     const id = memory[1];
@@ -179,8 +181,14 @@ function syscall(number) {
 }
 
 function exit(status) {
+    if (ffiMode()) {
+        movImmediate(7, 0); // bridge exit operation
+        movImmediate(6, status);
+        emitBytes(0xd231, 2); // xor edx, edx
+        ffiBridgeCall();
+    }
     movImmediate(7, status);
-    syscall(60);
+    if (ffiMode()) { syscall(231); } else { syscall(60); }
     emitBytes(0x0b0f, 2); // ud2 if exit returns
 }
 
@@ -301,17 +309,27 @@ function coreInstruction(op, a, b, c) {
     else { memoryOperation(op, a, b); }
 }
 
-function entry() {
+function entry(allocationError, ffiInitializationError) {
     emitBytes(0xbc41, 2); emitBytes(dataBase(), 4); // mov r12d, registers
     movImmediate(3, coreBase()); // mov ebx, Core memory
     emitBytes(0x24a48949, 4); emitBytes(520, 4); // save initial stack with argv
     movImmediate(4, stackTop()); // mov esp, stack top
     emitBytes(0xfced3145, 4); // xor r13d, r13d; cld
-    emitBytes(0xff31, 2); // xor edi, edi
-    syscall(12);
-    emitBytes(0xc68949, 3); // mov r14, rax (stdout base)
-    emitBytes(0xc78949, 3); // mov r15, rax (stdout cursor)
-    emitBytes(0xc08949, 3); // mov r8, rax (stdout limit)
+    if (ffiMode()) {
+        emitBytes(0xd68948, 3); // mov rsi, rdx (dynamic loader finalizer)
+        movImmediate(7, 13); // bridge startup operation
+        emitBytes(0xd231, 2); // xor edx, edx
+        ffiBridgeCall();
+        emitBytes(0xc08548, 3); // test rax, rax
+        branch(0x85, ffiInitializationError);
+        ffiOutputStart(allocationError);
+    } else {
+        emitBytes(0xff31, 2); // xor edi, edi
+        syscall(12);
+        emitBytes(0xc68949, 3); // mov r14, rax (stdout base)
+        emitBytes(0xc78949, 3); // mov r15, rax (stdout cursor)
+        emitBytes(0xc08949, 3); // mov r8, rax (stdout limit)
+    }
     jump(instructionLabel(0));
 }
 
@@ -343,17 +361,65 @@ function appendByteRuntime(invalid, allocationError) {
     branch(0x87, invalid);
     emitBytes(0xc7394d, 3); // cmp r15, r8
     branch(0x85, store);
-    emitBytes(0xc289, 2); // mov edx, eax
-    emitBytes(0xb88d49, 3); emitBytes(page(), 4); // lea rdi, [r8 + page size]
-    syscall(12);
-    emitBytes(0xf83948, 3); // cmp rax, rdi
-    branch(0x85, allocationError);
-    emitBytes(0xc08949, 3); // mov r8, rax
-    emitBytes(0xd089, 2); // mov eax, edx
+    if (ffiMode()) { ffiOutputGrow(allocationError); }
+    else {
+        emitBytes(0xc289, 2); // mov edx, eax
+        emitBytes(0xb88d49, 3); emitBytes(page(), 4); // lea rdi, [r8 + page size]
+        syscall(12);
+        emitBytes(0xf83948, 3); // cmp rax, rdi
+        branch(0x85, allocationError);
+        emitBytes(0xc08949, 3); // mov r8, rax
+        emitBytes(0xd089, 2); // mov eax, edx
+    }
     bind(store);
     emitBytes(0x078841, 3); // mov [r15], al
     emitBytes(0xc7ff49, 3); // inc r15
     emitByte(0xc3);
+}
+
+// Use a private mapping for stdout when foreign code owns the process heap.
+function ffiOutputStart(allocationError) {
+    emitBytes(0xff31, 2); // xor edi, edi
+    movImmediate(6, page());
+    movImmediate(2, 3); // PROT_READ | PROT_WRITE
+    emitBytes(0xba41, 2); emitBytes(0x22, 4); // MAP_PRIVATE | MAP_ANONYMOUS
+    emitBytes(0xc0c749, 3); emitBytes(0xffffffff, 4); // mov r8, -1
+    emitBytes(0xc93145, 3); // xor r9d, r9d
+    syscall(9); // mmap
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x88, allocationError);
+    emitBytes(0xc68949, 3); // mov r14, rax
+    emitBytes(0xc78949, 3); // mov r15, rax
+    emitBytes(0x808d4c, 3); emitBytes(page(), 4); // lea r8, [rax+page]
+}
+
+function ffiOutputGrow(allocationError) {
+    emitByte(0x50); // push rax
+    emitBytes(0xf7894c, 3); // mov rdi, r14 (current mapping)
+    emitBytes(0xc6894c, 3); // mov rsi, r8
+    emitBytes(0xf6294c, 3); // sub rsi, r14 (old capacity)
+    emitBytes(0x36148d48, 4); // lea rdx, [rsi+rsi] (new capacity)
+    emitBytes(0xba41, 2); emitBytes(1, 4); // MREMAP_MAYMOVE
+    syscall(25); // mremap
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x88, allocationError);
+    emitBytes(0xc68949, 3); // mov r14, rax
+    emitBytes(0x303c8d4c, 4); // lea r15, [rax+rsi]
+    emitBytes(0x10048d4c, 4); // lea r8, [rax+rdx]
+    emitByte(0x58); // pop rax
+}
+
+function ffiBridgeCall() {
+    emitBytes(0xd98948, 3); // mov rcx, rbx (Core memory)
+    emitBytes(0x5041, 2); // push r8 (stdout limit, caller-saved in C)
+    emitByte(0x55); // push rbp
+    emitBytes(0xe58948, 3); // mov rbp, rsp
+    emitBytes(0x24a48b49, 4); emitBytes(520, 4); // use the original process stack for C
+    emitBytes(0xf0e48348, 4); // and rsp, -16 (SysV call alignment)
+    emitBytes(0x2514ff, 3); emitBytes(ffiDispatchPointer(), 4); // call [dispatch]
+    emitBytes(0xec8948, 3); // mov rsp, rbp
+    emitByte(0x5d); // pop rbp
+    emitBytes(0x5841, 2); // pop r8
 }
 
 function haltRuntime(writeAll, error, openFile, openError) {
@@ -802,6 +868,8 @@ function netIoRuntime(start, invalid, done) {
     const clockCall = label();
     const random = label();
     const tun = label();
+    let ffi = 0;
+    if (ffiMode()) { ffi = label(); }
 
     bind(start);
     ioDispatch(20, copyIn);
@@ -823,6 +891,7 @@ function netIoRuntime(start, invalid, done) {
     ioDispatch(36, realTime);
     ioDispatch(37, random);
     ioDispatch(38, tun);
+    if (ffiMode()) { ioDispatch(39, ffi); }
     emitBytes(0xc0c748, 3); emitBytes(0xffffffda, 4); // mov rax, -ENOSYS
     emitByte(0xc3);
 
@@ -1043,6 +1112,15 @@ function netIoRuntime(start, invalid, done) {
     emitByte(0xc3);
 
     tunIoRuntime(tun, invalid, done, control);
+    if (ffiMode()) {
+        bind(ffi);
+        emitBytes(0x01ff8348, 4); // cmp rdi, first public operation
+        branch(0x82, invalid);
+        emitBytes(0x0cff8348, 4); // cmp rdi, last public operation
+        branch(0x87, invalid);
+        ffiBridgeCall();
+        emitByte(0xc3);
+    }
 }
 
 // The only ioctl exposed here creates an exclusive TUN interface.
@@ -1135,7 +1213,9 @@ function emitRuntime() {
     const openError = label();
     const openFile = label();
     const copyPath = label();
-    entry();
+    let ffiInitializationError = 0;
+    if (ffiMode()) { ffiInitializationError = label(); }
+    entry(allocationError, ffiInitializationError);
     readByteRuntime(inputError);
     appendByteRuntime(invalidByte, allocationError);
     haltRuntime(writeAll, outputError, openFile, openError);
@@ -1171,6 +1251,9 @@ function emitRuntime() {
     runtimeMessage(outputError, report, copyBytes(980000, "cannot write stdout\n"));
     runtimeMessage(badPath, report, copyBytes(980000, "empty file path or path too long\n"));
     runtimeMessage(openError, report, copyBytes(980000, "cannot open file\n"));
+    if (ffiMode()) {
+        runtimeMessage(ffiInitializationError, report, copyBytes(980000, "cannot initialize the FFI runtime\n"));
+    }
 }
 
 function putLittleEndian(value, bytes) {
@@ -1196,12 +1279,62 @@ function segment(kind, flags, offset, address, fileSize, memorySize, alignment) 
     putLittleEndian(alignment, 8);
 }
 
+function dynamicEntry(kind, value) {
+    putLittleEndian(kind, 8);
+    putLittleEndian(value, 8);
+}
+
+function ffiElfHeaders(textEnd, dataOffset) {
+    const base = imageBase();
+    const tables = 64 + 6 * 56;
+    segment(6, 4, 64, base + 64, 6 * 56, 6 * 56, 8); // PT_PHDR
+    segment(3, 4, 512, base + 512, 28, 28, 1); // PT_INTERP
+    segment(1, 5, 0, base, textEnd, textEnd, page());
+    segment(1, 6, dataOffset, dataBase(), page(), stackTop() - dataBase(), page());
+    segment(2, 6, dataOffset + 1024, dataBase() + 1024, 176, 176, 8); // PT_DYNAMIC
+    segment(0x6474e551, 6, 0, 0, 0, 0, 16); // GNU_STACK
+
+    zeros(512 - tables);
+    write("/lib64/ld-linux-x86-64.so.2\0");
+    zeros(576 - 512 - 28);
+    write("\0libailang-ffi.so\0$ORIGIN\0ailang_ffi_dispatch\0");
+    zeros(640 - 576 - 46);
+    // SysV hash table with one bucket and two symbols.
+    putLittleEndian(1, 4); putLittleEndian(2, 4);
+    putLittleEndian(1, 4); zeros(8);
+    zeros(672 - 640 - 20);
+    zeros(24); // null symbol
+    putLittleEndian(26, 4); write(0x12); zeros(19); // STB_GLOBAL | STT_FUNC
+    putLittleEndian(ffiDispatchPointer(), 8);
+    putLittleEndian(6, 4); putLittleEndian(1, 4); // R_X86_64_GLOB_DAT, symbol 1
+    zeros(8); // addend
+    zeros(page() - 744);
+}
+
+function ffiElfData() {
+    const base = imageBase();
+    zeros(1024);
+    dynamicEntry(1, 1); // DT_NEEDED
+    dynamicEntry(29, 18); // DT_RUNPATH
+    dynamicEntry(4, base + 640); // DT_HASH
+    dynamicEntry(5, base + 576); // DT_STRTAB
+    dynamicEntry(6, base + 672); // DT_SYMTAB
+    dynamicEntry(10, 46); // DT_STRSZ
+    dynamicEntry(11, 24); // DT_SYMENT
+    dynamicEntry(7, base + 720); // DT_RELA
+    dynamicEntry(8, 24); // DT_RELASZ
+    dynamicEntry(9, 24); // DT_RELAENT
+    dynamicEntry(0, 0);
+    zeros(page() - 1024 - 176);
+}
+
 function emitElf() {
     const textEnd = page() + memory[0];
     const dataOffset = (textEnd + page() - 1) / page() * page();
     const elfHeaderSize = 64;
     const programHeaderSize = 56;
-    const headers = 3;
+    let headers = 3;
+    if (ffiMode()) { headers = 6; }
     write(0x7f); write("ELF");
     write(2); write(1); write(1); zeros(9); // ELF64, little endian, current version
     putLittleEndian(2, 2); // ET_EXEC
@@ -1214,13 +1347,17 @@ function emitElf() {
     putLittleEndian(programHeaderSize, 2);
     putLittleEndian(headers, 2);
     zeros(6); // no section table
-    segment(1, 5, 0, imageBase(), textEnd, textEnd, page());
-    segment(1, 6, dataOffset, dataBase(), 0, stackTop() - dataBase(), page());
-    segment(0x6474e551, 6, 0, 0, 0, 0, 16); // GNU_STACK
-    zeros(page() - elfHeaderSize - headers * programHeaderSize);
+    if (ffiMode()) { ffiElfHeaders(textEnd, dataOffset); }
+    else {
+        segment(1, 5, 0, imageBase(), textEnd, textEnd, page());
+        segment(1, 6, dataOffset, dataBase(), 0, stackTop() - dataBase(), page());
+        segment(0x6474e551, 6, 0, 0, 0, 0, 16); // GNU_STACK
+        zeros(page() - elfHeaderSize - headers * programHeaderSize);
+    }
     let index = 0;
     while (index < memory[0]) { write(codeByte(index)); index = index + 1; }
     zeros(dataOffset - textEnd);
+    if (ffiMode()) { ffiElfData(); }
 }
 
 function emitExecutable() {
