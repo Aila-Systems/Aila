@@ -96,6 +96,16 @@ chmod +x target/native-bootstrap/hello
 target/native-bootstrap/hello
 ```
 
-Нативный компилятор читает исходник из stdin и пишет только исполняемый образ в stdout. Диагностика со строкой и столбцом идёт в stderr. Ошибка компиляции даёт код выхода `2`.
+Без аргументов нативный компилятор читает исходник из stdin и пишет исполняемый образ в stdout. Именованные файлы поддерживает команда `ailangc source.ail -o program`. `-` означает stdin или stdout. Диагностика со строкой и столбцом идёт в stderr. Ошибка компиляции даёт код выхода `2`.
 
 `sh bootstrap/verify-native.sh` повторяет самосборку и запуск `hello` и `echo` через Bubblewrap. В изолированном корне доступны только скопированные AILang ELF, исходники и тестовые данные. `readelf` снаружи проверяет отсутствие динамического загрузчика и библиотек.
+
+## Установка и пересборка
+
+```bash
+sh bootstrap/install-native.sh
+target/native/ailangc examples/script/hello.ail -o target/native/hello
+target/native/hello
+```
+
+Первый запуск установки берёт `stage3` из `build.sh`. Последующие установки собирают кандидата уже установленным нативным `ailangc`. Сценарий сравнивает два поколения и запускает проверочный ELF перед заменой `target/native/ailangc`. Явные пути можно задать как `install-native.sh <путь назначения> <путь к компилятору>`.

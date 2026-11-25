@@ -11,7 +11,7 @@ cp examples/script/hello.ail examples/script/echo.ail "$root/"
 printf 'AILang\000\377\n' > "$root/input"
 
 isolated() {
-    bwrap --unshare-all --die-with-parent --clearenv --ro-bind "$root" / --chdir / "$@"
+    bwrap --unshare-all --die-with-parent --clearenv --bind "$root" / --chdir / "$@"
 }
 
 check_image() {
@@ -23,16 +23,13 @@ check_image() {
     fi
 }
 
-isolated /seed < "$root/compiler.ail" > "$root/stage2"
-chmod +x "$root/stage2"
-isolated /stage2 < "$root/compiler.ail" > "$root/stage3"
-chmod +x "$root/stage3"
+isolated /seed /compiler.ail -o /stage2
+isolated /stage2 /compiler.ail -o /stage3
 cmp "$root/stage2" "$root/stage3"
 cmp "$root/stage3" "$root/seed"
 
 for example in hello echo; do
-    isolated /stage3 < "$root/$example.ail" > "$root/$example"
-    chmod +x "$root/$example"
+    isolated /stage3 "/$example.ail" -o "/$example"
     check_image "$root/$example"
 done
 isolated /hello > "$root/result"

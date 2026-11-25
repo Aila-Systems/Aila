@@ -332,6 +332,23 @@ impl Compiler {
                 check_arity(name, 0, args.len(), span)?;
                 self.emit(Op::Read, [target, 0, 0]);
             }
+            "argument" => {
+                check_arity(name, 2, args.len(), span)?;
+                self.expression(&args[0], target)?;
+                let address = self.value(&args[1])?;
+                self.emit(Op::Argument, [target, target, address]);
+            }
+            "inputFrom" | "outputTo" => {
+                check_arity(name, 1, args.len(), span)?;
+                self.expression(&args[0], target)?;
+                let op = if name == "inputFrom" {
+                    Op::InputFile
+                } else {
+                    Op::OutputFile
+                };
+                self.emit(op, [target, 0, 0]);
+                self.emit(Op::Lit, [target, 0, 0]);
+            }
             "write" | "writeError" => {
                 check_arity(name, 1, args.len(), span)?;
                 let op = if name == "write" {

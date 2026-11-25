@@ -74,6 +74,20 @@ fn emit_instruction(
             code.load(0, a);
             code.call(runtime.diagnostic);
         }
+        Argument => {
+            code.load(0, b);
+            code.load(1, c);
+            code.call(runtime.argument);
+            code.store(a);
+        }
+        InputFile | OutputFile => {
+            code.load(0, a);
+            code.call(if instruction.op == InputFile {
+                runtime.input_file
+            } else {
+                runtime.output_file
+            });
+        }
         Load | Store => {
             let load = instruction.op == Load;
             code.load(0, if load { b } else { a });

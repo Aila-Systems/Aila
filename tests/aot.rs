@@ -353,6 +353,17 @@ fn native_compiler_rebuilds_itself_and_preserves_readable_semantics() {
     assert!(second.status.success(), "{:?}", second.stderr);
     let stage2 = work.executable("stage2", &second.stdout);
     assert_success(run(&stage2, &source), &second.stdout);
+    let from_files = work.0.join("stage3-проверка");
+    assert_success(
+        Command::new(&stage2)
+            .arg(&source)
+            .arg("-o")
+            .arg(&from_files)
+            .output()
+            .unwrap(),
+        b"",
+    );
+    assert_eq!(fs::read(&from_files).unwrap(), second.stdout);
 
     let input = work.write("data", b"!");
     let script = work.write(
@@ -414,5 +425,14 @@ fn native_compiler_rebuilds_itself_and_preserves_readable_semantics() {
             String::from_utf8_lossy(&error.stderr).lines().next(),
             Some(diagnostic)
         );
+        let before = fs::read(&from_files).unwrap();
+        let failed = Command::new(&stage2)
+            .arg(&script)
+            .arg("-o")
+            .arg(&from_files)
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(2));
+        assert_eq!(fs::read(&from_files).unwrap(), before);
     }
 }

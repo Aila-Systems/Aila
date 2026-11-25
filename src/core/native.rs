@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::io::{self, Write as _};
+use std::path::PathBuf;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -105,7 +107,19 @@ pub(super) fn run(program: &Program, input: &[u8]) -> Result<Vec<u8>, String> {
     let mut registers = [0; REGISTERS];
     let mut host = Host::new(input);
     if invoke(&mut registers, &mut host) == 0 {
-        Ok(host.output)
+        if let Some(path) = host.output_file {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o755);
+            options
+                .open(path)
+                .and_then(|mut file| file.write_all(&host.output))
+                .map_err(|error| format!("cannot write output: {error}"))?;
+            Ok(Vec::new())
+        } else {
+            Ok(host.output)
+        }
     } else {
         Err(host.error.unwrap_or("unknown runtime error").into())
     }
@@ -173,7 +187,17 @@ impl Lowering<'_> {
                 }
                 self.builder.ins().jump(next, &[]);
             }
-            Lit | Mov | Add | Sub | Mul | Div | Rem | Eq | Lt | Read | Load => {
+            InputFile | OutputFile => {
+                let address = self.read_register(a);
+                let service = if op == InputFile {
+                    Service::InputFile
+                } else {
+                    Service::OutputFile
+                };
+                self.checked_host(service, address, address);
+                self.builder.ins().jump(next, &[]);
+            }
+            Lit | Mov | Add | Sub | Mul | Div | Rem | Eq | Lt | Read | Load | Argument => {
                 let value = self.result(op, b, c);
                 self.builder.ins().store(
                     MemFlagsData::trusted(),
@@ -199,6 +223,11 @@ impl Lowering<'_> {
             Load => {
                 let index = self.read_register(b);
                 self.checked_host(Service::Load, index, index)
+            }
+            Argument => {
+                let index = self.read_register(b);
+                let address = self.read_register(c);
+                self.checked_host(Service::Argument, index, address)
             }
             Add | Sub | Mul | Div | Rem | Eq | Lt => {
                 let left = self.read_register(b);
@@ -276,17 +305,21 @@ enum Service {
     Fail,
     FellOff,
     Diagnostic,
+    Argument,
+    InputFile,
+    OutputFile,
 }
 
 #[repr(C)]
 struct Host<'a> {
     failed: i64,
     error: Option<&'static str>,
-    input: &'a [u8],
+    input: Cow<'a, [u8]>,
     cursor: usize,
     output: Vec<u8>,
     memory: Vec<i64>,
     calls: Vec<ReturnFrame>,
+    output_file: Option<PathBuf>,
 }
 
 struct ReturnFrame {
@@ -299,11 +332,12 @@ impl<'a> Host<'a> {
         Self {
             failed: 0,
             error: None,
-            input,
+            input: Cow::Borrowed(input),
             cursor: 0,
             output: Vec::new(),
             memory: Vec::new(),
             calls: Vec::new(),
+            output_file: None,
         }
     }
 
@@ -316,8 +350,9 @@ impl<'a> Host<'a> {
     ) -> Result<i64, &'static str> {
         use Service::*;
 
-        const SERVICES: [Service; 11] = [
+        const SERVICES: [Service; 14] = [
             Read, Write, Load, Store, Div, Rem, PushReturn, PopReturn, Fail, FellOff, Diagnostic,
+            Argument, InputFile, OutputFile,
         ];
         match *SERVICES
             .get(service as usize)
@@ -341,6 +376,36 @@ impl<'a> Host<'a> {
                     .lock()
                     .write_all(&[byte])
                     .map_err(|_| "cannot write stderr")?;
+                Ok(0)
+            }
+            Argument => {
+                let Ok(index) = usize::try_from(first) else {
+                    return Ok(-1);
+                };
+                let Some(argument) = std::env::args_os().nth(index) else {
+                    return Ok(-1);
+                };
+                let bytes = argument.as_encoded_bytes();
+                let start = memory_index(second)?;
+                let end = memory_index(second + bytes.len() as i64)?;
+                if end >= self.memory.len() {
+                    self.memory.resize(end + 1, 0);
+                }
+                for (cell, byte) in self.memory[start..end].iter_mut().zip(bytes) {
+                    *cell = i64::from(*byte);
+                }
+                self.memory[end] = 0;
+                Ok(bytes.len() as i64)
+            }
+            InputFile => {
+                self.input = Cow::Owned(
+                    std::fs::read(self.file_path(first)?).map_err(|_| "cannot open input file")?,
+                );
+                self.cursor = 0;
+                Ok(0)
+            }
+            OutputFile => {
+                self.output_file = Some(self.file_path(first)?);
                 Ok(0)
             }
             Load => Ok(*self.memory.get(memory_index(first)?).unwrap_or(&0)),
@@ -377,6 +442,33 @@ impl<'a> Host<'a> {
             Fail => Err("program rejected its input (fail)"),
             FellOff => Err("execution reached the end without halt"),
         }
+    }
+
+    fn file_path(&self, address: i64) -> Result<PathBuf, &'static str> {
+        let mut bytes = Vec::new();
+        for offset in 0..4096 {
+            let index = memory_index(
+                address
+                    .checked_add(offset)
+                    .ok_or("memory address out of range")?,
+            )?;
+            let byte = self.memory.get(index).copied().unwrap_or(0);
+            if byte == 0 {
+                if bytes.is_empty() {
+                    return Err("empty file path");
+                }
+                #[cfg(unix)]
+                return Ok(PathBuf::from(
+                    <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes),
+                ));
+                #[cfg(not(unix))]
+                return String::from_utf8(bytes)
+                    .map(PathBuf::from)
+                    .map_err(|_| "invalid file path");
+            }
+            bytes.push(u8::try_from(byte).map_err(|_| "write expects a byte in 0..256")?);
+        }
+        Err("file path is too long")
     }
 }
 
