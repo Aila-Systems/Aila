@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+policy=examples/monitor/policy.ail
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+sh examples/monitor/build.sh "$work/ail-monitor"
+readelf -lW "$work/ail-monitor" > "$work/headers"
+if grep -q INTERP "$work/headers"; then exit 1; fi
+unshare --user --map-root-user --net python3 -B tests/native/monitor.py "$work"
+
+sed 's/probe.failures >= 3/probe.failures >= 2/' "$policy" > "$work/earlier.ail"
+sh examples/monitor/build.sh "$work/comparison" "$policy" "$work/earlier.ail"
+"$work/comparison" compare "$work/probes.trace" > "$work/report"
+grep -Fxq 'event 2: baseline Up None; candidate Down IncidentOpened (open_incident)' "$work/report"
+grep -Fxq 'event 3: baseline Down IncidentOpened (open_incident); candidate Down None' "$work/report"
+grep -Fxq 'Compared 7 probes; 2 differences' "$work/report"
+
+# Candidate weakens its own assertion as well as the opening rule.
+# The baseline property must still reject its repeated notification.
+sed -e '0,/given before.status == Up/s//given probe.result == Failed/' \
+    -e '/property no_duplicate_open/,/^$/s/require before.status == Up/require after.status == Down/' \
+    "$policy" > "$work/duplicate.ail"
+sh examples/monitor/build.sh "$work/duplicate" "$policy" "$work/duplicate.ail"
+status=0
+"$work/duplicate" compare "$work/probes.trace" > "$work/report" 2> "$work/error" || status=$?
+[ "$status" = 2 ]
+[ ! -s "$work/report" ]
+grep -Fxq 'Property no_duplicate_open violated by open_incident on candidate at event 4 (fail, before Down, after Down, IncidentOpened)' "$work/error"
+
+cat "$policy" > "$work/ambiguous.ail"
+cat >> "$work/ambiguous.ail" <<'AILANG'
+
+rule also_open on Probe
+  given probe.failures >= 3
+  replace status with Down
+  emit IncidentOpened
+AILANG
+sh examples/monitor/build.sh "$work/ambiguous" "$work/ambiguous.ail"
+status=0
+"$work/ambiguous" replay "$work/probes.trace" > "$work/report" 2> "$work/error" || status=$?
+[ "$status" = 2 ]
+[ ! -s "$work/report" ]
+grep -Fq 'AmbiguousRule open_incident and also_open on baseline at event 3' "$work/error"
+
+sed 's/probe.failures >= 3/probe.failures >= Down/' "$policy" > "$work/malformed.ail"
+status=0
+sh examples/monitor/build.sh "$work/malformed" "$work/malformed.ail" 2> "$work/error" || status=$?
+[ "$status" = 2 ]
+[ ! -e "$work/malformed" ]
+grep -Fq 'malformed.ail:3: invalid comparison value' "$work/error"
+
+printf '%s\n' 'Probe comparison, baseline properties and conflicting rules verified.'
