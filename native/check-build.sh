@@ -8,6 +8,9 @@ trap 'rm -rf -- "$work"' EXIT
 export AILANGC="$compiler"
 export AILANGBUILD="$work/ailang-build"
 "$compiler" tools/build/main.ail -o "$AILANGBUILD"
+"$compiler" tests/native/process.ail -o "$work/process-test"
+"$work/process-test" "$work/process-output" 2> "$work/process-error" || { cat "$work/process-error" >&2; exit 1; }
+"$work/process-test" "$work/process-output-closed" 0<&- 1>&- 2> "$work/process-error" || { cat "$work/process-error" >&2; exit 1; }
 
 readelf -lW "$AILANGBUILD" > "$work/headers"
 if grep -q INTERP "$work/headers"; then exit 1; fi
@@ -96,4 +99,4 @@ status=0
 cli "$work" new sample 2> "$work/error" || status=$?
 [ "$status" = 2 ]
 cmp "$work/sample/ailang.toml" "$work/old.toml"
-printf '%s\n' 'Native new, check, build, release, run and test commands verified.'
+printf '%s\n' 'Native process handling and new, check, build, release, run and test commands verified.'

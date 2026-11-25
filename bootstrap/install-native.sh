@@ -15,6 +15,7 @@ else
     sh bootstrap/build.sh "$work" > "$work/build.log"
 fi
 candidate=$work/stage3/ailangc
+cp -R stdlib "$work/stage3/stdlib"
 "$candidate" examples/script/hello.ail -o "$work/hello"
 "$candidate" tools/build/main.ail -o "$work/ailang-build"
 "$work/hello" > "$work/hello.actual"
@@ -27,11 +28,10 @@ if grep -q INTERP "$work/headers" || grep -q NEEDED "$work/dynamic"; then
     exit 1
 fi
 
-cp -R stdlib "$work/stdlib"
-sdk_sum=$(cd "$work/stdlib" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+sdk_sum=$(cd "$work/stage3/stdlib" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
 sdk_name=.stdlib-${sdk_sum%% *}
 if [ ! -d "$directory/$sdk_name" ]; then
-    mv -T -- "$work/stdlib" "$directory/$sdk_name" || [ -d "$directory/$sdk_name" ]
+    mv -T -- "$work/stage3/stdlib" "$directory/$sdk_name" || [ -d "$directory/$sdk_name" ]
 fi
 ln -s "$sdk_name" "$work/stdlib-link"
 mv -fT -- "$work/stdlib-link" "$directory/stdlib"

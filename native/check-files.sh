@@ -14,7 +14,7 @@ isolated() {
 }
 isolated /ailangc /files.ail -o /files
 
-"$seed" tools/build/main.ail -o "$work/ailang-build"
+"$work/ailangc" tools/build/main.ail -o "$work/ailang-build"
 mkdir -p "$work/application/src"
 printf '%s\n' '[package]' 'name = "files-sdk"' 'version = "0.1.0"' > "$work/application/ailang.toml"
 cat > "$work/application/src/main.ail" <<'AILANG'
