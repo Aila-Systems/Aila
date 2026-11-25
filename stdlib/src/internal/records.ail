@@ -18,9 +18,9 @@ export function recordNew(fields) {
     if (handle === -22) {
         reserve(512);
         storeCell(1, 512);
-        handle = 2;
+        handle = 3; // cells 0..2 are the allocation cursor, capacity and schema cache
     }
-    if (handle < 2 || fields < 0 || fields > 4294967295) { throw -22; }
+    if (handle < 3 || fields < 0 || fields > 4294967295) { throw -22; }
     const end = handle + 1 + fields * 2;
     if (end <= handle) { throw -12; }
     const capacity = readCell(1);
@@ -37,7 +37,7 @@ export function recordNew(fields) {
 
 function fieldCell(handle, index) {
     const end = readCell(0);
-    if (handle < 2 || handle >= end || index < 0 || index >= (end - handle - 1) / 2
+    if (handle < 3 || handle >= end || index < 0 || index >= (end - handle - 1) / 2
         || index >= readCell(handle)) { throw -22; }
     return handle + 1 + index * 2;
 }
@@ -69,3 +69,197 @@ export function recordEqual(left, right) {
     }
     return true;
 }
+
+// AILTR v1 frames carry an exact declaration followed by field-number/value
+// pairs. The declaration is checked against the compiled source revision.
+export function schemaCache() {
+    const cached = readCell(2);
+    if (cached < 0) { return 0; }
+    return cached;
+}
+
+export function setSchemaCache(registry) { storeCell(2, registry); }
+
+function traceByte() {
+    const byte = read();
+    if (byte < 0) { throw -2001; }
+    return byte;
+}
+
+function traceWord(bytes) {
+    let scale = 1;
+    let value = 0;
+    while (bytes > 0) {
+        value = value + traceByte() * scale;
+        scale = scale * 256;
+        bytes = bytes - 1;
+    }
+    return value;
+}
+
+function writeTraceWord(value, bytes) {
+    while (bytes > 0) {
+        let byte = value % 256;
+        if (byte < 0) { byte = byte + 256; }
+        write(byte);
+        value = (value - byte) / 256;
+        bytes = bytes - 1;
+    }
+}
+
+function writeTraceText(text) {
+    const count = readCell(text);
+    writeTraceWord(count, 4);
+    let i = 0;
+    while (i < count) { write(recordGet(text, i)); i = i + 1; }
+}
+
+function expectTraceWord(value, bytes) {
+    if (traceWord(bytes) !== value) { throw -2002; }
+}
+
+function expectTraceText(text) {
+    const count = readCell(text);
+    expectTraceWord(count, 4);
+    let i = 0;
+    while (i < count) {
+        if (traceByte() !== recordGet(text, i)) { throw -2002; }
+        i = i + 1;
+    }
+}
+
+function writeFieldDeclaration(registry, field) {
+    writeTraceWord(recordGet(field, 0), 4);
+    writeTraceText(recordGet(field, 1));
+    const nested = recordGet(field, 2);
+    write(nested !== 0);
+    if (nested === 0) { writeTraceText(recordGet(field, 3)); }
+    else {
+        const descriptor = recordGet(registry, nested - 1);
+        writeTraceText(recordGet(descriptor, 0));
+        writeTraceWord(recordGet(descriptor, 1), 4);
+    }
+    const hasDefault = recordGet(field, 4);
+    write(hasDefault);
+    if (hasDefault) { writeTraceWord(recordGet(field, 5), 8); }
+}
+
+function expectFieldDeclaration(registry, field) {
+    expectTraceWord(recordGet(field, 0), 4);
+    expectTraceText(recordGet(field, 1));
+    const nested = recordGet(field, 2);
+    expectTraceWord(nested !== 0, 1);
+    if (nested === 0) { expectTraceText(recordGet(field, 3)); }
+    else {
+        const descriptor = recordGet(registry, nested - 1);
+        expectTraceText(recordGet(descriptor, 0));
+        expectTraceWord(recordGet(descriptor, 1), 4);
+    }
+    const hasDefault = recordGet(field, 4);
+    expectTraceWord(hasDefault, 1);
+    if (hasDefault) { expectTraceWord(recordGet(field, 5), 8); }
+}
+
+export function traceWriteRecord(registry, index, value) {
+    const descriptor = recordGet(registry, index);
+    const fields = recordGet(descriptor, 2);
+    const count = readCell(fields);
+    write("AILTR");
+    write(1);
+    writeTraceText(recordGet(descriptor, 0));
+    writeTraceWord(recordGet(descriptor, 1), 4);
+    writeTraceWord(count, 4);
+    let i = 0;
+    while (i < count) { writeFieldDeclaration(registry, recordGet(fields, i)); i = i + 1; }
+    i = 0;
+    while (i < count) {
+        const field = recordGet(fields, i);
+        const nested = recordGet(field, 2);
+        const content = recordGet(value, i);
+        writeTraceWord(recordGet(field, 0), 4);
+        if (nested === 0) { writeTraceWord(content, 8); }
+        else { traceWriteRecord(registry, nested - 1, content); }
+        i = i + 1;
+    }
+}
+
+function traceRevision(registry, name, version) {
+    let i = 0;
+    while (i < readCell(registry)) {
+        const existing = recordGet(registry, i);
+        if (existing !== 0 && recordGet(existing, 1) === version && recordEqual(recordGet(existing, 0), name)) {
+            return existing;
+        }
+        i = i + 1;
+    }
+    throw -2002;
+}
+
+function traceFieldIndex(fields, number) {
+    let i = 0;
+    while (i < readCell(fields)) {
+        if (recordGet(recordGet(fields, i), 0) === number) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+function fillTraceDefaults(value, target, source) {
+    let i = 0;
+    while (i < readCell(target)) {
+        const field = recordGet(target, i);
+        if (traceFieldIndex(source, recordGet(field, 0)) < 0) {
+            if (!recordGet(field, 4)) { throw -2002; }
+            recordInitialize(value, i, recordGet(field, 5), false);
+        }
+        i = i + 1;
+    }
+}
+
+function decodeTraceFields(registry, value, target, source) {
+    const count = readCell(source);
+    const seen = recordNew(count);
+    let i = 0;
+    while (i < count) {
+        const number = traceWord(4);
+        const sourceIndex = traceFieldIndex(source, number);
+        if (sourceIndex < 0 || recordGet(seen, sourceIndex)) { throw -2001; }
+        recordInitialize(seen, sourceIndex, true, false);
+        const old = recordGet(source, sourceIndex);
+        const index = traceFieldIndex(target, number);
+        const nested = recordGet(old, 2);
+        let content = 0;
+        if (nested === 0) { content = traceWord(8); }
+        else {
+            let child = nested;
+            if (index >= 0) { child = recordGet(recordGet(target, index), 2); }
+            const sourceVersion = recordGet(recordGet(registry, nested - 1), 1);
+            content = readTraceFrame(registry, child - 1, sourceVersion);
+        }
+        if (index >= 0) { recordInitialize(value, index, content, nested !== 0); }
+        i = i + 1;
+    }
+}
+
+function readTraceFrame(registry, index, sourceVersion) {
+    if (traceWord(4) !== 0x544c4941 || traceWord(2) !== 0x0152) { throw -2001; }
+    const descriptor = recordGet(registry, index);
+    const name = recordGet(descriptor, 0);
+    expectTraceText(name);
+    const version = traceWord(4);
+    if (sourceVersion !== 0 && version !== sourceVersion) { throw -2002; }
+    if (version > recordGet(descriptor, 1)) { throw -2002; }
+    const old = traceRevision(registry, name, version);
+    const source = recordGet(old, 2);
+    const target = recordGet(descriptor, 2);
+    const count = readCell(source);
+    expectTraceWord(count, 4);
+    let i = 0;
+    while (i < count) { expectFieldDeclaration(registry, recordGet(source, i)); i = i + 1; }
+    const result = recordNew(readCell(target));
+    fillTraceDefaults(result, target, source);
+    decodeTraceFields(registry, result, target, source);
+    return result;
+}
+
+export function traceReadRecord(registry, index) { return readTraceFrame(registry, index, 0); }
