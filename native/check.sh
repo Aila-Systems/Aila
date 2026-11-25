@@ -149,4 +149,18 @@ run_native compare examples/position.ail "$invalid_policy" examples/late-packet.
 [ "$status" = 2 ]
 [ ! -s "$work/bad.out" ]
 grep -Fq "$invalid_policy:1:" "$work/bad.err"
+
+# The UTF-8 space begins in the last byte of a read block. Preserve comments,
+# CRLF, position bytes and a final record without a newline.
+awk 'BEGIN { printf "#"; for (i = 0; i < 4093; i++) printf "x"; printf "\n" }' > "$work/unicode.trace"
+printf '\342\200\20312:00 12:01 П1\r\n11:55 12:02 П2 # old comment' >> "$work/unicode.trace"
+ln -s unicode.trace "$work/linked.trace"
+run_native run examples/position.ail "$work/linked.trace" > "$work/unicode-report"
+grep -Fxq '  event 1: 12:00 12:01 П1 -> 12:00 12:01 П1 (initial position)' "$work/unicode-report"
+grep -Fxq '  event 2: 11:55 12:02 П2 -> 12:00 12:01 П1 (ignored)' "$work/unicode-report"
+
+awk 'BEGIN { for (i = 0; i < 50001; i++) print "12:00 12:01 P1" }' > "$work/large.trace"
+run_native compare examples/position.ail examples/position.ail "$work/large.trace" > "$work/large-report"
+grep -Fxq 'No behavioral difference observed on this trace.' "$work/large-report"
+grep -Fxq 'candidate: position_stays_fresh PASSED ON TRACE (50000 checked)' "$work/large-report"
 printf '%s\n' 'Native run, comparison, invariant checks and diagnostics passed.'

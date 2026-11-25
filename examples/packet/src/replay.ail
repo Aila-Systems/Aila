@@ -1,0 +1,311 @@
+import { appendByte, appendBytes, bufferByteAt, bufferBytes, bufferLength, bytesFromCells,
+    byteAt, byteLength, growBuffer, openReadFollowing } from "std/bytes";
+import { cStringLength, equalBytes } from "std/text";
+import { readTextCharacter, textInputCapacity } from "std/text-input";
+import { lexKeepByte, lexKeepCharacter, lexSpace, textError, textNumber, textPrint, textSize,
+    textWord } from "rule_text";
+import { initializePacketProgram, packetPredicate0, packetPredicate1, packetPredicate2,
+    packetPredicate3 } from "generated/predicates.ail";
+
+type MeasuredAt = distinct i64;
+type ReceivedAt = distinct i64;
+record Packet { measured: MeasuredAt, received: ReceivedAt, position: Bytes }
+record Violation { number: i64, offset: i64, before: i64, after: i64 }
+record Difference { number: i64, offset: i64, baseline: i64, candidate: i64,
+    baselineApplied: i64, candidateApplied: i64 }
+record Findings { count: i64, baseline: Violation, candidate: Violation, replacement: Violation,
+    difference: Difference }
+
+function timeDigit(address) {
+    const digit = memory[address] - 48;
+    if (digit < 0 || digit > 9) { textError(9); }
+    return digit;
+}
+
+function traceTime(word) {
+    const start = textWord(word);
+    if (textSize(word) !== 5 || memory[start + 2] !== 58) { textError(9); }
+    const hour = timeDigit(start) * 10 + timeDigit(start + 1);
+    const minute = timeDigit(start + 3) * 10 + timeDigit(start + 4);
+    if (hour >= 24 || minute >= 60) { textError(9); }
+    return hour * 60 + minute;
+}
+
+// Token spans use the rule-text diagnostic and word slots. Only the current
+// line resides there. Its parsed position is copied to the owned history.
+function traceWords(use file: File, use block: Buffer<Byte>, cursor) {
+    memory[24] = 600000;
+    let words = 0;
+    let character = readTextCharacter(use file, use block, cursor);
+    while (character >= 0 && character !== 10) {
+        if (lexSpace(character)) { character = readTextCharacter(use file, use block, cursor); }
+        else if (character === 35) {
+            while (character >= 0 && character !== 10) {
+                character = readTextCharacter(use file, use block, cursor);
+            }
+        } else {
+            if (words === 4) { textError(1); }
+            const start = memory[24];
+            while (character >= 0 && !lexSpace(character) && character !== 35) {
+                lexKeepCharacter(character);
+                character = readTextCharacter(use file, use block, cursor);
+            }
+            memory[1210 + 2 * words] = start;
+            memory[1211 + 2 * words] = memory[24] - start;
+            lexKeepByte(0);
+            words = words + 1;
+        }
+    }
+    if (character === -84) { textError(2); }
+    if (character === -1 && words === 0) { return -1; }
+    return words;
+}
+
+// Packet history uses two 16-bit numbers, a 32-bit label length and its bytes.
+function appendInteger(use history: Buffer<Byte>, value, width) {
+    let index = 0;
+    while (index < width) {
+        appendByte(use history, value % 256);
+        value = value / 256;
+        index = index + 1;
+    }
+}
+
+function historyInteger(use history: Buffer<Byte>, offset, width) {
+    let value = 0;
+    while (width > 0) {
+        width = width - 1;
+        value = value * 256 + bufferByteAt(use history, offset + width);
+    }
+    return value;
+}
+
+function readTrace(path) -> Buffer<Byte> {
+    const file = openReadFollowing(bytesFromCells(path, cStringLength(path, 4096)));
+    const block = Buffer.bytes(textInputCapacity());
+    const cursor = 2000;
+    memory[cursor] = 0;
+    memory[cursor + 1] = 0;
+    memory[1201] = path;
+    memory[1200] = 0;
+    let capacity = 4096;
+    let history = Buffer.bytes(capacity);
+    while (true) {
+        memory[1200] = memory[1200] + 1;
+        const words = traceWords(use file, use block, cursor);
+        if (words === -1) { break; }
+        if (words === 0) { continue; }
+        if (words !== 3) { textError(8); }
+        const measured = traceTime(0);
+        const received = traceTime(1);
+        const length = textSize(2);
+        const required = bufferLength(use history) + 8 + length;
+        if (required > capacity) {
+            capacity = capacity * 2;
+            if (required > capacity) { capacity = required; }
+            history = growBuffer(give history, capacity);
+        }
+        appendInteger(use history, measured, 2);
+        appendInteger(use history, received, 2);
+        appendInteger(use history, length, 4);
+        appendBytes(use history, bytesFromCells(textWord(2), length));
+    }
+    if (bufferLength(use history) === 0) { textError(10); }
+    return give history;
+}
+
+function packetAt(use history: Buffer<Byte>, offset) -> Packet {
+    return Packet {
+        measured: MeasuredAt(historyInteger(use history, offset, 2)),
+        received: ReceivedAt(historyInteger(use history, offset + 2, 2)),
+        position: bufferBytes(use history, offset + 8, historyInteger(use history, offset + 4, 4))
+    };
+}
+
+function predicate(which, input: Packet, before: Packet, after: Packet) {
+    const pm = input.measured as i64;
+    const pr = input.received as i64;
+    const bm = before.measured as i64;
+    const br = before.received as i64;
+    const am = after.measured as i64;
+    const ar = after.received as i64;
+    if (which === 0) { return packetPredicate0(pm, pr, bm, br, am, ar); }
+    if (which === 1) { return packetPredicate1(pm, pr, bm, br, am, ar); }
+    if (which === 2) { return packetPredicate2(pm, pr, bm, br, am, ar); }
+    return packetPredicate3(pm, pr, bm, br, am, ar);
+}
+
+function samePosition(a: Packet, b: Packet) {
+    return a.measured === b.measured && a.received === b.received && a.position === b.position;
+}
+
+function analyze(use history: Buffer<Byte>, comparing, propertyChanged) -> Findings {
+    const noViolation = Violation { number: 0, offset: 0, before: 0, after: 0 };
+    let baseline = noViolation;
+    let candidate = noViolation;
+    let replacement = noViolation;
+    let difference = Difference { number: 0, offset: 0, baseline: 0, candidate: 0,
+        baselineApplied: false, candidateApplied: false };
+    let old = packetAt(use history, 0);
+    let current = old;
+    let oldOffset = 0;
+    let currentOffset = 0;
+    let number = 1;
+    let offset = 8 + byteLength(old.position);
+    const size = bufferLength(use history);
+    while (offset < size) {
+        number = number + 1;
+        const input = packetAt(use history, offset);
+        const oldBefore = old;
+        const oldBeforeOffset = oldOffset;
+        const oldApplied = predicate(0, input, old, old);
+        if (oldApplied) { old = input; oldOffset = offset; }
+        if (baseline.number === 0 && !predicate(1, input, oldBefore, old)) {
+            baseline = Violation { number: number, offset: offset, before: oldBeforeOffset, after: oldOffset };
+        }
+
+        if (comparing) {
+            const before = current;
+            const beforeOffset = currentOffset;
+            const currentApplied = predicate(2, input, current, current);
+            if (currentApplied) { current = input; currentOffset = offset; }
+            if (candidate.number === 0 && !predicate(1, input, before, current)) {
+                candidate = Violation { number: number, offset: offset, before: beforeOffset, after: currentOffset };
+            }
+            if (propertyChanged && replacement.number === 0 && !predicate(3, input, before, current)) {
+                replacement = Violation { number: number, offset: offset, before: beforeOffset, after: currentOffset };
+            }
+            if (difference.number === 0 && (oldApplied !== currentApplied || !samePosition(old, current))) {
+                difference = Difference { number: number, offset: offset, baseline: oldOffset, candidate: currentOffset,
+                    baselineApplied: oldApplied, candidateApplied: currentApplied };
+            }
+        }
+        offset = offset + 8 + byteLength(input.position);
+    }
+    return Findings { count: number, baseline: baseline, candidate: candidate, replacement: replacement,
+        difference: difference };
+}
+
+function sameString(left, right) {
+    const size = cStringLength(left, 1048576 - left);
+    return size >= 0 && size === cStringLength(right, 1048576 - right) && equalBytes(left, right, size);
+}
+
+function sameClause(left, right) {
+    const a = 128 + 8 * left;
+    const b = 128 + 8 * right;
+    return sameString(memory[a], memory[b]) && sameString(memory[a + 1], memory[b + 1]);
+}
+
+function twoDigits(number) {
+    write(48 + number / 10);
+    write(48 + number % 10);
+}
+
+function packetTime(minutes) {
+    twoDigits(minutes / 60);
+    write(":");
+    twoDigits(minutes % 60);
+}
+
+function printPacket(packet: Packet) {
+    packetTime(packet.measured as i64); write(" ");
+    packetTime(packet.received as i64); write(" ");
+    let index = 0;
+    while (index < byteLength(packet.position)) {
+        write(byteAt(packet.position, index));
+        index = index + 1;
+    }
+}
+
+function printStep(packet: Packet, number, applied) {
+    printPacket(packet);
+    if (number === 1) { write(" (initial position)\n"); }
+    else if (applied) { write(" (updated)\n"); }
+    else { write(" (ignored)\n"); }
+}
+
+function printClause(index) {
+    textPrint(memory[128 + index * 8]);
+    write(": ");
+    textPrint(memory[129 + index * 8]);
+    write("\n");
+}
+
+function reportProperty(use history: Buffer<Byte>, who, property, count, failure: Violation) {
+    if (who === 0) { write("program: "); }
+    else if (who === 1) { write("baseline: "); }
+    else { write("candidate: "); }
+    textPrint(memory[128 + property * 8]);
+    if (failure.number !== 0) {
+        write(" VIOLATED at event "); textNumber(failure.number); write(" (");
+        textPrint(memory[129 + property * 8]); write(")\n");
+        write("  position before: "); printPacket(packetAt(use history, failure.before)); write("\n");
+        write("  position after:  "); printPacket(packetAt(use history, failure.after)); write("\n");
+        write("  replay prefix (measured_at received_at position):\n");
+        let offset = 0;
+        while (offset <= failure.offset) {
+            const packet = packetAt(use history, offset);
+            write("  "); printPacket(packet); write("\n");
+            offset = offset + 8 + byteLength(packet.position);
+        }
+    } else if (count === 1) {
+        write(" NOT CHECKED (no transition after initialization)\n");
+    } else {
+        write(" PASSED ON TRACE ("); textNumber(count - 1); write(" checked)\n");
+    }
+}
+
+function runPacketProgram(use history: Buffer<Byte>, findings: Findings, path) {
+    // The launcher consumes the first line as the process status.
+    textNumber(findings.baseline.number !== 0); write("\n");
+    write("AILang native replay: "); textPrint(path); write("\n");
+    let position = packetAt(use history, 0);
+    let number = 1;
+    let offset = 0;
+    const size = bufferLength(use history);
+    while (offset < size) {
+        const packet = packetAt(use history, offset);
+        const applied = number === 1 || predicate(0, packet, position, position);
+        if (applied) { position = packet; }
+        write("  event "); textNumber(number); write(": ");
+        printPacket(packet); write(" -> "); printStep(position, number, applied);
+        offset = offset + 8 + byteLength(packet.position);
+        number = number + 1;
+    }
+    reportProperty(use history, 0, 1, findings.count, findings.baseline);
+}
+
+function comparePacketPrograms(use history: Buffer<Byte>, findings: Findings, left, right, propertyChanged) {
+    textNumber(findings.candidate.number !== 0 || findings.replacement.number !== 0); write("\n");
+    write("AILang native comparison: "); textPrint(left); write(" -> "); textPrint(right); write("\n");
+    if (!sameClause(0, 2)) {
+        write("Rule changed (writes position):\n");
+        write("  baseline  "); printClause(0);
+        write("  candidate "); printClause(2);
+    }
+    const diff = findings.difference;
+    if (diff.number !== 0) {
+        write("First behavioral difference at event "); textNumber(diff.number); write(": ");
+        printPacket(packetAt(use history, diff.offset)); write("\n");
+        write("  baseline:  "); printStep(packetAt(use history, diff.baseline), diff.number, diff.baselineApplied);
+        write("  candidate: "); printStep(packetAt(use history, diff.candidate), diff.number, diff.candidateApplied);
+    } else { write("No behavioral difference observed on this trace.\n"); }
+
+    reportProperty(use history, 1, 1, findings.count, findings.baseline);
+    reportProperty(use history, 2, 1, findings.count, findings.candidate);
+    if (propertyChanged) {
+        write("Property changed. The baseline property was also checked on the candidate.\n");
+        reportProperty(use history, 2, 3, findings.count, findings.replacement);
+    }
+}
+
+export function replayFile(path, baseline, candidate) {
+    initializePacketProgram();
+    const history = readTrace(path);
+    const comparing = memory[160];
+    const propertyChanged = comparing && !sameClause(1, 3);
+    const findings = analyze(use history, comparing, propertyChanged);
+    if (comparing) { comparePacketPrograms(use history, findings, baseline, candidate, propertyChanged); }
+    else { runPacketProgram(use history, findings, baseline); }
+}
