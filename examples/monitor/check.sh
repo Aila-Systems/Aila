@@ -43,6 +43,39 @@ status=0
 [ ! -s "$work/report" ]
 grep -Fxq 'Property no_duplicate_open violated by open_incident on candidate at event 4 (fail, before Down, after Down, IncidentOpened)' "$work/error"
 
+# Catch the failed transition and inspect the same profile buffer afterwards.
+rollback=$work/rollback/examples/probe-policy
+mkdir -p "$rollback/tests"
+cp -R examples/probe-policy/ailang.toml examples/probe-policy/src "$rollback/"
+cp "$policy" "$rollback/policy.ail"
+cp "$work/duplicate.ail" "$rollback/policy-earlier.ail"
+for tool in probe rule-text; do
+    mkdir -p "$work/rollback/tools/$tool"
+    cp -R "tools/$tool/ailang.toml" "tools/$tool/src" "$work/rollback/tools/$tool/"
+done
+cat > "$rollback/tests/rollback.ail" <<'AILANG'
+import { bufferBytes, bufferLength } from "std/bytes";
+import { monitorAdvance, monitorIncident, monitorInitialize, monitorIsUp } from "../src/lib.ail";
+
+const state = monitorInitialize();
+monitorAdvance(use state, 1, 1, false);
+monitorAdvance(use state, 1, 2, false);
+const opened = monitorAdvance(use state, 1, 3, false);
+if (monitorIncident(opened) !== 1 || monitorIsUp(use state)) { fail(); }
+const committed = bufferBytes(use state, 0, bufferLength(use state));
+let rejected = false;
+try { monitorAdvance(use state, 1, 4, false); }
+catch (error) {
+    if (error !== -1001) { throw error; }
+    rejected = true;
+}
+if (!rejected || bufferBytes(use state, 0, bufferLength(use state)) !== committed) { fail(); }
+AILANG
+AILANGC="$compiler" AILANGBUILD="$builder" native/ailang test --manifest-path "$rollback/ailang.toml" \
+    > "$work/rollback.out" 2> "$work/rollback.err"
+grep -Fxq 'PASS rollback.ail' "$work/rollback.err"
+grep -Fxq 'Property no_duplicate_open violated by open_incident on candidate at event 4 (fail, before Down, after Down, IncidentOpened)' "$work/rollback.err"
+
 cat "$policy" > "$work/ambiguous.ail"
 cat >> "$work/ambiguous.ail" <<'AILANG'
 

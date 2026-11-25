@@ -73,9 +73,7 @@ cp examples/monitor/policy.ail "$work/rules/policy.ail"
 cat > "$work/rules/src/lib.ail" <<'AILANG'
 import { monitorGiven } from "generated/policy.ail";
 export function checkOpen() {
-    memory[10000] = 1;
-    memory[10001] = 2;
-    if (monitorGiven(1, 10000)) { return 89; }
+    if (monitorGiven(1, true, 2, 0, false, true, 0)) { return 89; }
     return 78;
 }
 AILANG
