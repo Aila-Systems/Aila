@@ -3,9 +3,9 @@ use super::io::syscall;
 use super::{ABOVE_OR_EQUAL, EQUAL, Label, MEMORY_WORDS, Machine, NOT_EQUAL, RET};
 
 const PAYLOAD: u32 = DATA_BASE + 6 * PAGE as u32;
-const CONTROL: u32 = PAYLOAD + PAGE as u32;
-const SCRATCH_SIZE: u32 = 2 * PAGE as u32;
-const PAYLOAD_SIZE: u32 = PAGE as u32;
+const CONTROL: u32 = PAYLOAD + 8 * PAGE as u32;
+const SCRATCH_SIZE: u32 = 9 * PAGE as u32;
+const PAYLOAD_SIZE: u32 = 8 * PAGE as u32;
 const ADDRESS_SIZE: u32 = 128;
 const ADDRESS_LENGTH: u32 = CONTROL + ADDRESS_SIZE;
 const CLOCK: u32 = CONTROL + 1024;
@@ -24,6 +24,9 @@ pub(super) fn emit(code: &mut Machine, start: Label, invalid: Label, done: Label
     let socket_tcp = code.label();
     let socket_udp = code.label();
     let socket_open = code.label();
+    let socket_route = code.label();
+    let socket_generic = code.label();
+    let socket_netlink = code.label();
     let bind = code.label();
     let listen = code.label();
     let accept = code.label();
@@ -112,6 +115,10 @@ pub(super) fn emit(code: &mut Machine, start: Label, invalid: Label, done: Label
     code.branch(EQUAL, socket_tcp);
     code.bytes(&[0x48, 0x83, 0xff, 3]); // cmp rdi, UDP kind
     code.branch(EQUAL, socket_udp);
+    code.bytes(&[0x48, 0x83, 0xff, 4]); // cmp rdi, route Netlink kind
+    code.branch(EQUAL, socket_route);
+    code.bytes(&[0x48, 0x83, 0xff, 5]); // cmp rdi, generic Netlink kind
+    code.branch(EQUAL, socket_generic);
     code.bytes(&[0x48, 0x83, 0xff, 1]); // cmp rdi, Unix stream kind
     code.branch(NOT_EQUAL, invalid);
     code.jump(socket_open); // rdi is already AF_UNIX
@@ -126,6 +133,16 @@ pub(super) fn emit(code: &mut Machine, start: Label, invalid: Label, done: Label
     code.imm32(0xbf, 2);
     code.imm32(0xbe, SOCKET_FLAGS | 2); // SOCK_DGRAM
     code.bytes(&[0x31, 0xd2]);
+    syscall(code, 41);
+    code.bytes(RET);
+    code.bind(socket_route);
+    code.bytes(&[0x31, 0xd2]); // NETLINK_ROUTE
+    code.jump(socket_netlink);
+    code.bind(socket_generic);
+    code.imm32(0xba, 16); // NETLINK_GENERIC
+    code.bind(socket_netlink);
+    code.imm32(0xbf, 16); // AF_NETLINK
+    code.imm32(0xbe, SOCKET_FLAGS | 3); // SOCK_RAW
     syscall(code, 41);
     code.bytes(RET);
 

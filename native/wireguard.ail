@@ -1,0 +1,126 @@
+// WireGuard Generic Netlink. Use with native/rtnetlink.ail and native/netlink.ail.
+function wgFamily(state) {
+    const length = copyBytes(state + 16, "wireguard\0");
+    return nlFamily(state, state + 16, length);
+}
+
+function wgRequest(state, family, ifIndex, command, flags) {
+    const attribute = nlBegin(state, family, flags, 4);
+    memory[attribute - 4] = command;
+    memory[attribute - 3] = 1; // WG_GENL_VERSION
+    return nlNumberAttribute(attribute, 1, ifIndex, 4); // WGDEVICE_A_IFINDEX
+}
+
+function wgConfigure(state, family, ifIndex, key, port) {
+    const attributes = wgRequest(state, family, ifIndex, 1, 5); // WG_CMD_SET_DEVICE
+    const afterKey = nlBytesAttribute(attributes, 3, key, 32); // WGDEVICE_A_PRIVATE_KEY
+    const end = nlNumberAttribute(afterKey, 6, port, 2); // WGDEVICE_A_LISTEN_PORT
+    return nlAck(state, end);
+}
+
+function wgAllowedAddress(address, network, prefix) {
+    const fields = nlStartAttribute(address, 32768); // nested list entry
+    const afterFamily = nlNumberAttribute(fields, 1, 2, 2); // AF_INET
+    const bytes = nlStartAttribute(afterFamily, 2); // WGALLOWEDIP_A_IPADDR
+    rtWriteIpv4(bytes, network);
+    const afterIp = nlFinishAttribute(afterFamily, bytes + 4);
+    const end = nlNumberAttribute(afterIp, 3, prefix, 1); // WGALLOWEDIP_A_CIDR_MASK
+    return nlFinishAttribute(address, end);
+}
+
+// IPv4 AllowedIPs are pairs of [network, prefix] that the application validated.
+function wgSetPeer(state, family, ifIndex, key, allowed, count, remove) {
+    if (count < 0 || count > 64 || !fileSpanFits(allowed, count * 2)) { return -22; }
+    const peers = wgRequest(state, family, ifIndex, 1, 5);
+    const entry = nlStartAttribute(peers, 32768 + 8); // WGDEVICE_A_PEERS
+    const fields = nlStartAttribute(entry, 32768);
+    let end = nlBytesAttribute(fields, 1, key, 32); // WGPEER_A_PUBLIC_KEY
+    if (remove) {
+        end = nlNumberAttribute(end, 3, 1, 4); // WGPEER_F_REMOVE_ME
+    } else {
+        end = nlNumberAttribute(end, 3, 2, 4); // WGPEER_F_REPLACE_ALLOWEDIPS
+        const ips = end;
+        end = nlStartAttribute(ips, 32768 + 9); // WGPEER_A_ALLOWEDIPS
+        let offset = 0;
+        while (offset < count) {
+            end = wgAllowedAddress(end, memory[allowed + offset * 2], memory[allowed + offset * 2 + 1]);
+            offset = offset + 1;
+        }
+        end = nlFinishAttribute(ips, end);
+    }
+    end = nlFinishAttribute(entry, end);
+    return nlAck(state, nlFinishAttribute(peers, end));
+}
+
+function wgKeysEqual(left, right) {
+    let offset = 0;
+    while (offset < 32) {
+        if (memory[left + offset] !== memory[right + offset]) { return false; }
+        offset = offset + 1;
+    }
+    return true;
+}
+
+function wgStatsField(address, end, kind, size, destination) {
+    const attribute = nlFindAttribute(address, end, kind);
+    if (attribute === -2) { return 0; }
+    if (attribute < 0 || netLoadLittle(attribute, 2) !== size + 4) { return -71; }
+    const value = netLoadLittle(attribute + 4, 8);
+    if (value < 0) { memory[destination] = 4294967295 * 2147483648 + 2147483647; }
+    else { memory[destination] = value; }
+    return 0;
+}
+
+function wgReadPeer(entry, size, rows, count, capacity) {
+    const end = entry + size;
+    const first = entry + 4;
+    const key = nlFindAttribute(first, end, 1);
+    if (key < 0 || netLoadLittle(key, 2) !== 36) { return -71; }
+    let row = rows + 35 * count;
+    let total = count;
+    if (count > 0 && wgKeysEqual(row - 35, key + 4)) {
+        row = row - 35; // continuation for the last peer in a multipart dump
+    } else {
+        if (count >= capacity) { return -28; }
+        let offset = 0;
+        while (offset < 32) {
+            memory[row + offset] = memory[key + 4 + offset];
+            offset = offset + 1;
+        }
+        nlClear(row + 32, 3);
+        total = total + 1;
+    }
+    if (wgStatsField(first, end, 6, 16, row + 32) < 0) { return -71; } // handshake seconds
+    if (wgStatsField(first, end, 7, 8, row + 33) < 0) { return -71; } // received bytes
+    if (wgStatsField(first, end, 8, 8, row + 34) < 0) { return -71; } // sent bytes
+    return total;
+}
+
+// Each returned row holds the public key bytes, handshake time and two counters.
+function wgReadPeers(state, family, ifIndex, rows, capacity) {
+    if (capacity < 0 || capacity > 1024 || !fileSpanFits(rows, capacity * 35)) { return -22; }
+    const end = wgRequest(state, family, ifIndex, 0, 769); // WG_CMD_GET_DEVICE, REQUEST | DUMP
+    const sent = nlSend(state, end);
+    if (sent < 0) { return sent; }
+    let count = 0;
+    while (true) {
+        const reply = nlNext(state);
+        if (reply < 0) { return reply; }
+        if (reply === 0) { return count; }
+        if (nlMessageType(state) !== family || nlMessageSize(state) < 20) { return -71; }
+        const start = nlMessage(state);
+        const peers = nlFindAttribute(start + 20, start + nlMessageSize(state), 8);
+        if (peers >= 0) {
+            let entry = peers + 4;
+            const limit = peers + netLoadLittle(peers, 2);
+            while (entry < limit) {
+                if (limit - entry < 4) { return -71; }
+                const size = netLoadLittle(entry, 2);
+                if (size < 4 || nlAlign(size) > limit - entry) { return -71; }
+                count = wgReadPeer(entry, size, rows, count, capacity);
+                if (count < 0) { return count; }
+                entry = entry + nlAlign(size);
+            }
+        } else if (peers !== -2) { return peers; }
+    }
+}

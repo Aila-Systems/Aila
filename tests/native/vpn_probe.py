@@ -1,5 +1,6 @@
 """Client fixtures for the native VPN status endpoint in disposable namespaces."""
 
+import base64
 import contextlib
 import http.client
 import json
@@ -118,14 +119,26 @@ def client_namespace():
             process.wait(4)
 
 
+def write_key(path, value):
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+        file.write(value)
+
+
 def key_pair(wg, private_path):
     private = command(wg, "genkey")
-    with os.fdopen(os.open(private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
-        file.write(private)
+    write_key(private_path, private)
     return command(wg, "pubkey", data=private).decode().strip()
 
 
-def check_wireguard(work, wg):
+def run_native_control(work, operation):
+    result = command(
+        "bwrap", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--cap-add", "CAP_NET_ADMIN",
+        "--clearenv", "--bind", str(work), "/", "--chdir", "/", "/control", operation,
+    )
+    assert result == b"control ok\n", result
+
+
+def check_wireguard(work, wg, native_control):
     (work / "config").write_text("ready\n")
     server_key = str(work / "server.key")
     client_key = str(work / "client.key")
@@ -142,15 +155,22 @@ def check_wireguard(work, wg):
         command("ip", "link", "set", "lo", "up")
         command(*client, "ip", "link", "set", "lo", "up")
 
-        command("ip", "link", "add", "wg-probe", "type", "wireguard")
         command(*client, "ip", "link", "add", "wg-probe", "type", "wireguard")
-        command(wg, "set", "wg-probe", "private-key", server_key, "listen-port", "51820",
-                "peer", client_public, "allowed-ips", "10.83.0.2/32")
+        if native_control:
+            write_key(work / "private.bin", base64.b64decode(Path(server_key).read_bytes().strip(), validate=True))
+            write_key(work / "peer.bin", base64.b64decode(client_public, validate=True))
+            run_native_control(work, "provision")
+            allowed = command(wg, "show", "wg-probe", "allowed-ips").split()
+            assert allowed == [client_public.encode(), b"10.83.0.2/32"], allowed
+        else:
+            command("ip", "link", "add", "wg-probe", "type", "wireguard")
+            command(wg, "set", "wg-probe", "private-key", server_key, "listen-port", "51820",
+                    "peer", client_public, "allowed-ips", "10.83.0.2/32")
+            command("ip", "address", "add", TUNNEL + "/30", "dev", "wg-probe")
+            command("ip", "link", "set", "wg-probe", "up")
         command(*client, wg, "set", "wg-probe", "private-key", client_key,
                 "peer", server_public, "allowed-ips", TUNNEL + "/32", "endpoint", UNDERLAY_SERVER + ":51820")
-        command("ip", "address", "add", TUNNEL + "/30", "dev", "wg-probe")
         command(*client, "ip", "address", "add", "10.83.0.2/30", "dev", "wg-probe")
-        command("ip", "link", "set", "wg-probe", "up")
         command(*client, "ip", "link", "set", "wg-probe", "up")
 
         with service(work, TUNNEL, "wg-probe") as port:
@@ -162,6 +182,13 @@ def check_wireguard(work, wg):
             handshake = command(wg, "show", "wg-probe", "latest-handshakes").split()
             assert len(handshake) == 2 and int(handshake[1]) > 0, "expected a real WireGuard handshake"
 
+            if native_control:
+                run_native_control(work, "stats")
+                run_native_control(work, "remove")
+                assert not command(wg, "show", "wg-probe", "peers").strip()
+                removed = subprocess.run(curl, capture_output=True, timeout=5)
+                assert removed.returncode in (7, 28) and not removed.stdout, removed.returncode
+
             command(*client, "ip", "route", "replace", TUNNEL + "/32", "via", UNDERLAY_SERVER, "dev", "outer-c")
             route = command(*client, "ip", "route", "get", TUNNEL)
             assert b"via 192.0.2.1 dev outer-c" in route, route
@@ -169,6 +196,8 @@ def check_wireguard(work, wg):
             assert denied.returncode in (7, 28) and not denied.stdout, denied.returncode
     assert journal_events(work) == [{"event": "status_read", "result": "ok"}]
     print("WireGuard handshake and HTTP over tunnel verified. HTTP via the underlay was denied.")
+    if native_control:
+        print("Native interface provisioning, route and peer changes, statistics and revocation verified.")
 
 
 if __name__ == "__main__":
@@ -176,8 +205,8 @@ if __name__ == "__main__":
         mode, directory, wireguard = sys.argv[1:]
         if mode == "loopback":
             check_loopback(Path(directory))
-        elif mode == "wireguard":
-            check_wireguard(Path(directory), wireguard)
+        elif mode in ("wireguard", "native-control"):
+            check_wireguard(Path(directory), wireguard, native_control=mode == "native-control")
         else:
             raise ValueError(mode)
     except subprocess.CalledProcessError as error:
