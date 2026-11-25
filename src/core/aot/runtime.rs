@@ -1,0 +1,185 @@
+use super::elf::{CORE_MEMORY, DATA_BASE, PAGE, STACK_TOP};
+use super::{EQUAL, Label, Machine, NOT_EQUAL, RET, SYSCALL};
+
+const SYS_READ: u32 = 0;
+const SYS_WRITE: u32 = 1;
+const SYS_BRK: u32 = 12;
+const SYS_EXIT: u32 = 60;
+const INPUT_BYTE: u32 = (super::super::REGISTERS * 8) as u32;
+const SIGN: u8 = 0x88;
+const LESS_OR_EQUAL: u8 = 0x8e;
+const ABOVE: u8 = 0x87;
+
+pub(super) struct Runtime {
+    pub halt: Label,
+    pub fail: Label,
+    pub read: Label,
+    pub write: Label,
+    pub empty_stack: Label,
+    pub deep_stack: Label,
+    pub bad_address: Label,
+    pub bad_division: Label,
+    pub bad_remainder: Label,
+    pub fell_off: Label,
+}
+
+impl Runtime {
+    pub fn allocate(code: &mut Machine) -> Self {
+        Self {
+            halt: code.label(),
+            fail: code.label(),
+            read: code.label(),
+            write: code.label(),
+            empty_stack: code.label(),
+            deep_stack: code.label(),
+            bad_address: code.label(),
+            bad_division: code.label(),
+            bad_remainder: code.label(),
+            fell_off: code.label(),
+        }
+    }
+
+    pub fn emit(&self, code: &mut Machine, first_instruction: Label) {
+        let input_error = code.label();
+        let output_error = code.label();
+        let invalid_byte = code.label();
+        let allocation_error = code.label();
+        let write_all = code.label();
+        let report = code.label();
+        entry(code, first_instruction);
+        read_byte(code, self.read, input_error);
+        append_byte(code, self.write, invalid_byte, allocation_error);
+        flush_and_exit(code, self.halt, write_all, output_error);
+        emit_write_all(code, write_all);
+
+        code.bind(report);
+        code.imm32(0xbf, 2); // mov edi, stderr
+        code.call(write_all);
+        exit(code, 2);
+
+        for (label, message) in [
+            (self.fail, "program rejected its input (fail)\n"),
+            (self.empty_stack, "return with an empty call stack\n"),
+            (self.deep_stack, "call stack overflow\n"),
+            (self.bad_address, "memory address out of range\n"),
+            (self.bad_division, "division by zero or overflow\n"),
+            (self.bad_remainder, "remainder by zero or overflow\n"),
+            (self.fell_off, "execution reached the end without halt\n"),
+            (invalid_byte, "write expects a byte in 0..256\n"),
+            (allocation_error, "cannot grow stdout buffer\n"),
+            (input_error, "cannot read stdin\n"),
+            (output_error, "cannot write stdout\n"),
+        ] {
+            error_message(code, label, report, message);
+        }
+    }
+}
+
+// r12 addresses the Core registers, rbx addresses the Core memory, r13d
+// counts Core calls. r14, r15 and r8 are the stdout base, cursor and limit.
+fn entry(code: &mut Machine, first_instruction: Label) {
+    code.imm32_64(&[0x41, 0xbc], DATA_BASE); // mov r12d, Core registers
+    code.imm32(0xbb, CORE_MEMORY); // mov ebx, Core memory
+    code.imm32(0xbc, STACK_TOP); // mov esp, native stack top
+    code.bytes(&[0x45, 0x31, 0xed, 0xfc]); // xor r13d, r13d; cld
+    code.bytes(&[0x31, 0xff]); // xor edi, edi
+    syscall(code, SYS_BRK);
+    code.bytes(&[0x49, 0x89, 0xc6]); // mov r14, rax
+    code.bytes(&[0x49, 0x89, 0xc7]); // mov r15, rax
+    code.bytes(&[0x49, 0x89, 0xc0]); // mov r8, rax
+    code.jump(first_instruction);
+}
+
+fn read_byte(code: &mut Machine, start: Label, error: Label) {
+    let retry = code.label();
+    let eof = code.label();
+    code.bind(start);
+    code.bytes(&[0x31, 0xff]); // xor edi, edi (stdin)
+    code.imm32(0xbe, DATA_BASE + INPUT_BYTE); // mov esi, input byte address
+    code.imm32(0xba, 1); // mov edx, 1
+    code.bind(retry);
+    syscall(code, SYS_READ);
+    code.bytes(&[0x83, 0xf8, 0xfc]); // cmp eax, -EINTR
+    code.branch(EQUAL, retry);
+    code.bytes(&[0x48, 0x85, 0xc0]); // test rax, rax
+    code.branch(SIGN, error);
+    code.branch(EQUAL, eof);
+    code.imm32_64(&[0x41, 0x0f, 0xb6, 0x84, 0x24], INPUT_BYTE); // movzx eax, byte [r12 + input offset]
+    code.bytes(RET);
+    code.bind(eof);
+    code.bytes(&[0x48, 0x83, 0xc8, 0xff]); // or rax, -1
+    code.bytes(RET);
+}
+
+fn append_byte(code: &mut Machine, start: Label, invalid_byte: Label, allocation_error: Label) {
+    let store = code.label();
+    code.bind(start);
+    code.imm32_64(&[0x48, 0x3d], 255); // cmp rax, 255
+    code.branch(ABOVE, invalid_byte);
+    code.bytes(&[0x4d, 0x39, 0xc7]); // cmp r15, r8
+    code.branch(NOT_EQUAL, store);
+    code.bytes(&[0x89, 0xc2]); // mov edx, eax (save the byte across brk)
+    code.imm32_64(&[0x49, 0x8d, 0xb8], PAGE as u32); // lea rdi, [r8 + page size]
+    syscall(code, SYS_BRK);
+    code.bytes(&[0x48, 0x39, 0xf8]); // cmp rax, rdi
+    code.branch(NOT_EQUAL, allocation_error);
+    code.bytes(&[0x49, 0x89, 0xc0, 0x89, 0xd0]); // mov r8, rax; mov eax, edx
+    code.bind(store);
+    code.bytes(&[0x41, 0x88, 0x07, 0x49, 0xff, 0xc7]); // mov [r15], al; inc r15
+    code.bytes(RET);
+}
+
+fn flush_and_exit(code: &mut Machine, start: Label, write_all: Label, error: Label) {
+    code.bind(start);
+    code.imm32(0xbf, 1); // mov edi, stdout
+    code.bytes(&[0x4c, 0x89, 0xf6]); // mov rsi, r14
+    code.bytes(&[0x4c, 0x89, 0xfa, 0x4c, 0x29, 0xf2]); // mov rdx, r15; sub rdx, r14
+    code.call(write_all);
+    code.bytes(&[0x85, 0xc0]); // test eax, eax
+    code.branch(NOT_EQUAL, error);
+    exit(code, 0);
+}
+
+// rdi = target descriptor, rsi = bytes, rdx = remaining length. Return
+// zero after the full buffer has been written and one on an I/O error.
+fn emit_write_all(code: &mut Machine, start: Label) {
+    let done = code.label();
+    let error = code.label();
+    code.bind(start);
+    code.bytes(&[0x48, 0x85, 0xd2]); // test rdx, rdx
+    code.branch(EQUAL, done);
+    syscall(code, SYS_WRITE);
+    code.bytes(&[0x83, 0xf8, 0xfc]); // cmp eax, -EINTR
+    code.branch(EQUAL, start);
+    code.bytes(&[0x48, 0x85, 0xc0]); // test rax, rax
+    code.branch(LESS_OR_EQUAL, error);
+    code.bytes(&[0x48, 0x01, 0xc6, 0x48, 0x29, 0xc2]); // add rsi, rax; sub rdx, rax
+    code.jump(start);
+    code.bind(done);
+    code.bytes(&[0x31, 0xc0]); // xor eax, eax
+    code.bytes(RET);
+    code.bind(error);
+    code.imm32(0xb8, 1);
+    code.bytes(RET);
+}
+
+fn error_message(code: &mut Machine, label: Label, report: Label, message: &str) {
+    let data = code.label();
+    code.bind(label);
+    code.relative(&[0x48, 0x8d, 0x35], data); // lea rsi, [rip + message]
+    code.imm32(0xba, message.len() as u32); // mov edx, message length
+    code.jump(report);
+    code.bind(data);
+    code.bytes(message.as_bytes());
+}
+
+fn syscall(code: &mut Machine, number: u32) {
+    code.imm32(0xb8, number); // mov eax, syscall number
+    code.bytes(SYSCALL);
+}
+
+fn exit(code: &mut Machine, status: u32) {
+    code.imm32(0xbf, status); // mov edi, exit status
+    syscall(code, SYS_EXIT);
+    code.bytes(&[0x0f, 0x0b]); // ud2 if exit unexpectedly returns
+}

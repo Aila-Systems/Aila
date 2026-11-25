@@ -8,10 +8,7 @@ use cranelift_module::{Linkage, Module, default_libcall_names};
 
 use crate::jit::CodeMemory;
 
-use super::{Instruction, Op, Program, REGISTERS};
-
-const MEMORY_WORDS: usize = 1_048_576;
-const CALL_DEPTH: usize = 65_536;
+use super::{CALL_DEPTH, Instruction, MEMORY_WORDS, Op, Program, REGISTERS};
 
 pub(super) fn run(program: &Program, input: &[u8]) -> Result<Vec<u8>, String> {
     let mut builder =

@@ -1,3 +1,4 @@
+mod aot;
 mod native;
 mod script;
 #[cfg(test)]
@@ -11,6 +12,8 @@ const MAGIC: &[u8; 8] = b"AILCORE\x01";
 const REGISTERS: usize = 64;
 const MAX_CODE: usize = 16_384;
 const RECORD_SIZE: usize = 16;
+const MEMORY_WORDS: usize = 1_048_576;
+const CALL_DEPTH: usize = 65_536;
 
 pub const USAGE: &str = "  ailang core compile <source.ail> <program.alc>\n  ailang core run <source.ail> [input-file|-]\n  ailang core exec <program.alc> [input-file|-]";
 
@@ -41,6 +44,19 @@ pub fn run_script(path: &str, input: Option<&str>) -> Result<(), String> {
 pub fn compile_script(path: &str, output: &str) -> Result<(), String> {
     let program = load_script(path)?;
     fs::write(output, program.encode()).map_err(|error| format!("{output}: {error}"))
+}
+
+pub(crate) fn executable(input: &[u8], format: crate::InputFormat) -> Result<Vec<u8>, String> {
+    let program = match format {
+        crate::InputFormat::Script => {
+            script::compile(std::str::from_utf8(input).map_err(|_| "invalid UTF-8 source")?)
+        }
+        crate::InputFormat::Core => {
+            Program::parse(std::str::from_utf8(input).map_err(|_| "invalid UTF-8 source")?)
+        }
+        crate::InputFormat::Bytecode => Program::decode(input),
+    }?;
+    aot::compile(&program)
 }
 
 fn load_script(path: &str) -> Result<Program, String> {
