@@ -2,8 +2,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 compiler=$(realpath "${1:-target/native/ailangc}")
+builder=${AILANGBUILD:-$(dirname -- "$compiler")/ailang-build}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+if [ ! -x "$builder" ]; then
+    builder=$work/ailang-build
+    "$compiler" --package --manifest-path tools/build/ailang.toml -o "$builder"
+fi
 
 "$compiler" tests/native/state-permissions.ail -o "$work/permissions"
 [ "$("$work/permissions")" = 'state permissions ok' ]
@@ -16,9 +21,14 @@ variant() {
     mkdir "$work/$1"
     cp "$source" "$work/$1/main.ail"
 }
-"$compiler" "$source" -o "$work/transport"
-"$work/transport" --emit > "$work/packets.ailtr"
-AILANGC="$compiler" sh native/ailang run "$source" "$work/packets.ailtr" > "$work/replay"
+package() {
+    action=$1
+    shift
+    AILANGC="$compiler" AILANGBUILD="$builder" sh native/ailang "$action" \
+        --manifest-path examples/state-transport/ailang.toml --target-dir "$work/transport-build" "$@"
+}
+package run -- --emit > "$work/packets.ailtr"
+package run -- < "$work/packets.ailtr" > "$work/replay"
 cat > "$work/expected" <<'EOF'
 event 1 vehicle 7 version 2 measured 10 point 70
 event 2 vehicle 7 version 2 measured 10 point 70
@@ -26,6 +36,7 @@ event 3 vehicle 8 version 2 measured 20 point 80
 event 4 vehicle 7 version 2 measured 10 point 70
 EOF
 cmp "$work/expected" "$work/replay"
+package test
 
 variant switch-input
 cp "$transport" "$work/switch-input/transport.ail"
