@@ -11,6 +11,11 @@ trap 'rm -rf -- "$work"' EXIT
 [ "$("$work/helpers")" = 'helper rights ok' ]
 
 source=examples/state-transport.ail
+transport=examples/state-transport/src/transport.ail
+variant() {
+    mkdir "$work/$1"
+    cp "$source" "$work/$1/main.ail"
+}
 "$compiler" "$source" -o "$work/transport"
 "$work/transport" --emit > "$work/packets.ailtr"
 AILANGC="$compiler" sh native/ailang run "$source" "$work/packets.ailtr" > "$work/replay"
@@ -22,31 +27,34 @@ event 4 vehicle 7 version 2 measured 10 point 70
 EOF
 cmp "$work/expected" "$work/replay"
 
-sed '/^const mode = /,$d' "$source" > "$work/switch-input.ail"
-cat >> "$work/switch-input.ail" <<'AILANG'
+variant switch-input
+cp "$transport" "$work/switch-input/transport.ail"
+cat > "$work/switch-input/main.ail" <<'AILANG'
+import { replay } from "./transport.ail";
 if (!trace.more() || argument(1, 1000) < 0) { fail(); }
 inputFrom(1000);
 replay();
 AILANG
-"$compiler" "$work/switch-input.ail" -o "$work/switch-input"
-printf 'X' | "$work/switch-input" "$work/packets.ailtr" > "$work/switch.out"
+"$compiler" "$work/switch-input/main.ail" -o "$work/switch"
+printf 'X' | "$work/switch" "$work/packets.ailtr" > "$work/switch.out"
 cmp "$work/expected" "$work/switch.out"
 
 compare() {
-    candidate=$1
+    candidate=$work/$1/main.ail
     shift
     AILANGC="$compiler" sh native/ailang compare "$source" "$candidate" "$work/packets.ailtr" "$@"
 }
 
-sed 's/fix.measured_at > position.measured_at/fix.measured_at >= position.measured_at/' "$source" > "$work/regression.ail"
+variant regression
+sed 's/fix.measured_at > position.measured_at/fix.measured_at >= position.measured_at/' "$transport" > "$work/regression/transport.ail"
 status=0
-compare "$work/regression.ail" --prefix "$work/prefix.ailtr" > "$work/diff" 2> "$work/diagnostics" || status=$?
+compare regression --prefix "$work/prefix.ailtr" > "$work/diff" 2> "$work/diagnostics" || status=$?
 [ "$status" = 1 ]
 grep -Fxq 'StateProperty: equal_time_keeps_point' "$work/diagnostics"
 grep -Eq '^First output difference at byte [0-9]+, line 2$' "$work/diff"
 grep -Fxq 'First transition difference at event 2.' "$work/diff"
 grep -Eq '^Replay prefix: [0-9]+ bytes through event 2\.$' "$work/diff"
-AILANGC="$compiler" sh native/ailang run "$work/regression.ail" "$work/prefix.ailtr" --explain > "$work/prefix.out" 2> "$work/prefix.err"
+AILANGC="$compiler" sh native/ailang run "$work/regression/main.ail" "$work/prefix.ailtr" --explain > "$work/prefix.out" 2> "$work/prefix.err"
 [ "$(wc -l < "$work/prefix.out")" -eq 2 ]
 grep -Fxq 'event 2 vehicle 7 version 2 measured 10 point 70 StateProperty' "$work/prefix.out"
 awk -F '\t' '
@@ -57,24 +65,25 @@ awk -F '\t' '
 AILANGC="$compiler" sh native/ailang run "$source" "$work/prefix.ailtr" --explain > /dev/null 2> "$work/prefix.err"
 awk -F '\t' '$6 == "delta" && $7 == "Latest" && $10 == 7 && $11 == 1 && $12 == "point" && $13 == "[0,0]" && $14 == "[70,1]" { ok=1 } END { exit !ok }' "$work/prefix.err"
 
-sed '/^property equal_time_keeps_point/,/^[[:blank:]]*require /d' "$work/regression.ail" > "$work/removed.ail"
+variant removed
+sed '/^property equal_time_keeps_point/,/^[[:blank:]]*require /d' "$work/regression/transport.ail" > "$work/removed/transport.ail"
 status=0
-compare "$work/removed.ail" --prefix "$work/removed-prefix.ailtr" > "$work/diff" 2> "$work/diagnostics" || status=$?
+compare removed --prefix "$work/removed-prefix.ailtr" > "$work/diff" 2> "$work/diagnostics" || status=$?
 [ "$status" = 1 ]
 cmp "$work/prefix.ailtr" "$work/removed-prefix.ailtr"
 grep -Fxq 'Baseline property violation on the candidate draft.' "$work/diagnostics"
 awk -F '\t' '$1 == "AILPROPERTY" && $2 == 2 && $4 == "violated" && $5 == -2205 { ok=1 } END { exit !ok }' "$work/diagnostics"
 grep -Fxq 'StateProperty: equal_time_keeps_point' "$work/diagnostics"
 grep -Fxq 'First transition difference at event 2.' "$work/diff"
-grep -Fxq -- '-property accept_fix.equal_time_keeps_point' "$work/diff"
+grep -Fxq -- '-property transport.ail::accept_fix.equal_time_keeps_point' "$work/diff"
 
-mkdir "$work/baseline-unit" "$work/candidate-unit"
 for folder in baseline-unit candidate-unit; do
+    variant "$folder"
     sed -e '1a import { unchanged } from "./predicate.ail";' \
         -e 's/^    require .*/    require unchanged(after.Latest[fix.vehicle].point.x, before.Latest[fix.vehicle].point.x);/' \
-        "$source" > "$work/$folder/main.ail"
+        "$transport" > "$work/$folder/transport.ail"
 done
-sed -i 's/fix.measured_at > position.measured_at/fix.measured_at >= position.measured_at/' "$work/candidate-unit/main.ail"
+sed -i 's/fix.measured_at > position.measured_at/fix.measured_at >= position.measured_at/' "$work/candidate-unit/transport.ail"
 printf '%s\n' 'export function unchanged(after, before) { return after === before; }' > "$work/baseline-unit/predicate.ail"
 printf '%s\n' 'export function unchanged(after, before) { return true; }' > "$work/candidate-unit/predicate.ail"
 status=0
@@ -85,43 +94,47 @@ grep -Fxq 'Baseline property violation on the candidate draft.' "$work/diagnosti
 grep -Fxq 'StateProperty: equal_time_keeps_point' "$work/diagnostics"
 grep -Fxq 'First transition difference at event 2.' "$work/diff"
 
-sed 's/^    reads Latest\[fix.vehicle\]$/    reads Latest[fix.vehicle], Latest[VehicleId(8)]/' "$source" > "$work/other-key.ail"
-cat >> "$work/other-key.ail" <<'AILANG'
+variant other-key
+sed 's/^    reads Latest\[fix.vehicle\]$/    reads Latest[fix.vehicle], Latest[VehicleId(8)]/' "$transport" > "$work/other-key/transport.ail"
+cat >> "$work/other-key/transport.ail" <<'AILANG'
 
 property other_vehicle_keeps_confirmation on accept_fix(fix)
     given fix.vehicle === VehicleId(7)
     require before.Latest[VehicleId(8)].confirmed === after.Latest[VehicleId(8)].confirmed;
 AILANG
 status=0
-AILANGC="$compiler" sh native/ailang compare "$work/other-key.ail" "$source" "$work/packets.ailtr" \
+AILANGC="$compiler" sh native/ailang compare "$work/other-key/main.ail" "$source" "$work/packets.ailtr" \
     > "$work/diff" 2> "$work/diagnostics" || status=$?
 [ "$status" = 1 ]
 grep -Fxq 'Baseline properties PASSED ON TRACE.' "$work/diff"
 grep -Fxq 'No behavioral difference observed on this trace.' "$work/diff"
 [ ! -s "$work/diagnostics" ]
 
+variant incompatible
 sed -e 's/Coordinates { x: i64, y: i64 }/Coordinates { x: i64 }/' \
     -e 's/Coordinates { x: fix.point.x, y: fix.point.y }/Coordinates { x: fix.point.x }/' \
-    -e 's/Coordinates { x: 0, y: 0 }/Coordinates { x: 0 }/g' "$work/removed.ail" > "$work/incompatible.ail"
+    -e 's/Coordinates { x: 0, y: 0 }/Coordinates { x: 0 }/g' "$work/removed/transport.ail" > "$work/incompatible/transport.ail"
 status=0
-compare "$work/incompatible.ail" > "$work/diff" 2> "$work/diagnostics" || status=$?
+compare incompatible > "$work/diff" 2> "$work/diagnostics" || status=$?
 [ "$status" = 2 ]
 grep -Fxq 'Baseline properties could not be checked on the full trace.' "$work/diagnostics"
 awk -F '\t' '$1 == "AILPROPERTY" && $2 == 2 && $4 == "unchecked" && $5 == -2251 { ok=1 } END { exit !ok }' "$work/diagnostics"
 if grep -Fq 'PASSED ON TRACE' "$work/diff"; then exit 1; fi
 
+variant reordered
 sed -e 's/Coordinates { x: i64, y: i64 }/Coordinates { y: i64, x: i64 }/' \
-    -e 's/measured_at: MeasuredAt, point: Coordinates, confirmed: i64/confirmed: i64, point: Coordinates, measured_at: MeasuredAt/' "$source" > "$work/reordered.ail"
-compare "$work/reordered.ail" > "$work/diff"
+    -e 's/measured_at: MeasuredAt, point: Coordinates, confirmed: i64/confirmed: i64, point: Coordinates, measured_at: MeasuredAt/' "$transport" > "$work/reordered/transport.ail"
+compare reordered > "$work/diff"
 grep -Fxq 'Baseline properties PASSED ON TRACE.' "$work/diff"
 grep -Fxq 'No behavioral difference observed on this trace.' "$work/diff"
 
-sed 's/{measured_at, point}/{measured_at, point, confirmed}/' "$source" > "$work/rights.ail"
+variant rights
+sed 's/{measured_at, point}/{measured_at, point, confirmed}/' "$transport" > "$work/rights/transport.ail"
 status=0
-compare "$work/rights.ail" > "$work/diff" 2> "$work/diagnostics" || status=$?
+compare rights > "$work/diff" 2> "$work/diagnostics" || status=$?
 [ "$status" = 1 ]
 grep -Fxq 'Transition contracts differ.' "$work/diff"
-grep -Fxq '+accept_fix writes Latest[$1.vehicle].confirmed' "$work/diff"
+grep -Fxq '+transport.ail::accept_fix writes Latest[$1.vehicle].confirmed' "$work/diff"
 grep -Fxq 'No behavioral difference observed on this trace.' "$work/diff"
 
 reject() {
@@ -133,9 +146,9 @@ reject() {
     grep -Fq "$pattern" "$work/error"
 }
 
-sed 's/{measured_at, point}/measured_at/' "$source" > "$work/invalid.ail"
+sed 's/{measured_at, point}/measured_at/' "$transport" > "$work/invalid.ail"
 reject "STATE008 transition contract does not cover this path 'point'"
-sed 's/position.point = Coordinates .*/external();/' "$source" > "$work/invalid.ail"
+sed 's/position.point = Coordinates .*/external();/' "$transport" > "$work/invalid.ail"
 printf '\nfunction external() { write(65); }\n' >> "$work/invalid.ail"
 reject 'STATE011 transition reaches an external effect'
 printf '%s\n' 'import { stageState } from "std/internal/state";' > "$work/invalid.ail"

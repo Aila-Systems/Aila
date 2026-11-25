@@ -15,10 +15,10 @@ mkdir -p "$out/stage0" "$out/stage1" "$out/stage2" "$out/stage3"
 cp "$seed" "$out/stage0/ailangc"
 for stage in 0 1 2; do
     next=$((stage + 1))
-    "$out/stage$stage/ailangc" --package --manifest-path bootstrap/ailang.toml -o "$out/stage$next/ailangc"
+    "$out/stage$stage/ailangc" --package --manifest-path compiler/ailang.toml -o "$out/stage$next/ailangc"
 done
 cmp "$out/stage2/ailangc" "$out/stage3/ailangc"
-"$out/stage3/ailangc" --dependencies --package --manifest-path bootstrap/ailang.toml > "$out/dependencies.nul"
+"$out/stage3/ailangc" --dependencies --package --manifest-path compiler/ailang.toml > "$out/dependencies.nul"
 xargs -0 sh -c '
     root=$1; shift
     for path do

@@ -41,9 +41,8 @@ sh bootstrap/install-native.sh "$work/ailangc" "$work/missing-seed" > "$work/ins
 [ "$status" = 1 ]
 cmp "$seed" "$work/ailangc"
 
-"$seed" tools/rule-text/fixtures/lexer-check.ail -o "$work/lexer" --manifest-path tools/rule-text/ailang.toml
-printf '%s\n' ' /* ё */' 'let item = 0xAf; // a comment' 'write("ё\n");' > "$work/lexer.input"
-"$work/lexer" < "$work/lexer.input"
+"$seed" tools/rule-text/tests/lexer.ail -o "$work/lexer" --manifest-path tools/rule-text/ailang.toml
+(cd tools/rule-text && "$work/lexer")
 
 cat > "$work/language.ail" <<'AILANG'
 function fib(n) {

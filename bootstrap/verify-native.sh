@@ -12,10 +12,9 @@ root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 
 cp "$seed" "$root/seed"
-mkdir -p "$root/bootstrap/src" "$root/tools/build/src" "$root/tools/rule-text/src" \
+mkdir -p "$root/compiler" "$root/tools/build/src" "$root/tools/rule-text/src" \
     "$root/toolchain-probe/src" "$root/toolchain-probe/tests"
-cp bootstrap/ailang.toml bootstrap/*.ail "$root/bootstrap/"
-cp bootstrap/src/*.ail "$root/bootstrap/src/"
+cp -R compiler/ailang.toml compiler/src "$root/compiler/"
 cp tools/build/ailang.toml tools/build/*.ail "$root/tools/build/"
 cp tools/build/src/main.ail "$root/tools/build/src/"
 cp tools/rule-text/ailang.toml "$root/tools/rule-text/"
@@ -38,9 +37,9 @@ check_image() {
 }
 
 check_image "$root/seed"
-isolated /seed --package --manifest-path /bootstrap/ailang.toml -o /stage1
-isolated /stage1 --package --manifest-path /bootstrap/ailang.toml -o /stage2
-isolated /stage2 --package --manifest-path /bootstrap/ailang.toml -o /stage3
+isolated /seed --package --manifest-path /compiler/ailang.toml -o /stage1
+isolated /stage1 --package --manifest-path /compiler/ailang.toml -o /stage2
+isolated /stage2 --package --manifest-path /compiler/ailang.toml -o /stage3
 cmp "$root/stage2" "$root/stage3"
 if [ "$installed" = 1 ]; then cmp "$root/stage3" "$root/seed"; fi
 isolated /stage3 --package --manifest-path /tools/build/ailang.toml -o /ailang-build
