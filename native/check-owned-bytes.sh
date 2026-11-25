@@ -9,6 +9,35 @@ printf '007:042:120:055\n\000' > "$work/packet.bin"
 : > "$work/empty.bin"
 "$compiler" tests/native/owned-bytes.ail -o "$work/packet"
 [ "$(cd "$work" && ./packet)" = 'bounded packet ok' ]
+"$compiler" tests/native/ownership.ail -o "$work/ownership"
+[ "$(cd "$work" && ./ownership 2>ownership.err)" = 'ownership flow ok' ]
+[ ! -s "$work/ownership.err" ]
+
+printf '%s\n' 'const buffer = Buffer.bytes(0); write("stdin ownership ok");' | "$compiler" - -o "$work/stdin"
+[ "$("$work/stdin")" = 'stdin ownership ok' ]
+printf '%s\n' 'function relay(take file: File) -> File { return give file; }' |
+    "$compiler" - -o "$work/relay"
+"$compiler" --dependencies tests/native/owned-bytes.ail > "$work/dependencies"
+tr '\000' '\n' < "$work/dependencies" > "$work/dependency-paths"
+grep -q '/src/bytes\.ail$' "$work/dependency-paths"
+grep -q '/src/internal/buffers\.ail$' "$work/dependency-paths"
+grep -q '/src/internal/records\.ail$' "$work/dependency-paths"
+
+cat > "$work/cleanup.ail" <<'AILANG'
+import { openRead } from "std/bytes";
+import { fileOpen, fileClose } from "std/fs";
+copyBytes(1000, "packet.bin\0");
+const fd = fileOpen(1000);
+if (fd < 0 || fileClose(fd) !== 0) { fail(); }
+try {
+    const file = openRead(Bytes("packet.bin"));
+    if (fileClose(fd) !== 0) { fail(); }
+    throw 79;
+} catch (error) { if (error !== 79) { fail(); } }
+AILANG
+"$compiler" "$work/cleanup.ail" -o "$work/cleanup"
+(cd "$work" && ./cleanup 2>cleanup.err)
+grep -Fxq 'error closing an owned file during cleanup' "$work/cleanup.err"
 
 cat > "$work/allocation.ail" <<'AILANG'
 import { byteLength, readBytes } from "std/bytes";
@@ -52,6 +81,75 @@ reject 'SCHEMA010 trace field requires a number or a published record' <<'AILANG
 record Wire schema "wire.packet" version 1 { payload @1: Bytes }
 trace.write(Wire { payload: Bytes("secret") });
 AILANG
+reject 'OWN007 resource is not live on every path' <<'AILANG'
+import { bufferLength, freeze } from "std/bytes";
+const b = Buffer.bytes(16);
+if (read() > 0) { freeze(give b); }
+bufferLength(use b);
+AILANG
+grep -Fq 'note: resource transferred at' "$work/error"
+reject 'OWN007 resource is not live on every path' <<'AILANG'
+import { freeze } from "std/bytes";
+const b = Buffer.bytes(16);
+while (read() > 0) { freeze(give b); }
+AILANG
+reject 'OWN007 resource is not live on every path' <<'AILANG'
+import { freeze, bufferLength } from "std/bytes";
+function sink(take b: Buffer<Byte>) { throw 1; }
+const b = Buffer.bytes(16);
+try { sink(give b); } catch (e) { bufferLength(use b); }
+AILANG
+reject 'OWN005 resource appears twice in this call' <<'AILANG'
+function pair(use a: Buffer<Byte>, take b: Buffer<Byte>) {}
+const b = Buffer.bytes(4);
+pair(use b, give b);
+AILANG
+reject 'OWN005 resource appears twice in this call' <<'AILANG'
+function pair(use a: Buffer<Byte>, use b: Buffer<Byte>) {}
+const b = Buffer.bytes(4);
+pair(use b, use b);
+AILANG
+reject 'OWN003 cannot give a borrowed resource' <<'AILANG'
+function escape(use b: Buffer<Byte>) -> Buffer<Byte> { return give b; }
+AILANG
+reject 'OWN004 cannot give a resource to itself' <<'AILANG'
+let b = Buffer.bytes(4);
+b = give b;
+AILANG
+reject 'OWN008 assignment can overwrite a live resource' <<'AILANG'
+let b = Buffer.bytes(4);
+b = Buffer.bytes(4);
+AILANG
+reject 'OWN008 assignment can overwrite a live resource' <<'AILANG'
+function sink(take b: Buffer<Byte>) { throw 1; }
+let b = Buffer.bytes(4);
+try { sink(give b); } catch (e) { b = Buffer.bytes(4); }
+AILANG
+reject 'OWN002 this expression cannot accept an ownership marker' <<'AILANG'
+function task(use b: Buffer<Byte>) {}
+const b = Buffer.bytes(4);
+const pending = spawn task(use b);
+AILANG
+reject 'OWN006 call must match the parameter' <<'AILANG'
+import { freeze } from "std/bytes";
+const b = Buffer.bytes(4);
+freeze(use b);
+AILANG
+reject 'OWN001 a resource needs use or give' <<'AILANG'
+const b = Buffer.bytes(4);
+const alias = b;
+AILANG
+reject 'OWN012 a record field must be a value' <<'AILANG'
+record FileEntry { file: File }
+AILANG
+reject "TYPE002 cannot expose 'i64' from 'File'" <<'AILANG'
+import { openRead } from "std/bytes";
+const f = openRead(Bytes("packet.bin"));
+openRead(Bytes("packet.bin")) as i64;
+AILANG
+reject 'OWN001 a resource needs use or give' <<'AILANG'
+File(3);
+AILANG
 
 # Run checks that need private handles with a separate copy of the SDK.
 cp "$compiler" "$work/ailangc"
@@ -64,4 +162,4 @@ checkBufferInternals(Bytes("packet.bin"));
 AILANG
 "$work/ailangc" "$work/internals.ail" -o "$work/internals"
 [ "$(cd "$work" && ./internals)" = 'buffer internals ok' ]
-printf '%s\n' 'Protected buffers, short file reads, immutable bytes and slot generations verified.'
+printf '%s\n' 'Protected buffers, short file reads, owner lifetimes and slot generations verified.'

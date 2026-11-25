@@ -45,10 +45,14 @@ function loadCore() {
         if (first < 0) { break; }
         checkCoreIndex(count);
         const record = coreRecord(count);
-        setCoreCell(record, first + 256 * requiredByte() + 65536 * requiredByte()
-            + 16777216 * requiredByte());
+        const op = first + 256 * requiredByte() + 65536 * requiredByte()
+            + 16777216 * requiredByte();
+        if (op >= 35) { fail(); } // ownership instructions require compiler-resolved helpers
+        setCoreCell(record, op);
         setCoreCell(record + 1, readWord());
-        setCoreCell(record + 2, readWord());
+        const second = readWord();
+        if ((op === 19 || op === 25) && second !== 0) { fail(); }
+        setCoreCell(record + 2, second);
         setCoreCell(record + 3, readWord());
         count = count + 1;
     }
@@ -81,6 +85,15 @@ function operandRoles(op) {
     fail();
 }
 
+function loweredOperandRoles(op) {
+    if (op === 19 || op === 25) { return 11; }
+    if (op === 35 || op === 39) { return 0; }
+    if (op === 36) { return 41; }
+    if (op === 37) { return 2; }
+    if (op === 38) { return 9; }
+    return operandRoles(op);
+}
+
 function checkOperand(role, value) {
     if (role === 0 && value !== 0) { fail(); }
     if (role === 1 && value >= 64) { fail(); }
@@ -109,6 +122,11 @@ function workerSlot() { return 560; }
 function workerResult() { return 568; }
 function workerFailed() { return 576; }
 function workerOutput() { return 584; } // address, length, capacity
+function inResourceRuntime() { return 608; }
+function resourceStackSize() {
+    if (memory[110] === 0) { return 0; }
+    return 8 * page();
+}
 
 function label() {
     const id = memory[1];
@@ -304,11 +322,15 @@ function binary(op, target, left, right) {
     storeRegister(target);
 }
 
-function coreCall(target, save) {
+function checkCallStack() {
     emitBytes(0xfd8141, 3); // cmp r13d, 65536
     emitBytes(65536, 4);
     branch(0x83, deepStackLabel());
     checkNativeStack();
+}
+
+function coreCall(target, save) {
+    checkCallStack();
     emitBytes(0xc5ff41, 3); // inc r13d
     if (save) {
         emitBytes(0xec8148, 3); // sub rsp, snapshot size
@@ -340,8 +362,9 @@ function checkNativeStack() {
     branch(0x82, deepStackLabel());
 }
 
-function beginTry(target) {
+function beginTry(target, scope) {
     checkNativeStack();
+    emitByte(0x68); emitBytes(scope, 4); // first scope abandoned on exception
     loadContext(0, activeHandler()); emitByte(0x50); // push prior handler
     loadContext(0, activeApply()); emitByte(0x50); // push enclosing apply
     emitBytes(0x5541, 2); // push r13 (call depth)
@@ -355,7 +378,7 @@ function endTry() {
     branch(0x85, malformedTryLabel());
     emitBytes(0x24448b48, 4); emitByte(24); // mov rax, [rsp + 24]
     saveContext(0, activeHandler());
-    emitBytes(0x20c48348, 4); // add rsp, 32
+    emitBytes(0x28c48348, 4); // add rsp, 40
 }
 
 function coreReturn() {
@@ -414,6 +437,7 @@ function coreInstruction(op, a, b, c) {
         emitBytes(0xc08548, 3); // test rax, rax
         branch(0x84, instructionLabel(b));
     } else if (op === 13 || op === 19) {
+        if (b !== 0) { checkResourceStack(); }
         coreCall(instructionLabel(a), op === 19);
     } else if (op === 14) { coreReturn(); }
     else if (op === 15) { call(readLabel()); storeRegister(a); }
@@ -426,7 +450,7 @@ function coreInstruction(op, a, b, c) {
         storeRegister(a);
     } else if (op === 22) { loadRegister(0, a); call(inputFileLabel()); }
     else if (op === 23) { loadRegister(0, a); call(outputFileLabel()); }
-    else if (op === 25) { beginTry(instructionLabel(a)); }
+    else if (op === 25) { beginTry(instructionLabel(a), b); }
     else if (op === 26) { endTry(); }
     else if (op === 27) { loadRegister(0, a); call(raiseLabel()); jump(uncaughtLabel()); }
     else if (op === 28) {
@@ -448,14 +472,73 @@ function coreInstruction(op, a, b, c) {
         coreCall(instructionLabel(c), true);
         loadRegister(0, 0); storeRegister(a);
     }
+    else if (op === 35) { return; } // a type-dependent instruction eliminated by the frontend
+    else if (op >= 36 && op <= 38) { ownershipInstruction(op, a, b, c); }
+    else if (op === 39) { checkCallStack(); }
     else { memoryOperation(op, a, b); }
+}
+
+function checkResourceStack() {
+    // Reserve space for the private, nonrecursive helper chain before an
+    // allocation, a descriptor open or a close changes the resource table.
+    emitBytes(0xfd8141, 3); emitBytes(65536 - 32, 4); // cmp r13d, maximum caller depth
+    branch(0x83, deepStackLabel());
+    emitBytes(0x248c8d48, 4); emitBytes(4294967295 + 1 - 4 * page(), 4); // lea rcx, [rsp-16384]
+    contextOperand(0x3b, 1, stackFloor(), true);
+    branch(0x82, deepStackLabel());
+}
+
+function ownershipInstruction(op, a, b, c) {
+    if (op === 37) {
+        loadContext(0, activeApply()); storeRegister(1);
+        movImmediate(0, a); storeRegister(2);
+        movImmediate(0, 0); storeRegister(3);
+        resourceRuntimeCall(memory[110]);
+    } else {
+        loadRegister(0, a); storeRegister(1);
+        movImmediate(0, b); storeRegister(2);
+        if (op === 36) {
+            loadContext(0, activeApply()); storeRegister(3);
+            movImmediate(0, c); storeRegister(4);
+            resourceRuntimeCall(memory[111]);
+        } else { resourceRuntimeCall(memory[112]); }
+    }
+}
+
+// Helpers can run when the script stack or call depth is exhausted. The
+// context keeps space below its regular floor for this synchronous call.
+function resourceRuntimeCall(entry) {
+    if (entry === 0) { fail(); }
+    loadRegister(0, 0); emitByte(0x50); // save the Core result
+    loadContext(0, activeHandler()); emitByte(0x50);
+    emitBytes(0x5541, 2); // push r13
+    emitByte(0x55); // push rbp
+    emitBytes(0xe58948, 3); // mov rbp, rsp
+    loadContext(4, stackFloor());
+    emitBytes(0xec8148, 3); emitBytes(page(), 4); // leave space for the regular frame prologue
+    loadContext(0, stackFloor());
+    emitBytes(0x2d48, 2); emitBytes(resourceStackSize(), 4);
+    saveContext(0, stackFloor());
+    storeU32(inResourceRuntime(), 1);
+    movImmediate(0, 0); saveContext(0, activeHandler());
+    emitBytes(0xed3145, 3); // xor r13d, r13d
+    coreCall(instructionLabel(entry - 1), true);
+    loadContext(0, stackFloor());
+    emitBytes(0x0548, 2); emitBytes(resourceStackSize(), 4);
+    saveContext(0, stackFloor());
+    storeU32(inResourceRuntime(), 0);
+    emitBytes(0xec8948, 3); // mov rsp, rbp
+    emitByte(0x5d); // pop rbp
+    emitBytes(0x5d41, 2); // pop r13
+    emitByte(0x58); saveContext(0, activeHandler());
+    emitByte(0x58); storeRegister(0);
 }
 
 function entry(allocationError, ffiInitializationError) {
     emitBytes(0xbc41, 2); emitBytes(dataBase(), 4); // mov r12d, registers
     movImmediate(3, coreBase()); // mov ebx, Core memory
     saveContext(4, originalStack());
-    movImmediate(0, coreBase() + 8 * 1048576 + page());
+    movImmediate(0, coreBase() + 8 * 1048576 + page() + resourceStackSize());
     saveContext(0, stackFloor());
     movImmediate(4, stackTop()); // mov esp, stack top
     emitBytes(0xfced3145, 4); // xor r13d, r13d; cld
@@ -1869,8 +1952,11 @@ function raiseRuntime() {
     emitBytes(0x08c48348, 4); // skip the saved apply pointer
     emitByte(0x5a); // pop rdx (previous handler)
     saveContext(2, activeHandler());
+    emitByte(0x5e); // pop rsi (first abandoned lexical scope)
+    unwindOwnedResources(true);
     emitBytes(0xe1ff, 2); // jmp rcx
     bind(worker);
+    unwindOwnedResources(false);
     loadContext(1, workerSlot());
     emitBytes(0xc98548, 3);
     branch(0x84, main);
@@ -1878,6 +1964,40 @@ function raiseRuntime() {
     jump(workerExitLabel());
     bind(main);
     emitByte(0xc3);
+}
+
+function unwindOwnedResources(caught) {
+    if (memory[110] === 0) { return; }
+    const done = label();
+    loadContext(7, inResourceRuntime());
+    emitBytes(0xff8548, 3); // test rdi, rdi
+    branch(0x85, done);
+    emitByte(0x50); // push error
+    emitByte(0x51); // push catch address
+    let reg = 1;
+    while (reg <= 4) {
+        loadRegister(0, reg);
+        emitByte(0x50);
+        reg = reg + 1;
+    }
+    if (caught) {
+        loadContext(0, activeApply()); storeRegister(1);
+        saveContext(6, 16); // lexical scope saved by beginTry
+    } else {
+        movImmediate(0, 0); storeRegister(1);
+        movImmediate(0, 1); storeRegister(2);
+    }
+    movImmediate(0, 1); storeRegister(3);
+    resourceRuntimeCall(memory[110]);
+    reg = 4;
+    while (reg > 0) {
+        emitByte(0x58);
+        storeRegister(reg);
+        reg = reg - 1;
+    }
+    emitByte(0x59);
+    emitByte(0x58);
+    bind(done);
 }
 
 function taskLimit() { return 64; }
@@ -1927,7 +2047,7 @@ function spawnRuntime(allocationError) {
     emitBytes(0x8a894c, 3); emitBytes(workerSlot(), 4); // mov [rdx + workerSlot], r9
     loadContext(1, originalStack());
     emitBytes(0x8a8948, 3); emitBytes(originalStack(), 4); // mov [rdx + originalStack], rcx
-    emitBytes(0x8a8d48, 3); emitBytes(16 * page(), 4); // lea rcx, [rdx + scratch + slack]
+    emitBytes(0x8a8d48, 3); emitBytes(16 * page() + resourceStackSize(), 4);
     emitBytes(0x8a8948, 3); emitBytes(stackFloor(), 4);
     emitBytes(0x087a8d48, 4); // lea rdi, [rdx + 8]
     contextAddress(6, 8);
@@ -2323,7 +2443,7 @@ function emitMachineCode() {
         const a = coreCell(position + 1);
         const b = coreCell(position + 2);
         const c = coreCell(position + 3);
-        const roles = operandRoles(op);
+        const roles = loweredOperandRoles(op);
         checkOperand(roles % 4, a);
         checkOperand(roles / 4 % 4, b);
         checkOperand(roles / 16 % 4, c);

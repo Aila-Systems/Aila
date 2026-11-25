@@ -1,18 +1,18 @@
 import { readCell, storeCell, valueAllocate, recordNew, recordGet, recordInitialize } from "./records.ail";
 
-// In the private heap each buffer has a free-list link, generation, allocated
-// capacity, current capacity, logical length and kind, followed by byte pairs.
-function bufferData(slot) { return slot + 6; }
-function bufferKind() { return 0x42554646; }
+// The slot stores the free link, generation, payload size or descriptor,
+// capacity, length, kind, owner frame, scope, and owner list links.
+function bufferData(slot) { return slot + 10; }
+function bufferKind() { return 1; }
+function fileKind() { return 2; }
 function bufferTokenBase() { return 4294967295 + 1; }
 function maximumGeneration() { return 2147483647; }
 function boundsError() { throw -2101; }
 
-function bufferNew(capacity) {
-    if (capacity < 0 || capacity > 4294967295) { boundsError(); }
-    let previous = 5; // free list head is in heap cell 5
+function allocateResource(kind, capacity) {
+    let previous = 4 + kind;
     let slot = readCell(previous);
-    while (slot > 0 && readCell(slot + 2) < capacity) {
+    while (slot > 0 && kind === bufferKind() && readCell(slot + 2) < capacity) {
         previous = slot;
         slot = readCell(slot);
     }
@@ -21,9 +21,9 @@ function bufferNew(capacity) {
         storeCell(previous, readCell(slot));
         generation = 1 - readCell(slot + 1);
     } else {
-        slot = valueAllocate(6 + capacity * 2, 4294967295);
+        slot = valueAllocate(10 + capacity * 2, 4294967295);
         storeCell(slot + 2, capacity);
-        storeCell(slot + 5, bufferKind());
+        storeCell(slot + 5, kind);
     }
     storeCell(slot + 1, generation);
     storeCell(slot + 3, capacity);
@@ -31,22 +31,99 @@ function bufferNew(capacity) {
     return generation * bufferTokenBase() + slot;
 }
 
-function liveBuffer(token) {
+function bufferNew(capacity) {
+    if (capacity < 0 || capacity > 4294967295) { boundsError(); }
+    return allocateResource(bufferKind(), capacity);
+}
+
+function liveResource(token, kind) {
     const generation = token / bufferTokenBase();
     const slot = token % bufferTokenBase();
-    if (generation < 1 || slot < 6 || bufferData(slot) > readCell(0)
-        || readCell(slot + 5) !== bufferKind() || readCell(slot + 1) !== generation) { throw -2102; }
+    if (generation < 1 || slot < 8 || bufferData(slot) > readCell(0)
+        || readCell(slot + 5) !== kind || readCell(slot + 1) !== generation) { throw -2102; }
     return slot;
 }
 
-function releaseBuffer(token) {
-    const slot = liveBuffer(token);
+function liveBuffer(token) { return liveResource(token, bufferKind()); }
+
+function unlinkOwner(slot) {
+    if (readCell(slot + 7) === 0) { return; }
+    const previous = readCell(slot + 8);
+    const next = readCell(slot + 9);
+    if (previous === 0) { storeCell(7, next); }
+    else { storeCell(previous + 9, next); }
+    if (next !== 0) { storeCell(next + 8, previous); }
+    storeCell(slot + 7, 0);
+}
+
+export function attachResource(token, kind, frame, scope) {
+    const slot = liveResource(token, kind);
+    unlinkOwner(slot);
+    const first = readCell(7);
+    storeCell(slot + 6, frame);
+    storeCell(slot + 7, scope);
+    storeCell(slot + 8, 0);
+    storeCell(slot + 9, first);
+    if (first !== 0) { storeCell(first + 8, slot); }
+    storeCell(7, slot);
+}
+
+export function detachResource(token, kind) { unlinkOwner(liveResource(token, kind)); }
+
+function retireResource(slot, kind) {
+    unlinkOwner(slot);
     const generation = readCell(slot + 1);
     storeCell(slot + 1, 0 - generation);
     if (generation < maximumGeneration()) {
-        storeCell(slot, readCell(5));
-        storeCell(5, slot);
+        const head = 4 + kind;
+        storeCell(slot, readCell(head));
+        storeCell(head, slot);
     }
+}
+
+function releaseResource(slot, kind) {
+    retireResource(slot, kind);
+    if (kind === fileKind()) { return linuxIo(7, readCell(slot + 2), 0, 0); }
+    return 0;
+}
+
+function releaseBuffer(token) { releaseResource(liveBuffer(token), bufferKind()); }
+
+export function dropResources(frame, scope, unwinding) {
+    let slot = readCell(7);
+    while (slot > 0) {
+        const next = readCell(slot + 9);
+        const owner = readCell(slot + 6);
+        const sameFrame = owner === frame;
+        const innerFrame = owner !== 0 && (frame === 0 || owner < frame);
+        if ((sameFrame && readCell(slot + 7) >= scope) || (unwinding && innerFrame)) {
+            if (releaseResource(slot, readCell(slot + 5)) < 0) {
+                try { writeError("error closing an owned file during cleanup\n"); }
+                catch (ignored) {}
+            }
+        }
+        slot = next;
+    }
+}
+
+function openOwned(path) {
+    const token = allocateResource(fileKind(), 0);
+    const slot = liveResource(token, fileKind());
+    const fd = valueIo(60, path + 1, readCell(path));
+    if (fd < 0) {
+        retireResource(slot, fileKind());
+        throw fd;
+    }
+    storeCell(slot + 2, fd);
+    return token;
+}
+
+function readOwned(file, buffer, count) {
+    return readBuffer(readCell(liveResource(file, fileKind()) + 2), buffer, count);
+}
+
+function closeOwned(file) {
+    return releaseResource(liveResource(file, fileKind()), fileKind());
 }
 
 function readBuffer(fd, token, count) {
@@ -81,14 +158,13 @@ export function byteAt(value: Bytes, index) {
 }
 
 function loadFile(path, token, count) {
-    const fd = valueIo(60, path + 1, readCell(path));
-    if (fd < 0) { throw fd; }
-    try { readBuffer(fd, token, count); }
+    const file = openOwned(path);
+    try { readOwned(file, token, count); }
     catch (error) {
-        if (linuxIo(7, fd, 0, 0) < 0) { writeError("secondary error closing a byte stream\n"); }
+        if (closeOwned(file) < 0) { writeError("secondary error closing a byte stream\n"); }
         throw error;
     }
-    const closed = linuxIo(7, fd, 0, 0);
+    const closed = closeOwned(file);
     if (closed < 0) { throw closed; }
 }
 
@@ -105,3 +181,37 @@ export function readBytes(path: Bytes, capacity) -> Bytes {
     releaseBuffer(token);
     return bytesHandle(bytes);
 }
+
+export function openRead(path: Bytes) -> File {
+    return fileHandle(openOwned(valueHandle(path)));
+}
+
+export function readInto(use file: File, use buffer: Buffer<Byte>, count) {
+    return readOwned(resourceHandle(use file), resourceHandle(use buffer), count);
+}
+
+export function bufferLength(use buffer: Buffer<Byte>) {
+    return readCell(liveBuffer(resourceHandle(use buffer)) + 4);
+}
+
+export function appendBytes(use buffer: Buffer<Byte>, value: Bytes) {
+    const slot = liveBuffer(resourceHandle(use buffer));
+    const bytes = valueHandle(value);
+    const count = readCell(bytes);
+    const length = readCell(slot + 4);
+    if (count > readCell(slot + 3) - length) { boundsError(); }
+    let index = 0;
+    while (index < count) {
+        const pair = bufferData(slot) + 2 * (length + index);
+        storeCell(pair, 0);
+        storeCell(pair + 1, recordGet(bytes, index));
+        index = index + 1;
+    }
+    storeCell(slot + 4, length + count);
+}
+
+export function freeze(take buffer: Buffer<Byte>) -> Bytes {
+    return bytesHandle(snapshotBuffer(resourceHandle(use buffer)));
+}
+
+export function close(take file: File) { return closeOwned(resourceHandle(use file)); }
