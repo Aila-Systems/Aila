@@ -1,0 +1,262 @@
+// Read-only tunnel endpoint. Build with native/files.ail and native/sockets.ail.
+// Cells 256–306 hold the poll table, 512–647 its packed form, and 1024–1087
+// hold client deadlines and lengths. Each client owns a 2048-byte buffer.
+function probeRow(slot) { return 256 + slot * 3; }
+function probeClient(slot) { return 1024 + (slot - 1) * 4; }
+function probeBuffer(slot) { return 4096 + (slot - 1) * 2048; }
+function probeConfigPath() { return 400000; }
+function probeJournalPath() { return 410000; }
+
+function probeDecimal(address, size) {
+    if (size < 1 || size > 5) { return -22; }
+    let value = 0;
+    let index = 0;
+    while (index < size) {
+        const digit = memory[address + index] - 48;
+        if (digit < 0 || digit > 9) { return -22; }
+        value = value * 10 + digit;
+        index = index + 1;
+    }
+    return value;
+}
+
+function probeIpv4(address, size) {
+    if (size < 7 || size > 15) { return -22; }
+    let ip = 0;
+    let part = 0;
+    let first = 0;
+    let index = 0;
+    while (index <= size) {
+        if (index === size || memory[address + index] === 46) {
+            const length = index - first;
+            const value = probeDecimal(address + first, length);
+            if (value < 0 || value > 255 || length > 3) { return -22; }
+            ip = ip * 256 + value;
+            part = part + 1;
+            first = index + 1;
+        }
+        index = index + 1;
+    }
+    if (part !== 4) { return -22; }
+    return ip;
+}
+
+function probeNumber(address, number) {
+    if (number < 10) {
+        memory[address] = 48 + number;
+        return 1;
+    }
+    const length = probeNumber(address, number / 10);
+    memory[address + length] = 48 + number % 10;
+    return length + 1;
+}
+
+function probeConfiguredStatus(path, address) {
+    const fd = fileOpen(path);
+    if (fd < 0) { return fd; }
+    let count = 0;
+    let result = 0;
+    while (count < 33) {
+        result = fileRead(fd, address + count, 33 - count);
+        if (result <= 0) { break; }
+        count = count + result;
+    }
+    const closed = fileClose(fd);
+    if (result < 0) { return result; }
+    if (closed < 0) { return closed; }
+    if (count === 33 || count < 1) { return -22; }
+    if (memory[address + count - 1] === 10) { count = count - 1; }
+    if (count === 0) { return -22; }
+    let index = 0;
+    while (index < count) {
+        const byte = memory[address + index];
+        if (byte < 97 || byte > 122) { return -22; }
+        index = index + 1;
+    }
+    return count;
+}
+
+function probeError(address, code) {
+    if (code === 404) {
+        return copyBytes(address, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    }
+    if (code === 431) {
+        return copyBytes(address, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    }
+    return copyBytes(address, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+}
+
+function probeReply(address, requestSize, config, journal) {
+    const expected = copyBytes(800, "GET /status HTTP/1.1\r\n");
+    if (requestSize < expected) { return probeError(address, 404); }
+    let index = 0;
+    while (index < expected) {
+        if (memory[address + index] !== memory[800 + index]) { return probeError(address, 404); }
+        index = index + 1;
+    }
+
+    const status = probeConfiguredStatus(config, 840);
+    if (status < 0) { return probeError(address, 503); }
+    const journalLength = copyBytes(900, "{\"event\":\"status_read\",\"result\":\"ok\"}\n");
+    if (fileWriteAll(journal, 900, journalLength) < 0 || fileSync(journal) < 0) {
+        return probeError(address, 503);
+    }
+
+    let end = address + copyBytes(address, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ");
+    end = end + probeNumber(end, status + 14);
+    end = end + copyBytes(end, "\r\n\r\n{\"tunnel\":\"");
+    index = 0;
+    while (index < status) {
+        memory[end + index] = memory[840 + index];
+        index = index + 1;
+    }
+    end = end + status;
+    end = end + copyBytes(end, "\"}\n");
+    return end - address;
+}
+
+function probeHeaderEnd(address, previous, count) {
+    let index = previous - 3;
+    if (index < 0) { index = 0; }
+    while (index + 3 < count) {
+        if (memory[address + index] === 13 && memory[address + index + 1] === 10
+            && memory[address + index + 2] === 13 && memory[address + index + 3] === 10) {
+            return index + 4;
+        }
+        index = index + 1;
+    }
+    return 0;
+}
+
+function probeClose(slot) {
+    const row = probeRow(slot);
+    socketClose(memory[row]);
+    memory[row] = -1;
+}
+
+function probeAccept(listener, now) {
+    const fd = socketAccept(listener);
+    if (fd < 0) { return; }
+    let slot = 1;
+    while (slot <= 16) {
+        const row = probeRow(slot);
+        if (memory[row] < 0) {
+            const state = probeClient(slot);
+            memory[row] = fd;
+            memory[row + 1] = 1;
+            memory[row + 2] = 0;
+            memory[state] = now + 2500;
+            memory[state + 1] = 0;
+            memory[state + 2] = 0;
+            memory[state + 3] = 0;
+            return;
+        }
+        slot = slot + 1;
+    }
+    socketClose(fd);
+}
+
+function probeRead(slot, now, config, journal) {
+    const row = probeRow(slot);
+    const state = probeClient(slot);
+    const address = probeBuffer(slot);
+    const previous = memory[state + 1];
+    const received = socketRead(memory[row], address + previous, 2048 - previous);
+    if (received === -11 || received === -4) { return; }
+    if (received <= 0) { probeClose(slot); return; }
+    const count = previous + received;
+    memory[state + 1] = count;
+    const header = probeHeaderEnd(address, previous, count);
+    if (header > 0) { memory[state + 2] = probeReply(address, header, config, journal); }
+    else if (count === 2048) { memory[state + 2] = probeError(address, 431); }
+    if (memory[state + 2] > 0) {
+        memory[row + 1] = 4;
+        memory[state] = now + 2500;
+    }
+}
+
+function probeWrite(slot) {
+    const row = probeRow(slot);
+    const state = probeClient(slot);
+    const sent = memory[state + 3];
+    const pending = memory[state + 2] - sent;
+    const result = socketWrite(memory[row], probeBuffer(slot) + sent, pending);
+    if (result === -11 || result === -4) { return; }
+    if (result <= 0 || result === pending) { probeClose(slot); return; }
+    memory[state + 3] = sent + result;
+}
+
+function probeServe(listener, config, journal) {
+    memory[256] = listener;
+    memory[257] = 1;
+    let slot = 1;
+    while (slot <= 16) {
+        memory[probeRow(slot)] = -1;
+        slot = slot + 1;
+    }
+    while (true) {
+        const before = monotonicMillis();
+        if (before < 0) { fail(); }
+        let deadline = before + 1000;
+        slot = 1;
+        while (slot <= 16) {
+            if (memory[probeRow(slot)] >= 0 && memory[probeClient(slot)] < deadline) {
+                deadline = memory[probeClient(slot)];
+            }
+            slot = slot + 1;
+        }
+        if (socketWait(256, 17, deadline, 512) < 0) { fail(); }
+        const now = monotonicMillis();
+        if (now < 0) { fail(); }
+        if (socketEvent(memory[258], 1)) { probeAccept(listener, now); }
+        if (memory[258] !== 0 && !socketEvent(memory[258], 1)) { fail(); }
+        slot = 1;
+        while (slot <= 16) {
+            const row = probeRow(slot);
+            if (memory[row] >= 0) {
+                const events = memory[row + 2];
+                if (now >= memory[probeClient(slot)] || socketEvent(events, 32)) {
+                    probeClose(slot);
+                } else if (events !== 0) {
+                    if (memory[row + 1] === 1) { probeRead(slot, now, config, journal); }
+                    else { probeWrite(slot); }
+                }
+            }
+            slot = slot + 1;
+        }
+    }
+}
+
+function probeMain() {
+    const ip = probeIpv4(50000, argument(1, 50000));
+    const port = probeDecimal(50000, argument(2, 50000));
+    const device = argument(3, 50000);
+    const configLength = argument(4, probeConfigPath());
+    const journalLength = argument(5, probeJournalPath());
+    if (ip < 0 || port < 0 || port > 65535 || device < 1 || device > 15
+        || configLength < 1 || configLength > 4095 || journalLength < 1 || journalLength > 4095) {
+        writeError("usage: vpn-probe <IPv4> <port> <device> <config> <journal>\n");
+        fail();
+    }
+    const listener = tcpSocket();
+    if (listener < 0) { fail(); }
+    if (socketBindDevice(listener, 50000, device + 1) < 0 || socketIpv4Address(0, ip, port) < 0
+        || socketBind(listener, 0, 16) < 0 || socketListen(listener, 16) < 0
+        || socketLocalIpv4(listener, 0) < 0) {
+        socketClose(listener);
+        writeError("cannot bind tunnel endpoint\n");
+        fail();
+    }
+    const journal = fileAppend(probeJournalPath());
+    if (journal < 0) { socketClose(listener); fail(); }
+    const length = probeNumber(64, socketIpv4Port(0));
+    let index = 0;
+    while (index < length) {
+        writeError(memory[64 + index]);
+        index = index + 1;
+    }
+    writeError(10);
+    probeServe(listener, probeConfigPath(), journal);
+}
+
+probeMain();
