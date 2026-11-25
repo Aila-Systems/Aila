@@ -1,0 +1,342 @@
+// Bounded HTTP/1.1 origin server. Applications provide httpDispatch(slot)
+// and httpTick(now). Each connection gets independent request and reply storage.
+function httpRow(slot) { return 256 + slot * 3; }
+function httpState(slot) { return 1024 + (slot - 1) * 18; }
+function httpRequest(slot) { return 4096 + (slot - 1) * 24576; }
+function httpResponse(slot) { return httpRequest(slot) + 8192; }
+function httpBody(slot) { return httpResponse(slot) + 512; }
+function httpInput(slot) { return httpRequest(slot) + memory[httpState(slot) + 2]; }
+function httpInputSize(slot) { return memory[httpState(slot) + 3]; }
+function httpMethod(slot) { return memory[httpState(slot) + 7]; }
+
+function httpEqual(left, length, right, expected, insensitive) {
+    if (length !== expected) { return false; }
+    let index = 0;
+    while (index < length) {
+        let letter = memory[left + index];
+        if (insensitive && letter >= 65 && letter <= 90) { letter = letter + 32; }
+        if (letter !== memory[right + index]) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function httpPathIs(slot, path, length) {
+    const state = httpState(slot);
+    return httpEqual(memory[state + 8], memory[state + 9], path, length, false);
+}
+
+function httpLine(address, end) {
+    let cursor = address;
+    while (cursor + 1 < end) {
+        if (memory[cursor] === 13 && memory[cursor + 1] === 10) { return cursor; }
+        cursor = cursor + 1;
+    }
+    return -1;
+}
+
+function httpDelimiter(address, previous, count) {
+    let offset = previous - 3;
+    if (offset < 0) { offset = 0; }
+    while (offset + 3 < count) {
+        if (memory[address + offset] === 13 && memory[address + offset + 1] === 10
+            && memory[address + offset + 2] === 13 && memory[address + offset + 3] === 10) {
+            return offset + 4;
+        }
+        offset = offset + 1;
+    }
+    return 0;
+}
+
+function httpRequestLine(state, address, length) {
+    const end = address + length;
+    let space = address;
+    while (space < end && memory[space] !== 32) { space = space + 1; }
+    if (space === end || space === address) { return 400; }
+    const method = space - address;
+    if (httpEqual(address, method, 900, copyBytes(900, "GET"), false)) { memory[state + 7] = 1; }
+    else if (httpEqual(address, method, 900, copyBytes(900, "POST"), false)) { memory[state + 7] = 2; }
+    else if (httpEqual(address, method, 900, copyBytes(900, "PUT"), false)) { memory[state + 7] = 3; }
+    else if (httpEqual(address, method, 900, copyBytes(900, "DELETE"), false)) { memory[state + 7] = 4; }
+    else { return 405; }
+    const target = space + 1;
+    if (target >= end || memory[target] !== 47) { return 400; }
+    space = target;
+    while (space < end && memory[space] !== 32) {
+        const byte = memory[space];
+        if (byte < 33 || byte > 126) { return 400; }
+        space = space + 1;
+    }
+    if (space === end || space - target > 256) { return 400; }
+    if (!httpEqual(space + 1, end - space - 1, 900, copyBytes(900, "HTTP/1.1"), false)) { return 400; }
+    memory[state + 8] = target;
+    memory[state + 9] = space - target;
+    return 0;
+}
+
+function httpToken(byte) {
+    return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+        || byte === 33 || (byte >= 35 && byte <= 39) || byte === 42 || byte === 43
+        || byte === 45 || byte === 46 || byte === 94 || byte === 95 || byte === 96
+        || byte === 124 || byte === 126;
+}
+
+function httpWhitespace(byte) { return byte === 32 || byte === 9; }
+
+function httpContentLength(state, address, length) {
+    if (length < 1 || memory[state + 17] !== 0) { return 400; }
+    let index = 0;
+    let count = 0;
+    while (index < length) {
+        const digit = memory[address + index] - 48;
+        if (digit < 0 || digit > 9) { return 400; }
+        count = count * 10 + digit;
+        if (count > 4096) { return 413; }
+        index = index + 1;
+    }
+    memory[state + 17] = 1;
+    memory[state + 3] = count;
+    return 0;
+}
+
+function httpSetHeader(state, name, size, address, length) {
+    if (httpEqual(name, size, 900, copyBytes(900, "host"), true)) {
+        if (memory[state + 16] !== 0 || length === 0) { return 400; }
+        let offset = 0;
+        while (offset < length) {
+            const byte = memory[address + offset];
+            if (byte <= 32 || byte === 44 || byte === 47 || byte === 92) { return 400; }
+            offset = offset + 1;
+        }
+        memory[state + 16] = 1;
+    } else if (httpEqual(name, size, 900, copyBytes(900, "content-length"), true)) {
+        return httpContentLength(state, address, length);
+    } else if (httpEqual(name, size, 900, copyBytes(900, "transfer-encoding"), true)) { return 400; }
+    else if (httpEqual(name, size, 900, copyBytes(900, "expect"), true)) { return 417; }
+    else {
+        let field = 0;
+        if (httpEqual(name, size, 900, copyBytes(900, "cookie"), true)) { field = 10; }
+        else if (httpEqual(name, size, 900, copyBytes(900, "x-csrf-token"), true)) { field = 12; }
+        else if (httpEqual(name, size, 900, copyBytes(900, "content-type"), true)) { field = 14; }
+        if (field !== 0) {
+            if (memory[state + field] !== 0) { return 400; }
+            memory[state + field] = address;
+            memory[state + field + 1] = length;
+        }
+    }
+    return 0;
+}
+
+function httpHeader(state, name, end) {
+    let colon = name;
+    while (colon < end && httpToken(memory[colon])) { colon = colon + 1; }
+    if (colon === name || colon === end || memory[colon] !== 58) { return 400; }
+    let address = colon + 1;
+    let limit = end;
+    while (address < limit && httpWhitespace(memory[address])) { address = address + 1; }
+    while (limit > address && httpWhitespace(memory[limit - 1])) { limit = limit - 1; }
+    let cursor = address;
+    while (cursor < limit) {
+        const value = memory[cursor];
+        if ((value < 32 && value !== 9) || value === 127) { return 400; }
+        cursor = cursor + 1;
+    }
+    return httpSetHeader(state, name, colon - name, address, limit - address);
+}
+
+function httpParse(slot, size) {
+    const state = httpState(slot);
+    const address = httpRequest(slot);
+    const end = address + size;
+    const first = httpLine(address, end);
+    if (first < 0) { return 400; }
+    const request = httpRequestLine(state, address, first - address);
+    if (request !== 0) { return request; }
+    let line = first + 2;
+    let lines = 0;
+    while (line < end - 2) {
+        const next = httpLine(line, end);
+        if (next < 0 || next === line) { return 400; }
+        const status = httpHeader(state, line, next);
+        if (status !== 0) { return status; }
+        lines = lines + 1;
+        if (lines > 64) { return 431; }
+        line = next + 2;
+    }
+    if (line !== end - 2 || memory[state + 16] !== 1) { return 400; }
+    if (memory[state + 7] === 1 && memory[state + 3] !== 0) { return 400; }
+    if (memory[state + 7] > 1 && memory[state + 17] === 0) { return 411; }
+    return 0;
+}
+
+function httpStatusText(address, code) {
+    if (code === 200) { return copyBytes(address, "200 OK"); }
+    if (code === 201) { return copyBytes(address, "201 Created"); }
+    if (code === 204) { return copyBytes(address, "204 No Content"); }
+    if (code === 400) { return copyBytes(address, "400 Bad Request"); }
+    if (code === 401) { return copyBytes(address, "401 Unauthorized"); }
+    if (code === 403) { return copyBytes(address, "403 Forbidden"); }
+    if (code === 404) { return copyBytes(address, "404 Not Found"); }
+    if (code === 405) { return copyBytes(address, "405 Method Not Allowed"); }
+    if (code === 409) { return copyBytes(address, "409 Conflict"); }
+    if (code === 411) { return copyBytes(address, "411 Length Required"); }
+    if (code === 413) { return copyBytes(address, "413 Content Too Large"); }
+    if (code === 415) { return copyBytes(address, "415 Unsupported Media Type"); }
+    if (code === 417) { return copyBytes(address, "417 Expectation Failed"); }
+    if (code === 429) { return copyBytes(address, "429 Too Many Requests"); }
+    if (code === 431) { return copyBytes(address, "431 Request Header Fields Too Large"); }
+    return copyBytes(address, "503 Service Unavailable");
+}
+
+function httpMedia(address, kind) {
+    if (kind === 1) { return copyBytes(address, "application/json"); }
+    if (kind === 2) { return copyBytes(address, "text/html; charset=utf-8"); }
+    if (kind === 3) { return copyBytes(address, "text/javascript; charset=utf-8"); }
+    if (kind === 4) { return copyBytes(address, "text/css; charset=utf-8"); }
+    if (kind === 5) { return copyBytes(address, "application/x-ndjson"); }
+    return copyBytes(address, "text/plain; charset=utf-8");
+}
+
+// cookieMode: 0 omit, 1 establish, 2 expire. HTTPS sets Secure.
+function httpReplyCookie(slot, code, kind, bodySize, cookieMode, cookie, secure) {
+    const state = httpState(slot);
+    const address = httpResponse(slot);
+    let count = bodySize;
+    let status = code;
+    if (count < 0 || count > 15872) { count = 0; status = 503; }
+    let end = address + copyBytes(address, "HTTP/1.1 ");
+    end = end + httpStatusText(end, status);
+    end = end + copyBytes(end, "\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n");
+    end = end + copyBytes(end, "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\n");
+    if (status !== 204) {
+        end = end + copyBytes(end, "Content-Type: ");
+        end = end + httpMedia(end, kind);
+        end = end + copyBytes(end, "\r\nContent-Length: ");
+        end = end + vpnDigits(end, count);
+        end = end + copyBytes(end, "\r\n");
+    }
+    if (cookieMode !== 0) {
+        end = end + copyBytes(end, "Set-Cookie: ailang_session=");
+        if (cookieMode === 1) { controlMoveBytes(cookie, end, 64); end = end + 64; }
+        end = end + copyBytes(end, "; Path=/; HttpOnly; SameSite=Strict; Max-Age=");
+        if (cookieMode === 1) { end = end + copyBytes(end, "1800"); }
+        else { end = end + copyBytes(end, "0"); }
+        if (secure) { end = end + copyBytes(end, "; Secure"); }
+        end = end + copyBytes(end, "\r\n");
+    }
+    end = end + copyBytes(end, "\r\n");
+    memory[state + 4] = end - address;
+    memory[state + 5] = count;
+    memory[httpRow(slot) + 1] = 4;
+    memory[state] = monotonicMillis() + 2500;
+}
+
+function httpReply(slot, code, kind, bodySize) {
+    httpReplyCookie(slot, code, kind, bodySize, 0, 0, false);
+}
+
+function httpClose(slot) {
+    const row = httpRow(slot);
+    socketClose(memory[row]);
+    memory[row] = -1;
+}
+
+function httpAccept(listener, now) {
+    const fd = socketAccept(listener);
+    if (fd < 0) { return; }
+    let slot = 1;
+    while (slot <= 16) {
+        const row = httpRow(slot);
+        if (memory[row] < 0) {
+            const state = httpState(slot);
+            let cell = 1;
+            while (cell < 18) { memory[state + cell] = 0; cell = cell + 1; }
+            memory[state] = now + 2500;
+            memory[row] = fd;
+            memory[row + 1] = 1;
+            memory[row + 2] = 0;
+            return;
+        }
+        slot = slot + 1;
+    }
+    socketClose(fd);
+}
+
+function httpRead(slot) {
+    const state = httpState(slot);
+    const previous = memory[state + 1];
+    const address = httpRequest(slot);
+    let limit = 4096;
+    if (memory[state + 2] !== 0) { limit = memory[state + 2] + memory[state + 3]; }
+    const received = socketRead(memory[httpRow(slot)], address + previous, limit - previous);
+    if (received === -11 || received === -4) { return; }
+    if (received <= 0) { httpClose(slot); return; }
+    const count = previous + received;
+    memory[state + 1] = count;
+    if (memory[state + 2] === 0) {
+        const header = httpDelimiter(address, previous, count);
+        if (header === 0) {
+            if (count === 4096) { httpReply(slot, 431, 0, 0); }
+            return;
+        }
+        const parsed = httpParse(slot, header);
+        if (parsed !== 0) { httpReply(slot, parsed, 0, 0); return; }
+        memory[state + 2] = header;
+    }
+    const required = memory[state + 2] + memory[state + 3];
+    if (count > required) { httpReply(slot, 400, 0, 0); }
+    else if (count === required) { httpDispatch(slot); }
+}
+
+function httpWrite(slot) {
+    const state = httpState(slot);
+    const sent = memory[state + 6];
+    const header = memory[state + 4];
+    const total = header + memory[state + 5];
+    let address = httpResponse(slot) + sent;
+    let count = header - sent;
+    if (sent >= header) { address = httpBody(slot) + sent - header; count = total - sent; }
+    if (count > 4096) { count = 4096; }
+    const wrote = socketWrite(memory[httpRow(slot)], address, count);
+    if (wrote === -11 || wrote === -4) { return; }
+    if (wrote <= 0 || sent + wrote === total) { httpClose(slot); return; }
+    memory[state + 6] = sent + wrote;
+}
+
+function httpServe(listener) {
+    memory[256] = listener;
+    memory[257] = 1;
+    let slot = 1;
+    while (slot <= 16) { memory[httpRow(slot)] = -1; slot = slot + 1; }
+    while (true) {
+        const before = monotonicMillis();
+        if (before < 0) { fail(); }
+        let deadline = before + 500;
+        slot = 1;
+        while (slot <= 16) {
+            if (memory[httpRow(slot)] >= 0 && memory[httpState(slot)] < deadline) {
+                deadline = memory[httpState(slot)];
+            }
+            slot = slot + 1;
+        }
+        if (socketWait(256, 17, deadline, 512) < 0) { fail(); }
+        const now = monotonicMillis();
+        if (now < 0) { fail(); }
+        if (socketEvent(memory[258], 1)) { httpAccept(listener, now); }
+        if (memory[258] !== 0 && !socketEvent(memory[258], 1)) { fail(); }
+        slot = 1;
+        while (slot <= 16) {
+            const row = httpRow(slot);
+            if (memory[row] >= 0) {
+                const events = memory[row + 2];
+                if (now >= memory[httpState(slot)] || socketEvent(events, 32)) { httpClose(slot); }
+                else if (events !== 0) {
+                    if (memory[row + 1] === 1) { httpRead(slot); }
+                    else { httpWrite(slot); }
+                }
+            }
+            slot = slot + 1;
+        }
+        httpTick(now);
+    }
+}
