@@ -6,12 +6,27 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 cp "$seed" "$work/ailangc"
-cat native/files.ail tests/native/files.ail > "$work/files.ail"
+cp -R stdlib "$work/stdlib"
+cp tests/native/files.ail "$work/files.ail"
 isolated() {
     bwrap --unshare-all --die-with-parent --clearenv --bind "$work" / --chdir / \
         --dir /dev --dev-bind /dev/full /dev/full "$@"
 }
 isolated /ailangc /files.ail -o /files
+
+"$seed" tools/build/main.ail -o "$work/ailang-build"
+mkdir -p "$work/application/src"
+printf '%s\n' '[package]' 'name = "files-sdk"' 'version = "0.1.0"' > "$work/application/ailang.toml"
+cat > "$work/application/src/main.ail" <<'AILANG'
+import { fileOpen } from "std/fs";
+copyBytes(3000, "/absent\0");
+if (fileOpen(3000) !== -2) { fail(); }
+write("std works\n");
+AILANG
+isolated /ailang-build /ailangc build --manifest-path /application/ailang.toml
+isolated /application/target/debug/files-sdk > "$work/result"
+printf 'std works\n' > "$work/expected"
+cmp "$work/result" "$work/expected"
 
 printf 'A\000\377' > "$work/input"
 : > "$work/empty"

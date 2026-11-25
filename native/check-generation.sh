@@ -1,0 +1,95 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+project=$PWD
+compiler=$(realpath "${1:-target/native/ailangc}")
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+export AILANGC="$compiler"
+export AILANGBUILD="$work/ailang-build"
+"$compiler" tools/build/main.ail -o "$AILANGBUILD"
+mkdir -p "$work/monitor/src" "$work/rules/src"
+
+cat > "$work/monitor/ailang.toml" <<'TOML'
+[package]
+name = "monitor"
+version = "0.1.0"
+[dependencies]
+rules = { path = "../rules" }
+[generate.prefix]
+tool = "src/generator.ail"
+args = ["two words", ""]
+inputs = ["prefix.txt"]
+output = "prefix.ail"
+TOML
+cat > "$work/monitor/src/generator.ail" <<'AILANG'
+if (argument(1, 1000) !== 9 || argument(2, 2000) !== 0 || argument(3, 3000) < 1) { fail(); }
+if (memory[1003] !== 32) { fail(); }
+copyBytes(8000, "prefix.txt\0");
+if (linuxIo(42, 8000, 0, 0) < 0) { fail(); }
+inputFrom(3000);
+if (read() !== 88) { fail(); }
+write("export function prefix() { return 88; }\n");
+AILANG
+printf X > "$work/monitor/prefix.txt"
+cat > "$work/monitor/src/main.ail" <<'AILANG'
+import { prefix } from "generated/prefix.ail";
+import { checkOpen } from "rules";
+write(prefix()); write(checkOpen());
+AILANG
+cat > "$work/rules/ailang.toml" <<'TOML'
+[package]
+name = "rules"
+version = "0.1.0"
+[generate.probe]
+tool = "src/probe-compiler.ail"
+inputs = ["policy.ail"]
+output = "policy.ail"
+TOML
+cat bootstrap/lexer.ail native/packet-text.ail examples/monitor/model.ail \
+    examples/monitor/policy-compile.ail > "$work/rules/src/probe-compiler.ail"
+cp examples/monitor/policy.ail "$work/rules/policy.ail"
+cat > "$work/rules/src/lib.ail" <<'AILANG'
+import { monitorGiven } from "generated/policy.ail";
+export function checkOpen() {
+    memory[10000] = 1;
+    memory[10001] = 2;
+    if (monitorGiven(1, 10000)) { return 89; }
+    return 78;
+}
+AILANG
+
+cli() { (cd "$work/monitor/src" && "$project/native/ailang" "$@"); }
+artifact=$work/monitor/target/debug/monitor
+cli check
+[ ! -e "$artifact" ]
+cli build
+"$artifact" > "$work/actual"
+printf XN > "$work/expected"
+cmp "$work/expected" "$work/actual"
+test -n "$(find "$work/monitor/target/generated" -name policy.ail -print -quit)"
+
+sed -i 's/probe.failures >= 3/probe.failures >= 2/' "$work/rules/policy.ail"
+cli run > "$work/actual"
+printf XY > "$work/expected"
+cmp "$work/expected" "$work/actual"
+cp "$artifact" "$work/previous"
+find "$work/monitor/target/generated" -maxdepth 1 -type d | sort > "$work/snapshots"
+
+sed -i 's/probe.failures >= 2/probe.failures >= Down/' "$work/rules/policy.ail"
+status=0
+cli build > "$work/stdout" 2> "$work/stderr" || status=$?
+[ "$status" = 2 ]
+grep -Fq "run generator 'probe' failed (exit 2)" "$work/stderr"
+cmp "$artifact" "$work/previous"
+find "$work/monitor/target/generated" -maxdepth 1 -type d | sort > "$work/after"
+cmp "$work/snapshots" "$work/after"
+
+sed -i 's/probe.failures >= Down/probe.failures >= 2/' "$work/rules/policy.ail"
+sed -i 's|generated/prefix.ail|generated/missing.ail|' "$work/monitor/src/main.ail"
+status=0
+cli build > "$work/stdout" 2> "$work/stderr" || status=$?
+[ "$status" = 2 ]
+grep -Fq "undeclared generated unit 'generated/missing.ail'" "$work/stderr"
+cmp "$artifact" "$work/previous"
+printf '%s\n' 'Manifest generators, Probe policy changes and transactional failure verified.'

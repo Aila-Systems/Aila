@@ -27,6 +27,15 @@ if grep -q INTERP "$work/headers" || grep -q NEEDED "$work/dynamic"; then
     exit 1
 fi
 
+cp -R stdlib "$work/stdlib"
+sdk_sum=$(cd "$work/stdlib" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+sdk_name=.stdlib-${sdk_sum%% *}
+if [ ! -d "$directory/$sdk_name" ]; then
+    mv -T -- "$work/stdlib" "$directory/$sdk_name" || [ -d "$directory/$sdk_name" ]
+fi
+ln -s "$sdk_name" "$work/stdlib-link"
+mv -fT -- "$work/stdlib-link" "$directory/stdlib"
+
 mv -fT -- "$candidate" "$destination"
 mv -fT -- "$work/ailang-build" "$directory/ailang-build"
 sha256sum "$destination"
