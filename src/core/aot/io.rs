@@ -40,6 +40,7 @@ pub(super) fn emit(code: &mut Machine, start: Label) {
     let path_next = code.label();
     let path_end = code.label();
     let span = code.label();
+    let network = code.label();
 
     code.bind(start);
     code.imm32_64(&[0x48, 0x81, 0xf9], MEMORY_LIMIT - 4); // cmp rcx, last frame
@@ -62,7 +63,7 @@ pub(super) fn emit(code: &mut Machine, start: Label) {
         code.bytes(&[0x48, 0x83, 0xf8, service]); // cmp rax, service
         code.branch(EQUAL, target);
     }
-    code.imm32_64(&[0x48, 0xc7, 0xc0], (-38_i32) as u32); // mov rax, -ENOSYS
+    code.jump(network);
     code.bind(done);
     code.bytes(RET);
     code.bind(invalid);
@@ -212,6 +213,8 @@ pub(super) fn emit(code: &mut Machine, start: Label) {
     code.branch(ABOVE, invalid);
     code.bytes(&[0x31, 0xc0]);
     code.bytes(RET);
+
+    super::net::emit(code, network, invalid, done);
 }
 
 // Copy an entry name from rsi. Preserve the directory descriptor in r9.
@@ -226,7 +229,7 @@ fn copy_entry(code: &mut Machine, path: Label, done: Label) {
     code.imm32(0xbe, PATH_A);
 }
 
-fn syscall(code: &mut Machine, number: u32) {
+pub(super) fn syscall(code: &mut Machine, number: u32) {
     code.imm32(0xb8, number);
     code.bytes(SYSCALL);
 }

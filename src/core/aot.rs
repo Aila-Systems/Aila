@@ -1,5 +1,6 @@
 mod elf;
 mod io;
+mod net;
 mod runtime;
 
 use super::{CALL_DEPTH, Instruction, MEMORY_WORDS, Op, Program};
