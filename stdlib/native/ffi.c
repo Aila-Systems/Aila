@@ -1,8 +1,9 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <ffi.h>
+#include <link.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -362,6 +363,140 @@ static int64_t copy_error(int64_t *core, int64_t start, int64_t capacity)
     return (int64_t)count;
 }
 
+typedef int64_t (*bytes_transform)(const uint8_t *, size_t, uint8_t *, size_t);
+
+struct bytes_adapter {
+    const char *path;
+    bytes_transform transform;
+    struct bytes_adapter *next;
+};
+
+struct bytes_request {
+    int64_t *arena;
+    int64_t cells;
+    int64_t alias;
+    int64_t frame;
+};
+
+static struct bytes_adapter *byte_adapters;
+
+static bool private_span(const struct bytes_request *request, int64_t start, int64_t count)
+{
+    return start > 0 && start <= request->cells && count >= 0 && count <= (request->cells - start) / 2;
+}
+
+static const char *adapter_path(const struct bytes_request *request, const char *table)
+{
+    const int64_t alias = request->alias;
+    if (alias <= 0 || alias >= request->cells)
+        return NULL;
+    const int64_t length = request->arena[alias];
+    if (!private_span(request, alias + 1, length))
+        return NULL;
+    while (*table != '\0') {
+        const size_t size = strlen(table);
+        const char *path = table + size + 1;
+        if ((uint64_t)length == size) {
+            int64_t index = 0;
+            while (index < length && request->arena[alias + 1 + index * 2] == 0
+                   && request->arena[alias + 2 + index * 2] == (uint8_t)table[index])
+                index++;
+            if (index == length)
+                return path;
+        }
+        table = path + strlen(path) + 1;
+    }
+    return NULL;
+}
+
+static int load_bytes_adapter(const char *path, bytes_transform *transform)
+{
+    for (struct bytes_adapter *item = byte_adapters; item != NULL; item = item->next) {
+        if (item->path == path) {
+            *transform = item->transform;
+            return 0;
+        }
+    }
+    struct bytes_adapter *item = malloc(sizeof(*item));
+    if (item == NULL)
+        return -ENOMEM;
+    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (handle == NULL) {
+        free(item);
+        return (int)loader_error(dlerror(), ENOENT);
+    }
+    dlerror();
+    void *address = dlsym(handle, "ailang_bytes_v1");
+    struct link_map *library = NULL;
+    void *definition = NULL;
+    Dl_info info;
+    if (dlerror() != NULL || address == NULL || dlinfo(handle, RTLD_DI_LINKMAP, &library) != 0
+        || dladdr1(address, &info, &definition, RTLD_DL_LINKMAP) == 0 || definition != library) {
+        dlclose(handle);
+        free(item);
+        return (int)loader_error("the adapter must export ailang_bytes_v1", ENOENT);
+    }
+    // Keep the approved library loaded so its native state persists between calls.
+    *item = (struct bytes_adapter){path, (bytes_transform)address, byte_adapters};
+    byte_adapters = item;
+    *transform = item->transform;
+    return 0;
+}
+
+static int64_t invoke_bytes(const struct bytes_request *request, const char *table)
+{
+    const int64_t frame = request->frame;
+    int64_t *arena = request->arena;
+    if (frame <= 0 || frame >= request->cells || !private_span(request, frame + 1, 4)
+        || arena[frame] != 4)
+        return -EINVAL;
+    for (int field = 0; field < 4; field++) {
+        if (arena[frame + 1 + field * 2] != 0)
+            return -EINVAL;
+    }
+    const int64_t input_start = arena[frame + 2];
+    const int64_t input_size = arena[frame + 4];
+    const int64_t output_start = arena[frame + 6];
+    const int64_t output_capacity = arena[frame + 8];
+    if (!private_span(request, input_start, input_size) || !private_span(request, output_start, output_capacity))
+        return -EINVAL;
+    const char *path = adapter_path(request, table);
+    if (path == NULL)
+        return -ENOENT;
+
+    uint8_t *input = malloc(input_size > 0 ? (size_t)input_size : 1);
+    uint8_t *output = calloc(output_capacity > 0 ? (size_t)output_capacity : 1, 1);
+    int64_t result = -ENOMEM;
+    if (input == NULL || output == NULL)
+        goto done;
+    for (int64_t index = 0; index < input_size; index++) {
+        const int64_t pair = input_start + index * 2;
+        const int64_t value = arena[pair + 1];
+        if (arena[pair] != 0 || value < 0 || value > UINT8_MAX) {
+            result = -EINVAL;
+            goto done;
+        }
+        input[index] = (uint8_t)value;
+    }
+    bytes_transform transform;
+    result = load_bytes_adapter(path, &transform);
+    if (result < 0)
+        goto done;
+    result = transform(input, (size_t)input_size, output, (size_t)output_capacity);
+    if (result > output_capacity)
+        result = -EOVERFLOW;
+    for (int64_t index = 0; index < result; index++) {
+        const int64_t pair = output_start + index * 2;
+        arena[pair] = 0;
+        arena[pair + 1] = output[index];
+    }
+
+done:
+    free(output);
+    free(input);
+    return result;
+}
+
 __attribute__((visibility("default")))
 int64_t ailang_ffi_dispatch(int64_t operation, int64_t first, int64_t second, int64_t *core)
 {
@@ -392,6 +527,8 @@ int64_t ailang_ffi_dispatch(int64_t operation, int64_t first, int64_t second, in
         if (first == 0 || atexit((void (*)(void))(uintptr_t)first) == 0)
             return 0;
         return -ENOMEM;
+    case 14: return invoke_bytes((const struct bytes_request *)(uintptr_t)second,
+                                 (const char *)(uintptr_t)first);
     default: return -ENOSYS;
     }
 }
