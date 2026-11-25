@@ -1,0 +1,201 @@
+// One owned interface and one Unix socket. The Web process sends only
+// peer and status commands. Netlink descriptors and the key stay here.
+function ctlRoutes() { return 64; }
+function ctlGeneric() { return 128; }
+function ctlName() { return 512; }
+function ctlAlias() { return 544; }
+function ctlAddress() { return 700; }
+function ctlKeyPath() { return 160000; }
+function ctlDirectory() { return 300000; }
+function ctlKey() { return 74000; }
+function ctlRows() { return 75000; }
+function ctlMessage() { return 80000; }
+
+function ctlAbort(message) {
+    if (message === 1) { writeError("usage: vpn-controller <runtime-dir> <raw-key-file> <web-uid>\n"); }
+    else if (message === 2) { writeError("cannot lock the VPN runtime directory\n"); }
+    else if (message === 3) { writeError("cannot load VPN private key with mode 0600\n"); }
+    else if (message === 4) { writeError("cannot provision the owned WireGuard interface\n"); }
+    else { writeError("cannot start the VPN control socket\n"); }
+    fail();
+}
+
+function ctlUid(address, size) {
+    if (size < 1 || size > 10) { return -22; }
+    let uid = 0;
+    let index = 0;
+    while (index < size) {
+        const digit = memory[address + index] - 48;
+        if (digit < 0 || digit > 9) { return -22; }
+        uid = uid * 10 + digit;
+        index = index + 1;
+    }
+    if (uid > 0xfffffffe) { return -22; }
+    return uid;
+}
+
+function ctlReadKey(path, buffer) {
+    const fd = fileOpen(path);
+    if (fd < 0) { return fd; }
+    const mode = fileMode(fd);
+    if (mode !== 0x8180) { fileClose(fd); return -13; } // S_IFREG | 0600
+    let count = 0;
+    let result = 0;
+    while (count < 33) {
+        result = fileRead(fd, buffer + count, 33 - count);
+        if (result <= 0) { break; }
+        count = count + result;
+    }
+    const closed = fileClose(fd);
+    if (result < 0) { return result; }
+    if (count !== 32 || !vpnKeyNonzero(buffer)) { return -22; }
+    return closed;
+}
+
+function ctlInterface(family) {
+    const nameLength = copyBytes(ctlName(), "ailang-wg\0");
+    const aliasLength = copyBytes(ctlAlias(), "AILang VPN controller v1\0");
+    let index = rtManagedWireguard(ctlRoutes(), ctlName(), nameLength, ctlAlias(), aliasLength);
+    if (index === -19) { // no such device
+        const created = rtNewWireguard(ctlRoutes(), ctlName(), nameLength, ctlAlias(), aliasLength);
+        if (created < 0) { return created; }
+        index = rtManagedWireguard(ctlRoutes(), ctlName(), nameLength, ctlAlias(), aliasLength);
+    }
+    if (index < 1) { return index; }
+    const configured = wgConfigure(ctlGeneric(), family, index, ctlKey(), 51820);
+    nlClear(ctlKey(), 33);
+    if (configured < 0) { return configured; }
+    const addressed = rtNewIpv4(ctlRoutes(), index, vpnServerIp(), 32);
+    if (addressed < 0 && addressed !== -17) { return addressed; }
+    const up = rtLinkUp(ctlRoutes(), index);
+    if (up < 0) { return up; }
+    const route = rtIpv4Route(ctlRoutes(), index, vpnSubnet(), 24, false);
+    if (route === -17) {
+        const owned = rtHasIpv4Route(ctlRoutes(), index, vpnSubnet(), 24);
+        if (owned < 0) { return owned; }
+    } else if (route < 0) { return route; }
+    return index;
+}
+
+function ctlPeerSet(message, size, family, index) {
+    if (size < 46) { return -22; } // header, 32 byte key, count, at least one prefix
+    const count = memory[message + 40];
+    if (count < 1 || count > 32 || size !== 41 + 5 * count || !vpnKeyNonzero(message + 8)) { return -22; }
+    let row = 0;
+    while (row < count) {
+        const item = message + 41 + 5 * row;
+        const network = netLoadLittle(item, 4);
+        const prefix = memory[item + 4];
+        const block = vpnAllowedBlock(network, prefix);
+        if (block < 0) { return -22; }
+        let previous = 0;
+        while (previous < row) {
+            const previousNetwork = memory[ctlRows() + previous * 2];
+            const previousSize = vpnAllowedBlock(previousNetwork, memory[ctlRows() + previous * 2 + 1]);
+            if (network < previousNetwork + previousSize && previousNetwork < network + block) { return -22; }
+            previous = previous + 1;
+        }
+        memory[ctlRows() + row * 2] = network;
+        memory[ctlRows() + row * 2 + 1] = prefix;
+        row = row + 1;
+    }
+    return wgSetPeer(ctlGeneric(), family, index, message + 8, ctlRows(), count, false);
+}
+
+function ctlStats(message, family, index) {
+    const peers = wgReadPeers(ctlGeneric(), family, index, ctlRows(), 64);
+    if (peers < 0) { return peers; }
+    netStoreLittle(message + 12, peers, 2);
+    let offset = 0;
+    while (offset < peers) {
+        const row = ctlRows() + offset * 35;
+        const item = message + 14 + offset * 56;
+        controlMoveBytes(row, item, 32);
+        netStoreLittle(item + 32, memory[row + 32], 8);
+        netStoreLittle(item + 40, memory[row + 33], 8);
+        netStoreLittle(item + 48, memory[row + 34], 8);
+        offset = offset + 1;
+    }
+    return 14 + peers * 56;
+}
+
+function ctlRespond(fd, requestSize, deadline, family, index) {
+    const message = ctlMessage();
+    const operation = memory[message + 3];
+    const requestId = netLoadLittle(message + 4, 4);
+    const nameLength = copyBytes(ctlName(), "ailang-wg\0");
+    const aliasLength = copyBytes(ctlAlias(), "AILang VPN controller v1\0");
+    if (rtManagedWireguard(ctlRoutes(), ctlName(), nameLength, ctlAlias(), aliasLength) !== index) {
+        controlReply(message, 12, operation, requestId, -19);
+        controlTransfer(fd, message, 12, deadline, false);
+        return;
+    }
+    let responseSize = 12;
+    let result = -22;
+    if (operation === 1 && requestSize === 8) {
+        result = ctlStats(message, family, index);
+        if (result >= 0) { responseSize = result; result = 0; }
+    } else if (operation === 2) {
+        result = ctlPeerSet(message, requestSize, family, index);
+    } else if (operation === 3 && requestSize === 40 && vpnKeyNonzero(message + 8)) {
+        result = wgSetPeer(ctlGeneric(), family, index, message + 8, 0, 0, true);
+    }
+    controlReply(message, responseSize, operation, requestId, result);
+    controlTransfer(fd, message, responseSize, deadline, false);
+}
+
+function ctlServe(listener, family, index, webUid) {
+    writeError("controller ready\n");
+    while (true) {
+        const now = monotonicMillis();
+        if (now < 0) { fail(); }
+        const ready = controlWait(listener, 1, now + 1000);
+        if (ready < 0 && ready !== -110) { fail(); }
+        if (ready === 0) {
+            const fd = socketAccept(listener);
+            if (fd >= 0) {
+                if (socketPeerUid(fd) === webUid) {
+                    const deadline = monotonicMillis() + 1500;
+                    const size = controlReceive(fd, ctlMessage(), 4096, deadline);
+                    if (size >= 8) { ctlRespond(fd, size, deadline, family, index); }
+                }
+                socketClose(fd);
+            }
+        }
+    }
+}
+
+function ctlMain() {
+    const dirLength = argument(1, ctlDirectory());
+    const keyLength = argument(2, ctlKeyPath());
+    const webUid = ctlUid(900, argument(3, 900));
+    if (dirLength < 1 || dirLength > 80 || keyLength < 1 || keyLength > 4095 || webUid < 0) {
+        ctlAbort(1);
+    }
+    controlMoveBytes(ctlDirectory(), 900, dirLength);
+    copyBytes(900 + dirLength, "/controller.lock\0");
+    const lock = fileAppend(900);
+    if (lock < 0 || fileLock(lock) < 0) { ctlAbort(2); }
+    if (ctlReadKey(ctlKeyPath(), ctlKey()) < 0) { ctlAbort(3); }
+    if (nlOpen(ctlRoutes(), 1024, 0) < 0 || nlOpen(ctlGeneric(), 34816, 16) < 0) { ctlAbort(4); }
+    const family = wgFamily(ctlGeneric());
+    if (family < 16) { ctlAbort(4); }
+    const index = ctlInterface(family);
+    if (index < 1) { ctlAbort(4); }
+
+    const runtime = directoryOpen(ctlDirectory());
+    if (runtime < 0) { ctlAbort(5); }
+    copyBytes(900, "control.sock\0");
+    const removed = fileRemoveIn(runtime, 900);
+    fileClose(runtime);
+    if (removed < 0 && removed !== -2) { ctlAbort(5); }
+    controlMoveBytes(ctlDirectory(), 900, dirLength);
+    copyBytes(900 + dirLength, "/control.sock\0");
+    const size = socketUnixAddress(ctlAddress(), 900);
+    const listener = unixStream();
+    if (size < 0 || listener < 0 || socketBind(listener, ctlAddress(), size) < 0
+        || socketListen(listener, 8) < 0) { ctlAbort(5); }
+    ctlServe(listener, family, index, webUid);
+}
+
+ctlMain();

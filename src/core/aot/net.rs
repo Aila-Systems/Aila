@@ -41,6 +41,8 @@ pub(super) fn emit(code: &mut Machine, start: Label, invalid: Label, done: Label
     let clock = code.label();
     let shutdown = code.label();
     let bind_device = code.label();
+    let peer_user = code.label();
+    let get_option = code.label();
 
     code.bind(start);
     for (service, target) in [
@@ -59,6 +61,7 @@ pub(super) fn emit(code: &mut Machine, start: Label, invalid: Label, done: Label
         (32, clock),
         (33, shutdown),
         (34, bind_device),
+        (35, peer_user),
     ] {
         code.bytes(&[0x48, 0x83, 0xf8, service]); // cmp rax, service
         code.branch(EQUAL, target);
@@ -195,19 +198,31 @@ pub(super) fn emit(code: &mut Machine, start: Label, invalid: Label, done: Label
     socket_call_saved(code, 45);
 
     code.bind(socket_error);
-    store_u32(code, ADDRESS_LENGTH, 4);
-    code.imm32(0xbe, 1); // SOL_SOCKET
+    code.imm32(0xbe, 4); // option length
     code.imm32(0xba, 4); // SO_ERROR
-    code.imm32_64(&[0x41, 0xba], CONTROL);
-    code.bytes(&[0x41, 0x50]);
-    code.imm32_64(&[0x41, 0xb8], ADDRESS_LENGTH);
-    syscall(code, 55);
-    code.bytes(&[0x41, 0x58]);
+    code.call(get_option);
     code.bytes(&[0x48, 0x85, 0xc0]);
     code.branch(NOT_EQUAL, done);
     code.imm32_64(&[0x8b, 0x04, 0x25], CONTROL); // mov eax, [optval]
     code.bytes(&[0x48, 0xf7, 0xd8]); // neg rax
     code.bytes(RET);
+
+    code.bind(peer_user);
+    code.imm32(0xbe, 12); // struct ucred
+    code.imm32(0xba, 17); // SO_PEERCRED
+    code.call(get_option);
+    code.bytes(&[0x48, 0x85, 0xc0]);
+    code.branch(NOT_EQUAL, done);
+    code.imm32_64(&[0x8b, 0x04, 0x25], CONTROL + 4); // mov eax, ucred.uid
+    code.bytes(RET);
+
+    code.bind(get_option);
+    code.imm32_64(&[0x89, 0x34, 0x25], ADDRESS_LENGTH); // mov [optlen], esi
+    code.imm32(0xbe, 1); // SOL_SOCKET
+    code.imm32_64(&[0x41, 0xba], CONTROL);
+    code.bytes(&[0x41, 0x50]);
+    code.imm32_64(&[0x41, 0xb8], ADDRESS_LENGTH);
+    socket_call_saved(code, 55);
 
     code.bind(local_address);
     store_u32(code, ADDRESS_LENGTH, ADDRESS_SIZE);

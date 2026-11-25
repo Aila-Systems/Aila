@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import selectors
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -138,6 +139,93 @@ def run_native_control(work, operation):
     assert result == b"control ok\n", result
 
 
+def controller_command(work, uid):
+    return [
+        "bwrap", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--cap-add", "CAP_NET_ADMIN",
+        "--clearenv", "--bind", str(work), "/", "--chdir", "/",
+        "/controller", "/runtime", "/private.bin", str(uid),
+    ]
+
+
+@contextlib.contextmanager
+def controller(work, uid):
+    with subprocess.Popen(controller_command(work, uid), stderr=subprocess.PIPE, umask=0o007) as process:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stderr, selectors.EVENT_READ)
+                assert selector.select(4), "AILang controller did not report readiness"
+                ready = process.stderr.readline()
+            assert ready == b"controller ready\n", ready
+            yield
+        finally:
+            process.terminate()
+            process.wait(4)
+
+
+def native_control_client(work, mode):
+    client = work / "client-root"
+    result = command(
+        "bwrap", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--cap-drop", "ALL",
+        "--clearenv", "--ro-bind", str(client), "/", "--ro-bind", str(work / "runtime"), "/runtime",
+        "--chdir", "/", "/controller-client", mode,
+    )
+    assert result == b"ipc ok\n", result
+
+
+def control_request(work, operation, payload=b""):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(3)
+        client.connect(str(work / "runtime" / "control.sock"))
+        request_id = 17
+        request = struct.pack("<HBBI", 8 + len(payload), 1, operation, request_id) + payload
+        client.sendall(request)
+        with client.makefile("rb") as stream:
+            size, version, reply_operation, reply_id = struct.unpack("<HBBI", stream.read(8))
+            assert (version, reply_operation, reply_id) == (1, operation, request_id)
+            assert 12 <= size <= 4096
+            response = stream.read(size - 8)
+    assert len(response) == size - 8
+    return struct.unpack_from("<i", response)[0], response[4:]
+
+
+def check_controller_ipc(work, wg):
+    (work / "runtime").mkdir(mode=0o770)
+    (work / "client-root" / "runtime").mkdir(parents=True)
+    (work / "controller-client").rename(work / "client-root" / "controller-client")
+    raw = base64.b64decode(command(wg, "genkey").strip(), validate=True)
+    key = work / "private.bin"
+    write_key(key, raw)
+    peer = base64.b64decode(key_pair(wg, work / "unused-peer.key"), validate=True)
+    unsupported = struct.pack("<IB", 0x0a530001, 32)
+    allowed = struct.pack("<IB", 0x0a530002, 32)
+
+    key.chmod(0o644)
+    insecure = subprocess.run(controller_command(work, 0), capture_output=True, timeout=3)
+    assert insecure.returncode == 2 and b"mode 0600" in insecure.stderr, insecure.stderr
+    key.chmod(0o600)
+
+    with controller(work, 1234):
+        native_control_client(work, "denied")
+    with controller(work, 0):
+        native_control_client(work, "no-capability")
+        assert control_request(work, 2, peer + bytes([1]) + unsupported) == (-22, b"")
+        assert control_request(work, 2, peer + bytes([1]) + allowed) == (0, b"")
+        status, peers = control_request(work, 1)
+        assert status == 0 and peers == struct.pack("<H", 1) + peer + bytes(24)
+        duplicate = subprocess.run(controller_command(work, 0), capture_output=True, timeout=3)
+        assert duplicate.returncode == 2 and b"cannot lock" in duplicate.stderr, duplicate.stderr
+
+    with controller(work, 0):
+        status, peers = control_request(work, 1)
+        assert status == 0 and peers == struct.pack("<H", 1) + peer + bytes(24)
+        assert control_request(work, 3, peer) == (0, b"")
+        assert control_request(work, 1) == (0, bytes(2))
+        command("ip", "link", "set", "ailang-wg", "alias", "foreign")
+        assert control_request(work, 2, peer + bytes([1]) + allowed) == (-19, b"")
+    assert not command(wg, "show", "ailang-wg", "peers").strip()
+    print("Native Unix controller, private key mode, restart and capability isolation verified.")
+
+
 def check_wireguard(work, wg, native_control):
     (work / "config").write_text("ready\n")
     server_key = str(work / "server.key")
@@ -207,6 +295,8 @@ if __name__ == "__main__":
             check_loopback(Path(directory))
         elif mode in ("wireguard", "native-control"):
             check_wireguard(Path(directory), wireguard, native_control=mode == "native-control")
+        elif mode == "controller-ipc":
+            check_controller_ipc(Path(directory), wireguard)
         else:
             raise ValueError(mode)
     except subprocess.CalledProcessError as error:
