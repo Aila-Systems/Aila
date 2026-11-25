@@ -253,6 +253,17 @@ fn ailang_backend_matches_rust_and_checks_input_records() {
         assert_success(run(&backend, &bytecode), &fs::read(expected).unwrap());
     }
 
+    let mut large = b"AILCORE\x01".to_vec();
+    for value in 0..18_000_u32 {
+        for field in [2, 1, value, 0] {
+            large.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    large.extend_from_slice(&[0; 16]); // halt
+    let bytecode = work.write("large.alc", large);
+    let expected = work.compile(&bytecode, Some("--bytecode"), "large");
+    assert_success(run(&backend, &bytecode), &fs::read(expected).unwrap());
+
     let mut record = b"AILCORE\x01".to_vec();
     for field in [11_u32, 1, 0, 0] {
         record.extend_from_slice(&field.to_le_bytes());

@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 
 const MAGIC: &[u8; 8] = b"AILCORE\x01";
 const REGISTERS: usize = 64;
-const MAX_CODE: usize = 16_384;
+const MAX_CODE: usize = 32_768;
 const RECORD_SIZE: usize = 16;
 const MEMORY_WORDS: usize = 1_048_576;
 const CALL_DEPTH: usize = 65_536;
