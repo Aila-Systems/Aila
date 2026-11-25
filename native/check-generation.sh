@@ -23,12 +23,18 @@ inputs = ["prefix.txt"]
 output = "prefix.ail"
 TOML
 cat > "$work/monitor/src/generator.ail" <<'AILANG'
+import { fileAppend, fileClose } from "std/fs";
+import { fileWriteAll } from "std/io";
+
 if (argument(1, 1000) !== 9 || argument(2, 2000) !== 0 || argument(3, 3000) < 1) { fail(); }
 if (memory[1003] !== 32) { fail(); }
 copyBytes(8000, "prefix.txt\0");
 if (linuxIo(42, 8000, 0, 0) < 0) { fail(); }
 inputFrom(3000);
 if (read() !== 88) { fail(); }
+copyBytes(8000, "prefix-runs\0");
+const count = fileAppend(8000);
+if (count < 0 || fileWriteAll(count, 8100, copyBytes(8100, "x")) < 0 || fileClose(count) < 0) { fail(); }
 write("export function prefix() { return 88; }\n");
 AILANG
 printf X > "$work/monitor/prefix.txt"
@@ -65,11 +71,34 @@ cli() { (cd "$work/monitor/src" && "$project/native/ailang" "$@"); }
 artifact=$work/monitor/target/debug/monitor
 cli check
 [ ! -e "$artifact" ]
-cli build
+[ "$(cat "$work/monitor/prefix-runs")" = x ]
+printf XX > "$work/monitor/prefix.txt"
+cli build 2> "$work/concurrent-a" &
+first=$!
+cli build 2> "$work/concurrent-b" &
+second=$!
+wait "$first"
+wait "$second"
+cat "$work/concurrent-a" "$work/concurrent-b" > "$work/concurrent"
+[ "$(grep -Fxc "rebuild: $work/monitor/prefix.txt" "$work/concurrent")" = 1 ]
+[ "$(grep -Fxc "rebuild: $artifact" "$work/concurrent")" = 1 ]
+[ "$(cat "$work/monitor/prefix-runs")" = xx ]
 "$artifact" > "$work/actual"
 printf XN > "$work/expected"
 cmp "$work/expected" "$work/actual"
 test -n "$(find "$work/monitor/target/generated" -name policy.ail -print -quit)"
+
+cached_inode=$(stat -c %i "$artifact")
+cli build 2> "$work/cache.err"
+[ ! -s "$work/cache.err" ]
+[ "$(stat -c %i "$artifact")" = "$cached_inode" ]
+[ "$(cat "$work/monitor/prefix-runs")" = xx ]
+cached_generator=$(find "$work/monitor/target/.ailang-cache/debug" -name prefix.ail -type f)
+printf 'incomplete' > "$cached_generator"
+cli build 2> "$work/cache.err"
+grep -Fxq "rebuild: $cached_generator" "$work/cache.err"
+[ "$(cat "$work/monitor/prefix-runs")" = xxx ]
+[ "$(stat -c %i "$artifact")" = "$cached_inode" ]
 
 sed -i 's/probe.failures >= 3/probe.failures >= 2/' "$work/rules/policy.ail"
 cli run > "$work/actual"
@@ -94,4 +123,4 @@ cli build > "$work/stdout" 2> "$work/stderr" || status=$?
 [ "$status" = 2 ]
 grep -Fq "undeclared generated unit 'generated/missing.ail'" "$work/stderr"
 cmp "$artifact" "$work/previous"
-printf '%s\n' 'Manifest generators, Probe policy changes and transactional failure verified.'
+printf '%s\n' 'Manifest generators, concurrent cache reuse, cache repair and transactional failure verified.'

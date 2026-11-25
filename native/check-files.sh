@@ -27,6 +27,11 @@ isolated /ailang-build /ailangc build --manifest-path /application/ailang.toml
 isolated /application/target/debug/files-sdk > "$work/result"
 printf 'std works\n' > "$work/expected"
 cmp "$work/result" "$work/expected"
+printf '%s\n' '// SDK implementation changed' >> "$work/stdlib/src/fs.ail"
+isolated /ailang-build /ailangc build --manifest-path /application/ailang.toml 2> "$work/rebuild"
+grep -Fxq 'rebuild: /stdlib/src/fs.ail' "$work/rebuild"
+isolated /application/target/debug/files-sdk > "$work/result"
+cmp "$work/result" "$work/expected"
 
 printf 'A\000\377' > "$work/input"
 : > "$work/empty"

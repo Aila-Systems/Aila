@@ -39,10 +39,37 @@ write("arguments ok\n");
 AILANG
 cli "$work/sample/src" check
 [ ! -e "$work/sample/target" ]
+ln -s "$compiler" "$work/cache-compiler"
+(cd "$work/sample/src" && PATH="$work:$PATH" cache-compiler --dependencies --package) > "$work/dependencies"
+tr '\000' '\n' < "$work/dependencies" > "$work/dependency-paths"
+grep -Fxq "$compiler" "$work/dependency-paths"
+grep -Fxq "$work/sample/src/main.ail" "$work/dependency-paths"
+grep -Fxq "$work/util/src/lib.ail" "$work/dependency-paths"
 cli "$work" build --manifest-path "$work/sample/ailang.toml"
 debug=$work/sample/target/debug/sample
 release=$work/sample/target/release/sample
 cp "$debug" "$work/old"
+cached_inode=$(stat -c %i "$debug")
+cli "$work/sample/src" build 2> "$work/cache.err"
+[ ! -s "$work/cache.err" ]
+[ "$(stat -c %i "$debug")" = "$cached_inode" ]
+
+printf '%s\n' '// dependency body changed' >> "$work/util/src/lib.ail"
+cli "$work/sample" build 2> "$work/cache.err"
+grep -Fxq "rebuild: $work/util/src/lib.ail" "$work/cache.err"
+[ "$(stat -c %i "$debug")" != "$cached_inode" ]
+sed -i '$d' "$work/util/src/lib.ail"
+cli "$work/sample" build 2> "$work/cache.err"
+grep -Fxq "rebuild: $work/util/src/lib.ail" "$work/cache.err"
+
+printf '\n# build parameters\n' >> "$work/sample/ailang.toml"
+cli "$work/sample" build 2> "$work/cache.err"
+grep -Fxq "rebuild: $work/sample/ailang.toml" "$work/cache.err"
+printf 'incomplete' > "$debug"
+cli "$work/sample" build 2> "$work/cache.err"
+grep -Fxq "rebuild: $debug" "$work/cache.err"
+cmp "$debug" "$work/old"
+
 cli "$work/sample/src" run -- 'hello world' '' > "$work/actual"
 printf 'arguments ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
