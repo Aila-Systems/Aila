@@ -2,10 +2,17 @@
 set -eu
 cd "$(dirname "$0")/.."
 out=${1:-target/native-bootstrap}
+seed=${2:-bootstrap/seed/ailangc-linux-x86_64}
+if [ "$seed" = bootstrap/seed/ailangc-linux-x86_64 ]; then
+    sha256sum --check bootstrap/seed/SHA256SUMS
+fi
+if [ ! -x "$seed" ]; then
+    printf 'Bootstrap compiler is not executable: %s\n' "$seed" >&2
+    exit 1
+fi
 mkdir -p "$out/stage0" "$out/stage1" "$out/stage2" "$out/stage3"
 
-cargo build --locked --bin ailangc
-cp target/debug/ailangc "$out/stage0/ailangc"
+cp "$seed" "$out/stage0/ailangc"
 cat bootstrap/lexer.ail bootstrap/frontend.ail bootstrap/aot.ail bootstrap/ailangc.ail > "$out/compiler.ail"
 "$out/stage0/ailangc" "$out/compiler.ail" -o "$out/stage1/ailangc"
 "$out/stage1/ailangc" < "$out/compiler.ail" > "$out/stage2/ailangc"
@@ -13,9 +20,5 @@ chmod +x "$out/stage2/ailangc"
 "$out/stage2/ailangc" < "$out/compiler.ail" > "$out/stage3/ailangc"
 chmod +x "$out/stage3/ailangc"
 cmp "$out/stage2/ailangc" "$out/stage3/ailangc"
-{
-    rustc --version
-    cargo --version
-    sha256sum Cargo.lock "$out/compiler.ail" "$out"/stage*/ailangc
-} > "$out/provenance.txt"
+sha256sum "$out/compiler.ail" "$out"/stage[0-3]/ailangc > "$out/provenance.txt"
 cat "$out/provenance.txt"

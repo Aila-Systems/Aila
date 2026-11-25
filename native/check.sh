@@ -3,12 +3,24 @@ set -eu
 cd "$(dirname "$0")/.."
 seed=${AILANGC:-target/native/ailangc}
 sh bootstrap/verify-native.sh "$seed"
+sh native/check-core.sh "$seed"
 sh native/check-files.sh "$seed"
 sh native/check-sockets.sh "$seed"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 run_native() { AILANGC="$seed" sh native/ailang "$@"; }
+
+sh bootstrap/install-native.sh "$work/ailangc" > "$work/install.log"
+cmp "$seed" "$work/ailangc"
+status=0
+sh bootstrap/install-native.sh "$work/ailangc" "$work/missing-seed" > "$work/install.out" 2> "$work/install.err" || status=$?
+[ "$status" = 1 ]
+cmp "$seed" "$work/ailangc"
+
+cat bootstrap/lexer.ail tests/native/lexer.ail > "$work/lexer.ail"
+printf '%s\n' ' /* ё */' 'let item = 0xAf; // a comment' 'write("ё\n");' > "$work/lexer.input"
+run_native run "$work/lexer.ail" --input "$work/lexer.input"
 
 cat > "$work/language.ail" <<'AILANG'
 function fib(n) {
@@ -38,6 +50,36 @@ run_native compile "$work/invalid.ail" "$work/should-not-exist" > "$work/invalid
 [ ! -e "$work/should-not-exist" ]
 [ ! -s "$work/invalid.out" ]
 grep -Fxq "2:1: cannot assign to const 'value'" "$work/invalid.err"
+
+check_script_diagnostic() {
+    message=$1
+    cat > "$work/invalid.ail"
+    status=0
+    run_native compile "$work/invalid.ail" "$work/ailangc" > "$work/invalid.out" 2> "$work/invalid.err" || status=$?
+    [ "$status" = 2 ]
+    [ ! -s "$work/invalid.out" ]
+    grep -Fxq "$message" "$work/invalid.err"
+    cmp "$seed" "$work/ailangc"
+}
+
+check_script_diagnostic "1:7: unknown function 'absent'" <<'AILANG'
+write(absent());
+AILANG
+check_script_diagnostic "2:1: duplicate variable 'x'" <<'AILANG'
+let x = 1;
+let x = 2;
+AILANG
+check_script_diagnostic "2:1: wrong number of arguments 'f'" <<'AILANG'
+function f(a) {}
+f();
+AILANG
+check_script_diagnostic '1:1: break or continue outside a loop' <<'AILANG'
+continue;
+AILANG
+check_script_diagnostic '1:9: invalid token' <<'AILANG'
+let x = 0x;
+AILANG
+printf 'while (true) {' | check_script_diagnostic '1:15: unexpected punctuation or end of input'
 
 printf 'write("discard");\nwrite(memory[-1]);\n' > "$work/failure.ail"
 status=0

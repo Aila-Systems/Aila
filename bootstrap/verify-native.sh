@@ -2,7 +2,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 seed=${1:-target/native/ailangc}
-if [ "$#" -eq 0 ] && [ ! -x "$seed" ]; then seed=target/native-bootstrap/stage3/ailangc; fi
+installed=1
+if [ "$#" -eq 0 ] && [ ! -x "$seed" ]; then
+    sha256sum --check bootstrap/seed/SHA256SUMS
+    seed=bootstrap/seed/ailangc-linux-x86_64
+    installed=0
+fi
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 
@@ -24,10 +29,12 @@ check_image() {
     fi
 }
 
-isolated /seed /compiler.ail -o /stage2
+check_image "$root/seed"
+isolated /seed /compiler.ail -o /stage1
+isolated /stage1 /compiler.ail -o /stage2
 isolated /stage2 /compiler.ail -o /stage3
 cmp "$root/stage2" "$root/stage3"
-cmp "$root/stage3" "$root/seed"
+if [ "$installed" = 1 ]; then cmp "$root/stage3" "$root/seed"; fi
 
 for example in hello echo; do
     isolated /stage3 "/$example.ail" -o "/$example"
