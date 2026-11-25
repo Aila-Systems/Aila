@@ -1,12 +1,29 @@
 id OfferId;
 id PersonId;
 id EventId;
+id RevisionId;
 
 enum Answer { Yes, No, Maybe }
 enum Delivery { Recorded, Duplicate, Forbidden, Closed, ConflictingEvent }
+enum Subject { Salad, Rice, Chicken, PopInvite }
+enum Cause { Opening, Beer, Hunger, PopLink }
+enum Affinity { Withdrawn, Possible, Likes, Dislikes }
+enum EstimateValue { Missing, Yes, No, Maybe }
+enum EvaluationError { None, InvalidBeer }
 
-record Offer { participant: PersonId, closed: i64 }
-record Estimate { answer: Answer }
+record Offer { participant: PersonId, subject: Subject, closed: i64 }
+record Estimate { value: EstimateValue }
+record EvaluationKey { offer: OfferId, person: PersonId }
+record Evaluation { value: EstimateValue, error: EvaluationError }
+record ForecastAttempt {
+    offer: OfferId, person: PersonId, cause: Cause,
+    previous: EstimateValue, current: EstimateValue, error: EvaluationError
+}
+record BeerFact { milliliters: i64 }
+record HungerFact { hungry: i64 }
+record PopRelation { affinity: Affinity }
+record Observation { next: OfferId, active: i64, evaluations: i64 }
+record ObservationHead { first: OfferId }
 record ReplyInput { offer: OfferId, event: EventId, answer: Answer }
 record Reply { offer: OfferId, author: PersonId, event: EventId, answer: Answer }
 record KeepPlate { offer: OfferId, event: EventId }
@@ -16,18 +33,131 @@ state Estimates[OfferId]: Estimate;
 state Replies[OfferId]: Reply;
 state ReplyHistory[EventId]: Reply;
 state KeepPlateIntents[EventId]: KeepPlate;
+state Beer[PersonId]: BeerFact;
+state Hunger[PersonId]: HungerFact;
+state PopLinks[PersonId]: PopRelation;
+state Observations[OfferId]: Observation;
+state ObservationHeads[PersonId]: ObservationHead;
+state ForecastAttempts[RevisionId]: ForecastAttempt;
+state EstimateChanges[RevisionId]: ForecastAttempt;
 
-transition forecast(offer: OfferId)
-    reads Offers[offer], Estimates[offer]
-    inserts Estimates[offer]
-    writes Estimates[offer].answer
-{
-    if (Offers[offer].closed) { return; }
-    if (Estimates.has(offer)) {
-        change Estimates[offer] as estimate { estimate.answer = Answer.Maybe; }
-    } else {
-        Estimates.insert(offer, Estimate { answer: Answer.Maybe });
+function dependsOn(subject: Subject, cause: Cause) {
+    match cause {
+        Cause.Opening { return true; }
+        Cause.Beer { return subject === Subject.Salad || subject === Subject.Rice; }
+        Cause.Hunger { return subject === Subject.Rice; }
+        Cause.PopLink { return subject === Subject.PopInvite; }
     }
+}
+
+function evaluate(input: EvaluationKey, subject: Subject) -> Evaluation
+    reads Beer[input.person], Hunger[input.person], PopLinks[input.person]
+{
+    let value = EstimateValue.Missing;
+    let threshold = false;
+    if (dependsOn(subject, Cause.Beer) && Beer.has(input.person)) {
+        const volume = Beer[input.person].milliliters;
+        if (volume < 0) { return Evaluation { value: value, error: EvaluationError.InvalidBeer }; }
+        threshold = volume >= 2000;
+    }
+    if (dependsOn(subject, Cause.Hunger) && Hunger.has(input.person) && Hunger[input.person].hungry) {
+        value = EstimateValue.Maybe;
+    }
+    if (threshold) { value = EstimateValue.Maybe; }
+    if (subject === Subject.Chicken) { value = EstimateValue.No; }
+    if (dependsOn(subject, Cause.PopLink) && PopLinks.has(input.person)) {
+        match PopLinks[input.person].affinity {
+            Affinity.Withdrawn { value = EstimateValue.Missing; }
+            Affinity.Possible { value = EstimateValue.Maybe; }
+            Affinity.Likes { value = EstimateValue.Yes; }
+            Affinity.Dislikes { value = EstimateValue.No; }
+        }
+    }
+    return Evaluation { value: value, error: EvaluationError.None };
+}
+
+function updateEstimate(input: EvaluationKey, cause: Cause) -> ForecastAttempt
+    reads Offers[input.offer], Estimates[input.offer], Beer[input.person], Hunger[input.person], PopLinks[input.person]
+    inserts Estimates[input.offer]
+    writes Estimates[input.offer].value
+{
+    const offer = Offers[input.offer];
+    if (offer.participant !== input.person || offer.closed) { fail(); }
+    const exists = Estimates.has(input.offer);
+    let previous = EstimateValue.Missing;
+    if (exists) { previous = Estimates[input.offer].value; }
+    const evaluation = evaluate(input, offer.subject);
+    let current = previous;
+    if (evaluation.error === EvaluationError.None && evaluation.value !== previous) {
+        current = evaluation.value;
+        if (exists) { change Estimates[input.offer] as estimate { estimate.value = current; } }
+        else { Estimates.insert(input.offer, Estimate { value: current }); }
+    }
+    return ForecastAttempt { offer: input.offer, person: input.person, cause: cause, previous: previous,
+        current: current, error: evaluation.error };
+}
+
+transition forecast(input: EvaluationKey) -> ForecastAttempt
+    reads Offers[input.offer], Estimates[input.offer], Beer[input.person], Hunger[input.person], PopLinks[input.person]
+    inserts Estimates[input.offer]
+    writes Estimates[input.offer].value
+{
+    return updateEstimate(input, Cause.Opening);
+}
+
+transition recompute(input: EvaluationKey, cause: Cause, revision: RevisionId)
+    reads Offers[input.offer], Observations[input.offer], Estimates[input.offer], ObservationHeads[input.person],
+        Beer[input.person], Hunger[input.person], PopLinks[input.person]
+    inserts Observations[input.offer], ObservationHeads[input.person], Estimates[input.offer],
+        ForecastAttempts[revision], EstimateChanges[revision]
+    writes Estimates[input.offer].value, Observations[input.offer].evaluations, ObservationHeads[input.person].first
+{
+    const offer = Offers[input.offer];
+    if (offer.participant !== input.person || input.offer === OfferId(0)) { fail(); }
+    if (offer.closed) { return; }
+    if (Observations.has(input.offer)) {
+        if (cause === Cause.Opening || !Observations[input.offer].active) { return; }
+    } else {
+        if (cause !== Cause.Opening) { return; }
+        let head = OfferId(0);
+        const exists = ObservationHeads.has(input.person);
+        if (exists) { head = ObservationHeads[input.person].first; }
+        Observations.insert(input.offer, Observation { next: head, active: true, evaluations: 0 });
+        if (exists) { change ObservationHeads[input.person] as index { index.first = input.offer; } }
+        else { ObservationHeads.insert(input.person, ObservationHead { first: input.offer }); }
+    }
+    const attempt = updateEstimate(input, cause);
+    ForecastAttempts.insert(revision, attempt);
+    change Observations[input.offer] as current { current.evaluations = current.evaluations + 1; }
+    if (attempt.current !== attempt.previous) { EstimateChanges.insert(revision, attempt); }
+    return true;
+}
+
+transition changeBeer(person: PersonId, milliliters: i64)
+    reads Beer[person]
+    inserts Beer[person]
+    writes Beer[person].milliliters
+{
+    if (Beer.has(person)) { change Beer[person] as fact { fact.milliliters = milliliters; } }
+    else { Beer.insert(person, BeerFact { milliliters: milliliters }); }
+}
+
+transition changeHunger(person: PersonId, hungry: i64)
+    reads Hunger[person]
+    inserts Hunger[person]
+    writes Hunger[person].hungry
+{
+    if (Hunger.has(person)) { change Hunger[person] as fact { fact.hungry = hungry; } }
+    else { Hunger.insert(person, HungerFact { hungry: hungry }); }
+}
+
+transition changePopLink(person: PersonId, affinity: Affinity)
+    reads PopLinks[person]
+    inserts PopLinks[person]
+    writes PopLinks[person].affinity
+{
+    if (PopLinks.has(person)) { change PopLinks[person] as relation { relation.affinity = affinity; } }
+    else { PopLinks.insert(person, PopRelation { affinity: affinity }); }
 }
 
 transition receiveReply(input: ReplyInput, author: PersonId) -> Delivery
@@ -67,10 +197,52 @@ property journal_preserves_actor on receiveReply(input, author)
         && after.ReplyHistory[input.event].answer === input.answer;
 
 transition closeOffer(offer: OfferId)
-    reads Offers[offer]
-    writes Offers[offer].closed
+    reads Offers[offer], Observations[offer]
+    writes Offers[offer].closed, Observations[offer].active
 {
     change Offers[offer] as current { current.closed = true; }
+    if (Observations.has(offer)) { change Observations[offer] as observation { observation.active = false; } }
+}
+
+function evaluateOffer(offer: OfferId) -> ForecastAttempt {
+    return forecast(EvaluationKey { offer: offer, person: Offers[offer].participant });
+}
+
+function observe(offer: OfferId, serial: i64) {
+    const input = EvaluationKey { offer: offer, person: Offers[offer].participant };
+    return serial + recompute(input, Cause.Opening, RevisionId(serial));
+}
+
+function refresh(person: PersonId, cause: Cause, serial: i64) {
+    if (!ObservationHeads.has(person)) { return serial; }
+    let offer = ObservationHeads[person].first;
+    let next = serial;
+    while (offer !== OfferId(0)) {
+        const observation = Observations[offer];
+        if (observation.active && dependsOn(Offers[offer].subject, cause)) {
+            next = next + recompute(EvaluationKey { offer: offer, person: person }, cause, RevisionId(next));
+        }
+        offer = observation.next;
+    }
+    return next;
+}
+
+function publishBeer(person: PersonId, milliliters: i64, serial: i64) {
+    if (Beer.has(person) && Beer[person].milliliters === milliliters) { return serial; }
+    changeBeer(person, milliliters);
+    return refresh(person, Cause.Beer, serial);
+}
+
+function publishHunger(person: PersonId, hungry: i64, serial: i64) {
+    if (Hunger.has(person) && Hunger[person].hungry === hungry) { return serial; }
+    changeHunger(person, hungry);
+    return refresh(person, Cause.Hunger, serial);
+}
+
+function publishPopLink(person: PersonId, affinity: Affinity, serial: i64) {
+    if (PopLinks.has(person) && PopLinks[person].affinity === affinity) { return serial; }
+    changePopLink(person, affinity);
+    return refresh(person, Cause.PopLink, serial);
 }
 
 function sasha() -> PersonId { return PersonId(1); }
@@ -88,11 +260,12 @@ function event(offer: OfferId, number: i64, answer: Answer) -> ReplyInput {
 export function runDemo() {
     const first = OfferId(17);
     const second = OfferId(18);
-    Offers.seed(first, Offer { participant: sasha(), closed: false });
-    Offers.seed(second, Offer { participant: sasha(), closed: false });
+    Offers.seed(first, Offer { participant: sasha(), subject: Subject.Salad, closed: false });
+    Offers.seed(second, Offer { participant: sasha(), subject: Subject.Rice, closed: false });
 
-    forecast(first);
-    if (Estimates[first].answer !== Answer.Maybe || Replies.has(first)) { fail(); }
+    changeBeer(sasha(), 2000);
+    evaluateOffer(first);
+    if (Estimates[first].value !== EstimateValue.Maybe || Replies.has(first)) { fail(); }
     write("Прогноз: возможно. Ответа пока нет.\n");
 
     const original = event(first, 42, Answer.Maybe);
@@ -118,6 +291,86 @@ export function runDemo() {
     closeOffer(first);
     if (fromSasha(event(first, 46, Answer.Yes)) !== Delivery.Closed || ReplyHistory.has(EventId(46))
         || Replies[first].answer !== Answer.Maybe || Replies.has(second)
-        || Offers[second].closed || Estimates[first].answer !== Answer.Maybe) { fail(); }
+        || Offers[second].closed || Estimates[first].value !== EstimateValue.Maybe) { fail(); }
     write("Предложение закрыто. Последний ответ: возможно. Поздний ответ отклонён.\n");
+    runReactiveDemo();
+}
+
+function seedOffer(offer: OfferId, person: PersonId, subject: Subject) {
+    Offers.seed(offer, Offer { participant: person, subject: subject, closed: false });
+}
+
+function runReactiveDemo() {
+    const salad = OfferId(21);
+    const rice = OfferId(22);
+    const chicken = OfferId(23);
+    const invite = OfferId(24);
+    const other = OfferId(25);
+    const query = OfferId(26);
+    seedOffer(salad, sasha(), Subject.Salad);
+    seedOffer(rice, sasha(), Subject.Rice);
+    seedOffer(chicken, sasha(), Subject.Chicken);
+    seedOffer(invite, lina(), Subject.PopInvite);
+    seedOffer(other, lina(), Subject.Salad);
+    seedOffer(query, sasha(), Subject.Salad);
+    if (fromSasha(event(salad, 70, Answer.No)) !== Delivery.Recorded) { fail(); }
+    const personalReply = Replies[salad];
+
+    let next = publishBeer(sasha(), 1999, 1);
+    next = publishHunger(sasha(), true, next);
+    next = observe(salad, next);
+    next = observe(rice, next);
+    next = observe(chicken, next);
+    next = observe(invite, next);
+    next = observe(other, next);
+    if (observe(salad, next) !== next || evaluateOffer(query).current !== EstimateValue.Missing
+        || Observations.has(query) || Estimates.has(salad) || Estimates.has(invite)
+        || Estimates[rice].value !== EstimateValue.Maybe || Estimates[chicken].value !== EstimateValue.No) { fail(); }
+
+    const riceVersion = Estimates.version(rice);
+    const beerRevision = next;
+    next = publishBeer(sasha(), 2000, next);
+    const unchanged = ForecastAttempts[RevisionId(beerRevision)];
+    const changed = EstimateChanges[RevisionId(beerRevision + 1)];
+    if (next !== beerRevision + 2 || unchanged.offer !== rice || unchanged.person !== sasha()
+        || unchanged.cause !== Cause.Beer
+        || unchanged.previous !== EstimateValue.Maybe || unchanged.current !== EstimateValue.Maybe
+        || EstimateChanges.has(RevisionId(beerRevision)) || Estimates.version(rice) !== riceVersion
+        || changed.offer !== salad || changed.previous !== EstimateValue.Missing || changed.current !== EstimateValue.Maybe
+        || Replies[salad] !== personalReply
+        || Observations[chicken].evaluations !== 1 || Observations[other].evaluations !== 1 || Estimates.has(query)) { fail(); }
+    if (publishBeer(sasha(), 2000, next) !== next) { fail(); }
+    write("Порог 2000 мл изменил прогноз салата. Прогноз риса сохранился, грудка не пересчитывалась.\n");
+
+    const linkRevision = next;
+    next = publishPopLink(lina(), Affinity.Possible, next);
+    if (next !== linkRevision + 1 || Estimates[invite].value !== EstimateValue.Maybe || Replies.has(invite)
+        || EstimateChanges[RevisionId(linkRevision)].offer !== invite || Observations[other].evaluations !== 1) { fail(); }
+    next = publishPopLink(lina(), Affinity.Likes, next);
+    if (Estimates[invite].value !== EstimateValue.Yes) { fail(); }
+    const withdrawn = next;
+    next = publishPopLink(lina(), Affinity.Withdrawn, next);
+    if (EstimateChanges[RevisionId(withdrawn)].current !== EstimateValue.Missing
+        || Estimates[invite].value !== EstimateValue.Missing || Replies.has(invite)) { fail(); }
+    write("Связь Лины с поп-музыкой появилась, изменилась и была отозвана. Личного ответа по-прежнему нет.\n");
+
+    const newFact = next;
+    next = publishBeer(lina(), 2000, next);
+    if (next !== newFact + 1 || EstimateChanges[RevisionId(newFact)].offer !== other
+        || Estimates[other].value !== EstimateValue.Maybe || Observations[invite].evaluations !== 4) { fail(); }
+
+    const errorRevision = next;
+    next = publishBeer(sasha(), -1, next);
+    if (ForecastAttempts[RevisionId(errorRevision)].error !== EvaluationError.InvalidBeer
+        || ForecastAttempts[RevisionId(errorRevision + 1)].error !== EvaluationError.InvalidBeer
+        || EstimateChanges.has(RevisionId(errorRevision)) || EstimateChanges.has(RevisionId(errorRevision + 1))
+        || Estimates[salad].value !== EstimateValue.Maybe) { fail(); }
+    closeOffer(salad);
+    const lastSaladEvaluation = Observations[salad].evaluations;
+    next = publishBeer(sasha(), 1999, next);
+    next = publishHunger(sasha(), false, next);
+    if (observe(salad, next) !== next || Observations[salad].active || Observations[salad].evaluations !== lastSaladEvaluation
+        || Estimates[salad].value !== EstimateValue.Maybe || Estimates[rice].value !== EstimateValue.Missing
+        || Replies[salad] !== personalReply || Replies.has(rice) || Replies.has(chicken)) { fail(); }
+    write("Ошибка вычисления сохранена отдельно. Закрытое предложение больше не пересчитывается.\n");
 }
