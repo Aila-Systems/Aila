@@ -364,7 +364,11 @@ function memoryOperation(op, a, b) {
 function coreInstruction(op, a, b, c) {
     if (op === 0) { jump(haltLabel()); }
     else if (op === 1) { jump(failLabel()); }
-    else if (op === 2) { movImmediate(0, b); storeRegister(a); }
+    else if (op === 2) {
+        if (memory[42] && b === 0) { emitBytes(0xc031, 2); } // xor eax, eax in release mode
+        else { movImmediate(0, b); }
+        storeRegister(a);
+    }
     else if (op === 3) { loadRegister(0, b); storeRegister(a); }
     else if (op >= 4 && op <= 10) { binary(op, a, b, c); }
     else if (op === 11) { jump(instructionLabel(a)); }
@@ -710,6 +714,8 @@ function fileIoRuntime() {
     const readRetry = label();
     const readResult = label();
     const readCopy = label();
+    const readDirectory = label();
+    const readDirectoryRetry = label();
     const writeBlock = label();
     const writeCopy = label();
     const writeReady = label();
@@ -726,6 +732,14 @@ function fileIoRuntime() {
     const readLink = label();
     const currentDirectory = label();
     const pathMode = label();
+    const makeDirectory = label();
+    const pipe = label();
+    const startProcess = label();
+    const waitProcess = label();
+    const movePath = label();
+    const changeDirectory = label();
+    const removeDirectory = label();
+    const processId = label();
     const path = label();
     const pathNext = label();
     const pathEnd = label();
@@ -761,6 +775,16 @@ function fileIoRuntime() {
     ioDispatch(40, readLink);
     ioDispatch(41, currentDirectory);
     ioDispatch(42, pathMode);
+    ioDispatch(43, makeDirectory);
+    ioDispatch(44, pipe);
+    ioDispatch(45, readDirectory);
+    ioDispatch(46, startProcess);
+    ioDispatch(47, startProcess);
+    ioDispatch(48, movePath);
+    ioDispatch(49, waitProcess);
+    ioDispatch(50, changeDirectory);
+    ioDispatch(51, removeDirectory);
+    ioDispatch(52, processId);
     jump(network);
     bind(done);
     emitByte(0xc3);
@@ -822,6 +846,17 @@ function fileIoRuntime() {
     emitBytes(0xc9ff48, 3); // dec rcx
     branch(0x85, readCopy);
     emitByte(0xc3);
+
+    bind(readDirectory);
+    call(span);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    emitBytes(0xf18949, 3); // mov r9, rsi (Core output)
+    contextAddress(6, buffer);
+    bind(readDirectoryRetry);
+    syscall(217); // getdents64
+    retryInterrupted(readDirectoryRetry);
+    jump(readResult);
 
     bind(readLink); // path, Core output, capacity
     call(span);
@@ -929,6 +964,32 @@ function fileIoRuntime() {
     contextOperand(0x8b, 0, buffer + 24, false);
     emitByte(0xc3);
 
+    hostPathOperation(makeDirectory, 83, path, done, pathA); // mkdir
+    hostPathOperation(changeDirectory, 80, path, done, pathA); // chdir
+    hostPathOperation(removeDirectory, 84, path, done, pathA); // rmdir
+
+    bind(movePath);
+    emitBytes(0xf18949, 3); // mov r9, rsi (second Core path)
+    emitBytes(0xf88948, 3); // mov rax, rdi
+    contextAddress(7, pathA);
+    call(path);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    emitBytes(0xc8894c, 3); // mov rax, r9
+    contextAddress(7, pathB);
+    call(path);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    contextAddress(7, pathA);
+    contextAddress(6, pathB);
+    syscall(82); // rename
+    emitByte(0xc3);
+
+    bind(processId);
+    syscall(39); // getpid
+    emitByte(0xc3);
+    processIoRuntime(pipe, startProcess, waitProcess, invalid, done, buffer);
+
     bind(lock);
     movImmediate(6, 6); // LOCK_EX | LOCK_NB
     syscall(73); // flock
@@ -988,6 +1049,134 @@ function fileIoRuntime() {
     emitBytes(0xc031, 2);
     emitByte(0xc3);
     netIoRuntime(network, invalid, done);
+}
+
+function hostPathOperation(start, operation, path, done, staging) {
+    bind(start);
+    emitBytes(0xf88948, 3); // mov rax, rdi (Core path)
+    contextAddress(7, staging);
+    call(path);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    contextAddress(7, staging);
+    syscall(operation);
+    emitByte(0xc3);
+}
+
+function processIoRuntime(pipe, start, wait, invalid, done, buffer) {
+    const argv = 14 * page() + 2048;
+    const payload = 6 * page();
+    const next = label();
+    const badArgument = label();
+    const launch = label();
+    const child = label();
+    const execute = label();
+    const waitRetry = label();
+    const normal = label();
+
+    bind(pipe); // Core output consists of two descriptor cells
+    emitBytes(0xff8148, 3); emitBytes(1048574, 4);
+    branch(0x87, invalid);
+    emitBytes(0xf98949, 3); // mov r9, rdi (Core output)
+    contextAddress(7, buffer);
+    movImmediate(6, 0x80000); // O_CLOEXEC
+    syscall(293); // pipe2
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    emitBytes(0x0f8b, 2); // mov ecx, [rdi]
+    emitBytes(0xcb0c894a, 4); // mov [rbx+r9*8], rcx
+    emitBytes(0x044f8b, 3); // mov ecx, [rdi+4]
+    emitBytes(0xcb4c894a, 4); emitByte(8); // mov [rbx+r9*8+8], rcx
+    emitByte(0xc3);
+
+    // Arguments are NUL-terminated strings staged by the caller via pack.
+    // rdi = Core array of byte offsets, rsi = argc, rdx = stdout fd or -1.
+    bind(start);
+    emitBytes(0x01fe8348, 4); // cmp rsi, 1
+    branch(0x82, invalid);
+    emitBytes(0x7ffe8348, 4); // cmp rsi, 127
+    branch(0x87, invalid);
+    emitBytes(0xff8148, 3); emitBytes(1048576, 4);
+    branch(0x83, invalid);
+    emitBytes(0x50, 1); // push rax (operation)
+    emitBytes(0x37048d48, 4); // lea rax, [rdi+rsi]
+    emitBytes(0x3d48, 2); emitBytes(1048576, 4);
+    branch(0x87, badArgument);
+    emitBytes(0xfb3c8d48, 4); // lea rdi, [rbx+rdi*8]
+    contextAddress(9, payload);
+    contextAddress(10, argv);
+    contextOperand(0xc6, 0, payload + 8 * page() - 1, false); emitByte(0);
+    emitBytes(0xc931, 2); // xor ecx, ecx
+    bind(next);
+    emitBytes(0xcf048b48, 4); // mov rax, [rdi+rcx*8]
+    emitBytes(0x3d48, 2); emitBytes(8 * page() - 1, 4);
+    branch(0x83, badArgument);
+    emitBytes(0x01048d49, 4); // lea rax, [r9+rax]
+    emitBytes(0xca048949, 4); // mov [r10+rcx*8], rax
+    emitBytes(0xc1ff48, 3); // inc rcx
+    emitBytes(0xf13948, 3); // cmp rcx, rsi
+    branch(0x82, next);
+    emitBytes(0xca04c749, 4); emitBytes(0, 4); // argv[argc] = NULL
+    emitByte(0x58);
+    emitBytes(0x2ef883, 3); // cmp eax, 46 (spawn)
+    branch(0x85, execute);
+    syscall(57); // fork
+    emitBytes(0xc08548, 3);
+    branch(0x84, child);
+    emitByte(0xc3);
+
+    bind(badArgument);
+    emitByte(0x58);
+    jump(invalid);
+
+    bind(child);
+    emitBytes(0xd28548, 3); // test rdx, rdx
+    branch(0x88, launch);
+    emitBytes(0xd78948, 3); // mov rdi, rdx (redirect fd)
+    movImmediate(6, 1);
+    syscall(33); // dup2
+    emitBytes(0xc08548, 3);
+    const childError = label();
+    branch(0x88, childError);
+    bind(launch);
+    call(execute);
+    bind(childError);
+    movImmediate(7, 127);
+    syscall(60);
+    emitBytes(0x0b0f, 2);
+
+    bind(execute);
+    contextAddress(6, argv);
+    emitBytes(0x3e8b48, 3); // mov rdi, [rsi] (argv[0])
+    loadContext(2, 520); // original process stack
+    emitBytes(0x0a8b48, 3); // mov rcx, [rdx] (original argc)
+    emitBytes(0xca548d48, 4); emitByte(16); // lea rdx, [rdx+rcx*8+16] (envp)
+    syscall(59); // execve
+    emitByte(0xc3);
+
+    bind(wait);
+    emitBytes(0x01ff8348, 4); // only a specific positive pid
+    branch(0x82, invalid);
+    emitBytes(0xff8148, 3); emitBytes(0x7fffffff, 4);
+    branch(0x87, invalid);
+    contextAddress(6, buffer);
+    emitBytes(0xd231, 2); // xor edx, edx (options)
+    emitBytes(0xd23145, 3); // xor r10d, r10d (rusage)
+    bind(waitRetry);
+    syscall(61); // wait4
+    retryInterrupted(waitRetry);
+    emitBytes(0xc08548, 3);
+    branch(0x88, done);
+    emitBytes(0x068b, 2); // mov eax, [rsi] (wait status)
+    emitBytes(0xc189, 2); // mov ecx, eax
+    emitBytes(0x7fe183, 3); // and ecx, 127
+    branch(0x84, normal);
+    emitBytes(0x818d, 2); emitBytes(128, 4); // lea eax, [rcx+128]
+    emitByte(0xc3);
+    bind(normal);
+    emitBytes(0x08e8c1, 3); // shr eax, 8
+    emitByte(0x25); emitBytes(255, 4);
+    emitByte(0xc3);
 }
 
 function copyIoEntry(path, done, pathA) {

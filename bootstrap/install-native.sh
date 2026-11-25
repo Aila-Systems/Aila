@@ -16,6 +16,7 @@ else
 fi
 candidate=$work/stage3/ailangc
 "$candidate" examples/script/hello.ail -o "$work/hello"
+"$candidate" tools/build/main.ail -o "$work/ailang-build"
 "$work/hello" > "$work/hello.actual"
 printf 'Привет, AILang!\n' > "$work/hello.expected"
 cmp "$work/hello.expected" "$work/hello.actual"
@@ -27,4 +28,5 @@ if grep -q INTERP "$work/headers" || grep -q NEEDED "$work/dynamic"; then
 fi
 
 mv -fT -- "$candidate" "$destination"
+mv -fT -- "$work/ailang-build" "$directory/ailang-build"
 sha256sum "$destination"
