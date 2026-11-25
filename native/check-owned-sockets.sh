@@ -15,10 +15,10 @@ version = "0.1.0"
 mode = "safe"
 TOML
 cat > "$work/package/src/main.ail" <<'AILANG'
-import { bufferLength, freeze } from "std/bytes";
+import { appendBytes, bufferByteAt, bufferLength, clearBuffer, freeze } from "std/bytes";
 import { tcp4, udp4, unixStream, parseIpv4, bindIpv4, bindUnix, listen, accept, connectIpv4,
     connectUnix, finishConnect, localPort, waitSocket, shutdownWrite, sendBytes, sendToIpv4,
-    receiveInto, receiveFromIpv4, close } from "std/socket";
+    receiveInto, receiveFromIpv4, sendDatagram, receiveDatagram, close } from "std/socket";
 
 function readable(use socket: Socket) {
     if (waitSocket(use socket, 1, 2000) === 0) { fail(); }
@@ -130,7 +130,21 @@ if (sendToIpv4(use sender, Bytes(""), 0, 0, loopback, receiverPort) !== 0) { fai
 readable(use receiver);
 const empty = Buffer.bytes(0);
 const datagram = receiveFromIpv4(use receiver, use empty, 0);
-if (datagram.size !== 0 || datagram.copied !== 0 || datagram.port !== senderPort
+if (datagram.size !== 0 || datagram.copied !== 0 || datagram.port !== senderPort) { fail(); }
+if (!connectIpv4(use sender, loopback, receiverPort) || !connectIpv4(use receiver, loopback, senderPort)) { fail(); }
+const outgoing = Buffer.bytes(5);
+const incoming = Buffer.bytes(2);
+appendBytes(use outgoing, Bytes("<abc>"));
+try { sendDatagram(use sender, use outgoing, 1, 5); fail(); }
+catch (error) { if (error !== -2101) { throw error; } }
+if (sendDatagram(use sender, use outgoing, 1, 3) !== 3) { fail(); }
+readable(use receiver);
+if (receiveDatagram(use receiver, use incoming, 2) !== 3 || bufferLength(use incoming) !== 2
+    || bufferByteAt(use incoming, 0) !== 97 || bufferByteAt(use incoming, 1) !== 98) { fail(); }
+clearBuffer(use incoming);
+if (sendDatagram(use sender, use outgoing, 5, 0) !== 0) { fail(); }
+readable(use receiver);
+if (receiveDatagram(use receiver, use incoming, 2) !== 0 || bufferLength(use incoming) !== 0
     || close(give sender) !== 0 || close(give receiver) !== 0) { fail(); }
 
 const unixListener = unixStream();

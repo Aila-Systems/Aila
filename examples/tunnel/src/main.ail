@@ -1,18 +1,9 @@
-import { fileRead, fileWrite } from "std/fs";
-import { netParseDecimal, netParseIpv4, socketBind, socketConnect, socketConnectStatus, socketEvent, socketIpv4Address, socketWait, socketWrite, udpReceive, udpSocket } from "std/net";
-import { monotonicMillis } from "std/time";
+import { appendBytes, clearBuffer, readInto, writeBuffer } from "std/bytes";
+import { netParseDecimal, netParseIpv4, socketEvent } from "std/net";
+import { tunOpenOwned, waitFileAndSocket } from "std/os/linux";
+import { bindIpv4, connectIpv4, finishConnect, receiveDatagram, sendDatagram, udp4 } from "std/socket";
+import { formatI64 } from "std/text";
 import { tunnelDecode, tunnelEncode, tunnelHeaderSize, tunnelMtu } from "./protocol.ail";
-import { tunOpen } from "std/os/linux";
-
-// Two packet buffers, one in each direction. Poll stops reading from a
-// descriptor while the packet already read from it is waiting to be written.
-function tunnelOutgoing() { return 1024; }
-function tunnelIncoming() { return 8192; }
-
-function tunnelErrorNumber(number) {
-    if (number >= 10) { tunnelErrorNumber(number / 10); }
-    writeError(48 + number % 10);
-}
 
 function tunnelFailure(operation, result) {
     if (operation === 1) { writeError("open UDP socket"); }
@@ -25,7 +16,12 @@ function tunnelFailure(operation, result) {
     else if (operation === 8) { writeError("receive UDP datagram"); }
     else { writeError("write TUN packet"); }
     writeError(" failed, errno ");
-    tunnelErrorNumber(0 - result);
+    const digits = formatI64(1000, 20, 0 - result);
+    let index = 0;
+    while (index < digits) {
+        writeError(memory[1000 + index]);
+        index = index + 1;
+    }
     writeError("\n");
     fail();
 }
@@ -37,72 +33,109 @@ function tunnelPacketLost(result) {
     return result === -90 || result === -101 || result === -105 || result === -111 || result === -113;
 }
 
-function tunnelReadTun(tun) {
-    const address = tunnelOutgoing();
-    const length = fileRead(tun, address + tunnelHeaderSize(), tunnelMtu() + 1);
+function tunnelReadTun(use tun: File, use packet: Buffer<Byte>, prefix: Bytes) {
+    clearBuffer(use packet);
+    appendBytes(use packet, prefix);
+    let length = 0;
+    try { length = readInto(use tun, use packet, tunnelMtu() + 1); }
+    catch (error) { length = error; }
     if (tunnelWouldBlock(length)) { return 0; }
-    if (length <= 0) {
-        if (length === 0) { tunnelFailure(6, -5); }
-        tunnelFailure(6, length);
-    }
-    return tunnelEncode(address, length);
+    if (length === 0) { tunnelFailure(6, -5); }
+    if (length < 0) { tunnelFailure(6, length); }
+    return tunnelEncode(use packet);
 }
 
-function tunnelWriteUdp(udp, length) {
-    const result = socketWrite(udp, tunnelOutgoing(), length);
+function tunnelWriteUdp(use udp: Socket, use packet: Buffer<Byte>, length) {
+    let result = 0;
+    try { result = sendDatagram(use udp, use packet, 0, length); }
+    catch (error) { result = error; }
     if (result === length || tunnelPacketLost(result)) { return 0; }
     if (tunnelWouldBlock(result)) { return length; }
     if (result >= 0) { tunnelFailure(7, -5); }
     tunnelFailure(7, result);
 }
 
-function tunnelReadUdp(udp) {
-    const address = tunnelIncoming();
-    const received = udpReceive(udp, address, tunnelHeaderSize() + tunnelMtu(), 132);
+function tunnelReadUdp(use udp: Socket, use packet: Buffer<Byte>) {
+    clearBuffer(use packet);
+    let received = 0;
+    try { received = receiveDatagram(use udp, use packet, tunnelHeaderSize() + tunnelMtu()); }
+    catch (error) { received = error; }
     if (tunnelWouldBlock(received) || tunnelPacketLost(received)) { return 0; }
     if (received < 0) { tunnelFailure(8, received); }
-    return tunnelDecode(address, received);
+    return tunnelDecode(use packet, received);
 }
 
-function tunnelWriteTun(tun, length) {
-    const result = fileWrite(tun, tunnelIncoming() + tunnelHeaderSize(), length);
+function tunnelWriteTun(use tun: File, use packet: Buffer<Byte>, length) {
+    let result = 0;
+    try { result = writeBuffer(use tun, use packet, tunnelHeaderSize(), length); }
+    catch (error) { result = error; }
     if (result === length) { return 0; }
     if (tunnelWouldBlock(result)) { return length; }
     if (result >= 0) { tunnelFailure(9, -5); }
     tunnelFailure(9, result);
 }
 
-function tunnelServe(tun, udp) {
-    memory[16] = tun;
-    memory[19] = udp;
-    let outgoing = 0;
-    let incoming = 0;
+function tunnelServe(use tun: File, use udp: Socket) {
+    const outgoing = Buffer.bytes(tunnelHeaderSize() + tunnelMtu() + 1);
+    const incoming = Buffer.bytes(tunnelHeaderSize() + tunnelMtu());
+    const prefix = Bytes("\0\0\0\0\0\0\0\0");
+    let pendingToUdp = 0;
+    let pendingToTun = 0;
+    writeError("tunnel ready\n");
     while (true) {
-        memory[17] = (outgoing === 0) + 4 * (incoming > 0);
-        memory[20] = (incoming === 0) + 4 * (outgoing > 0);
-        const now = monotonicMillis();
-        if (now < 0) { tunnelFailure(5, now); }
-        const ready = socketWait(16, 2, now + 1000, 160);
-        if (ready < 0) { tunnelFailure(5, ready); }
+        // Stop reading a direction while its previous packet is waiting to be written.
+        const tunInterest = (pendingToUdp === 0) + 4 * (pendingToTun > 0);
+        const udpInterest = (pendingToTun === 0) + 4 * (pendingToUdp > 0);
+        let ready = 0;
+        try { ready = waitFileAndSocket(use tun, use udp, tunInterest, udpInterest, 1000); }
+        catch (error) { tunnelFailure(5, error); }
 
-        const tunEvents = memory[18];
-        const udpEvents = memory[21];
+        const tunEvents = ready % 65536;
+        const udpEvents = ready / 65536;
         if (tunEvents >= 8 || socketEvent(udpEvents, 16) || socketEvent(udpEvents, 32)) {
             tunnelFailure(5, -5);
         }
         if (socketEvent(udpEvents, 8)) {
-            const error = socketConnectStatus(udp);
-            if (error < 0 && !tunnelPacketLost(error)) { tunnelFailure(8, error); }
+            try { finishConnect(use udp); }
+            catch (error) { if (!tunnelPacketLost(error)) { tunnelFailure(8, error); } }
         }
-        if (incoming > 0 && socketEvent(tunEvents, 4)) { incoming = tunnelWriteTun(tun, incoming); }
-        if (outgoing > 0 && socketEvent(udpEvents, 4)) { outgoing = tunnelWriteUdp(udp, outgoing); }
-        if (outgoing === 0 && socketEvent(tunEvents, 1)) { outgoing = tunnelReadTun(tun); }
-        if (incoming === 0 && socketEvent(udpEvents, 1)) { incoming = tunnelReadUdp(udp); }
+        if (pendingToTun > 0 && socketEvent(tunEvents, 4)) {
+            pendingToTun = tunnelWriteTun(use tun, use incoming, pendingToTun);
+        }
+        if (pendingToUdp > 0 && socketEvent(udpEvents, 4)) {
+            pendingToUdp = tunnelWriteUdp(use udp, use outgoing, pendingToUdp);
+        }
+        if (pendingToUdp === 0 && socketEvent(tunEvents, 1)) {
+            pendingToUdp = tunnelReadTun(use tun, use outgoing, prefix);
+        }
+        if (pendingToTun === 0 && socketEvent(udpEvents, 1)) {
+            pendingToTun = tunnelReadUdp(use udp, use incoming);
+        }
     }
 }
 
+function openPeer(localIp, localPort, peerIp, peerPort) -> Socket {
+    let operation = 1;
+    try {
+        const udp = udp4();
+        operation = 2;
+        bindIpv4(use udp, localIp, localPort);
+        operation = 3;
+        if (!connectIpv4(use udp, peerIp, peerPort)) { throw -115; }
+        return give udp;
+    } catch (error) { tunnelFailure(operation, error); throw error; }
+}
+
+function openInterface(name, length) -> File {
+    try {
+        const tun = tunOpenOwned(name, length);
+        return give tun;
+    } catch (error) { tunnelFailure(4, error); throw error; }
+}
+
 function tunnelMain() {
-    const nameLength = argument(1, 300000);
+    const name = 300000;
+    const nameLength = argument(1, name);
     const local = netParseIpv4(500000, argument(2, 500000));
     const localPort = netParseDecimal(500000, argument(3, 500000));
     const peer = netParseIpv4(500000, argument(4, 500000));
@@ -113,18 +146,9 @@ function tunnelMain() {
         writeError("usage: ail-tunnel <tun-name> <local-ip> <local-port> <peer-ip> <peer-port>\n");
         fail();
     }
-    socketIpv4Address(100, local, localPort);
-    socketIpv4Address(116, peer, peerPort);
-    const udp = udpSocket();
-    if (udp < 0) { tunnelFailure(1, udp); }
-    const bound = socketBind(udp, 100, 16);
-    if (bound < 0) { tunnelFailure(2, bound); }
-    const connected = socketConnect(udp, 116, 16);
-    if (connected < 0) { tunnelFailure(3, connected); }
-    const tun = tunOpen(300000, nameLength);
-    if (tun < 0) { tunnelFailure(4, tun); }
-    writeError("tunnel ready\n");
-    tunnelServe(tun, udp);
+    const udp = openPeer(local, localPort, peer, peerPort);
+    const tun = openInterface(name, nameLength);
+    tunnelServe(use tun, use udp);
 }
 
 tunnelMain();

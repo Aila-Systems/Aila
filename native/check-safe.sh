@@ -61,7 +61,7 @@ reject 'expected a relative .ail source path' --safe "$work/core.ail" -o "$work/
 reject 'SAFE004 safe compilation rejects the raw FFI bridge' --safe --ffi "$work/raw.ail" -o "$work/rejected"
 
 cat > "$work/values.ail" <<'AILANG'
-import { appendBytes, bufferByteAt, bufferLength, byteAt, clearBuffer, freeze } from "std/bytes";
+import { appendBytes, bufferByteAt, bufferLength, byteAt, clearBuffer, freeze, setBufferByte } from "std/bytes";
 record Cell { value: i64 }
 state Cells[i64]: Cell;
 const buffer = Buffer.bytes(1);
@@ -71,7 +71,11 @@ clearBuffer(use buffer);
 if (bufferLength(use buffer) !== 0) { fail(); }
 try { bufferByteAt(use buffer, 0); fail(); }
 catch (error) { if (error !== -2101) { throw error; } }
-appendBytes(use buffer, Bytes("Q"));
+appendBytes(use buffer, Bytes("P"));
+try { setBufferByte(use buffer, 0, 256); fail(); }
+catch (error) { if (error !== -22) { throw error; } }
+if (bufferByteAt(use buffer, 0) !== 80) { fail(); }
+setBufferByte(use buffer, 0, 81);
 Cells.seed(0, Cell { value: byteAt(freeze(give buffer), 0) });
 if (Cells[0].value !== 81) { fail(); }
 AILANG
@@ -106,7 +110,8 @@ grep -Fq "$work/dependency/src/lib.ail:1:" "$work/error"
 
 mkdir -p "$work/package/src"
 cat > "$work/package/src/main.ail" <<'AILANG'
-import { appendBytes, bufferLength, close, freeze, openAppend, openRead, readBytes, readInto, sync, writeBytes } from "std/bytes";
+import { appendBytes, bufferLength, close, freeze, openAppend, openRead, readBytes, readInto, sync,
+    writeBuffer, writeBytes } from "std/bytes";
 const file = openRead(Bytes("packet.bin"));
 const buffer = Buffer.bytes(4);
 const neighbor = Buffer.bytes(1);
@@ -121,7 +126,11 @@ const line = Bytes("[ok]");
 try { writeBytes(use output, line, 1, 4); fail(); }
 catch (error) { if (error !== -2101) { throw error; } }
 if (writeBytes(use output, line, 4, 0) !== 0) { fail(); }
-if (writeBytes(use output, line, 1, 2) !== 2 || sync(use output) !== 0 || close(give output) !== 0) { fail(); }
+const staged = Buffer.bytes(4);
+appendBytes(use staged, line);
+try { writeBuffer(use output, use staged, 1, 4); fail(); }
+catch (error) { if (error !== -2101) { throw error; } }
+if (writeBuffer(use output, use staged, 1, 2) !== 2 || sync(use output) !== 0 || close(give output) !== 0) { fail(); }
 if (readBytes(Bytes("log.bin"), 16) !== Bytes("ok")) { fail(); }
 write("safe file adapter ok\n");
 AILANG
