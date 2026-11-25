@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export AILANGC="$compiler"
 export AILANGBUILD="$work/ailang-build"
-"$compiler" tools/build/main.ail -o "$AILANGBUILD"
+"$compiler" --package --manifest-path tools/build/ailang.toml -o "$AILANGBUILD"
 
 python3 - "$PWD/native/ailang" "$work" <<'PY'
 import json

@@ -7,7 +7,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export AILANGC="$compiler"
 export AILANGBUILD="$work/ailang-build"
-"$compiler" tools/build/main.ail -o "$AILANGBUILD"
+"$compiler" --package --manifest-path tools/build/ailang.toml -o "$AILANGBUILD"
 "$compiler" tests/native/process.ail -o "$work/process-test"
 "$work/process-test" "$work/process-output" 2> "$work/process-error" || { cat "$work/process-error" >&2; exit 1; }
 "$work/process-test" "$work/process-output-closed" 0<&- 1>&- 2> "$work/process-error" || { cat "$work/process-error" >&2; exit 1; }

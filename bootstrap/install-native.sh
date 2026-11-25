@@ -20,7 +20,7 @@ fi
 candidate=$work/stage3/ailangc
 cp -R stdlib "$work/stage3/stdlib"
 "$candidate" examples/script/hello.ail -o "$work/hello"
-"$candidate" tools/build/main.ail -o "$work/ailang-build"
+"$candidate" --package --manifest-path tools/build/ailang.toml -o "$work/ailang-build"
 "$work/hello" > "$work/hello.actual"
 printf 'Привет, AILang!\n' > "$work/hello.expected"
 cmp "$work/hello.expected" "$work/hello.actual"

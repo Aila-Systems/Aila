@@ -12,8 +12,15 @@ root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 
 cp "$seed" "$root/seed"
-sed 's/^export function /function /' bootstrap/lexer.ail > "$root/compiler.ail"
-cat bootstrap/frontend.ail bootstrap/types.ail bootstrap/enums.ail bootstrap/ownership.ail bootstrap/tasks.ail bootstrap/records.ail bootstrap/state.ail bootstrap/state-replay.ail bootstrap/trace.ail bootstrap/migrations.ail bootstrap/units.ail bootstrap/packages.ail bootstrap/ffi-adapters.ail bootstrap/safe.ail bootstrap/generation.ail bootstrap/stdlib.ail bootstrap/aot.ail bootstrap/ailangc.ail >> "$root/compiler.ail"
+mkdir -p "$root/bootstrap/src" "$root/tools/build/src" "$root/tools/rule-text/src" \
+    "$root/toolchain-probe/src" "$root/toolchain-probe/tests"
+cp bootstrap/ailang.toml bootstrap/*.ail "$root/bootstrap/"
+cp bootstrap/src/main.ail "$root/bootstrap/src/"
+cp tools/build/ailang.toml tools/build/*.ail "$root/tools/build/"
+cp tools/build/src/main.ail "$root/tools/build/src/"
+cp tools/rule-text/ailang.toml "$root/tools/rule-text/"
+cp tools/rule-text/src/*.ail "$root/tools/rule-text/src/"
+cp -R stdlib "$root/stdlib"
 cp examples/script/hello.ail examples/script/echo.ail "$root/"
 printf 'AILang\000\377\n' > "$root/input"
 
@@ -31,11 +38,25 @@ check_image() {
 }
 
 check_image "$root/seed"
-isolated /seed /compiler.ail -o /stage1
-isolated /stage1 /compiler.ail -o /stage2
-isolated /stage2 /compiler.ail -o /stage3
+isolated /seed --package --manifest-path /bootstrap/ailang.toml -o /stage1
+isolated /stage1 --package --manifest-path /bootstrap/ailang.toml -o /stage2
+isolated /stage2 --package --manifest-path /bootstrap/ailang.toml -o /stage3
 cmp "$root/stage2" "$root/stage3"
 if [ "$installed" = 1 ]; then cmp "$root/stage3" "$root/seed"; fi
+isolated /stage3 --package --manifest-path /tools/build/ailang.toml -o /ailang-build
+check_image "$root/ailang-build"
+printf '%s\n' '[package]' 'name = "probe"' 'version = "0.1.0"' > "$root/toolchain-probe/ailang.toml"
+cp examples/script/hello.ail "$root/toolchain-probe/src/main.ail"
+printf '%s\n' 'write("native test ok\n");' > "$root/toolchain-probe/tests/case.ail"
+isolated /ailang-build /stage3 build --manifest-path /toolchain-probe/ailang.toml 2> "$root/builder.log"
+check_image "$root/toolchain-probe/target/debug/probe"
+isolated /toolchain-probe/target/debug/probe > "$root/built.actual"
+printf 'Привет, AILang!\n' > "$root/built.expected"
+cmp "$root/built.expected" "$root/built.actual"
+isolated /ailang-build /stage3 test --manifest-path /toolchain-probe/ailang.toml \
+    > "$root/builder.test" 2>> "$root/builder.log"
+grep -Fxq 'native test ok' "$root/builder.test"
+grep -Fxq 'PASS case.ail' "$root/builder.log"
 
 for example in hello echo; do
     isolated /stage3 "/$example.ail" -o "/$example"
@@ -65,4 +86,4 @@ grep -Fxq '  11:55 12:02 P2' "$root/packet.actual"
 check_image "$root/packet-compile"
 check_image "$root/packet-replay"
 sha256sum "$root/stage2" "$root/stage3"
-printf '%s\n' 'Native self-hosting and Packet replay verified in a container with only AILang binaries and test data.'
+printf '%s\n' 'Modular native self-hosting, package builds and Packet replay verified in an isolated root.'

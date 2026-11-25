@@ -7,7 +7,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export AILANGC="$compiler"
 export AILANGBUILD="$work/ailang-build"
-"$compiler" tools/build/main.ail -o "$AILANGBUILD"
+"$compiler" --package --manifest-path tools/build/ailang.toml -o "$AILANGBUILD"
 mkdir -p "$work/monitor/src" "$work/rules/src"
 
 cat > "$work/monitor/ailang.toml" <<'TOML'
