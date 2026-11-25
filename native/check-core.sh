@@ -76,6 +76,8 @@ printf 'rule start\nrule start\nhalt\n' > "$work/bad.ail"
 check_failure 'line 2: duplicate Core rule' run "$work/bad.ail"
 printf 'lit 64 0\nhalt\n' > "$work/bad.ail"
 check_failure 'line 1: invalid Core operand' run "$work/bad.ail"
+printf 'lit 0 4294967296\nhalt\n' > "$work/bad.ail"
+check_failure 'line 1: invalid Core token' compile "$work/bad.ail" "$work/bad.alc"
 
 printf 'AILCORE\001\002' > "$work/bad.alc"
 check_failure 'program rejected its input (fail)' link "$work/bad.alc" "$work/bad"
@@ -106,4 +108,31 @@ awk 'BEGIN { for (record = 0; record < 18000; record++) print "lit 1 65"; print 
 core run "$work/large.ail" > "$work/actual"
 printf 'A' > "$work/expected"
 cmp "$work/expected" "$work/actual"
-printf '%s\n' 'Core assembly, bytecode validation and native execution passed.'
+
+# Exercise large instruction, rule, relocation and machine-code tables together.
+awk 'BEGIN {
+    print "lit 1 65\nlit 2 1\njmp r0\nrule finish\nwrite 0\nhalt";
+    for (i = 0; i < 70000; i++) printf "rule r%d\ndiv 0 1 2\njmp r%d\n", i, i + 1;
+    print "rule r70000\njmp finish";
+}' > "$work/growing.ail"
+core compile "$work/growing.ail" "$work/growing.alc"
+core link "$work/growing.alc" "$work/growing"
+[ "$(wc -c < "$work/growing")" -gt 2097152 ]
+"$work/growing" > "$work/actual"
+cmp "$work/expected" "$work/actual"
+
+awk 'BEGIN {
+    for (i = 0; i < 26000; i++) print "consume(1);";
+    print "function consume(value) { return value; }";
+    print "write(65);";
+}' > "$work/script.ail"
+"$seed" "$work/script.ail" -o "$work/script"
+"$work/script" > "$work/actual"
+cmp "$work/expected" "$work/actual"
+
+status=0
+(ulimit -v 50000; "$seed" "$work/script.ail" -o "$work/limited") 2> "$work/error" || status=$?
+[ "$status" = 2 ]
+[ ! -e "$work/limited" ]
+grep -Fxq 'cannot grow the compiler work area' "$work/error"
+printf '%s\n' 'Core assembly, bytecode validation, growing tables and large native images passed.'
