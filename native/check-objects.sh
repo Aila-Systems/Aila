@@ -435,3 +435,83 @@ AIL
 (cd "$work" && ulimit -n 32 && ./owned-protocol 2> run.err)
 [ ! -s "$work/run.err" ]
 printf '%s\n' 'Cross-package inheritance and cleanup through consuming protocol dispatch verified.'
+
+printf 'A' > "$work/payload"
+cat > "$work/owned-fields.ail" <<'AIL'
+import { openRead, readInto, bufferByteAt } from "std/bytes";
+
+class Input {
+    file: File;
+    buffer: Buffer<Byte>;
+    init(take file: File) {
+        self.file = give file;
+        self.buffer = Buffer.bytes(1);
+    }
+    public method read(use self) -> i64 io {
+        if (readInto(use self.file, use self.buffer, 1) !== 1) { fail(); }
+        return bufferByteAt(use self.buffer, 0);
+    }
+    public method capacity(view self) -> i64 { return 1; }
+}
+class Box {
+    input: Input;
+    init(take file: File) { self.input = new Input(give file); }
+    public method next(use self) -> i64 io { return (use self.input).read(); }
+    public method capacity(view self) -> i64 { return self.input.capacity(); }
+}
+
+const file = openRead(Bytes("payload"));
+const owner = new Box(give file);
+if (owner.capacity() !== 1 || (use owner).next() !== 65) { fail(); }
+AIL
+"$compiler" --manifest-path "$work/ailang.toml" "$work/owned-fields.ail" -o "$work/owned-fields" 2>"$work/compiler.err"
+(cd "$work" && ./owned-fields)
+sed 's/public method next(use self)/public method next(view self)/' "$work/owned-fields.ail" > "$work/view-fields.ail"
+reject 'OOP013 a view cannot mutate or transfer the object' "$work/view-fields.ail" --manifest-path "$work/ailang.toml"
+sed 's/readInto(use self.file, use self.buffer, 1)/readInto(give self.file, use self.buffer, 1)/' \
+    "$work/owned-fields.ail" > "$work/move-field.ail"
+reject 'OOP038 an owned field can be borrowed through its instance' "$work/move-field.ail" --manifest-path "$work/ailang.toml"
+printf '%s\n' 'Scoped borrowing through composed File, Buffer and class fields verified.'
+
+cat > "$work/constructor-failures.ail" <<'AIL'
+import { close, openRead } from "std/bytes";
+
+open class Base {
+    first: File;
+    init(take file: File, stage: i64) {
+        self.first = give file;
+        if (stage === 1) { throw 81; }
+    }
+}
+class Derived extends Base {
+    second: File;
+    init(take first: File, take second: File, stage: i64) {
+        super.init(give first, stage);
+        self.second = give second;
+        if (stage === 2) { throw 82; }
+    }
+}
+function rejectArgument() -> i64 { throw 80; }
+
+const path = Bytes("payload");
+const first = openRead(path);
+const second = openRead(path);
+try { const unused = new Derived(give first, give second, rejectArgument()); }
+catch (error) {
+    if (error !== 80 || close(give first) !== 0 || close(give second) !== 0) { fail(); }
+}
+
+let trial = 0;
+while (trial < 1000) {
+    const a = openRead(path);
+    const b = openRead(path);
+    const stage = 1 + trial % 2;
+    try { const unused = new Derived(give a, give b, stage); fail(); }
+    catch (error) { if (error !== 80 + stage) { throw error; } }
+    trial = trial + 1;
+}
+AIL
+"$compiler" --manifest-path "$work/ailang.toml" "$work/constructor-failures.ail" -o "$work/constructor-failures" 2>"$work/compiler.err"
+(cd "$work" && ulimit -n 32 && ./constructor-failures 2>run.err)
+[ ! -s "$work/run.err" ]
+printf '%s\n' 'Argument evaluation, base failure and derived failure preserve resource ownership.'
