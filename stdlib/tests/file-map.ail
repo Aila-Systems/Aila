@@ -1,0 +1,98 @@
+import { bufferByteAt, close, openRead, readInto } from "std/bytes";
+import { Directory } from "std/directory";
+import { FileDelivery, FileMap, FileMapOperation, FileMaps } from "std/file-map";
+import { String, decodeUtf8 } from "std/string";
+import { assertBytesEqual, assertEqual } from "std/test";
+
+function descriptorCount() -> i64 {
+    const fd = openRead(Bytes("/proc/self/fd"));
+    const directory = new Directory(give fd);
+    let count = 0;
+    while (true) {
+        const entry = (use directory).next();
+        if (!entry.present()) { return count; }
+        count = count + 1;
+    }
+    return count;
+}
+
+function nextByte(use file: File) -> i64 {
+    const scratch = Buffer.bytes(1);
+    assertEqual(1, readInto(use file, use scratch, 1), Bytes("read from the owner"));
+    return bufferByteAt(use scratch, 0);
+}
+
+class Returned {
+    first: i64;
+    deliveries: i64;
+
+    init(first: i64) { self.first = first; self.deliveries = 0; }
+
+    public method receive(use self, take file: File) io {
+        assertEqual(self.first, nextByte(use file), Bytes("the returned descriptor is the expected object"));
+        assertEqual(0, close(give file), Bytes("returned owner closes exactly once"));
+        self.deliveries = self.deliveries + 1;
+    }
+
+    public method count(view self) -> i64 { return self.deliveries; }
+}
+impl FileDelivery for Returned;
+
+class Scenario {
+    shouldFail: i64;
+    baseline: i64;
+
+    init(shouldFail: i64, baseline: i64) {
+        self.shouldFail = shouldFail;
+        self.baseline = baseline;
+    }
+
+    public method run(use self, use files: FileMap) -> i64 io {
+        const path = Bytes("tests/fixtures/owned-file.txt");
+        const key: String = decodeUtf8(Bytes("A"));
+        const other: String = decodeUtf8(Bytes("B"));
+        const proposed = new Returned(97);
+        const replaced = new Returned(98);
+
+        const original = openRead(path);
+        assertEqual(97, nextByte(use original), Bytes("advance first file before storing"));
+        assertEqual(true, (use files).insertNew(view key, give original, use proposed), Bytes("map now owns file"));
+        assertEqual(self.baseline + 1, descriptorCount(), Bytes("one retained descriptor"));
+
+        const duplicate = openRead(path);
+        assertEqual(false, (use files).insertNew(view key, give duplicate, use proposed), Bytes("occupied insertion returns proposal"));
+        assertEqual(1, proposed.count(), Bytes("receive original proposal once"));
+        assertEqual(self.baseline + 1, descriptorCount(), Bytes("no hidden duplicate descriptor"));
+
+        const newer = openRead(path);
+        assertEqual(true, (use files).replace(view key, give newer, use replaced), Bytes("replace returns prior owner"));
+        assertEqual(1, replaced.count(), Bytes("receive displaced file once"));
+        const second = openRead(path);
+        assertEqual(false, (use files).replace(view other, give second, use replaced), Bytes("replace can insert a missing key"));
+        const prior = (view files).snapshot();
+
+        const removed: File = (use files).remove(view key);
+        assertEqual(97, nextByte(use removed), Bytes("remove returns the replacement, from its original offset"));
+        assertEqual(self.baseline + 2, descriptorCount(), Bytes("ownership transfer stays open"));
+        close(give removed);
+        assertEqual(1, (view files).length(), Bytes("map retains only the other key"));
+        const former = prior.keyAt(0);
+        assertBytesEqual(Bytes("A"), former.toBytes(), Bytes("snapshot keeps former order and keys"));
+        assertEqual(2, prior.length(), Bytes("snapshot does not hold live descriptors"));
+        assertEqual(self.baseline + 1, descriptorCount(), Bytes("one descriptor is left for scoped cleanup"));
+        if (self.shouldFail) { throw -73; }
+        return 17;
+    }
+}
+impl FileMapOperation for Scenario;
+
+const baseline = descriptorCount();
+const maps = new FileMaps();
+const ordinary = new Scenario(false, baseline);
+assertEqual(17, maps.run(2, 2, use ordinary), Bytes("scope preserves callback result"));
+assertEqual(baseline, descriptorCount(), Bytes("scope releases all file owners"));
+const exceptional = new Scenario(true, baseline);
+let failure = 0;
+try { maps.run(2, 2, use exceptional); } catch (error) { failure = error; }
+assertEqual(-73, failure, Bytes("scope preserves primary error"));
+assertEqual(baseline, descriptorCount(), Bytes("exception closes remaining descriptor"));
