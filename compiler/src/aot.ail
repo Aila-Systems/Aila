@@ -963,6 +963,8 @@ function fileIoRuntime() {
     ioDispatch(50, changeDirectory);
     ioDispatch(51, removeDirectory);
     ioDispatch(52, processId);
+    ioDispatch(86, startProcess);
+    ioDispatch(87, waitProcess);
     extraFileIo(open, lock, network, path, done);
     bind(done);
     emitByte(0xc3);
@@ -1249,6 +1251,7 @@ function extraFileIo(open, lock, network, path, done) {
     const openFollow = label();
     const symbolicLink = label();
     const arena = label();
+    const signal = label();
     ioDispatch(15, setMode);
     ioDispatch(16, exitProcess);
     ioDispatch(53, waitLock);
@@ -1257,6 +1260,7 @@ function extraFileIo(open, lock, network, path, done) {
     ioDispatch(56, arena);
     ioDispatch(57, arena);
     ioDispatch(58, arena);
+    ioDispatch(88, signal);
     jump(network);
 
     bind(exitProcess);
@@ -1270,6 +1274,7 @@ function extraFileIo(open, lock, network, path, done) {
 
     hostPathPair(symbolicLink, 88, path, done); // symlink
     arenaRuntime(arena, done);
+    processSignalRuntime(signal);
 
     bind(openFollow);
     emitBytes(0xb941, 2); emitBytes(0x80800, 4); // O_CLOEXEC | O_NONBLOCK
@@ -1767,10 +1772,14 @@ function processIoRuntime(pipe, start, wait, invalid, done, buffer) {
     const badArgument = label();
     const launch = label();
     const child = label();
-    const childStdout = label();
+    const redirectStdout = label();
+    const sameDescriptor = label();
+    const childTarget = label();
     const childError = label();
     const execute = label();
+    const waitOptions = label();
     const waitRetry = label();
+    const waitPending = label();
     const normal = label();
 
     bind(pipe); // Core output consists of two descriptor cells
@@ -1789,7 +1798,7 @@ function processIoRuntime(pipe, start, wait, invalid, done, buffer) {
     emitByte(0xc3);
 
     // Arguments are NUL-terminated strings staged by the caller via pack.
-    // rdi = Core array of byte offsets, rsi = argc, rdx = stdout fd or -1.
+    // rdi = Core array of byte offsets, rsi = argc, rdx = redirect fd or -1.
     bind(start);
     emitBytes(0x01fe8348, 4); // cmp rsi, 1
     branch(0x82, invalid);
@@ -1817,8 +1826,9 @@ function processIoRuntime(pipe, start, wait, invalid, done, buffer) {
     branch(0x82, next);
     emitBytes(0xca04c749, 4); emitBytes(0, 4); // argv[argc] = NULL
     emitByte(0x58);
-    emitBytes(0x2ef883, 3); // cmp eax, 46 (spawn)
-    branch(0x85, execute);
+    emitBytes(0x2ff883, 3); // cmp eax, 47 (replace)
+    branch(0x84, execute);
+    emitBytes(0xc18941, 3); // mov r9d, eax (spawn operation)
     syscall(57); // fork
     emitBytes(0xc08548, 3);
     branch(0x84, child);
@@ -1829,12 +1839,23 @@ function processIoRuntime(pipe, start, wait, invalid, done, buffer) {
     jump(invalid);
 
     bind(child);
+    emitBytes(0x56f98341, 4); // cmp r9d, 86 (spawn in its own process group)
+    branch(0x85, redirectStdout);
+    emitBytes(0xff31, 2); // xor edi, edi
+    emitBytes(0xf631, 2); // xor esi, esi
+    syscall(109); // setpgid(0, 0)
+    emitBytes(0xc08548, 3);
+    branch(0x88, childError);
+    movImmediate(6, 2); // redirect stderr
+    jump(childTarget);
+    bind(redirectStdout);
+    movImmediate(6, 1);
+    bind(childTarget);
     emitBytes(0xd28548, 3); // test rdx, rdx
     branch(0x88, launch);
     emitBytes(0xd78948, 3); // mov rdi, rdx (redirect fd)
-    emitBytes(0x01fa8348, 4); // cmp rdx, 1
-    branch(0x84, childStdout);
-    movImmediate(6, 1);
+    emitBytes(0xf23948, 3); // cmp rdx, rsi
+    branch(0x84, sameDescriptor);
     syscall(33); // dup2
     emitBytes(0xc08548, 3);
     branch(0x88, childError);
@@ -1842,8 +1863,8 @@ function processIoRuntime(pipe, start, wait, invalid, done, buffer) {
     branch(0x86, launch);
     syscall(3); // close the extra child copy of the redirection descriptor
     jump(launch);
-    bind(childStdout);
-    // dup2(1, 1) leaves FD_CLOEXEC set if the caller opened stdout as a pipe/file.
+    bind(sameDescriptor);
+    // dup2(fd, fd) leaves FD_CLOEXEC set on a pipe or file.
     movImmediate(6, 2); // F_SETFD
     movImmediate(2, 0);
     syscall(72); // fcntl
@@ -1872,12 +1893,17 @@ function processIoRuntime(pipe, start, wait, invalid, done, buffer) {
     branch(0x87, invalid);
     contextAddress(6, buffer);
     emitBytes(0xd231, 2); // xor edx, edx (options)
+    emitBytes(0x57f883, 3); // cmp eax, 87 (nonblocking wait)
+    branch(0x85, waitOptions);
+    movImmediate(2, 1); // WNOHANG
+    bind(waitOptions);
     emitBytes(0xd23145, 3); // xor r10d, r10d (rusage)
     bind(waitRetry);
     syscall(61); // wait4
     retryInterrupted(waitRetry);
     emitBytes(0xc08548, 3);
     branch(0x88, done);
+    branch(0x84, waitPending);
     emitBytes(0x068b, 2); // mov eax, [rsi] (wait status)
     emitBytes(0xc189, 2); // mov ecx, eax
     emitBytes(0x7fe183, 3); // and ecx, 127
@@ -1887,6 +1913,31 @@ function processIoRuntime(pipe, start, wait, invalid, done, buffer) {
     bind(normal);
     emitBytes(0x08e8c1, 3); // shr eax, 8
     emitByte(0x25); emitBytes(255, 4);
+    emitByte(0xc3);
+
+    bind(waitPending);
+    negativeResult(-115); // EINPROGRESS
+    emitByte(0xc3);
+
+}
+
+function processSignalRuntime(signal) {
+    const invalid = label();
+    const killCall = label();
+    bind(signal);
+    emitBytes(0x01ff8348, 4); // cmp rdi, 1
+    branch(0x82, invalid);
+    emitBytes(0xff8148, 3); emitBytes(0x7fffffff, 4);
+    branch(0x87, invalid);
+    emitBytes(0xf68548, 3); // test rsi, rsi (kill process group)
+    branch(0x84, killCall);
+    emitBytes(0xdff748, 3); // neg rdi
+    bind(killCall);
+    movImmediate(6, 9); // SIGKILL
+    syscall(62);
+    emitByte(0xc3);
+    bind(invalid);
+    negativeResult(-22);
     emitByte(0xc3);
 }
 

@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/../.."
+. native/test-prerequisites.sh
+require_example_network HTTP
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 sh examples/http/build.sh "$work/http-probe"

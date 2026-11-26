@@ -1,24 +1,51 @@
-import { hostCheck, joinPath, textCopy, textSize } from "./host.ail";
-import { directoryEntrySize, directoryOpen, directoryRead, fileClose, pathMode } from "std/fs";
-import { cStringLength } from "std/text";
+import { hostCheck, joinPath, sameText, textCopy, textSize } from "./host.ail";
+import { directoryEntrySize, directoryOpen, directoryRead, fileClose, pathMode, pathReadLink } from "std/fs";
+import { cStringLength, equalBytes } from "std/text";
 
 export function testFileName(index) { return memory[395000 + index]; }
 
 function textBefore(left, right) {
     while (memory[left] === memory[right] && memory[left] !== 0) {
-        left = left + 1; right = right + 1;
+        left = left + 1;
+        right = right + 1;
     }
     return memory[left] < memory[right];
 }
 
-function addTestFile(address, size) {
-    if (size <= 4 || memory[address + size - 4] !== 46 || memory[address + size - 3] !== 97
-        || memory[address + size - 2] !== 105 || memory[address + size - 1] !== 108) { return; }
-    const stored = memory[365];
-    if (memory[366] >= 1024 || stored + size >= 500000) {
-        writeError("test directory exceeds the build tool's limits\n"); fail();
+function matchesFilter(path, filter) {
+    if (filter === 0 || !memory[filter]) { return true; }
+    const size = textSize(filter);
+    const end = textSize(path) - size;
+    let index = 0;
+    while (index <= end) {
+        if (equalBytes(path + index, filter, size)) { return true; }
+        index = index + 1;
     }
-    memory[365] = textCopy(address, stored, size) + 1;
+    return false;
+}
+
+function discoveryLimit() {
+    writeError("test directory exceeds the build tool's limits\n");
+    fail();
+}
+
+// Discovered directory and file names share a pool. Directory traversal is
+// iterative, so nesting does not consume the native stack or keep FDs open.
+function storeName(name) {
+    const stored = memory[365];
+    const size = textSize(name);
+    if (stored + size >= 500000) { discoveryLimit(); }
+    memory[365] = textCopy(name, stored, size) + 1;
+    return stored;
+}
+
+function addTestFile(path, filter) {
+    const size = textSize(path);
+    if (size <= 4) { return; }
+    copyBytes(97600, ".ail\0");
+    if (!sameText(path + size - 4, 97600) || !matchesFilter(path, filter)) { return; }
+    if (memory[366] >= 1024) { discoveryLimit(); }
+    const stored = storeName(path);
     let index = memory[366];
     while (index > 0 && textBefore(stored, testFileName(index - 1))) {
         memory[395000 + index] = testFileName(index - 1);
@@ -28,32 +55,73 @@ function addTestFile(address, size) {
     memory[366] = memory[366] + 1;
 }
 
-export function collectTestFiles(directory) {
-    memory[365] = 400000;
-    memory[366] = 0;
+function addTestDirectory(path) {
+    if (memory[367] >= 5000) { discoveryLimit(); }
+    memory[390000 + memory[367]] = storeName(path);
+    memory[367] = memory[367] + 1;
+}
+
+function discoverEntry(root, parent, name, filter) {
+    if ((memory[name] === 46 && memory[name + 1] === 0)
+        || (memory[name] === 46 && memory[name + 1] === 46 && memory[name + 2] === 0)) { return; }
+    const relative = 158192;
+    const absolute = 150000;
+    const scratch = 162288;
+    joinPath(parent, name, relative);
+    joinPath(root, relative, absolute);
+    const mode = pathMode(absolute);
+    if (mode < 0) { return; }
+    const kind = mode / 4096 % 16;
+    if (kind === 8) { addTestFile(relative, filter); }
+    else if (kind === 4 && memory[name] !== 46) {
+        copyBytes(97600, "fixtures\0");
+        if (!sameText(name, 97600) && pathReadLink(absolute, scratch, 4096) === -22) {
+            addTestDirectory(relative);
+        }
+    }
+}
+
+function discoverDirectory(root, parent, filter) {
+    const directory = 154096;
+    joinPath(root, parent, directory);
     const opened = directoryOpen(directory);
-    if (opened === -2) { return 0; }
+    if (opened === -2 && !memory[parent]) { return; }
     copyBytes(97600, "open tests directory\0");
     const fd = hostCheck(opened, 97600);
     const buffer = 140000;
-    while (true) {
-        copyBytes(97600, "read tests directory\0");
-        const size = hostCheck(directoryRead(fd, buffer, 4096), 97600);
-        if (size === 0) { break; }
-        let offset = 0;
-        while (offset < size) {
-            const entry = buffer + offset;
-            const length = directoryEntrySize(entry, size - offset);
-            if (length < 0) { writeError("invalid directory record\n"); fail(); }
-            const name = entry + 19;
-            const bytes = cStringLength(name, length - 19);
-            if (bytes < 0) { writeError("invalid directory entry name\n"); fail(); }
-            joinPath(directory, name, 150000);
-            const mode = pathMode(150000);
-            if (mode >= 0 && mode / 4096 % 16 === 8) { addTestFile(name, bytes); }
-            offset = offset + length;
+    try {
+        while (true) {
+            copyBytes(97600, "read tests directory\0");
+            const size = hostCheck(directoryRead(fd, buffer, 4096), 97600);
+            if (size === 0) { break; }
+            let offset = 0;
+            while (offset < size) {
+                const entry = buffer + offset;
+                const length = directoryEntrySize(entry, size - offset);
+                if (length < 0) { writeError("invalid directory record\n"); fail(); }
+                const name = entry + 19;
+                if (cStringLength(name, length - 19) < 0) {
+                    writeError("invalid directory entry name\n"); fail();
+                }
+                discoverEntry(root, parent, name, filter);
+                offset = offset + length;
+            }
         }
-    }
+    } catch (code) { fileClose(fd); throw code; }
     fileClose(fd);
+}
+
+export function collectTestFiles(root, filter) {
+    // The first queue entry is the empty path, which means the tests root.
+    memory[400000] = 0;
+    memory[365] = 400001;
+    memory[366] = 0;
+    memory[367] = 1;
+    memory[390000] = 400000;
+    let index = 0;
+    while (index < memory[367]) {
+        discoverDirectory(root, memory[390000 + index], filter);
+        index = index + 1;
+    }
     return memory[366];
 }

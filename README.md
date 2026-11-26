@@ -14,7 +14,7 @@ native/ailang build --workspace
 native/ailang test --workspace
 ```
 
-Установка использует стартовый ELF из репозитория, утилиты GNU и `readelf` из binutils. Полная сборка включает пример GTK и требует `pkg-config`, компилятора C и заголовков GTK 3. Команда `sh native/check.sh` проверяет самосборку, Core, диагностику и рантайм. [Установка и команды](tech_doc/BOOTSTRAP.md) · [GTK](examples/gtk/README.md)
+Установка использует стартовый ELF из репозитория, утилиты GNU и `readelf` из binutils. Полная сборка включает пример GTK и требует `pkg-config`, компилятора C и заголовков libffi. Команда `sh native/check-all.sh` запускает самосборку, пакетные и нативные тесты, проверки свойств и сквозные примеры. [Установка и команды](tech_doc/BOOTSTRAP.md) · [Покрытие и окружение для тестов](tech_doc/TESTING.md)
 
 ## Как агент проверяет правку
 

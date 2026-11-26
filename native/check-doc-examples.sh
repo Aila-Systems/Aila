@@ -1,0 +1,77 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+export AILANGC
+AILANGC=$(realpath "${1:-target/native/ailangc}")
+
+python3 - <<'PY'
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+
+
+syntax = Path("tech_doc/SYNTAX.md").read_text()
+entries = re.findall(r"^<!-- ailang-test: ([a-z-]+) -->\n```js\n(.*?)^```$", syntax, re.MULTILINE | re.DOTALL)
+snippets = dict(entries)
+assert len(entries) == len(snippets), "duplicate documentation test name"
+
+with TemporaryDirectory(prefix="ailang docs ") as temporary:
+    root = Path(temporary)
+
+    def run(name, source, input_bytes=b""):
+        path = root / f"{name}.ail"
+        image = root / name
+        path.write_text(source)
+        subprocess.run(["native/ailang", "compile", path, image], check=True, timeout=30)
+        result = subprocess.run([image], input=input_bytes, capture_output=True, timeout=30)
+        assert result.returncode == 0, (name, result.stderr.decode(errors="replace"))
+        return result
+
+    (root / "numbers.ail").write_text("export function total() { return 42; }\n")
+    suffixes = {
+        "nominal": '\nif (latency !== 2) { fail(); }\n',
+        "enum": '\ndescribe(Answer.Yes); describe(Answer.No); describe(Answer.Maybe);\n',
+        "state": '\nif (snapshot.x !== 42 || Latest.version(VehicleId(7)) !== 2) { fail(); }\n',
+        "ownership": '\nif (data !== Bytes("data")) { fail(); }\n',
+        "migration": '\nif (sample.tenths !== 190) { fail(); }\n',
+    }
+    expected_stdout = {
+        "hello": "Привет, AILang!\n",
+        "imports": "0",
+        "enum": "да\nнет\nвозможно\n",
+        "truth": "Требуется проверка\n",
+        "record": "4",
+        "trace": "7",
+        "errors": "Список пуст\n",
+        "threads": "Оба потока завершились\n",
+    }
+    required = set(expected_stdout) | set(suffixes) | {"state-helper", "tasks"}
+    assert required == snippets.keys(), (required - snippets.keys(), snippets.keys() - required)
+    inputs = {
+        "trace": run("emit-reading", 'record ReadingV1 schema "sensor.reading" version 1 { measured_at @1: i64 }\n'
+                     'trace.write(ReadingV1 { measured_at: 7 });\n').stdout,
+        "migration": run("emit-sample", 'record SampleV1 schema "sensor.sample" version 1 { temperature @1: i64 }\n'
+                         'trace.write(SampleV1 { temperature: 19 });\n').stdout,
+    }
+
+    for name, source in entries:
+        if name == "state-helper":
+            source = snippets["state"] + "\n" + source + '''
+transition replace_fix(fix: Fix)
+    reads Latest[fix.vehicle]
+    writes Latest[fix.vehicle].{measured_at, x}
+{
+    store_fix(fix);
+}
+
+replace_fix(Fix { vehicle: VehicleId(7), measured_at: MeasuredAt(12), x: 18 });
+if (Latest[VehicleId(7)].x !== 18) { fail(); }
+'''
+        result = run(name, source + suffixes.get(name, ""), inputs.get(name, b""))
+        assert result.stdout == expected_stdout.get(name, "").encode(), (name, result.stdout)
+        expected_error = {"migration": b"migration sensor.sample@1->2:toTenths\n"}
+        assert result.stderr == expected_error.get(name, b""), (name, result.stderr)
+
+print(f"Compiled and ran all {len(entries)} executable AILang snippets in SYNTAX.md.")
+PY

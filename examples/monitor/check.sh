@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/../.."
+. native/test-prerequisites.sh
+require_example_network monitor
 policy=examples/monitor/policy.ail
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
