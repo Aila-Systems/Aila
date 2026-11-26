@@ -11,9 +11,11 @@ function bufferData(slot) { return slot + 10; }
 function bufferKind() { return 1; }
 function fileKind() { return 2; }
 function socketKind() { return 4; }
+function objectKind() { return 5; }
 function descriptorKind(kind) { return kind === fileKind() || kind === socketKind(); }
 function resourceFreeList(kind) {
     if (kind === bufferKind()) { return 5; }
+    if (kind === objectKind()) { return 17; }
     return 6; // files and sockets have the same slot layout
 }
 function bufferTokenBase() { return 4294967295 + 1; }
@@ -23,7 +25,7 @@ function boundsError() { throw -2101; }
 function allocateResource(kind, capacity) {
     let previous = resourceFreeList(kind);
     let slot = readCell(previous);
-    while (slot > 0 && kind === bufferKind() && readCell(slot + 2) < capacity) {
+    while (slot > 0 && capacity > 0 && readCell(slot + 2) < capacity) {
         previous = slot;
         slot = readCell(slot);
     }
@@ -32,7 +34,9 @@ function allocateResource(kind, capacity) {
         storeCell(previous, readCell(slot));
         generation = 1 - readCell(slot + 1);
     } else {
-        slot = valueAllocate(10 + capacity * 2, 4294967295);
+        let cells = 10 + capacity * 2;
+        if (kind === objectKind()) { cells = 11 + capacity * 3; }
+        slot = valueAllocate(cells, 4294967295);
         storeCell(slot + 2, capacity);
     }
     storeCell(slot + 1, generation);
@@ -93,12 +97,94 @@ function retireResource(slot, kind) {
 }
 
 function releaseResource(slot, kind) {
+    if (kind === objectKind()) { return releaseObject(slot); }
     retireResource(slot, kind);
     if (descriptorKind(kind)) { return linuxIo(7, readCell(slot + 2), 0, 0); }
     return 0;
 }
 
 function releaseBuffer(token) { releaseResource(liveBuffer(token), bufferKind()); }
+
+// An object stores its class and a chain of initialized fields. Each field
+// stores its predecessor in the chain, the owned resource kind or zero, and
+// its value. A zero link marks a field that has never been initialized.
+function objectField(slot, index) {
+    if (index < 0 || index >= readCell(slot + 3)) { boundsError(); }
+    return slot + 11 + index * 3;
+}
+
+export function objectNew(classId, fields) {
+    if (classId < 1 || fields < 0 || fields > 4294967295) { boundsError(); }
+    const token = allocateResource(objectKind(), fields);
+    const slot = liveResource(token, objectKind());
+    storeCell(slot + 4, classId);
+    storeCell(slot + 10, -1);
+    let index = 0;
+    while (index < fields) {
+        storeCell(objectField(slot, index), 0);
+        index = index + 1;
+    }
+    return token;
+}
+
+export function objectClass(token) { return readCell(liveResource(token, objectKind()) + 4); }
+
+export function objectInitialize(token, index, kind, value) {
+    const slot = liveResource(token, objectKind());
+    const field = objectField(slot, index);
+    if (readCell(field) !== 0) { throw -2102; }
+    if (kind !== 0) {
+        if (kind !== bufferKind() && kind !== objectKind() && !descriptorKind(kind)) { throw -2102; }
+        const child = liveResource(value, kind);
+        if (child === slot) { throw -2102; }
+        unlinkOwner(child);
+    }
+    storeCell(field, readCell(slot + 10));
+    storeCell(field + 1, kind);
+    storeCell(field + 2, value);
+    storeCell(slot + 10, field);
+}
+
+export function objectRead(token, index) {
+    const field = objectField(liveResource(token, objectKind()), index);
+    if (readCell(field) === 0) { throw -2102; }
+    return readCell(field + 2);
+}
+
+export function objectWrite(token, index, value) {
+    const field = objectField(liveResource(token, objectKind()), index);
+    if (readCell(field) === 0 || readCell(field + 1) !== 0) { throw -2102; }
+    storeCell(field + 2, value);
+}
+
+function releaseObject(slot) {
+    unlinkOwner(slot);
+    // During cleanup, the detached slot's previous-owner link holds its parent.
+    storeCell(slot + 8, 0);
+    let status = 0;
+    while (slot !== 0) {
+        const field = readCell(slot + 10);
+        if (field < 0) {
+            const parent = readCell(slot + 8);
+            retireResource(slot, objectKind());
+            slot = parent;
+        } else {
+            storeCell(slot + 10, readCell(field));
+            const kind = readCell(field + 1);
+            if (kind === objectKind()) {
+                const child = liveResource(readCell(field + 2), kind);
+                storeCell(child + 8, slot);
+                slot = child;
+            } else if (kind !== 0) {
+                const closed = releaseResource(liveResource(readCell(field + 2), kind), kind);
+                if (status === 0) { status = closed; }
+            }
+        }
+    }
+    return status;
+}
+
+export function objectDrop(token) { return releaseObject(liveResource(token, objectKind())); }
 
 function stageTaskResource(token, kind) {
     const slot = liveResource(token, kind);
@@ -276,7 +362,9 @@ export function dropResources(frame, scope, unwinding) {
         if ((sameFrame && readCell(slot + 7) >= scope) || (unwinding && innerFrame)) {
             if (releaseResource(slot, readCell(slot + 5)) < 0) {
                 try {
-                    if (readCell(slot + 5) === socketKind()) { writeError("error closing an owned socket during cleanup\n"); }
+                    const kind = readCell(slot + 5);
+                    if (kind === socketKind()) { writeError("error closing an owned socket during cleanup\n"); }
+                    else if (kind === objectKind()) { writeError("error releasing an owned object during cleanup\n"); }
                     else { writeError("error closing an owned file during cleanup\n"); }
                 } catch (ignored) {}
             }
