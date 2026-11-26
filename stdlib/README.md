@@ -110,6 +110,8 @@ if (first !== 0x1f642 || close(give input) !== 0) { fail(); }
 
 `std/socket` предоставляет неблокирующие IPv4 TCP, IPv4 UDP и Unix stream. В режиме `safe` добавьте `"std/socket"` в `trusted-adapters` главного пакета. `tcp4()`, `udp4()`, `unixStream()` и `accept(use listener)` возвращают `Socket`. `close(give socket)` потребляет владельца и возвращает статус Linux. Выход из области освобождает открытый сокет, а `match spawn` и `join(give task)` передают его между потоками. [Режимы сборки](../tech_doc/BOOTSTRAP.md#режимы-safe-и-raw) · [Проверки](../native/check-owned-sockets.sh)
 
+`tcp6()` и `udp6()` работают с `IpEndpoint` семейства IPv6. `bindIpv6`, `connectIpv6` и отправка/получение датаграмм сохраняют двоичные адреса и порты. Исходящий scope ID пока равен нулю. `std/net/address` предоставляет строгий разбор и канонический вывод IPv4/IPv6, `std/net/uri` выделяет компоненты URI и HTTP(S) URL, `std/net/dns` ограничивает результаты системного NSS-резолвера размером списка и монотонным дедлайном. [IPv6 в изолированной сети](../native/check-ipv6.sh) · [Адреса, URI и DNS](../examples/network-addresses/README.md)
+
 <!-- ailang-test: std-socket -->
 ```js
 import { tcp4, parseIpv4, bindIpv4, localPort, listen, close } from "std/socket";

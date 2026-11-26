@@ -1,8 +1,66 @@
 import { readCell, storeCell, recordNew, recordGet, recordInitialize } from "./records.ail";
-import { createSocketResource, socketDescriptor, closeSocketResource, receiveSocketBytes,
-    socketPayloadLimit, bufferSlice, ownedFileDescriptor } from "./buffers.ail";
+import { appendByte, bufferReadByte, bufferReadToken, createSocketResource, socketDescriptor,
+    closeSocketResource, receiveSocketBytes, socketPayloadLimit, bufferSlice, ownedFileDescriptor } from "./buffers.ail";
+import { IpAddress, IpEndpoint } from "../net/address.ail";
 
 record Datagram { address: i64, port: i64, size: i64, copied: i64 }
+
+export protocol Ipv6Datagram {
+    method endpoint(view self) -> IpEndpoint;
+    method scopeId(view self) -> i64;
+    method size(view self) -> i64;
+    method copied(view self) -> i64;
+}
+
+class CapturedIpv6 {
+    address: Buffer<Byte>;
+    token: i64;
+    portNumber: i64;
+    scope: i64;
+    wireBytes: i64;
+    copiedBytes: i64;
+
+    init() {
+        const address = Buffer.bytes(16);
+        self.token = bufferReadToken(use address);
+        self.address = give address;
+        self.portNumber = 0;
+        self.scope = 0;
+        self.wireBytes = 0;
+        self.copiedBytes = 0;
+    }
+
+    public method capture(use self, frame: i64, wireBytes: i64, copiedBytes: i64) {
+        copyIpv6Bytes(use self.address, frame);
+        self.portNumber = addressPort(frame);
+        let scope = 0;
+        let index = 27;
+        while (index >= 24) {
+            scope = scope * 256 + recordGet(frame, index);
+            index = index - 1;
+        }
+        self.scope = scope;
+        self.wireBytes = wireBytes;
+        self.copiedBytes = copiedBytes;
+    }
+
+    public method endpoint(view self) -> IpEndpoint {
+        const bytes = Buffer.bytes(16);
+        let index = 0;
+        while (index < 16) {
+            appendByte(use bytes, bufferReadByte(self.token, index));
+            index = index + 1;
+        }
+        const address = new IpAddress(give bytes);
+        const endpoint = new IpEndpoint(give address, self.portNumber);
+        return give endpoint;
+    }
+
+    public method scopeId(view self) -> i64 { return self.scope; }
+    public method size(view self) -> i64 { return self.wireBytes; }
+    public method copied(view self) -> i64 { return self.copiedBytes; }
+}
+impl Ipv6Datagram for CapturedIpv6;
 
 function checked(status) { if (status < 0) { throw status; } return status; }
 function controlOffset() { return socketPayloadLimit(); }
@@ -39,6 +97,26 @@ function stageIpv4(ip, port) {
     return 16;
 }
 
+function stageIpv6(view endpoint: IpEndpoint) -> i64 {
+    if (endpoint.family() !== 6) { throw -97; }
+    const address = endpoint.address();
+    const port = endpoint.port();
+    const frame = socketFrame();
+    put(frame, 0, 10); // AF_INET6
+    put(frame, 1, 0);
+    put(frame, 2, port / 256);
+    put(frame, 3, port % 256);
+    let index = 4;
+    while (index < 28) {
+        let byte = 0;
+        if (index >= 8 && index < 24) { byte = address.byteAt(index - 8); }
+        put(frame, index, byte); // zero flowinfo and outgoing scope ID
+        index = index + 1;
+    }
+    checked(valueIo(80, controlOffset(), frame + 1, 28));
+    return 28;
+}
+
 function stageUnix(path) {
     const count = readCell(path);
     if (count < 1 || count > 107) { throw -22; }
@@ -57,15 +135,23 @@ function stageUnix(path) {
     return count + 3;
 }
 
-function ipv4Reply() {
-    if (valueIo(82, 0, 0) !== 16) { throw -97; }
+function addressReply(family, length) {
+    if (valueIo(82, 0, 0) !== length) { throw -97; }
     const frame = socketFrame();
-    checked(valueIo(81, controlOffset(), frame + 1, 16));
-    if (recordGet(frame, 0) !== 2 || recordGet(frame, 1) !== 0) { throw -97; }
+    checked(valueIo(81, controlOffset(), frame + 1, length));
+    if (recordGet(frame, 0) !== family || recordGet(frame, 1) !== 0) { throw -97; }
     return frame;
 }
 
-function ipv4Port(frame) { return recordGet(frame, 2) * 256 + recordGet(frame, 3); }
+function addressPort(frame) { return recordGet(frame, 2) * 256 + recordGet(frame, 3); }
+
+function copyIpv6Bytes(use target: Buffer<Byte>, frame: i64) {
+    let index = 0;
+    while (index < 16) {
+        appendByte(use target, recordGet(frame, index + 8));
+        index = index + 1;
+    }
+}
 
 export function parseIpv4(text: Bytes) {
     const bytes = valueHandle(text);
@@ -98,6 +184,8 @@ export function parseIpv4(text: Bytes) {
 
 export function tcp4() -> Socket { return socketHandle(createSocketResource(22, 2)); }
 export function udp4() -> Socket { return socketHandle(createSocketResource(22, 3)); }
+export function tcp6() -> Socket { return socketHandle(createSocketResource(22, 6)); }
+export function udp6() -> Socket { return socketHandle(createSocketResource(22, 7)); }
 export function unixStream() -> Socket { return socketHandle(createSocketResource(22, 1)); }
 
 export function socketIdentity(use socket: Socket) { return resourceHandle(use socket); }
@@ -105,6 +193,11 @@ export function socketIdentity(use socket: Socket) { return resourceHandle(use s
 export function bindIpv4(use socket: Socket, ip, port) {
     const fd = socketDescriptor(resourceHandle(use socket), 2, 0);
     return checked(linuxIo(23, fd, stageIpv4(ip, port), 0));
+}
+
+export function bindIpv6(use socket: Socket, view endpoint: IpEndpoint) -> i64 {
+    const fd = socketDescriptor(resourceHandle(use socket), 10, 0);
+    return checked(linuxIo(23, fd, stageIpv6(view endpoint), 0));
 }
 
 export function bindDevice(use socket: Socket, name: Bytes) {
@@ -150,6 +243,11 @@ export function connectIpv4(use socket: Socket, ip, port) {
     return connectStatus(linuxIo(26, fd, stageIpv4(ip, port), 0));
 }
 
+export function connectIpv6(use socket: Socket, view endpoint: IpEndpoint) -> i64 {
+    const fd = socketDescriptor(resourceHandle(use socket), 10, 0);
+    return connectStatus(linuxIo(26, fd, stageIpv6(view endpoint), 0));
+}
+
 export function connectUnix(use socket: Socket, path: Bytes) {
     const fd = socketDescriptor(resourceHandle(use socket), 1, 1);
     return connectStatus(linuxIo(26, fd, stageUnix(valueHandle(path)), 0));
@@ -160,8 +258,19 @@ export function finishConnect(use socket: Socket) {
 }
 
 export function localPort(use socket: Socket) {
-    checked(linuxIo(30, socketDescriptor(resourceHandle(use socket), 2, 0), 0, 0));
-    return ipv4Port(ipv4Reply());
+    checked(linuxIo(30, socketDescriptor(resourceHandle(use socket), 0, 0), 0, 0));
+    if (valueIo(82, 0, 0) === 16) { return addressPort(addressReply(2, 16)); }
+    return addressPort(addressReply(10, 28));
+}
+
+export function localIpv6(use socket: Socket) -> IpEndpoint {
+    checked(linuxIo(30, socketDescriptor(resourceHandle(use socket), 10, 0), 0, 0));
+    const frame = addressReply(10, 28);
+    const bytes = Buffer.bytes(16);
+    copyIpv6Bytes(use bytes, frame);
+    const address = new IpAddress(give bytes);
+    const endpoint = new IpEndpoint(give address, addressPort(frame));
+    return give endpoint;
 }
 
 function setPollEntry(frame, offset, fd, events) {
@@ -261,15 +370,20 @@ export function sendToIpv4(use socket: Socket, value: Bytes, start, count, ip, p
     return sendSlice(fd, valueHandle(value), start, count, stageIpv4(ip, port), true);
 }
 
+export function sendToIpv6(use socket: Socket, value: Bytes, start: i64, count: i64, view endpoint: IpEndpoint) -> i64 {
+    const fd = socketDescriptor(resourceHandle(use socket), 10, 2);
+    return sendSlice(fd, valueHandle(value), start, count, stageIpv6(view endpoint), true);
+}
+
 export function sendDatagram(use socket: Socket, use buffer: Buffer<Byte>, start, count) {
-    const fd = socketDescriptor(resourceHandle(use socket), 2, 2);
+    const fd = socketDescriptor(resourceHandle(use socket), 0, 2);
     if (count > socketPayloadLimit()) { throw -2101; }
     const payload = bufferSlice(resourceHandle(use buffer), start, count);
     return sendPayload(fd, payload, count, 0);
 }
 
 export function receiveDatagram(use socket: Socket, use buffer: Buffer<Byte>, count) {
-    const fd = socketDescriptor(resourceHandle(use socket), 2, 2);
+    const fd = socketDescriptor(resourceHandle(use socket), 0, 2);
     return receiveSocketBytes(fd, resourceHandle(use buffer), count, 1);
 }
 
@@ -280,13 +394,25 @@ export function receiveInto(use socket: Socket, use buffer: Buffer<Byte>, count)
 export function receiveFromIpv4(use socket: Socket, use buffer: Buffer<Byte>, count) -> Datagram {
     const fd = socketDescriptor(resourceHandle(use socket), 2, 2);
     const size = receiveSocketBytes(fd, resourceHandle(use buffer), count, 1);
-    const frame = ipv4Reply();
+    const frame = addressReply(2, 16);
     const address = recordGet(frame, 4) * 16777216 + recordGet(frame, 5) * 65536
         + recordGet(frame, 6) * 256 + recordGet(frame, 7);
     let copied = size;
     if (copied > count) { copied = count; }
     if (copied > socketPayloadLimit()) { copied = socketPayloadLimit(); }
-    return Datagram { address: address, port: ipv4Port(frame), size: size, copied: copied };
+    return Datagram { address: address, port: addressPort(frame), size: size, copied: copied };
+}
+
+export function receiveFromIpv6(use socket: Socket, use buffer: Buffer<Byte>, count: i64) -> Ipv6Datagram {
+    const fd = socketDescriptor(resourceHandle(use socket), 10, 2);
+    const result = new CapturedIpv6();
+    const size = receiveSocketBytes(fd, resourceHandle(use buffer), count, 1);
+    let copied = size;
+    if (copied > count) { copied = count; }
+    if (copied > socketPayloadLimit()) { copied = socketPayloadLimit(); }
+    (use result).capture(addressReply(10, 28), size, copied);
+    const datagram: Ipv6Datagram = give result;
+    return give datagram;
 }
 
 export function close(take socket: Socket) { return closeSocketResource(resourceHandle(use socket)); }

@@ -9,6 +9,7 @@
 | gzip и дайджесты | Сжатие потоков, проверка CRC32 и SHA-256 | zlib-ng compat 2.3.3, `libz.so.1`, OpenSSL 3 | `sh examples/gzip-stream/check.sh` |
 | ZIP32 | Извлечение обычных файлов из проверенного плоского контейнера | `libz.so.1` и libffi | `sh examples/zip-flat/check.sh` |
 | Unicode и регулярные выражения | Графемы, нормализация, явная локаль и поиск по байтовым смещениям | ICU 77.1, Unicode 16.0, CLDR 47.0, PCRE2 10.47 | `sh examples/localization/check.sh` |
+| DNS | Получить IPv4 и IPv6 через системное разрешение имён с пределом и дедлайном | glibc NSS, libffi, локальная подмена задержки резолвера | `sh examples/network-addresses/check.sh` |
 | Ed25519 | Подписать и проверить публичные тестовые векторы, различить неверную подпись и отсутствующую возможность | OpenSSL 3.5.7, `libcrypto.so.3` и libffi | `sh examples/ed25519/check.sh` |
 | GUI | Открыть окно GTK и завершить приложение кнопкой Close | GTK 3.24.52, libffi, Xvfb, xauth, xdotool | `sh examples/gtk/check.sh` |
 

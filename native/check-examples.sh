@@ -59,6 +59,7 @@ run_live monitor
 run_live ed25519
 run_live gzip-stream
 run_live localization
+run_live network-addresses
 run_live zip-flat
 sh examples/event-log/check.sh
 sh examples/kv-store/check.sh
