@@ -83,7 +83,7 @@ AILANG
 "$work/values"
 
 for profile in '' --release; do
-    for suite in string collections string-map json-writer; do
+    for suite in string collections string-map json-writer calendar; do
         "$compiler" --safe ${profile:+"$profile"} "stdlib/tests/$suite.ail" -o "$work/sdk-test"
         "$work/sdk-test"
     done

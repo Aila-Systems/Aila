@@ -26,6 +26,7 @@ cmp "$work/input" "$work/echo"
 native/ailang core run examples/core/echo.ail "$work/input" > "$work/core"
 cmp "$work/input" "$work/core"
 sh examples/log-frequency/check.sh
+sh examples/calendar-reminders/check.sh
 
 native/ailang test --manifest-path examples/packet/ailang.toml --target-dir "$work/packet"
 native/ailang run examples/packet/position.ail examples/packet/late-packet.trace > "$work/replay"
