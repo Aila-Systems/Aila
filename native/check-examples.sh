@@ -49,6 +49,7 @@ sh native/check-doc-examples.sh "${AILANGC:-target/native/ailangc}"
 
 run_live http
 run_live monitor
+run_live sqlite-http
 run_live tunnel
 run_live gtk
 printf '%s\n' 'AILang example checks finished.'

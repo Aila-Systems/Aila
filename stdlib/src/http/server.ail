@@ -1,0 +1,425 @@
+import { appendByte, appendBytes, bufferByteAt, bufferLength, byteAt, byteLength } from "../bytes.ail";
+import { bufferReadByte, bufferReadToken, bufferRemaining } from "../internal/buffers.ail";
+import { sendStreamBuffer } from "../internal/sockets.ail";
+import { receiveInto, waitSocket } from "../socket.ail";
+import { Reader } from "../stream.ail";
+import { String, StringBuilder } from "../string.ail";
+import { monotonicMillis } from "../time.ail";
+
+function headerLimit() { return 8192; }
+
+function headerToken(byte: i64) -> i64 {
+    return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+        || byte === 33 || (byte >= 35 && byte <= 39) || byte === 42 || byte === 43
+        || byte === 45 || byte === 46 || byte === 94 || byte === 95 || byte === 96
+        || byte === 124 || byte === 126;
+}
+
+function whitespace(byte: i64) -> i64 { return byte === 32 || byte === 9; }
+
+function spanIs(token: i64, start: i64, end: i64, value: Bytes, insensitive: i64) -> i64 {
+    const size = byteLength(value);
+    if (end - start !== size) { return false; }
+    let index = 0;
+    while (index < size) {
+        let byte = bufferReadByte(token, start + index);
+        if (insensitive && byte >= 65 && byte <= 90) { byte = byte + 32; }
+        if (byte !== byteAt(value, index)) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function lineEnd(token: i64, start: i64, end: i64) -> i64 {
+    let at = start;
+    while (at + 1 < end) {
+        if (bufferReadByte(token, at) === 13 && bufferReadByte(token, at + 1) === 10) { return at; }
+        at = at + 1;
+    }
+    throw -400;
+}
+
+function headerEnd(use input: Buffer<Byte>, previous: i64, end: i64) -> i64 {
+    let at = previous - 3;
+    if (at < 0) { at = 0; }
+    while (at + 3 < end) {
+        if (bufferByteAt(use input, at) === 13 && bufferByteAt(use input, at + 1) === 10
+            && bufferByteAt(use input, at + 2) === 13 && bufferByteAt(use input, at + 3) === 10) {
+                return at + 4;
+            }
+        at = at + 1;
+    }
+    return 0;
+}
+
+class HttpHeader {
+    methodCode: i64;
+    pathStart: i64;
+    pathEnd: i64;
+    bodyStart: i64;
+    size: i64;
+    hasLength: i64;
+    hasHost: i64;
+    typeStart: i64;
+    typeEnd: i64;
+
+    init() {
+        self.methodCode = 0;
+        self.pathStart = 0;
+        self.pathEnd = 0;
+        self.bodyStart = 0;
+        self.size = 0;
+        self.hasLength = false;
+        self.hasHost = false;
+        self.typeStart = 0;
+        self.typeEnd = 0;
+    }
+
+    public method isGet(view self) -> i64 { return self.methodCode === 1; }
+    public method isPost(view self) -> i64 { return self.methodCode === 2; }
+    public method targetStart(view self) -> i64 { return self.pathStart; }
+    public method targetEnd(view self) -> i64 { return self.pathEnd; }
+    public method bodyOffset(view self) -> i64 { return self.bodyStart; }
+    public method bodySize(view self) -> i64 { return self.size; }
+    public method contentTypeStart(view self) -> i64 { return self.typeStart; }
+    public method contentTypeEnd(view self) -> i64 { return self.typeEnd; }
+
+    method requestLine(use self, token: i64, end: i64) {
+        let at = 0;
+        while (at < end && headerToken(bufferReadByte(token, at))) { at = at + 1; }
+        if (at === 0 || at === end || bufferReadByte(token, at) !== 32) { throw -400; }
+        let code = 0;
+        if (spanIs(token, 0, at, Bytes("GET"), false)) { code = 1; }
+        else if (spanIs(token, 0, at, Bytes("POST"), false)) { code = 2; }
+        const start = at + 1;
+        if (start === end || bufferReadByte(token, start) !== 47) { throw -400; }
+        at = start;
+        while (at < end && bufferReadByte(token, at) !== 32) {
+            const byte = bufferReadByte(token, at);
+            if (byte < 33 || byte > 126 || byte === 35) { throw -400; }
+            at = at + 1;
+        }
+        if (at === end || at - start > 256 || !spanIs(token, at + 1, end, Bytes("HTTP/1.1"), false)) {
+            throw -400;
+        }
+        if (code === 0) { throw -405; }
+        self.methodCode = code;
+        self.pathStart = start;
+        self.pathEnd = at;
+    }
+
+    method contentLength(use self, token: i64, start: i64, end: i64, maxBody: i64) {
+        if (self.hasLength || start === end) { throw -400; }
+        let at = start;
+        let size = 0;
+        while (at < end) {
+            const digit = bufferReadByte(token, at) - 48;
+            if (digit < 0 || digit > 9) { throw -400; }
+            size = size * 10 + digit;
+            if (size > maxBody) { throw -413; }
+            at = at + 1;
+        }
+        self.hasLength = true;
+        self.size = size;
+    }
+
+    method host(use self, token: i64, start: i64, end: i64) {
+        if (self.hasHost || start === end) { throw -400; }
+        let at = start;
+        while (at < end) {
+            const byte = bufferReadByte(token, at);
+            if (byte <= 32 || byte > 126 || byte === 44 || byte === 47 || byte === 92) { throw -400; }
+            at = at + 1;
+        }
+        self.hasHost = true;
+    }
+
+    method field(use self, token: i64, start: i64, end: i64, maxBody: i64) {
+        let colon = start;
+        while (colon < end && headerToken(bufferReadByte(token, colon))) { colon = colon + 1; }
+        if (colon === start || colon === end || bufferReadByte(token, colon) !== 58) { throw -400; }
+        let first = colon + 1;
+        let last = end;
+        while (first < last && whitespace(bufferReadByte(token, first))) { first = first + 1; }
+        while (first < last && whitespace(bufferReadByte(token, last - 1))) { last = last - 1; }
+        let at = first;
+        while (at < last) {
+            const byte = bufferReadByte(token, at);
+            if ((byte < 32 && byte !== 9) || byte === 127) { throw -400; }
+            at = at + 1;
+        }
+        if (spanIs(token, start, colon, Bytes("host"), true)) {
+            (use self).host(token, first, last);
+        } else if (spanIs(token, start, colon, Bytes("content-length"), true)) {
+            (use self).contentLength(token, first, last, maxBody);
+        } else if (spanIs(token, start, colon, Bytes("transfer-encoding"), true)) {
+            throw -400;
+        } else if (spanIs(token, start, colon, Bytes("expect"), true)) {
+            throw -417;
+        } else if (spanIs(token, start, colon, Bytes("content-type"), true)) {
+            if (self.typeStart > 0 || first === last) { throw -400; }
+            self.typeStart = first;
+            self.typeEnd = last;
+        }
+    }
+
+    public method parse(use self, use input: Buffer<Byte>, end: i64, maxBody: i64) {
+        const token = bufferReadToken(use input);
+        const first = lineEnd(token, 0, end);
+        (use self).requestLine(token, first);
+        let at = first + 2;
+        let fields = 0;
+        while (at < end - 2) {
+            const next = lineEnd(token, at, end);
+            (use self).field(token, at, next, maxBody);
+            at = next + 2;
+            fields = fields + 1;
+            if (fields > 64) { throw -431; }
+        }
+        if (at !== end - 2 || !self.hasHost || (self.isGet() && self.size !== 0)) { throw -400; }
+        if (self.isPost() && !self.hasLength) { throw -411; }
+        self.bodyStart = end;
+    }
+}
+
+function copySpan(token: i64, first: i64, end: i64) -> Buffer<Byte> {
+    const result = Buffer.bytes(end - first);
+    let at = first;
+    while (at < end) {
+        appendByte(use result, bufferReadByte(token, at));
+        at = at + 1;
+    }
+    return give result;
+}
+
+class HttpBodyReader {
+    data: Buffer<Byte>;
+    token: i64;
+    size: i64;
+    offset: i64;
+
+    init(take data: Buffer<Byte>) {
+        self.token = bufferReadToken(use data);
+        self.size = bufferLength(use data);
+        self.data = give data;
+        self.offset = 0;
+    }
+
+    public method read(use self, use target: Buffer<Byte>, count: i64) -> i64 {
+        if (count < 0 || count > bufferRemaining(use target)) { throw -2101; }
+        let end = self.size;
+        if (end - self.offset > count) { end = self.offset + count; }
+        const length = end - self.offset;
+        while (self.offset < end) {
+            appendByte(use target, bufferReadByte(self.token, self.offset));
+            self.offset = self.offset + 1;
+        }
+        return length;
+    }
+}
+impl Reader for HttpBodyReader;
+
+export class HttpRequest {
+    data: Buffer<Byte>;
+    header: HttpHeader;
+    token: i64;
+
+    init(take data: Buffer<Byte>, take header: HttpHeader) {
+        self.token = bufferReadToken(use data);
+        self.data = give data;
+        self.header = give header;
+    }
+
+    public method isGet(view self) -> i64 { return self.header.isGet(); }
+    public method isPost(view self) -> i64 { return self.header.isPost(); }
+    public method bodySize(view self) -> i64 { return self.header.bodySize(); }
+
+    public method targetIs(view self, target: Bytes) -> i64 {
+        return spanIs(self.token, self.header.targetStart(), self.header.targetEnd(), target, false);
+    }
+
+    public method target(view self) -> String {
+        const data = copySpan(self.token, self.header.targetStart(), self.header.targetEnd());
+        const result = new String(give data);
+        return give result;
+    }
+
+    public method mediaTypeIs(view self, media: Bytes) -> i64 {
+        const start = self.header.contentTypeStart();
+        let end = self.header.contentTypeEnd();
+        if (start === end) { return false; }
+        let at = start;
+        while (at < end && bufferReadByte(self.token, at) !== 59) { at = at + 1; }
+        end = at;
+        while (end > start && whitespace(bufferReadByte(self.token, end - 1))) { end = end - 1; }
+        return spanIs(self.token, start, end, media, true);
+    }
+
+    public method body(view self) -> Reader {
+        const start = self.header.bodyOffset();
+        const data = copySpan(self.token, start, start + self.header.bodySize());
+        const result: Reader = new HttpBodyReader(give data);
+        return give result;
+    }
+}
+
+function now() -> i64 {
+    const time = monotonicMillis();
+    if (time < 0) { throw time; }
+    return time;
+}
+
+function appendNumber(use output: Buffer<Byte>, value: i64) {
+    const builder = new StringBuilder(20);
+    (use builder).appendI64(value);
+    const text = (give builder).finish();
+    let at = 0;
+    while (at < text.byteLength()) {
+        appendByte(use output, text.byteAt(at));
+        at = at + 1;
+    }
+}
+
+function statusLine(status: i64) -> Bytes {
+    if (status === 200) { return Bytes("200 OK"); }
+    if (status === 201) { return Bytes("201 Created"); }
+    if (status === 400) { return Bytes("400 Bad Request"); }
+    if (status === 404) { return Bytes("404 Not Found"); }
+    if (status === 405) { return Bytes("405 Method Not Allowed"); }
+    if (status === 408) { return Bytes("408 Request Timeout"); }
+    if (status === 409) { return Bytes("409 Conflict"); }
+    if (status === 411) { return Bytes("411 Length Required"); }
+    if (status === 413) { return Bytes("413 Content Too Large"); }
+    if (status === 415) { return Bytes("415 Unsupported Media Type"); }
+    if (status === 417) { return Bytes("417 Expectation Failed"); }
+    if (status === 431) { return Bytes("431 Request Header Fields Too Large"); }
+    if (status === 500) { return Bytes("500 Internal Server Error"); }
+    if (status === 503) { return Bytes("503 Service Unavailable"); }
+    throw -2101;
+}
+
+export class HttpConnection {
+    socket: Socket;
+    timeout: i64;
+    requestRead: i64;
+    responseStarted: i64;
+
+    init(take socket: Socket, timeoutMillis: i64) {
+        if (timeoutMillis < 1 || timeoutMillis > 2147483647) { throw -2101; }
+        self.socket = give socket;
+        self.timeout = timeoutMillis;
+        self.requestRead = false;
+        self.responseStarted = false;
+    }
+
+    method wait(use self, events: i64, deadline: i64) io {
+        const remaining = deadline - now();
+        if (remaining <= 0 || waitSocket(use self.socket, events, remaining) === 0) { throw -110; }
+    }
+
+    method receive(use self, use input: Buffer<Byte>, count: i64, deadline: i64) -> i64 io {
+        while (true) {
+            if (now() >= deadline) { throw -110; }
+            try { return receiveInto(use self.socket, use input, count); }
+            catch (error) {
+                if (error !== -11) { throw error; }
+                (use self).wait(1, deadline);
+            }
+        }
+        return 0;
+    }
+
+    public method request(use self, maxBody: i64) -> HttpRequest io {
+        if (self.requestRead || self.responseStarted || maxBody < 0 || maxBody > 1048576) { throw -2101; }
+        self.requestRead = true;
+        const data = Buffer.bytes(headerLimit() + maxBody);
+        const deadline = now() + self.timeout;
+        let size = 0;
+        let boundary = 0;
+        while (boundary === 0) {
+            if (size === headerLimit()) { throw -431; }
+            const count = (use self).receive(use data, headerLimit() - size, deadline);
+            if (count === 0) { throw -400; }
+            boundary = headerEnd(use data, size, size + count);
+            size = size + count;
+        }
+        const header = new HttpHeader();
+        (use header).parse(use data, boundary, maxBody);
+        const end = boundary + header.bodySize();
+        if (size > end) { throw -400; }
+        while (size < end) {
+            const count = (use self).receive(use data, end - size, deadline);
+            if (count === 0) { throw -400; }
+            size = size + count;
+        }
+        const result = new HttpRequest(give data, give header);
+        return give result;
+    }
+
+    method sendAll(use self, use data: Buffer<Byte>, deadline: i64) io {
+        const size = bufferLength(use data);
+        let offset = 0;
+        while (offset < size) {
+            if (now() >= deadline) { throw -110; }
+            try {
+                const count = sendStreamBuffer(use self.socket, use data, offset, size - offset);
+                if (count <= 0 || count > size - offset) { throw -5; }
+                offset = offset + count;
+            } catch (error) {
+                if (error !== -11) { throw error; }
+                (use self).wait(4, deadline);
+            }
+        }
+    }
+
+    public method respond(use self, status: i64, media: Bytes, view requestId: String, use body: Buffer<Byte>) io {
+        if (self.responseStarted || requestId.byteLength() < 1 || requestId.byteLength() > 128
+            || byteLength(media) < 1 || byteLength(media) > 128) { throw -2101; }
+        const header = Buffer.bytes(512);
+        appendBytes(use header, Bytes("HTTP/1.1 "));
+        appendBytes(use header, statusLine(status));
+        appendBytes(use header, Bytes("\r\nConnection: close\r\nCache-Control: no-store\r\n"));
+        if (status === 405) { appendBytes(use header, Bytes("Allow: GET, POST\r\n")); }
+        appendBytes(use header, Bytes("Content-Type: "));
+        let at = 0;
+        while (at < byteLength(media)) {
+            const byte = byteAt(media, at);
+            if (byte < 32 || byte > 126) { throw -22; }
+            appendByte(use header, byte);
+            at = at + 1;
+        }
+        appendBytes(use header, Bytes("\r\nContent-Length: "));
+        appendNumber(use header, bufferLength(use body));
+        appendBytes(use header, Bytes("\r\nX-Request-ID: "));
+        at = 0;
+        while (at < requestId.byteLength()) {
+            const byte = requestId.byteAt(at);
+            if (!headerToken(byte)) { throw -22; }
+            appendByte(use header, byte);
+            at = at + 1;
+        }
+        appendBytes(use header, Bytes("\r\n\r\n"));
+        self.responseStarted = true;
+        const deadline = now() + self.timeout;
+        (use self).sendAll(use header, deadline);
+        (use self).sendAll(use body, deadline);
+    }
+}
+
+export class HttpResponse {
+    code: i64;
+    media: Bytes;
+    body: Buffer<Byte>;
+
+    init(status: i64, media: Bytes, take body: Buffer<Byte>) {
+        self.code = status;
+        self.media = media;
+        self.body = give body;
+    }
+
+    public method status(view self) -> i64 { return self.code; }
+
+    public method send(use self, use connection: HttpConnection, view requestId: String) io {
+        (use connection).respond(self.code, self.media, view requestId, use self.body);
+    }
+}

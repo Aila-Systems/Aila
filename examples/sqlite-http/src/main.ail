@@ -1,0 +1,318 @@
+import { appendByte, appendBytes, bufferByteAt } from "std/bytes";
+import { Arguments } from "std/cli";
+import { SystemClocks } from "std/clock";
+import { callBytes } from "std/ffi-bytes";
+import { HttpConnection, HttpRequest, HttpResponse } from "std/http/server";
+import { JsonReader } from "std/json/reader";
+import { accept, bindIpv4, listen, localPort, parseIpv4, tcp4, waitSocket } from "std/socket";
+import { SqlBatch, SqliteDatabase, SqlParameters, SqlRows } from "std/sqlite";
+import { Reader } from "std/stream";
+import { String, StringBuilder, decodeUtf8 } from "std/string";
+
+function appendText(use target: Buffer<Byte>, view text: String) {
+    let index = 0;
+    while (index < text.byteLength()) {
+        appendByte(use target, text.byteAt(index));
+        index = index + 1;
+    }
+}
+
+function numberText(number: i64) -> String {
+    const builder = new StringBuilder(20);
+    (use builder).appendI64(number);
+    const text = (give builder).finish();
+    return give text;
+}
+
+function logText(view value: String) {
+    let index = 0;
+    while (index < value.byteLength()) {
+        writeError(value.byteAt(index));
+        index = index + 1;
+    }
+}
+
+function logNumber(number: i64) {
+    const text = numberText(number);
+    logText(view text);
+}
+
+function appendNumber(use target: Buffer<Byte>, number: i64) {
+    const text = numberText(number);
+    appendText(use target, view text);
+}
+
+function hexDigit(digit: i64) -> i64 {
+    if (digit < 10) { return digit + 48; }
+    return digit + 87;
+}
+
+function appendQuoted(use target: Buffer<Byte>, view text: String) {
+    appendByte(use target, 34);
+    let index = 0;
+    while (index < text.byteLength()) {
+        const byte = text.byteAt(index);
+        if (byte === 34 || byte === 92) {
+            appendByte(use target, 92);
+            appendByte(use target, byte);
+        } else if (byte < 32) {
+            appendBytes(use target, Bytes("\\u00"));
+            appendByte(use target, hexDigit(byte / 16));
+            appendByte(use target, hexDigit(byte % 16));
+        } else {
+            appendByte(use target, byte);
+        }
+        index = index + 1;
+    }
+    appendByte(use target, 34);
+}
+
+function addRow(use json: JsonReader, use batch: SqlBatch, view statement: String, view idField: String, view nameField: String) {
+    const name = new StringBuilder(1024);
+    let id = 0;
+    let hasName = false;
+    while ((use json).next() && !json.isObjectEnd()) {
+        if (!json.isName()) { throw -400; }
+        const isId = json.nameEquals(view idField);
+        const isName = json.nameEquals(view nameField);
+        if (!(use json).next()) { throw -400; }
+        if (isId && id === 0 && json.isNumber()) {
+            id = json.integer();
+            if (id <= 0) { throw -400; }
+        } else if (isName && !hasName && json.isString()) {
+            const text = json.text();
+            if (text.byteLength() === 0) { throw -400; }
+            (use name).append(view text);
+            hasName = true;
+        } else {
+            throw -400;
+        }
+    }
+    if (!json.isObjectEnd() || !hasName || id === 0) { throw -400; }
+    const text = (give name).finish();
+    const parameters = new SqlParameters(1036);
+    (use parameters).addInteger(id);
+    (use parameters).addText(view text);
+    (use batch).add(view statement, view parameters);
+}
+
+function parseObjects(take input: Reader, use batch: SqlBatch, view statement: String) -> i64 {
+    const id = decodeUtf8(Bytes("id"));
+    const name = decodeUtf8(Bytes("name"));
+    const json = new JsonReader(give input, 512, 1024, 2);
+    if (!(use json).next() || !json.isArrayStart()) { throw -400; }
+    let count = 0;
+    while ((use json).next() && !json.isArrayEnd()) {
+        if (!json.isObjectStart() || count >= 32) { throw -400; }
+        addRow(use json, use batch, view statement, view id, view name);
+        count = count + 1;
+    }
+    if (!json.isArrayEnd() || count === 0 || (use json).next()) { throw -400; }
+    return count;
+}
+
+class ObjectStore {
+    database: SqliteDatabase;
+    insertSql: String;
+    selectSql: String;
+
+    init(path: Bytes) {
+        self.database = new SqliteDatabase(Bytes("sqlite"), path);
+        self.insertSql = decodeUtf8(Bytes("INSERT INTO objects(id, name) VALUES (?1, ?2)"));
+        self.selectSql = decodeUtf8(Bytes("SELECT id, name FROM objects WHERE id = ?1"));
+    }
+
+    public method initialize(view self) io {
+        const schema = decodeUtf8(Bytes("CREATE TABLE IF NOT EXISTS objects (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"));
+        const parameters = new SqlParameters(0);
+        const batch = new SqlBatch(true, 128);
+        (use batch).add(view schema, view parameters);
+        const result = self.database.run(view batch, 0);
+    }
+
+    public method insert(view self, take input: Reader) -> i64 io {
+        const batch = new SqlBatch(true, 12288);
+        let rows = 0;
+        try {
+            rows = parseObjects(give input, use batch, view self.insertSql);
+        } catch (error) {
+            if (error === -400 || error === -22 || error === -7 || error === -84 || error === -34
+                || error === -2110 || error === -2101) { throw -400; }
+            throw error;
+        }
+        const result = self.database.run(view batch, 0);
+        return rows;
+    }
+
+    public method find(view self, id: i64) -> SqlRows io {
+        const batch = new SqlBatch(false, 128);
+        const parameters = new SqlParameters(9);
+        (use parameters).addInteger(id);
+        (use batch).add(view self.selectSql, view parameters);
+        const result = self.database.run(view batch, 1038);
+        return give result;
+    }
+}
+
+function objectId(view request: HttpRequest) -> i64 {
+    const target = request.target();
+    const size = target.byteLength();
+    if (size < 10 || size > 28) { throw -404; }
+    const prefix = target.slice(0, 9);
+    const expected = decodeUtf8(Bytes("/objects/"));
+    if (!prefix.equals(view expected)) { throw -404; }
+    let index = 9;
+    while (index < size) {
+        const byte = target.byteAt(index);
+        if (byte < 48 || byte > 57) { throw -404; }
+        index = index + 1;
+    }
+    const digits = target.slice(9, size);
+    try {
+        const id = digits.parseI64();
+        if (id > 0) { return id; }
+    } catch (error) {
+        if (error !== -34) { throw error; }
+    }
+    throw -404;
+    return 0;
+}
+
+function created(count: i64) -> HttpResponse {
+    const body = Buffer.bytes(32);
+    appendBytes(use body, Bytes("{\"created\":"));
+    appendNumber(use body, count);
+    appendByte(use body, 125);
+    const response = new HttpResponse(201, Bytes("application/json"), give body);
+    return give response;
+}
+
+function objectResponse(id: i64, view name: String) -> HttpResponse {
+    const body = Buffer.bytes(48 + name.byteLength() * 6);
+    appendBytes(use body, Bytes("{\"id\":"));
+    appendNumber(use body, id);
+    appendBytes(use body, Bytes(",\"name\":"));
+    appendQuoted(use body, view name);
+    appendByte(use body, 125);
+    const response = new HttpResponse(200, Bytes("application/json"), give body);
+    return give response;
+}
+
+function errorResponse(status: i64) -> HttpResponse {
+    const body = Buffer.bytes(32);
+    appendBytes(use body, Bytes("{\"status\":"));
+    appendNumber(use body, status);
+    appendByte(use body, 125);
+    const response = new HttpResponse(status, Bytes("application/json"), give body);
+    return give response;
+}
+
+function route(view store: ObjectStore, view request: HttpRequest) -> HttpResponse {
+    if (request.isPost()) {
+        if (!request.targetIs(Bytes("/objects"))) { throw -404; }
+        if (!request.mediaTypeIs(Bytes("application/json"))) { throw -415; }
+        const input = request.body();
+        const response = created(store.insert(give input));
+        return give response;
+    }
+    const id = objectId(view request);
+    const rows = store.find(id);
+    if (!(use rows).next()) { throw -404; }
+    const name = rows.text(1);
+    const response = objectResponse(rows.integer(0), view name);
+    return give response;
+}
+
+function responseStatus(error: i64) -> i64 {
+    if (error === -17) { return 409; }
+    if (error === -110) { return 408; }
+    if (error === -16 || error === -12 || error === -28) { return 503; }
+    if (error === -400 || error === -404 || error === -405 || error === -411) { return 0 - error; }
+    if (error === -413 || error === -415 || error === -417 || error === -431) { return 0 - error; }
+    return 500;
+}
+
+function responseFor(view store: ObjectStore, use connection: HttpConnection) -> HttpResponse {
+    try {
+        const request = (use connection).request(8192);
+        const response = route(view store, view request);
+        return give response;
+    } catch (error) {
+        const response = errorResponse(responseStatus(error));
+        return give response;
+    }
+    const fallback = errorResponse(500);
+    return give fallback;
+}
+
+function requestId(port: i64, started: i64, sequence: i64) -> String {
+    const builder = new StringBuilder(62);
+    (use builder).appendI64(port);
+    (use builder).appendScalar(45);
+    (use builder).appendI64(started);
+    (use builder).appendScalar(45);
+    (use builder).appendI64(sequence);
+    const id = (give builder).finish();
+    return give id;
+}
+
+function serveClient(take socket: Socket, view store: ObjectStore, view id: String) {
+    const connection = new HttpConnection(give socket, 1000);
+    const response = responseFor(view store, use connection);
+    let delivered = 0;
+    try {
+        (use response).send(use connection, view id);
+        delivered = 1;
+    } catch (error) {}
+    writeError("request id="); logText(view id);
+    writeError(" status="); logNumber(response.status());
+    writeError(" delivered="); logNumber(delivered);
+    writeError("\n");
+}
+
+function serve(view store: ObjectStore, port: i64) {
+    const listener = tcp4();
+    bindIpv4(use listener, parseIpv4(Bytes("127.0.0.1")), port);
+    listen(use listener, 16);
+    const assigned = localPort(use listener);
+    const clock = new SystemClocks();
+    const started = clock.monotonicNow();
+    writeError("listening port="); logNumber(assigned); writeError("\n");
+    let count = 0;
+    while (true) {
+        if (waitSocket(use listener, 1, 1000) === 0) { continue; }
+        try {
+            const client = accept(use listener);
+            count = count + 1;
+            const id = requestId(assigned, started.milliseconds(), count);
+            serveClient(give client, view store, view id);
+        } catch (error) {
+            if (error !== -11 && error !== -4) { throw error; }
+        }
+    }
+}
+
+function checkProvider() {
+    const version = Buffer.bytes(1);
+    const count = callBytes(Bytes("sqlite"), Bytes(""), 0, 0, use version, 1);
+    if (count !== 1 || bufferByteAt(use version, 0) !== 1) { throw -71; }
+}
+
+const arguments = new Arguments();
+const path = arguments.get(1);
+const portArgument = arguments.get(2);
+const extra = arguments.get(3);
+if (!path.present() || extra.present()) {
+    writeError("usage: sqlite-http DATABASE [PORT]\n");
+    fail();
+}
+let port = 0;
+if (portArgument.present()) {
+    const text: String = decodeUtf8(portArgument.bytes());
+    port = text.parseI64();
+    if (port < 0 || port > 65535) { throw -22; }
+}
+checkProvider();
+const store = new ObjectStore(path.bytes());
+store.initialize();
+serve(view store, port);
