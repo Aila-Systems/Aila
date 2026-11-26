@@ -8,11 +8,15 @@ trap 'rm -rf -- "$work"' EXIT
 reject() {
     diagnostic=$1
     source=$2
+    shift 2
     status=0
-    "$compiler" --safe --check "$source" > "$work/out" 2> "$work/error" || status=$?
+    "$compiler" --safe --check "$source" "$@" > "$work/out" 2> "$work/error" || status=$?
     [ "$status" = 2 ]
     [ ! -s "$work/out" ]
-    grep -Fq "$diagnostic" "$work/error"
+    if ! grep -Fq "$diagnostic" "$work/error"; then
+        cat "$work/error" >&2
+        return 1
+    fi
 }
 
 cat > "$work/ownership.ail" <<'AIL'
@@ -167,3 +171,51 @@ mix(view counter, use counter);
 AIL
 reject 'OWN005 resource appears twice in this call' "$work/mixed-borrows.ail"
 printf '%s\n' 'Public and private methods, read-only views and exclusive receivers verified.'
+
+for unit in road rail; do
+    mkdir -p "$work/$unit/src"
+    cat > "$work/$unit/ailang.toml" <<EOF
+[package]
+name = "$unit"
+version = "0.1.0"
+mode = "safe"
+EOF
+    printf '%s\n' 'export { Meter } from "./units.ail";' > "$work/$unit/src/lib.ail"
+    cat > "$work/$unit/src/units.ail" <<'AIL'
+export class Meter {
+    value: i64;
+    init(value: i64) { self.value = value; }
+    public method size(view self) -> i64 { return self.value; }
+}
+AIL
+done
+mkdir -p "$work/app/src"
+cat > "$work/app/ailang.toml" <<'TOML'
+[package]
+name = "object-client"
+version = "0.1.0"
+mode = "safe"
+
+[dependencies]
+road = { path = "../road" }
+rail = { path = "../rail" }
+TOML
+cat > "$work/app/src/main.ail" <<'AIL'
+import { Meter as Road } from "road";
+import { Meter as Rail } from "rail";
+
+function size(view meter: Road) -> i64 { return meter.size(); }
+const road = new Road(17);
+const rail = new Rail(29);
+if (size(view road) !== 17 || rail.size() !== 29) { fail(); }
+write("package object types ok\n");
+AIL
+"$compiler" --package --manifest-path "$work/app/ailang.toml" -o "$work/client"
+[ "$("$work/client")" = 'package object types ok' ]
+printf '%s\n' 'road.value;' >> "$work/app/src/main.ail"
+reject "OOP004 private object field 'value'" "$work/app/src/main.ail" --manifest-path "$work/app/ailang.toml"
+sed -i '$d' "$work/app/src/main.ail"
+printf '%s\n' 'size(view rail);' >> "$work/app/src/main.ail"
+reject "TYPE001 expected 'road::src/units.ail::Meter', found 'rail::src/units.ail::Meter'" \
+    "$work/app/src/main.ail" --manifest-path "$work/app/ailang.toml"
+printf '%s\n' 'Package classes, re-exports and qualified type diagnostics verified.'
