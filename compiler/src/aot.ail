@@ -939,6 +939,7 @@ function fileIoRuntime() {
     ioDispatch(52, processId);
     ioDispatch(86, startProcess);
     ioDispatch(87, waitProcess);
+    commandIoRuntime(invalid, done, buffer);
     extraFileIo(open, lock, network, path, done);
     bind(done);
     emitByte(0xc3);
@@ -2039,6 +2040,196 @@ function processSignalRuntime(signal) {
     emitByte(0xc3);
     bind(invalid);
     negativeResult(-22);
+    emitByte(0xc3);
+}
+
+// The command adapter stages bytes and pointer vectors in the current thread
+// context. The three child-side pipes are close-on-exec until redirected.
+function commandIoRuntime(invalid, done, buffer) {
+    const payload = 6 * page();
+    const directory = 14 * page() + 2000;
+    const argv = 14 * page() + 2048;
+    const environment = 14 * page() + 3072;
+    const pollTable = 14 * page() + 1408;
+    const putByte = label();
+    const pointer = label();
+    const pipe = label();
+    const control = label();
+    const start = label();
+    const poll = label();
+    const nextService = label();
+    const argvPointer = label();
+    const directoryPointer = label();
+    const encode = label();
+    const absolutePointer = label();
+    const storePointer = label();
+    const setFlags = label();
+
+    ioDispatch(95, putByte);
+    ioDispatch(96, pointer);
+    ioDispatch(97, pipe);
+    ioDispatch(98, control);
+    ioDispatch(99, start);
+    ioDispatch(100, poll);
+    jump(nextService);
+
+    bind(putByte);
+    emitBytes(0xff8148, 3); emitBytes(32767, 4); // cmp rdi, last payload byte
+    branch(0x87, invalid);
+    emitBytes(0xfe8148, 3); emitBytes(255, 4); // cmp rsi, 255
+    branch(0x87, invalid);
+    contextAddress(9, payload);
+    emitBytes(0x39348841, 4); // mov [r9+rdi], sil
+    emitBytes(0xc031, 2); emitByte(0xc3);
+
+    bind(pointer); // rdi: slot, rsi: payload offset or sentinel, rdx: vector
+    emitBytes(0x02fa8348, 4); // cmp rdx, 2 (working directory)
+    branch(0x84, directoryPointer);
+    branch(0x87, invalid);
+    emitBytes(0x7fff8348, 4); // cmp rdi, 127 (last vector slot)
+    branch(0x87, invalid);
+    emitBytes(0xd28548, 3); // test rdx, rdx
+    branch(0x84, argvPointer);
+    contextAddress(10, environment);
+    jump(encode);
+    bind(argvPointer);
+    contextAddress(10, argv);
+    jump(encode);
+    bind(directoryPointer);
+    emitBytes(0xff8548, 3); // test rdi, rdi
+    branch(0x85, invalid);
+    contextAddress(10, directory);
+    bind(encode);
+    emitBytes(0xf68548, 3); // test rsi, rsi
+    branch(0x89, absolutePointer);
+    emitBytes(0xfefe8348, 4); // cmp rsi, -2 (inherit environment)
+    branch(0x8c, invalid);
+    emitBytes(0xc6ff48, 3); // inc rsi: -2 becomes -1, -1 becomes NULL
+    jump(storePointer);
+    bind(absolutePointer);
+    emitBytes(0xfe8148, 3); emitBytes(32767, 4);
+    branch(0x87, invalid);
+    contextAddress(9, payload);
+    emitBytes(0xce014c, 3); // add rsi, r9
+    bind(storePointer);
+    emitBytes(0xfa348949, 4); // mov [r10+rdi*8], rsi
+    emitBytes(0xc031, 2); emitByte(0xc3);
+
+    bind(pipe);
+    contextAddress(7, buffer);
+    movImmediate(6, 0x80000); // O_CLOEXEC
+    syscall(293); // pipe2
+    emitBytes(0xc08548, 3);
+    branch(0x88, done);
+    emitBytes(0x078b, 2); // mov eax, [rdi] (read end)
+    emitBytes(0x20e0c148, 4); // shl rax, 32
+    emitBytes(0x044f8b, 3); // mov ecx, [rdi+4] (write end)
+    emitBytes(0xc80948, 3); // or rax, rcx
+    emitByte(0xc3);
+
+    bind(control);
+    emitBytes(0x04fe8348, 4); // cmp rsi, F_SETFL
+    branch(0x84, setFlags);
+    emitBytes(0xfe8148, 3); emitBytes(1030, 4); // cmp rsi, F_DUPFD_CLOEXEC
+    branch(0x85, invalid);
+    movImmediate(2, 3); // never reuse an absent standard descriptor
+    syscall(72); // fcntl
+    emitByte(0xc3);
+    bind(setFlags);
+    movImmediate(2, 2048); // O_NONBLOCK on the read end only
+    syscall(72);
+    emitByte(0xc3);
+
+    commandForkRuntime(start, argv, environment, directory, invalid);
+
+    bind(poll); // pack two descriptors as fd+1 so -1 remains an ignored slot
+    emitBytes(0xf889, 2); // mov eax, edi
+    emitBytes(0xc8ff, 2); // dec eax
+    contextOperand(0x89, 0, pollTable + 8, false);
+    emitBytes(0x20efc148, 4); // shr rdi, 32
+    emitBytes(0xcfff, 2); // dec edi
+    contextOperand(0x89, 7, pollTable, false);
+    contextOperand(0x89, 6, pollTable + 16, false);
+    storeU32(pollTable + 4, 1); // POLLIN, revents cleared
+    storeU32(pollTable + 12, 1);
+    storeU32(pollTable + 20, 1);
+    contextAddress(7, pollTable);
+    movImmediate(6, 3);
+    syscall(7); // poll
+    emitByte(0xc3);
+    bind(nextService);
+}
+
+function commandForkRuntime(start, argv, environment, directory, invalid) {
+    const parent = label();
+    const execute = label();
+    const inheritedEnvironment = label();
+    const exec = label();
+    const failed = label();
+    const report = label();
+    bind(start); // write ends for stdout, stderr and exec status
+    emitBytes(0x03ff8348, 4); // cmp rdi, 3
+    branch(0x82, invalid);
+    emitBytes(0x03fe8348, 4); // cmp rsi, 3
+    branch(0x82, invalid);
+    emitBytes(0x03fa8348, 4); // cmp rdx, 3
+    branch(0x82, invalid);
+    emitBytes(0x20ec8348, 4); // sub rsp, 32
+    emitBytes(0x243c8948, 4); // mov [rsp], rdi
+    emitBytes(0x24748948, 4); emitByte(8);
+    emitBytes(0x24548948, 4); emitByte(16);
+    syscall(57); // fork
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x85, parent);
+    emitBytes(0xff31, 2); // setpgid(0, 0)
+    emitBytes(0xf631, 2);
+    syscall(109);
+    emitBytes(0xc08548, 3);
+    branch(0x88, failed);
+    emitBytes(0x243c8b48, 4); // mov rdi, [rsp]
+    movImmediate(6, 1);
+    syscall(33); // dup2
+    emitBytes(0xc08548, 3);
+    branch(0x88, failed);
+    emitBytes(0x247c8b48, 4); emitByte(8); // mov rdi, [rsp+8]
+    movImmediate(6, 2);
+    syscall(33);
+    emitBytes(0xc08548, 3);
+    branch(0x88, failed);
+    loadContext(7, directory);
+    emitBytes(0xff8548, 3); // test rdi, rdi
+    branch(0x84, execute);
+    syscall(80); // chdir
+    emitBytes(0xc08548, 3);
+    branch(0x88, failed);
+
+    bind(execute);
+    contextAddress(6, argv);
+    emitBytes(0x3e8b48, 3); // mov rdi, [rsi] (argv[0])
+    contextAddress(2, environment);
+    emitBytes(0xff3a8348, 4); // cmp qword [rdx], -1
+    branch(0x84, inheritedEnvironment);
+    jump(exec);
+    bind(inheritedEnvironment);
+    loadContext(2, originalStack());
+    emitBytes(0x0a8b48, 3); // mov rcx, [rdx] (original argc)
+    emitBytes(0xca548d48, 4); emitByte(16); // envp follows argv and its terminator
+    bind(exec);
+    syscall(59); // execve; successful exec closes the result pipe
+    bind(failed);
+    emitBytes(0x244489, 3); emitByte(24); // mov [rsp+24], eax (negative errno)
+    emitBytes(0x247c8b48, 4); emitByte(16);
+    emitBytes(0x24748d48, 4); emitByte(24);
+    movImmediate(2, 4);
+    bind(report);
+    syscall(1); // report one 32-bit error atomically
+    retryInterrupted(report);
+    movImmediate(7, 127);
+    syscall(60);
+    emitBytes(0x0b0f, 2);
+
+    bind(parent);
+    emitBytes(0x20c48348, 4); // add rsp, 32
     emitByte(0xc3);
 }
 

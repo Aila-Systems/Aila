@@ -27,6 +27,7 @@ native/ailang core run examples/core/echo.ail "$work/input" > "$work/core"
 cmp "$work/input" "$work/core"
 sh examples/log-frequency/check.sh
 sh examples/calendar-reminders/check.sh
+sh examples/child-capture/check.sh
 sh examples/tree-search/check.sh
 sh examples/csv-json/check.sh
 sh examples/invoice-reconcile/check.sh
