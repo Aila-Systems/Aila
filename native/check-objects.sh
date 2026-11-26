@@ -219,3 +219,219 @@ printf '%s\n' 'size(view rail);' >> "$work/app/src/main.ail"
 reject "TYPE001 expected 'road::src/units.ail::Meter', found 'rail::src/units.ail::Meter'" \
     "$work/app/src/main.ail" --manifest-path "$work/app/ailang.toml"
 printf '%s\n' 'Package classes, re-exports and qualified type diagnostics verified.'
+
+sed -n '/^```ail$/,/^```$/p' tech_doc/BACKLOG-OOP.md |
+    sed -e '/^```/d' -e '/^protocol Measure {/,/^}/d' -e '/Measure/d' -e '/throughProtocol/d' > "$work/inheritance.ail"
+"$compiler" --safe "$work/inheritance.ail" -o "$work/inheritance"
+"$work/inheritance"
+sed -e 's/public override method size(view self) -> i64 { return super.size() \* 2; }/public override method size(view self) -> Bytes { return Bytes("x"); }/' \
+    "$work/inheritance.ail" > "$work/wrong-override.ail"
+reject "OOP028 override does not preserve its public signature 'size'" "$work/wrong-override.ail"
+sed 's/public override method size/public method size/' "$work/inheritance.ail" > "$work/shadowed.ail"
+reject "OOP026 method must explicitly override its public ancestor 'size'" "$work/shadowed.ail"
+sed 's/^open class Page/class Page/' "$work/inheritance.ail" > "$work/closed-base.ail"
+reject "OOP021 base class must be open 'Page'" "$work/closed-base.ail"
+printf '%s\n' 'open class Page extends Page {}' > "$work/cycle.ail"
+reject "OOP022 inheritance cycle for 'Page'" "$work/cycle.ail"
+sed 's/init() { super.init(); }/init() {}/' "$work/inheritance.ail" > "$work/base-init.ail"
+reject "OOP023 super.init must be the first action of the constructor" "$work/base-init.ail"
+
+cat > "$work/reborrow.ail" <<'AIL'
+open class Base {
+    count: i64;
+    init(value: i64) { self.count = value; }
+    public method size(view self) -> i64 { return self.count; }
+    public method set(use self, value: i64) {
+        if (value < 0) { throw 91; }
+        self.count = value;
+    }
+    public method consume(take self) -> i64 { return self.count; }
+}
+class Child extends Base {
+    offset: i64;
+    init(value: i64, offset: i64) { super.init(value); self.offset = offset; }
+    public method total(view self) -> i64 { return super.size() + self.offset; }
+    public method reset(use self, value: i64) {
+        try { super.set(value); self.offset = 1; }
+        catch (error) { if (error !== 91) { throw error; } self.offset = 2; }
+    }
+    public method finish(take self) -> i64 { return super.consume(); }
+}
+
+const child = new Child(11, 5);
+if (child.total() !== 16) { fail(); }
+(use child).reset(-1);
+if (child.total() !== 13) { fail(); }
+(use child).reset(18);
+if (child.total() !== 19 || (give child).finish() !== 18) { fail(); }
+write("super borrows and move ok\n");
+AIL
+"$compiler" --safe "$work/reborrow.ail" -o "$work/reborrow"
+[ "$("$work/reborrow")" = 'super borrows and move ok' ]
+sed 's/return super.consume();/super.consume(); return self.offset;/' "$work/reborrow.ail" > "$work/late-move.ail"
+reject 'OOP025 a consuming super call must be the returned expression' "$work/late-move.ail"
+printf '%s\n' 'Virtual calls, shared base layout, super dispatch and receiver restoration verified.'
+
+python3 - "$work/inheritance.ail" "$work/reordered.ail" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+source, output = map(Path, sys.argv[1:])
+program = source.read_text()
+classes = re.findall(r"^(?:open )?class .*?^}", program, re.MULTILINE | re.DOTALL)
+assert len(classes) == 3
+remainder = program[program.index(classes[-1]) + len(classes[-1]):]
+output.write_text("\n\n".join(reversed(classes)) + remainder)
+PY
+"$compiler" --safe "$work/reordered.ail" -o "$work/reordered"
+"$work/reordered"
+printf '%s\n' 'open class First extends Second {}' 'open class Second extends First {}' > "$work/cyclic-bases.ail"
+reject "OOP022 inheritance cycle for 'First'" "$work/cyclic-bases.ail"
+sed 's/extends DoublePage/extends DoublePage, Page/' "$work/inheritance.ail" > "$work/multiple-bases.ail"
+reject 'OOP029 a class has one immediate base' "$work/multiple-bases.ail"
+sed 's/super.size()/super.absent()/' "$work/inheritance.ail" > "$work/no-super.ail"
+reject "OOP024 super has no accessible parent implementation 'absent'" "$work/no-super.ail"
+printf '%s\n' 'super.size();' > "$work/outside-super.ail"
+reject "OOP024 super has no accessible parent implementation 'size'" "$work/outside-super.ail"
+cat > "$work/partial-self.ail" <<'AIL'
+open class Page {
+    public virtual method size(view self) -> i64 { return 2; }
+    init() { self.size(); }
+}
+class Child extends Page {
+    init() { super.init(); }
+    public override method size(view self) -> i64 { return 17; }
+}
+AIL
+reject 'OOP010 cannot lend or move the object during initialization' "$work/partial-self.ail"
+printf '%s\n' 'Declaration order and inheritance diagnostics verified.'
+
+sed -n '/^```ail$/,/^```$/p' tech_doc/BACKLOG-OOP.md | sed '/^```/d' > "$work/protocol.ail"
+"$compiler" --safe "$work/protocol.ail" -o "$work/protocol"
+"$work/protocol"
+cp "$work/protocol.ail" "$work/repeated-impl.ail"
+printf '%s\n' 'impl Measure for Page;' >> "$work/repeated-impl.ail"
+reject "OOP034 duplicate protocol conformance 'Measure'" "$work/repeated-impl.ail"
+sed 's/method size(view self) -> i64;/method size(use self) -> i64;/' \
+    "$work/protocol.ail" > "$work/wrong-protocol.ail"
+reject "OOP033 protocol method has an incompatible signature 'size'" "$work/wrong-protocol.ail"
+sed 's/method size(view self) -> i64;/method unavailable(view self) -> i64;/' \
+    "$work/protocol.ail" > "$work/missing-protocol.ail"
+reject "OOP032 conformance needs a public method 'unavailable'" "$work/missing-protocol.ail"
+printf '%s\n' 'protocol Measure {}' 'const value = new Measure();' > "$work/new-protocol.ail"
+reject "OOP001 expected a class 'Measure'" "$work/new-protocol.ail"
+
+mkdir -p "$work/decoder-api/src"
+cat > "$work/decoder-api/ailang.toml" <<'TOML'
+[package]
+name = "decoder-api"
+version = "0.1.0"
+mode = "safe"
+TOML
+cat > "$work/decoder-api/src/lib.ail" <<'AIL'
+export protocol Decoder { method decode(view self, byte: i64) -> i64; }
+export function decode(view reader: Decoder, byte: i64) -> i64 { return reader.decode(byte); }
+AIL
+sha256sum "$work/decoder-api/src/lib.ail" > "$work/decoder-api.sha256"
+
+for number in 1 2 3; do
+    mkdir -p "$work/decoder-$number/src"
+    cat > "$work/decoder-$number/ailang.toml" <<EOF
+[package]
+name = "decoder-$number"
+version = "0.1.0"
+mode = "safe"
+
+[dependencies]
+api = { path = "../decoder-api" }
+EOF
+    cat > "$work/decoder-$number/src/lib.ail" <<EOF
+import { Decoder } from "api";
+export class Format {
+    public method decode(view self, byte: i64) -> i64 { return byte + $number; }
+}
+impl Decoder for Format;
+EOF
+done
+
+mkdir -p "$work/decoding/src"
+cat > "$work/decoding/ailang.toml" <<'TOML'
+[package]
+name = "decoding"
+version = "0.1.0"
+mode = "safe"
+
+[dependencies]
+api = { path = "../decoder-api" }
+one = { path = "../decoder-1" }
+two = { path = "../decoder-2" }
+TOML
+cat > "$work/decoding/src/main.ail" <<'AIL'
+import { decode } from "api";
+import { Format as First } from "one";
+import { Format as Second } from "two";
+
+const first = new First();
+const second = new Second();
+if (decode(view first, 12) !== 13 || decode(view second, 12) !== 14) { fail(); }
+AIL
+"$compiler" --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode"
+"$work/decode"
+printf '%s\n' 'three = { path = "../decoder-3" }' >> "$work/decoding/ailang.toml"
+cat >> "$work/decoding/src/main.ail" <<'AIL'
+import { Format as Third } from "three";
+const third = new Third();
+if (decode(view third, 12) !== 15) { fail(); }
+AIL
+"$compiler" --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode"
+"$work/decode"
+sha256sum --check --status "$work/decoder-api.sha256"
+cat >> "$work/decoding/src/main.ail" <<'AIL'
+import { Decoder } from "api";
+impl Decoder for Third;
+AIL
+reject 'OOP031 conformance belongs in the class package' "$work/decoding/src/main.ail" --manifest-path "$work/decoding/ailang.toml"
+printf '%s\n' 'Protocol dispatch, inherited conformance and independent third implementation verified.'
+
+sed -i 's/export class Format/export open class Format/; s/public method decode/public virtual method decode/' \
+    "$work/decoder-1/src/lib.ail"
+printf '%s\n' 'parent = { path = "../decoder-1" }' >> "$work/decoder-3/ailang.toml"
+cat > "$work/decoder-3/src/lib.ail" <<'AIL'
+import { Format as Parent } from "parent";
+export class Format extends Parent {
+    init() { super.init(); }
+    public override method decode(view self, byte: i64) -> i64 { return super.decode(byte) + 2; }
+}
+AIL
+sed -i '/^import { Decoder }/,$d' "$work/decoding/src/main.ail"
+"$compiler" --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode"
+"$work/decode"
+
+cat > "$work/owned-protocol.ail" <<'AIL'
+import { openRead } from "std/bytes";
+protocol Closer { method finish(take self) -> i64; }
+open class Base {
+    init() {}
+    public virtual method finish(take self) -> i64 { return 1; }
+}
+impl Closer for Base;
+class Child extends Base {
+    file: File;
+    init(take file: File) { super.init(); self.file = give file; }
+    public override method finish(take self) -> i64 { return super.finish(); }
+}
+const path = Bytes("payload");
+let trial = 0;
+while (trial < 300) {
+    const file = openRead(path);
+    const owner = new Child(give file);
+    const service: Closer = give owner;
+    if ((give service).finish() !== 1) { fail(); }
+    trial = trial + 1;
+}
+AIL
+"$compiler" --manifest-path "$work/ailang.toml" "$work/owned-protocol.ail" -o "$work/owned-protocol" 2>"$work/compiler.err"
+(cd "$work" && ulimit -n 32 && ./owned-protocol 2> run.err)
+[ ! -s "$work/run.err" ]
+printf '%s\n' 'Cross-package inheritance and cleanup through consuming protocol dispatch verified.'
