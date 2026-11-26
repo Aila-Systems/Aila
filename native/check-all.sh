@@ -8,6 +8,7 @@ esac
 
 sh bootstrap/install-native.sh target/native/ailangc bootstrap/seed/ailangc-linux-x86_64
 export AILANGC="$PWD/target/native/ailangc" AILANGBUILD="$PWD/target/native/ailang-build"
+native/ailang fmt --check --workspace
 native/ailang build --workspace
 native/ailang test --workspace
 native/ailang test --workspace --release

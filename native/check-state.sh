@@ -135,7 +135,7 @@ grep -Fxq 'Baseline properties PASSED ON TRACE.' "$work/diff"
 grep -Fxq 'No behavioral difference observed on this trace.' "$work/diff"
 
 variant rights
-sed 's/{measured_at, point}/{measured_at, point, confirmed}/' "$transport" > "$work/rights/transport.ail"
+sed -E 's/\{[[:blank:]]*measured_at, point[[:blank:]]*\}/{ measured_at, point, confirmed }/' "$transport" > "$work/rights/transport.ail"
 status=0
 compare rights > "$work/diff" 2> "$work/diagnostics" || status=$?
 [ "$status" = 1 ]
@@ -152,7 +152,7 @@ reject() {
     grep -Fq "$pattern" "$work/error"
 }
 
-sed 's/{measured_at, point}/measured_at/' "$transport" > "$work/invalid.ail"
+sed -E 's/\{[[:blank:]]*measured_at, point[[:blank:]]*\}/measured_at/' "$transport" > "$work/invalid.ail"
 reject "STATE008 transition contract does not cover this path 'point'"
 sed 's/position.point = Coordinates .*/external();/' "$transport" > "$work/invalid.ail"
 printf '\nfunction external() { write(65); }\n' >> "$work/invalid.ail"

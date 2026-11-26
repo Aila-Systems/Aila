@@ -1,6 +1,6 @@
 # Проверки AILang
 
-`sh native/check-all.sh` устанавливает `ailangc` из seed, собирает рабочее пространство, запускает пакетные тесты в `debug` и `release`, нативные регрессии, проверки свойств и сквозные примеры. Сценарии, которым недоступно нужное окружение, выводят `SKIP` с причиной. `--require-live` считает пропуск сквозного сценария ошибкой. [Команды отдельных пакетов](BOOTSTRAP.md#тесты-пакета) · [Общий прогон](../native/check-all.sh)
+`sh native/check-all.sh` устанавливает `ailangc` из seed, проверяет стиль командой `ailang fmt --check --workspace`, собирает рабочее пространство и запускает пакетные тесты в `debug` и `release`, нативные регрессии, проверки свойств и сквозные примеры. Сценарии, которым недоступно нужное окружение, выводят `SKIP` с причиной. `--require-live` считает пропуск сквозного сценария ошибкой. [Команды отдельных пакетов](BOOTSTRAP.md#тесты-пакета) · [Общий прогон](../native/check-all.sh)
 
 В Gitea Actions задача запускается после изменения `main` на выделенном Linux x86-64 runner с меткой `ailang-linux-x86_64:host`. Нужны GNU coreutils и tar, awk, binutils, bubblewrap, Python 3, C и C++ компиляторы, `pkg-config` и заголовки libffi. Для сквозного прогона нужны `ip`, `unshare`, `nsenter`, `ping`, `/dev/net/tun`, поддержка пользовательских и сетевых пространств имён, GTK 3, Xvfb, `xvfb-run` и `xdotool`. Для `actions/checkout@v4` runner использует Node.js. [Workflow](../.gitea/workflows/ailang.yml) · [Метки Gitea Runner](https://docs.gitea.com/runner/labels/)
 

@@ -23,7 +23,7 @@ sed 's/measured_at/stamped/g' tests/native/trace-write.ail > "$work/edited.ail"
 "$work/edited" > "$work/edited.trace"
 reject_trace "$work/read" "$work/edited.trace" '-2002'
 
-sed 's/quality @4 : i64 = -7/quality @4 : i64/' tests/native/trace-read.ail > "$work/required.ail"
+sed -E 's/(quality @4[[:blank:]]*:[[:blank:]]*i64) = -7/\1/' tests/native/trace-read.ail > "$work/required.ail"
 "$compiler" "$work/required.ail" -o "$work/required"
 reject_trace "$work/required" "$work/old.trace" '-2002'
 
