@@ -104,7 +104,14 @@ status=0
     > "$work/out" 2>"$work/diagnostic" || status=$?
 [ "$status" = 2 ]
 [ ! -s "$work/out" ]
-python3 - "$work/diagnostic" <<'PY'
+sed 's/public override method size(view self)/public override method size(use self)/' \
+    "$work/formatted.ail" > "$work/wrong-receiver.ail"
+status=0
+"$compiler" --safe --object-api --diagnostics=json "$work/wrong-receiver.ail" \
+    > "$work/out" 2>"$work/same-file-diagnostic" || status=$?
+[ "$status" = 2 ]
+[ ! -s "$work/out" ]
+python3 - "$work/diagnostic" "$work/same-file-diagnostic" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -113,5 +120,12 @@ value = json.loads(Path(sys.argv[1]).read_text())
 assert value["code"] == "OOP028"
 assert value["path"].endswith("/client/src/main.ail")
 assert value["related"][0]["path"].endswith("/base/src/lib.ail")
+
+value = json.loads(Path(sys.argv[2]).read_text())
+assert value["code"] == "OOP028"
+assert value["path"].endswith("/wrong-receiver.ail")
+base = value["related"][0]
+assert base["path"] == value["path"]
+assert base["range"]["start"]["line"] < value["range"]["start"]["line"]
 PY
 printf '%s\n' 'Machine-readable object API, formatter and cross-package cache invalidation verified.'
