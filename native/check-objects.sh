@@ -132,3 +132,38 @@ AIL
 [ "$(cd "$work" && ulimit -n 32 && ./cleanup 2>run.err)" = 'nested object cleanup ok' ]
 [ ! -s "$work/run.err" ]
 printf '%s\n' 'Private fields, constructor flow and nested resource cleanup verified.'
+
+cat > "$work/methods.ail" <<'AIL'
+class Counter {
+    value: i64;
+    init(initial: i64) { self.value = initial; }
+    method doubled(view self) -> i64 { return self.value * 2; }
+    public method size(view self) -> i64 { return self.doubled(); }
+    public method reset(use self, value: i64) { self.value = value; }
+    public method finish(take self) -> i64 { return self.value; }
+}
+function total(view left: Counter, view right: Counter) -> i64 { return left.size() + right.size(); }
+
+const counter = new Counter(7);
+if (counter.size() !== 14) { fail(); }
+(use counter).reset(8);
+if (total(view counter, view counter) !== 32 || (give counter).finish() !== 8) { fail(); }
+write("receiver modes ok\n");
+AIL
+"$compiler" --safe "$work/methods.ail" -o "$work/methods"
+[ "$("$work/methods")" = 'receiver modes ok' ]
+cp "$work/methods.ail" "$work/private-method.ail"
+printf '%s\n' 'const other = new Counter(1);' 'other.doubled();' >> "$work/private-method.ail"
+reject "OOP015 private object method 'doubled'" "$work/private-method.ail"
+sed 's/reset(use self/reset(view self/' "$work/methods.ail" > "$work/view-write.ail"
+reject 'OOP013 a view cannot mutate or transfer the object' "$work/view-write.ail"
+sed 's/(use counter).reset(8)/counter.reset(8)/' "$work/methods.ail" > "$work/use-marker.ail"
+reject 'OOP019 argument mode must match view, use or take' "$work/use-marker.ail"
+cat > "$work/mixed-borrows.ail" <<'AIL'
+class Counter {}
+function mix(view left: Counter, use right: Counter) {}
+const counter = new Counter();
+mix(view counter, use counter);
+AIL
+reject 'OWN005 resource appears twice in this call' "$work/mixed-borrows.ail"
+printf '%s\n' 'Public and private methods, read-only views and exclusive receivers verified.'
