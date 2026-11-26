@@ -22,6 +22,7 @@ for stage in 0 1 2; do
     "$out/stage$stage/ailangc" --package --manifest-path compiler/ailang.toml -o "$out/stage$next/ailangc"
 done
 cmp "$out/stage2/ailangc" "$out/stage3/ailangc"
+"$out/stage3/ailangc" --safe --check compiler/src/core-operands.ail
 "$out/stage3/ailangc" --dependencies --package --manifest-path compiler/ailang.toml > "$out/dependencies.nul"
 xargs -0 sh -c '
     root=$1; shift

@@ -42,6 +42,19 @@ isolated /stage1 --package --manifest-path /compiler/ailang.toml -o /stage2
 isolated /stage2 --package --manifest-path /compiler/ailang.toml -o /stage3
 cmp "$root/stage2" "$root/stage3"
 if [ "$installed" = 1 ]; then cmp "$root/stage3" "$root/seed"; fi
+isolated /stage3 --safe --check /compiler/src/core-operands.ail
+cat > "$root/compiler/src/core-operands-probe.ail" <<'AIL'
+import { operandRoles, loweredOperandRoles } from "./core-operands.ail";
+if (operandRoles(2) !== 9 || operandRoles(34) !== 53 || loweredOperandRoles(19) !== 43) { fail(); }
+AIL
+isolated /stage3 --safe /compiler/src/core-operands-probe.ail -o /core-operands-probe
+isolated /core-operands-probe
+cp "$root/compiler/src/core-operands.ail" "$root/unsafe-core-operands.ail"
+printf '%s\n' 'export function badOperand() { return memory[0]; }' >> "$root/unsafe-core-operands.ail"
+status=0
+isolated /stage3 --safe --check /unsafe-core-operands.ail > "$root/unsafe.out" 2> "$root/unsafe.err" || status=$?
+[ "$status" = 2 ]
+grep -Fq "SAFE001 raw operation is unavailable in safe mode 'memory'" "$root/unsafe.err"
 isolated /stage3 /tools/build/src/main.ail -o /bootstrap-build
 isolated /bootstrap-build /stage3 build --manifest-path /tools/build/ailang.toml
 builder=/tools/build/target/debug/ailang-build
@@ -68,6 +81,12 @@ printf 'Привет, AILang!\n' > "$root/expected"
 cmp "$root/result" "$root/expected"
 isolated /echo < "$root/input" > "$root/result"
 cmp "$root/result" "$root/input"
+printf '%s\n' 'const value = 1;' 'value = 2;' > "$root/invalid.ail"
+status=0
+isolated /stage3 /invalid.ail -o /invalid > "$root/invalid.out" 2> "$root/invalid.err" || status=$?
+[ "$status" = 2 ]
+[ ! -e "$root/invalid" ]
+grep -Fxq "2:1: cannot assign to const 'value'" "$root/invalid.err"
 check_image "$root/stage3"
 
 for package in tools/packet examples/packet; do
