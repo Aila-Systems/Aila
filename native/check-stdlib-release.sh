@@ -23,7 +23,7 @@ test -L examples/state-transport.ail
     python3 --version
     cc --version | head -n 1
     if command -v rpm >/dev/null 2>&1; then
-        rpm -q libcurl openssl-libs sqlite-libs tzdata zlib-ng-compat gtk3 libffi bubblewrap || true
+        rpm -q glibc libcurl openssl-libs sqlite-libs tzdata zlib-ng-compat libicu pcre2 gtk3 libffi bubblewrap || true
     fi
 } > "$evidence/environment.txt"
 
@@ -47,4 +47,6 @@ if [ "$full" -ne 0 ]; then
     sh native/check-stdlib-references.sh "$evidence/references" || true
     exit "$full"
 fi
+sh native/check-installed-stdlib.sh > "$evidence/installed-sdk.log" 2>&1
+cat "$evidence/installed-sdk.log"
 cat "$evidence/references/summary.txt"
