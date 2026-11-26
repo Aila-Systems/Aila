@@ -64,7 +64,20 @@ const status = close(give file);
 
 `bytesFromCells(address, count)` копирует диапазон Core в `Bytes` в режиме `raw`. Вызывающая сторона удерживает исключительный доступ к диапазону до возврата. Выход за пределы даёт `-2101`, значение ячейки вне диапазона `0..255` даёт `-22`.
 
-`std/text-input` читает кодовые точки UTF-8 через `readTextCharacter(use file, use buffer, cursor)`. Вызывающая сторона выделяет `Buffer.bytes(textInputCapacity())` и шесть ячеек Core для курсора, изначально обнуляя первые две. Читатель сохраняет UTF-8 на границе блоков, возвращает `-1` в конце и `-84` для неверной кодировки. Ошибки ОС передаются как исключения. Интерфейс курсора доступен в `raw`.
+`TextCursor` из `std/text-input` владеет буфером и позицией чтения. Создайте отдельный курсор для каждого файла. Метод читает одну кодовую точку UTF-8, в том числе на границе блоков. Он возвращает `-1` в конце и `-84` для неверной кодировки. Ошибки ОС передаются как исключения. Вызывающая сторона сохраняет владение файлом и может проверить результат явного закрытия.
+
+<!-- ailang-test: text-cursor -->
+```js
+import { close, openRead } from "std/bytes";
+import { TextCursor } from "std/text-input";
+
+const input = openRead(Bytes("message.txt"));
+const cursor = new TextCursor();
+const first = (use cursor).read(use input);
+if (first !== 0x1f642 || close(give input) !== 0) { fail(); }
+```
+
+В существующем коде с ручным курсором `readTextCharacter(use file, use buffer, address)` продолжает принимать буфер и шесть ячеек Core. При переходе на `TextCursor` выделение буфера и ячеек убирается, чтение выполняет `(use cursor).read(use file)`. [Проверки UTF-8 и совместимости](tests/text-input.ail)
 
 ## Сокеты с владением
 

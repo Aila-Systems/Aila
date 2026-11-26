@@ -11,8 +11,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-syntax = Path("tech_doc/SYNTAX.md").read_text()
-entries = re.findall(r"^<!-- ailang-test: ([a-z-]+) -->\n```js\n(.*?)^```$", syntax, re.MULTILINE | re.DOTALL)
+documents = ("tech_doc/SYNTAX.md", "stdlib/README.md")
+pattern = re.compile(r"^<!-- ailang-test: ([a-z-]+) -->\n```js\n(.*?)^```$", re.MULTILINE | re.DOTALL)
+entries = [entry for path in documents for entry in pattern.findall(Path(path).read_text())]
 snippets = dict(entries)
 assert len(entries) == len(snippets), "duplicate documentation test name"
 
@@ -24,11 +25,12 @@ with TemporaryDirectory(prefix="ailang docs ") as temporary:
         image = root / name
         path.write_text(source)
         subprocess.run(["native/ailang", "compile", path, image], check=True, timeout=30)
-        result = subprocess.run([image], input=input_bytes, capture_output=True, timeout=30)
+        result = subprocess.run([image], cwd=root, input=input_bytes, capture_output=True, timeout=30)
         assert result.returncode == 0, (name, result.stderr.decode(errors="replace"))
         return result
 
     (root / "numbers.ail").write_text("export function total() { return 42; }\n")
+    (root / "message.txt").write_text("🙂\n")
     suffixes = {
         "nominal": '\nif (latency !== 2) { fail(); }\n',
         "enum": '\ndescribe(Answer.Yes); describe(Answer.No); describe(Answer.Maybe);\n',
@@ -46,7 +48,7 @@ with TemporaryDirectory(prefix="ailang docs ") as temporary:
         "errors": "Список пуст\n",
         "threads": "Оба потока завершились\n",
     }
-    required = set(expected_stdout) | set(suffixes) | {"state-helper", "tasks"}
+    required = set(expected_stdout) | set(suffixes) | {"objects", "state-helper", "tasks", "text-cursor"}
     assert required == snippets.keys(), (required - snippets.keys(), snippets.keys() - required)
     inputs = {
         "trace": run("emit-reading", 'record ReadingV1 schema "sensor.reading" version 1 { measured_at @1: i64 }\n'
@@ -73,5 +75,5 @@ if (Latest[VehicleId(7)].x !== 18) { fail(); }
         expected_error = {"migration": b"migration sensor.sample@1->2:toTenths\n"}
         assert result.stderr == expected_error.get(name, b""), (name, result.stderr)
 
-print(f"Compiled and ran all {len(entries)} executable AILang snippets in SYNTAX.md.")
+print(f"Compiled and ran all {len(entries)} marked documentation snippets.")
 PY
