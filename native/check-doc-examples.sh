@@ -58,7 +58,7 @@ with TemporaryDirectory(prefix="ailang docs ") as temporary:
     }
     packet_examples = {"packet-overview", "packet-architecture"}
     required = set(expected_stdout) | set(suffixes) | packet_examples | {
-        "objects", "state-helper", "std-imports", "tasks", "text-cursor"
+        "objects", "state-helper", "std-imports", "std-string", "tasks", "text-cursor"
     }
     assert required == snippets.keys(), (required - snippets.keys(), snippets.keys() - required)
     inputs = {

@@ -1,0 +1,121 @@
+import { appendByte, appendBytes, bufferBytes, bufferLength, openRead } from "std/bytes";
+import { accept, bindIpv4, connectIpv4, finishConnect, listen, localPort, parseIpv4, tcp4, waitSocket } from "std/socket";
+import { FileReader, MemoryReader, MemoryWriter, Reader, SocketReader, SocketWriter, Transfer, Writer,
+    copyBounded, readExact, writeAll } from "std/stream";
+import { assertBytesEqual, assertEqual } from "std/test";
+import { TextReader } from "std/text-stream";
+
+class InterruptedReader {
+    nextByte: i64;
+
+    init() { self.nextByte = 0; }
+
+    public method read(use self, use target: Buffer<Byte>, count: i64) -> i64 {
+        if (count === 0 || self.nextByte === 5) { return 0; }
+        const next = self.nextByte;
+        self.nextByte = next + 1;
+        if (next === 1) { throw -11; }
+        let byte = 10;
+        if (next === 0) { byte = 226; }
+        else if (next === 2) { byte = 130; }
+        else if (next === 3) { byte = 172; }
+        appendByte(use target, byte);
+        return 1;
+    }
+}
+impl Reader for InterruptedReader;
+
+function checkFixture(take source: Reader) {
+    const reader = new TextReader(give source, 2, 6);
+    const line = (use reader).readLine();
+    assertBytesEqual(Bytes("abcdef"), line.toBytes(), Bytes("one parser reads each source"));
+    assertEqual(0, reader.atEnd(), Bytes("a line was read"));
+    const missing = (use reader).readLine();
+    assertEqual(0, missing.byteLength(), Bytes("EOF has no bytes"));
+    assertEqual(1, reader.atEnd(), Bytes("EOF differs from a blank line"));
+}
+
+function sendFixture(take socket: Socket) {
+    const sink: Writer = new SocketWriter(give socket);
+    const data = Buffer.bytes(7);
+    appendBytes(use data, Bytes("abcdef\n"));
+    const result: Transfer = writeAll(use sink, use data, 0, 7);
+    assertEqual(0, result.error(), Bytes("write fixture over TCP"));
+    assertEqual(7, result.count(), Bytes("socket writer delivered the entire fixture"));
+}
+
+const input: Reader = new MemoryReader(Bytes("abc"), 1);
+const buffer = Buffer.bytes(5);
+appendByte(use buffer, 88);
+const shortRead: Transfer = readExact(use input, use buffer, 4);
+assertEqual(-61, shortRead.error(), Bytes("early EOF"));
+assertEqual(3, shortRead.count(), Bytes("read progress before EOF"));
+assertBytesEqual(Bytes("Xabc"), bufferBytes(use buffer, 0, 4), Bytes("read appends without losing the old prefix"));
+const badRead: Transfer = readExact(use input, use buffer, 2);
+assertEqual(-2101, badRead.error(), Bytes("check destination capacity before reading"));
+assertEqual(4, bufferLength(use buffer), Bytes("bad read left buffer unchanged"));
+
+const tiny: Writer = new MemoryWriter(2, 1);
+const shortWrite: Transfer = writeAll(use tiny, use buffer, 1, 3);
+assertEqual(-28, shortWrite.error(), Bytes("report writer limit"));
+assertEqual(2, shortWrite.count(), Bytes("report the written prefix"));
+const invalidSlice: Transfer = writeAll(use tiny, use buffer, 3, 2);
+assertEqual(-2101, invalidSlice.error(), Bytes("reject a whole invalid slice before writing"));
+assertEqual(0, invalidSlice.count(), Bytes("no writes from an invalid slice"));
+
+const copyInput: Reader = new MemoryReader(Bytes("abc"), 3);
+const copyOutput: Writer = new MemoryWriter(1, 1);
+const partialCopy: Transfer = copyBounded(use copyInput, use copyOutput, 3);
+assertEqual(-28, partialCopy.error(), Bytes("bounded copy reports the destination error"));
+assertEqual(3, partialCopy.inputCount(), Bytes("source progress includes the buffered remainder"));
+assertEqual(1, partialCopy.count(), Bytes("destination progress only includes written bytes"));
+
+const fixture: Reader = new MemoryReader(Bytes("abcdef\n"), 1);
+checkFixture(give fixture);
+const file = openRead(Bytes("tests/fixtures/owned-file.txt"));
+const fileReader: Reader = new FileReader(give file);
+checkFixture(give fileReader);
+const server = tcp4();
+const ip = parseIpv4(Bytes("127.0.0.1"));
+bindIpv4(use server, ip, 0);
+listen(use server, 4);
+const client = tcp4();
+if (!connectIpv4(use client, ip, localPort(use server))) {
+    if (!waitSocket(use client, 4, 1000)) { fail(); }
+    finishConnect(use client);
+}
+if (!waitSocket(use server, 1, 1000)) { fail(); }
+const peer = accept(use server);
+sendFixture(give peer);
+const socketReader: Reader = new SocketReader(give client);
+checkFixture(give socketReader);
+
+const interrupted: Reader = new InterruptedReader();
+const recovering = new TextReader(give interrupted, 4, 3);
+try { const early = (use recovering).readLine(); fail(); }
+catch (error) { if (error !== -11) { throw error; } }
+const recovered = (use recovering).readLine();
+assertBytesEqual(Bytes("€"), recovered.toBytes(), Bytes("read retries preserve an incomplete scalar"));
+
+const brokenData = Buffer.bytes(4);
+appendBytes(use brokenData, Bytes("A\n"));
+appendByte(use brokenData, 226);
+appendByte(use brokenData, 130);
+const brokenBytes = bufferBytes(use brokenData, 0, 4);
+const broken: Reader = new MemoryReader(brokenBytes, 1);
+const brokenText = new TextReader(give broken, 2, 3);
+const valid = (use brokenText).readLine();
+assertBytesEqual(Bytes("A"), valid.toBytes(), Bytes("read the line before a UTF-8 error"));
+try { const invalid = (use brokenText).readLine(); fail(); }
+catch (error) { if (error !== -84) { throw error; } }
+assertEqual(2, brokenText.invalidByte(), Bytes("UTF-8 diagnostics use offsets from the start of the stream"));
+
+const newlineMemory: Reader = new MemoryReader(Bytes("\r\nA\r\nB"), 1);
+const newlineReader = new TextReader(give newlineMemory, 1, 1);
+const blank = (use newlineReader).readLine();
+assertEqual(0, blank.byteLength(), Bytes("empty CRLF line"));
+assertEqual(0, newlineReader.atEnd(), Bytes("blank line is distinct from EOF"));
+const atLimit = (use newlineReader).readLine();
+assertBytesEqual(Bytes("A"), atLimit.toBytes(), Bytes("CRLF does not count toward the line limit"));
+const atEof = (use newlineReader).readLine();
+assertBytesEqual(Bytes("B"), atEof.toBytes(), Bytes("last line without a terminator"));

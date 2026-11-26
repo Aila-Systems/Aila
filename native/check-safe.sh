@@ -82,6 +82,30 @@ AILANG
 "$compiler" --safe "$work/values.ail" -o "$work/values"
 "$work/values"
 
+for profile in '' --release; do
+    "$compiler" --safe ${profile:+"$profile"} stdlib/tests/string.ail -o "$work/string"
+    "$work/string"
+done
+
+streams=$work/streams
+mkdir -p "$streams/src" "$streams/tests/fixtures"
+cp stdlib/tests/stream.ail "$streams/src/main.ail"
+cp stdlib/tests/fixtures/owned-file.txt "$streams/tests/fixtures/"
+cat > "$streams/ailang.toml" <<'TOML'
+[package]
+name = "typed-streams"
+version = "0.1.0"
+mode = "safe"
+trusted-adapters = ["std/bytes"]
+TOML
+reject "SAFE003 adapter must be named in [package].trusted-adapters 'std/socket'" \
+    --check --manifest-path "$streams/ailang.toml"
+sed -i 's/\["std\/bytes"\]/["std\/bytes", "std\/socket"]/' "$streams/ailang.toml"
+for profile in '' --release; do
+    "$compiler" --manifest-path "$streams/ailang.toml" ${profile:+"$profile"} -o "$streams/program"
+    (cd "$streams" && ./program)
+done
+
 mkdir -p "$work/root/src" "$work/dependency/src"
 cat > "$work/root/ailang.toml" <<'TOML'
 [package]
