@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""List the AIL program inputs in a checkout or an unpacked release."""
+
+import argparse
+import csv
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
+
+
+HEREDOC = re.compile(r"""<<(-?)\s*['"]?([A-Z][A-Z0-9_]*)\b""")
+FENCE = re.compile(r"^\s*```(\w*)\s*$")
+AIL_TEXT = re.compile(
+    r"\b(?:function|transition|property|record|enum|class|protocol)\s+[A-Za-z_]\w*"
+    r"|\b(?:state|memory)\s*(?:\[|\w+\[)|\b(?:write|copyBytes|fail)\("
+    r"|\b(?:import|export)\s*\{|\b(?:let|const)\s+\w+\s*="
+)
+FRAGMENT_SOURCE = re.compile(r"\.ail\b|\b(?:source|fixture|schema|template|program)\b", re.I)
+
+TEXT_FIXTURES = {
+    "compiler/tests/fixtures/expressions.txt": ("tokens", "native/ailang test -p ailangc"),
+    "compiler/tests/fixtures/nominal-call.txt": ("ail", "native/ailang test -p ailangc"),
+    "examples/maybe/reactivity-cases.txt": ("ail", "sh native/check-maybe.sh"),
+    "tools/format/tests/fixtures/tokens.txt": ("tokens", "native/ailang test -p ailang-fmt"),
+    "tools/rule-text/fixtures/lexer-input.txt": ("tokens", "native/ailang test -p rule-text"),
+}
+POLICY = {
+    "examples/monitor/policy.ail": "probe",
+    "examples/packet/position.ail": "packet",
+    "examples/packet/position-regression.ail": "packet",
+    "examples/position.ail": "packet",
+    "examples/position-regression.ail": "packet",
+    "examples/probe-policy/policy.ail": "probe",
+    "examples/probe-policy/policy-earlier.ail": "probe",
+    "tools/packet/fixtures/position.ail": "packet",
+    "tools/probe/fixtures/policy.ail": "probe",
+}
+
+
+def source_paths(root):
+    if (root / ".git").exists():
+        data = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"])
+        return sorted(Path(name) for name in data.decode().split("\0") if name)
+    return sorted(
+        path.relative_to(root)
+        for path in root.rglob("*")
+        if path.is_file() and {"target", ".git"}.isdisjoint(path.relative_to(root).parts)
+    )
+
+
+def owner(path, packages):
+    return next((packages[parent] for parent in path.parents if parent in packages), "workspace")
+
+
+def row(source, package, dialect, role, origin, acceptance, status="baseline"):
+    return (source, package, dialect, role, origin, status, acceptance)
+
+
+def standalone(path, package, root):
+    name = path.as_posix()
+    if name in TEXT_FIXTURES:
+        dialect, acceptance = TEXT_FIXTURES[name]
+        return row(name, package, dialect, "fixture", "", acceptance)
+    core_input = name == "bootstrap/compiler.ail" or name.startswith("examples/core/")
+    dialect = POLICY.get(name, "core" if core_input else "ail")
+    if (root / path).is_symlink():
+        return row(name, package, dialect, "entry-alias", (root / path).readlink().as_posix(),
+                   "sh native/check-examples.sh")
+    if name == "bootstrap/compiler.ail":
+        return row(name, package, dialect, "bootstrap-reference", "", "sh bootstrap/verify-native.sh")
+    if dialect != "ail":
+        return row(name, package, dialect, "dialect-fixture", "", "sh native/check-examples.sh")
+    if name == "native/measure-state-memory.ail":
+        return row(name, package, dialect, "benchmark", "", "sh native/measure-state-memory.sh")
+    if name in {"examples/maybe/emit-trace.ail", "examples/maybe/history.ail",
+                "examples/maybe/replay.ail", "examples/maybe/report-routes.ail"}:
+        return row(name, package, dialect, "standalone", "", "sh native/check-maybe.sh")
+    if path.parts[:2] == ("tests", "native"):
+        return row(name, package, dialect, "native-fixture", "", "sh native/check.sh")
+    if "tests" in path.parts and package != "workspace":
+        return row(name, package, dialect, "package-test", "", f"native/ailang test -p {package}")
+    if "src" in path.parts and package != "workspace":
+        return row(name, package, dialect, "unit", "", "sh native/check-all.sh --require-live")
+    return row(name, package, dialect, "standalone", "", "sh native/check-examples.sh")
+
+
+def script_rows(path, package, text):
+    lines = text.splitlines()
+    acceptance = f"sh {path}" if Path(path).suffix == ".sh" else "sh native/check-properties.sh"
+    if path.startswith("examples/") and Path(path).name == "build.sh":
+        acceptance = "sh native/check-examples.sh --require-live"
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        marker = HEREDOC.search(line) if Path(path).suffix == ".sh" or path == "native/ailang" else None
+        start = index + 1
+        index += 1
+        if marker:
+            delimiter = marker[2]
+            block = []
+            while index < len(lines) and lines[index].strip() != delimiter:
+                block.append(lines[index])
+                index += 1
+            index += 1
+            script = "\n".join(block)
+            if delimiter in {"AIL", "AILANG", "POLICY", "CORE"} or (
+                delimiter in {"PY", "EOF"} and AIL_TEXT.search(script)
+            ):
+                dialect = {"POLICY": "policy", "CORE": "core"}.get(delimiter, "ail")
+                role = "embedded-emitter" if delimiter == "PY" else "embedded-fixture"
+                yield row(f"{path}:{start + 1}", package, dialect, role, path, acceptance)
+        elif AIL_TEXT.search(line) and (FRAGMENT_SOURCE.search(line) or path == "tests/native/properties.py"):
+            yield row(f"{path}:{start}", package, "ail", "inline-source-candidate", path, acceptance, "review")
+
+
+def documentation_rows(path, package, text):
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        opening = FENCE.fullmatch(lines[index])
+        if not opening or opening[1] not in {"ail", "js", "text"}:
+            index += 1
+            continue
+        start = index
+        index += 1
+        content = []
+        while index < len(lines) and not re.fullmatch(r"\s*```\s*", lines[index]):
+            content.append(lines[index])
+            index += 1
+        index += 1
+        program = "\n".join(content)
+        dialect = "packet" if re.search(r"^\s*rule\b.*\bon Packet\b", program, re.MULTILINE) else "ail"
+        if opening[1] in {"ail", "js"} or AIL_TEXT.search(program) or dialect == "packet":
+            verified = start > 0 and "ailang-test:" in lines[start - 1]
+            acceptance = "sh native/check-doc-examples.sh" if verified else "review"
+            status = "baseline" if verified else ("proposal" if path.endswith("BACKLOG-OOP.md") else "review")
+            yield row(f"{path}:{start + 2}", package, dialect, "doc-snippet", path, acceptance, status)
+
+
+def inventory(root):
+    paths = source_paths(root)
+    manifests = {}
+    packages = {}
+    for path in paths:
+        if path.name == "ailang.toml":
+            manifest = tomllib.loads((root / path).read_text())
+            if "package" in manifest:
+                packages[path.parent] = manifest["package"]["name"]
+                manifests[path] = manifest
+
+    for path in paths:
+        name = path.as_posix()
+        package = owner(path, packages)
+        if path.suffix == ".ail" or name in TEXT_FIXTURES:
+            yield standalone(path, package, root)
+        elif path.suffix in {".sh", ".py"} or name == "native/ailang":
+            yield from script_rows(name, package, (root / path).read_text())
+        elif path.suffix == ".md":
+            yield from documentation_rows(name, package, (root / path).read_text())
+        if path in manifests:
+            for config in manifests[path].get("generate", {}).values():
+                origin = (path.parent / config["tool"]).as_posix()
+                result = path.parent / "target" / "generated" / config["output"]
+                yield row(result.as_posix(), package, "ail", "generated", origin,
+                          f"native/ailang build -p {package}")
+        if name == "tools/build/src/main.ail":
+            yield row("new/src/main.ail", "ailang-build", "ail", "generated-template", name,
+                      "sh native/check-build.sh")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", nargs="?", type=Path, default=Path("."))
+    arguments = parser.parse_args()
+    writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
+    writer.writerow(("source", "package", "dialect", "role", "origin", "status", "acceptance"))
+    writer.writerows(sorted(inventory(arguments.root)))
+
+
+if __name__ == "__main__":
+    main()
