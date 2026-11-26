@@ -58,6 +58,8 @@ run_live http
 run_live monitor
 run_live ed25519
 run_live gzip-stream
+run_live localization
+sh examples/schema-evolution/check.sh
 sh stdlib/tests/fixtures/config-live.sh
 run_live tunnel
 run_live gtk
