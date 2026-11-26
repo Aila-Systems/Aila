@@ -10,7 +10,7 @@ trap 'rm -rf -- "$work"' EXIT
 "$compiler" tests/native/state-helpers.ail -o "$work/helpers"
 [ "$("$work/helpers")" = 'helper rights ok' ]
 
-source=examples/state-transport.ail
+source=examples/state-transport/src/main.ail
 transport=examples/state-transport/src/transport.ail
 variant() {
     mkdir "$work/$1"
@@ -31,6 +31,8 @@ event 3 vehicle 8 version 2 measured 20 point 80
 event 4 vehicle 7 version 2 measured 10 point 70
 EOF
 cmp "$work/expected" "$work/replay"
+AILANGC="$compiler" sh native/ailang run examples/state-transport.ail "$work/packets.ailtr" > "$work/legacy"
+cmp "$work/expected" "$work/legacy"
 package test
 
 variant switch-input
