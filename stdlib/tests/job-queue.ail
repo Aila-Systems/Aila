@@ -1,0 +1,153 @@
+import { appendByte, bufferByteAt, bufferLength, clearBuffer } from "std/bytes";
+import { JobBatch, JobHandler, JobQueue, JobReceiver, JobSender } from "std/job-queue";
+import { assertEqual } from "std/test";
+
+function waitWithBuffer(queue: i64, deadline: i64, take payload: Buffer<Byte>) -> i64 {
+    const sender = new JobSender(queue, 2);
+    const returned = (use sender).send(give payload, deadline);
+    if (sender.code() >= 0 || bufferLength(use returned) !== 1 || bufferByteAt(use returned, 0) !== 66) { throw -5; }
+    return sender.code();
+}
+
+function checkWait(disposition: i64, expected: i64) {
+    const queue = new JobQueue(1, 1, 1, true);
+    const sender = new JobSender(queue.id(), 1);
+    const receiver = new JobReceiver(queue.id());
+    const first = Buffer.bytes(1);
+    appendByte(use first, 65);
+    const empty = (use sender).trySend(give first);
+    assertEqual(0, sender.code(), Bytes("A is queued"));
+    assertEqual(0, bufferLength(use empty), Bytes("accepted payload no longer held by sender"));
+    const second = Buffer.bytes(1);
+    appendByte(use second, 66);
+    let status = 0;
+    match spawn waitWithBuffer(queue.id(), 10, give second) {
+        Started(worker) {
+            assertEqual(0, queue.waitForSenders(1, -1), Bytes("B registered while A occupies the only slot"));
+            assertEqual(1, queue.pending(), Bytes("exactly A is pending"));
+            if (disposition === 0) {
+                const larger = new JobQueue(2, 4096, 1, true);
+                (use larger).close();
+                assertEqual(0, (use larger).dispose(), Bytes("shared heap can grow while B waits"));
+                assertEqual(true, queue.cancelSender(2), Bytes("cancel the pending sender"));
+            } else if (disposition === 1) {
+                queue.advanceClock(9);
+                assertEqual(1, queue.waitingSenders(), Bytes("deadline has not arrived"));
+                queue.advanceClock(1);
+            } else { (use queue).close(); }
+            status = join(give worker);
+        }
+        NotStarted(code, restored) { throw code; }
+    }
+    assertEqual(expected, status, Bytes("rejected send returned B intact"));
+    assertEqual(1, queue.pending(), Bytes("only A remains"));
+    assertEqual(0, queue.waitingSenders(), Bytes("sender deregistered exactly once"));
+    (use queue).close();
+    if (disposition === 2) {
+        assertEqual(1, (use queue).dispose(), Bytes("shutdown discards the one owned queued message"));
+    } else {
+        const target = Buffer.bytes(1);
+        assertEqual(1, receiver.tryReceive(use target), Bytes("closed queue can drain A"));
+        assertEqual(65, bufferByteAt(use target, 0), Bytes("A survived the refused send"));
+        assertEqual(-32, receiver.tryReceive(use target), Bytes("closed drained queue"));
+        assertEqual(0, (use queue).dispose(), Bytes("drained queue owns no messages"));
+    }
+    const target = Buffer.bytes(1);
+    assertEqual(-32, receiver.tryReceive(use target), Bytes("retired queue IDs cannot be used"));
+}
+
+function checkRing() {
+    const queue = new JobQueue(2, 1, 2, true);
+    const sender = new JobSender(queue.id(), 1);
+    const receiver = new JobReceiver(queue.id());
+    const first = Buffer.bytes(1);
+    const second = Buffer.bytes(1);
+    const third = Buffer.bytes(1);
+    appendByte(use first, 65);
+    appendByte(use second, 66);
+    appendByte(use third, 67);
+    const sentFirst = (use sender).trySend(give first);
+    const sentSecond = (use sender).trySend(give second);
+    assertEqual(0, bufferLength(use sentFirst) + bufferLength(use sentSecond), Bytes("fill two slots"));
+    const full = (use sender).trySend(give third);
+    assertEqual(-11, sender.code(), Bytes("immediate send reports backpressure"));
+    assertEqual(67, bufferByteAt(use full, 0), Bytes("unsent payload remains intact"));
+
+    const short = Buffer.bytes(0);
+    assertEqual(-28, receiver.tryReceive(use short), Bytes("short target keeps the queued owner"));
+    assertEqual(2, queue.pending(), Bytes("short target did not consume A"));
+    const target = Buffer.bytes(1);
+    assertEqual(1, receiver.tryReceive(use target), Bytes("read A"));
+    assertEqual(65, bufferByteAt(use target, 0), Bytes("first in first out"));
+    const sentThird = (use sender).trySend(give full);
+    assertEqual(0, sender.code(), Bytes("newly available slot can be reused"));
+    assertEqual(0, bufferLength(use sentThird), Bytes("C is now owned by the queue"));
+    clearBuffer(use target);
+    assertEqual(1, receiver.tryReceive(use target), Bytes("read B"));
+    assertEqual(66, bufferByteAt(use target, 0), Bytes("B before C after wrapping"));
+    clearBuffer(use target);
+    assertEqual(1, receiver.tryReceive(use target), Bytes("read C"));
+    assertEqual(67, bufferByteAt(use target, 0), Bytes("wrapped slot remains FIFO"));
+    assertEqual(-11, receiver.tryReceive(use target), Bytes("open empty queue"));
+    (use queue).close();
+    assertEqual(0, (use queue).dispose(), Bytes("every message consumed"));
+}
+
+class FirstOnly {
+    calls: i64;
+
+    init() { self.calls = 0; }
+
+    public method handle(use self, use payload: Buffer<Byte>, length: i64) {
+        if (length !== 1 || bufferByteAt(use payload, 0) !== 65 + self.calls) { throw -5; }
+        self.calls = self.calls + 1;
+        if (self.calls === 2) { throw -77; }
+    }
+}
+impl JobHandler for FirstOnly;
+
+function checkBatch() {
+    const queue = new JobQueue(3, 1, 1, true);
+    const sender = new JobSender(queue.id(), 1);
+    const receiver = new JobReceiver(queue.id());
+    let index = 0;
+    while (index < 3) {
+        const item = Buffer.bytes(1);
+        appendByte(use item, 65 + index);
+        const buffer = (use sender).trySend(give item);
+        assertEqual(0, sender.code(), Bytes("queued for batch"));
+        assertEqual(0, bufferLength(use buffer), Bytes("batch queue owns payload"));
+        index = index + 1;
+    }
+    const handler = new FirstOnly();
+    const scratch = Buffer.bytes(1);
+    const first: JobBatch = receiver.receiveBatch(use scratch, use handler, 1, -1);
+    assertEqual(1, first.count(), Bytes("batch limit"));
+    assertEqual(0, first.code(), Bytes("batch reaches the limit"));
+    assertEqual(2, queue.pending(), Bytes("two messages remain beyond the batch limit"));
+    const second: JobBatch = receiver.receiveBatch(use scratch, use handler, 3, -1);
+    assertEqual(0, second.count(), Bytes("failed callback is not counted"));
+    assertEqual(-77, second.code(), Bytes("callback error reaches the caller"));
+    assertEqual(66, bufferByteAt(use scratch, 0), Bytes("failed job retained by the receiver"));
+    assertEqual(1, queue.pending(), Bytes("later job remains queued"));
+    (use queue).close();
+    assertEqual(1, (use queue).dispose(), Bytes("close disposes the last queued job once"));
+}
+
+function checkRealtimeDeadline() {
+    const queue = new JobQueue(1, 1, 1, false);
+    const receiver = new JobReceiver(queue.id());
+    const target = Buffer.bytes(1);
+    const deadline = queue.milliseconds() + 20;
+    assertEqual(-110, receiver.receive(use target, deadline), Bytes("native monotonic deadline"));
+    assertEqual(true, queue.milliseconds() >= deadline, Bytes("native wait did not end early"));
+    (use queue).close();
+    assertEqual(0, (use queue).dispose(), Bytes("no message was fabricated on timeout"));
+}
+
+checkWait(0, -125);
+checkWait(1, -110);
+checkWait(2, -32);
+checkRing();
+checkBatch();
+checkRealtimeDeadline();
