@@ -30,6 +30,8 @@ sh examples/calendar-reminders/check.sh
 sh examples/tree-search/check.sh
 sh examples/csv-json/check.sh
 sh examples/invoice-reconcile/check.sh
+sh examples/job-queue/check.sh
+sh examples/observable-map/check.sh
 
 native/ailang test --manifest-path examples/packet/ailang.toml --target-dir "$work/packet"
 native/ailang run examples/packet/position.ail examples/packet/late-packet.trace > "$work/replay"
