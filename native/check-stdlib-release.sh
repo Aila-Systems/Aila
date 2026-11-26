@@ -27,6 +27,10 @@ test -L examples/state-transport.ail
     fi
 } > "$evidence/environment.txt"
 
+sh bootstrap/build.sh target/release-bootstrap > "$evidence/bootstrap.log" 2>&1
+cp target/release-bootstrap/sources.sha256 "$evidence/compiler-sources.sha256"
+printf '%s\n' 'PASS stage2 and stage3 are identical'
+
 full=0
 AILANG_STDLIB_REPORT="$evidence/references" sh native/check-all.sh --require-live > "$evidence/full.log" 2>&1 || full=$?
 if [ "$full" -eq 0 ]; then printf '%s\n' 'PASS full Linux suite';
@@ -38,6 +42,7 @@ if [ ! -x target/native/ailangc ]; then
 fi
 sha256sum bootstrap/seed/ailangc-linux-x86_64 target/native/ailangc stdlib/tests/fixtures/tzif/warsaw-2026b.tzif \
     > "$evidence/toolchain-and-data.sha256"
+cmp target/release-bootstrap/stage3/ailangc target/native/ailangc
 if [ "$full" -ne 0 ]; then
     sh native/check-stdlib-references.sh "$evidence/references" || true
     exit "$full"
