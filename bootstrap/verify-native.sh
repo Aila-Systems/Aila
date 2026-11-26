@@ -11,13 +11,11 @@ fi
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 
-legacy=$(cat bootstrap/transition/SEED_SHA256)
-if [ "$(sha256sum "$seed" | cut -d ' ' -f 1)" = "$legacy" ]; then
-    sh bootstrap/build-transition.sh "$root/seed" "$seed"
+selected=$(sh bootstrap/prepare-seed.sh "$seed" "$root")
+if [ "$selected" != "$(realpath "$seed")" ]; then
     installed=0
-else
-    cp "$seed" "$root/seed"
 fi
+cp "$selected" "$root/seed"
 mkdir -p "$root/compiler" "$root/tools/build/src" "$root/tools/rule-text/src" \
     "$root/toolchain-probe/src" "$root/toolchain-probe/tests"
 cp -R compiler/ailang.toml compiler/src "$root/compiler/"

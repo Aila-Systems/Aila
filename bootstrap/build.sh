@@ -18,11 +18,10 @@ done
 
 cp "$seed" "$out/stage0/ailangc"
 bridge=
-legacy=$(cat bootstrap/transition/SEED_SHA256)
-if [ "$(sha256sum "$seed" | cut -d ' ' -f 1)" = "$legacy" ]; then
-    bridge=$out/transition/ailangc
-    sh bootstrap/build-transition.sh "$bridge" "$seed"
-    ln -sfnT "$sdk" "$out/transition/stdlib"
+selected=$(sh bootstrap/prepare-seed.sh "$seed" "$out")
+if [ "$selected" != "$(realpath "$seed")" ]; then
+    bridge=$selected
+    ln -sfnT "$sdk" "$(dirname "$bridge")/stdlib"
 fi
 for stage in 0 1 2; do
     next=$((stage + 1))
