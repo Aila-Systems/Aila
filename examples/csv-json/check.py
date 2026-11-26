@@ -18,6 +18,11 @@ expected = [
     {"id": "3", "note": "a\nb"},
 ]
 
+help_run = subprocess.run([program, "-h"], capture_output=True)
+assert help_run.returncode == 0 and help_run.stdout == b"usage: csv-json [file|-] [--out path]\n"
+missing_value = subprocess.run([program, "--out"], capture_output=True)
+assert missing_value.returncode == 2 and not missing_value.stdout and b"usage: csv-json" in missing_value.stderr
+
 for chunk in range(1, 8):
     with subprocess.Popen([program, "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         fixture = header + records
@@ -37,7 +42,7 @@ with TemporaryDirectory(prefix="csv atomic ") as directory:
     path = Path(directory)
     target = path / "result.json"
     target.write_bytes(b"old")
-    child = subprocess.run([program, "--out", target], input=header + records, capture_output=True)
+    child = subprocess.run([program, f"--out={target}"], input=header + records, capture_output=True)
     assert child.returncode == 0 and not child.stdout and not child.stderr, child
     saved = target.read_bytes()
     assert json.loads(saved) == expected
