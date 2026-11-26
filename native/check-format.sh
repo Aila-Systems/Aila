@@ -23,6 +23,10 @@ this indentation */
 return  - 1;
 }
 }
+
+function wait_for_workers () {
+join   all ( give first ,give second ) ;
+}
 AILANG
 cat > "$work/script.expected" <<'AILANG'
 import { lookup as check } from "./missing.ail"; // keep  import comment
@@ -38,6 +42,10 @@ function decide(x: i64) -> i64 {
 this indentation */
         return -1;
     }
+}
+
+function wait_for_workers() {
+    join all(give first, give second);
 }
 AILANG
 cat > "$work/core.rough" <<'CORE'

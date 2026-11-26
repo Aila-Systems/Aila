@@ -205,7 +205,7 @@ match spawn work(give buffer) {
 bufferLength(use buffer);
 AILANG
 
-reject "TASK003 a task can only be consumed by join(give task) 'task'" <<'AILANG'
+reject "TASK003 a task can only be consumed by join(give task) or join all(give task, ...) 'task'" <<'AILANG'
 function idle() { return 1; }
 match spawn idle() {
     Started(task) { const escaped = give task; }
