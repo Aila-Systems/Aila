@@ -5,6 +5,46 @@ compiler=$(realpath "${1:-target/native/ailangc}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
+sh examples/maybe/check-dependencies.sh "$compiler"
+
+# An authorized read through a helper must reach the dispatcher's report.
+# In this fixture only the rule body and its access contract have changed.
+mutation=$work/dependency-mutation
+mkdir "$mutation"
+cp -R examples/maybe/ailang.toml examples/maybe/src examples/maybe/report-routes.ail "$mutation/"
+policy=$mutation/src/offers.ail
+python3 - "$policy" <<'PY'
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1])
+program = source.read_text()
+rice = ("function evaluateRice(input: EvaluationKey) -> Evaluation\n"
+        "    reads Beer[input.person], Hunger[input.person]\n{\n")
+assert program.count(rice) == 1
+helper = ("function musicForRice(person: PersonId)\n"
+          "    reads PopLinks[person]\n{\n"
+          "    return PopLinks.has(person);\n}\n\n")
+enabled = rice.replace("Hunger[input.person]", "Hunger[input.person], PopLinks[input.person]")
+rule = ("    if (musicForRice(input.person)) {\n"
+        "        return Evaluation { value: EstimateValue.Yes, error: EvaluationError.None, reason: Reason.PopAffinity };\n"
+        "    }\n")
+source.write_text(program.replace(rice, helper + enabled + rule))
+source.with_name("ungranted.txt").write_text(program.replace(rice, helper + rice + rule))
+PY
+status=0
+sh examples/maybe/check-dependencies.sh "$compiler" "$mutation" 2> "$work/dep-error" || status=$?
+[ "$status" = 2 ]
+read_line=$(awk '/return PopLinks.has\(person\);/ {print NR}' "$policy")
+grep -Fq "$policy:$read_line:12: DEP001 evaluateRice reads PopLinks[\$1.person]" "$work/dep-error"
+sed -i 's/Cause.PopLink { return subject === Subject.PopInvite; }/Cause.PopLink { return subject === Subject.PopInvite || subject === Subject.Rice; }/' "$policy"
+sh examples/maybe/check-dependencies.sh "$compiler" "$mutation"
+cp "$mutation/src/ungranted.txt" "$policy"
+status=0
+sh examples/maybe/check-dependencies.sh "$compiler" "$mutation" 2> "$work/dep-error" || status=$?
+[ "$status" = 2 ]
+grep -Fq 'STATE014' "$work/dep-error"
+
 mkdir "$work/example"
 cp -R examples/maybe/ailang.toml examples/maybe/src examples/maybe/emit-trace.ail \
     examples/maybe/replay.ail examples/maybe/history.ail "$work/example/"
