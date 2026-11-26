@@ -20,6 +20,7 @@ native/ailang test --workspace
 
 Исходное правило обновляет позицию по времени **измерения**. Следом в исходнике записано свойство, которое должно сохраняться при изменении правила.
 
+<!-- ailang-test: packet-overview -->
 ```text
 rule update_position on Packet
   given packet.measured_at > position.measured_at

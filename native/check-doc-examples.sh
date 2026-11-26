@@ -11,8 +11,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-documents = ("tech_doc/SYNTAX.md", "stdlib/README.md")
-pattern = re.compile(r"^<!-- ailang-test: ([a-z-]+) -->\n```js\n(.*?)^```$", re.MULTILINE | re.DOTALL)
+documents = ("tech_doc/SYNTAX.md", "stdlib/README.md", "tech_doc/IO.md", "README.md", "tech_doc/ARCHITECTURE.md")
+pattern = re.compile(r"^<!-- ailang-test: ([a-z-]+) -->\n```(?:js|text)\n(.*?)^```$", re.MULTILINE | re.DOTALL)
 entries = [entry for path in documents for entry in pattern.findall(Path(path).read_text())]
 snippets = dict(entries)
 assert len(entries) == len(snippets), "duplicate documentation test name"
@@ -31,12 +31,19 @@ with TemporaryDirectory(prefix="ailang docs ") as temporary:
 
     (root / "numbers.ail").write_text("export function total() { return 42; }\n")
     (root / "message.txt").write_text("🙂\n")
+    (root / "packet.bin").write_bytes(b"ABC")
+    (root / "config").write_bytes(b"active")
     suffixes = {
         "nominal": '\nif (latency !== 2) { fail(); }\n',
         "enum": '\ndescribe(Answer.Yes); describe(Answer.No); describe(Answer.Maybe);\n',
         "state": '\nif (snapshot.x !== 42 || Latest.version(VehicleId(7)) !== 2) { fail(); }\n',
         "ownership": '\nif (data !== Bytes("data")) { fail(); }\n',
         "migration": '\nif (sample.tenths !== 190) { fail(); }\n',
+        "std-owned-file": '\nif (count !== 3 || packet !== Bytes("ABC") || status !== 0) { fail(); }\n',
+        "std-socket": '\nif (boundPort < 1) { fail(); }\n',
+        "std-json": '\nif (memory[3100] !== 42 || encoded < 1) { fail(); }\n',
+        "io-file": '\nif (count !== 6 || memory[256] !== 97) { fail(); }\n',
+        "io-socket": '\nif (receiveOnce(-1, 200, 16) !== -9) { fail(); }\n',
     }
     expected_stdout = {
         "hello": "Привет, AILang!\n",
@@ -47,8 +54,12 @@ with TemporaryDirectory(prefix="ailang docs ") as temporary:
         "trace": "7",
         "errors": "Список пуст\n",
         "threads": "Оба потока завершились\n",
+        "std-read-bytes": "A",
     }
-    required = set(expected_stdout) | set(suffixes) | {"objects", "state-helper", "tasks", "text-cursor"}
+    packet_examples = {"packet-overview", "packet-architecture"}
+    required = set(expected_stdout) | set(suffixes) | packet_examples | {
+        "objects", "state-helper", "std-imports", "tasks", "text-cursor"
+    }
     assert required == snippets.keys(), (required - snippets.keys(), snippets.keys() - required)
     inputs = {
         "trace": run("emit-reading", 'record ReadingV1 schema "sensor.reading" version 1 { measured_at @1: i64 }\n'
@@ -58,6 +69,14 @@ with TemporaryDirectory(prefix="ailang docs ") as temporary:
     }
 
     for name, source in entries:
+        if name in packet_examples:
+            path = root / f"{name}.ail"
+            path.write_text(source)
+            replay = subprocess.check_output(
+                ["native/ailang", "run", path, "examples/packet/late-packet.trace"], text=True, timeout=30
+            )
+            assert "program: position_stays_fresh PASSED ON TRACE (1 checked)" in replay, (name, replay)
+            continue
         if name == "state-helper":
             source = snippets["state"] + "\n" + source + '''
 transition replace_fix(fix: Fix)

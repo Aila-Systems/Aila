@@ -16,6 +16,11 @@ LC_ALL=C awk 'BEGIN { for (byte = 0; byte < 22000; byte++) printf "%c", 65 + byt
 printf '%s\n' 'C++ finalizer' >> "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+sed -n '/^<!-- ailang-test: ffi-raw -->$/,/^```$/p' tech_doc/FFI.md | sed '1,2d;$d' > "$work/documented.ail"
+grep -Fq 'const strlen' "$work/documented.ail"
+native/ailang ffi compile "$work/documented.ail" "$work/documented"
+"$work/documented"
+
 mkdir -p "$work/package/src" "$work/package/native" "$work/package/tests"
 cp tests/native/ffi.ail "$work/package/src/main.ail"
 cp "$work/libfixture.so" "$work/package/native/"

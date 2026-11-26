@@ -64,6 +64,16 @@ C
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -shared -fPIC "$work/missing.c" \
     -L"$pkg/native" -lupper '-Wl,-rpath,$ORIGIN' -o "$pkg/native/libmissing.so"
 
+doc=$work/documented
+mkdir -p "$doc/src" "$doc/native"
+sed -n '/^```toml$/,/^```$/p' tech_doc/FFI.md | sed -n '2,/^```$/{ /^```$/!p; }' > "$doc/ailang.toml"
+cp "$pkg/native/libupper.so" "$doc/native/libtransform.so"
+sed -n '/^<!-- ailang-test: ffi-safe -->$/,/^```$/p' tech_doc/FFI.md | sed '1,2d;$d' > "$doc/src/main.ail"
+grep -Fq 'const result = freeze' "$doc/src/main.ail"
+printf '%s\n' 'if (result !== Bytes("ABC")) { fail(); }' >> "$doc/src/main.ail"
+AILANGC="$compiler" native/ailang build --manifest-path "$doc/ailang.toml"
+(cd "$doc" && ./target/debug/byte-example)
+
 cat > "$manifest" <<'TOML'
 [package]
 name = "checked-ffi"

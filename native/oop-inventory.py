@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import tomllib
 
 
@@ -18,6 +19,9 @@ AIL_TEXT = re.compile(
     r"|\b(?:import|export)\s*\{|\b(?:let|const)\s+\w+\s*="
 )
 FRAGMENT_SOURCE = re.compile(r"\.ail\b|\b(?:source|fixture|schema|template|program)\b", re.I)
+SCRIPT_ASSERTION = re.compile(r"^\s*(?:grep|reject|if not records)\b")
+SCRIPT_EMITTER = re.compile(r"^\s*(?:printf|sed|print|record)\b|(?:= b?['\"]|\.write_text\(|\.append\()")
+DOC_VERIFIER = re.compile(r"^\s*<!-- ailang-test: ([a-z-]+) -->\s*$")
 
 TEXT_FIXTURES = {
     "compiler/tests/fixtures/expressions.txt": ("tokens", "native/ailang test -p ailangc"),
@@ -37,6 +41,13 @@ POLICY = {
     "tools/packet/fixtures/position.ail": "packet",
     "tools/probe/fixtures/policy.ail": "probe",
 }
+REFERENCE_DOCS = {
+    "README.md",
+    "tech_doc/AILang-ownership-memory-v0.1.md",
+    "tech_doc/ARCHITECTURE.md",
+    "tech_doc/BUILD_BACKLOG.md",
+}
+DOC_COMMANDS = {"ffi-safe": "sh native/check-safe-ffi.sh", "ffi-raw": "sh native/check-ffi.sh"}
 
 
 def source_paths(root):
@@ -54,7 +65,7 @@ def owner(path, packages):
     return next((packages[parent] for parent in path.parents if parent in packages), "workspace")
 
 
-def row(source, package, dialect, role, origin, acceptance, status="baseline"):
+def row(source, package, dialect, role, origin, acceptance, status="covered"):
     return (source, package, dialect, role, origin, status, acceptance)
 
 
@@ -69,7 +80,7 @@ def standalone(path, package, root):
         return row(name, package, dialect, "entry-alias", (root / path).readlink().as_posix(),
                    "sh native/check-examples.sh")
     if name == "bootstrap/compiler.ail":
-        return row(name, package, dialect, "bootstrap-reference", "", "sh bootstrap/verify-native.sh")
+        return row(name, package, dialect, "bootstrap-reference", "", "sh native/check-core.sh", "pinned")
     if dialect != "ail":
         return row(name, package, dialect, "dialect-fixture", "", "sh native/check-examples.sh")
     if name == "native/measure-state-memory.ail":
@@ -78,7 +89,7 @@ def standalone(path, package, root):
                 "examples/maybe/replay.ail", "examples/maybe/report-routes.ail"}:
         return row(name, package, dialect, "standalone", "", "sh native/check-maybe.sh")
     if path.parts[:2] == ("tests", "native"):
-        return row(name, package, dialect, "native-fixture", "", "sh native/check.sh")
+        return row(name, package, dialect, "native-fixture", "", "sh native/check-all.sh --require-live")
     if "tests" in path.parts and package != "workspace":
         return row(name, package, dialect, "package-test", "", f"native/ailang test -p {package}")
     if "src" in path.parts and package != "workspace":
@@ -88,7 +99,9 @@ def standalone(path, package, root):
 
 def script_rows(path, package, text):
     lines = text.splitlines()
-    acceptance = f"sh {path}" if Path(path).suffix == ".sh" else "sh native/check-properties.sh"
+    acceptance = f"sh {path}"
+    if path == "tests/native/properties.py":
+        acceptance = "sh native/check-properties.sh"
     if path.startswith("examples/") and Path(path).name == "build.sh":
         acceptance = "sh native/check-examples.sh --require-live"
     index = 0
@@ -112,7 +125,11 @@ def script_rows(path, package, text):
                 role = "embedded-emitter" if delimiter == "PY" else "embedded-fixture"
                 yield row(f"{path}:{start + 1}", package, dialect, role, path, acceptance)
         elif AIL_TEXT.search(line) and (FRAGMENT_SOURCE.search(line) or path == "tests/native/properties.py"):
-            yield row(f"{path}:{start}", package, "ail", "inline-source-candidate", path, acceptance, "review")
+            if SCRIPT_ASSERTION.search(line):
+                continue
+            verified = SCRIPT_EMITTER.search(line)
+            role = "inline-test-source" if verified else "inline-source-candidate"
+            yield row(f"{path}:{start}", package, "ail", role, path, acceptance, "tested" if verified else "review")
 
 
 def documentation_rows(path, package, text):
@@ -133,9 +150,19 @@ def documentation_rows(path, package, text):
         program = "\n".join(content)
         dialect = "packet" if re.search(r"^\s*rule\b.*\bon Packet\b", program, re.MULTILINE) else "ail"
         if opening[1] in {"ail", "js"} or AIL_TEXT.search(program) or dialect == "packet":
-            verified = start > 0 and "ailang-test:" in lines[start - 1]
-            acceptance = "sh native/check-doc-examples.sh" if verified else "review"
-            status = "baseline" if verified else ("proposal" if path.endswith("BACKLOG-OOP.md") else "review")
+            marked = DOC_VERIFIER.fullmatch(lines[start - 1]) if start else None
+            if marked:
+                acceptance = DOC_COMMANDS.get(marked[1], "sh native/check-doc-examples.sh")
+                status = "tested"
+            elif path == "tech_doc/BACKLOG-OOP.md":
+                acceptance = "sh native/check-object-api.sh"
+                status = "tested"
+            elif path in REFERENCE_DOCS and dialect != "packet":
+                acceptance = "documentation review"
+                status = "reference"
+            else:
+                acceptance = "review"
+                status = "review"
             yield row(f"{path}:{start + 2}", package, dialect, "doc-snippet", path, acceptance, status)
 
 
@@ -168,15 +195,30 @@ def inventory(root):
         if name == "tools/build/src/main.ail":
             yield row("new/src/main.ail", "ailang-build", "ail", "generated-template", name,
                       "sh native/check-build.sh")
+            yield row("new/src/lib.ail", "ailang-build", "ail", "generated-template", name,
+                      "sh native/check-build.sh")
+        if name == "bootstrap/transition/sources.tar.gz":
+            with tarfile.open(root / path, "r:gz") as snapshot:
+                for member in snapshot.getmembers():
+                    if member.isfile() and member.name.endswith(".ail"):
+                        archived = Path(member.name)
+                        yield row(f"{name}!/{archived}", owner(archived, packages), "ail", "bootstrap-reference",
+                                  name, "sh bootstrap/build-transition.sh", "pinned")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", nargs="?", type=Path, default=Path("."))
+    parser.add_argument("--require-reviewed", action="store_true")
     arguments = parser.parse_args()
+    rows = sorted(inventory(arguments.root))
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
     writer.writerow(("source", "package", "dialect", "role", "origin", "status", "acceptance"))
-    writer.writerows(sorted(inventory(arguments.root)))
+    writer.writerows(rows)
+    if arguments.require_reviewed:
+        pending = [source for source, _, _, _, _, status, _ in rows if status == "review"]
+        if pending:
+            parser.exit(1, "Review these inputs:\n" + "\n".join(pending) + "\n")
 
 
 if __name__ == "__main__":

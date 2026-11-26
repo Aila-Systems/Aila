@@ -41,6 +41,7 @@ int64_t ailang_bytes_v1(const uint8_t *input, size_t input_size,
 
 Функция возвращает количество записанных байтов либо отрицательный код ошибки. Оба указателя действуют в течение синхронного вызова. Договор требует, чтобы библиотека соблюдала границы и не сохраняла указатели. Объявленная библиотека входит в доверенную часть процесса. Мост копирует вход и временный выход, проверяет длину результата и только после успеха переносит выходные байты в AILang.
 
+<!-- ailang-test: ffi-safe -->
 ```js
 import { callBytes } from "std/ffi-bytes";
 import { freeze } from "std/bytes";
@@ -69,6 +70,7 @@ libraries = ["native/libbridge.so"]
 
 Программа называет библиотеку и функцию, а также задаёт сигнатуру. Прослойка загружает динамическую библиотеку, разрешает символ и вызывает функцию по ABI платформы. [Документация libffi](https://github.com/libffi/libffi/blob/master/doc/libffi.texi)
 
+<!-- ailang-test: ffi-raw -->
 ```js
 import { ffiArgument, ffiCString, ffiCall, ffiClose, ffiOpen, ffiPrepare,
     ffiResult, ffiSymbol, ffiU64 } from "std/ffi";

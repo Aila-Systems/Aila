@@ -35,7 +35,11 @@
 
 `fileReplace` принимает два разных имени без косых черт из одного доверенного каталога. Он открывает каталог, создаёт временный файл с запросом прав `0600`, записывает данные, синхронизирует и закрывает файл, переименовывает его и синхронизирует каталог. Имя временного файла должно быть свободно. Если публикация не состоялась после создания временного файла, библиотека пытается его удалить. Для единой политики обновления конфигурации вызывающие процессы должны координировать публикации. [open(2)](https://man7.org/linux/man-pages/man2/open.2.html) · [rename(2)](https://man7.org/linux/man-pages/man2/rename.2.html) · [fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html)
 
+<!-- ailang-test: io-file -->
 ```js
+import { fileOpen, fileClose } from "std/fs";
+import { fileRead } from "std/io";
+
 function readConfig(path, buffer, capacity) {
     const fd = fileOpen(path);
     if (fd < 0) { return fd; }
@@ -76,7 +80,11 @@ const count = readConfig(0, 256, 128);
 
 В каждой строке таблицы ожидания три ячейки `[fd, запрошенные события, полученные события]`. Поддерживается до 128 строк. Значение `-1` в поле дескриптора временно исключает строку. Для `scratch` выделите непересекающийся диапазон из восьми ячеек на строку. Основные флаги Linux `1` для чтения, `4` для записи, `8` для ошибки, `16` для закрытия и `32` для недействительного дескриптора. `socketEvent(events, flag)` проверяет один флаг.
 
+<!-- ailang-test: io-socket -->
 ```js
+import { socketAccept, socketWait, socketRead, socketClose } from "std/net";
+import { monotonicMillis } from "std/time";
+
 function receiveOnce(listener, buffer, capacity) {
     const stream = socketAccept(listener);
     if (stream < 0) { return stream; }

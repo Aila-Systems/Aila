@@ -2,6 +2,7 @@
 
 Нативный установщик помещает `stdlib/` рядом с `ailangc`. Импорты `std/*` используют эту поставку. Путь `std/fs` соответствует юниту `src/fs.ail`, а `std/io` предоставляет операции над открытыми дескрипторами.
 
+<!-- ailang-test: std-imports -->
 ```js
 import { fileOpen, fileClose } from "std/fs";
 import { fileRead } from "std/io";
@@ -27,6 +28,7 @@ import { fileRead } from "std/io";
 
 ## Неизменяемые байты
 
+<!-- ailang-test: std-read-bytes -->
 ```js
 import { byteAt, byteLength, readBytes } from "std/bytes";
 
@@ -38,6 +40,7 @@ if (byteLength(packet) > 0) { write(byteAt(packet, 0)); }
 
 ### Файлы и буферы с владельцем
 
+<!-- ailang-test: std-owned-file -->
 ```js
 import { close, freeze, openRead, readInto } from "std/bytes";
 
@@ -83,6 +86,7 @@ if (first !== 0x1f642 || close(give input) !== 0) { fail(); }
 
 `std/socket` предоставляет неблокирующие IPv4 TCP, IPv4 UDP и Unix stream. В режиме `safe` добавьте `"std/socket"` в `trusted-adapters` главного пакета. `tcp4()`, `udp4()`, `unixStream()` и `accept(use listener)` возвращают `Socket`. `close(give socket)` потребляет владельца и возвращает статус Linux. Выход из области освобождает открытый сокет, а `match spawn` и `join(give task)` передают его между потоками. [Режимы сборки](../tech_doc/BOOTSTRAP.md#режимы-safe-и-raw) · [Проверки](../native/check-owned-sockets.sh)
 
+<!-- ailang-test: std-socket -->
 ```js
 import { tcp4, parseIpv4, bindIpv4, localPort, listen, close } from "std/socket";
 
@@ -122,6 +126,7 @@ close(give listener);
 
 ## JSON
 
+<!-- ailang-test: std-json -->
 ```js
 import { jsonEncode, jsonGet, jsonParse, jsonToI64 } from "std/json";
 

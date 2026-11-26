@@ -10,6 +10,7 @@ sh bootstrap/install-native.sh target/native/ailangc bootstrap/seed/ailangc-linu
 export AILANGC="$PWD/target/native/ailangc" AILANGBUILD="$PWD/target/native/ailang-build"
 native/ailang fmt --check --workspace
 native/ailang build --workspace
+native/ailang build --workspace --release
 native/ailang test --workspace
 native/ailang test --workspace --release
 sh native/check-format.sh

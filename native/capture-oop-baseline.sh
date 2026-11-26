@@ -26,6 +26,18 @@ cmp "$out/transport.stdout" "$out/transport.alias"
 sh native/ailang compare "$source" "$source" "$work/transport.ailtr" > "$out/transport.properties"
 (cd "$work" && sha256sum maybe.ailtr transport.ailtr) > "$out/traces.sha256"
 
+run examples/packet/position.ail examples/packet/late-packet.trace > "$out/packet.stdout"
+status=0
+sh native/ailang compare examples/packet/position.ail examples/packet/position-regression.ail \
+    examples/packet/late-packet.trace > "$out/packet.properties" || status=$?
+[ "$status" = 1 ]
+printf '%s\n' "$status" > "$out/packet.status"
+
+printf '%s\n' ok fail fail fail ok ok ok > "$work/probe.trace"
+sh native/ailang build --manifest-path examples/monitor/ailang.toml --target-dir "$work/monitor"
+"$work/monitor/debug/ail-monitor" replay "$work/probe.trace" > "$out/probe.stdout"
+"$work/monitor/debug/ail-monitor" compare "$work/probe.trace" > "$out/probe.properties"
+
 printf '%s\n' 'const value = 1;' 'value = 2;' > "$work/invalid.ail"
 status=0
 (cd "$work" && "$AILANGC" invalid.ail -o invalid) > "$out/invalid.stdout" 2> "$out/invalid.stderr" || status=$?
