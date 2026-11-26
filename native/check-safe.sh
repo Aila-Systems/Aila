@@ -83,8 +83,10 @@ AILANG
 "$work/values"
 
 for profile in '' --release; do
-    "$compiler" --safe ${profile:+"$profile"} stdlib/tests/string.ail -o "$work/string"
-    "$work/string"
+    for suite in string collections string-map json-writer; do
+        "$compiler" --safe ${profile:+"$profile"} "stdlib/tests/$suite.ail" -o "$work/sdk-test"
+        "$work/sdk-test"
+    done
 done
 
 streams=$work/streams
