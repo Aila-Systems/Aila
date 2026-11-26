@@ -1,7 +1,8 @@
 import { bufferByteAt, bufferBytes, clearBuffer, close, sync } from "./bytes.ail";
 import { fileMode, fileSync } from "./fs.ail";
-import { createEntryAt, directoryEntryMode, fileWriteToken, openDirectoryAt, ownedFileDescriptor,
-    readDirectoryInto, renameEntryAt, unlinkEntryAt, writeFileToken } from "./internal/buffers.ail";
+import { createEntryAt, directoryEntryMode, fileWriteToken, lastFileStatField, makeDirectoryAt, openDirectoryAt,
+    openScopedDirectoryAt, ownedFileDescriptor, readDirectoryInto, removeDirectoryAt, renameEntryAt, unlinkEntryAt,
+    writeFileToken } from "./internal/buffers.ail";
 import { EntryName } from "./path.ail";
 import { processId } from "./process.ail";
 import { Writer } from "./stream.ail";
@@ -22,15 +23,59 @@ class AtomicFileWriter {
 }
 impl Writer for AtomicFileWriter;
 
-function atomicTemporaryName(pid: i64, attempt: i64) -> Bytes {
+function temporaryName(prefixBytes: Bytes, pid: i64, attempt: i64) -> Bytes {
     const text = new StringBuilder(64);
-    const prefix: String = decodeUtf8(Bytes(".ailang-tmp-"));
+    const prefix: String = decodeUtf8(prefixBytes);
     (use text).append(view prefix);
     (use text).appendI64(pid);
     (use text).appendScalar(45);
     (use text).appendI64(attempt);
     const name = (give text).finish();
     return name.toBytes();
+}
+
+export class EntryMetadata {
+    rawMode: i64;
+    deviceNumber: i64;
+    inodeNumber: i64;
+    byteCount: i64;
+    modifiedSeconds: i64;
+    modifiedNanos: i64;
+
+    init(mode: i64, device: i64, inode: i64, size: i64, seconds: i64, nanos: i64) {
+        self.rawMode = mode;
+        self.deviceNumber = device;
+        self.inodeNumber = inode;
+        self.byteCount = size;
+        self.modifiedSeconds = seconds;
+        self.modifiedNanos = nanos;
+    }
+
+    public method kind(view self) -> i64 { return self.rawMode / 4096 % 16; }
+    public method permissions(view self) -> i64 { return self.rawMode % 4096; }
+    public method directory(view self) -> i64 { return self.rawMode / 4096 % 16 === 4; }
+    public method regularFile(view self) -> i64 { return self.rawMode / 4096 % 16 === 8; }
+    public method symbolicLink(view self) -> i64 { return self.rawMode / 4096 % 16 === 10; }
+    public method size(view self) -> i64 { return self.byteCount; }
+    public method device(view self) -> i64 { return self.deviceNumber; }
+    public method inode(view self) -> i64 { return self.inodeNumber; }
+    public method modificationSeconds(view self) -> i64 { return self.modifiedSeconds; }
+    public method modificationNanoseconds(view self) -> i64 { return self.modifiedNanos; }
+
+    public method sameEntry(view self, view other: EntryMetadata) -> i64 {
+        return self.deviceNumber === other.device() && self.inodeNumber === other.inode();
+    }
+}
+
+function statMetadata(mode: i64) -> EntryMetadata {
+    // The immediately preceding native stat populated this thread's scratch.
+    const metadata = new EntryMetadata(mode, lastFileStatField(0), lastFileStatField(8),
+        lastFileStatField(48), lastFileStatField(88), lastFileStatField(96));
+    return give metadata;
+}
+
+function cleanupDiagnostic() {
+    try { writeError("could not remove temporary directory\n"); } catch (ignored) {}
 }
 
 export class DirectoryEntry {
@@ -55,6 +100,22 @@ export class DirectoryEntry {
         const name = new EntryName(self.value);
         return give name;
     }
+}
+
+export protocol DirectoryContents {
+    method metadata(use self) -> EntryMetadata io;
+    method metadataAt(use self, view name: EntryName) -> EntryMetadata io;
+    method createFile(use self, view name: EntryName) -> File io;
+    method makeChild(use self, view name: EntryName) -> DirectoryContents io;
+    method removeChild(use self, view name: EntryName) io;
+    method rename(use self, view name: EntryName, view target: EntryName) io;
+    method unlink(use self, view name: EntryName) io;
+    method atomicWrite(use self, view name: EntryName, use operation: AtomicWrite) -> i64 io;
+    method next(use self) -> DirectoryEntry io;
+}
+
+export protocol TemporaryDirectoryWork {
+    method run(use self, use directory: DirectoryContents, view name: EntryName) io;
 }
 
 export class Directory {
@@ -85,6 +146,72 @@ export class Directory {
         return directoryEntryMode(use self.file, name.bytes()) / 4096 % 16;
     }
 
+    public method metadata(use self) -> EntryMetadata io {
+        const mode = fileMode(ownedFileDescriptor(use self.file));
+        if (mode < 0) { throw mode; }
+        const result = statMetadata(mode);
+        return give result;
+    }
+
+    public method metadataAt(use self, view name: EntryName) -> EntryMetadata io {
+        const result = statMetadata(directoryEntryMode(use self.file, name.bytes()));
+        return give result;
+    }
+
+    public method createFile(use self, view name: EntryName) -> File io {
+        const file: File = createEntryAt(use self.file, name.bytes());
+        return give file;
+    }
+
+    public method removeChild(use self, view name: EntryName) io {
+        const result = removeDirectoryAt(use self.file, name.bytes());
+        if (result < 0) { throw result; }
+    }
+
+    method scopedChild(use self, name: Bytes) -> Directory io {
+        const file: File = openScopedDirectoryAt(use self.file, name);
+        const child = new Directory(give file);
+        return give child;
+    }
+
+    method requireIdentity(use self, view name: EntryName, view expected: EntryMetadata) io {
+        const current = (use self).metadataAt(view name);
+        if (!current.directory() || !expected.sameEntry(view current)) { throw -116; }
+    }
+
+    method acquiredChild(use self, view name: EntryName, scoped: i64) -> Directory io {
+        if (scoped) {
+            const child = (use self).scopedChild(name.bytes());
+            return give child;
+        }
+        const child = (use self).openChild(view name);
+        return give child;
+    }
+
+    method openCreated(use self, view name: EntryName, view expected: EntryMetadata, scoped: i64) -> Directory io {
+        try {
+            const child = (use self).acquiredChild(view name, scoped);
+            const held = (use child).metadata();
+            if (!expected.sameEntry(view held)) { throw -116; }
+            return give child;
+        } catch (error) {
+            try {
+                (use self).requireIdentity(view name, view expected);
+                (use self).removeChild(view name);
+            } catch (cleanup) { cleanupDiagnostic(); }
+            throw error;
+        }
+    }
+
+    public method makeChild(use self, view name: EntryName) -> DirectoryContents io {
+        const made = makeDirectoryAt(use self.file, name.bytes());
+        if (made < 0) { throw made; }
+        const expected = (use self).metadataAt(view name);
+        const child = (use self).openCreated(view name, view expected, false);
+        const result: DirectoryContents = directoryContents(give child);
+        return give result;
+    }
+
     public method rename(use self, view name: EntryName, view target: EntryName) io {
         const result = renameEntryAt(use self.file, name.bytes(), target.bytes());
         if (result < 0) { throw result; }
@@ -103,7 +230,7 @@ export class Directory {
         if (pid < 0) { throw pid; }
         let attempt = 0;
         while (attempt < 128) {
-            const temporary = atomicTemporaryName(pid, attempt);
+            const temporary = temporaryName(Bytes(".ailang-tmp-"), pid, attempt);
             attempt = attempt + 1;
             if (temporary === target) { continue; }
             let created = false;
@@ -162,4 +289,75 @@ export class Directory {
         const result = new DirectoryEntry(false, Bytes(""), 0);
         return give result;
     }
+
+    method purgeContents(use self, depth: i64) io {
+        // Enumerate with a fresh cursor regardless of reads in the callback.
+        if (depth > 64) { throw -40; }
+        const scanner = (use self).scopedChild(Bytes("."));
+        while (true) {
+            const entry = (use scanner).next();
+            if (!entry.present()) { break; }
+            const name = entry.name();
+            const observed = (use self).metadataAt(view name);
+            if (observed.directory()) {
+                const child = (use self).scopedChild(name.bytes());
+                const held = (use child).metadata();
+                if (!observed.sameEntry(view held)) { throw -116; }
+                (use child).purgeContents(depth + 1);
+                (use self).requireIdentity(view name, view held);
+                (use self).removeChild(view name);
+            } else { (use self).unlink(view name); }
+        }
+    }
+
+    public method withTemporaryDirectory(use self, use operation: TemporaryDirectoryWork) io {
+        // Probe before creation so an old kernel cannot leave an empty directory.
+        try {
+            const probe: File = openScopedDirectoryAt(use self.file, Bytes("."));
+            const closed = close(give probe);
+            if (closed < 0) { throw closed; }
+        } catch (error) {
+            if (error === -38) { throw -95; }
+            throw error;
+        }
+        const pid = processId();
+        if (pid < 0) { throw pid; }
+        let attempt = 0;
+        while (attempt < 128) {
+            const bytes = temporaryName(Bytes(".ailang-tmp-dir-"), pid, attempt);
+            attempt = attempt + 1;
+            const name = new EntryName(bytes);
+            const status = makeDirectoryAt(use self.file, bytes);
+            if (status === -17) { continue; }
+            if (status < 0) { throw status; }
+            const expected = (use self).metadataAt(view name);
+            const child = (use self).openCreated(view name, view expected, true);
+            let failed = false;
+            let primary = 0;
+            try { runTemporaryWork(use operation, use child, view name); }
+            catch (error) { failed = true; primary = error; }
+            try {
+                (use self).requireIdentity(view name, view expected);
+                (use child).purgeContents(0);
+                (use self).requireIdentity(view name, view expected);
+                (use self).removeChild(view name);
+            } catch (cleanup) {
+                if (!failed) { throw cleanup; }
+                cleanupDiagnostic();
+            }
+            if (failed) { throw primary; }
+            return;
+        }
+        throw -17;
+    }
+}
+impl DirectoryContents for Directory;
+
+function directoryContents(take directory: Directory) -> DirectoryContents {
+    const contents: DirectoryContents = give directory;
+    return give contents;
+}
+
+function runTemporaryWork(use operation: TemporaryDirectoryWork, use directory: Directory, view name: EntryName) {
+    (use operation).run(use directory, view name);
 }

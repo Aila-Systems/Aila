@@ -1,0 +1,165 @@
+import { appendByte, appendBytes, byteAt, byteLength, close, freeze, openRead, writeBuffer } from "std/bytes";
+import { Directory, DirectoryContents, TemporaryDirectoryWork } from "std/directory";
+import { pathSymbolicLink } from "std/fs";
+import { EntryName, Path } from "std/path";
+import { assertEqual } from "std/test";
+
+function createFile(use directory: DirectoryContents, view name: EntryName, payload: Bytes) {
+    const size = byteLength(payload);
+    const file = (use directory).createFile(view name);
+    const bytes = Buffer.bytes(size);
+    appendBytes(use bytes, payload);
+    assertEqual(size, writeBuffer(use file, use bytes, 0, size), Bytes("write temporary file"));
+    assertEqual(0, close(give file), Bytes("close temporary file"));
+}
+
+function rawPath(address: i64, value: Bytes) {
+    let index = 0;
+    while (index < byteLength(value)) {
+        memory[address + index] = byteAt(value, index);
+        index = index + 1;
+    }
+    memory[address + index] = 0;
+}
+
+function symlinkToSibling(view path: Path, view name: EntryName) {
+    const link = path.join(view name);
+    rawPath(10000, Bytes("../outside"));
+    rawPath(14096, link.bytes());
+    assertEqual(0, pathSymbolicLink(10000, 14096), Bytes("create the test-only symlink"));
+}
+
+class Populate {
+    parent: Bytes;
+    attempted: Bytes;
+    fails: i64;
+    code: i64;
+
+    init(parent: Bytes, fails: i64, code: i64) {
+        self.parent = parent;
+        self.attempted = Bytes("");
+        self.fails = fails;
+        self.code = code;
+    }
+
+    public method name(view self) -> Bytes { return self.attempted; }
+
+    public method run(use self, use directory: DirectoryContents, view name: EntryName) io {
+        self.attempted = name.bytes();
+        const permissions = (use directory).metadata();
+        assertEqual(448, permissions.permissions(), Bytes("temporary directory mode 0700"));
+        const nestedName = new EntryName(Bytes("nested"));
+        const nested = (use directory).makeChild(view nestedName);
+        const nameBytes = Buffer.bytes(5);
+        appendBytes(use nameBytes, Bytes("bad-"));
+        appendByte(use nameBytes, 255);
+        const leaf = new EntryName(freeze(give nameBytes));
+        createFile(use nested, view leaf, Bytes("payload"));
+        const info = (use nested).metadataAt(view leaf);
+        assertEqual(true, info.regularFile(), Bytes("metadata sees a regular file"));
+        assertEqual(7, info.size(), Bytes("file size before cleanup"));
+        assertEqual(0, info.modificationNanoseconds() >= 1000000000, Bytes("mtime fraction is normalized"));
+        const base = new Path(self.parent);
+        const path = base.join(view name);
+        const link = new EntryName(Bytes("external-link"));
+        symlinkToSibling(view path, view link);
+        const target = (use directory).metadataAt(view link);
+        assertEqual(true, target.symbolicLink(), Bytes("metadata does not follow the link"));
+
+        // Advance the callback's cursor to EOF. Cleanup needs its own cursor.
+        while (true) {
+            const entry = (use directory).next();
+            if (!entry.present()) { break; }
+        }
+        if (self.fails) { throw self.code; }
+    }
+}
+impl TemporaryDirectoryWork for Populate;
+
+class ReplaceName {
+    parent: Directory;
+    original: Bytes;
+
+    init(take parent: Directory) { self.parent = give parent; self.original = Bytes(""); }
+
+    public method name(view self) -> Bytes { return self.original; }
+
+    public method run(use self, use directory: DirectoryContents, view name: EntryName) io {
+        const moved = new EntryName(Bytes("moved-dir"));
+        const marker = new EntryName(Bytes("sentinel"));
+        self.original = name.bytes();
+        createFile(use directory, view marker, Bytes("original bytes"));
+        (use self.parent).rename(view name, view moved);
+        const replacement = (use self.parent).makeChild(view name);
+        createFile(use replacement, view marker, Bytes("replacement"));
+    }
+}
+impl TemporaryDirectoryWork for ReplaceName;
+
+function requireRemoved(use directory: Directory, name: Bytes) {
+    const entry = new EntryName(name);
+    try { const info = (use directory).metadataAt(view entry); fail(); }
+    catch (error) { assertEqual(-2, error, Bytes("temporary directory is absent after cleanup")); }
+}
+
+function nestedTemp(use parent: Directory, parentPath: Bytes, fails: i64, code: i64) {
+    const job = new Populate(parentPath, fails, code);
+    let caught = false;
+    try { (use parent).withTemporaryDirectory(use job); }
+    catch (error) { caught = true; assertEqual(code, error, Bytes("original callback exception")); }
+    assertEqual(fails, caught, Bytes("callback result is preserved"));
+    requireRemoved(use parent, job.name());
+}
+
+class TestParent {
+    root: Bytes;
+
+    init() { self.root = Bytes(""); }
+
+    public method name(view self) -> Bytes { return self.root; }
+
+    public method run(use self, use directory: DirectoryContents, view name: EntryName) io {
+        self.root = name.bytes();
+        const tmp = new Path(Bytes("/tmp"));
+        const path = tmp.join(view name);
+        const parentFile = openRead(path.bytes());
+        const parent = new Directory(give parentFile);
+        const outsideName = new EntryName(Bytes("outside"));
+        const outside = (use directory).makeChild(view outsideName);
+        const marker = new EntryName(Bytes("sentinel"));
+        createFile(use outside, view marker, Bytes("outside bytes"));
+        const byName = (use directory).metadataAt(view outsideName);
+        const byHandle = (use outside).metadata();
+        assertEqual(true, byName.sameEntry(view byHandle), Bytes("fstat and fstatat agree on identity"));
+
+        try { (use directory).removeChild(view outsideName); fail(); }
+        catch (error) { assertEqual(-39, error, Bytes("explicit removal requires an empty directory")); }
+        nestedTemp(use parent, path.bytes(), false, 0);
+        nestedTemp(use parent, path.bytes(), true, 73);
+        nestedTemp(use parent, path.bytes(), true, 0);
+        const preserved = (use outside).metadataAt(view marker);
+        assertEqual(13, preserved.size(), Bytes("the symlink target was left intact"));
+
+        const aliasFile = openRead(path.bytes());
+        const alias = new Directory(give aliasFile);
+        const swap = new ReplaceName(give alias);
+        try { (use parent).withTemporaryDirectory(use swap); fail(); }
+        catch (error) { assertEqual(-116, error, Bytes("substituted directory is not cleaned")); }
+        nestedTemp(use parent, path.bytes(), false, 0);
+        const swappedName = new EntryName(swap.name());
+        const replacement = (use parent).openChild(view swappedName);
+        const movedName = new EntryName(Bytes("moved-dir"));
+        const moved = (use parent).openChild(view movedName);
+        const afterSwap = (use replacement).metadataAt(view marker);
+        const afterMove = (use moved).metadataAt(view marker);
+        assertEqual(11, afterSwap.size(), Bytes("new directory is untouched"));
+        assertEqual(14, afterMove.size(), Bytes("renamed directory is untouched"));
+    }
+}
+impl TemporaryDirectoryWork for TestParent;
+
+const tmp = openRead(Bytes("/tmp"));
+const parent = new Directory(give tmp);
+const job = new TestParent();
+(use parent).withTemporaryDirectory(use job);
+requireRemoved(use parent, job.name());
