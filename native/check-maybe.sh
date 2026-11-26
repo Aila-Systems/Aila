@@ -2,12 +2,14 @@
 set -eu
 cd "$(dirname "$0")/.."
 compiler=$(realpath "${1:-target/native/ailangc}")
+export AILANGC="$compiler"
+cli() { sh native/ailang "$@"; }
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 sh examples/maybe/check-dependencies.sh "$compiler"
 
-# An authorized read through a helper must reach the dispatcher's report.
+# An authorized read through a helper must reach the compiler's report.
 # In this fixture only the rule body and its access contract have changed.
 mutation=$work/dependency-mutation
 mkdir "$mutation"
@@ -37,13 +39,30 @@ sh examples/maybe/check-dependencies.sh "$compiler" "$mutation" 2> "$work/dep-er
 [ "$status" = 2 ]
 read_line=$(awk '/return PopLinks.has\(person\);/ {print NR}' "$policy")
 grep -Fq "$policy:$read_line:12: DEP001 evaluateRice reads PopLinks[\$1.person]" "$work/dep-error"
-sed -i 's/Cause.PopLink { return subject === Subject.PopInvite; }/Cause.PopLink { return subject === Subject.PopInvite || subject === Subject.Rice; }/' "$policy"
+sed -i 's/evaluateRice\\tBeer\\tHunger/evaluateRice\\tBeer\\tHunger\\tPopLinks/' "$mutation/report-routes.ail"
 sh examples/maybe/check-dependencies.sh "$compiler" "$mutation"
+cp "$policy" "$work/authorized.ail"
 cp "$mutation/src/ungranted.txt" "$policy"
 status=0
 sh examples/maybe/check-dependencies.sh "$compiler" "$mutation" 2> "$work/dep-error" || status=$?
 [ "$status" = 2 ]
 grep -Fq 'STATE014' "$work/dep-error"
+cp "$work/authorized.ail" "$policy"
+cat >> "$policy" <<'AIL'
+
+export function verifyAddedRead() {
+    const offer = OfferId(17);
+    seedOffer(offer, sasha(), Subject.Rice);
+    let revision = observe(offer, 1);
+    if (revision !== 2 || Estimates.has(offer)) { fail(); }
+    if (publishPopLink(lina(), Affinity.Likes, revision) !== revision) { fail(); }
+    revision = publishPopLink(sasha(), Affinity.Likes, revision);
+    if (revision !== 3 || Estimates[offer].value !== EstimateValue.Yes
+        || ForecastAttempts[RevisionId(2)].cause !== Cause.PopLink || Replies.has(offer)) { fail(); }
+}
+AIL
+printf '%s\n' 'import { verifyAddedRead } from "./src/offers.ail";' 'verifyAddedRead();' > "$mutation/verify.ail"
+cli run "$mutation/verify.ail"
 
 mkdir "$work/example"
 cp -R examples/maybe/ailang.toml examples/maybe/src examples/maybe/emit-trace.ail \
@@ -69,8 +88,11 @@ offers.ail::forecast inserts Estimates[$1.offer]
 EOF
 cmp "$work/expected" "$work/forecast"
 
-export AILANGC="$compiler"
-cli() { sh native/ailang "$@"; }
+mkdir -p "$work/oracle/src"
+cp "$manifest" "$work/oracle/"
+cat "$work/example/src/offers.ail" examples/maybe/reactivity-cases.txt > "$work/oracle/src/offers.ail"
+printf '%s\n' 'import { verifyReactiveTrace } from "./src/offers.ail";' 'verifyReactiveTrace();' > "$work/oracle/verify.ail"
+cli run "$work/oracle/verify.ail"
 
 replay=$work/example/replay.ail
 original=$work/example/src/offers.ail

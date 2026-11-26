@@ -204,10 +204,11 @@ export function versionState(state, key) {
 // read or insertion attempt. A missing key has row, version and original zero.
 // A pending value shadows the original within the transaction.
 export function beginState() {
-    const transaction = valueAllocate(3, 0);
+    const transaction = valueAllocate(4, 0);
     storeCell(transaction, true);
     storeCell(transaction + 1, 0);
     storeCell(transaction + 2, 0);
+    storeCell(transaction + 3, 0);
     return transaction;
 }
 
@@ -235,7 +236,7 @@ function transactionEntry(transaction, state, key) {
         if (readCell(entry + 1) === state && readCell(entry + 2) === key) { return entry; }
         entry = readCell(entry);
     }
-    entry = valueAllocate(8, 0);
+    entry = valueAllocate(9, 0);
     const replay = readCell(transaction + 2);
     if (replay) {
         const snapshots = oracleSnapshot(replay, state, key);
@@ -245,6 +246,7 @@ function transactionEntry(transaction, state, key) {
     storeCell(entry, readCell(transaction + 1));
     storeCell(entry + 1, state);
     storeCell(entry + 2, key);
+    storeCell(entry + 8, 0);
     storeCell(transaction + 1, entry);
     return entry;
 }
@@ -255,8 +257,106 @@ function requireTransaction(transaction) {
     if (status !== true) { throw -2207; }
 }
 
+// Captures belong to the active transaction. Starting a new capture creates
+// a fresh marker, so a key already cached by the transaction is still tracked.
+export function beginStateReadCapture(transaction) {
+    requireTransaction(transaction);
+    if (readCell(transaction + 3)) { throw -2208; }
+    const capture = valueAllocate(2, 0);
+    storeCell(capture, 0);
+    storeCell(capture + 1, 0);
+    storeCell(transaction + 3, capture);
+}
+
+function readTransactionEntry(transaction, state, key) {
+    const entry = transactionEntry(transaction, state, key);
+    const capture = readCell(transaction + 3);
+    if (capture !== 0 && readCell(entry + 8) !== capture) {
+        const node = valueAllocate(3, 0);
+        storeCell(node, readCell(capture));
+        storeCell(node + 1, state);
+        storeCell(node + 2, key);
+        storeCell(capture, node);
+        storeCell(capture + 1, readCell(capture + 1) + 1);
+        storeCell(entry + 8, capture);
+    }
+    return entry;
+}
+
+function initializeReadWord(result, offset, number) {
+    let byte = 0;
+    while (byte < 8) {
+        let low = number % 256;
+        if (low < 0) { low = low + 256; }
+        recordInitialize(result, offset + byte, low, false);
+        number = (number - low) / 256;
+        byte = byte + 1;
+    }
+}
+
+function initializeStateKey(result, offset, node) {
+    initializeReadWord(result, offset, readCell(node + 1));
+    initializeReadWord(result, offset + 8, readCell(node + 2));
+}
+
+export function finishStateReadCapture(transaction) {
+    requireTransaction(transaction);
+    const capture = readCell(transaction + 3);
+    if (capture === 0) { throw -2208; }
+    let offset = readCell(capture + 1) * 16;
+    const result = recordNew(offset);
+    let node = readCell(capture);
+    while (node !== 0) {
+        offset = offset - 16;
+        initializeStateKey(result, offset, node);
+        node = readCell(node);
+    }
+    storeCell(transaction + 3, 0);
+    return result;
+}
+
+function readCapturedWord(dependencies, offset) {
+    let result = 0;
+    let index = 8;
+    while (index > 0) {
+        index = index - 1;
+        result = result * 256 + recordGet(dependencies, offset + index);
+    }
+    return result;
+}
+
+function stateKeySetSize(keys) {
+    const size = readCell(keys);
+    if (size < 0 || size % 16) { throw -22; }
+    return size;
+}
+
+export function stateReadSetContains(state, key, dependencies) {
+    const size = stateKeySetSize(dependencies);
+    let offset = 0;
+    while (offset < size) {
+        if (readCapturedWord(dependencies, offset) === state
+            && readCapturedWord(dependencies, offset + 8) === key) { return true; }
+        offset = offset + 16;
+    }
+    return false;
+}
+
+export function stateReadSetsIntersect(dependencies, changes) {
+    stateKeySetSize(dependencies);
+    const size = stateKeySetSize(changes);
+    let offset = 0;
+    while (offset < size) {
+        if (stateReadSetContains(readCapturedWord(changes, offset), readCapturedWord(changes, offset + 8), dependencies)) {
+            return true;
+        }
+        offset = offset + 16;
+    }
+    return false;
+}
+
 export function beforeState(transaction, state, key) {
-    const before = readCell(transactionEntry(transaction, state, key) + 5);
+    const before = readCell(readTransactionEntry(transaction, state, key) + 5);
     if (before === 0) { throw -2201; }
     return before;
 }
@@ -268,15 +368,15 @@ function visibleState(entry) {
 }
 
 export function hasStateInTransaction(transaction, state, key) {
-    return visibleState(transactionEntry(transaction, state, key)) !== 0;
+    return visibleState(readTransactionEntry(transaction, state, key)) !== 0;
 }
 
 export function hadStateInTransaction(transaction, state, key) {
-    return readCell(transactionEntry(transaction, state, key) + 5) !== 0;
+    return readCell(readTransactionEntry(transaction, state, key) + 5) !== 0;
 }
 
 export function readState(transaction, state, key) {
-    const current = visibleState(transactionEntry(transaction, state, key));
+    const current = visibleState(readTransactionEntry(transaction, state, key));
     if (current === 0) { throw -2201; }
     return current;
 }
@@ -308,6 +408,33 @@ export function patchStateField(record, offset, value, nested) {
     return result;
 }
 
+function entryChanged(entry) {
+    const pending = readCell(entry + 6);
+    const original = readCell(entry + 5);
+    return pending !== 0 && (original === 0 || !recordEqual(original, pending));
+}
+
+export function stateChangedKeys(transaction) {
+    requireTransaction(transaction);
+    const first = readCell(transaction + 1);
+    let entry = first;
+    let bytes = 0;
+    while (entry !== 0) {
+        if (entryChanged(entry)) { bytes = bytes + 16; }
+        entry = readCell(entry);
+    }
+    const result = recordNew(bytes);
+    entry = first;
+    while (entry !== 0) {
+        if (entryChanged(entry)) {
+            bytes = bytes - 16;
+            initializeStateKey(result, bytes, entry);
+        }
+        entry = readCell(entry);
+    }
+    return result;
+}
+
 function prepareChanges(first) {
     let entry = first;
     while (entry !== 0) {
@@ -320,13 +447,11 @@ function prepareChanges(first) {
     let insertions = 0;
     entry = first;
     while (entry !== 0) {
-        const pending = readCell(entry + 6);
-        const original = readCell(entry + 5);
-        if (pending !== 0 && (original === 0 || !recordEqual(original, pending))) {
+        if (entryChanged(entry)) {
             const version = readCell(entry + 4);
             if (version === 4294967295 * 2147483648 + 2147483647) { throw -2206; }
-            storeCell(entry + 7, prepareSnapshot(pending));
-            if (original === 0) { insertions = insertions + 1; }
+            storeCell(entry + 7, prepareSnapshot(readCell(entry + 6)));
+            if (readCell(entry + 5) === 0) { insertions = insertions + 1; }
         }
         entry = readCell(entry);
     }
@@ -368,6 +493,7 @@ function publishChanges(first, nextRow) {
 
 export function commitState(transaction) {
     requireTransaction(transaction);
+    if (readCell(transaction + 3)) { throw -2208; }
     storeCell(transaction, false);
     const first = readCell(transaction + 1);
     const status = valueIo(61, 0, 0);

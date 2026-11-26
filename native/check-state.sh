@@ -9,6 +9,8 @@ trap 'rm -rf -- "$work"' EXIT
 [ "$("$work/permissions")" = 'state permissions ok' ]
 "$compiler" tests/native/state-helpers.ail -o "$work/helpers"
 [ "$("$work/helpers")" = 'helper rights ok' ]
+"$compiler" --safe tests/native/state-read-capture.ail -o "$work/read-capture"
+"$work/read-capture"
 
 source=examples/state-transport/src/main.ail
 transport=examples/state-transport/src/transport.ail
