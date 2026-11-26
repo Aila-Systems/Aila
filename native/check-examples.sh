@@ -56,7 +56,9 @@ sh native/check-doc-examples.sh "${AILANGC:-target/native/ailangc}"
 
 run_live http
 run_live monitor
+run_live ed25519
 run_live gzip-stream
+sh stdlib/tests/fixtures/config-live.sh
 run_live tunnel
 run_live gtk
 printf '%s\n' 'AILang example checks finished.'
