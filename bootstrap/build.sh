@@ -17,9 +17,18 @@ for stage in 0 1 2 3; do
 done
 
 cp "$seed" "$out/stage0/ailangc"
+bridge=
+legacy=$(cat bootstrap/transition/SEED_SHA256)
+if [ "$(sha256sum "$seed" | cut -d ' ' -f 1)" = "$legacy" ]; then
+    bridge=$out/transition/ailangc
+    sh bootstrap/build-transition.sh "$bridge" "$seed"
+    ln -sfnT "$sdk" "$out/transition/stdlib"
+fi
 for stage in 0 1 2; do
     next=$((stage + 1))
-    "$out/stage$stage/ailangc" --package --manifest-path compiler/ailang.toml -o "$out/stage$next/ailangc"
+    compiler=$out/stage$stage/ailangc
+    if [ "$stage" = 0 ] && [ -n "$bridge" ]; then compiler=$bridge; fi
+    "$compiler" --package --manifest-path compiler/ailang.toml -o "$out/stage$next/ailangc"
 done
 cmp "$out/stage2/ailangc" "$out/stage3/ailangc"
 "$out/stage3/ailangc" --safe --check compiler/src/core-operands.ail
@@ -34,4 +43,5 @@ xargs -0 sh -c '
 ' sh "$(pwd -P)" < "$out/dependencies.nul" > "$out/sources.sha256"
 test -s "$out/sources.sha256"
 sha256sum "$out/sources.sha256" "$out"/stage[0-3]/ailangc > "$out/provenance.txt"
+if [ -n "$bridge" ]; then sha256sum "$bridge" >> "$out/provenance.txt"; fi
 cat "$out/provenance.txt"
