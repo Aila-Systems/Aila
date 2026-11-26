@@ -23,6 +23,9 @@ cli() {
 
 cli "$work" new sample
 cli "$work" new util --lib
+cli "$work/sample" run --target-dir "$work/new-app" > "$work/actual"
+printf 'Hello, AILang!\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
 cli "$work/util" build
 [ ! -e "$work/util/target" ]
 [ -f "$work/util/src/lib.ail" ]
