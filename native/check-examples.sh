@@ -25,14 +25,19 @@ native/ailang run examples/script/echo.ail --input "$work/input" > "$work/echo"
 cmp "$work/input" "$work/echo"
 native/ailang core run examples/core/echo.ail "$work/input" > "$work/core"
 cmp "$work/input" "$work/core"
-sh examples/log-frequency/check.sh
-sh examples/calendar-reminders/check.sh
-sh examples/child-capture/check.sh
-sh examples/tree-search/check.sh
-sh examples/csv-json/check.sh
-sh examples/invoice-reconcile/check.sh
-sh examples/job-queue/check.sh
-sh examples/observable-map/check.sh
+if [ -n "${AILANG_STDLIB_REPORT:-}" ]; then
+    sh native/check-stdlib-references.sh "$AILANG_STDLIB_REPORT"
+else
+    sh examples/log-frequency/check.sh
+    sh examples/calendar-reminders/check.sh
+    sh examples/child-capture/check.sh
+    sh examples/tree-search/check.sh
+    sh examples/csv-json/check.sh
+    sh examples/invoice-reconcile/check.sh
+    sh examples/job-queue/check.sh
+    sh examples/observable-map/check.sh
+    run_live sqlite-http
+fi
 
 native/ailang test --manifest-path examples/packet/ailang.toml --target-dir "$work/packet"
 native/ailang run examples/packet/position.ail examples/packet/late-packet.trace > "$work/replay"
@@ -50,7 +55,7 @@ sh native/check-doc-examples.sh "${AILANGC:-target/native/ailangc}"
 
 run_live http
 run_live monitor
-run_live sqlite-http
+run_live gzip-stream
 run_live tunnel
 run_live gtk
 printf '%s\n' 'AILang example checks finished.'

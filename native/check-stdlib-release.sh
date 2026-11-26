@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+if [ "$#" -ne 2 ]; then
+    printf '%s\n' 'usage: sh native/check-stdlib-release.sh RELEASE_ZIP EVIDENCE_DIRECTORY' >&2
+    exit 2
+fi
+archive=$(realpath "$1")
+evidence=$(realpath -m "$2")
+mkdir -p "$evidence"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+unset AILANGC AILANGBUILD AILANGFMT
+
+(cd "$(dirname "$archive")" && sha256sum -- "$(basename "$archive")") > "$evidence/archive.sha256"
+unzip -z "$archive" > "$evidence/archive-source.txt"
+unzip -q "$archive" -d "$work"
+cd "$work"
+test ! -e target
+test -L examples/state-transport.ail
+{
+    uname -srvmo
+    cat /etc/os-release
+    python3 --version
+    cc --version | head -n 1
+    if command -v rpm >/dev/null 2>&1; then
+        rpm -q libcurl openssl-libs sqlite-libs tzdata zlib-ng-compat gtk3 libffi bubblewrap || true
+    fi
+} > "$evidence/environment.txt"
+
+full=0
+AILANG_STDLIB_REPORT="$evidence/references" sh native/check-all.sh --require-live > "$evidence/full.log" 2>&1 || full=$?
+if [ "$full" -eq 0 ]; then printf '%s\n' 'PASS full Linux suite';
+else printf 'FAIL full Linux suite (%s)\n' "$full" >&2; tail -n 24 "$evidence/full.log" >&2; fi
+
+if [ ! -x target/native/ailangc ]; then
+    printf '%s\n' 'BLOCKED reference matrix because the compiler failed to install' >&2
+    exit 2
+fi
+sha256sum bootstrap/seed/ailangc-linux-x86_64 target/native/ailangc stdlib/tests/fixtures/tzif/warsaw-2026b.tzif \
+    > "$evidence/toolchain-and-data.sha256"
+if [ "$full" -ne 0 ]; then
+    sh native/check-stdlib-references.sh "$evidence/references" || true
+    exit "$full"
+fi
+cat "$evidence/references/summary.txt"
