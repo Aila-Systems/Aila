@@ -4,6 +4,8 @@ import resource
 import select
 import subprocess
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
 
@@ -30,6 +32,35 @@ child = subprocess.run([program], input=malformed, capture_output=True)
 assert child.returncode == 2, child
 assert f"CSV error at record 4, field 2, byte {len(malformed)}\n".encode() in child.stderr, child.stderr
 assert not child.stdout, child.stdout
+
+with TemporaryDirectory(prefix="csv atomic ") as directory:
+    path = Path(directory)
+    target = path / "result.json"
+    target.write_bytes(b"old")
+    child = subprocess.run([program, "--out", target], input=header + records, capture_output=True)
+    assert child.returncode == 0 and not child.stdout and not child.stderr, child
+    saved = target.read_bytes()
+    assert json.loads(saved) == expected
+
+    input_file = path / "corrupt csv"
+    input_file.write_bytes(header + records * 300 + b'4,"unfinished')
+    child = subprocess.run([program, input_file, "--out", target], capture_output=True)
+    assert child.returncode == 2 and not child.stdout, child
+    assert b"CSV error at record 902, field 2, byte " in child.stderr, child.stderr
+    assert target.read_bytes() == saved
+    assert not list(path.glob(".ailang-tmp-*")), list(path.iterdir())
+
+    link = path / "link.json"
+    link.symlink_to(target.name)
+    child = subprocess.run([program, "--out", link], input=header, capture_output=True)
+    assert child.returncode == 0 and not link.is_symlink(), child
+    assert link.read_bytes() == b"[]" and target.read_bytes() == saved
+
+    occupied = path / "existing directory"
+    occupied.mkdir()
+    child = subprocess.run([program, "--out", occupied], input=header, capture_output=True)
+    assert child.returncode == 2 and occupied.is_dir(), child
+    assert not list(path.glob(".ailang-tmp-*")), list(path.iterdir())
 
 
 def limit_address_space():
@@ -73,4 +104,4 @@ with subprocess.Popen([program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, 
         output_started.set()
         producer.join()
 
-print("PASS csv-json: 1–7 byte blocks, malformed record, streaming 300000 objects under 64 MiB address space")
+print("PASS csv-json: 1–7 byte blocks, atomic output and rollback, streaming 300000 objects under 64 MiB address space")

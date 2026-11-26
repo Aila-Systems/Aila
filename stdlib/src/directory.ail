@@ -1,7 +1,37 @@
-import { bufferByteAt, bufferBytes, clearBuffer } from "./bytes.ail";
-import { fileMode } from "./fs.ail";
-import { directoryEntryMode, openDirectoryAt, ownedFileDescriptor, readDirectoryInto } from "./internal/buffers.ail";
+import { bufferByteAt, bufferBytes, clearBuffer, close, sync } from "./bytes.ail";
+import { fileMode, fileSync } from "./fs.ail";
+import { createEntryAt, directoryEntryMode, fileWriteToken, openDirectoryAt, ownedFileDescriptor,
+    readDirectoryInto, renameEntryAt, unlinkEntryAt, writeFileToken } from "./internal/buffers.ail";
 import { EntryName } from "./path.ail";
+import { processId } from "./process.ail";
+import { Writer } from "./stream.ail";
+import { String, StringBuilder, decodeUtf8 } from "./string.ail";
+
+export protocol AtomicWrite {
+    method run(use self, take destination: Writer) io;
+}
+
+class AtomicFileWriter {
+    token: i64;
+
+    init(token: i64) { self.token = token; }
+
+    public method write(use self, use source: Buffer<Byte>, offset: i64, count: i64) -> i64 io {
+        return writeFileToken(self.token, use source, offset, count);
+    }
+}
+impl Writer for AtomicFileWriter;
+
+function atomicTemporaryName(pid: i64, attempt: i64) -> Bytes {
+    const text = new StringBuilder(64);
+    const prefix: String = decodeUtf8(Bytes(".ailang-tmp-"));
+    (use text).append(view prefix);
+    (use text).appendI64(pid);
+    (use text).appendScalar(45);
+    (use text).appendI64(attempt);
+    const name = (give text).finish();
+    return name.toBytes();
+}
 
 export class DirectoryEntry {
     hasValue: i64;
@@ -53,6 +83,51 @@ export class Directory {
 
     public method kindAt(use self, view name: EntryName) -> i64 io {
         return directoryEntryMode(use self.file, name.bytes()) / 4096 % 16;
+    }
+
+    public method rename(use self, view name: EntryName, view target: EntryName) io {
+        const result = renameEntryAt(use self.file, name.bytes(), target.bytes());
+        if (result < 0) { throw result; }
+    }
+
+    public method unlink(use self, view name: EntryName) io {
+        const result = unlinkEntryAt(use self.file, name.bytes());
+        if (result < 0) { throw result; }
+    }
+
+    // Zero confirms the rename and directory sync. A positive errno means
+    // the rename took effect but the directory could not be synced.
+    public method atomicWrite(use self, view name: EntryName, use operation: AtomicWrite) -> i64 io {
+        const target = name.bytes();
+        const pid = processId();
+        if (pid < 0) { throw pid; }
+        let attempt = 0;
+        while (attempt < 128) {
+            const temporary = atomicTemporaryName(pid, attempt);
+            attempt = attempt + 1;
+            if (temporary === target) { continue; }
+            let created = false;
+            try {
+                const file: File = createEntryAt(use self.file, temporary);
+                created = true;
+                const writer: Writer = new AtomicFileWriter(fileWriteToken(use file));
+                (use operation).run(give writer);
+                sync(use file);
+                const closed = close(give file);
+                if (closed < 0) { throw closed; }
+                const renamed = renameEntryAt(use self.file, temporary, target);
+                if (renamed < 0) { throw renamed; }
+            } catch (error) {
+                if (!created && error === -17) { continue; }
+                if (created) {
+                    const removed = unlinkEntryAt(use self.file, temporary);
+                    if (removed < 0 && removed !== -2) { writeError("could not remove temporary replacement\n"); }
+                }
+                throw error;
+            }
+            return 0 - fileSync(ownedFileDescriptor(use self.file));
+        }
+        throw -17;
     }
 
     public method next(use self) -> DirectoryEntry io {
