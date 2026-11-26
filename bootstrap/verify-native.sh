@@ -74,6 +74,17 @@ for package in tools/packet examples/packet; do
     mkdir -p "$root/$package"
     cp -R "$package/ailang.toml" "$package/src" "$root/$package/"
 done
+for tool in core-assembler probe format; do
+    mkdir -p "$root/tools/$tool"
+    cp -R "tools/$tool/ailang.toml" "tools/$tool/src" "$root/tools/$tool/"
+done
+isolated "$builder" /stage3 build --manifest-path /tools/format/ailang.toml
+formatter=/tools/format/target/debug/ailang-fmt
+check_image "$root$formatter"
+printf 'write  ("native fmt ok\\n") ;\n' > "$root/unformatted.ail"
+isolated "$formatter" auto /unformatted.ail /unformatted.ail > "$root/formatted.ail"
+printf 'write("native fmt ok\\n");\n' > "$root/formatted.expected"
+cmp "$root/formatted.expected" "$root/formatted.ail"
 cp examples/packet/position.ail examples/packet/position-regression.ail \
     examples/packet/late-packet.trace "$root/examples/packet/"
 isolated "$builder" /stage3 build --manifest-path /tools/packet/ailang.toml

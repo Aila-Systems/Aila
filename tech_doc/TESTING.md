@@ -15,6 +15,7 @@
 | Core, генерация ELF и пределы размеров | [Таблицы Core](../compiler/tests/core-storage.ail) · [Выпуск ELF](../native/check-core.sh) · [Большие исходники и графы](../native/check-capacity.sh) |
 | Юниты, пакеты, кэш, генераторы и зависимости | [Юниты](../native/check-units.sh) · [Пакеты](../native/check-packages.sh) · [Рабочее пространство](../native/check-workspace.sh) · [Команды и кэш](../native/check-build.sh) · [Генераторы](../native/check-generation.sh) · [Редактирование манифеста](../native/check-package-edit.sh) · [Версии и lock-файл](../native/check-versions.sh) |
 | FFI и нативная самосборка | [C/C++ и пакетные комплекты](../native/check-ffi.sh) · [Типизированные адаптеры](../native/check-safe-ffi.sh) · [Две побайтно совпадающие стадии bootstrap](../bootstrap/verify-native.sh) |
+| Форматирование исходников | [Исходные байты токенов и позиции](../tools/format/tests/source.ail) · [Эталонные файлы, повторное форматирование, диагностика и обход пакетов](../native/check-format.sh) |
 
 ## Стандартная библиотека
 

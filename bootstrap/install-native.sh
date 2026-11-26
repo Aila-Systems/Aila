@@ -24,10 +24,13 @@ cp -R stdlib "$work/install-sdk"
 AILANGC="$candidate" AILANGBUILD="$work/bootstrap-build" native/ailang build \
     --manifest-path tools/build/ailang.toml --target-dir "$work/builder"
 builder=$work/builder/debug/ailang-build
+AILANGC="$candidate" AILANGBUILD="$builder" native/ailang build \
+    --manifest-path tools/format/ailang.toml --target-dir "$work/formatter"
+formatter=$work/formatter/debug/ailang-fmt
 "$work/hello" > "$work/hello.actual"
 printf 'Привет, AILang!\n' > "$work/hello.expected"
 cmp "$work/hello.expected" "$work/hello.actual"
-for image in "$candidate" "$builder"; do
+for image in "$candidate" "$builder" "$formatter"; do
     readelf -lW "$image" > "$work/headers"
     readelf -dW "$image" > "$work/dynamic"
     if grep -q INTERP "$work/headers" || grep -q NEEDED "$work/dynamic"; then
@@ -46,4 +49,5 @@ mv -fT -- "$work/stdlib-link" "$directory/stdlib"
 
 mv -fT -- "$candidate" "$destination"
 mv -fT -- "$builder" "$directory/ailang-build"
+mv -fT -- "$formatter" "$directory/ailang-fmt"
 sha256sum "$destination"

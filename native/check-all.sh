@@ -11,6 +11,7 @@ export AILANGC="$PWD/target/native/ailangc" AILANGBUILD="$PWD/target/native/aila
 native/ailang build --workspace
 native/ailang test --workspace
 native/ailang test --workspace --release
+sh native/check-format.sh
 sh native/check.sh "$AILANGC"
 sh native/check-netlink.sh "$AILANGC"
 sh native/check-ffi.sh
