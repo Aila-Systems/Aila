@@ -36,6 +36,7 @@ else
     sh examples/invoice-reconcile/check.sh
     sh examples/job-queue/check.sh
     sh examples/observable-map/check.sh
+    run_live https-download
     run_live sqlite-http
 fi
 

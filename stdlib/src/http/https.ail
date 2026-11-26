@@ -1,0 +1,145 @@
+import { appendByte, appendBytes, bufferLength, byteLength } from "../bytes.ail";
+import { Instant, MonotonicInstant, SystemClocks } from "../clock.ail";
+import { appendBufferI64, bufferReadByte, bufferReadBytes, bufferReadToken,
+    callBufferBytes } from "../internal/buffers.ail";
+import { Transfer, Writer, writeAll } from "../stream.ail";
+import { String } from "../string.ail";
+
+function addU16(use buffer: Buffer<Byte>, number: i64) {
+    appendByte(use buffer, number % 256);
+    appendByte(use buffer, number / 256);
+}
+
+function addBytes(use buffer: Buffer<Byte>, value: Bytes) {
+    addU16(use buffer, byteLength(value));
+    appendBytes(use buffer, value);
+}
+
+export class HttpsOrigin {
+    hostname: Bytes;
+    number: i64;
+    numericAddress: Bytes;
+
+    // An empty address uses DNS. A numeric override changes the resolved IP
+    // while the hostname remains the SNI, certificate identity and HTTP host.
+    init(hostname: Bytes, port: i64, resolvedAddress: Bytes) {
+        const size = byteLength(hostname);
+        if (size < 1 || size > 253 || port < 1 || port > 65535 || byteLength(resolvedAddress) > 45) { throw -22; }
+        self.hostname = hostname;
+        self.number = port;
+        self.numericAddress = resolvedAddress;
+    }
+
+    public method host(view self) -> Bytes { return self.hostname; }
+    public method port(view self) -> i64 { return self.number; }
+    public method address(view self) -> Bytes { return self.numericAddress; }
+}
+
+export class HttpsRequest {
+    host: Bytes;
+    port: i64;
+    address: Bytes;
+    target: Bytes;
+    ca: Bytes;
+    verifyTime: i64;
+    limit: i64;
+    redirects: i64;
+
+    init(view origin: HttpsOrigin, requestTarget: Bytes, certificateAuthorityPem: Bytes,
+        view certificateTime: Instant, maxBodyBytes: i64, maxRedirects: i64) {
+            const targetSize = byteLength(requestTarget);
+            const caSize = byteLength(certificateAuthorityPem);
+            if (targetSize < 1 || targetSize > 4096 || caSize < 1 || caSize > 65535
+                || maxBodyBytes < 0 || maxBodyBytes > 1048576 || maxRedirects < 0 || maxRedirects > 8) { throw -2101; }
+            self.host = origin.host();
+            self.port = origin.port();
+            self.address = origin.address();
+            self.target = requestTarget;
+            self.ca = certificateAuthorityPem;
+            const millis = certificateTime.unixMilliseconds();
+            self.verifyTime = millis / 1000 - (millis < 0 && millis % 1000 !== 0);
+            self.limit = maxBodyBytes;
+            self.redirects = maxRedirects;
+        }
+
+    public method bodyLimit(view self) -> i64 { return self.limit; }
+
+    public method encode(view self, view deadline: MonotonicInstant) -> Buffer<Byte> {
+        const size = 28 + byteLength(self.host) + byteLength(self.address) + byteLength(self.target) + byteLength(self.ca);
+        const command = Buffer.bytes(size);
+        appendByte(use command, 1);
+        appendByte(use command, self.redirects);
+        addU16(use command, self.port);
+        appendBufferI64(use command, deadline.milliseconds());
+        appendBufferI64(use command, self.verifyTime);
+        addBytes(use command, self.host);
+        addBytes(use command, self.address);
+        addBytes(use command, self.target);
+        addBytes(use command, self.ca);
+        return give command;
+    }
+}
+
+export class HttpsResponse {
+    data: Buffer<Byte>;
+    token: i64;
+    size: i64;
+    code: i64;
+    headerSize: i64;
+
+    init(take data: Buffer<Byte>) {
+        const size = bufferLength(use data);
+        if (size < 4) { throw -74; }
+        const token = bufferReadToken(use data);
+        const code = bufferReadByte(token, 0) + bufferReadByte(token, 1) * 256;
+        const headers = bufferReadByte(token, 2) + bufferReadByte(token, 3) * 256;
+        if (code < 100 || code > 599 || headers > size - 4) { throw -74; }
+        self.token = token;
+        self.size = size;
+        self.code = code;
+        self.headerSize = headers;
+        self.data = give data;
+    }
+
+    public method status(view self) -> i64 { return self.code; }
+    public method bodyLength(view self) -> i64 { return self.size - 4 - self.headerSize; }
+
+    public method headers(view self) -> Bytes {
+        return bufferReadBytes(self.token, 4, self.headerSize);
+    }
+
+    public method writeBody(use self, use target: Writer) -> i64 io {
+        const result: Transfer = writeAll(use target, use self.data, 4 + self.headerSize, self.bodyLength());
+        if (result.error() < 0) { throw result.error(); }
+        return result.count();
+    }
+}
+
+export class HttpsClient {
+    adapter: Bytes;
+
+    init(adapter: Bytes) { self.adapter = adapter; }
+
+    public method provider(view self) -> String io {
+        const command = Buffer.bytes(0);
+        const output = Buffer.bytes(1024);
+        callBufferBytes(self.adapter, use command, 0, 0, use output, 1024);
+        const result = new String(give output);
+        return give result;
+    }
+
+    public method get(view self, view request: HttpsRequest, view deadline: MonotonicInstant) -> HttpsResponse io {
+        const clocks = new SystemClocks();
+        const started = clocks.monotonicNow();
+        if (deadline.reached(view started)) { throw -110; }
+        const command = request.encode(view deadline);
+        // The provider bounds HTTP headers independently of the body budget.
+        const capacity = 4 + 16384 + request.bodyLimit();
+        const result = Buffer.bytes(capacity);
+        callBufferBytes(self.adapter, use command, 0, bufferLength(use command), use result, capacity);
+        const finished = clocks.monotonicNow();
+        if (deadline.reached(view finished)) { throw -110; }
+        const response = new HttpsResponse(give result);
+        return give response;
+    }
+}
