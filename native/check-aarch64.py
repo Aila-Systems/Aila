@@ -94,7 +94,7 @@ try {
     if (reason !== -1005) { fail(); }
 }
 if (linuxIo(7, -1, 0, 0) !== -9 || linuxIo(8, -1, 0, 0) !== -9) { fail(); }
-if (linuxIo(52, 0, 0, 0) < 1 || linuxIo(45, 0, 0, 0) !== -38) { fail(); }
+if (linuxIo(52, 0, 0, 0) < 1 || linuxIo(46, 0, 0, 0) !== -38) { fail(); }
 const minimum = 2147483648 * 65536 * 65536;
 throw minimum;
 """)
