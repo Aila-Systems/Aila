@@ -30,6 +30,16 @@ cp -p -- "$compiler" "$release/ailangc"
 cp -p -- "$installed/ailang-build" "$installed/ailang-fmt" "$release/"
 cp -a -- "$(realpath -e -- "$installed/stdlib")" "$release/stdlib"
 
+comparison=$release/share/ailang
+mkdir -p "$comparison/native"
+: > "$comparison/.installed-sdk"
+install -m 0755 native/ailang "$comparison/native/ailang"
+install -m 0644 native/compare-report.awk "$comparison/native/compare-report.awk"
+for package in examples/packet tools/packet tools/rule-text; do
+    mkdir -p "$comparison/$package"
+    cp -R "$package/ailang.toml" "$package/src" "$comparison/$package/"
+done
+
 for tool in ailang ailangc ailang-build ailang-fmt; do
     test -x "$release/$tool"
     if [ "$(od -An -j18 -N2 -tx1 "$release/$tool" | tr -d ' \n')" != "$machine" ]; then

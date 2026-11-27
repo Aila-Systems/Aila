@@ -1,7 +1,11 @@
 #!/bin/sh
 set -eu
 project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-compiler=${AILANGC:-$project/target/native/ailangc}
+default_compiler=$project/target/native/ailangc
+if [ -f "$project/.installed-sdk" ]; then
+    default_compiler=$(CDPATH= cd -- "$project/../.." && pwd)/ailangc
+fi
+compiler=${AILANGC:-$default_compiler}
 public_tools=
 if [ -L "$compiler" ] && [ "$(readlink -- "$compiler")" = .ailang-current/ailangc ]; then
     # Resolve the current bundle once. Every tool in this invocation uses that directory.
@@ -42,7 +46,7 @@ usage() {
         '       ailang ffi compile source.ail program' \
         '       ailang run source.ail [--input file|-]' \
         '       ailang run program.ail trace [--explain] [--target TARGET] [--runner PATH] [--release]' \
-        '       ailang compare baseline.ail candidate.ail trace [--prefix file.ailtr] [--target TARGET] [--runner PATH] [--release]' \
+        '       ailang compare [--json] baseline.ail candidate.ail trace [--prefix file.ailtr] [--target TARGET] [--runner PATH] [--release]' \
         '       ailang core compile source.ail program.alc' \
         '       ailang core link program.alc program [--target TARGET]' \
         '       ailang core run source.ail [input-file|-]' \
@@ -123,6 +127,23 @@ if [ "$command" = ffi ] && [ "$#" -eq 3 ] && [ "$1" = compile ]; then
     exec sh "$project/native/ffi-build.sh" "$2" "$3"
 fi
 start_work
+
+if [ "$command" = compare ] && [ "${1:-}" = --json ]; then
+    shift
+    status=0
+    AILANG_COMPARE_OUTPUT=json "$0" compare "$@" > "$work/compare.stdout" 2> "$work/compare.stderr" || status=$?
+    cat "$work/compare.stderr" >&2
+    case "$status" in
+        0|1)
+            if [ -s "$work/compare.stdout" ]; then
+                cat "$work/compare.stdout"
+                exit "$status"
+            fi
+            ;;
+    esac
+    LC_ALL=C AILANG_REPORT_DIRECTORY=$work awk -v mode=error -f "$project/native/compare-report.awk"
+    exit 2
+fi
 
 run_image() {
     if [ "$2" = - ]; then "$1"; else "$1" < "$2"; fi
@@ -325,16 +346,16 @@ validate_baseline_properties() {
 }
 
 compare_record_trace() {
-    compile_direct_image --transition-report "$1" -o "$work/baseline"
-    compile_direct_image --contracts "$1" > "$work/baseline.rights"
-    compile_direct_image --contracts "$2" > "$work/candidate.rights"
+    compile_direct_image --transition-report "$1" -o "$work/baseline" || return 2
+    compile_direct_image --contracts "$1" > "$work/baseline.rights" || return 2
+    compile_direct_image --contracts "$2" > "$work/candidate.rights" || return 2
     has_properties=0
     if grep -q '^property ' "$work/baseline.rights"; then
-        compile_direct_image --property-oracle "$1" -o "$work/property-oracle"
-        compile_direct_image --property-input "$2" -o "$work/candidate"
+        compile_direct_image --property-oracle "$1" -o "$work/property-oracle" || return 2
+        compile_direct_image --property-input "$2" -o "$work/candidate" || return 2
         has_properties=1
     else
-        compile_direct_image --transition-report "$2" -o "$work/candidate"
+        compile_direct_image --transition-report "$2" -o "$work/candidate" || return 2
     fi
     require_direct_executor || return $?
     LC_ALL=C sort -u "$work/baseline.rights" > "$work/baseline.contracts"
@@ -360,6 +381,7 @@ compare_record_trace() {
     if [ "$has_properties" = 1 ]; then validate_baseline_properties || properties=$?; fi
     replay_change=0
     divergence=$(first_replay_difference)
+    behavior_divergence=$divergence
     if [ "$properties" -ne 0 ]; then
         property_frame=$(awk -F '\t' '$1 == "AILPROPERTY" && $4 != "passed" && (!found || $2+0 < frame) {
             found=1; frame=$2+0; boundary=$3
@@ -388,7 +410,22 @@ compare_record_trace() {
         } END { for (name in checks) printf "Checked baseline transition %s (%d executions).\n", name, checks[name] }' \
             "$work/property.err" | LC_ALL=C sort
     fi
-    if cmp -s "$work/baseline.out" "$work/candidate.out"; then
+    output_change=1
+    if cmp -s "$work/baseline.out" "$work/candidate.out"; then output_change=0; fi
+    if [ "${AILANG_COMPARE_OUTPUT:-text}" = json ]; then
+        event=0
+        boundary=0
+        if [ -n "$behavior_divergence" ]; then
+            event=${behavior_divergence%% *}
+            location=${behavior_divergence% *}
+            boundary=${location#* }
+        fi
+        LC_ALL=C AILANG_REPORT_DIRECTORY=$work AILANG_REPORT_EVENT=$event \
+            AILANG_REPORT_BOUNDARY=$boundary AILANG_REPORT_OUTPUT=$output_change \
+            AILANG_REPORT_CONTRACTS=$contract_change \
+            awk -f "$project/native/compare-report.awk" > "$work/record-report.json"
+    fi
+    if [ "$output_change" = 0 ]; then
         if [ "$replay_change" = 1 ]; then return 1; fi
         printf '%s\n' 'No behavioral difference observed on this trace.'
         return "$contract_change"
@@ -466,12 +503,25 @@ case "$command:$#" in
                 [ "$4" = --prefix ] && [ -n "$5" ] && [ "$5" != - ] || usage
                 prefix=$5
             fi
+            if [ "${AILANG_COMPARE_OUTPUT:-text}" = json ]; then
+                status=0
+                (set -e; compare_record_trace "$1" "$2" "$3" "$prefix") > /dev/null || status=$?
+                if [ "$status" -le 1 ] && [ -f "$work/record-report.json" ]; then
+                    cat "$work/record-report.json"
+                    exit "$status"
+                fi
+                exit 2
+            fi
             compare_record_trace "$1" "$2" "$3" "$prefix"
         else
             [ "$#" -eq 3 ] || usage
             [ -z "$direct_target$direct_runner$direct_release" ] || usage
             packet_program "$1" "$2"
-            report "$3" "$1" "$2"
+            if [ "${AILANG_COMPARE_OUTPUT:-text}" = json ]; then
+                report "$3" "$1" "$2" --json
+            else
+                report "$3" "$1" "$2"
+            fi
         fi
         ;;
     core:*) core_command "$@" ;;
