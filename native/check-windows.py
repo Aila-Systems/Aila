@@ -41,6 +41,8 @@ function fib(n) {
     return fib(n - 1) + fib(n - 2);
 }
 if (fib(10) !== 55 || -65537 / 65536 !== -1 || -65537 % 65536 !== -1) { fail(); }
+memory[500] = 20;
+if (atomicAdd(500, 22) !== 20 || atomicSwap(500, -1) !== 42 || memory[500] !== -1) { fail(); }
 let byte = read();
 while (byte >= 0) {
     memory[1048575] = byte;
