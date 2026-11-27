@@ -1,11 +1,13 @@
 #!/bin/sh
 set -eu
-if [ "$#" -ne 2 ]; then
-    printf '%s\n' 'usage: sh native/check-windows-sdk.sh SDK.zip WINE64' >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    printf '%s\n' 'usage: sh native/check-windows-sdk.sh SDK.zip WINE64 [LLVM_MINGW]' >&2
     exit 2
 fi
 archive=$(realpath -e -- "$1")
 runner=$(realpath -e -- "$(command -v "$2")")
+toolchain=
+if [ "$#" -eq 3 ]; then toolchain=$(realpath -e -- "$3"); fi
 (cd "$(dirname -- "$archive")" && sha256sum --check "$(basename -- "$archive").sha256")
 work=$(mktemp -d)
 export WINEPREFIX="$work/prefix" WINEARCH=win64 WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml=;winedbg.exe=d'
@@ -88,3 +90,71 @@ status=0
 test "$status" = 2
 sha256sum --check "$work/image.sha256"
 printf '%s\n' 'The Win64 SDK passed compile, plan, build, run, test, formatting and failed-build preservation in a fresh Wine prefix.'
+
+if [ -z "$toolchain" ]; then exit 0; fi
+ln -s "$toolchain" "$WINEPREFIX/dosdevices/d:"
+export WINEPATH='D:\bin'
+app="$WINEPREFIX/drive_c/приложение с адаптерами"
+mkdir -p "$app/src" "$app/tests" "$app/нативный код"
+cat > "$app/ailang.toml" <<'TOML'
+[package]
+name = "ffi-client"
+version = "0.1.0"
+mode = "safe"
+trusted-adapters = ["std/ffi-bytes"]
+[ffi]
+bridge = "toolchain"
+[ffi.adapters]
+upper = { source = "нативный код/верх.c", library = "libupper.dll" }
+suffix = { source = "нативный код/окончание.cpp", library = "libsuffix.dll" }
+TOML
+cat > "$app/нативный код/верх.c" <<'C'
+#include <stddef.h>
+#include <stdint.h>
+
+__declspec(dllexport) int64_t ailang_bytes_v1(
+    const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
+{
+    if (size > capacity) return -28;
+    for (size_t index = 0; index < size; index++)
+        output[index] = (uint8_t)(input[index] - 'a' + 'A');
+    return (int64_t)size;
+}
+C
+cat > "$app/нативный код/окончание.cpp" <<'CPP'
+#include <cstddef>
+#include <cstdint>
+#include "данные.hpp"
+
+extern "C" __declspec(dllexport) std::int64_t ailang_bytes_v1(
+    const std::uint8_t *, std::size_t, std::uint8_t *output, std::size_t capacity)
+{
+    if (capacity == 0) return -28;
+    output[0] = suffix;
+    return 1;
+}
+CPP
+printf '%s\n' "constexpr char suffix = '!';" > "$app/нативный код/данные.hpp"
+cat > "$app/src/main.ail" <<'AILANG'
+import { freeze } from "std/bytes";
+import { callBytes } from "std/ffi-bytes";
+const input = Bytes("abc");
+const output = Buffer.bytes(4);
+if (callBytes(Bytes("upper"), input, 0, 3, use output, 3) !== 3
+    || callBytes(Bytes("suffix"), input, 0, 1, use output, 1) !== 1
+    || freeze(give output) !== Bytes("ABC!")) { fail(); }
+write("native adapters ok\n");
+AILANG
+cp "$app/src/main.ail" "$app/tests/adapters.ail"
+cd "$app"
+for profile in debug release; do
+    set --
+    if [ "$profile" = release ]; then set -- --release; fi
+    if ! "$runner" "$launcher" test "$@" > "$work/ffi-test" 2>&1; then
+        cat "$work/ffi-test" >&2
+        exit 1
+    fi
+    grep -Fxq 'PASS adapters.ail' "$work/ffi-test"
+    grep -Fxq '1 passed, 0 failed' "$work/ffi-test"
+    printf '%s\n' "Native Win64 C/C++ adapter test passed in $profile."
+done

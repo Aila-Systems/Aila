@@ -93,7 +93,7 @@ static bool add_chars(wchar_t *line, size_t *used, wchar_t value, size_t count)
 }
 
 // Use the Windows CRT convention for runs of backslashes before quotes.
-// The executable is also passed separately to CreateProcessW.
+// An explicit executable path is also passed separately to CreateProcessW.
 static bool quote_argument(wchar_t *line, size_t *used, const wchar_t *argument)
 {
     if (*used != 0 && !add_chars(line, used, L' ', 1))
@@ -228,7 +228,10 @@ static int launch_child(const wchar_t *executable, wchar_t *line, int redirect, 
         status = windows_error(GetLastError());
     } else {
         const DWORD flags = EXTENDED_STARTUPINFO_PRESENT | (job != NULL ? CREATE_SUSPENDED : 0);
-        if (!CreateProcessW(executable, line, NULL, NULL, TRUE, flags, NULL, NULL,
+        // For a bare name Windows searches its executable path. Explicit paths
+        // retain the checked application name and avoid command-line parsing.
+        const wchar_t *application = wcspbrk(executable, L"\\:") == NULL ? NULL : executable;
+        if (!CreateProcessW(application, line, NULL, NULL, TRUE, flags, NULL, NULL,
                             &startup.StartupInfo, process))
             status = windows_error(GetLastError());
     }
