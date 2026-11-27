@@ -6,6 +6,7 @@
 native/ailang run examples/telemetry-normalizer/fixture.ail > reading.ailtr
 native/ailang run -p telemetry-normalizer --target native < reading.ailtr
 native/ailang build -p telemetry-normalizer --target aarch64-unknown-linux-gnu
+native/ailang run -p telemetry-normalizer --target aarch64-unknown-linux-gnu --runner /path/to/qemu-aarch64 < reading.ailtr
 native/ailang check -p telemetry-normalizer --target x86_64-pc-windows-msvc
 ```
 
