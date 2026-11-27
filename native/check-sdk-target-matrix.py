@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import tarfile
 from pathlib import Path
@@ -13,6 +14,14 @@ from tempfile import TemporaryDirectory
 repository = Path(__file__).resolve().parent.parent
 host = "x86_64-unknown-linux-gnu"
 aarch64 = "aarch64-unknown-linux-gnu"
+windows = "x86_64-pc-windows-msvc"
+riscv64 = "riscv64-unknown-linux-gnu"
+platforms = {
+    host: (b"linux/x86_64", 62),
+    aarch64: (b"linux/aarch64", 183),
+    windows: (b"windows/x86_64", 0x8664),
+    riscv64: (b"linux/riscv64", 243),
+}
 
 
 def verify_archive(archive):
@@ -36,7 +45,7 @@ def fixture(root):
     return recorded.stdout
 
 
-def matrix_rows(info, checksum, runner):
+def matrix_rows(info, checksum, runners):
     return [
         {
             "host": host,
@@ -45,15 +54,30 @@ def matrix_rows(info, checksum, runner):
             "sdk_version": info["sdk-version"],
             "sdk_sha256": checksum,
             "compiler_sha256": info["compiler-sha256"],
-            "runner": "native" if target == host else str(runner) if runner else None,
+            "runner": str(runner) if runner else None,
             "build": "NOT_RUN",
             "run": "NOT_RUN",
             "tests_passed": 0,
             "reason": "configuration not reached",
         }
         for profile in ("debug", "release")
-        for target in (host, aarch64)
+        for target, runner in runners.items()
     ]
+
+
+def matches_target(image, target):
+    _, machine = platforms[target]
+    try:
+        with image.open("rb") as executable:
+            header = executable.read(64)
+            if target == windows:
+                if header[:2] != b"MZ" or len(header) < 64:
+                    return False
+                executable.seek(struct.unpack_from("<I", header, 60)[0])
+                return executable.read(6) == b"PE\0\0" + struct.pack("<H", machine)
+            return header[:7] == b"\x7fELF\x02\x01\x01" and header[18:20] == struct.pack("<H", machine)
+    except OSError:
+        return False
 
 
 def run_configuration(root, row, trace):
@@ -75,12 +99,10 @@ def run_configuration(root, row, trace):
         return False
 
     image = f"build/{target}/{profile}/telemetry-normalizer"
-    architecture = "x86_64" if target == host else "aarch64"
-    machine = b"\x3e\0" if target == host else b"\xb7\0"
-    with (root / image).open("rb") as executable:
-        header = executable.read(20)
-    if header[:4] != b"\x7fELF" or header[18:20] != machine:
-        row.update(build="FAIL", reason="ELF architecture mismatch")
+    if target == windows:
+        image += ".exe"
+    if not matches_target(root / image, target):
+        row.update(build="FAIL", reason="executable format or architecture mismatch")
         return False
     row["build"] = "BUILT"
 
@@ -91,7 +113,7 @@ def run_configuration(root, row, trace):
 
     command = ["./" + image] if runner == "native" else [runner, image]
     row["run_argv"] = command
-    platform = f"platform linux/{architecture}".encode()
+    platform = b"platform " + platforms[target][0]
     for payload, expected_code, expected_stdout, expected_diagnostics in (
         (trace, 0, b"230 1\n", [platform, b"migration sensor.reading@1->2:toTenths", b"directive spelling: #[endif]"]),
         (trace[:-1], 2, b"", [platform, b"uncaught exception: -2001"]),
@@ -114,9 +136,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("report", type=Path)
-    parser.add_argument("--runner", type=Path)
+    parser.add_argument("--runner", type=Path, help="Linux AArch64 runner")
+    parser.add_argument("--windows-runner", type=Path, help="include Windows x86-64 with this runner")
+    parser.add_argument("--riscv64-runner", type=Path, help="include Linux RISC-V 64 with this runner")
     args = parser.parse_args()
-    runner = args.runner.resolve() if args.runner else None
+    runners = {host: "native", aarch64: args.runner.resolve() if args.runner else None}
+    if args.windows_runner:
+        runners[windows] = args.windows_runner.resolve()
+    if args.riscv64_runner:
+        runners[riscv64] = args.riscv64_runner.resolve()
     checksum = verify_archive(args.archive)
     with TemporaryDirectory(prefix="ailang-sdk-matrix-") as directory:
         root = Path(directory)
@@ -125,7 +153,7 @@ def main():
         info = dict(line.split("\t", 1) for line in (root / "sdk/build-info.tsv").read_text().splitlines())
         shutil.copytree(repository / "examples/telemetry-normalizer", root / "telemetry",
                         ignore=shutil.ignore_patterns("target", "ailang.lock"))
-        rows = matrix_rows(info, checksum, runner)
+        rows = matrix_rows(info, checksum, runners)
         try:
             trace = fixture(root)
             for row in rows:
