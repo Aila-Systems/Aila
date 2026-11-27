@@ -18,7 +18,6 @@ else
     sh bootstrap/build.sh "$work" > "$work/build.log"
 fi
 candidate=$work/stage3/ailangc
-cp -R stdlib "$work/install-sdk"
 "$candidate" examples/script/hello.ail -o "$work/hello"
 "$candidate" tools/build/src/main.ail -o "$work/bootstrap-build"
 AILANGC="$candidate" AILANGBUILD="$work/bootstrap-build" native/ailang build \
@@ -39,15 +38,14 @@ for image in "$candidate" "$builder" "$formatter"; do
     fi
 done
 
-sdk_sum=$(cd "$work/install-sdk" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
-sdk_name=.stdlib-${sdk_sum%% *}
-if [ ! -d "$directory/$sdk_name" ]; then
-    mv -T -- "$work/install-sdk" "$directory/$sdk_name" || [ -d "$directory/$sdk_name" ]
-fi
-ln -s "$sdk_name" "$work/stdlib-link"
-mv -fT -- "$work/stdlib-link" "$directory/stdlib"
+bundle=$work/bundle
+mkdir "$bundle"
+cp -R stdlib "$bundle/stdlib"
+mv -T -- "$candidate" "$bundle/ailangc"
+mv -T -- "$builder" "$bundle/ailang-build"
+mv -T -- "$formatter" "$bundle/ailang-fmt"
+# Validate that the compiler finds and imports the SDK in its final layout.
+"$bundle/ailangc" --require-target sdk --target native > "$work/target"
+"$bundle/ailangc" --check --package --manifest-path tools/build/ailang.toml
 
-mv -fT -- "$candidate" "$destination"
-mv -fT -- "$builder" "$directory/ailang-build"
-mv -fT -- "$formatter" "$directory/ailang-fmt"
-sha256sum "$destination"
+sh bootstrap/publish-native.sh "$destination" "$work" "$bundle"
