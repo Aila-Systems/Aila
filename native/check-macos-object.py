@@ -125,6 +125,17 @@ def main():
         print("Mach-O arm64 object and executable layout passed.")
 
         source = work / "fixture.ail"
+        source.write_text(
+            'import { executablePath } from "std/os/macos/path";\n'
+            "const count = executablePath(5000, 4096);\n"
+            "if (count <= 0 || memory[5000 + count] !== 0) { fail(); }\n"
+            "let index = 0;\n"
+            "while (index < count) { write(memory[5000 + index]); index = index + 1; }\n"
+        )
+        build(source, image)
+        from_path = invoke(options.qemu, "-0", "ailang", "-L", options.sysroot, image, cwd="/")
+        assert from_path.stdout.decode() == str(image.resolve()), from_path
+
         check_linux_files(fixture, compiler, options.qemu, label, work, source, image)
         check_linux_ownership(fixture, compiler, options.qemu, label, work, source, image,
                               project / "tests/native")

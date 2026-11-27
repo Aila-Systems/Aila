@@ -169,6 +169,8 @@ openDevice();
 
 **Объекты macOS AArch64 (MP-09, MP-12).** `ailangc --emit-object --target aarch64-apple-darwin hello.ail -o hello.o` выпускает перемещаемый Mach-O arm64. `sh native/link-macos.sh hello.o hello` использует Apple SDK и добавляет системный слой AILang. На Linux проверены релокация Mach-O и структура подписанного исполняемого файла после линковки с тестовой заглушкой. Те же инструкции arm64 и полный системный слой через POSIX на Linux под QEMU прошли ввод-вывод, Unicode-пути, владение файлами, захват вывода и остановку группы процессов в debug и release. Сборка с Apple SDK, запуск на macOS и приёмка SDK остаются открытыми. [Линковка](../native/link-macos.sh) · [Проверка объекта и POSIX-слоя](../native/check-macos-object.py) · [ABI Apple arm64](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms)
 
+**Кросс-линковка macOS AArch64 (MP-12).** На Linux `DARWIN_ZIG` задаёт исполняемый файл Zig для линковки с его Darwin-заголовками и `libSystem`. Zig 0.17.1 собрал Mach-O arm64 с полным системным слоем, загрузчиком dyld, подписью и импортом `/usr/lib/libSystem.B.dylib`. Для поиска stdlib и инструментов Darwin использует `_NSGetExecutablePath`. В проверке на QEMU путь разрешается даже при подменённом `argv[0]` и другом рабочем каталоге. [Линковка](../native/link-macos.sh) · [Проверка пути и ABI](../native/check-macos-object.py) · [Поддержка macOS в Zig](https://ziglang.org/learn/platform-support/)
+
 **Самосборка компилятора на Windows x86-64 (MP-12, MP-13).** Стадии 2 и 3 совпали побайтно под Wine. Компилятор разрешает Unicode-пути манифеста и stdlib через Win32, расширяет независимые рабочие арены, выпускает PE32+ по умолчанию и воспроизводит Linux ELF, собранный на Linux x86-64. Оба результата запущены. Пакетный сборщик и SDK на Windows остаются в работе. [Проверка самосборки](../native/check-windows-host.sh) · [Win32 GetFinalPathNameByHandleW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew)
 
 **Провайдеры (MP-10).** `ailangc --require-target ffi --target TARGET` и `--require-target netlink` проверяют поддержку возможности. Для недоступной цели `TARGET006` называет её. Linux x86-64 поддерживает оба провайдера. FFI-сборка из C/C++ использует нативные инструменты, а стандартный мост требует `pkg-config` и `libffi`. Windows x86-64 поддерживает пакетный FFI с готовыми DLL. [Проверка реестра](../native/check-targets.sh) · [Мост FFI](FFI.md)
@@ -218,7 +220,7 @@ Linux x86-64, профиль `release`, три повтора на том же �
 | Linux x86-64 | ELF, запуск нативно | Стадии 2 и 3 совпали, архив проверен в чистом корне |
 | Linux AArch64 | ELF, запуск под QEMU | Стадии 2 и 3 совпали, архив проверен в чистом корне под QEMU |
 | Windows x86-64 | PE32+, приложение и комплект FFI проверены в Wine | Стадии 2 и 3 совпали, ZIP проверен в свежем Wine-префиксе |
-| macOS AArch64 | Mach-O arm64, проверена линковка с тестовой заглушкой | Для приёмки нужен Apple SDK и стенд macOS AArch64 |
+| macOS AArch64 | Mach-O arm64 и исполняемый файл с `libSystem`, собранный через Zig | Для приёмки нужен стенд macOS AArch64 с Apple SDK |
 | Linux RISC-V 64 | ELF, запуск под QEMU | Стадии 2 и 3 совпали, архив проверен в чистом корне под QEMU |
 
 ## 6. Первый сквозной тест и выпускной критерий

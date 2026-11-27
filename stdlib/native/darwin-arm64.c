@@ -20,6 +20,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 // The first two arguments describe the Linux-shaped argument table and the
 // workspace used by the shared AArch64 runtime. The entry never returns.
@@ -203,6 +206,35 @@ static int64_t open_pipe(int *ends, int64_t flags)
     return error;
 }
 
+static int64_t executable_path(char *output, size_t capacity)
+{
+    if (capacity == 0)
+        return -22;
+#if defined(__APPLE__)
+    char path[4096];
+    uint32_t length = sizeof(path);
+    if (_NSGetExecutablePath(path, &length) != 0)
+        return -36;
+    char *resolved = realpath(path, NULL);
+    if (resolved == NULL)
+        return linux_error();
+    const size_t size = strlen(resolved);
+    if (size < capacity)
+        memcpy(output, resolved, size + 1);
+    free(resolved);
+#else
+    if (capacity < 2)
+        return -36;
+    const ssize_t read_size = readlink("/proc/self/exe", output, capacity);
+    if (read_size < 0)
+        return linux_error();
+    const size_t size = (size_t)read_size;
+    if (size < capacity)
+        output[size] = '\0';
+#endif
+    return size < capacity ? (int64_t)size + 1 : -36;
+}
+
 // Entry for the AILang machine-code bridge. Only operations used by the
 // shared runtime are translated, with errors in its Linux-compatible form.
 int64_t ailang_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
@@ -298,6 +330,8 @@ int64_t ailang_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
         if (e) return -22;
         return status(renameat(directory_fd(a), (const char *)(intptr_t)b,
                                directory_fd(c), (const char *)(intptr_t)d));
+    case 1001: // Portable executable location on the Darwin backend.
+        return executable_path((char *)(intptr_t)a, (size_t)b);
     default:
         return -38;
     }
