@@ -83,6 +83,10 @@ artifact=$work/monitor/target/debug/monitor
 cli check
 [ ! -e "$artifact" ]
 [ "$(cat "$work/monitor/prefix-runs")" = x ]
+cached_generator=$(find "$work/monitor/target/.ailang-cache/debug" -name prefix.ail -type f)
+generator_executable=$(dirname "$cached_generator")/.host/program
+generator_inode=$(stat -c %i "$generator_executable")
+sha256sum "$generator_executable" > "$work/generator.sha256"
 printf XX > "$work/monitor/prefix.txt"
 cli build 2> "$work/concurrent-a" &
 first=$!
@@ -94,6 +98,8 @@ cat "$work/concurrent-a" "$work/concurrent-b" > "$work/concurrent"
 [ "$(grep -Fxc "rebuild: $work/monitor/prefix.txt" "$work/concurrent")" = 1 ]
 [ "$(grep -Fxc "rebuild: $artifact" "$work/concurrent")" = 1 ]
 [ "$(cat "$work/monitor/prefix-runs")" = xx ]
+[ "$(stat -c %i "$generator_executable")" = "$generator_inode" ]
+sha256sum --status -c "$work/generator.sha256"
 "$artifact" > "$work/actual"
 printf XN > "$work/expected"
 cmp "$work/expected" "$work/actual"
@@ -104,10 +110,16 @@ cli build 2> "$work/cache.err"
 [ ! -s "$work/cache.err" ]
 [ "$(stat -c %i "$artifact")" = "$cached_inode" ]
 [ "$(cat "$work/monitor/prefix-runs")" = xx ]
-cached_generator=$(find "$work/monitor/target/.ailang-cache/debug" -name prefix.ail -type f)
 printf 'incomplete' > "$cached_generator"
 cli build 2> "$work/cache.err"
 grep -Fxq "rebuild: $cached_generator" "$work/cache.err"
+[ "$(cat "$work/monitor/prefix-runs")" = xxx ]
+[ "$(stat -c %i "$artifact")" = "$cached_inode" ]
+
+printf 'damaged executable' > "$generator_executable"
+cli build 2> "$work/cache.err"
+grep -Fxq "rebuild: $generator_executable" "$work/cache.err"
+sha256sum --status -c "$work/generator.sha256"
 [ "$(cat "$work/monitor/prefix-runs")" = xxx ]
 [ "$(stat -c %i "$artifact")" = "$cached_inode" ]
 
