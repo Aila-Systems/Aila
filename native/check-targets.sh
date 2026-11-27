@@ -84,6 +84,17 @@ check_failure TARGET003 "$AILANGC" --require-target sdk --target "$foreign"
 "$AILANGC" --require-target sdk --target "$native_target" > "$work/probe"
 printf '%s\0' "$native_target" > "$work/target-name"
 cmp "$work/probe" "$work/target-name"
+for capability in ffi netlink; do
+    "$AILANGC" --require-target "$capability" --target "$native_target" > "$work/probe"
+    cmp "$work/probe" "$work/target-name"
+    for target in "$arm" "$windows" "$foreign" "$riscv"; do
+        check_failure TARGET006 "$AILANGC" --require-target "$capability" --target "$target"
+        case "$capability" in
+            ffi) grep -Fq 'FFI adapters' "$work/stderr" ;;
+            netlink) grep -Fq Netlink "$work/stderr" ;;
+        esac
+    done
+done
 mkdir "$work/bare"
 cp "$AILANGC" "$work/bare/ailangc"
 check_failure TARGET003 "$work/bare/ailangc" --require-target sdk --target "$native_target"
