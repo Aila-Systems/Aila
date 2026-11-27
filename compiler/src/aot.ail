@@ -1,4 +1,6 @@
 import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
+import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
+import { emitPeHeaders, finishPeCode, peAddressSlot, peCodeRva, peSectionRound } from "./pe.ail";
 import { elfHeader, putLittleEndian, segment, zeros } from "./elf.ail";
 import { timingFinish, timingStart } from "std/build-timing";
 
@@ -3214,6 +3216,215 @@ function emitRuntime() {
     }
 }
 
+// The Win32 runtime keeps the heap and stream handles after the shared
+// register context. Win64 imported functions preserve the Core base and depth.
+function winHeap() { return 960; }
+function winInput() { return 968; }
+function winOutput() { return 976; }
+function winDiagnostic() { return 984; }
+function winBuffer() { return 992; }
+function winLength() { return 1000; }
+function winCapacity() { return 1008; }
+function winTransfer() { return 1016; }
+
+function winApi(index) {
+    emitByte(0x55); // push rbp
+    emitBytes(0xe58948, 3); // mov rbp, rsp
+    emitBytes(0xf0e48348, 4); // and rsp, -16
+    emitBytes(0x30ec8348, 4); // home space and fifth argument
+    emitBytes(0x2444c748, 4); emitByte(32); emitBytes(0, 4); // null OVERLAPPED
+    movImmediate(0, imageBase() + peAddressSlot(index));
+    emitBytes(0x10ff, 2); // call [rax]
+    emitBytes(0xec8948, 3); // mov rsp, rbp
+    emitByte(0x5d);
+}
+
+function winExit(status) {
+    movImmediate(1, status);
+    winApi(3); // ExitProcess
+    emitBytes(0x0b0f, 2);
+}
+
+function winStream(number, slot) {
+    movImmediate(1, 0xffffffff + 1 - number);
+    winApi(0); // GetStdHandle
+    saveContext(0, slot);
+}
+
+function winInitialize(allocationError) {
+    emitBytes(0xbc41, 2); emitBytes(dataBase(), 4); // mov r12d, context
+    movImmediate(3, coreBase()); // ebx is Core memory
+    emitBytes(0xed3145, 3); // xor r13d, r13d
+    emitBytes(0x24848d48, 4); emitBytes(0xfd800000, 4); // 40 MiB below entry rsp
+    saveContext(0, stackFloor());
+    winStream(10, winInput());
+    winStream(11, winOutput());
+    winStream(12, winDiagnostic());
+    winApi(4); // GetProcessHeap
+    saveContext(0, winHeap());
+    loadContext(1, winHeap());
+    emitBytes(0xd231, 2);
+    emitBytes(0xb841, 2); emitBytes(65536, 4); // mov r8d, initial buffer size
+    saveContext(8, winCapacity());
+    winApi(5); // HeapAlloc
+    emitBytes(0xc08548, 3);
+    branch(0x84, allocationError);
+    saveContext(0, winBuffer());
+    jump(instructionLabel(0));
+}
+
+function winReadByte(inputError) {
+    const eof = label();
+    const available = label();
+    bind(readLabel());
+    loadContext(1, winInput());
+    contextAddress(2, byteScratch());
+    emitBytes(0xb841, 2); emitBytes(1, 4); // mov r8d, 1
+    contextAddress(9, winTransfer());
+    winApi(1); // ReadFile
+    emitBytes(0xc085, 2);
+    branch(0x85, available);
+    winApi(7); // GetLastError
+    emitBytes(0x6df883, 3); // ERROR_BROKEN_PIPE
+    branch(0x84, eof);
+    emitBytes(0x26f883, 3); // ERROR_HANDLE_EOF
+    branch(0x85, inputError);
+    jump(eof);
+    bind(available);
+    contextOperand(0x8b, 0, winTransfer(), false);
+    emitBytes(0xc085, 2);
+    branch(0x84, eof);
+    emitBytes(0x84b60f41, 4); emitByte(0x24); emitBytes(byteScratch(), 4);
+    emitByte(0xc3);
+    bind(eof);
+    negativeResult(-1);
+    emitByte(0xc3);
+}
+
+function winAppendByte(invalidByte, allocationError) {
+    const append = label();
+    bind(writeLabel());
+    emitByte(0x3d); emitBytes(255, 4);
+    branch(0x87, invalidByte);
+    saveContext(0, byteScratch());
+    loadContext(0, winLength());
+    contextOperand(0x3b, 0, winCapacity(), true);
+    branch(0x85, append);
+    loadContext(1, winHeap());
+    emitBytes(0xd231, 2);
+    loadContext(8, winBuffer());
+    loadContext(9, winCapacity());
+    emitBytes(0xc9014d, 3); // add r9, r9
+    saveContext(9, winCapacity());
+    winApi(6); // HeapReAlloc
+    emitBytes(0xc08548, 3);
+    branch(0x84, allocationError);
+    saveContext(0, winBuffer());
+    loadContext(0, winLength());
+    bind(append);
+    loadContext(1, winBuffer());
+    loadContext(2, byteScratch());
+    emitBytes(0x011488, 3); // mov [rcx + rax], dl
+    emitBytes(0xc0ff48, 3); // inc rax
+    saveContext(0, winLength());
+    emitByte(0xc3);
+}
+
+function winWriteAll(entry) {
+    const next = label();
+    const good = label();
+    const bad = label();
+    bind(entry);
+    emitBytes(0xce8949, 3); // mov r14, rcx (handle)
+    emitBytes(0xd78949, 3); // mov r15, rdx (next byte)
+    emitBytes(0xc6894c, 3); // mov rsi, r8 (remaining count)
+    bind(next);
+    emitBytes(0xf68548, 3);
+    branch(0x84, good);
+    emitBytes(0xf1894c, 3); // mov rcx, r14
+    emitBytes(0xfa894c, 3); // mov rdx, r15
+    emitBytes(0xb841, 2); emitBytes(65536, 4);
+    emitBytes(0xc6394c, 3); // cmp rsi, r8
+    emitBytes(0xc6420f4c, 4); // cmovb r8, rsi
+    contextAddress(9, winTransfer());
+    winApi(2); // WriteFile
+    emitBytes(0xc085, 2);
+    branch(0x84, bad);
+    contextOperand(0x8b, 0, winTransfer(), false);
+    emitBytes(0xc085, 2);
+    branch(0x84, bad);
+    emitBytes(0xc70149, 3); // add r15, rax
+    emitBytes(0xc62948, 3); // sub rsi, rax
+    jump(next);
+    bind(good);
+    emitBytes(0xc031, 2);
+    emitByte(0xc3);
+    bind(bad);
+    movImmediate(0, 1);
+    emitByte(0xc3);
+}
+
+function emitWindowsRuntime() {
+    const writeAll = label();
+    const report = label();
+    const invalidByte = label();
+    const allocationError = label();
+    const inputError = label();
+    const outputError = label();
+    const diagnosticError = label();
+    winInitialize(allocationError);
+    winReadByte(inputError);
+    winAppendByte(invalidByte, allocationError);
+    winWriteAll(writeAll);
+
+    bind(haltLabel());
+    loadContext(1, winOutput());
+    loadContext(2, winBuffer());
+    loadContext(8, winLength());
+    call(writeAll);
+    emitBytes(0xc085, 2);
+    branch(0x85, outputError);
+    winExit(0);
+
+    bind(diagnosticLabel());
+    emitByte(0x3d); emitBytes(255, 4);
+    branch(0x87, invalidByte);
+    saveContext(0, byteScratch());
+    loadContext(1, winDiagnostic());
+    contextAddress(2, byteScratch());
+    emitBytes(0xb841, 2); emitBytes(1, 4);
+    call(writeAll);
+    emitBytes(0xc085, 2);
+    branch(0x85, diagnosticError);
+    emitByte(0xc3);
+
+    bind(report);
+    loadContext(1, winDiagnostic());
+    emitBytes(0xd08949, 3); // mov r8, rdx (count)
+    emitBytes(0xf28948, 3); // mov rdx, rsi (message)
+    call(writeAll);
+    bind(diagnosticError);
+    winExit(2);
+    runtimeMessage(failLabel(), report, copyBytes(980000, "program rejected its input (fail)\n"), 0);
+    runtimeMessage(emptyStackLabel(), report, copyBytes(980000, "return with an empty call stack\n"), 0);
+    runtimeMessage(deepStackLabel(), report, copyBytes(980000, "call stack overflow\n"), 0);
+    runtimeMessage(addressErrorLabel(), report, copyBytes(980000, "memory address out of range\n"), 0);
+    runtimeMessage(divisionErrorLabel(), report, copyBytes(980000, "division by zero or overflow\n"), 0);
+    runtimeMessage(remainderErrorLabel(), report, copyBytes(980000, "remainder by zero or overflow\n"), 0);
+    runtimeMessage(fallthroughLabel(), report, copyBytes(980000, "execution reached the end without halt\n"), 0);
+    runtimeMessage(invalidByte, report, copyBytes(980000, "write expects a byte in 0..256\n"), 0);
+    runtimeMessage(allocationError, report, copyBytes(980000, "cannot grow stdout buffer\n"), 0);
+    runtimeMessage(inputError, report, copyBytes(980000, "cannot read stdin\n"), 0);
+    runtimeMessage(outputError, report, copyBytes(980000, "cannot write stdout\n"), 0);
+    runtimeMessage(malformedTryLabel(), report, copyBytes(980000, "invalid Core control flow across a try block\n"), 0);
+}
+
+function validateWindowsInstruction(op, b, c) {
+    if ((op <= 20 && ((op !== 13 && op !== 19) || (!b && !c))) || op === 35 || op === 39) { return; }
+    if (!memory[137]) { writeError("Windows x86-64 Core opcode "); printDecimal(op); writeError("\n"); }
+    rejectBackendOperation(Bytes("TARGET006 instruction is unavailable in the Windows x86-64 backend"));
+}
+
 function dynamicEntry(kind, value) {
     putLittleEndian(kind, 8);
     putLittleEndian(value, 8);
@@ -3288,11 +3499,12 @@ function emitElf(layout: ElfLayout) {
     if (layout.ffi) { ffiElfData(); }
 }
 
-function emitMachineCode() {
+function emitMachineCode(windows) {
     memory[0] = 0;
     memory[1] = memory[3] + runtimeLabelCount();
     memory[2] = 0;
-    emitRuntime();
+    if (windows) { emitWindowsRuntime(); }
+    else { emitRuntime(); }
     let index = 0;
     while (index < memory[3]) {
         const position = coreRecord(index);
@@ -3301,6 +3513,7 @@ function emitMachineCode() {
         const b = coreCell(position + 2);
         const c = coreCell(position + 3);
         validateCoreInstruction(op, a, b, c);
+        if (windows) { validateWindowsInstruction(op, b, c); }
         bind(instructionLabel(index));
         coreInstruction(op, a, b, c);
         index = index + 1;
@@ -3311,11 +3524,11 @@ function emitMachineCode() {
 export function emitExecutable() {
     const machine = timingStart(memory[170]);
     memory[5] = 0x7fffffff - imageBase() - workerMappingSize() - 2 * page();
-    emitMachineCode();
+    emitMachineCode(false);
     const minimumData = imageBase() + imageDataOffset();
     if (minimumData > dataBase()) {
         memory[4] = minimumData;
-        emitMachineCode();
+        emitMachineCode(false);
     }
     timingFinish(machine, Bytes("compiler"), Bytes("machine-code"));
     const link = timingStart(memory[170]);
@@ -3323,4 +3536,25 @@ export function emitExecutable() {
     const layout = ElfLayout { codeSize: memory[0], dataOffset: imageDataOffset(), ffi: ffiMode() };
     emitElf(layout);
     timingFinish(link, Bytes("compiler"), Bytes("link-elf"));
+}
+
+export function emitWindowsExecutable() {
+    if (ffiMode()) { rejectBackendOperation(Bytes("TARGET006 FFI is unavailable in the Windows x86-64 backend")); }
+    const machine = timingStart(memory[170]);
+    const dataSize = 15 * page() + 1048576 * 8;
+    memory[5] = 0x7fffffff - imageBase() - dataSize - peCodeRva() - page();
+    emitMachineCode(true);
+    const minimumData = imageBase() + peSectionRound(peCodeRva() + memory[0]);
+    if (minimumData > dataBase()) {
+        memory[4] = minimumData;
+        emitMachineCode(true);
+    }
+    timingFinish(machine, Bytes("compiler"), Bytes("machine-code"));
+    const link = timingStart(memory[170]);
+    patchBranches();
+    emitPeHeaders(imageBase(), memory[0], dataBase() - imageBase(), dataSize);
+    let index = 0;
+    while (index < memory[0]) { write(codeByte(index)); index = index + 1; }
+    finishPeCode(memory[0]);
+    timingFinish(link, Bytes("compiler"), Bytes("link-pe"));
 }

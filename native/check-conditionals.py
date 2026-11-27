@@ -86,10 +86,10 @@ export function neverSelected() -> i64 { return 82; }
     inline = invoke(COMPILER, "-", "-o", root / "inline",
                     stdin=b'#[if target=linux] write("ok"); #[endif]')
     assert invoke(root / "inline").stdout == b"ok" and not inline.stderr
-    unavailable = invoke(COMPILER, main, "-o", root / "windows", "--target", WINDOWS,
+    unavailable = invoke(COMPILER, main, "-o", root / "unavailable", "--target", "aarch64-apple-darwin",
                          "--diagnostics=json", status=2)
     assert json.loads(unavailable.stderr)["code"] == "TARGET002"
-    assert not (root / "windows").exists()
+    assert not (root / "unavailable").exists()
 
     cache_root = root / "cache"
     assert build_cache_result(manifest, cache_root)["result"] == "miss"

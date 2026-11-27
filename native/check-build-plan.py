@@ -10,7 +10,7 @@ from pathlib import Path
 CLI = Path(__file__).resolve().with_name("ailang")
 HOST = "x86_64-unknown-linux-gnu"
 AARCH64 = "aarch64-unknown-linux-gnu"
-WINDOWS = "x86_64-pc-windows-msvc"
+UNAVAILABLE = "aarch64-apple-darwin"
 
 
 def invoke(*args, status=0):
@@ -100,7 +100,7 @@ with tempfile.TemporaryDirectory(prefix="ailang-plan-данные-") as director
 
     unknown = invoke("plan", *common, "--target", "unknown-target", "--diagnostics=json", status=2)
     assert not unknown.stdout and json.loads(unknown.stderr)["code"] == "TARGET001", unknown
-    blocked = invoke("build", *common, "--target", WINDOWS, "--diagnostics=json", status=2)
+    blocked = invoke("build", *common, "--target", UNAVAILABLE, "--diagnostics=json", status=2)
     assert not blocked.stdout and json.loads(blocked.stderr)["code"] == "TARGET002", blocked
     assert not target_dir.exists()
 

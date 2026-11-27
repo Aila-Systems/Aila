@@ -8,16 +8,18 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native_target=x86_64-unknown-linux-gnu
 arm=aarch64-unknown-linux-gnu
-foreign=x86_64-pc-windows-msvc
+windows=x86_64-pc-windows-msvc
+foreign=aarch64-apple-darwin
 
 native/ailang targets > "$work/cli-targets"
 "$AILANGC" --targets > "$work/compiler-targets"
 cmp "$work/cli-targets" "$work/compiler-targets"
-awk -F '\t' -v native="$native_target" -v other="$foreign" -v arm="$arm" '
+awk -F '\t' -v native="$native_target" -v other="$foreign" -v arm="$arm" -v windows="$windows" '
     $1 == native && $10 == "available" && $11 == "available" && $12 == "available" && $13 == "available" { host = 1 }
     $1 == other && $10 == "available" && $11 == "pending" && $12 == "pending" && $13 == "pending" { foreign = 1 }
     $1 == arm && $10 == "available" && $11 == "experimental" && $12 == "pending" && $13 == "pending" { arm_backend = 1 }
-    END { exit !(host && foreign && arm_backend) }
+    $1 == windows && $10 == "available" && $11 == "experimental" && $12 == "pending" && $13 == "pending" { win_backend = 1 }
+    END { exit !(host && foreign && arm_backend && win_backend) }
 ' "$work/cli-targets"
 
 native/ailang compile examples/script/hello.ail "$work/default"

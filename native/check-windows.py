@@ -1,0 +1,106 @@
+"""Exercise Win64 PE generation and optional execution with an explicit runner."""
+
+import json
+import os
+import struct
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+compiler = os.environ.get("AILANGC", "target/native/ailangc")
+runner = os.environ.get("AILANG_WINDOWS_RUNNER")
+target = "x86_64-pc-windows-msvc"
+cli = Path(__file__).resolve().with_name("ailang")
+
+
+def invoke(*arguments, stdin=b"", status=0):
+    result = subprocess.run(arguments, input=stdin, capture_output=True, timeout=55)
+    assert result.returncode == status, (arguments, result)
+    return result
+
+
+def is_amd64_pe(image):
+    with image.open("rb") as file:
+        header = file.read(512)
+    if header[:2] != b"MZ":
+        return False
+    address, = struct.unpack_from("<I", header, 60)
+    return (
+        header[address:address + 4] == b"PE\0\0"
+        and struct.unpack_from("<H", header, address + 4) == (0x8664,)
+        and struct.unpack_from("<H", header, address + 24) == (0x20B,)
+    )
+
+
+with TemporaryDirectory(prefix="ailang win64 данные ") as temporary:
+    root = Path(temporary)
+    program = root / "echo.ail"
+    program.write_text("""\
+function fib(n) {
+    if (n < 2) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+if (fib(10) !== 55 || -65537 / 65536 !== -1 || -65537 % 65536 !== -1) { fail(); }
+let byte = read();
+while (byte >= 0) {
+    memory[1048575] = byte;
+    write(memory[1048575]);
+    byte = read();
+}
+writeError("PE marker\\n");
+""")
+    payload = bytes(range(256)) * 257
+    image = root / "binary.exe"
+    for profile in ("debug", "release"):
+        flags = ("--release",) if profile == "release" else ()
+        invoke(compiler, program, "-o", image, "--target", target, *flags)
+        assert is_amd64_pe(image)
+        if runner:
+            completed = invoke(runner, image, stdin=payload)
+            assert completed.stdout == payload and completed.stderr == b"PE marker\n", completed
+        print(f"{target} {profile} BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
+
+    original = image.read_bytes()
+    program.write_text("function worker() { return 42; }\nconst task = spawn worker();\n")
+    rejected = invoke(compiler, program, "-o", image, "--target", target, "--diagnostics=json", status=2)
+    assert not rejected.stdout and json.loads(rejected.stderr)["code"] == "TARGET006", rejected
+    assert image.read_bytes() == original
+
+    program.write_text('write("discard this"); fail();\n')
+    invoke(compiler, program, "-o", image, "--target", target)
+    if runner:
+        failure = invoke(runner, image, status=2)
+        assert not failure.stdout and failure.stderr == b"program rejected its input (fail)\n", failure
+
+    (root / "src").mkdir()
+    (root / "tests").mkdir()
+    manifest = root / "ailang.toml"
+    manifest.write_text('[package]\nname = "windows-probe"\nversion = "0.1.0"\nmode = "raw"\n')
+    (root / "src/main.ail").write_text(
+        '#[if target=windows] write("Windows branch\\n"); #[else] fail(); #[endif]\n'
+    )
+    (root / "tests/arithmetic.ail").write_text("if (-7 % 3 !== -1) { fail(); }\n")
+    flags = ("--manifest-path", manifest, "--target", target, "--release")
+    planned = invoke(cli, "plan", *flags)
+    steps = json.loads(planned.stdout)["steps"]
+    assert steps[-1]["outputs"][0].endswith("/windows-probe.exe")
+    assert steps[-2]["outputs"] == ["stage/program.exe"]
+    invoke(cli, "build", *flags)
+    assert is_amd64_pe(root / "target" / target / "release/windows-probe.exe")
+    ffi_root = root / "ffi"
+    ffi_root.mkdir()
+    ffi_manifest = cli.parent.parent / "examples/gtk/ailang.toml"
+    ffi = invoke(cli, "build", "--manifest-path", ffi_manifest, "--target", target,
+                 "--target-dir", ffi_root, "--diagnostics=json", status=2)
+    assert any(line.startswith(b"{") and json.loads(line)["code"] == "TARGET006"
+               for line in ffi.stderr.splitlines()), ffi
+    assert not list(ffi_root.rglob("*.so"))
+    if runner:
+        completed = invoke(cli, "run", *flags, "--runner", runner)
+        assert completed.stdout == b"Windows branch\n", completed
+        tested = invoke(cli, "test", *flags, "--runner", runner, "--json")
+        records = [json.loads(line) for line in tested.stderr.splitlines()]
+        assert [(row["type"], row.get("status")) for row in records] == [
+            ("test_build", "built"), ("test", "passed"), ("test_summary", None)
+        ]
+        assert records[1]["runner"] == runner and records[2]["passed"] == 1
