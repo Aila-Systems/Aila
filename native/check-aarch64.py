@@ -57,7 +57,7 @@ writeError("ok\\n");
         print(f"{target} {profile} BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
 
     original = image.read_bytes()
-    source.write_text('throw -42;\n')
+    source.write_text("function worker() { return 42; }\nconst task = spawn worker();\n")
     rejected = invoke(compiler, source, "-o", image, "--target", target, "--diagnostics=json", status=2)
     assert not rejected.stdout and json.loads(rejected.stderr)["code"] == "TARGET006", rejected
     assert image.read_bytes() == original
@@ -72,3 +72,31 @@ writeError("ok\\n");
         if runner:
             failed = invoke(runner, image, stdin=b"\0", status=2)
             assert not failed.stdout and failed.stderr == reason.encode() + b"\n", failed
+
+    source.write_text("""\
+function inner() { throw -65537; }
+function outer(value) {
+    try { inner(); } catch (reason) {
+        if (reason !== -65537) { fail(); }
+        return value;
+    }
+    return 0;
+}
+if (outer(42) !== 42) { fail(); }
+let zero = read();
+try {
+    const quotient = 12 / zero;
+    write(quotient);
+    fail();
+} catch (reason) {
+    if (reason !== -1005) { fail(); }
+}
+if (linuxIo(7, -1, 0, 0) !== -9 || linuxIo(8, -1, 0, 0) !== -9) { fail(); }
+if (linuxIo(52, 0, 0, 0) < 1 || linuxIo(1, 0, 0, 0) !== -38) { fail(); }
+const minimum = 2147483648 * 65536 * 65536;
+throw minimum;
+""")
+    invoke(compiler, source, "-o", image, "--target", target)
+    if runner:
+        failed = invoke(runner, image, stdin=b"\0", status=2)
+        assert not failed.stdout and failed.stderr == b"uncaught exception: -9223372036854775808\n", failed

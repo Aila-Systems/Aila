@@ -8,21 +8,57 @@ manifest=$package/ailang.toml
 host=x86_64-unknown-linux-gnu
 arm=aarch64-unknown-linux-gnu
 windows=x86_64-pc-windows-msvc
+runner=${AILANG_AARCH64_RUNNER:-}
 
 native/ailang compile "$package/fixture.ail" "$work/fixture"
+native/ailang compile "$package/fixture.ail" "$work/fixture-arm" --target "$arm"
 "$work/fixture" > "$work/old.ailtr"
+if [ -n "$runner" ]; then
+    "$runner" "$work/fixture-arm" > "$work/arm.ailtr"
+    cmp "$work/old.ailtr" "$work/arm.ailtr"
+fi
+head -c -1 "$work/old.ailtr" > "$work/truncated.ailtr"
 printf '230 1\n' > "$work/expected"
+
+check_replay() {
+    architecture=$1
+    shift
+    "$@" < "$work/old.ailtr" > "$work/result" 2> "$work/diagnostic"
+    cmp "$work/expected" "$work/result"
+    grep -Fxq "platform linux/$architecture" "$work/diagnostic"
+    grep -Fxq 'migration sensor.reading@1->2:toTenths' "$work/diagnostic"
+
+    status=0
+    "$@" < "$work/truncated.ailtr" > "$work/result" 2> "$work/diagnostic" || status=$?
+    [ "$status" = 2 ]
+    [ ! -s "$work/result" ]
+    printf 'platform linux/%s\nuncaught exception: -2001\n' "$architecture" > "$work/expected-diagnostic"
+    cmp "$work/expected-diagnostic" "$work/diagnostic"
+}
+
 for profile in debug release; do
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
+    image=$profile/telemetry-normalizer
+    host_image=$work/build/$host/$image
+    arm_image=$work/build/$arm/$image
     native/ailang build ${flag:+"$flag"} --manifest-path "$manifest" --target-dir "$work/build" --target "$host"
-    "$work/build/$host/$profile/telemetry-normalizer" < "$work/old.ailtr" > "$work/result" 2> "$work/diagnostic"
-    cmp "$work/expected" "$work/result"
-    grep -Fxq 'platform linux/x86_64' "$work/diagnostic"
-    grep -Fxq 'migration sensor.reading@1->2:toTenths' "$work/diagnostic"
+    inode=$(stat -c %i "$host_image")
+    sha256sum "$host_image" > "$work/host.sha256"
+    native/ailang build ${flag:+"$flag"} --manifest-path "$manifest" --target-dir "$work/build" --target "$arm"
+    native/ailang build ${flag:+"$flag"} --manifest-path "$manifest" --target-dir "$work/build" --target "$host"
+    [ "$(stat -c %i "$host_image")" = "$inode" ]
+    sha256sum --status -c "$work/host.sha256"
+
+    check_replay x86_64 "$host_image"
+    printf '%s %s BUILT RUN PASS (native)\n' "$host" "$profile"
+    if [ -n "$runner" ]; then
+        check_replay aarch64 "$runner" "$arm_image"
+        printf '%s %s BUILT RUN PASS (%s)\n' "$arm" "$profile" "$runner"
+    else
+        printf '%s %s BUILT RUN BLOCKED (no runner)\n' "$arm" "$profile"
+    fi
 done
 
-for target in "$arm" "$windows"; do
-    native/ailang check --manifest-path "$manifest" --target-dir "$work/build" --target "$target"
-done
-printf '%s\n' 'Telemetry schema generator, native AILTR migration and target-specific source analysis verified.'
+native/ailang check --manifest-path "$manifest" --target-dir "$work/build" --target "$windows"
+printf '%s\n' 'Telemetry generation, target-specific builds and AILTR replay verified.'

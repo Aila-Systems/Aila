@@ -5,9 +5,10 @@ import { byteAt, byteLength } from "std/bytes";
 import { timingFinish, timingStart } from "std/build-timing";
 
 // Linux AArch64. x19 points to the 64 Core registers, x20 to Core memory.
-// x21..x23 track buffered stdout, x26 tracks Core call depth and x27 holds
-// the bottom of the private call stack. Helpers use x0..x8 and preserve LR
-// when nested. All references to code are relative to the current instruction.
+// x21..x23 track stdout, x24 counts stdin bytes, x25 points to the current
+// apply frame, x26 tracks call depth, x27 holds the stack floor and x29
+// points to the current exception handler. Helpers use caller-saved registers.
+// All references to code are relative to the current instruction.
 
 function armPage() { return 65536; }
 function armImageBase() { return 0x400000; }
@@ -109,7 +110,8 @@ function armPopLink() { armWord(0xf84107fe); } // ldr x30, [sp], #16
 record ArmRuntime {
     haltEntry: i64, failEntry: i64, readEntry: i64, writeEntry: i64, diagnosticEntry: i64,
     stackFull: i64, emptyStack: i64, addressError: i64, divisionError: i64,
-    remainderError: i64, fallthrough: i64,
+    remainderError: i64, fallthrough: i64, raiseEntry: i64, uncaught: i64,
+    malformedHandler: i64, records: i64, files: i64,
 }
 
 function armStackCheck(target) {
@@ -122,10 +124,11 @@ function armStackCheck(target) {
 }
 
 function armSnapshot(save) {
-    armAddress(3, 19, 8);
-    armAddress(4, 31, 8);
-    if (!save) {
-        armAddress(3, 31, 8);
+    if (save) {
+        armAddress(3, 19, 8);
+        armAddress(4, 25, 8);
+    } else {
+        armAddress(3, 25, 8);
         armAddress(4, 19, 8);
     }
     armImmediate(5, 63);
@@ -141,11 +144,70 @@ function armCoreCall(target, save, runtime: ArmRuntime) {
     armStackCheck(runtime.stackFull);
     armAddress(26, 26, 1);
     armPushLink();
-    if (save) { armSubtract(31, 31, 512); armSnapshot(true); }
+    if (save) {
+        armSubtract(31, 31, 512);
+        armWord(0xf90003f9); // str x25, [sp] (previous apply frame)
+        armAddress(25, 31, 0);
+        armSnapshot(true);
+    }
     armCall(target);
-    if (save) { armSnapshot(false); armAddress(31, 31, 512); }
+    if (save) {
+        armSnapshot(false);
+        armWord(0xf94003f9); // ldr x25, [sp]
+        armAddress(31, 31, 512);
+    }
     armPopLink();
     armSubtract(26, 26, 1);
+}
+
+function armBeginTry(target, runtime: ArmRuntime) {
+    armStackCheck(runtime.stackFull);
+    armSubtract(31, 31, 48);
+    armWord(0xf90003fd); // str x29, [sp] (previous handler)
+    armWord(0xa90167fa); // stp x26, x25, [sp, #16] (depth and apply frame)
+    armWord(0xf90013fe); // str x30, [sp, #32] (return address in this function)
+    // The return address from this local call points to the catch trampoline.
+    const saveHandler = armLabel();
+    armCall(saveHandler);
+    armJump(target);
+    armBind(saveHandler);
+    armWord(0xf90007fe); // str x30, [sp, #8]
+    armWord(0xf94013fe); // ldr x30, [sp, #32]
+    armAddress(29, 31, 0);
+}
+
+function armEndTry(runtime: ArmRuntime) {
+    armAddress(0, 31, 0);
+    armCompare(29, 0);
+    armBranch(1, runtime.malformedHandler);
+    armWord(0xf94003fd); // ldr x29, [sp]
+    armAddress(31, 31, 48);
+}
+
+function armRaiseRuntime(entry) {
+    const unwind = armLabel();
+    const caught = armLabel();
+    const uncaught = armLabel();
+    armBind(entry);
+    armCompareSmall(29, 0);
+    armBranch(0, uncaught);
+    armWord(0xf9400faf); // ldr x15, [x29, #24] (apply frame when try began)
+    armBind(unwind);
+    armCompare(25, 15);
+    armBranch(0, caught);
+    armSnapshot(false);
+    armWord(0xf9400339); // ldr x25, [x25]
+    armJump(unwind);
+    armBind(caught);
+    armStore(0, 0);
+    armAddress(31, 29, 0);
+    armWord(0xa94043fd); // ldp x29, x16, [sp] (previous handler and catch trampoline)
+    armWord(0xa94167fa); // ldp x26, x25, [sp, #16]
+    armWord(0xf94013fe); // ldr x30, [sp, #32]
+    armAddress(31, 31, 48);
+    armWord(0xd61f0200); // br x16
+    armBind(uncaught);
+    armRet();
 }
 
 function armBinary(op, a, b, c, runtime: ArmRuntime) {
@@ -234,12 +296,30 @@ function armCoreInstruction(op, a, b, c, runtime: ArmRuntime) {
     else if (op === 14) {
         armCompareSmall(26, 0);
         armBranch(0, runtime.emptyStack);
+        const returned = armLabel();
+        armCompareSmall(29, 0);
+        armBranch(0, returned);
+        armWord(0xf9400ba0); // ldr x0, [x29, #16]
+        armCompare(26, 0);
+        armBranch(0, runtime.malformedHandler);
+        armBind(returned);
         armRet();
     } else if (op === 15) { armHelper(runtime.readEntry); armStore(0, a); }
     else if (op === 16) { armLoad(0, a); armHelper(runtime.writeEntry); }
     else if (op === 17 || op === 18) { armMemory(op, a, b, runtime); }
     else if (op === 20) { armLoad(0, a); armHelper(runtime.diagnosticEntry); }
-    else if (op === 35) { return; } // eliminated by the frontend
+    else if (op === 25) { armBeginTry(a, runtime); }
+    else if (op === 26) { armEndTry(runtime); }
+    else if (op === 27) {
+        armLoad(0, a);
+        armCall(runtime.raiseEntry);
+        armJump(runtime.uncaught);
+    } else if (op === 32 || op === 33) {
+        armLoad(0, b);
+        if (op === 32) { armHelper(runtime.files); }
+        else { armHelper(runtime.records); }
+        armStore(0, a);
+    } else if (op === 35) { return; } // eliminated by the frontend
     else if (op === 39) { armStackCheck(runtime.stackFull); }
     else { armUnsupported(op); }
 }
@@ -250,7 +330,10 @@ function armStart(allocationError) {
     armImmediate(27, armStackFloor() + 4096); // leave room below the stack check for helpers
     armImmediate(0, armStackTop());
     armAddress(31, 0, 0); // mov sp, x0
+    armImmediate(24, 0);
+    armImmediate(25, 0);
     armImmediate(26, 0);
+    armImmediate(29, 0);
     armImmediate(22, 0);
     armImmediate(23, armPage());
 
@@ -282,6 +365,7 @@ function armReadRuntime(entry, error) {
     armCompareSmall(0, 0);
     armBranch(11, error);
     armBranch(0, eof);
+    armAddress(24, 24, 1);
     armWord(0x394003e0); // ldrb w0, [sp]
     armAddress(31, 31, 16);
     armRet();
@@ -341,11 +425,7 @@ function armWriteAll(entry) {
     armRet();
 }
 
-function armRuntimeMessage(entry, report, size) {
-    armBind(entry);
-    armWord(0x10000061); // adr x1, .+12
-    armImmediate(2, size);
-    armJump(report);
+function armMessageBytes(size) {
     let offset = 0;
     while (offset < size) {
         let word = 0;
@@ -361,6 +441,191 @@ function armRuntimeMessage(entry, report, size) {
     }
 }
 
+function armRuntimeMessage(entry, report, runtime: ArmRuntime, code, size) {
+    armBind(entry);
+    if (code) {
+        armImmediate(0, code);
+        armCall(runtime.raiseEntry);
+    }
+    armWord(0x10000061); // adr x1, .+12
+    armImmediate(2, size);
+    armJump(report);
+    armMessageBytes(size);
+}
+
+function armUncaughtRuntime(entry, writeAll) {
+    const prefix = armLabel();
+    const positive = armLabel();
+    const digit = armLabel();
+    const ready = armLabel();
+    armBind(entry);
+    armSubtract(31, 31, 32);
+    armWord(0xf90003e0); // str x0, [sp]
+    armCall(prefix);
+    armWord(0xf94003e4); // ldr x4, [sp]
+    armAddress(1, 31, 31);
+    armImmediate(0, 10);
+    armWord(0x39000020); // strb w0, [x1] (newline)
+    armImmediate(5, 0);
+    armCompareSmall(4, 0);
+    armBranch(10, positive); // ge
+    armImmediate(5, 1);
+    armWord(0xcb0403e4); // neg x4, x4 (unsigned magnitude)
+    armBind(positive);
+    armImmediate(6, 10);
+    armBind(digit);
+    armWord(0x9ac60887); // udiv x7, x4, x6
+    armWord(0x9b0690e0); // msub x0, x7, x6, x4
+    armAddress(0, 0, 48);
+    armSubtract(1, 1, 1);
+    armWord(0x39000020); // strb w0, [x1]
+    armMove(4, 7);
+    armCompareSmall(4, 0);
+    armBranch(1, digit);
+    armCompareSmall(5, 0);
+    armBranch(0, ready);
+    armSubtract(1, 1, 1);
+    armImmediate(0, 45);
+    armWord(0x39000020); // strb w0, [x1]
+    armBind(ready);
+    armAddress(2, 31, 32);
+    armReg(0xcb000000, 2, 2, 1); // sub x2, x2, x1
+    armImmediate(0, 2);
+    armCall(writeAll);
+    armExit(2);
+
+    armBind(prefix);
+    const size = copyBytes(980000, "uncaught exception: ");
+    armWord(0x10000081); // adr x1, .+16
+    armImmediate(0, 2);
+    armImmediate(2, size);
+    armJump(writeAll);
+    armMessageBytes(size);
+}
+
+function armValueRuntime(entry) {
+    const reserve = armLabel();
+    const load = armLabel();
+    const access = armLabel();
+    const offset = armLabel();
+    const allocate = armLabel();
+    const update = armLabel();
+    const success = armLabel();
+    const invalid = armLabel();
+    const error = armLabel();
+
+    armBind(entry);
+    armCompareSmall(0, 56);
+    armBranch(0, reserve);
+    armCompareSmall(0, 57);
+    armBranch(0, access);
+    armCompareSmall(0, 58);
+    armBranch(0, access);
+    armCompareSmall(0, 66);
+    armBranch(0, offset);
+    armImmediate(0, -38); // ENOSYS
+    armRet();
+
+    armBind(access);
+    armLoad(4, 64); // value arena base, immediately after the Core registers
+    armLoad(5, 65); // value arena byte capacity
+    armLoad(1, 1);
+    armWord(0xd343fca5); // lsr x5, x5, #3
+    armCompare(1, 5);
+    armBranch(2, invalid);
+    armCompareSmall(0, 57);
+    armBranch(0, load);
+    armLoad(2, 2);
+    armWord(0xf8217882); // str x2, [x4, x1, lsl #3]
+    armJump(success);
+    armBind(load);
+    armWord(0xf8617880); // ldr x0, [x4, x1, lsl #3]
+    armRet();
+    armBind(offset);
+    armMove(0, 24);
+    armRet();
+
+    armBind(reserve);
+    armLoad(1, 1);
+    armWord(0xd37cfc24); // lsr x4, x1, #60
+    armCompareSmall(4, 0);
+    armBranch(1, invalid);
+    armWord(0xd37df022); // lsl x2, x1, #3
+    armImmediate(7, armPage() - 1);
+    armReg(0x8b000000, 7, 2, 7);
+    armWord(0xd350fce7); // lsr x7, x7, #16
+    armWord(0xd370bce7); // lsl x7, x7, #16
+    armCompareSmall(7, 0);
+    armBranch(11, invalid);
+    armLoad(1, 65);
+    armCompare(7, 1);
+    armBranch(9, success);
+    armCompareSmall(1, 0);
+    armBranch(0, allocate);
+    armLoad(0, 64);
+    armMove(2, 7);
+    armImmediate(3, 1); // MREMAP_MAYMOVE
+    armSyscall(216);
+    armJump(update);
+    armBind(allocate);
+    armImmediate(0, 0);
+    armMove(1, 7);
+    armImmediate(2, 3); // PROT_READ | PROT_WRITE
+    armImmediate(3, 0x22); // MAP_PRIVATE | MAP_ANONYMOUS
+    armImmediate(4, -1);
+    armImmediate(5, 0);
+    armSyscall(222);
+    armBind(update);
+    armCompareSmall(0, 0);
+    armBranch(11, error);
+    armStore(0, 64);
+    armStore(7, 65);
+    armBind(success);
+    armImmediate(0, 0);
+    armBind(error);
+    armRet();
+    armBind(invalid);
+    armImmediate(0, -22);
+    armRet();
+}
+
+function armDescriptorRuntime(entry) {
+    armBind(entry);
+    const close = armLabel();
+    const sync = armLabel();
+    const truncate = armLabel();
+    const process = armLabel();
+    armCompareSmall(0, 7);
+    armBranch(0, close);
+    armCompareSmall(0, 8);
+    armBranch(0, sync);
+    armCompareSmall(0, 14);
+    armBranch(0, truncate);
+    armCompareSmall(0, 52);
+    armBranch(0, process);
+    armImmediate(0, -38); // ENOSYS for other file or system operations
+    armRet();
+
+    armBind(close);
+    armLoad(0, 1);
+    armSyscall(57);
+    armRet();
+    armBind(sync);
+    armLoad(0, 1);
+    armSyscall(82);
+    armWord(0xb100101f); // cmn x0, #4, EINTR
+    armBranch(0, sync);
+    armRet();
+    armBind(truncate);
+    armLoad(0, 1);
+    armLoad(1, 2);
+    armSyscall(46);
+    armRet();
+    armBind(process);
+    armSyscall(172);
+    armRet();
+}
+
 function armBuildRuntime(runtime: ArmRuntime) {
     const report = armLabel();
     const writeAll = armLabel();
@@ -373,6 +638,10 @@ function armBuildRuntime(runtime: ArmRuntime) {
     armReadRuntime(runtime.readEntry, inputError);
     armAppendRuntime(runtime.writeEntry, invalidByte, allocationError);
     armWriteAll(writeAll);
+    armRaiseRuntime(runtime.raiseEntry);
+    armUncaughtRuntime(runtime.uncaught, writeAll);
+    armValueRuntime(runtime.records);
+    armDescriptorRuntime(runtime.files);
 
     armBind(runtime.haltEntry);
     armImmediate(0, 1);
@@ -402,17 +671,18 @@ function armBuildRuntime(runtime: ArmRuntime) {
     armCall(writeAll);
     armBind(diagnosticError);
     armExit(2);
-    armRuntimeMessage(runtime.failEntry, report, copyBytes(980000, "program rejected its input (fail)\n"));
-    armRuntimeMessage(runtime.stackFull, report, copyBytes(980000, "call stack overflow\n"));
-    armRuntimeMessage(runtime.emptyStack, report, copyBytes(980000, "return with an empty call stack\n"));
-    armRuntimeMessage(runtime.addressError, report, copyBytes(980000, "memory address out of range\n"));
-    armRuntimeMessage(runtime.divisionError, report, copyBytes(980000, "division by zero or overflow\n"));
-    armRuntimeMessage(runtime.remainderError, report, copyBytes(980000, "remainder by zero or overflow\n"));
-    armRuntimeMessage(runtime.fallthrough, report, copyBytes(980000, "execution reached the end without halt\n"));
-    armRuntimeMessage(invalidByte, report, copyBytes(980000, "write expects a byte in 0..256\n"));
-    armRuntimeMessage(allocationError, report, copyBytes(980000, "cannot grow stdout buffer\n"));
-    armRuntimeMessage(inputError, report, copyBytes(980000, "cannot read stdin\n"));
-    armRuntimeMessage(outputError, report, copyBytes(980000, "cannot write stdout\n"));
+    armRuntimeMessage(runtime.failEntry, report, runtime, -1001, copyBytes(980000, "program rejected its input (fail)\n"));
+    armRuntimeMessage(runtime.stackFull, report, runtime, -1003, copyBytes(980000, "call stack overflow\n"));
+    armRuntimeMessage(runtime.emptyStack, report, runtime, -1002, copyBytes(980000, "return with an empty call stack\n"));
+    armRuntimeMessage(runtime.addressError, report, runtime, -1004, copyBytes(980000, "memory address out of range\n"));
+    armRuntimeMessage(runtime.divisionError, report, runtime, -1005, copyBytes(980000, "division by zero or overflow\n"));
+    armRuntimeMessage(runtime.remainderError, report, runtime, -1006, copyBytes(980000, "remainder by zero or overflow\n"));
+    armRuntimeMessage(runtime.fallthrough, report, runtime, -1007, copyBytes(980000, "execution reached the end without halt\n"));
+    armRuntimeMessage(invalidByte, report, runtime, -1008, copyBytes(980000, "write expects a byte in 0..256\n"));
+    armRuntimeMessage(allocationError, report, runtime, -1009, copyBytes(980000, "cannot grow stdout buffer\n"));
+    armRuntimeMessage(inputError, report, runtime, -1010, copyBytes(980000, "cannot read stdin\n"));
+    armRuntimeMessage(outputError, report, runtime, -1011, copyBytes(980000, "cannot write stdout\n"));
+    armRuntimeMessage(runtime.malformedHandler, report, runtime, -1015, copyBytes(980000, "invalid Core control flow across a try block\n"));
 }
 
 function armEmitElf() {
@@ -441,6 +711,8 @@ export function emitLinuxAArch64() {
         haltEntry: armLabel(), failEntry: armLabel(), readEntry: armLabel(), writeEntry: armLabel(), diagnosticEntry: armLabel(),
         stackFull: armLabel(), emptyStack: armLabel(), addressError: armLabel(),
         divisionError: armLabel(), remainderError: armLabel(), fallthrough: armLabel(),
+        raiseEntry: armLabel(), uncaught: armLabel(), malformedHandler: armLabel(),
+        records: armLabel(), files: armLabel(),
     };
     armBuildRuntime(runtime);
     let index = 0;

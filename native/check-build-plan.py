@@ -55,9 +55,8 @@ with tempfile.TemporaryDirectory(prefix="ailang-plan-данные-") as director
     )
     (source / "main.ail").write_text(
         'import { degrees } from "generated/reading.ail";\n'
-        'const tenths = degrees() * 10;\n'
-        'write(48 + tenths / 100); write(48 + tenths / 10 % 10); write(48 + tenths % 10);\n'
-        'write("\\n");\n'
+        'import { writeI64 } from "std/io";\n'
+        'writeI64(10000, degrees() * 10); write("\\n");\n'
     )
     target_dir = root / "results"
     common = ("--manifest-path", str(manifest), "--target-dir", str(target_dir))
