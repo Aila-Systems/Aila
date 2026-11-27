@@ -114,3 +114,26 @@ throw minimum;
         assert executed.stdout == bytes(range(256)) and not executed.stderr, executed
     rejected = invoke(cli, "core", "link", bytecode, image, "--target", "x86_64-pc-windows-msvc", status=2)
     assert b"TARGET002" in rejected.stderr and image.read_bytes() == elf
+
+    source.write_text("""\
+if (argument(1, 10000) <= 0 || argument(2, 15000) <= 0) { fail(); }
+inputFrom(10000);
+outputTo(15000);
+let byte = read();
+while (byte >= 0) { write(byte); byte = read(); }
+if (argument(3, 20000) >= 0) { fail(); }
+""")
+    invoke(compiler, source, "-o", image, "--target", target)
+    if runner:
+        source_file = root / "вход binary"
+        output_file = root / "выход binary"
+        source_file.write_bytes(bytes(range(256)) * 32)
+        completed = invoke(runner, image, source_file, output_file)
+        assert not completed.stdout and not completed.stderr
+        assert output_file.read_bytes() == source_file.read_bytes()
+        source_file.write_bytes(b"changed")
+        interrupted = invoke(runner, image, source_file, output_file, "reject", status=2)
+        assert not interrupted.stdout and output_file.read_bytes() != b"changed"
+        missing = invoke(runner, image, root / "missing", output_file, status=2)
+        assert missing.stderr == b"cannot open file\n", missing
+        assert output_file.read_bytes() == bytes(range(256)) * 32
