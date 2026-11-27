@@ -1,0 +1,299 @@
+import { ByteStorage } from "std/byte-storage";
+import { byteLength } from "std/bytes";
+import { I64List } from "std/collections";
+import { Decimal } from "std/decimal";
+import { String } from "std/string";
+import { UInt64 } from "std/uint64";
+import { DataSchema } from "./schema.ail";
+
+function powerOfTwo(exponent: i64) -> i64 {
+    let value = 1;
+    let bit = 0;
+    while (bit < exponent) {
+        value = value * 2;
+        bit = bit + 1;
+    }
+    return value;
+}
+
+// A slot holds the cell state, two scalar words and a span in the owned payload.
+// Known scalar cells have zero span length. The second word is used by u64.
+function slotSize() -> i64 { return 5; }
+
+export class DataRecord {
+    schemaName: Bytes;
+    revision: i64;
+    index: i64;
+    firstByte: i64;
+    endByte: i64;
+    cells: I64List;
+    data: ByteStorage;
+
+    init(view schema: DataSchema, maxPayloadBytes: i64) {
+        self.schemaName = schema.name();
+        self.revision = schema.version();
+        self.index = 0;
+        self.firstByte = -1;
+        self.endByte = -1;
+        const slots = schema.fieldCount() * slotSize();
+        const cells = new I64List(slots, slots);
+        let index = 0;
+        while (index < slots) {
+            (use cells).append(0);
+            index = index + 1;
+        }
+        self.cells = give cells;
+        self.data = new ByteStorage(maxPayloadBytes);
+    }
+
+    public method name(view self) -> Bytes { return self.schemaName; }
+    public method version(view self) -> i64 { return self.revision; }
+    public method fieldCount(view self) -> i64 { return self.cells.length() / slotSize(); }
+    public method rowId(view self) -> i64 { return self.index; }
+    public method byteStart(view self) -> i64 { return self.firstByte; }
+    public method byteEnd(view self) -> i64 { return self.endByte; }
+    public method payloadBytes(view self) -> i64 { return self.data.length(); }
+
+    public method locate(use self, rowId: i64, firstByte: i64, endByte: i64) {
+        if (rowId < 0 || firstByte < 0 || endByte < firstByte) { throw -34; }
+        self.index = rowId;
+        self.firstByte = firstByte;
+        self.endByte = endByte;
+    }
+
+    public method clear(use self) {
+        let slot = 0;
+        while (slot < self.cells.length()) {
+            (use self.cells).set(slot, 0);
+            slot = slot + 1;
+        }
+        (use self.data).truncate(0);
+        self.index = 0;
+        self.firstByte = -1;
+        self.endByte = -1;
+    }
+
+    public method requireSchema(view self, view schema: DataSchema) {
+        if (self.schemaName !== schema.name() || self.revision !== schema.version()
+            || self.fieldCount() !== schema.fieldCount()) { throw -22; }
+    }
+
+    method slot(view self, index: i64) -> i64 {
+        if (index < 0 || index >= self.fieldCount()) { throw -34; }
+        return index * slotSize();
+    }
+
+    public method status(view self, index: i64) -> Bytes {
+        const state = self.cells.at(self.slot(index));
+        if (state === 0) { return Bytes("absent"); }
+        if (state === 1) { return Bytes("known"); }
+        if (state === 2) { return Bytes("null"); }
+        if (state === 3) { return Bytes("pending"); }
+        return Bytes("invalid");
+    }
+
+    // Validate representability without changing the record or the destination.
+    // Returns the first offending field, or -1 when every field is writable.
+    public method firstUnwritable(view self, view schema: DataSchema) -> i64 {
+        self.requireSchema(view schema);
+        let index = 0;
+        while (index < self.fieldCount()) {
+            const state = self.cells.at(self.slot(index));
+            if (state >= 3 || (state === 0 && schema.required(index))
+                || (state === 2 && !schema.nullable(index))) {
+                return index;
+            }
+            index = index + 1;
+        }
+        return -1;
+    }
+
+    method prepare(use self, slot: i64, length: i64) {
+        const oldLength = self.cells.at(slot + 4);
+        if (length > self.data.remaining() + oldLength) { throw -28; }
+        if (oldLength === 0) { return; }
+        const oldStart = self.cells.at(slot + 3);
+        (use self.data).remove(oldStart, oldLength);
+        let other = 0;
+        while (other < self.cells.length()) {
+            if (self.cells.at(other + 4) > 0 && self.cells.at(other + 3) > oldStart) {
+                (use self.cells).set(other + 3, self.cells.at(other + 3) - oldLength);
+            }
+            other = other + slotSize();
+        }
+    }
+
+    method store(use self, slot: i64, state: i64, first: i64, second: i64, start: i64, length: i64) {
+        if (length === 0) { start = 0; }
+        (use self.cells).set(slot, state);
+        (use self.cells).set(slot + 1, first);
+        (use self.cells).set(slot + 2, second);
+        (use self.cells).set(slot + 3, start);
+        (use self.cells).set(slot + 4, length);
+    }
+
+    method scalar(use self, index: i64, state: i64, first: i64, second: i64) {
+        const slot = self.slot(index);
+        (use self).prepare(slot, 0);
+        (use self).store(slot, state, first, second, 0, 0);
+    }
+
+    public method setAbsent(use self, index: i64) {
+        (use self).scalar(index, 0, 0, 0);
+    }
+
+    public method setNull(use self, view schema: DataSchema, index: i64) {
+        self.requireSchema(view schema);
+        if (!schema.nullable(index)) { throw -22; }
+        (use self).scalar(index, 2, 0, 0);
+    }
+
+    public method setPending(use self, index: i64, view key: String) {
+        const slot = self.slot(index);
+        const size = key.byteLength();
+        if (size === 0) { throw -22; }
+        (use self).prepare(slot, size);
+        const offset = self.data.length();
+        (use self.data).appendText(view key);
+        (use self).store(slot, 3, 0, 0, offset, size);
+    }
+
+    public method setInvalid(use self, index: i64, code: i64, original: Bytes) {
+        if (code === 0) { throw -22; }
+        const slot = self.slot(index);
+        const size = byteLength(original);
+        (use self).prepare(slot, size);
+        const offset = self.data.length();
+        (use self.data).appendBytes(original);
+        (use self).store(slot, 4, code, 0, offset, size);
+    }
+
+    public method setInteger(use self, view schema: DataSchema, index: i64, value: i64) {
+        self.requireSchema(view schema);
+        const kind = schema.fieldKind(index);
+        const width = schema.fieldSize(index);
+        if (kind === Bytes("bool")) {
+            if (value < 0 || value > 1) { throw -34; }
+        } else if (kind === Bytes("unsigned")) {
+            if (value < 0 || (width < 63 && value >= powerOfTwo(width))) { throw -34; }
+            (use self).scalar(index, 1, value % (4294967295 + 1), value / (4294967295 + 1));
+            return;
+        } else if (kind === Bytes("signed")) {
+            if (width < 64) {
+                const edge = powerOfTwo(width - 1);
+                if (value < 0 - edge || value >= edge) { throw -34; }
+            }
+        } else if (kind !== Bytes("timestamp")) {
+            throw -22;
+        }
+        (use self).scalar(index, 1, value, 0);
+    }
+
+    public method setUnsigned(use self, view schema: DataSchema, index: i64, view value: UInt64) {
+        self.requireSchema(view schema);
+        if (schema.fieldKind(index) !== Bytes("unsigned")) { throw -22; }
+        if (schema.fieldSize(index) < 64) {
+            (use self).setInteger(view schema, index, value.toI64());
+        } else {
+            (use self).scalar(index, 1, value.low(), value.high());
+        }
+    }
+
+    public method setDecimal(use self, view schema: DataSchema, index: i64, view value: Decimal) {
+        self.requireSchema(view schema);
+        if (schema.fieldKind(index) !== Bytes("decimal")) { throw -22; }
+        if (schema.fieldSize(index) !== value.scale()) { throw -34; }
+        (use self).scalar(index, 1, value.coefficient(), 0);
+    }
+
+    public method setText(use self, view schema: DataSchema, index: i64, view value: String) {
+        self.requireSchema(view schema);
+        if (schema.fieldKind(index) !== Bytes("text")) { throw -22; }
+        const slot = self.slot(index);
+        const size = value.byteLength();
+        if (size > schema.fieldSize(index)) { throw -34; }
+        (use self).prepare(slot, size);
+        const offset = self.data.length();
+        (use self.data).appendText(view value);
+        (use self).store(slot, 1, 0, 0, offset, size);
+    }
+
+    public method setBytes(use self, view schema: DataSchema, index: i64, value: Bytes) {
+        self.requireSchema(view schema);
+        if (schema.fieldKind(index) !== Bytes("bytes")) { throw -22; }
+        const slot = self.slot(index);
+        const size = byteLength(value);
+        if (size > schema.fieldSize(index)) { throw -34; }
+        (use self).prepare(slot, size);
+        const offset = self.data.length();
+        (use self.data).appendBytes(value);
+        (use self).store(slot, 1, 0, 0, offset, size);
+    }
+
+    method requireKnown(view self, view schema: DataSchema, index: i64) -> i64 {
+        self.requireSchema(view schema);
+        const slot = self.slot(index);
+        if (self.cells.at(slot) !== 1) { throw -2; }
+        return slot;
+    }
+
+    public method integer(view self, view schema: DataSchema, index: i64) -> i64 {
+        const slot = self.requireKnown(view schema, index);
+        const kind = schema.fieldKind(index);
+        if (kind === Bytes("unsigned")) {
+            const upper = self.cells.at(slot + 2);
+            if (upper >= 2147483648) { throw -34; }
+            return upper * (4294967295 + 1) + self.cells.at(slot + 1);
+        }
+        if (kind !== Bytes("bool") && kind !== Bytes("signed") && kind !== Bytes("timestamp")) { throw -22; }
+        return self.cells.at(slot + 1);
+    }
+
+    public method unsigned(view self, view schema: DataSchema, index: i64) -> UInt64 {
+        const slot = self.requireKnown(view schema, index);
+        if (schema.fieldKind(index) !== Bytes("unsigned")) { throw -22; }
+        return new UInt64(self.cells.at(slot + 2), self.cells.at(slot + 1));
+    }
+
+    public method decimal(view self, view schema: DataSchema, index: i64) -> Decimal {
+        const slot = self.requireKnown(view schema, index);
+        if (schema.fieldKind(index) !== Bytes("decimal")) { throw -22; }
+        return new Decimal(self.cells.at(slot + 1), schema.fieldSize(index));
+    }
+
+    method copyPayload(view self, slot: i64) -> Buffer<Byte> {
+        return self.data.copy(self.cells.at(slot + 3), self.cells.at(slot + 4));
+    }
+
+    public method text(view self, view schema: DataSchema, index: i64) -> String {
+        const slot = self.requireKnown(view schema, index);
+        if (schema.fieldKind(index) !== Bytes("text")) { throw -22; }
+        const owned = self.copyPayload(slot);
+        return new String(give owned);
+    }
+
+    public method bytes(view self, view schema: DataSchema, index: i64) -> Buffer<Byte> {
+        const slot = self.requireKnown(view schema, index);
+        if (schema.fieldKind(index) !== Bytes("bytes")) { throw -22; }
+        return self.copyPayload(slot);
+    }
+
+    public method pendingKey(view self, index: i64) -> String {
+        const slot = self.slot(index);
+        if (self.cells.at(slot) !== 3) { throw -2; }
+        const owned = self.copyPayload(slot);
+        return new String(give owned);
+    }
+
+    public method invalidCode(view self, index: i64) -> i64 {
+        const slot = self.slot(index);
+        if (self.cells.at(slot) !== 4) { throw -2; }
+        return self.cells.at(slot + 1);
+    }
+
+    public method invalidBytes(view self, index: i64) -> Buffer<Byte> {
+        const slot = self.slot(index);
+        if (self.cells.at(slot) !== 4) { throw -2; }
+        return self.copyPayload(slot);
+    }
+}
