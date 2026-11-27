@@ -16,7 +16,7 @@ fixture='библиотека с пробелом.dll'
 
 "${MINGW_CC:-x86_64-w64-mingw32-gcc}" -std=c11 -O2 -Wall -Wextra -Werror \
     -shared -DFFI_STATIC_BUILD -I"$sysroot/include" stdlib/native/ffi.c stdlib/native/process-win64.c \
-    "$sysroot/lib/libffi.a" -o "$bridge"
+    stdlib/native/fs-win64.c "$sysroot/lib/libffi.a" -o "$bridge"
 "${MINGW_CXX:-x86_64-w64-mingw32-g++}" -std=c++17 -O2 -Wall -Wextra -Werror \
     -shared -static-libgcc -static-libstdc++ tests/native/ffi_fixture.cpp -o "$work/$fixture"
 if [ -f "$sysroot/bin/libwinpthread-1.dll" ]; then

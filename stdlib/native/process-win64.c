@@ -10,16 +10,16 @@ enum {
     CORE_CELLS = 1048572,
     PACKED_BYTES = 9 * 4096,
     COMMAND_CHARS = 32767,
-    MAX_CHILDREN = 256,
 };
 
 struct child {
     DWORD pid;
     HANDLE process;
     HANDLE job;
+    struct child *next;
 };
 
-static struct child children[MAX_CHILDREN];
+static struct child *children;
 static char packed[PACKED_BYTES];
 
 static int windows_error(DWORD status)
@@ -245,9 +245,9 @@ done:
 
 static struct child *find_child(int64_t pid)
 {
-    for (size_t index = 0; index < MAX_CHILDREN; index++) {
-        if (children[index].pid == pid)
-            return &children[index];
+    for (struct child *child = children; child != NULL; child = child->next) {
+        if (child->pid == pid)
+            return child;
     }
     return NULL;
 }
@@ -267,7 +267,11 @@ static int64_t wait_child(struct child *child, bool poll)
     CloseHandle(child->process);
     if (child->job != NULL)
         CloseHandle(child->job);
-    *child = (struct child){0};
+    struct child **link = &children;
+    while (*link != child)
+        link = &(*link)->next;
+    *link = child->next;
+    free(child);
     return status;
 }
 
@@ -275,12 +279,14 @@ static int64_t launch(int64_t operation, const int64_t *args, const int64_t *cor
 {
     if (args[1] < 1 || args[1] > 127 || !core_span(args[0], args[1]) || args[2] < -1)
         return -22;
-    struct child *slot = find_child(0);
+    struct child *slot = malloc(sizeof(*slot));
     if (slot == NULL)
-        return -11;
-    wchar_t *paths = malloc(2 * COMMAND_CHARS * sizeof(*paths));
-    if (paths == NULL)
         return -12;
+    wchar_t *paths = malloc(2 * COMMAND_CHARS * sizeof(*paths));
+    if (paths == NULL) {
+        free(slot);
+        return -12;
+    }
     wchar_t *line = paths + COMMAND_CHARS;
     const int requested_output = operation == 46 ? 1 : 2;
     int status = command_line(core + args[0], args[1], paths, line);
@@ -317,9 +323,11 @@ static int64_t launch(int64_t operation, const int64_t *args, const int64_t *cor
             CloseHandle(process.hProcess);
         if (job != NULL)
             CloseHandle(job);
+        free(slot);
         return status;
     }
-    *slot = (struct child){process.dwProcessId, process.hProcess, job};
+    *slot = (struct child){process.dwProcessId, process.hProcess, job, children};
+    children = slot;
     if (operation == 47) {
         const int64_t result = wait_child(slot, false);
         if (result < 0)

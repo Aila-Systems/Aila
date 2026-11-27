@@ -13,6 +13,7 @@
 #include <windows.h>
 #define AILANG_FFI_EXPORT __declspec(dllexport)
 int64_t ailang_windows_process(int64_t operation, const int64_t *args, int64_t *core);
+int64_t ailang_windows_fs(int64_t operation, const int64_t *args, int64_t *core);
 #else
 #include <dlfcn.h>
 #include <link.h>
@@ -614,7 +615,11 @@ int64_t ailang_ffi_dispatch(int64_t operation, int64_t first, int64_t second, in
     case 14: return invoke_bytes((const struct bytes_request *)(uintptr_t)second,
                                  (const char *)(uintptr_t)first);
 #ifdef _WIN32
-    case 15: return ailang_windows_process(first, (const int64_t *)(uintptr_t)second, core);
+    case 15: {
+        const int64_t *args = (const int64_t *)(uintptr_t)second;
+        const int64_t result = ailang_windows_process(first, args, core);
+        return result == -38 ? ailang_windows_fs(first, args, core) : result;
+    }
 #endif
     default: return -ENOSYS;
     }
