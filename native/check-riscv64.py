@@ -94,6 +94,41 @@ writeError("ok\\n");
             failed = invoke(runner, image, stdin=b"\0", status=2)
             assert not failed.stdout and failed.stderr == reason.encode() + b"\n", failed
 
+    source.write_text("""\
+record Cell { value: i64 }
+function inner() { throw -65537; }
+function outer(value) {
+    try { inner(); } catch (reason) {
+        if (reason !== -65537) { fail(); }
+        return value;
+    }
+    return 0;
+}
+if (outer(42) !== 42) { fail(); }
+const zero = read();
+try {
+    write(12 / zero);
+    fail();
+} catch (reason) {
+    if (reason !== -1005) { fail(); }
+}
+const initial = Cell { value: 42 };
+let index = 0;
+while (index < 1024) {
+    const other = Cell { value: index };
+    if ((initial === other) !== (index === 42)) { fail(); }
+    index = index + 1;
+}
+if (initial.value !== 42 || linuxIo(7, -1, 0, 0) !== -9
+    || linuxIo(8, -1, 0, 0) !== -9 || linuxIo(52, 0, 0, 0) <= 0
+    || linuxIo(1, 0, 0, 0) !== -38) { fail(); }
+throw 2147483648 * 65536 * 65536;
+""")
+    invoke(compiler, source, "-o", image, "--target", target)
+    if runner:
+        failed = invoke(runner, image, stdin=b"\0", status=2)
+        assert not failed.stdout and failed.stderr == b"uncaught exception: -9223372036854775808\n", failed
+
     bytecode = root / "echo.alc"
     invoke(cli, "core", "compile", cli.parent.parent / "examples/core/echo.ail", bytecode)
     invoke(cli, "core", "link", bytecode, image, "--target", target)

@@ -16,4 +16,4 @@ native/ailang check -p telemetry-normalizer --target x86_64-pc-windows-msvc
 AILANG_AARCH64_RUNNER=/path/to/qemu-aarch64 sh examples/telemetry-normalizer/check.sh --verify-generator-inputs
 ```
 
-`--verify-generator-inputs` требует доступной трассировки чтений генератора. Без этого флага сценарий также работает в режиме локальной сборки. Без `AILANG_AARCH64_RUNNER` сценарий сообщает `BUILT` и `RUN BLOCKED` для AArch64. С `AILANG_WINDOWS_RUNNER=/path/to/wine64` сценарий дополнительно выпускает PE32+ и выполняет обе проверки AILTR на Windows-цели. При отсутствии этой настройки Windows проверяется в режиме анализа.
+`--verify-generator-inputs` требует доступной трассировки чтений генератора. Без этого флага сценарий также работает в режиме локальной сборки. Без `AILANG_AARCH64_RUNNER` сценарий сообщает `BUILT` и `RUN BLOCKED` для AArch64. С `AILANG_WINDOWS_RUNNER=/path/to/wine64` и `AILANG_RISCV64_RUNNER=/path/to/qemu-riscv64` сценарий дополнительно проверяет те же данные на Windows x86-64 и Linux RISC-V 64. При отсутствии настройки для Windows она проверяется в режиме анализа.

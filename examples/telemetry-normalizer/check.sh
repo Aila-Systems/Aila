@@ -12,8 +12,10 @@ manifest=$package/ailang.toml
 host=x86_64-unknown-linux-gnu
 arm=aarch64-unknown-linux-gnu
 windows=x86_64-pc-windows-msvc
+riscv=riscv64-unknown-linux-gnu
 runner=${AILANG_AARCH64_RUNNER:-}
 windows_runner=${AILANG_WINDOWS_RUNNER:-}
+riscv_runner=${AILANG_RISCV64_RUNNER:-}
 
 native/ailang compile "$package/fixture.ail" "$work/fixture"
 native/ailang compile "$package/fixture.ail" "$work/fixture-arm" --target "$arm"
@@ -26,6 +28,11 @@ if [ -n "$windows_runner" ]; then
     native/ailang compile "$package/fixture.ail" "$work/fixture-win.exe" --target "$windows"
     "$windows_runner" "$work/fixture-win.exe" > "$work/windows.ailtr"
     cmp "$work/old.ailtr" "$work/windows.ailtr"
+fi
+if [ -n "$riscv_runner" ]; then
+    native/ailang compile "$package/fixture.ail" "$work/fixture-riscv" --target "$riscv"
+    "$riscv_runner" "$work/fixture-riscv" > "$work/riscv.ailtr"
+    cmp "$work/old.ailtr" "$work/riscv.ailtr"
 fi
 head -c -1 "$work/old.ailtr" > "$work/truncated.ailtr"
 printf '230 1\n' > "$work/expected"
@@ -72,6 +79,11 @@ for profile in debug release; do
         native/ailang build ${flag:+"$flag"} --manifest-path "$manifest" --target-dir "$work/build" --target "$windows" "$@"
         check_replay windows/x86_64 "$windows_runner" "$work/build/$windows/$image.exe"
         printf '%s %s BUILT RUN PASS (%s)\n' "$windows" "$profile" "$windows_runner"
+    fi
+    if [ -n "$riscv_runner" ]; then
+        native/ailang build ${flag:+"$flag"} --manifest-path "$manifest" --target-dir "$work/build" --target "$riscv" "$@"
+        check_replay linux/riscv64 "$riscv_runner" "$work/build/$riscv/$image"
+        printf '%s %s BUILT RUN PASS (%s)\n' "$riscv" "$profile" "$riscv_runner"
     fi
 done
 
