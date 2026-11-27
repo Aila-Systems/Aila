@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-seed=${AILANGC:-target/native/ailangc}
+seed=$(realpath "${AILANGC:-target/native/ailangc}")
 sh bootstrap/verify-native.sh "$seed"
 sh native/check-core.sh "$seed"
 sh native/check-capacity.sh "$seed"

@@ -76,7 +76,8 @@ def verify(rows, emitted, generated):
     assert EMISSION & phases == (EMISSION if emitted else set()), phases
     assert GENERATION & phases == (GENERATION if generated else set()), phases
     outcomes = [row["result"] for row in rows if row["phase"] == "artifact-cache"]
-    assert outcomes == ["miss" if generated else "hit", "miss" if emitted else "hit"], rows
+    generator = "miss" if generated else "hit"
+    assert outcomes == [generator, generator, "miss" if emitted else "hit"], rows
 
 
 def measure(root, package, repeats, evidence):
