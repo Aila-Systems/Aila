@@ -22,6 +22,20 @@ AILANG
 "$compiler" "$work/main.ail" -o "$work/imported"
 "$work/imported"
 
+cat > "$work/literals.ail" <<'AILANG'
+function label() -> Bytes {
+    return Bytes("immutable literal reused across a bounded streaming workload");
+}
+const first = label();
+let index = 0;
+while (index < 300000) {
+    if (label() !== first) { fail(); }
+    index = index + 1;
+}
+AILANG
+"$compiler" "$work/literals.ail" -o "$work/literals"
+(ulimit -v 262144; "$work/literals")
+
 reject() {
     diagnostic=$1
     cat > "$work/wrong.ail" <<'AILANG'
