@@ -41,7 +41,12 @@ manifest=$work/package/ailang.toml
 cli=$project/native/ailang
 "$cli" build --manifest-path "$manifest" --target-dir "$work/default-build"
 "$cli" build --target "$native_target" --manifest-path "$manifest" --target-dir "$work/native-build"
-cmp "$work/default-build/debug/target-demo" "$work/native-build/debug/target-demo"
+explicit=$work/native-build/$native_target/debug/target-demo
+cmp "$work/default-build/debug/target-demo" "$explicit"
+inode=$(stat -c %i "$explicit")
+"$cli" build --target native --manifest-path "$manifest" --target-dir "$work/native-build"
+[ "$(stat -c %i "$explicit")" = "$inode" ]
+[ ! -e "$work/native-build/native" ]
 "$cli" check --workspace --manifest-path "$work/ailang.toml" --target "$native_target"
 "$cli" test --target "$native_target" --manifest-path "$manifest"
 "$cli" run --target "$native_target" --manifest-path "$manifest" > "$work/run"
@@ -70,7 +75,9 @@ cmp "$work/default" "$work/selected"
 check_failure TARGET004 "$cli" test --manifest-path "$manifest" --target "$foreign"
 check_failure TARGET005 "$cli" check --manifest-path "$manifest" --target "$foreign"
 check_failure TARGET003 "$AILANGC" --require-target sdk --target "$foreign"
-"$AILANGC" --require-target sdk --target "$native_target"
+"$AILANGC" --require-target sdk --target "$native_target" > "$work/probe"
+printf '%s\0' "$native_target" > "$work/target-name"
+cmp "$work/probe" "$work/target-name"
 mkdir "$work/bare"
 cp "$AILANGC" "$work/bare/ailangc"
 check_failure TARGET003 "$work/bare/ailangc" --require-target sdk --target "$native_target"
