@@ -1,5 +1,25 @@
 #!/bin/sh
 set -eu
+if [ "${1:-}" = --macos ]; then
+    shift
+    native=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+    . "$native/macos-toolchain.sh"
+    case "$#:${3:-}" in
+        3:c) standard=c11 ;;
+        3:cpp) standard=c++17 ;;
+        2:)
+            sysroot=${AILANG_DARWIN_LIBFFI:?set AILANG_DARWIN_LIBFFI to the arm64 libffi installation}
+            macos_compile c -std=c11 -O2 -g0 -Wall -Wextra -Werror -dynamiclib -fvisibility=hidden \
+                -Wl,-S,-install_name,@rpath/libailang-ffi.dylib \
+                "-I$sysroot/include" "$1" "$sysroot/lib/libffi.a" -o "$2"
+            exit
+            ;;
+        *) exit 2 ;;
+    esac
+    macos_compile "$3" "-std=$standard" -O2 -g0 -Wall -Wextra -Werror -dynamiclib \
+        "-Wl,-S,-install_name,@rpath/${2##*/}" "$1" -o "$2"
+    exit
+fi
 if [ "${1:-}" = --windows ]; then
     shift
     # Use the same preferred base in each staging directory. PE relocation

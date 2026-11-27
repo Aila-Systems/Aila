@@ -80,3 +80,24 @@ manifest="$project/compiler/ailang.toml"
 cmp "$work/stages/stage2" "$work/stages/stage3"
 shasum -a 256 "$work/stages/stage2" "$work/stages/stage3"
 printf '%s\n' 'Native macOS arm64 SDK passed compile, build, run, test, formatting and self-hosting.'
+
+if [ -n "${AILANG_DARWIN_LIBFFI:-}" ]; then
+    mkdir "$work/ffi"
+    native="$sdk/stdlib/native"
+    sh "$native/build-ffi.sh" --macos "$native/ffi.c" "$work/ffi/libailang-ffi.dylib"
+    sh "$native/build-ffi.sh" --macos "$project/tests/native/ffi_fixture.cpp" "$work/ffi/libfixture.dylib" cpp
+    for profile in debug release; do
+        set --
+        if [ "$profile" = release ]; then set -- --release; fi
+        "$sdk/ailangc" --ffi "$project/tests/native/ffi.ail" -o "$work/ffi/program" "$@"
+        "$work/ffi/program" "$work/ffi/libfixture.dylib" > "$work/ffi/output"
+        python3 - "$work/ffi/output" <<'PY'
+import sys
+from pathlib import Path
+
+expected = bytes(65 + i % 26 for i in range(22000)) + b"C++ finalizer\n"
+assert Path(sys.argv[1]).read_bytes() == expected
+PY
+    done
+    printf '%s\n' 'Native macOS arm64 C and C++ FFI passed in debug and release.'
+fi

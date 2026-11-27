@@ -21,7 +21,10 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
-#include <mach-o/dyld.h>
+#include "darwin-path.h"
+#endif
+#if defined(AILANG_DARWIN_FFI)
+#include <dlfcn.h>
 #endif
 
 // The first two arguments describe the Linux-shaped argument table and the
@@ -211,17 +214,8 @@ static int64_t executable_path(char *output, size_t capacity)
     if (capacity == 0)
         return -22;
 #if defined(__APPLE__)
-    char path[4096];
-    uint32_t length = sizeof(path);
-    if (_NSGetExecutablePath(path, &length) != 0)
-        return -36;
-    char *resolved = realpath(path, NULL);
-    if (resolved == NULL)
-        return linux_error();
-    const size_t size = strlen(resolved);
-    if (size < capacity)
-        memcpy(output, resolved, size + 1);
-    free(resolved);
+    const int size = ailang_darwin_executable(output, capacity);
+    return size < 0 ? linux_error() : size + 1;
 #else
     if (capacity < 2)
         return -36;
@@ -231,9 +225,36 @@ static int64_t executable_path(char *output, size_t capacity)
     const size_t size = (size_t)read_size;
     if (size < capacity)
         output[size] = '\0';
-#endif
     return size < capacity ? (int64_t)size + 1 : -36;
+#endif
 }
+
+#if defined(AILANG_DARWIN_FFI)
+static int64_t ffi_call(int64_t operation, int64_t first, int64_t second, int64_t *core)
+{
+    typedef int64_t (*dispatch)(int64_t, int64_t, int64_t, int64_t *);
+    static dispatch bridge;
+    if (bridge == NULL) {
+        static const char library[] = "libailang-ffi.dylib";
+        char path[4096];
+        if (executable_path(path, sizeof(path)) < 0)
+            return -2;
+        char *leaf = strrchr(path, '/');
+        if (leaf == NULL || (size_t)(leaf + 1 - path) + sizeof(library) > sizeof(path))
+            return -36;
+        memcpy(leaf + 1, library, sizeof(library));
+        void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (handle == NULL)
+            return -2;
+        bridge = (dispatch)dlsym(handle, "ailang_ffi_dispatch");
+        if (bridge == NULL) {
+            dlclose(handle);
+            return -2;
+        }
+    }
+    return bridge(operation, first, second, core);
+}
+#endif
 
 // Entry for the AILang machine-code bridge. Only operations used by the
 // shared runtime are translated, with errors in its Linux-compatible form.
@@ -332,6 +353,10 @@ int64_t ailang_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
                                directory_fd(c), (const char *)(intptr_t)d));
     case 1001: // Portable executable location on the Darwin backend.
         return executable_path((char *)(intptr_t)a, (size_t)b);
+#if defined(AILANG_DARWIN_FFI)
+    case 1002:
+        return ffi_call(a, b, c, (int64_t *)(intptr_t)d);
+#endif
     default:
         return -38;
     }

@@ -1,4 +1,8 @@
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#else
 #define _GNU_SOURCE
+#endif
 
 #include <errno.h>
 #include <ffi.h>
@@ -16,8 +20,23 @@ int64_t ailang_windows_process(int64_t operation, const int64_t *args, int64_t *
 int64_t ailang_windows_fs(int64_t operation, const int64_t *args, int64_t *core);
 #else
 #include <dlfcn.h>
+#if defined(__APPLE__)
+#include <sys/stat.h>
+#include "darwin-path.h"
+#else
 #include <link.h>
+#endif
 #define AILANG_FFI_EXPORT __attribute__((visibility("default")))
+#endif
+
+#if defined(__APPLE__)
+#define AILANG_ENAMETOOLONG 36
+#define AILANG_ENOSYS 38
+#define AILANG_EOVERFLOW 75
+#else
+#define AILANG_ENAMETOOLONG ENAMETOOLONG
+#define AILANG_ENOSYS ENOSYS
+#define AILANG_EOVERFLOW EOVERFLOW
 #endif
 
 enum {
@@ -88,7 +107,7 @@ static int copy_string(const int64_t *core, int64_t start, char text[STRING_BYTE
         if (byte == 0)
             return 0;
     }
-    return -ENAMETOOLONG;
+    return -AILANG_ENAMETOOLONG;
 }
 
 static int64_t loader_error(const char *message, int error)
@@ -108,9 +127,26 @@ static const char *last_loader_error(void)
 #endif
 }
 
-static void *loader_open(const char *name)
+#if defined(__APPLE__)
+static const char *darwin_loader_path(const char *name, char path[STRING_BYTES])
+{
+    if (strncmp(name, "$ORIGIN/", 8) != 0)
+        return name;
+    if (ailang_darwin_executable(path, STRING_BYTES) < 0)
+        return NULL;
+    char *leaf = strrchr(path, '/');
+    const size_t size = strlen(name + 8) + 1;
+    if (leaf == NULL || (size_t)(leaf + 1 - path) + size > STRING_BYTES)
+        return NULL;
+    memcpy(leaf + 1, name + 8, size);
+    return path;
+}
+#endif
+
+static void *loader_open(const char *name, bool exact)
 {
 #ifdef _WIN32
+    (void)exact;
     wchar_t wide[STRING_BYTES];
     DWORD prefix = 0;
     bool origin = strncmp(name, "$ORIGIN/", 8) == 0;
@@ -132,7 +168,14 @@ static void *loader_open(const char *name)
     if (origin)
         return LoadLibraryExW(wide, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     return LoadLibraryW(wide);
+#elif defined(__APPLE__)
+    char path[STRING_BYTES];
+    name = darwin_loader_path(name, path);
+    if (name == NULL)
+        return NULL;
+    return dlopen(name, RTLD_NOW | RTLD_LOCAL | (exact ? RTLD_FIRST : 0));
 #else
+    (void)exact;
     return dlopen(name, RTLD_NOW | RTLD_LOCAL);
 #endif
 }
@@ -159,14 +202,25 @@ static bool loader_close(void *handle)
 #endif
 }
 
-static bool loader_owns_symbol(void *handle, void *address)
+static bool loader_owns_symbol(void *handle, void *address, const char *name)
 {
 #ifdef _WIN32
+    (void)name;
     HMODULE definition = NULL;
     return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)address, &definition)
         && definition == handle;
+#elif defined(__APPLE__)
+    (void)handle;
+    char path[STRING_BYTES];
+    name = darwin_loader_path(name, path);
+    Dl_info info;
+    struct stat library, definition;
+    return name != NULL && dladdr(address, &info) != 0 && info.dli_fname != NULL
+        && stat(name, &library) == 0 && stat(info.dli_fname, &definition) == 0
+        && library.st_dev == definition.st_dev && library.st_ino == definition.st_ino;
 #else
+    (void)name;
     struct link_map *library = NULL;
     void *definition = NULL;
     Dl_info info;
@@ -213,8 +267,8 @@ static int64_t open_library(const int64_t *core, int64_t start)
         if (libraries[index].id != 0)
             continue;
         if (next_id == INT64_MAX)
-            return -EOVERFLOW;
-        void *handle = loader_open(name);
+            return -AILANG_EOVERFLOW;
+        void *handle = loader_open(name, false);
         if (handle == NULL)
             return loader_error(last_loader_error(), ENOENT);
         libraries[index] = (struct library){next_id++, handle};
@@ -249,7 +303,7 @@ static int64_t lookup_symbol(const int64_t *core, int64_t id, int64_t start)
     if (available == NULL)
         return -ENOSPC;
     if (next_id == INT64_MAX)
-        return -EOVERFLOW;
+        return -AILANG_EOVERFLOW;
     *available = (struct symbol){next_id++, id, address};
     return available->id;
 }
@@ -508,7 +562,7 @@ static int load_bytes_adapter(const char *path, bytes_transform *transform)
     struct bytes_adapter *item = malloc(sizeof(*item));
     if (item == NULL)
         return -ENOMEM;
-    void *handle = loader_open(path);
+    void *handle = loader_open(path, true);
     if (handle == NULL) {
         int failure = (int)loader_error(last_loader_error(), ENOENT);
         free(item);
@@ -516,7 +570,7 @@ static int load_bytes_adapter(const char *path, bytes_transform *transform)
     }
     const char *failure;
     void *address = loader_symbol(handle, "ailang_bytes_v1", &failure);
-    if (failure != NULL || address == NULL || !loader_owns_symbol(handle, address)) {
+    if (failure != NULL || address == NULL || !loader_owns_symbol(handle, address, path)) {
         loader_close(handle);
         free(item);
         return (int)loader_error("the adapter must export ailang_bytes_v1", ENOENT);
@@ -569,7 +623,7 @@ static int64_t invoke_bytes(const struct bytes_request *request, const char *tab
         goto done;
     result = transform(input, (size_t)input_size, output, (size_t)output_capacity);
     if (result > output_capacity)
-        result = -EOVERFLOW;
+        result = -AILANG_EOVERFLOW;
     for (int64_t index = 0; index < result; index++) {
         const int64_t pair = output_start + index * 2;
         arena[pair] = 0;
@@ -621,6 +675,6 @@ int64_t ailang_ffi_dispatch(int64_t operation, int64_t first, int64_t second, in
         return result == -38 ? ailang_windows_fs(first, args, core) : result;
     }
 #endif
-    default: return -ENOSYS;
+    default: return -AILANG_ENOSYS;
     }
 }
