@@ -35,6 +35,7 @@ sh native/check-packages.sh "$seed"
 sh native/check-versions.sh "$seed"
 sh native/check-build.sh "$seed"
 sh native/check-targets.sh "$seed"
+AILANGC="$seed" python3 native/check-build-plan.py
 AILANGC="$seed" python3 native/measure-build-timings.py --package csv-json --repeats 1
 sh native/check-test-runner.sh "$seed"
 sh native/check-workspace.sh "$seed"
