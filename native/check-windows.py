@@ -72,6 +72,30 @@ writeError("PE marker\\n");
         failure = invoke(runner, image, status=2)
         assert not failure.stdout and failure.stderr == b"program rejected its input (fail)\n", failure
 
+    program.write_text("""\
+record Value { number: i64 }
+function interrupted() { throw -65537; }
+function recover(value) {
+    try { interrupted(); } catch (reason) {
+        if (reason !== -65537) { fail(); }
+        return value;
+    }
+    return 0;
+}
+let count = 0;
+while (count < 1024) {
+    const sample = Value { number: count };
+    if (recover(sample.number) !== count) { fail(); }
+    count = count + 1;
+}
+const minimum = 2147483648 * 65536 * 65536;
+throw minimum;
+""")
+    invoke(compiler, program, "-o", image, "--target", target)
+    if runner:
+        failure = invoke(runner, image, status=2)
+        assert not failure.stdout and failure.stderr == b"uncaught exception: -9223372036854775808\n", failure
+
     (root / "src").mkdir()
     (root / "tests").mkdir()
     manifest = root / "ailang.toml"
