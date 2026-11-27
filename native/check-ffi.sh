@@ -66,6 +66,27 @@ printf 'incomplete' > "$test_bridge"
 native/ailang build --manifest-path "$manifest" 2> "$work/rebuilt"
 grep -Fxq 'rebuild: libailang-ffi.so' "$work/rebuilt"
 [ "$(readlink "$artifact")" != "$bundle" ]
+
+cat > "$work/bridge-cc" <<'SH'
+#!/bin/sh
+exec "$AILANG_TEST_CC" -include "$AILANG_TEST_HEADER" "$@"
+SH
+chmod +x "$work/bridge-cc"
+build_with_header() {
+    AILANG_TEST_CC="${CC:-cc}" AILANG_TEST_HEADER="$work/bridge-header.h" CC="$work/bridge-cc" \
+        native/ailang build --manifest-path "$manifest"
+}
+printf '%s\n' '__attribute__((used)) static const char cache_marker[] = "bridge-input-A";' > "$work/bridge-header.h"
+build_with_header
+bundle_a=$(readlink "$artifact")
+grep -aFq 'bridge-input-A' "$(dirname "$(realpath "$artifact")")/libailang-ffi.so"
+build_with_header
+[ "$(readlink "$artifact")" = "$bundle_a" ]
+printf '%s\n' '__attribute__((used)) static const char cache_marker[] = "bridge-input-B";' > "$work/bridge-header.h"
+build_with_header
+[ "$(readlink "$artifact")" != "$bundle_a" ]
+grep -aFq 'bridge-input-B' "$(dirname "$(realpath "$artifact")")/libailang-ffi.so"
+
 sed -i 's|bridge = "toolchain"|bridge = "native/bridge.so"|' "$manifest"
 CC=false native/ailang run --manifest-path "$manifest" -- '$ORIGIN/libfixture.so' > "$work/actual"
 cmp "$work/expected" "$work/actual"
