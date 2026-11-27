@@ -9,10 +9,14 @@ cd "$(dirname "$0")/.."
 compiler=$(realpath -e -- "${2:-target/native/ailangc}")
 installed=$(dirname -- "$compiler")
 architecture=$("$compiler" --require-target backend --target native | tr -d '\000')
-if [ "$architecture" != x86_64-unknown-linux-gnu ]; then
-    printf 'Native SDK packaging is unavailable for %s\n' "$architecture" >&2
-    exit 2
-fi
+case "$architecture" in
+    x86_64-unknown-linux-gnu) machine=3e00 ;;
+    aarch64-unknown-linux-gnu) machine=b700 ;;
+    *)
+        printf 'Native SDK packaging is unavailable for %s\n' "$architecture" >&2
+        exit 2
+        ;;
+esac
 
 destination=$(dirname -- "$archive")
 mkdir -p -- "$destination"
@@ -23,10 +27,14 @@ mkdir "$release"
 "$compiler" --package --manifest-path tools/cli/ailang.toml -o "$release/ailang"
 cp -p -- "$compiler" "$release/ailangc"
 cp -p -- "$installed/ailang-build" "$installed/ailang-fmt" "$release/"
-cp -a -- "$installed/stdlib" "$release/stdlib"
+cp -a -- "$(realpath -e -- "$installed/stdlib")" "$release/stdlib"
 
 for tool in ailang ailangc ailang-build ailang-fmt; do
     test -x "$release/$tool"
+    if [ "$(od -An -j18 -N2 -tx1 "$release/$tool" | tr -d ' \n')" != "$machine" ]; then
+        printf 'Architecture of %s does not match %s.\n' "$tool" "$architecture" >&2
+        exit 2
+    fi
     readelf -lW "$release/$tool" > "$work/headers"
     readelf -dW "$release/$tool" > "$work/dynamic"
     if grep -q INTERP "$work/headers" || grep -q NEEDED "$work/dynamic"; then

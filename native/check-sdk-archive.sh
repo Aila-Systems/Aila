@@ -11,6 +11,11 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/sdk" "$work/внешнее приложение/src" "$work/внешнее приложение/tests" "$work/proc"
 tar -xzf "$archive" -C "$work/sdk"
 (cd "$work/sdk" && sha256sum --check SHA256SUMS)
+target=$(awk -F '\t' '$1 == "target" { print $2 }' "$work/sdk/build-info.tsv")
+case "$target" in
+    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+    *) printf 'Unsupported archive target %s\n' "$target" >&2; exit 2 ;;
+esac
 app="$work/внешнее приложение"
 
 cat > "$app/ailang.toml" <<'CONFIG'
@@ -33,7 +38,7 @@ isolated() {
 }
 
 isolated /sdk/ailang targets > "$work/targets"
-grep -Eq '^x86_64-unknown-linux-gnu.*available$' "$work/targets"
+awk -F '\t' -v target="$target" '$1 == target && $12 == "available" && $13 == "available" { found = 1 } END { exit !found }' "$work/targets"
 isolated /sdk/ailang compile '/внешнее приложение/src/main.ail' direct
 isolated './direct' 'one ok' > "$work/direct.out"
 isolated /sdk/ailang build --release
