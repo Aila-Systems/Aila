@@ -1,6 +1,6 @@
 import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
 import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
-import { emitPeHeaders, finishPeCode, peAddressSlot, peCodeRva, peSectionRound } from "./pe.ail";
+import { emitPeHeaders, finishPeCode, peAddressSlot, peArgvImport, peCodeRva, peSectionRound } from "./pe.ail";
 import { elfHeader, putLittleEndian, segment, zeros } from "./elf.ail";
 import { timingFinish, timingStart } from "std/build-timing";
 
@@ -3236,6 +3236,11 @@ function winArgCount() { return 1072; }
 function winArgDestination() { return 1080; }
 function winArgWide() { return 1088; }
 function winArgBuffer() { return 1096; }
+function winOwnsInput() { return 1104; }
+function winNewInput() { return 1112; }
+function winUtf8Path() { return 3 * page(); }
+function winWidePath() { return 4 * page(); } // 4096 UTF-16 code units, two pages
+function winPendingOutput() { return 6 * page(); }
 // CreateProcessW limits the command line to 32767 UTF-16 code units.
 function winArgCapacity() { return 3 * 32768; }
 
@@ -3253,9 +3258,13 @@ function winCallPrepared(index) {
     emitByte(0x5d);
 }
 
+function winStackImmediate(offset, value) {
+    emitBytes(0x2444c748, 4); emitByte(offset); emitBytes(value, 4);
+}
+
 function winApi(index) {
     winPrepareCall(48);
-    emitBytes(0x2444c748, 4); emitByte(32); emitBytes(0, 4); // null OVERLAPPED
+    winStackImmediate(32, 0); // null OVERLAPPED
     winCallPrepared(index);
 }
 
@@ -3307,7 +3316,7 @@ function winArguments(argumentError) {
     winApi(8); // GetCommandLineW
     emitBytes(0xc18948, 3); // mov rcx, rax
     contextAddress(2, winArgCount());
-    winApi(10); // CommandLineToArgvW, retained for the process lifetime
+    winApi(peArgvImport()); // CommandLineToArgvW, retained for the process lifetime
     emitBytes(0xc08548, 3);
     branch(0x84, argumentError);
     saveContext(0, winArgVector());
@@ -3337,9 +3346,9 @@ function winArguments(argumentError) {
     movImmediate(9, 0xffffffff); // NUL-terminated UTF-16
     winPrepareCall(64);
     emitBytes(0x24448948, 4); emitByte(32); // mov [rsp + 32], rax (UTF-8 output)
-    emitBytes(0x2444c748, 4); emitByte(40); emitBytes(winArgCapacity(), 4);
-    emitBytes(0x2444c748, 4); emitByte(48); emitBytes(0, 4);
-    emitBytes(0x2444c748, 4); emitByte(56); emitBytes(0, 4);
+    winStackImmediate(40, winArgCapacity());
+    winStackImmediate(48, 0);
+    winStackImmediate(56, 0);
     winCallPrepared(9); // WideCharToMultiByte
     emitBytes(0xc085, 2);
     branch(0x84, argumentError);
@@ -3363,6 +3372,78 @@ function winArguments(argumentError) {
     emitByte(0xc3);
     bind(missing);
     negativeResult(-1);
+    emitByte(0xc3);
+}
+
+function winCreateFile(access, creation, openError) {
+    movImmediate(2, access);
+    movImmediate(8, 7); // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    movImmediate(9, 0); // default security attributes, non-inheritable handle
+    winPrepareCall(64);
+    winStackImmediate(32, creation);
+    winStackImmediate(40, 128); // FILE_ATTRIBUTE_NORMAL
+    winStackImmediate(48, 0);
+    winCallPrepared(11); // CreateFileW
+    emitBytes(0xfff88348, 4); // cmp rax, INVALID_HANDLE_VALUE
+    branch(0x84, openError);
+}
+
+function winScriptFiles(invalidByte, badPath, encodingError, openError) {
+    const rawPath = label();
+    const widePath = label();
+    const installInput = label();
+    const done = label();
+    copyPathRuntime(rawPath, invalidByte, badPath);
+
+    bind(widePath);
+    contextAddress(7, winUtf8Path());
+    call(rawPath);
+    movImmediate(1, 65001); // CP_UTF8
+    movImmediate(2, 8); // MB_ERR_INVALID_CHARS
+    contextAddress(8, winUtf8Path());
+    movImmediate(9, 0xffffffff); // include the NUL
+    contextAddress(10, winWidePath());
+    winPrepareCall(48);
+    emitBytes(0x2454894c, 4); emitByte(32); // mov [rsp + 32], r10
+    winStackImmediate(40, page());
+    winCallPrepared(10); // MultiByteToWideChar
+    emitBytes(0xc085, 2);
+    branch(0x84, encodingError);
+    emitByte(0xc3);
+
+    bind(inputFileLabel());
+    call(widePath);
+    contextAddress(1, winWidePath());
+    winCreateFile(0x80000000, 3, openError); // GENERIC_READ, OPEN_EXISTING
+    saveContext(0, winNewInput());
+    loadContext(0, winOwnsInput());
+    emitBytes(0xc08548, 3);
+    branch(0x84, installInput);
+    loadContext(1, winInput());
+    winApi(12); // CloseHandle
+    bind(installInput);
+    loadContext(0, winNewInput());
+    saveContext(0, winInput());
+    storeU32(winOwnsInput(), 1);
+    emitBytes(0xc031, 2);
+    saveContext(0, traceInputOffset());
+    loadContext(7, 880); // record mapping holding trace state
+    emitBytes(0xff8548, 3);
+    branch(0x84, done);
+    let cell = 9;
+    while (cell <= 12) {
+        emitBytes(0x47c748, 3); emitByte(cell * 8); emitBytes(0, 4);
+        cell = cell + 1;
+    }
+    bind(done);
+    emitByte(0xc3);
+
+    bind(outputFileLabel());
+    call(widePath);
+    emitBytes(0xc189, 2); // mov ecx, eax (UTF-16 count including the NUL)
+    contextAddress(6, winWidePath());
+    contextAddress(7, winPendingOutput());
+    emitBytes(0xa566f3, 3); // rep movsw, publish the path after conversion succeeds
     emitByte(0xc3);
 }
 
@@ -3548,9 +3629,15 @@ function emitWindowsRuntime() {
     const inputError = label();
     const outputError = label();
     const diagnosticError = label();
+    const badPath = label();
+    const encodingError = label();
+    const openError = label();
+    const stdout = label();
+    const flush = label();
     winInitialize(allocationError);
     winReadByte(inputError);
     winArguments(argumentError);
+    winScriptFiles(invalidByte, badPath, encodingError, openError);
     winAppendByte(invalidByte, allocationError);
     winWriteAll(writeAll);
     winValueRuntime();
@@ -3563,7 +3650,15 @@ function emitWindowsRuntime() {
     jump(writeAll);
 
     bind(haltLabel());
+    contextAddress(1, winPendingOutput());
+    emitBytes(0x00398366, 4); // cmp word [rcx], 0
+    branch(0x84, stdout);
+    winCreateFile(0x40000000, 2, openError); // GENERIC_WRITE, CREATE_ALWAYS
+    emitBytes(0xc18948, 3); // mov rcx, rax (output handle)
+    jump(flush);
+    bind(stdout);
     loadContext(1, winOutput());
+    bind(flush);
     loadContext(2, winBuffer());
     loadContext(8, winLength());
     call(writeAll);
@@ -3602,11 +3697,14 @@ function emitWindowsRuntime() {
     runtimeMessage(argumentError, report, copyBytes(980000, "cannot read the Windows command line\n"), -1017);
     runtimeMessage(inputError, report, copyBytes(980000, "cannot read stdin\n"), -1010);
     runtimeMessage(outputError, report, copyBytes(980000, "cannot write stdout\n"), -1011);
+    runtimeMessage(badPath, report, copyBytes(980000, "empty file path or path too long\n"), -1012);
+    runtimeMessage(openError, report, copyBytes(980000, "cannot open file\n"), -1013);
     runtimeMessage(malformedTryLabel(), report, copyBytes(980000, "invalid Core control flow across a try block\n"), -1015);
+    runtimeMessage(encodingError, report, copyBytes(980000, "invalid UTF-8 in Windows file path\n"), -1018);
 }
 
 function validateWindowsInstruction(op, b, c) {
-    if ((op <= 21 && ((op !== 13 && op !== 19) || (!b && !c))) || (op >= 24 && op <= 27)
+    if ((op <= 23 && ((op !== 13 && op !== 19) || (!b && !c))) || (op >= 24 && op <= 27)
         || (op >= 32 && op <= 35) || op === 39) { return; }
     if (!memory[137]) { writeError("Windows x86-64 Core opcode "); printDecimal(op); writeError("\n"); }
     rejectBackendOperation(Bytes("TARGET006 instruction is unavailable in the Windows x86-64 backend"));

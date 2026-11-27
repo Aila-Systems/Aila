@@ -13,8 +13,8 @@ target = "x86_64-pc-windows-msvc"
 cli = Path(__file__).resolve().with_name("ailang")
 
 
-def invoke(*arguments, stdin=b"", status=0):
-    result = subprocess.run(arguments, input=stdin, capture_output=True, timeout=55)
+def invoke(*arguments, stdin=b"", status=0, cwd=None):
+    result = subprocess.run(arguments, input=stdin, capture_output=True, timeout=55, cwd=cwd)
     assert result.returncode == status, (arguments, result)
     return result
 
@@ -100,6 +100,42 @@ while (index < 4) {
     if runner:
         failure = invoke(runner, image, "nonempty argument", status=2)
         assert not failure.stdout and failure.stderr == b"memory address out of range\n", failure
+
+    program.write_text("""\
+if (argument(1, 1000) < 1 || argument(2, 5000) < 1 || argument(3, 9000) < 1) { fail(); }
+inputFrom(1000);
+if (read() !== 65) { fail(); }
+inputFrom(5000);
+outputTo(9000);
+memory[13000] = 255;
+memory[13001] = 0;
+try { outputTo(13000); fail(); } catch (reason) { if (reason !== -1018) { throw reason; } }
+let byte = read();
+while (byte >= 0) { write(byte); byte = read(); }
+if (argument(4, 17000) >= 0) { fail(); }
+""")
+    first = root / "первый файл"
+    second = root / "вход 🚀"
+    destination = root / "выход с пробелом"
+    first.write_bytes(b"AB")
+    payload = bytes(range(256)) * 129
+    for profile in ("debug", "release"):
+        flags = ("--release",) if profile == "release" else ()
+        invoke(compiler, program, "-o", image, "--target", target, *flags)
+        if runner:
+            configured = os.path.abspath(runner) if "/" in runner else runner
+            files = (first.name, second.name, destination.name)
+            second.write_bytes(payload)
+            completed = invoke(configured, image, *files, cwd=root)
+            assert not completed.stdout and not completed.stderr, completed
+            assert destination.read_bytes() == payload
+
+            second.write_bytes(b"new input")
+            failed = invoke(configured, image, *files, "abort", status=2, cwd=root)
+            assert not failed.stdout and failed.stderr == b"program rejected its input (fail)\n", failed
+            missing = invoke(configured, image, "несуществующий файл", *files[1:], status=2, cwd=root)
+            assert not missing.stdout and missing.stderr == b"cannot open file\n", missing
+            assert destination.read_bytes() == payload
 
     program.write_text("""\
 record Value { number: i64 }
