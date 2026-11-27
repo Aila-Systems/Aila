@@ -1,10 +1,11 @@
-import { addArgument, hostCheck, joinPath, runArguments, showText, startArguments,
+import { addArgument, buildIssue, hostCheck, joinPath, runArguments, showText, startArguments,
     textSize } from "./host.ail";
 import { copyArtifact, fingerprintFile, publishFingerprintEntry, reuseFingerprintWithFiles } from "./fingerprint.ail";
 import { startBuildTiming } from "./timing.ail";
 import { timingCache } from "std/build-timing";
 import { endPlanStep, planDependencies, planNumber, planOutputs, planStep, planString } from "./plan.ail";
-import { pathReadLink, pathRemove, pathSymbolicLink } from "std/fs";
+import { fileClose, fileSize, pathReadLink, pathRemove, pathSymbolicLink, regularFileOpen } from "std/fs";
+import { fileReaderByte, fileReaderInit } from "std/io";
 import { cStringLength, equalBytes, parseUnsignedDecimal } from "std/text";
 
 // Metadata fields point into the captured package report at 520000..839999.
@@ -43,10 +44,42 @@ export function readFfiMetadata(start, end) {
 
 export function hasFfi() { return memory[memory[387]] !== 0; }
 
+export function configureFfiTarget(windows) { memory[384] = windows; }
+function windowsFfi() { return memory[384]; }
+
+function lowerDllByte(byte) {
+    if (byte >= 65 && byte <= 90) { return byte + 32; }
+    return byte;
+}
+
+function dllPath(path) {
+    const length = textSize(path);
+    return length > 4 && memory[path + length - 4] === 46
+        && lowerDllByte(memory[path + length - 3]) === 100
+        && lowerDllByte(memory[path + length - 2]) === 108
+        && lowerDllByte(memory[path + length - 1]) === 108;
+}
+
+export function prebuiltWindowsFfi() {
+    if (memory[memory[388]] || !dllPath(memory[387])) { return false; }
+    let index = 0;
+    while (index < memory[389]) {
+        const path = memory[411 + index * 2];
+        if (adapterSource(path) || !dllPath(memory[410 + index * 2])) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function ffiBridgeName(output) {
+    if (windowsFfi()) { return copyBytes(output, "libailang-ffi.dll\0"); }
+    return copyBytes(output, "libailang-ffi.so\0");
+}
+
 function ffiFileCount() { return 1 + memory[389]; }
 
 function ffiFilePaths(bundle) {
-    copyBytes(856000, "libailang-ffi.so\0");
+    ffiBridgeName(856000);
     let i = 0;
     while (i < ffiFileCount()) {
         let name = 856000;
@@ -124,7 +157,7 @@ export function reportFfiBundlePlan(id, host, target, executable) {
         index = index + 1;
     }
     planOutputs();
-    copyBytes(kind, "libailang-ffi.so\0"); planString(kind);
+    ffiBridgeName(kind); planString(kind);
     index = 0;
     while (index < memory[389]) {
         write(","); planString(memory[410 + index * 2]);
@@ -159,7 +192,9 @@ function publishedBundle(profile, artifact) {
     const link = 930000;
     const length = pathReadLink(artifact, link, 4096);
     const prefix = copyBytes(856100, ".ailang-");
-    const suffix = copyBytes(856120, "/program");
+    let suffix = 0;
+    if (windowsFfi()) { suffix = copyBytes(856120, "/program.exe"); }
+    else { suffix = copyBytes(856120, "/program"); }
     if (length <= prefix + suffix || length >= 4096 || !equalBytes(link, 856100, prefix)
         || !equalBytes(link + length - suffix, 856120, suffix)) { return false; }
     let i = prefix;
@@ -173,6 +208,14 @@ function publishedBundle(profile, artifact) {
     return true;
 }
 
+export function windowsFfiImage(profile, artifact) {
+    if (!publishedBundle(profile, artifact)) {
+        writeError("cannot resolve the published Windows FFI bundle\n"); fail();
+    }
+    copyBytes(856200, "program.exe\0"); joinPath(934096, 856200, 938192);
+    return 938192;
+}
+
 export function reuseFfiBundle(profile, artifact) {
     const started = startBuildTiming();
     if (!publishedBundle(profile, artifact)) {
@@ -184,12 +227,60 @@ export function reuseFfiBundle(profile, artifact) {
     return reuseFingerprintWithFiles(artifact, 450, ffiFileCount());
 }
 
+function dllInteger(reader, width) {
+    let value = 0;
+    let place = 1;
+    while (width > 0) {
+        const byte = fileReaderByte(reader);
+        if (byte < 0 || byte > 255) { return -1; }
+        value = value + byte * place;
+        place = place * 256;
+        width = width - 1;
+    }
+    return value;
+}
+
+function skipDllBytes(reader, count) {
+    while (count > 0) {
+        if (dllInteger(reader, 1) < 0) { return false; }
+        count = count - 1;
+    }
+    return true;
+}
+
+function windowsDllHeader(reader, size) {
+    if (dllInteger(reader, 2) !== 0x5a4d || !skipDllBytes(reader, 58)) { return false; } // MZ
+    const header = dllInteger(reader, 4);
+    if (header < 64 || header > size - 26 || !skipDllBytes(reader, header - 64)) { return false; }
+    if (dllInteger(reader, 4) !== 0x4550 || dllInteger(reader, 2) !== 0x8664) { return false; }
+    if (!skipDllBytes(reader, 14) || dllInteger(reader, 2) < 2) { return false; } // optional header size
+    const characteristics = dllInteger(reader, 2);
+    return characteristics / 8192 % 2 === 1 && dllInteger(reader, 2) === 0x20b; // DLL, PE32+
+}
+
+function checkStagedWindowsDll(staged, source) {
+    const reader = 944000;
+    const fd = regularFileOpen(staged);
+    if (fd >= 0) {
+        const valid = fileReaderInit(reader, fd) >= 0 && windowsDllHeader(reader, fileSize(fd));
+        fileClose(fd);
+        if (valid) { return; }
+    }
+    copyBytes(856232, "TARGET006\0");
+    copyBytes(856256, "Windows FFI requires an AMD64 PE32+ DLL\0");
+    buildIssue(856232, 856256, source);
+    fail();
+}
+
 export function stageFfiBundle(stage) {
     ffiFilePaths(stage);
     const bridge = memory[387];
     const source = memory[388];
     const output = memory[451];
-    if (memory[source] === 0) { copyArtifact(bridge, output); }
+    if (memory[source] === 0) {
+        copyArtifact(bridge, output);
+        if (windowsFfi()) { checkStagedWindowsDll(output, bridge); }
+    }
     else {
         startArguments();
         copyBytes(856200, "/bin/sh\0"); addArgument(856200);
@@ -199,7 +290,11 @@ export function stageFfiBundle(stage) {
     let i = 0;
     while (i < memory[389]) {
         const input = memory[411 + i * 2];
-        if (!adapterSource(input)) { copyArtifact(input, memory[453 + i * 2]); }
+        if (!adapterSource(input)) {
+            const library = memory[453 + i * 2];
+            copyArtifact(input, library);
+            if (windowsFfi()) { checkStagedWindowsDll(library, input); }
+        }
         i = i + 1;
     }
 }
