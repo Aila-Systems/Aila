@@ -25,11 +25,26 @@ def is_amd64_pe(image):
     if header[:2] != b"MZ":
         return False
     address, = struct.unpack_from("<I", header, 60)
-    return (
+    if not (
         header[address:address + 4] == b"PE\0\0"
         and struct.unpack_from("<H", header, address + 4) == (0x8664,)
         and struct.unpack_from("<H", header, address + 24) == (0x20B,)
-    )
+    ):
+        return False
+    count, = struct.unpack_from("<H", header, address + 6)
+    optional_size, = struct.unpack_from("<H", header, address + 20)
+    optional = address + 24
+    alignment, = struct.unpack_from("<I", header, optional + 32)
+    image_size, header_size = struct.unpack_from("<II", header, optional + 56)
+    next_rva = (header_size + alignment - 1) // alignment * alignment
+    first_section = optional + optional_size
+    for entry in range(first_section, first_section + count * 40, 40):
+        virtual_size, rva, raw_size = struct.unpack_from("<III", header, entry + 8)
+        if rva != next_rva:
+            return False
+        size = max(virtual_size, raw_size)
+        next_rva = rva + (size + alignment - 1) // alignment * alignment
+    return count > 0 and next_rva == image_size
 
 
 with TemporaryDirectory(prefix="ailang win64 данные ") as temporary:
