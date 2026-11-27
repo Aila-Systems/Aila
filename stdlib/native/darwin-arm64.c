@@ -1,0 +1,329 @@
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#else
+#define _GNU_SOURCE
+#endif
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+// The first two arguments describe the Linux-shaped argument table and the
+// workspace used by the shared AArch64 runtime. The entry never returns.
+_Noreturn void ailang_darwin_start(const uintptr_t *arguments, void *workspace);
+
+static int linux_error(void)
+{
+    if (errno == EAGAIN) return -11;
+    if (errno == EDEADLK) return -35;
+    if (errno == ENAMETOOLONG) return -36;
+    if (errno == ENOSYS) return -38;
+    if (errno == ENOTEMPTY) return -39;
+    if (errno == ELOOP) return -40;
+    if (errno == EOVERFLOW) return -75;
+    if (errno == ENOTSUP || errno == EOPNOTSUPP) return -95;
+    if (errno == ETIMEDOUT) return -110;
+    if (errno == EINPROGRESS) return -115;
+    if (errno >= 1 && errno <= 34) return -errno;
+    return -5;
+}
+
+static int64_t status(int64_t result)
+{
+    return result < 0 ? linux_error() : result;
+}
+
+static int directory_fd(int64_t fd)
+{
+    return fd == -100 ? AT_FDCWD : (int)fd;
+}
+
+static int64_t open_path(int64_t fd, const char *path, int64_t flags, mode_t mode)
+{
+    // The shared emitter uses Linux AArch64 values for these options.
+    if ((flags & ~0x8cec3) != 0 || (flags & 3) == 3)
+        return -22;
+    int options = O_RDONLY;
+    if ((flags & 3) == 1) options = O_WRONLY;
+    if ((flags & 3) == 2) options = O_RDWR;
+    if (flags & 0x40) options |= O_CREAT;
+    if (flags & 0x80) options |= O_EXCL;
+    if (flags & 0x200) options |= O_TRUNC;
+    if (flags & 0x400) options |= O_APPEND;
+    if (flags & 0x800) options |= O_NONBLOCK;
+    if (flags & 0x4000) options |= O_DIRECTORY;
+    if (flags & 0x8000) options |= O_NOFOLLOW;
+    if (flags & 0x80000) options |= O_CLOEXEC;
+    return status(openat(directory_fd(fd), path, options, mode));
+}
+
+static int64_t map_buffer(size_t length)
+{
+    void *buffer = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return buffer == MAP_FAILED ? linux_error() : (intptr_t)buffer;
+}
+
+static int64_t grow_buffer(void *previous, size_t old_size, size_t new_size)
+{
+    const int64_t mapped = map_buffer(new_size);
+    if (mapped < 0)
+        return mapped;
+    void *buffer = (void *)(intptr_t)mapped;
+    memcpy(buffer, previous, old_size < new_size ? old_size : new_size);
+    if (munmap(previous, old_size) == 0)
+        return mapped;
+    const int error = linux_error();
+    munmap(buffer, new_size);
+    return error;
+}
+
+static void copy_stat(const struct stat *source, unsigned char *destination)
+{
+    const uint64_t device = source->st_dev;
+    const uint64_t inode = source->st_ino;
+    const uint32_t mode = source->st_mode;
+    const int64_t size = source->st_size;
+    memset(destination, 0, 128);
+    memcpy(destination, &device, sizeof(device));
+    memcpy(destination + 8, &inode, sizeof(inode));
+    memcpy(destination + 16, &mode, sizeof(mode));
+    memcpy(destination + 48, &size, sizeof(size));
+}
+
+struct directory_reader {
+    int fd;
+    DIR *stream;
+    uint64_t position;
+    const struct dirent *pending;
+    struct directory_reader *next;
+};
+
+static struct directory_reader *directories;
+
+static struct directory_reader *directory_reader(int fd)
+{
+    for (struct directory_reader *reader = directories; reader != NULL; reader = reader->next) {
+        if (reader->fd == fd)
+            return reader;
+    }
+    struct directory_reader *reader = calloc(1, sizeof(*reader));
+    if (reader == NULL)
+        return NULL;
+    const int duplicate = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (duplicate >= 0) {
+        reader->stream = fdopendir(duplicate);
+        if (reader->stream == NULL) {
+            const int error = errno;
+            close(duplicate);
+            errno = error;
+        }
+    }
+    if (reader->stream == NULL) {
+        const int error = errno;
+        free(reader);
+        errno = error;
+        return NULL;
+    }
+    reader->fd = fd;
+    reader->next = directories;
+    directories = reader;
+    return reader;
+}
+
+static void close_directory(int fd)
+{
+    for (struct directory_reader **link = &directories; *link != NULL; link = &(*link)->next) {
+        struct directory_reader *reader = *link;
+        if (reader->fd != fd)
+            continue;
+        *link = reader->next;
+        closedir(reader->stream);
+        free(reader);
+        return;
+    }
+}
+
+static int64_t read_directory(int fd, unsigned char *output, size_t capacity)
+{
+    struct directory_reader *reader = directory_reader(fd);
+    if (reader == NULL)
+        return linux_error();
+    size_t used = 0;
+    while (true) {
+        if (reader->pending == NULL) {
+            errno = 0;
+            reader->pending = readdir(reader->stream);
+            if (reader->pending == NULL)
+                return errno != 0 && used == 0 ? linux_error() : (int64_t)used;
+        }
+        const struct dirent *entry = reader->pending;
+        const size_t name_size = strlen(entry->d_name) + 1;
+        const size_t size = (19 + name_size + 7) & ~(size_t)7;
+        if (size > capacity - used)
+            return used == 0 ? -22 : (int64_t)used;
+        unsigned char *record = output + used;
+        const uint64_t inode = entry->d_ino;
+        const uint64_t position = ++reader->position;
+        const uint16_t count = (uint16_t)size;
+        memset(record, 0, size);
+        memcpy(record, &inode, sizeof(inode));
+        memcpy(record + 8, &position, sizeof(position));
+        memcpy(record + 16, &count, sizeof(count));
+        record[18] = entry->d_type;
+        memcpy(record + 19, entry->d_name, name_size);
+        used += size;
+        reader->pending = NULL;
+    }
+}
+
+static int64_t open_pipe(int *ends, int64_t flags)
+{
+    if (flags != 0x80000)
+        return -22;
+    if (pipe(ends) < 0)
+        return linux_error();
+    if (fcntl(ends[0], F_SETFD, FD_CLOEXEC) == 0 && fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0)
+        return 0;
+    const int error = linux_error();
+    close(ends[0]);
+    close(ends[1]);
+    return error;
+}
+
+// Entry for the AILang machine-code bridge. Only operations used by the
+// shared runtime are translated, with errors in its Linux-compatible form.
+int64_t ailang_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
+                             int64_t e, int64_t f, int64_t number)
+{
+    switch (number) {
+    case 17: {
+        char *path = (void *)(intptr_t)a;
+        if (getcwd(path, (size_t)b) == NULL) return linux_error();
+        return (int64_t)strlen(path) + 1;
+    }
+    case 24:
+        if (c != 0 || a == b) return -22;
+        return status(dup2((int)a, (int)b));
+    case 25:
+        if (b != 2 || c != 0) return -22;
+        return status(fcntl((int)a, F_SETFD, 0));
+    case 32:
+        if (b != 2 && b != 6) return -22;
+        return status(flock((int)a, b == 2 ? LOCK_EX : LOCK_EX | LOCK_NB));
+    case 34:
+        return status(mkdirat(directory_fd(a), (const char *)(intptr_t)b, (mode_t)c));
+    case 35:
+        if (c != 0 && c != 512) return -22;
+        return status(unlinkat(directory_fd(a), (const char *)(intptr_t)b, c ? AT_REMOVEDIR : 0));
+    case 36:
+        return status(symlinkat((const char *)(intptr_t)a, directory_fd(b), (const char *)(intptr_t)c));
+    case 46:
+        return status(ftruncate((int)a, (off_t)b));
+    case 49:
+        return status(chdir((const char *)(intptr_t)a));
+    case 52:
+        return status(fchmod((int)a, (mode_t)b));
+    case 56:
+        return open_path(a, (const char *)(intptr_t)b, c, (mode_t)d);
+    case 57:
+        close_directory((int)a);
+        return status(close((int)a));
+    case 59:
+        return open_pipe((int *)(intptr_t)a, b);
+    case 61:
+        return read_directory((int)a, (void *)(intptr_t)b, (size_t)c);
+    case 63:
+        return status(read((int)a, (void *)(intptr_t)b, (size_t)c));
+    case 64:
+        return status(write((int)a, (const void *)(intptr_t)b, (size_t)c));
+    case 78:
+        return status(readlinkat(directory_fd(a), (const char *)(intptr_t)b, (char *)(intptr_t)c, (size_t)d));
+    case 79: {
+        struct stat info;
+        if (d != 0) return -22;
+        if (fstatat(directory_fd(a), (const char *)(intptr_t)b, &info, 0) < 0) return linux_error();
+        copy_stat(&info, (void *)(intptr_t)c);
+        return 0;
+    }
+    case 80: {
+        struct stat info;
+        if (fstat((int)a, &info) < 0) return linux_error();
+        copy_stat(&info, (void *)(intptr_t)b);
+        return 0;
+    }
+    case 82:
+        return status(fsync((int)a));
+    case 93:
+    case 94:
+        exit((int)a);
+    case 101:
+        return status(nanosleep((const struct timespec *)(intptr_t)a, NULL));
+    case 113:
+        if (a != 0 && a != 1) return -22;
+        return status(clock_gettime(a ? CLOCK_MONOTONIC : CLOCK_REALTIME, (struct timespec *)(intptr_t)b));
+    case 129:
+        return status(kill((pid_t)a, (int)b));
+    case 154:
+        return status(setpgid((pid_t)a, (pid_t)b));
+    case 172:
+        return getpid();
+    case 216:
+        if (d != 1) return -22;
+        return grow_buffer((void *)(intptr_t)a, (size_t)b, (size_t)c);
+    case 220:
+        if (a != 17 || b || c || d || e) return -22;
+        return status(fork());
+    case 221:
+        return status(execve((const char *)(intptr_t)a, (char *const *)(intptr_t)b, (char *const *)(intptr_t)c));
+    case 222:
+        if (a || c != 3 || d != 0x22 || e != -1 || f) return -22;
+        return map_buffer((size_t)b);
+    case 260:
+        if ((c != 0 && c != 1) || d) return -22;
+        return status(waitpid((pid_t)a, (int *)(intptr_t)b, c ? WNOHANG : 0));
+    case 276:
+        if (e) return -22;
+        return status(renameat(directory_fd(a), (const char *)(intptr_t)b,
+                               directory_fd(c), (const char *)(intptr_t)d));
+    default:
+        return -38;
+    }
+}
+
+int main(int argc, char **argv, char **envp)
+{
+    const size_t workspace_size = 65536 + (size_t)1048576 * 8 + 8 * 4096 + 0x2800000;
+    const int64_t workspace = map_buffer(workspace_size);
+    if (workspace < 0) {
+        fputs("cannot allocate the AILang workspace\n", stderr);
+        return 2;
+    }
+
+    size_t environment = 0;
+    while (envp[environment] != NULL)
+        environment++;
+    uintptr_t *arguments = calloc((size_t)argc + environment + 3, sizeof(*arguments));
+    if (arguments == NULL) {
+        fputs("cannot allocate the AILang argument table\n", stderr);
+        return 2;
+    }
+    arguments[0] = (uintptr_t)argc;
+    for (int index = 0; index < argc; index++)
+        arguments[index + 1] = (uintptr_t)argv[index];
+    for (size_t index = 0; index < environment; index++)
+        arguments[(size_t)argc + 2 + index] = (uintptr_t)envp[index];
+    ailang_darwin_start(arguments, (void *)(intptr_t)workspace);
+}

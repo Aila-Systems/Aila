@@ -1,11 +1,12 @@
 import { armAddPages, armAddress, armBind, armBranch, armCall, armCompare, armCompareSmall, armDispatch,
     armExit, armFixupBranches, armImmediate, armJump, armLabel, armLoad, armMove, armPathBuffer,
     armPopLink, armPushLink, armReg, armRet, armStackLoad, armStackStore, armStore, armSubtract,
-    armSubtractPages, armSyscall, armWord } from "./aarch64-code.ail";
+    armSubtractPages, armSyscall, armWord, configureArmDarwinSyscalls } from "./aarch64-code.ail";
 import { armProcessServices } from "./aot-aarch64-process.ail";
 import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
 import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
 import { elfHeader, ffiBridgeOffset, ffiElfData, ffiElfImage, ffiElfPrefix, putLittleEndian, segment, zeros } from "./elf.ail";
+import { emitDarwinArm64Object } from "./macho.ail";
 import { timingFinish, timingStart } from "std/build-timing";
 
 // Linux AArch64. x19 points to the 64 Core registers, x20 to Core memory.
@@ -26,6 +27,9 @@ function armStackTop() { return armStackFloor() + 0x2800000; }
 function armInputDescriptor() { return 66; } // context cell after the value arena
 function armResourceActive() { return 67; }
 function armBridgeCell() { return ffiBridgeOffset() / 8; }
+// Cells 68..97 hold the fifteen private compiler arenas.
+function armNativeStack() { return 98; }
+function armNativeFrame() { return 99; }
 
 record ArmRuntime {
     haltEntry: i64, failEntry: i64, readEntry: i64, writeEntry: i64, diagnosticEntry: i64, arguments: i64,
@@ -292,7 +296,7 @@ function armMemory(op, a, b, runtime: ArmRuntime) {
 
 function armUnsupported(op) {
     if (!memory[137]) { writeError("AArch64 Core opcode "); printDecimal(op); writeError("\n"); }
-    rejectBackendOperation(Bytes("TARGET006 instruction is unavailable in the Linux AArch64 backend"));
+    rejectBackendOperation(Bytes("TARGET006 instruction is unavailable in the AArch64 backend"));
 }
 
 function armHelper(target) {
@@ -390,13 +394,27 @@ function armTerminate(status) {
     armExit(status);
 }
 
-function armStart(allocationError, ffiError) {
-    armAddress(28, 31, 0); // preserve the process entry stack for argument()
-    if (ffiMode()) { armMove(1, 0); } // preserve the dynamic loader finalizer
-    armImmediate(19, armDataBase());
-    armImmediate(20, armDataBase() + armPage());
-    armImmediate(27, armStackFloor() + 4096); // leave room below the stack check for helpers
-    armImmediate(0, armStackTop());
+function armStart(allocationError, ffiError, darwin) {
+    if (darwin) {
+        // The Darwin runtime passes an argv table and an anonymous mapping.
+        armMove(28, 0);
+        armMove(19, 1);
+        armAddress(0, 31, 0);
+        armStore(0, armNativeStack());
+        armStore(29, armNativeFrame());
+        armAddPages(20, 19, armPage() / 4096);
+        armImmediate(0, armStackFloor() - armDataBase() + 4096);
+        armReg(0x8b000000, 27, 19, 0);
+        armImmediate(0, armStackTop() - armDataBase());
+        armReg(0x8b000000, 0, 19, 0);
+    } else {
+        armAddress(28, 31, 0); // preserve the process entry stack for argument()
+        if (ffiMode()) { armMove(1, 0); } // preserve the dynamic loader finalizer
+        armImmediate(19, armDataBase());
+        armImmediate(20, armDataBase() + armPage());
+        armImmediate(27, armStackFloor() + 4096); // leave room below the stack check for helpers
+        armImmediate(0, armStackTop());
+    }
     armAddress(31, 0, 0); // mov sp, x0
     armImmediate(24, 0);
     armImmediate(25, 0);
@@ -424,6 +442,39 @@ function armStart(allocationError, ffiError) {
     armBranch(11, allocationError); // lt
     armMove(21, 0);
     armJump(0);
+}
+
+function armDarwinSyscallBridge(entry) {
+    armBind(entry);
+    // Linux syscalls preserve the caller's argument registers other than x0.
+    // Darwin's C ABI may clobber them, and x18 is reserved by the platform.
+    armSubtract(31, 31, 160);
+    let reg = 1;
+    while (reg <= 17) { armStackStore(reg, (reg - 1) * 8); reg = reg + 1; }
+    armStackStore(29, 136);
+    armStackStore(30, 144);
+    armWord(0xd53b4211); // mrs x17, NZCV
+    armStackStore(17, 152);
+    armMove(6, 8);
+    armAddress(17, 31, 0);
+    armLoad(16, armNativeStack());
+    armAddress(31, 16, 0);
+    armSubtract(31, 31, 16);
+    armStackStore(17, 0);
+    armLoad(29, armNativeFrame());
+    const relocation = memory[0];
+    armWord(0x94000000); // bl _ailang_darwin_syscall, linked by Mach-O relocation
+    armStackLoad(17, 0);
+    armAddress(31, 17, 0);
+    armStackLoad(30, 144);
+    armStackLoad(29, 136);
+    armStackLoad(17, 152);
+    armWord(0xd51b4211); // msr NZCV, x17
+    reg = 1;
+    while (reg <= 17) { armStackLoad(reg, (reg - 1) * 8); reg = reg + 1; }
+    armAddress(31, 31, 160);
+    armRet();
+    return relocation;
 }
 
 function armReadRuntime(entry, error) {
@@ -1424,7 +1475,7 @@ function armDescriptorRuntime(entry, arena) {
     armRet();
 }
 
-function armBuildRuntime(runtime: ArmRuntime) {
+function armBuildRuntime(runtime: ArmRuntime, darwin) {
     const report = armLabel();
     const writeAll = armLabel();
     const arena = armLabel();
@@ -1439,7 +1490,7 @@ function armBuildRuntime(runtime: ArmRuntime) {
     const stdout = armLabel();
     const flush = armLabel();
     const ffiError = armLabel();
-    armStart(allocationError, ffiError);
+    armStart(allocationError, ffiError, darwin);
     armReadRuntime(runtime.readEntry, inputError);
     armArgumentsRuntime(runtime.arguments, runtime.addressError);
     armAppendRuntime(runtime.writeEntry, invalidByte, allocationError);
@@ -1536,14 +1587,14 @@ function armEmitElf() {
     if (ffiMode()) { ffiElfData(armImageBase(), armPage()); }
 }
 
-export function emitLinuxAArch64() {
-    if (memory[115] || memory[116]) {
-        rejectBackendOperation(Bytes("TARGET006 the property oracle is unavailable in the Linux AArch64 backend"));
-    }
+function emitArmMachineCode(darwin) {
     const machine = timingStart(memory[170]);
     memory[0] = 0;
     memory[1] = memory[3];
     memory[2] = 0;
+    let systemCall = 0;
+    if (darwin) { systemCall = armLabel(); }
+    configureArmDarwinSyscalls(systemCall);
     const runtime = ArmRuntime {
         haltEntry: armLabel(), failEntry: armLabel(), readEntry: armLabel(), writeEntry: armLabel(), diagnosticEntry: armLabel(),
         arguments: armLabel(),
@@ -1552,7 +1603,7 @@ export function emitLinuxAArch64() {
         raiseEntry: armLabel(), uncaught: armLabel(), malformedHandler: armLabel(),
         records: armLabel(), files: armLabel(), legacyFiles: armLabel(), inputPath: armLabel(), outputPath: armLabel(),
     };
-    armBuildRuntime(runtime);
+    armBuildRuntime(runtime, darwin);
     let index = 0;
     while (index < memory[3]) {
         const position = coreRecord(index);
@@ -1566,9 +1617,30 @@ export function emitLinuxAArch64() {
         index = index + 1;
     }
     armJump(runtime.fallthrough);
+    let relocation = 0;
+    if (darwin) { relocation = armDarwinSyscallBridge(systemCall); }
     timingFinish(machine, Bytes("compiler"), Bytes("machine-code"));
+    return relocation;
+}
+
+export function emitLinuxAArch64() {
+    if (memory[115] || memory[116]) {
+        rejectBackendOperation(Bytes("TARGET006 the property oracle is unavailable in the Linux AArch64 backend"));
+    }
+    emitArmMachineCode(false);
     const link = timingStart(memory[170]);
     armFixupBranches();
     armEmitElf();
     timingFinish(link, Bytes("compiler"), Bytes("link-elf"));
+}
+
+export function emitMacosAArch64Object() {
+    if (ffiMode() || memory[115] || memory[116]) {
+        rejectBackendOperation(Bytes("TARGET006 FFI and property oracles are unavailable in the macOS AArch64 object backend"));
+    }
+    const relocation = emitArmMachineCode(true);
+    const link = timingStart(memory[170]);
+    armFixupBranches();
+    emitDarwinArm64Object(memory[0], relocation);
+    timingFinish(link, Bytes("compiler"), Bytes("emit-macho"));
 }
