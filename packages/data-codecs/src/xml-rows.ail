@@ -1,11 +1,14 @@
 import { ByteStorage } from "std/byte-storage";
 import { String, StringBuilder, decodeUtf8 } from "std/string";
+import { I64Lookup, StringI64Map } from "std/string-map";
 import { CodecDiagnostic } from "./codec.ail";
 import { DataRecord } from "./record.ail";
 import { DataSchema } from "./schema.ail";
+import { DataTree, TreeReader } from "./tree.ail";
 import { setFromText, valueText } from "./text-values.ail";
 import { XmlEntries, XmlEvents } from "./xml-events.ail";
 import { xmlCharacter, xmlLocalName, xmlSpace } from "./xml-input.ail";
+import { readElementTree } from "./xml-structured.ail";
 
 function checkedName(name: Bytes) -> String {
     const text: String = decodeUtf8(name);
@@ -163,6 +166,15 @@ export class XmlRowsReader {
     method child(use self, view schema: DataSchema, view mapping: XmlMapping, field: i64) io {
         if (self.staged.status(field) !== Bytes("absent")) { throw -17; }
         const nil = self.nil(view mapping, field);
+        if (!nil && schema.fieldKind(field) === Bytes("record")) {
+            const available = self.staged.payloadLimit() - self.staged.payloadBytes();
+            if (available < 1) { throw -28; }
+            const tree = new DataTree(available, 64);
+            readElementTree(use self.events, use tree, self.textLimit);
+            if (self.events.byteEnd() - self.recordStart > self.rowLimit) { throw -28; }
+            (use self.staged).setTree(view schema, field, view tree);
+            return;
+        }
         const text = new StringBuilder(self.textLimit);
         const depth = self.events.depth();
         while ((use self).event()) {
@@ -332,6 +344,136 @@ function attributePrefix(use output: ByteStorage, view uri: String, index: i64) 
     (use output).append(58);
 }
 
+function treeKey(use tree: TreeReader, label: Bytes) {
+    if (!(use tree).next() || tree.kind() !== Bytes("key")) { throw -22; }
+    const key: String = tree.text();
+    const expected: String = decodeUtf8(label);
+    if (!key.equals(view expected)) { throw -22; }
+}
+
+function treeText(use tree: TreeReader, label: Bytes) -> String {
+    treeKey(use tree, label);
+    if (!(use tree).next() || tree.kind() !== Bytes("text")) { throw -22; }
+    return tree.text();
+}
+
+function writeTreeAttributes(use tree: TreeReader, use output: ByteStorage) {
+    treeKey(use tree, Bytes("attributes"));
+    if (!(use tree).next() || tree.kind() !== Bytes("list")) { throw -22; }
+    const start = tree.position();
+    let count = 0;
+    let keyBytes = 0;
+    while ((use tree).next() && tree.kind() !== Bytes("end-list")) {
+        if (tree.kind() !== Bytes("record")) { throw -22; }
+        const name: String = treeText(use tree, Bytes("name"));
+        const uri: String = treeText(use tree, Bytes("uri"));
+        const value: String = treeText(use tree, Bytes("value"));
+        keyBytes = keyBytes + uri.byteLength() + name.byteLength() + 1;
+        count = count + 1;
+        if (!(use tree).next() || tree.kind() !== Bytes("end-record")) { throw -22; }
+    }
+    if (tree.kind() !== Bytes("end-list")) { throw -22; }
+    if (count === 0) { return; }
+    if (keyBytes > output.remaining()) { throw -28; }
+    (use tree).seek(start);
+    const seen = new StringI64Map(count, keyBytes);
+    let index = 0;
+    while ((use tree).next() && tree.kind() !== Bytes("end-list")) {
+        if (tree.kind() !== Bytes("record")) { throw -22; }
+        const name: String = treeText(use tree, Bytes("name"));
+        const uri: String = treeText(use tree, Bytes("uri"));
+        const value: String = treeText(use tree, Bytes("value"));
+        const key = new StringBuilder(uri.byteLength() + name.byteLength() + 1);
+        (use key).append(view uri);
+        (use key).appendScalar(0);
+        (use key).append(view name);
+        const expanded = (give key).finish();
+        const existing: I64Lookup = (use seen).put(view expanded, index);
+        if (existing.found()) { throw -17; }
+        if (!xmlLocalName(view name)) { throw -22; }
+        const xmlns: String = decodeUtf8(Bytes("xmlns"));
+        const xmlDeclaration: String = decodeUtf8(Bytes("http://www.w3.org/2000/xmlns/"));
+        if ((uri.byteLength() === 0 && name.equals(view xmlns)) || uri.equals(view xmlDeclaration)) { throw -22; }
+        (use output).append(32);
+        attributePrefix(use output, view uri, index);
+        (use output).appendText(view name);
+        (use output).appendBytes(Bytes("=\""));
+        escaped(use output, view value, true);
+        (use output).append(34);
+        if (!(use tree).next() || tree.kind() !== Bytes("end-record")) { throw -22; }
+        index = index + 1;
+    }
+    if (tree.kind() !== Bytes("end-list")) { throw -22; }
+}
+
+// The reader is positioned after the name and URI members and before attributes.
+function writeStructuredElement(use tree: TreeReader, use output: ByteStorage,
+    view name: String, view uri: String, view defaultUri: String, remainingDepth: i64) {
+    if (remainingDepth === 0) { throw -28; }
+    if (!xmlLocalName(view name)) { throw -22; }
+    const xml: String = decodeUtf8(Bytes("http://www.w3.org/XML/1998/namespace"));
+    const xmlns: String = decodeUtf8(Bytes("http://www.w3.org/2000/xmlns/"));
+    if (uri.equals(view xmlns)) { throw -22; }
+    const prefixed = uri.equals(view xml);
+    (use output).append(60);
+    if (prefixed) { (use output).appendBytes(Bytes("xml:")); }
+    (use output).appendText(view name);
+    if (!prefixed && !uri.equals(view defaultUri)) { namespace(use output, view uri); }
+    writeTreeAttributes(use tree, use output);
+    (use output).append(62);
+    treeKey(use tree, Bytes("content"));
+    if (!(use tree).next() || tree.kind() !== Bytes("list")) { throw -22; }
+    while ((use tree).next() && tree.kind() !== Bytes("end-list")) {
+        if (tree.kind() === Bytes("text")) {
+            const text: String = tree.text();
+            escaped(use output, view text, false);
+        } else if (tree.kind() === Bytes("record")) {
+            const child: String = treeText(use tree, Bytes("name"));
+            const space: String = treeText(use tree, Bytes("uri"));
+            if (prefixed) {
+                writeStructuredElement(use tree, use output, view child, view space, view defaultUri, remainingDepth - 1);
+            } else {
+                writeStructuredElement(use tree, use output, view child, view space, view uri, remainingDepth - 1);
+            }
+        } else { throw -22; }
+    }
+    if (tree.kind() !== Bytes("end-list") || !(use tree).next() || tree.kind() !== Bytes("end-record")) { throw -22; }
+    (use output).appendBytes(Bytes("</"));
+    if (prefixed) { (use output).appendBytes(Bytes("xml:")); }
+    (use output).appendText(view name);
+    (use output).append(62);
+}
+
+function writeChild(use output: ByteStorage, view schema: DataSchema, view mapping: XmlMapping,
+    view row: DataRecord, view rowUri: String, field: i64) {
+    const tag: String = mapping.columnName(field);
+    const uri: String = mapping.columnUri(field);
+    if (row.status(field) === Bytes("known") && schema.fieldKind(field) === Bytes("record")) {
+        const tree: TreeReader = row.tree(view schema, field);
+        if (!(use tree).next() || tree.kind() !== Bytes("record")) { throw -22; }
+        const root: String = treeText(use tree, Bytes("name"));
+        const space: String = treeText(use tree, Bytes("uri"));
+        if (!root.equals(view tag) || !space.equals(view uri)) { throw -22; }
+        writeStructuredElement(use tree, use output, view root, view space, view rowUri, 32);
+        if ((use tree).next()) { throw -22; }
+        return;
+    }
+    (use output).append(60);
+    (use output).appendText(view tag);
+    if (!uri.equals(view rowUri)) { namespace(use output, view uri); }
+    if (row.status(field) === Bytes("null")) {
+        if (!mapping.allowsNil(field)) { throw -22; }
+        (use output).appendBytes(Bytes(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:nil=\"true\"/>"));
+    } else {
+        const text: String = valueText(view schema, field, view row);
+        (use output).append(62);
+        escaped(use output, view text, false);
+        (use output).appendBytes(Bytes("</"));
+        (use output).appendText(view tag);
+        (use output).append(62);
+    }
+}
+
 export function encodeXmlRow(view schema: DataSchema, view mapping: XmlMapping, view row: DataRecord,
     maxBytes: i64, use diagnostic: CodecDiagnostic) -> Buffer<Byte> {
     (use diagnostic).clear(Bytes("encode"));
@@ -366,22 +508,7 @@ export function encodeXmlRow(view schema: DataSchema, view mapping: XmlMapping, 
         field = 0;
         while (field < schema.fieldCount()) {
             if (!mapping.isAttribute(field) && row.status(field) !== Bytes("absent")) {
-                const tag: String = mapping.columnName(field);
-                const uri: String = mapping.columnUri(field);
-                (use output).append(60);
-                (use output).appendText(view tag);
-                if (!uri.equals(view rowUri)) { namespace(use output, view uri); }
-                if (row.status(field) === Bytes("null")) {
-                    if (!mapping.allowsNil(field)) { throw -22; }
-                    (use output).appendBytes(Bytes(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:nil=\"true\"/>"));
-                } else {
-                    const text: String = valueText(view schema, field, view row);
-                    (use output).append(62);
-                    escaped(use output, view text, false);
-                    (use output).appendBytes(Bytes("</"));
-                    (use output).appendText(view tag);
-                    (use output).append(62);
-                }
+                writeChild(use output, view schema, view mapping, view row, view rowUri, field);
             }
             field = field + 1;
         }

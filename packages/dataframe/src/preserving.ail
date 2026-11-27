@@ -1,0 +1,135 @@
+import { CodecDiagnostic, DataBatch, DataRecord, DataSchema, RowDecoderFactory, RowReader } from "data_codecs";
+import { ByteStorage } from "std/byte-storage";
+import { bufferByteAt, clearBuffer } from "std/bytes";
+import { BufferReader, Reader, Transfer, Writer, readSome, writeAll } from "std/stream";
+
+export class PreserveLimits {
+    byteLimit: i64;
+    rowsLimit: i64;
+    payloadLimit: i64;
+    recordLimit: i64;
+    chunkSize: i64;
+
+    init(maxDocumentBytes: i64, maxRows: i64, maxTablePayload: i64, maxRowPayload: i64, chunkSize: i64) {
+        if (maxDocumentBytes < 0 || maxRows < 1 || maxTablePayload < 0 || maxRowPayload < 0 || chunkSize < 1) {
+            throw -34;
+        }
+        self.byteLimit = maxDocumentBytes;
+        self.rowsLimit = maxRows;
+        self.payloadLimit = maxTablePayload;
+        self.recordLimit = maxRowPayload;
+        self.chunkSize = chunkSize;
+    }
+    public method documentBytes(view self) -> i64 { return self.byteLimit; }
+    public method rows(view self) -> i64 { return self.rowsLimit; }
+    public method payload(view self) -> i64 { return self.payloadLimit; }
+    public method rowPayload(view self) -> i64 { return self.recordLimit; }
+    public method chunk(view self) -> i64 { return self.chunkSize; }
+}
+
+export class PreservedTable {
+    input: ByteStorage;
+    rows: DataBatch;
+    rowLimit: i64;
+    blockSize: i64;
+
+    init(take original: ByteStorage, take rows: DataBatch, rowLimit: i64, blockSize: i64) {
+        if (blockSize < 1 || rowLimit < 0) { throw -34; }
+        self.input = give original;
+        self.rows = give rows;
+        self.rowLimit = rowLimit;
+        self.blockSize = blockSize;
+    }
+
+    public method count(view self) -> i64 { return self.rows.count(); }
+    public method bytes(view self) -> i64 { return self.input.length(); }
+    public method read(view self, index: i64, use output: DataRecord) { self.rows.read(index, use output); }
+
+    public method firstDifference(view self, view schema: DataSchema, view candidate: DataBatch) -> i64 {
+        self.rows.requireSchema(view schema);
+        candidate.requireSchema(view schema);
+        const previous = new DataRecord(view schema, self.rowLimit);
+        const current = new DataRecord(view schema, self.rowLimit);
+        let index = 0;
+        while (index < self.rows.count() && index < candidate.count()) {
+            self.rows.read(index, use previous);
+            candidate.read(index, use current);
+            if (previous.rowId() !== current.rowId() || previous.byteStart() !== current.byteStart()
+                || previous.byteEnd() !== current.byteEnd() || !previous.sameValues(view current)) { return index; }
+            index = index + 1;
+        }
+        if (self.rows.count() !== candidate.count()) { return index; }
+        return -1;
+    }
+
+    public method encodePreserving(view self, view schema: DataSchema, view candidate: DataBatch,
+        use output: Writer, use diagnostic: CodecDiagnostic) -> i64 io {
+        (use diagnostic).clear(Bytes("encode-preserving"));
+        let difference = -1;
+        try { difference = self.firstDifference(view schema, view candidate); }
+        catch (code) {
+            let reason = Bytes("OriginalSchemaChanged");
+            if (code === -28) { reason = Bytes("LimitExceeded"); }
+            (use diagnostic).failure(code, reason, -1, -1, -1, -1);
+            throw code;
+        }
+        if (difference >= 0) {
+            (use diagnostic).failure(-22, Bytes("OriginalChanged"), difference + 1, -1, -1, -1);
+            throw -22;
+        }
+        const buffer = Buffer.bytes(self.blockSize);
+        let written = 0;
+        while (written < self.input.length()) {
+            let count = self.input.length() - written;
+            if (count > self.blockSize) { count = self.blockSize; }
+            clearBuffer(use buffer);
+            self.input.appendTo(use buffer, written, count);
+            const result: Transfer = writeAll(use output, use buffer, 0, count);
+            written = written + result.count();
+            (use diagnostic).transfer(written);
+            if (result.error() !== 0) {
+                (use diagnostic).failure(result.error(), Bytes("SinkError"), -1, -1, 0, written);
+                throw result.error();
+            }
+        }
+        return written;
+    }
+}
+
+export function decodePreserving(use source: Reader, view schema: DataSchema, view factory: RowDecoderFactory,
+    view limits: PreserveLimits, use diagnostic: CodecDiagnostic) -> PreservedTable {
+    (use diagnostic).clear(Bytes("capture"));
+    const raw = new ByteStorage(limits.documentBytes());
+    const block = Buffer.bytes(limits.chunk());
+    while (true) {
+        clearBuffer(use block);
+        const count = readSome(use source, use block, limits.chunk());
+        if (count === 0) { break; }
+        if (count > raw.remaining()) {
+            (use diagnostic).failure(-28, Bytes("LimitExceeded"), -1, -1, raw.length(), raw.length() + count);
+            throw -28;
+        }
+        let index = 0;
+        while (index < count) {
+            (use raw).append(bufferByteAt(use block, index));
+            index = index + 1;
+        }
+    }
+    const copy = raw.copy(0, raw.length());
+    const snapshot: Reader = new BufferReader(give copy);
+    const decoder: RowReader = factory.open(view schema, give snapshot);
+    const rows = new DataBatch(view schema, limits.rows(), limits.payload());
+    const row = new DataRecord(view schema, limits.rowPayload());
+    while (true) {
+        const status = (use decoder).next(view schema, use row, use diagnostic);
+        if (status === 0) { break; }
+        if (status < 0) { throw diagnostic.code(); }
+        if (rows.count() === rows.capacity() || row.payloadBytes() > rows.payloadRoom()) {
+            (use diagnostic).clear(Bytes("capture"));
+            (use diagnostic).failure(-28, Bytes("LimitExceeded"), row.rowId(), -1, row.byteStart(), row.byteEnd());
+            throw -28;
+        }
+        (use rows).append(view row);
+    }
+    return new PreservedTable(give raw, give rows, limits.rowPayload(), limits.chunk());
+}

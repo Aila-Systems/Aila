@@ -69,6 +69,25 @@ def main():
             convert(program, source, target, work / source, output)
             assert rows(output.read_bytes(), target) == READINGS, (source, target)
 
+        for kind in FORMATS:
+            reported = subprocess.run([program, "explain", kind, work / kind], check=True,
+                                      capture_output=True, timeout=20)
+            snapshots = [json.loads(line) for line in reported.stdout.splitlines()]
+            assert [item["status"] for item in snapshots] == ["pending", "known", "pending"]
+            assert [item["speed_kmh"] for item in snapshots] == [None, 72, None]
+            assert all(item["key"] == "T7" and item["raw"] == 20 for item in snapshots)
+            assert all(item["schema"] == "example.reading" and item["field_id"] == 2
+                       and item["schema_version"] == item["rule_version"] == 1
+                       and item["byte_start"] < item["byte_end"] for item in snapshots)
+            assert [item["recalculated"] for item in snapshots] == [0, 1, 1]
+        overflow = work / "overflow.csv"
+        overflow.write_text("sensor,raw\nT7,9223372036854775807\n", encoding="utf-8")
+        reported = subprocess.run([program, "explain", "csv", overflow], check=True,
+                                  capture_output=True, timeout=20)
+        invalid = json.loads(reported.stdout.splitlines()[1])
+        assert invalid["status"] == "invalid" and invalid["reason"] == "CalculationFailed"
+        assert invalid["error_code"] == -34 and invalid["speed_kmh"] is None
+
         output.write_bytes(b"previous complete output")
         invalid = work / "invalid.jsonl"
         invalid.write_text('{"sensor":"T7","raw":70000}\n', encoding="utf-8")
@@ -81,7 +100,7 @@ def main():
         result = convert(program, "xml", "jsonl", partial, output, check=False)
         assert result.returncode and b"Truncated" in result.stderr
         assert output.read_bytes() == b"previous complete output"
-    print("DataFrame: five memory outputs, 20 directed conversions, independent XML check and atomic rejection passed")
+    print("DataFrame: five memory outputs, 20 conversions, independent XML, normalization and atomic rejection passed")
 
 
 if __name__ == "__main__":

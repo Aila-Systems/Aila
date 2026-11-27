@@ -3,10 +3,13 @@ import { BinaryRows, BinaryRowsEncoder, CodecDiagnostic, DataRecord, DataSchema,
     DelimitedValues, FieldType, JsonLinePolicy, JsonLinesReader, JsonRows, JsonRowsEncoder,
     PrefixedTextBinary, PrefixedTextDecoder, RowEncoder, RowReader, XmlEvents, XmlMapping, XmlRows,
     XmlRowsEncoder, XmlRowsReader } from "data_codecs";
-import { writeTable } from "dataframe";
+import { ReferenceCalculation, ReferenceDelta, ReferenceExplanation, ReferenceIndex, ReferenceUpdate, writeTable } from "dataframe";
 import { byteAt, byteLength, openReadFollowing } from "std/bytes";
 import { Arguments, CliArgument } from "std/cli";
+import { Decimal } from "std/decimal";
 import { AtomicWrite, Directory } from "std/directory";
+import { checkedMultiplyI64 } from "std/int";
+import { JsonWriter } from "std/json/writer";
 import { Path } from "std/path";
 import { FileReader, Reader, StdinReader, StdoutWriter, Writer } from "std/stream";
 import { String, StringBuilder, decodeUtf8 } from "std/string";
@@ -44,6 +47,7 @@ class ExampleRows {
         (use row).setText(view schema, 0, view name);
         (use row).setInteger(view schema, 1, raw);
         self.index = self.index + 1;
+        (use row).identify(self.index);
         return 1;
     }
 }
@@ -190,6 +194,100 @@ class Conversion {
 }
 impl AtomicWrite for Conversion;
 
+class Speed {
+    init() {}
+    public method name(view self) -> Bytes { return Bytes("speed_kmh"); }
+    public method version(view self) -> i64 { return 1; }
+    public method calculate(view self, raw: i64, factor: i64) -> i64 { return checkedMultiplyI64(raw, factor); }
+}
+impl ReferenceCalculation for Speed;
+
+function property(use output: JsonWriter, name: Bytes) {
+    const key: String = decodeUtf8(name);
+    (use output).name(view key);
+}
+
+function textProperty(use output: JsonWriter, name: Bytes, value: Bytes) {
+    property(use output, name);
+    const text: String = decodeUtf8(value);
+    (use output).string(view text);
+}
+
+function intProperty(use output: JsonWriter, name: Bytes, value: i64) {
+    property(use output, name);
+    (use output).integer(value);
+}
+
+function explain(use json: JsonWriter, view result: ReferenceExplanation, source: Bytes, evaluated: i64) {
+    (use json).beginObject();
+    textProperty(use json, Bytes("source"), source);
+    textProperty(use json, Bytes("status"), result.status());
+    textProperty(use json, Bytes("reason"), result.reason());
+    textProperty(use json, Bytes("rule"), result.ruleName());
+    textProperty(use json, Bytes("schema"), result.sourceSchema());
+    intProperty(use json, Bytes("schema_version"), result.sourceVersion());
+    intProperty(use json, Bytes("field_id"), result.sourceFieldId());
+    intProperty(use json, Bytes("row_id"), result.rowId());
+    intProperty(use json, Bytes("byte_start"), result.firstByte());
+    intProperty(use json, Bytes("byte_end"), result.endByte());
+    intProperty(use json, Bytes("raw"), result.raw());
+    intProperty(use json, Bytes("fact_version"), result.factVersion());
+    intProperty(use json, Bytes("rule_version"), result.ruleVersion());
+    intProperty(use json, Bytes("error_code"), result.errorCode());
+    intProperty(use json, Bytes("recalculated"), evaluated);
+    property(use json, Bytes("key"));
+    const key: String = result.key();
+    (use json).string(view key);
+    property(use json, Bytes("speed_kmh"));
+    if (result.status() === Bytes("known")) {
+        const speed = new Decimal(result.value(), 1);
+        (use json).decimal(view speed);
+    } else {
+        (use json).null();
+    }
+    (use json).endObject();
+    (use json).finishLine();
+}
+
+function normalize(format: Bytes, path: Bytes) {
+    const schema: DataSchema = readingSchema();
+    const rows: RowReader = reader(format, path, view schema);
+    const rule: ReferenceCalculation = new Speed();
+    const reference = new ReferenceIndex(give rule, 64, 64, 1024);
+    const record = new DataRecord(view schema, 128);
+    const diagnostic = new CodecDiagnostic(format, 1, path);
+    let terminal = -1;
+    const t7: String = decodeUtf8(Bytes("T7"));
+    try {
+        while (true) {
+            const status = (use rows).next(view schema, use record, use diagnostic);
+            if (status === 0) { break; }
+            if (status < 0) { throw diagnostic.code(); }
+            const key: String = record.text(view schema, 0);
+            const row = (use reference).appendRecord(view schema, view record, 1, 2);
+            if (terminal < 0 && key.equals(view t7)) { terminal = row; }
+        }
+    } catch (code) {
+        report(view schema, view diagnostic);
+        throw code;
+    }
+    if (terminal < 0) { throw -2; }
+    const stdout: Writer = new StdoutWriter();
+    const output = new JsonWriter(give stdout, 1024, 1);
+    const before: ReferenceExplanation = reference.explain(terminal);
+    explain(use output, view before, path, 0);
+    const delta = new ReferenceDelta(1, 8);
+    (use delta).put(view t7, 36);
+    const update: ReferenceUpdate = (use reference).applyChanges(view delta, 64);
+    const after: ReferenceExplanation = reference.explain(terminal);
+    explain(use output, view after, path, update.recalculated());
+    const remove = new ReferenceDelta(1, 8);
+    (use remove).remove(view t7);
+    const reverted: ReferenceUpdate = (use reference).applyChanges(view remove, 64);
+    const waiting: ReferenceExplanation = reference.explain(terminal);
+    explain(use output, view waiting, path, reverted.recalculated());
+}
+
 function main() {
     const arguments = new Arguments();
     const from: CliArgument = arguments.get(1);
@@ -197,8 +295,13 @@ function main() {
     const source: CliArgument = arguments.get(3);
     const destination: CliArgument = arguments.get(4);
     const extra: CliArgument = arguments.get(5);
+    if (from.present() && from.bytes() === Bytes("explain") && to.present() && source.present() && !destination.present()) {
+        normalize(to.bytes(), source.bytes());
+        return;
+    }
     if (!from.present() || !to.present() || !source.present() || !destination.present() || extra.present()) {
         writeError("usage: dataframe-convert FROM TO INPUT OUTPUT\n");
+        writeError("       dataframe-convert explain FORMAT INPUT\n");
         writeError("formats: csv, delimited, jsonl, xml, binary; use memory and - for example rows\n");
         throw -22;
     }

@@ -1,3 +1,4 @@
+import { Base64Codec } from "std/base64";
 import { ByteStorage } from "std/byte-storage";
 import { Decimal } from "std/decimal";
 import { JsonReader } from "std/json/reader";
@@ -9,8 +10,43 @@ import { CodecDiagnostic } from "./codec.ail";
 import { DataRecord } from "./record.ail";
 import { DataSchema } from "./schema.ail";
 import { exactDecimal } from "./text-values.ail";
+import { DataTree, TreeReader } from "./tree.ail";
 
-function setValue(view schema: DataSchema, index: i64, use row: DataRecord, view token: JsonReader) {
+function readTree(use json: JsonReader, use tree: DataTree) {
+    if (json.isObjectStart()) {
+        (use tree).beginRecord();
+        while ((use json).next() && !json.isObjectEnd()) {
+            if (!json.isName()) { throw -22; }
+            const key: String = json.text();
+            (use tree).key(view key);
+            if (!(use json).next()) { throw -61; }
+            readTree(use json, use tree);
+        }
+        if (!json.isObjectEnd()) { throw -61; }
+        (use tree).endRecord();
+    } else if (json.isArrayStart()) {
+        (use tree).beginList();
+        while ((use json).next() && !json.isArrayEnd()) {
+            readTree(use json, use tree);
+        }
+        if (!json.isArrayEnd()) { throw -61; }
+        (use tree).endList();
+    } else if (json.isNull()) {
+        (use tree).null();
+    } else if (json.isBoolean()) {
+        (use tree).boolean(json.boolean());
+    } else if (json.isString()) {
+        const text: String = json.text();
+        (use tree).string(view text);
+    } else if (json.isNumber()) {
+        const number: String = json.numberText();
+        (use tree).number(view number);
+    } else {
+        throw -22;
+    }
+}
+
+function setValue(view schema: DataSchema, index: i64, use row: DataRecord, use token: JsonReader, maxDepth: i64) {
     const kind = schema.fieldKind(index);
     if (token.isNull()) {
         (use row).setNull(view schema, index);
@@ -31,6 +67,20 @@ function setValue(view schema: DataSchema, index: i64, use row: DataRecord, view
         (use row).setDecimal(view schema, index, view value);
     } else if (kind === Bytes("signed") || kind === Bytes("timestamp")) {
         (use row).setInteger(view schema, index, token.integer());
+    } else if (kind === Bytes("bytes")) {
+        if (!token.isString()) { throw -22; }
+        const text: String = token.text();
+        const base64 = new Base64Codec(schema.fieldSize(index));
+        const bytes = base64.decode(view text);
+        (use row).setBuffer(view schema, index, use bytes);
+    } else if (kind === Bytes("record") || kind === Bytes("list")) {
+        if ((kind === Bytes("record") && !token.isObjectStart())
+            || (kind === Bytes("list") && !token.isArrayStart())) { throw -22; }
+        const available = row.payloadLimit() - row.payloadBytes();
+        if (available === 0) { throw -28; }
+        const tree = new DataTree(available, maxDepth);
+        readTree(use token, use tree);
+        (use row).setTree(view schema, index, view tree);
     } else {
         throw -95;
     }
@@ -73,6 +123,7 @@ export class JsonLinesReader {
     quarantine: i64;
     lineNumber: i64;
     firstByte: i64;
+    contentStart: i64;
     selectedField: i64;
     selectedByte: i64;
     trustedBoundary: i64;
@@ -90,6 +141,7 @@ export class JsonLinesReader {
         self.quarantine = policy.quarantine();
         self.lineNumber = 0;
         self.firstByte = 0;
+        self.contentStart = 0;
         self.selectedField = -1;
         self.selectedByte = -1;
         self.trustedBoundary = false;
@@ -100,6 +152,7 @@ export class JsonLinesReader {
     method readLine(use self) -> i64 io {
         (use self.buffer).truncate(0);
         self.firstByte = self.input.position();
+        self.contentStart = self.firstByte;
         self.trustedBoundary = false;
         let byte = (use self.input).next();
         if (byte < 0) { return false; }
@@ -114,6 +167,11 @@ export class JsonLinesReader {
         const size = self.buffer.length();
         if (!over && size > 0 && byte === 10 && self.buffer.byteAt(size - 1) === 13) {
             (use self.buffer).truncate(size - 1);
+        }
+        if (!over && self.firstByte === 0 && self.buffer.length() >= 3 && self.buffer.byteAt(0) === 239
+            && self.buffer.byteAt(1) === 187 && self.buffer.byteAt(2) === 191) {
+            (use self.buffer).remove(0, 3);
+            self.contentStart = 3;
         }
         if (over || self.buffer.length() > self.limit) {
             self.selectedByte = self.firstByte + self.limit;
@@ -141,7 +199,7 @@ export class JsonLinesReader {
                     skipValue(use json);
                 } else {
                     if (self.staged.status(self.selectedField) !== Bytes("absent")) { throw -17; }
-                    setValue(view schema, self.selectedField, use self.staged, view json);
+                    setValue(view schema, self.selectedField, use self.staged, use json, self.depth);
                 }
             }
             if (!json.isObjectEnd() || (use json).next()) { throw -22; }
@@ -150,7 +208,7 @@ export class JsonLinesReader {
         } catch (code) {
             let offset = json.errorByte();
             if (offset < 0) { offset = json.bytePosition(); }
-            if (offset >= 0) { self.selectedByte = self.firstByte + offset; }
+            if (offset >= 0) { self.selectedByte = self.contentStart + offset; }
             throw code;
         }
         (use self.staged).locate(self.lineNumber, self.firstByte, self.input.position());
@@ -174,7 +232,7 @@ export class JsonLinesReader {
             }
         } catch (code) {
             let category = Bytes("InvalidJsonLine");
-            if (code === -28) { category = Bytes("LimitExceeded"); }
+            if (code === -28 || code === -7) { category = Bytes("LimitExceeded"); }
             if (code === -95) { category = Bytes("UnsupportedField"); }
             (use diagnostic).failure(code, category, self.lineNumber, self.selectedField,
                 self.firstByte, self.input.position());
@@ -189,7 +247,25 @@ export class JsonLinesReader {
     }
 }
 
-function writeValue(use json: JsonWriter, view schema: DataSchema, index: i64, view row: DataRecord) {
+function writeTree(use json: JsonWriter, use tree: TreeReader) {
+    while ((use tree).next()) {
+        const kind = tree.kind();
+        if (kind === Bytes("record")) { (use json).beginObject(); }
+        else if (kind === Bytes("end-record")) { (use json).endObject(); }
+        else if (kind === Bytes("list")) { (use json).beginArray(); }
+        else if (kind === Bytes("end-list")) { (use json).endArray(); }
+        else if (kind === Bytes("bool")) { (use json).boolean(tree.boolean()); }
+        else if (kind === Bytes("null")) { (use json).null(); }
+        else {
+            const text: String = tree.text();
+            if (kind === Bytes("key")) { (use json).name(view text); }
+            else if (kind === Bytes("number")) { (use json).numberLexeme(view text); }
+            else { (use json).string(view text); }
+        }
+    }
+}
+
+function writeValue(use json: JsonWriter, view schema: DataSchema, index: i64, view row: DataRecord, maxLine: i64) {
     const kind = schema.fieldKind(index);
     if (row.status(index) === Bytes("null")) {
         (use json).null();
@@ -206,12 +282,20 @@ function writeValue(use json: JsonWriter, view schema: DataSchema, index: i64, v
         (use json).decimal(view value);
     } else if (kind === Bytes("signed") || kind === Bytes("timestamp")) {
         (use json).integer(row.integer(view schema, index));
+    } else if (kind === Bytes("bytes")) {
+        const bytes = row.bytes(view schema, index);
+        const base64 = new Base64Codec(maxLine);
+        const text: String = base64.encodeBuffer(use bytes);
+        (use json).string(view text);
+    } else if (kind === Bytes("record") || kind === Bytes("list")) {
+        const tree: TreeReader = row.tree(view schema, index);
+        writeTree(use json, use tree);
     } else {
         throw -95;
     }
 }
 
-export function encodeJsonLine(view schema: DataSchema, view row: DataRecord, maxLine: i64,
+export function encodeJsonLineWithDepth(view schema: DataSchema, view row: DataRecord, maxLine: i64, maxDepth: i64,
     use diagnostic: CodecDiagnostic) -> Buffer<Byte> {
     (use diagnostic).clear(Bytes("encode"));
     let index = row.firstUnwritable(view schema);
@@ -219,14 +303,14 @@ export function encodeJsonLine(view schema: DataSchema, view row: DataRecord, ma
         if (index >= 0) { throw -22; }
         // The rejecting sink prevents premature publication if the line overflows.
         const sink: Writer = new MemoryWriter(0, 1);
-        const json = new JsonWriter(give sink, maxLine, 1);
+        const json = new JsonWriter(give sink, maxLine, maxDepth);
         (use json).beginObject();
         index = 0;
         while (index < schema.fieldCount()) {
             if (row.status(index) !== Bytes("absent")) {
                 const name: String = schema.fieldName(index);
                 (use json).name(view name);
-                writeValue(use json, view schema, index, view row);
+                writeValue(use json, view schema, index, view row, maxLine);
             }
             index = index + 1;
         }
@@ -234,10 +318,15 @@ export function encodeJsonLine(view schema: DataSchema, view row: DataRecord, ma
         return (use json).finishBufferedLine();
     } catch (code) {
         let category = Bytes("Unrepresentable");
-        if (code === -28) { category = Bytes("LimitExceeded"); }
+        if (code === -28 || code === -7) { category = Bytes("LimitExceeded"); }
         if (code === -95) { category = Bytes("UnsupportedField"); }
         (use diagnostic).failure(code, category, row.rowId(), index, row.byteStart(), row.byteEnd());
         throw code;
     }
     throw -22;
+}
+
+export function encodeJsonLine(view schema: DataSchema, view row: DataRecord, maxLine: i64,
+    use diagnostic: CodecDiagnostic) -> Buffer<Byte> {
+    return encodeJsonLineWithDepth(view schema, view row, maxLine, 64, use diagnostic);
 }
