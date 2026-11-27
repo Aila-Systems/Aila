@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+case $#:${1:-} in
+    0:|1:--verify-generator-inputs) ;;
+    *) printf '%s\n' 'usage: sh examples/telemetry-normalizer/check.sh [--verify-generator-inputs]' >&2; exit 2 ;;
+esac
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -42,11 +46,11 @@ for profile in debug release; do
     image=$profile/telemetry-normalizer
     host_image=$work/build/$host/$image
     arm_image=$work/build/$arm/$image
-    native/ailang build ${flag:+"$flag"} --manifest-path "$manifest" --target-dir "$work/build" --target "$host"
+    native/ailang build ${flag:+"$flag"} --manifest-path "$manifest" --target-dir "$work/build" --target "$host" "$@"
     inode=$(stat -c %i "$host_image")
     sha256sum "$host_image" > "$work/host.sha256"
-    native/ailang build ${flag:+"$flag"} --manifest-path "$manifest" --target-dir "$work/build" --target "$arm"
-    native/ailang build ${flag:+"$flag"} --manifest-path "$manifest" --target-dir "$work/build" --target "$host"
+    native/ailang build ${flag:+"$flag"} --manifest-path "$manifest" --target-dir "$work/build" --target "$arm" "$@"
+    native/ailang build ${flag:+"$flag"} --manifest-path "$manifest" --target-dir "$work/build" --target "$host" "$@"
     [ "$(stat -c %i "$host_image")" = "$inode" ]
     sha256sum --status -c "$work/host.sha256"
 
@@ -60,5 +64,5 @@ for profile in debug release; do
     fi
 done
 
-native/ailang check --manifest-path "$manifest" --target-dir "$work/build" --target "$windows"
+native/ailang check --manifest-path "$manifest" --target-dir "$work/build" --target "$windows" "$@"
 printf '%s\n' 'Telemetry generation, target-specific builds and AILTR replay verified.'

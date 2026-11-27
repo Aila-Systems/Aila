@@ -13,7 +13,7 @@ native/ailang check -p telemetry-normalizer --target x86_64-pc-windows-msvc
 Запись с температурой 23 целых градуса даёт строку `230 1`. Сценарий собирает обе цели в одном каталоге для debug и release и запускает x86-64 нативно. С указанным QEMU он также запускает AArch64, сравнивает двоичные записи AILTR и проверяет, что обе цели отклоняют усечённую запись с кодом исключения `-2001`.
 
 ```sh
-AILANG_AARCH64_RUNNER=/path/to/qemu-aarch64 sh examples/telemetry-normalizer/check.sh
+AILANG_AARCH64_RUNNER=/path/to/qemu-aarch64 sh examples/telemetry-normalizer/check.sh --verify-generator-inputs
 ```
 
-Без `AILANG_AARCH64_RUNNER` сценарий сообщает `BUILT` и `RUN BLOCKED` для AArch64. Windows проверяется в режиме анализа.
+`--verify-generator-inputs` требует доступной трассировки чтений генератора. Без этого флага сценарий также работает в режиме локальной сборки. Без `AILANG_AARCH64_RUNNER` сценарий сообщает `BUILT` и `RUN BLOCKED` для AArch64. Windows проверяется в режиме анализа.

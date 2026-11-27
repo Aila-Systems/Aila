@@ -46,6 +46,7 @@ sh native/check-workspace.sh "$seed"
 AILANGC="$seed" python3 native/check-workspace-jobs.py
 sh native/check-package-edit.sh "$seed"
 sh native/check-generation.sh "$seed"
+AILANGC="$seed" python3 native/check-generator-audit.py
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
