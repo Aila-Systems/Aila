@@ -57,22 +57,32 @@ tool = "src/make-value.ail"
 output = "value.ail"
 TOML
 printf '%s\n' 'export { value } from "generated/value.ail";' > "$workspace/shared/src/lib.ail"
-printf '%s\n' 'write("export function value() { return 17; }\n");' > "$workspace/shared/src/make-value.ail"
+cat > "$workspace/shared/src/make-value.ail" <<'AILANG'
+import { fileAppend, fileClose } from "std/fs";
+import { fileWriteAll } from "std/io";
+
+copyBytes(2048, "generator-runs\0");
+const runs = fileAppend(2048);
+if (runs < 0 || fileWriteAll(runs, 4096, copyBytes(4096, "x")) < 0 || fileClose(runs) < 0) { fail(); }
+write("export function value() { return 17; }\n");
+AILANG
 
 cli() { sh "$project/native/ailang" "$@"; }
 
 output="$workspace/build output/shared"
-cli check --workspace --manifest-path "$manifest"
+cli check --workspace --jobs 4 --verify-generator-inputs --manifest-path "$manifest"
+[ "$(cat "$workspace/shared/generator-runs")" = x ]
 [ ! -e "$output/client/debug/client" ]
 (cd "$workspace/apps/client/nested" && cli build -p client) 2> "$work/build"
 [ -x "$output/client/debug/client" ]
 [ ! -e "$output/extra/debug/extra" ]
 [ ! -e "$workspace/apps/client/target" ]
-[ -d "$output/client/.ailang-cache/debug" ]
+[ -d "$output/.ailang-cache/debug" ]
 identity=$(stat -c %i "$output/client/debug/client")
 
 (cd "$workspace" && cli build --workspace) 2> "$work/build"
 [ "$(stat -c %i "$output/client/debug/client")" = "$identity" ]
+[ "$(cat "$workspace/shared/generator-runs")" = x ]
 [ "$("$output/extra/debug/extra")" = 'extra ok' ]
 cli test --workspace --manifest-path "$manifest" > "$work/tests" 2>&1
 grep -Fxq 'PASS value.ail' "$work/tests"
