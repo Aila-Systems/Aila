@@ -1,0 +1,464 @@
+import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
+import { diagnosticBuffer, finishDiagnostic, openDiagnostic, printDecimal } from "./diagnostics.ail";
+import { elfHeader, putLittleEndian, segment, zeros } from "./elf.ail";
+import { byteAt, byteLength } from "std/bytes";
+import { timingFinish, timingStart } from "std/build-timing";
+
+// Linux AArch64. x19 points to the 64 Core registers, x20 to Core memory.
+// x21..x23 track buffered stdout, x26 tracks Core call depth and x27 holds
+// the bottom of the private call stack. Helpers use x0..x8 and preserve LR
+// when nested. All references to code are relative to the current instruction.
+
+function armPage() { return 65536; }
+function armImageBase() { return 0x400000; }
+function armDataBase() { return 65536 * 65536; }
+function armMemorySize() { return 1048576; } // 64-bit cells
+function armStackFloor() { return armDataBase() + armPage() + armMemorySize() * 8; }
+function armStackTop() { return armStackFloor() + 0x2800000; }
+
+function armLabel() {
+    const id = memory[1];
+    memory[1] = id + 1;
+    return id;
+}
+
+function armBind(id) { arenaWrite(1, id, memory[0] + 1); }
+
+function armWord(word) {
+    const index = memory[0];
+    arenaWrite(3, index, word);
+    memory[0] = index + 1;
+}
+
+function armReference(opcode, target) {
+    const fixup = memory[2] * 2;
+    arenaWrite(2, fixup, memory[0]);
+    arenaWrite(2, fixup + 1, target);
+    memory[2] = memory[2] + 1;
+    armWord(opcode);
+}
+
+function armJump(target) { armReference(0x14000000, target); }
+function armCall(target) { armReference(0x94000000, target); }
+
+function armBranch(condition, target) {
+    // Invert the condition around an unconditional branch for its full range.
+    const inverse = condition + 1 - 2 * (condition % 2);
+    armWord(0x54000040 + inverse); // b.<inverse> .+8
+    armJump(target);
+}
+
+function armFixupBranches() {
+    let index = 0;
+    while (index < memory[2]) {
+        const position = arenaRead(2, index * 2);
+        const destination = arenaRead(1, arenaRead(2, index * 2 + 1)) - 1;
+        const delta = destination - position;
+        if (destination < 0 || delta < -33554432 || delta >= 33554432) {
+            writeError("AArch64 branch target is out of range\n");
+            fail();
+        }
+        let encoded = delta;
+        if (delta < 0) { encoded = delta + 67108864; }
+        arenaWrite(3, position, arenaRead(3, position) + encoded);
+        index = index + 1;
+    }
+}
+
+function armImmediate(reg, value) {
+    let opcode = 0xd2800000; // movz
+    let digits = value;
+    if (value < 0) {
+        opcode = 0x92800000; // movn
+        digits = -1 - value;
+    }
+    armWord(opcode + (digits % 65536) * 32 + reg);
+    digits = digits / 65536;
+    let half = 1;
+    while (digits) {
+        let digit = digits % 65536;
+        if (value < 0) { digit = 65535 - digit; }
+        armWord(0xf2800000 + half * 0x200000 + digit * 32 + reg); // movk
+        digits = digits / 65536;
+        half = half + 1;
+    }
+}
+
+function armReg(opcode, dest, left, right) {
+    armWord(opcode + dest + left * 32 + right * 65536);
+}
+
+function armMove(dest, source) { armReg(0xaa000000, dest, 31, source); }
+function armCompare(left, right) { armReg(0xeb000000, 31, left, right); }
+function armCompareSmall(reg, value) { armWord(0xf100001f + reg * 32 + value * 1024); }
+function armAddress(dest, base, offset) { armWord(0x91000000 + dest + base * 32 + offset * 1024); }
+function armSubtract(dest, base, offset) { armWord(0xd1000000 + dest + base * 32 + offset * 1024); }
+function armLoad(reg, cell) { armWord(0xf9400260 + reg + cell * 1024); }
+function armStore(reg, cell) { armWord(0xf9000260 + reg + cell * 1024); }
+
+function armSyscall(number) {
+    armImmediate(8, number);
+    armWord(0xd4000001); // svc #0
+}
+
+function armExit(status) { armImmediate(0, status); armSyscall(93); }
+function armRet() { armWord(0xd65f03c0); }
+function armPushLink() { armWord(0xf81f0ffe); } // str x30, [sp, #-16]!
+function armPopLink() { armWord(0xf84107fe); } // ldr x30, [sp], #16
+
+record ArmRuntime {
+    haltEntry: i64, failEntry: i64, readEntry: i64, writeEntry: i64, diagnosticEntry: i64,
+    stackFull: i64, emptyStack: i64, addressError: i64, divisionError: i64,
+    remainderError: i64, fallthrough: i64,
+}
+
+function armStackCheck(target) {
+    armImmediate(0, 65536);
+    armCompare(26, 0);
+    armBranch(2, target); // hs
+    armAddress(0, 31, 0); // mov x0, sp
+    armCompare(0, 27);
+    armBranch(9, target); // ls
+}
+
+function armSnapshot(save) {
+    armAddress(3, 19, 8);
+    armAddress(4, 31, 8);
+    if (!save) {
+        armAddress(3, 31, 8);
+        armAddress(4, 19, 8);
+    }
+    armImmediate(5, 63);
+    const loop = armLabel();
+    armBind(loop);
+    armWord(0xf8408466); // ldr x6, [x3], #8
+    armWord(0xf8008486); // str x6, [x4], #8
+    armWord(0xf10004a5); // subs x5, x5, #1
+    armBranch(1, loop); // ne
+}
+
+function armCoreCall(target, save, runtime: ArmRuntime) {
+    armStackCheck(runtime.stackFull);
+    armAddress(26, 26, 1);
+    armPushLink();
+    if (save) { armSubtract(31, 31, 512); armSnapshot(true); }
+    armCall(target);
+    if (save) { armSnapshot(false); armAddress(31, 31, 512); }
+    armPopLink();
+    armSubtract(26, 26, 1);
+}
+
+function armBinary(op, a, b, c, runtime: ArmRuntime) {
+    armLoad(0, b);
+    armLoad(1, c);
+    if (op === 4) { armReg(0x8b000000, 0, 0, 1); } // add x0, x0, x1
+    else if (op === 5) { armReg(0xcb000000, 0, 0, 1); } // sub x0, x0, x1
+    else if (op === 6) { armWord(0x9b017c00); } // mul x0, x0, x1
+    else if (op === 7 || op === 8) {
+        let error = runtime.divisionError;
+        if (op === 8) { error = runtime.remainderError; }
+        const divide = armLabel();
+        armCompareSmall(1, 0);
+        armBranch(0, error);
+        armWord(0xb100043f); // cmn x1, #1
+        armBranch(1, divide);
+        armWord(0xd2f00002); // mov x2, #0x8000000000000000
+        armCompare(0, 2);
+        armBranch(0, error);
+        armBind(divide);
+        armWord(0x9ac10c02); // sdiv x2, x0, x1
+        if (op === 7) { armMove(0, 2); }
+        else { armWord(0x9b018040); } // msub x0, x2, x1, x0
+    } else {
+        armCompare(0, 1);
+        if (op === 9) { armWord(0x9a9f17e0); } // cset x0, eq
+        else { armWord(0x9a9fa7e0); } // cset x0, lt
+    }
+    armStore(0, a);
+}
+
+function armMemory(op, a, b, runtime: ArmRuntime) {
+    if (op === 17) { armLoad(0, b); }
+    else { armLoad(0, a); }
+    armImmediate(1, armMemorySize());
+    armCompare(0, 1);
+    armBranch(2, runtime.addressError);
+    if (op === 17) {
+        armWord(0xf8607a80); // ldr x0, [x20, x0, lsl #3]
+        armStore(0, a);
+    } else {
+        armLoad(1, b);
+        armWord(0xf8207a81); // str x1, [x20, x0, lsl #3]
+    }
+}
+
+function armUnavailable(message: Bytes) {
+    const size = byteLength(message);
+    const buffer = diagnosticBuffer();
+    let index = 0;
+    while (index < size) {
+        const byte = byteAt(message, index);
+        if (memory[137]) { memory[buffer + index] = byte; }
+        else { writeError(byte); }
+        index = index + 1;
+    }
+    if (memory[137]) {
+        memory[buffer + size] = 0;
+        openDiagnostic(0, 0, 0, 0, 0, false);
+        finishDiagnostic();
+    }
+    writeError("\n");
+    fail();
+}
+
+function armUnsupported(op) {
+    if (!memory[137]) { writeError("AArch64 Core opcode "); printDecimal(op); writeError("\n"); }
+    armUnavailable(Bytes("TARGET006 instruction is unavailable in the Linux AArch64 backend"));
+}
+
+function armHelper(target) {
+    armPushLink();
+    armCall(target);
+    armPopLink();
+}
+
+function armCoreInstruction(op, a, b, c, runtime: ArmRuntime) {
+    if (op === 0) { armJump(runtime.haltEntry); }
+    else if (op === 1) { armJump(runtime.failEntry); }
+    else if (op === 2) { armImmediate(0, b); armStore(0, a); }
+    else if (op === 3) { armLoad(0, b); armStore(0, a); }
+    else if (op >= 4 && op <= 10) { armBinary(op, a, b, c, runtime); }
+    else if (op === 11) { armJump(a); }
+    else if (op === 12) { armLoad(0, a); armCompareSmall(0, 0); armBranch(0, b); }
+    else if ((op === 13 || op === 19) && !b && !c) { armCoreCall(a, op === 19, runtime); }
+    else if (op === 14) {
+        armCompareSmall(26, 0);
+        armBranch(0, runtime.emptyStack);
+        armRet();
+    } else if (op === 15) { armHelper(runtime.readEntry); armStore(0, a); }
+    else if (op === 16) { armLoad(0, a); armHelper(runtime.writeEntry); }
+    else if (op === 17 || op === 18) { armMemory(op, a, b, runtime); }
+    else if (op === 20) { armLoad(0, a); armHelper(runtime.diagnosticEntry); }
+    else if (op === 35) { return; } // eliminated by the frontend
+    else if (op === 39) { armStackCheck(runtime.stackFull); }
+    else { armUnsupported(op); }
+}
+
+function armStart(allocationError) {
+    armImmediate(19, armDataBase());
+    armImmediate(20, armDataBase() + armPage());
+    armImmediate(27, armStackFloor() + 4096); // leave room below the stack check for helpers
+    armImmediate(0, armStackTop());
+    armAddress(31, 0, 0); // mov sp, x0
+    armImmediate(26, 0);
+    armImmediate(22, 0);
+    armImmediate(23, armPage());
+
+    armImmediate(0, 0);
+    armMove(1, 23);
+    armImmediate(2, 3); // PROT_READ | PROT_WRITE
+    armImmediate(3, 0x22); // MAP_PRIVATE | MAP_ANONYMOUS
+    armImmediate(4, -1);
+    armImmediate(5, 0);
+    armSyscall(222); // mmap
+    armCompareSmall(0, 0);
+    armBranch(11, allocationError); // lt
+    armMove(21, 0);
+    armJump(0);
+}
+
+function armReadRuntime(entry, error) {
+    const retry = armLabel();
+    const eof = armLabel();
+    armBind(entry);
+    armSubtract(31, 31, 16);
+    armAddress(1, 31, 0); // scratch byte on stack
+    armImmediate(2, 1);
+    armBind(retry);
+    armImmediate(0, 0);
+    armSyscall(63);
+    armWord(0xb100101f); // cmn x0, #4, EINTR
+    armBranch(0, retry);
+    armCompareSmall(0, 0);
+    armBranch(11, error);
+    armBranch(0, eof);
+    armWord(0x394003e0); // ldrb w0, [sp]
+    armAddress(31, 31, 16);
+    armRet();
+    armBind(eof);
+    armImmediate(0, -1);
+    armAddress(31, 31, 16);
+    armRet();
+}
+
+function armAppendRuntime(entry, invalid, allocationError) {
+    const append = armLabel();
+    armBind(entry);
+    armCompareSmall(0, 255);
+    armBranch(8, invalid); // hi (unsigned)
+    armCompare(22, 23);
+    armBranch(1, append);
+    armMove(6, 0);
+    armMove(0, 21);
+    armMove(1, 23);
+    armReg(0x8b000000, 2, 23, 23); // add x2, x23, x23
+    armImmediate(3, 1); // MREMAP_MAYMOVE
+    armSyscall(216); // mremap
+    armCompareSmall(0, 0);
+    armBranch(11, allocationError);
+    armMove(21, 0);
+    armMove(23, 2);
+    armMove(0, 6);
+    armBind(append);
+    armWord(0x38366aa0); // strb w0, [x21, x22]
+    armAddress(22, 22, 1);
+    armRet();
+}
+
+function armWriteAll(entry) {
+    const error = armLabel();
+    const retry = armLabel();
+    const done = armLabel();
+    armBind(entry);
+    armMove(3, 0); // save descriptor across syscalls
+    armBind(retry);
+    armCompareSmall(2, 0);
+    armBranch(0, done);
+    armMove(0, 3);
+    armSyscall(64);
+    armWord(0xb100101f); // cmn x0, #4, EINTR
+    armBranch(0, retry);
+    armCompareSmall(0, 0);
+    armBranch(13, error); // le
+    armReg(0x8b000000, 1, 1, 0); // add x1, x1, x0
+    armReg(0xcb000000, 2, 2, 0); // sub x2, x2, x0
+    armJump(retry);
+    armBind(done);
+    armImmediate(0, 0);
+    armRet();
+    armBind(error);
+    armImmediate(0, 1);
+    armRet();
+}
+
+function armRuntimeMessage(entry, report, size) {
+    armBind(entry);
+    armWord(0x10000061); // adr x1, .+12
+    armImmediate(2, size);
+    armJump(report);
+    let offset = 0;
+    while (offset < size) {
+        let word = 0;
+        let place = 1;
+        let index = 0;
+        while (index < 4 && offset < size) {
+            word = word + memory[980000 + offset] * place;
+            place = place * 256;
+            offset = offset + 1;
+            index = index + 1;
+        }
+        armWord(word);
+    }
+}
+
+function armBuildRuntime(runtime: ArmRuntime) {
+    const report = armLabel();
+    const writeAll = armLabel();
+    const invalidByte = armLabel();
+    const allocationError = armLabel();
+    const inputError = armLabel();
+    const outputError = armLabel();
+    const diagnosticError = armLabel();
+    armStart(allocationError);
+    armReadRuntime(runtime.readEntry, inputError);
+    armAppendRuntime(runtime.writeEntry, invalidByte, allocationError);
+    armWriteAll(writeAll);
+
+    armBind(runtime.haltEntry);
+    armImmediate(0, 1);
+    armMove(1, 21);
+    armMove(2, 22);
+    armCall(writeAll);
+    armCompareSmall(0, 0);
+    armBranch(1, outputError);
+    armExit(0);
+
+    armBind(runtime.diagnosticEntry);
+    armCompareSmall(0, 255);
+    armBranch(8, invalidByte);
+    armPushLink();
+    armWord(0x390023e0); // strb w0, [sp, #8]
+    armAddress(1, 31, 8);
+    armImmediate(0, 2);
+    armImmediate(2, 1);
+    armCall(writeAll);
+    armCompareSmall(0, 0);
+    armBranch(1, diagnosticError);
+    armPopLink();
+    armRet();
+
+    armBind(report);
+    armImmediate(0, 2);
+    armCall(writeAll);
+    armBind(diagnosticError);
+    armExit(2);
+    armRuntimeMessage(runtime.failEntry, report, copyBytes(980000, "program rejected its input (fail)\n"));
+    armRuntimeMessage(runtime.stackFull, report, copyBytes(980000, "call stack overflow\n"));
+    armRuntimeMessage(runtime.emptyStack, report, copyBytes(980000, "return with an empty call stack\n"));
+    armRuntimeMessage(runtime.addressError, report, copyBytes(980000, "memory address out of range\n"));
+    armRuntimeMessage(runtime.divisionError, report, copyBytes(980000, "division by zero or overflow\n"));
+    armRuntimeMessage(runtime.remainderError, report, copyBytes(980000, "remainder by zero or overflow\n"));
+    armRuntimeMessage(runtime.fallthrough, report, copyBytes(980000, "execution reached the end without halt\n"));
+    armRuntimeMessage(invalidByte, report, copyBytes(980000, "write expects a byte in 0..256\n"));
+    armRuntimeMessage(allocationError, report, copyBytes(980000, "cannot grow stdout buffer\n"));
+    armRuntimeMessage(inputError, report, copyBytes(980000, "cannot read stdin\n"));
+    armRuntimeMessage(outputError, report, copyBytes(980000, "cannot write stdout\n"));
+}
+
+function armEmitElf() {
+    const codeOffset = 64 + 3 * 56;
+    const textEnd = codeOffset + memory[0] * 4;
+    const dataOffset = (textEnd + armPage() - 1) / armPage() * armPage();
+    elfHeader(183, armImageBase() + codeOffset, 3); // EM_AARCH64
+    segment(1, 5, 0, armImageBase(), textEnd, textEnd, armPage());
+    segment(1, 6, dataOffset, armDataBase(), 0, armStackTop() - armDataBase(), armPage());
+    segment(0x6474e551, 6, 0, 0, 0, 0, 16); // GNU_STACK
+    let index = 0;
+    while (index < memory[0]) {
+        putLittleEndian(arenaRead(3, index), 4);
+        index = index + 1;
+    }
+    zeros(dataOffset - textEnd);
+}
+
+export function emitLinuxAArch64() {
+    if (ffiMode()) { armUnavailable(Bytes("TARGET006 FFI is unavailable in the Linux AArch64 backend")); }
+    const machine = timingStart(memory[170]);
+    memory[0] = 0;
+    memory[1] = memory[3];
+    memory[2] = 0;
+    const runtime = ArmRuntime {
+        haltEntry: armLabel(), failEntry: armLabel(), readEntry: armLabel(), writeEntry: armLabel(), diagnosticEntry: armLabel(),
+        stackFull: armLabel(), emptyStack: armLabel(), addressError: armLabel(),
+        divisionError: armLabel(), remainderError: armLabel(), fallthrough: armLabel(),
+    };
+    armBuildRuntime(runtime);
+    let index = 0;
+    while (index < memory[3]) {
+        const position = coreRecord(index);
+        const op = coreCell(position);
+        const a = coreCell(position + 1);
+        const b = coreCell(position + 2);
+        const c = coreCell(position + 3);
+        validateCoreInstruction(op, a, b, c);
+        armBind(index);
+        armCoreInstruction(op, a, b, c, runtime);
+        index = index + 1;
+    }
+    armJump(runtime.fallthrough);
+    timingFinish(machine, Bytes("compiler"), Bytes("machine-code"));
+    const link = timingStart(memory[170]);
+    armFixupBranches();
+    armEmitElf();
+    timingFinish(link, Bytes("compiler"), Bytes("link-elf"));
+}

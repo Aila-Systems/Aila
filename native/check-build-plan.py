@@ -1,6 +1,7 @@
 """Check the package plan against an actual native generator build."""
 
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 CLI = Path(__file__).resolve().with_name("ailang")
 HOST = "x86_64-unknown-linux-gnu"
 AARCH64 = "aarch64-unknown-linux-gnu"
+WINDOWS = "x86_64-pc-windows-msvc"
 
 
 def invoke(*args, status=0):
@@ -40,17 +42,22 @@ with tempfile.TemporaryDirectory(prefix="ailang-plan-данные-") as director
         'import { equalBytes } from "std/text";\n'
         'if (argument(1, 1000) < 1) { fail(); }\n'
         'const flag = copyBytes(9000, "--target");\n'
-        'const target = copyBytes(9100, "x86_64-unknown-linux-gnu");\n'
+        'const host = copyBytes(9100, "x86_64-unknown-linux-gnu");\n'
+        'const arm = copyBytes(9200, "aarch64-unknown-linux-gnu");\n'
         'if (argument(2, 6000) !== flag || !equalBytes(6000, 9000, flag)) { fail(); }\n'
-        'if (argument(3, 7000) !== target || !equalBytes(7000, 9100, target)) { fail(); }\n'
+        'const size = argument(3, 7000);\n'
+        'const isHost = size === host && equalBytes(7000, 9100, host);\n'
+        'const isArm = size === arm && equalBytes(7000, 9200, arm);\n'
+        'if (!isHost && !isArm) { fail(); }\n'
         'inputFrom(1000);\n'
         'write("export function degrees() { return ");\n'
         'write(read()); write(read()); write("; }\\n");\n'
     )
     (source / "main.ail").write_text(
         'import { degrees } from "generated/reading.ail";\n'
-        'import { writeI64 } from "std/io";\n'
-        'writeI64(10000, degrees() * 10); write("\\n");\n'
+        'const tenths = degrees() * 10;\n'
+        'write(48 + tenths / 100); write(48 + tenths / 10 % 10); write(48 + tenths % 10);\n'
+        'write("\\n");\n'
     )
     target_dir = root / "results"
     common = ("--manifest-path", str(manifest), "--target-dir", str(target_dir))
@@ -91,14 +98,25 @@ with tempfile.TemporaryDirectory(prefix="ailang-plan-данные-") as director
 
     unknown = invoke("plan", *common, "--target", "unknown-target", "--diagnostics=json", status=2)
     assert not unknown.stdout and json.loads(unknown.stderr)["code"] == "TARGET001", unknown
-    blocked = invoke("build", *common, "--target", AARCH64, "--diagnostics=json", status=2)
+    blocked = invoke("build", *common, "--target", WINDOWS, "--diagnostics=json", status=2)
     assert not blocked.stdout and json.loads(blocked.stderr)["code"] == "TARGET002", blocked
     assert not target_dir.exists()
 
     invoke("build", *common, "--target", HOST)
     assert paths[HOST].is_file() and not paths[AARCH64].exists()
+    native_image = paths[HOST].read_bytes()
+    invoke("build", *common, "--target", AARCH64)
+    assert paths[AARCH64].read_bytes()[18:20] == b"\xb7\x00"
+    assert paths[HOST].read_bytes() == native_image
+    native_inode = paths[HOST].stat().st_ino
+    invoke("build", *common, "--target", HOST)
+    assert paths[HOST].stat().st_ino == native_inode
     ran = subprocess.run([paths[HOST]], capture_output=True, text=True, check=True)
     assert ran.stdout == "230\n" and not ran.stderr, ran
+    runner = os.environ.get("AILANG_AARCH64_RUNNER")
+    if runner:
+        emulated = subprocess.run([runner, paths[AARCH64]], capture_output=True, text=True, check=True, timeout=45)
+        assert (emulated.stdout, emulated.stderr) == (ran.stdout, ran.stderr), emulated
     implicit = invoke("run", "--manifest-path", str(manifest))
     assert implicit.stdout == ran.stdout
-    print("Plan separates the native generator and application target, and the native artifact follows the plan.")
+    print("The host generator and both ELF targets follow the plan and keep separate outputs.")

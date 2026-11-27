@@ -7,15 +7,17 @@ AILANGC=$(realpath "${1:-${AILANGC:-target/native/ailangc}}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native_target=x86_64-unknown-linux-gnu
-foreign=aarch64-unknown-linux-gnu
+arm=aarch64-unknown-linux-gnu
+foreign=x86_64-pc-windows-msvc
 
 native/ailang targets > "$work/cli-targets"
 "$AILANGC" --targets > "$work/compiler-targets"
 cmp "$work/cli-targets" "$work/compiler-targets"
-awk -F '\t' -v native="$native_target" -v other="$foreign" '
+awk -F '\t' -v native="$native_target" -v other="$foreign" -v arm="$arm" '
     $1 == native && $10 == "available" && $11 == "available" && $12 == "available" && $13 == "available" { host = 1 }
     $1 == other && $10 == "available" && $11 == "pending" && $12 == "pending" && $13 == "pending" { foreign = 1 }
-    END { exit !(host && foreign) }
+    $1 == arm && $10 == "available" && $11 == "experimental" && $12 == "pending" && $13 == "pending" { arm_backend = 1 }
+    END { exit !(host && foreign && arm_backend) }
 ' "$work/cli-targets"
 
 native/ailang compile examples/script/hello.ail "$work/default"
@@ -72,7 +74,7 @@ check_failure TARGET002 "$AILANGC" examples/script/hello.ail -o "$work/foreign-p
 [ ! -e "$work/foreign-program" ]
 check_failure TARGET002 "$AILANGC" examples/script/hello.ail -o "$work/selected" --target "$foreign"
 cmp "$work/default" "$work/selected"
-check_failure TARGET004 "$cli" test --manifest-path "$manifest" --target "$foreign"
+check_failure TARGET004 "$cli" test --manifest-path "$manifest" --target "$arm"
 "$cli" check --manifest-path "$manifest" --target "$foreign"
 check_failure TARGET003 "$AILANGC" --require-target sdk --target "$foreign"
 "$AILANGC" --require-target sdk --target "$native_target" > "$work/probe"
