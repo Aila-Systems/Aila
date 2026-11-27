@@ -12,8 +12,8 @@ windows=x86_64-pc-windows-msvc
 riscv=riscv64-unknown-linux-gnu
 foreign=aarch64-apple-darwin
 
-native/ailang targets > "$work/cli-targets"
-"$AILANGC" --targets > "$work/compiler-targets"
+env -u DARWIN_ZIG -u SDKROOT native/ailang targets > "$work/cli-targets"
+env -u DARWIN_ZIG -u SDKROOT "$AILANGC" --targets > "$work/compiler-targets"
 cmp "$work/cli-targets" "$work/compiler-targets"
 awk -F '\t' -v native="$native_target" -v other="$foreign" -v arm="$arm" -v windows="$windows" -v riscv="$riscv" '
     $1 == native && $10 == "available" && $11 == "available" && $12 == "available" && $13 == "available" { host = 1 }
