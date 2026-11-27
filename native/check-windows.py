@@ -161,6 +161,30 @@ throw minimum;
         failure = invoke(runner, image, status=2)
         assert not failure.stdout and failure.stderr == b"uncaught exception: -9223372036854775808\n", failure
 
+    program.write_text("""\
+import { appendBytes, bufferLength, freeze } from "std/bytes";
+function exhaust(take buffer: Buffer<Byte>) { exhaust(give buffer); }
+function pass(take buffer: Buffer<Byte>) -> Buffer<Byte> { return give buffer; }
+const first = Buffer.bytes(1);
+try { exhaust(give first); fail(); }
+catch (error) { if (error !== -1003) { fail(); } }
+const second = Buffer.bytes(3);
+appendBytes(use second, Bytes("AB"));
+const moved = pass(give second);
+try { appendBytes(use moved, Bytes("CD")); fail(); }
+catch (error) { if (error !== -2101 || bufferLength(use moved) !== 2) { fail(); } }
+appendBytes(use moved, Bytes("C"));
+if (freeze(give moved) !== Bytes("ABC")) { fail(); }
+write("ownership ok\\n");
+""")
+    for profile in ("debug", "release"):
+        flags = ("--release",) if profile == "release" else ()
+        invoke(compiler, program, "-o", image, "--target", target, *flags)
+        if runner:
+            completed = invoke(runner, image)
+            assert completed.stdout == b"ownership ok\n" and not completed.stderr, completed
+        print(f"{target} {profile} ownership BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
+
     (root / "src").mkdir()
     (root / "tests").mkdir()
     manifest = root / "ailang.toml"
