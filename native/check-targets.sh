@@ -1,0 +1,77 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+project=$PWD
+export AILANGC
+AILANGC=$(realpath "${1:-${AILANGC:-target/native/ailangc}}")
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+native_target=x86_64-unknown-linux-gnu
+foreign=aarch64-unknown-linux-gnu
+
+native/ailang targets > "$work/cli-targets"
+"$AILANGC" --targets > "$work/compiler-targets"
+cmp "$work/cli-targets" "$work/compiler-targets"
+awk -F '\t' -v native="$native_target" -v other="$foreign" '
+    $1 == native && $10 == "available" && $11 == "available" && $12 == "available" && $13 == "available" { host = 1 }
+    $1 == other && $10 == "pending" && $11 == "pending" && $12 == "pending" && $13 == "pending" { foreign = 1 }
+    END { exit !(host && foreign) }
+' "$work/cli-targets"
+
+native/ailang compile examples/script/hello.ail "$work/default"
+native/ailang compile examples/script/hello.ail "$work/selected" --target "$native_target"
+"$AILANGC" examples/script/hello.ail -o "$work/native" --target native
+cmp "$work/default" "$work/selected"
+cmp "$work/default" "$work/native"
+
+mkdir -p "$work/package/src" "$work/package/tests"
+cat > "$work/ailang.toml" <<'TOML'
+[workspace]
+members = ["package"]
+TOML
+cat > "$work/package/ailang.toml" <<'TOML'
+[package]
+name = "target-demo"
+version = "0.1.0"
+mode = "safe"
+TOML
+cp examples/script/hello.ail "$work/package/src/main.ail"
+printf '%s\n' 'if (false) { fail(); }' > "$work/package/tests/example.ail"
+manifest=$work/package/ailang.toml
+cli=$project/native/ailang
+"$cli" build --manifest-path "$manifest" --target-dir "$work/default-build"
+"$cli" build --target "$native_target" --manifest-path "$manifest" --target-dir "$work/native-build"
+cmp "$work/default-build/debug/target-demo" "$work/native-build/debug/target-demo"
+"$cli" check --workspace --manifest-path "$work/ailang.toml" --target "$native_target"
+"$cli" test --target "$native_target" --manifest-path "$manifest"
+"$cli" run --target "$native_target" --manifest-path "$manifest" > "$work/run"
+"$work/default" > "$work/expected"
+cmp "$work/expected" "$work/run"
+"$AILANGC" --dependencies "$work/package/src/main.ail" --target "$native_target" > "$work/dependencies"
+tr '\0' '\n' < "$work/dependencies" | grep -Fxq "$work/package/src/main.ail"
+
+check_failure() {
+    code=$1
+    shift
+    status=0
+    "$@" --diagnostics=json > "$work/stdout" 2> "$work/stderr" || status=$?
+    [ "$status" = 2 ]
+    [ ! -s "$work/stdout" ]
+    grep -Fq "\"code\":\"$code\"" "$work/stderr"
+}
+
+check_failure TARGET001 "$cli" build --manifest-path "$manifest" --target invalid-target
+check_failure TARGET002 "$cli" build --manifest-path "$manifest" --target "$foreign" --target-dir "$work/foreign"
+[ ! -e "$work/foreign" ]
+check_failure TARGET002 "$AILANGC" examples/script/hello.ail -o "$work/foreign-program" --target "$foreign"
+[ ! -e "$work/foreign-program" ]
+check_failure TARGET002 "$AILANGC" examples/script/hello.ail -o "$work/selected" --target "$foreign"
+cmp "$work/default" "$work/selected"
+check_failure TARGET004 "$cli" test --manifest-path "$manifest" --target "$foreign"
+check_failure TARGET005 "$cli" check --manifest-path "$manifest" --target "$foreign"
+check_failure TARGET003 "$AILANGC" --require-target sdk --target "$foreign"
+"$AILANGC" --require-target sdk --target "$native_target"
+mkdir "$work/bare"
+cp "$AILANGC" "$work/bare/ailangc"
+check_failure TARGET003 "$work/bare/ailangc" --require-target sdk --target "$native_target"
+printf '%s\n' 'Target registry, equivalent native compilation, and capability diagnostics verified.'
