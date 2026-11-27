@@ -231,6 +231,49 @@ write("paths ok\\n");
         completed = invoke(runner, image, cwd=root)
         assert completed.stdout == b"paths ok\n" and not completed.stderr, completed
 
+    program.write_text("""\
+import { directoryOpen, fileClose, fileCreate, fileMode, fileOpen, fileSize,
+    fileSync, regularFileOpen } from "std/fs";
+import { fileRead, fileWrite, fileWriteAll } from "std/io";
+const path = 10000;
+const buffer = 20000;
+copyBytes(path, "файл с пробелом.bin\\0");
+const output = fileCreate(path);
+if (output < 0 || fileCreate(path) !== -17 || linuxIo(52, 0, 0, 0) <= 0) { fail(); }
+let index = 0;
+while (index < 4096) {
+    memory[buffer + index] = index % 256;
+    index = index + 1;
+}
+if (fileWriteAll(output, buffer, 4096) !== 0 || fileSize(output) !== 4096) { fail(); }
+memory[buffer] = 256;
+if (fileWrite(output, buffer, 1) !== -22 || fileSize(output) !== 4096
+    || fileSync(output) !== 0 || fileClose(output) !== 0) { fail(); }
+const input = regularFileOpen(path);
+if (input < 0 || fileRead(input, buffer, 4096) !== 4096
+    || fileRead(input, buffer, 1) !== 0 || fileClose(input) !== 0) { fail(); }
+index = 0;
+while (index < 4096) {
+    if (memory[buffer + index] !== index % 256) { fail(); }
+    index = index + 1;
+}
+copyBytes(15000, ".\\0");
+const directory = directoryOpen(15000);
+if (directory < 0 || fileMode(directory) / 4096 !== 4 || fileClose(directory) !== 0
+    || directoryOpen(path) !== -20 || fileClose(-1) !== -9
+    || fileOpen(-1) !== -22 || fileOpen(40000) !== -22) { fail(); }
+write("file descriptors ok\\n");
+""")
+    for profile in ("debug", "release"):
+        flags = ("--release",) if profile == "release" else ()
+        invoke(compiler, program, "-o", image, "--target", target, *flags)
+        if runner:
+            completed = invoke(runner, image, cwd=root)
+            assert completed.stdout == b"file descriptors ok\n" and not completed.stderr, completed
+            created = root / "файл с пробелом.bin"
+            assert created.read_bytes() == bytes(range(256)) * 16
+            created.unlink()
+
     (root / "src").mkdir()
     (root / "tests").mkdir()
     manifest = root / "ailang.toml"

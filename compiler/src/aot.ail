@@ -2243,7 +2243,7 @@ function copyIoEntry(path, done, pathA) {
 }
 
 function ioDispatch(service, target) {
-    emitBytes(0xf88348, 3); emitByte(service); // cmp rax, service
+    emitBytes(0xf88348, 3); emitByte((service + 256) % 256); // cmp rax, sign-extended imm8
     branch(0x84, target);
 }
 
@@ -3255,10 +3255,12 @@ function winPathDestination() { return 1120; }
 function winPathCapacity() { return 1128; }
 function winPathCount() { return 1136; }
 function winPathHandle() { return 1144; }
+function winOriginalInput() { return 1152; }
 function winUtf8Path() { return 3 * page(); }
 function winWidePath() { return 4 * page(); } // 4096 UTF-16 code units, two pages
 function winPendingOutput() { return 6 * page(); }
 function winNameBuffer() { return 8 * page(); } // two pages of UTF-16
+function winFileBuffer() { return 10 * page(); }
 // CreateProcessW limits the command line to 32767 UTF-16 code units.
 function winArgCapacity() { return 3 * 32768; }
 
@@ -3312,6 +3314,7 @@ function winInitialize(allocationError) {
     emitBytes(0x24848d48, 4); emitBytes(0xfd800000, 4); // 40 MiB below entry rsp
     saveContext(0, stackFloor());
     winStream(10, winInput());
+    saveContext(0, winOriginalInput());
     winStream(11, winOutput());
     winStream(12, winDiagnostic());
     winApi(4); // GetProcessHeap
@@ -3650,16 +3653,24 @@ function winPathOutput(entry, systemError, invalid, tooLong) {
 function winPathError(entry, invalid, tooLong) {
     const missing = label();
     const denied = label();
+    const badHandle = label();
+    const exists = label();
+    const endOfPipe = label();
     const notDirectory = label();
     bind(entry);
     winApi(7); // GetLastError
     ioDispatch(2, missing); // ERROR_FILE_NOT_FOUND
     ioDispatch(3, missing); // ERROR_PATH_NOT_FOUND
     ioDispatch(5, denied); // ERROR_ACCESS_DENIED
+    ioDispatch(6, badHandle); // ERROR_INVALID_HANDLE
+    ioDispatch(80, exists); // ERROR_FILE_EXISTS
+    ioDispatch(109, endOfPipe); // ERROR_BROKEN_PIPE
     ioDispatch(122, tooLong); // ERROR_INSUFFICIENT_BUFFER
     ioDispatch(123, invalid); // ERROR_INVALID_NAME
     emitByte(0x3d); emitBytes(206, 4); // ERROR_FILENAME_EXCED_RANGE
     branch(0x84, tooLong);
+    emitByte(0x3d); emitBytes(183, 4); // ERROR_ALREADY_EXISTS
+    branch(0x84, exists);
     emitByte(0x3d); emitBytes(267, 4); // ERROR_DIRECTORY
     branch(0x84, notDirectory);
     negativeResult(-5);
@@ -3669,6 +3680,15 @@ function winPathError(entry, invalid, tooLong) {
     emitByte(0xc3);
     bind(denied);
     negativeResult(-13);
+    emitByte(0xc3);
+    bind(badHandle);
+    negativeResult(-9);
+    emitByte(0xc3);
+    bind(exists);
+    negativeResult(-17);
+    emitByte(0xc3);
+    bind(endOfPipe);
+    negativeResult(-32);
     emitByte(0xc3);
     bind(notDirectory);
     negativeResult(-20);
@@ -3687,16 +3707,24 @@ function winPathRequest(destination, capacity, invalid) {
     saveContext(0, winPathCapacity());
 }
 
-function winPathServices(invalid) {
+function winModeFromAttributes() {
+    const directory = label();
+    emitByte(0xa9); emitBytes(16, 4); // FILE_ATTRIBUTE_DIRECTORY
+    branch(0x85, directory);
+    movImmediate(0, 0x81a4); // regular file, 0644
+    emitByte(0xc3);
+    bind(directory);
+    movImmediate(0, 0x41ed); // directory, 0755
+    emitByte(0xc3);
+}
+
+function winPathServices(widePath, systemError, invalid) {
     const next = label();
     const current = label();
     const executable = label();
     const canonical = label();
     const mode = label();
-    const directory = label();
-    const widePath = label();
     const output = label();
-    const systemError = label();
     const tooLong = label();
     const failedResolve = label();
     const result = label();
@@ -3732,13 +3760,7 @@ function winPathServices(invalid) {
     winApi(15); // GetFileAttributesW
     emitBytes(0xfff883, 3); // cmp eax, INVALID_FILE_ATTRIBUTES
     branch(0x84, systemError);
-    emitByte(0xa9); emitBytes(16, 4); // FILE_ATTRIBUTE_DIRECTORY
-    branch(0x85, directory);
-    movImmediate(0, 0x81a4); // regular file, 0644
-    emitByte(0xc3);
-    bind(directory);
-    movImmediate(0, 0x41ed); // directory, 0755
-    emitByte(0xc3);
+    winModeFromAttributes();
 
     bind(canonical);
     winPathRequest(2, 3, invalid);
@@ -3769,12 +3791,248 @@ function winPathServices(invalid) {
     bind(next);
 }
 
+function winFileHandle(entry) {
+    const done = label();
+    const invalid = label();
+    const input = label();
+    const output = label();
+    const diagnostic = label();
+    bind(entry);
+    loadRegister(1, 1);
+    emitBytes(0xc98548, 3); // test rcx, rcx
+    branch(0x88, invalid);
+    branch(0x84, input);
+    emitBytes(0x01f98348, 4); // cmp rcx, 1
+    branch(0x84, output);
+    emitBytes(0x02f98348, 4); // cmp rcx, 2
+    branch(0x84, diagnostic);
+    jump(done);
+    bind(input);
+    loadContext(1, winOriginalInput());
+    jump(done);
+    bind(output);
+    loadContext(1, winOutput());
+    jump(done);
+    bind(diagnostic);
+    loadContext(1, winDiagnostic());
+    jump(done);
+    bind(invalid);
+    emitBytes(0xc931, 2); // use NULL for invalid descriptors, never a Win32 pseudo-handle
+    bind(done);
+    emitByte(0xc3);
+}
+
+function winFileStatus(systemError) {
+    emitBytes(0xc085, 2);
+    branch(0x84, systemError);
+    emitBytes(0xc031, 2);
+    emitByte(0xc3);
+}
+
+record WinFilePaths { widePath: i64, systemError: i64, result: i64 }
+
+function winFileOpen(entry, path, access, creation, attributes, check, labels: WinFilePaths) {
+    bind(entry);
+    loadRegister(0, path);
+    call(labels.widePath);
+    emitBytes(0xc08548, 3);
+    branch(0x88, labels.result);
+    contextAddress(1, winWidePath());
+    winCreateFile(access, creation, attributes, labels.systemError);
+    if (check) { jump(check); }
+    else { emitByte(0xc3); }
+}
+
+function winValidateFile(entry, directory, systemError) {
+    const failed = label();
+    const reparse = label();
+    const wrongType = label();
+    const close = label();
+    bind(entry);
+    saveContext(0, winPathHandle());
+    emitBytes(0xc18948, 3); // mov rcx, rax
+    contextAddress(2, winFileBuffer());
+    winApi(17); // GetFileInformationByHandle
+    emitBytes(0xc085, 2);
+    branch(0x84, failed);
+    contextOperand(0x8b, 0, winFileBuffer(), false);
+    emitByte(0xa9); emitBytes(0x400, 4); // FILE_ATTRIBUTE_REPARSE_POINT
+    branch(0x85, reparse);
+    if (directory) {
+        emitByte(0xa9); emitBytes(16, 4);
+        branch(0x84, wrongType);
+    }
+    loadContext(0, winPathHandle());
+    emitByte(0xc3);
+    bind(failed);
+    call(systemError);
+    jump(close);
+    bind(reparse);
+    negativeResult(-40);
+    jump(close);
+    bind(wrongType);
+    negativeResult(-20);
+    bind(close);
+    emitByte(0x50); // preserve the original error across CloseHandle
+    loadContext(1, winPathHandle());
+    winApi(12);
+    emitByte(0x58);
+    emitByte(0xc3);
+}
+
+function winFileTransfer(entry, writing, handle, systemError, invalid) {
+    const transfer = label();
+    const loop = label();
+    const done = label();
+    bind(entry);
+    loadRegister(8, 3);
+    emitBytes(0xf88149, 3); emitBytes(page(), 4); // cmp r8, block limit
+    branch(0x87, invalid);
+    movImmediate(0, 1048576);
+    emitBytes(0xc0294c, 3); // sub rax, r8
+    loadRegister(2, 2);
+    emitBytes(0xc23948, 3); // cmp rdx, rax
+    branch(0x87, invalid);
+    emitBytes(0xd33c8d48, 4); // lea rdi, [rbx + rdx*8]
+    contextAddress(6, winFileBuffer());
+    if (writing) {
+        emitBytes(0xc1894c, 3); // mov rcx, r8
+        emitBytes(0xc98548, 3);
+        branch(0x84, transfer);
+        bind(loop);
+        emitBytes(0x078b48, 3); // mov rax, [rdi]
+        emitBytes(0x3d48, 2); emitBytes(255, 4);
+        branch(0x87, invalid);
+        emitBytes(0x0688, 2); // mov byte [rsi], al
+        emitBytes(0xc6ff48, 3); // inc rsi
+        emitBytes(0x08c78348, 4); // add rdi, 8
+        emitBytes(0xc9ff48, 3); // dec rcx
+        branch(0x85, loop);
+    }
+    bind(transfer);
+    call(handle);
+    contextAddress(2, winFileBuffer());
+    contextAddress(9, winTransfer());
+    if (writing) { winApi(2); } else { winApi(1); }
+    emitBytes(0xc085, 2);
+    if (writing) { branch(0x84, systemError); }
+    else {
+        const success = label();
+        branch(0x85, success);
+        call(systemError);
+        ioDispatch(-32, done); // EOF when a pipe's write handle closes
+        emitByte(0xc3);
+        bind(done);
+        emitBytes(0xc031, 2);
+        emitByte(0xc3);
+        bind(success);
+    }
+    contextOperand(0x8b, 0, winTransfer(), false);
+    if (!writing) {
+        const completed = label();
+        emitBytes(0xc085, 2);
+        branch(0x84, completed);
+        emitBytes(0xc189, 2); // mov ecx, eax
+        bind(loop);
+        emitBytes(0x16b60f, 3); // movzx edx, byte [rsi]
+        emitBytes(0x178948, 3); // mov [rdi], rdx
+        emitBytes(0xc6ff48, 3);
+        emitBytes(0x08c78348, 4);
+        emitBytes(0xc9ff, 2);
+        branch(0x85, loop);
+        bind(completed);
+    }
+    emitByte(0xc3);
+}
+
+function winFileServices(widePath, systemError, invalid) {
+    const next = label();
+    const openRead = label();
+    const create = label();
+    const createPath = label();
+    const openDirectory = label();
+    const openFollowing = label();
+    const readBlock = label();
+    const writeBlock = label();
+    const close = label();
+    const sync = label();
+    const mode = label();
+    const size = label();
+    const process = label();
+    const handle = label();
+    const checked = label();
+    const checkedDirectory = label();
+    const unsupported = label();
+    const result = label();
+    const paths = WinFilePaths { widePath: widePath, systemError: systemError, result: result };
+    ioDispatch(1, openRead);
+    ioDispatch(3, create);
+    ioDispatch(4, openDirectory);
+    ioDispatch(5, readBlock);
+    ioDispatch(6, writeBlock);
+    ioDispatch(7, close);
+    ioDispatch(8, sync);
+    ioDispatch(11, mode);
+    ioDispatch(13, size);
+    ioDispatch(52, process);
+    ioDispatch(54, openFollowing);
+    jump(next);
+    winFileHandle(handle);
+    winValidateFile(checked, false, systemError);
+    winValidateFile(checkedDirectory, true, systemError);
+    winFileOpen(openRead, 1, 0x80000000, 3, 0x02200000, checked, paths);
+    winFileOpen(openDirectory, 1, 0x80, 3, 0x02200000, checkedDirectory, paths);
+    winFileOpen(openFollowing, 1, 0x80000000, 3, 0x02000000, 0, paths);
+    bind(create);
+    loadRegister(0, 1);
+    ioDispatch(-100, createPath); // AT_FDCWD
+    jump(unsupported);
+    winFileOpen(createPath, 2, 0x40000000, 1, 128, 0, paths);
+    winFileTransfer(readBlock, false, handle, systemError, invalid);
+    winFileTransfer(writeBlock, true, handle, systemError, invalid);
+    bind(close);
+    call(handle);
+    winApi(12); // CloseHandle
+    winFileStatus(systemError);
+    bind(sync);
+    call(handle);
+    winApi(18); // FlushFileBuffers
+    winFileStatus(systemError);
+    bind(mode);
+    call(handle);
+    contextAddress(2, winFileBuffer());
+    winApi(17);
+    emitBytes(0xc085, 2);
+    branch(0x84, systemError);
+    contextOperand(0x8b, 0, winFileBuffer(), false);
+    winModeFromAttributes();
+    bind(size);
+    call(handle);
+    contextAddress(2, winFileBuffer());
+    winApi(19); // GetFileSizeEx
+    emitBytes(0xc085, 2);
+    branch(0x84, systemError);
+    loadContext(0, winFileBuffer());
+    emitByte(0xc3);
+    bind(process);
+    winApi(20); // GetCurrentProcessId
+    emitBytes(0xc089, 2);
+    jump(result);
+    bind(unsupported);
+    negativeResult(-38);
+    bind(result);
+    emitByte(0xc3);
+    bind(next);
+}
+
 function winValueRuntime() {
     const arena = label();
     const values = label();
     const work = label();
     const offset = label();
     const invalid = label();
+    const widePath = label();
+    const systemError = label();
     let ffi = 0;
     let ffiBytes = 0;
     if (ffiMode()) { ffi = label(); }
@@ -3792,7 +4050,8 @@ function winValueRuntime() {
     ioDispatch(56, work);
     ioDispatch(57, work);
     ioDispatch(58, work);
-    winPathServices(invalid);
+    winPathServices(widePath, systemError, invalid);
+    winFileServices(widePath, systemError, invalid);
     negativeResult(-38);
     emitByte(0xc3);
     winLegacyIo(invalid);
