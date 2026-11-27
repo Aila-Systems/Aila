@@ -137,16 +137,26 @@ CPP
 printf '%s\n' "constexpr char suffix = '!';" > "$app/нативный код/данные.hpp"
 cat > "$app/src/main.ail" <<'AILANG'
 import { freeze } from "std/bytes";
+import { Arguments } from "std/cli";
 import { callBytes } from "std/ffi-bytes";
 const input = Bytes("abc");
 const output = Buffer.bytes(4);
 if (callBytes(Bytes("upper"), input, 0, 3, use output, 3) !== 3
     || callBytes(Bytes("suffix"), input, 0, 1, use output, 1) !== 1
     || freeze(give output) !== Bytes("ABC!")) { fail(); }
+const args = new Arguments();
+const first = args.get(1);
+if (first.present()) {
+    const second = args.get(2);
+    const third = args.get(3);
+    if (first.bytes() !== Bytes("раз два") || second.bytes() !== Bytes("")
+        || third.bytes() !== Bytes("a\"b\\c")) { fail(); }
+}
 write("native adapters ok\n");
 AILANG
 cp "$app/src/main.ail" "$app/tests/adapters.ail"
 cd "$app"
+printf '%s\n' 'native adapters ok' > "$work/ffi-expected"
 for profile in debug release; do
     set --
     if [ "$profile" = release ]; then set -- --release; fi
@@ -156,5 +166,44 @@ for profile in debug release; do
     fi
     grep -Fxq 'PASS adapters.ail' "$work/ffi-test"
     grep -Fxq '1 passed, 0 failed' "$work/ffi-test"
-    printf '%s\n' "Native Win64 C/C++ adapter test passed in $profile."
+    if ! "$runner" "$launcher" build "$@" > "$work/ffi-build" 2>&1; then
+        cat "$work/ffi-build" >&2
+        exit 1
+    fi
+    artifact=target/$profile/ffi-client.exe
+    test -f "$artifact" && test ! -L "$artifact"
+    inode=$(stat -c '%i' "$artifact")
+    "$runner" "$launcher" run "$@" -- 'раз два' '' 'a"b\c' > "$work/ffi-run"
+    cmp "$work/ffi-expected" "$work/ffi-run"
+    test "$(stat -c '%i' "$artifact")" = "$inode"
+    entry=$(printf '.\\target\\%s\\ffi-client.exe' "$profile")
+    "$runner" "$entry" 'раз два' '' 'a"b\c' > "$work/ffi-direct"
+    cmp "$work/ffi-expected" "$work/ffi-direct"
+    printf '%s\n' "Win64 C/C++ package build, direct execution, run and test passed in $profile."
 done
+
+bundle_image=$(python3 - "$artifact" <<'PY'
+import sys
+from pathlib import Path
+
+entry = Path(sys.argv[1])
+footer = entry.read_bytes()[-64:]
+assert footer.startswith(b"AILB1\n")
+print(entry.parent / footer[6:].split(b"\0", 1)[0].decode("ascii"))
+PY
+)
+printf '%s\n' 'damaged program' > "$bundle_image"
+"$runner" "$launcher" build --release > "$work/ffi-build" 2>&1
+grep -Fxq 'rebuild: FFI program' "$work/ffi-build"
+"$runner" '.\target\release\ffi-client.exe' > "$work/ffi-direct"
+cmp "$work/ffi-expected" "$work/ffi-direct"
+
+sha256sum "$artifact" > "$work/ffi-image.sha256"
+printf '%s\n' '#error invalid adapter input' > "$app/нативный код/данные.hpp"
+status=0
+"$runner" "$launcher" build --release > "$work/ffi-build" 2>&1 || status=$?
+test "$status" = 2
+grep -Fq 'build FFI adapter failed' "$work/ffi-build"
+sha256sum --check "$work/ffi-image.sha256"
+"$runner" '.\target\release\ffi-client.exe' > "$work/ffi-direct"
+cmp "$work/ffi-expected" "$work/ffi-direct"

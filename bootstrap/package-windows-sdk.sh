@@ -31,6 +31,8 @@ sh "$stdlib/native/build-ffi.sh" --windows "$stdlib/native/ffi.c" "$suite/libail
 
 mingw=${MINGW_CC:-x86_64-w64-mingw32-gcc}
 sysroot=${AILANG_MINGW_SYSROOT:-/usr/x86_64-w64-mingw32/sys-root/mingw}
+"$mingw" -std=c11 -O2 -Wall -Wextra -Werror -static -Wl,--no-insert-timestamp \
+    "$stdlib/native/ffi-launch-win64.c" "$stdlib/native/process-win64.c" -o "$suite/ailang-ffi-launch.exe"
 bridge_version=$("$mingw" --version | sed -n '1p')
 linker=$("$mingw" -print-prog-name=ld)
 linker_version=$("$linker" --version | sed -n '1p')
@@ -50,7 +52,7 @@ sdk_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$suite/stdlib/ailang.toml
         printf 'libffi-version\t%s\n' "$ffi_version"
     fi
 } > "$suite/build-info.tsv"
-(cd "$suite" && sha256sum ailang.exe ailangc.exe ailang-build.exe ailang-fmt.exe libailang-ffi.dll > SHA256SUMS)
+(cd "$suite" && sha256sum ailang.exe ailangc.exe ailang-build.exe ailang-fmt.exe ailang-ffi-launch.exe libailang-ffi.dll > SHA256SUMS)
 
 python3 - "$suite" "$work/archive.zip" <<'PY'
 import struct
@@ -59,7 +61,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 root, archive = map(Path, sys.argv[1:])
-for name in ("ailang.exe", "ailangc.exe", "ailang-build.exe", "ailang-fmt.exe", "libailang-ffi.dll"):
+for name in ("ailang.exe", "ailangc.exe", "ailang-build.exe", "ailang-fmt.exe", "ailang-ffi-launch.exe", "libailang-ffi.dll"):
     data = (root / name).read_bytes()
     if data[:2] != b"MZ":
         raise SystemExit(f"{name} is missing its DOS header")

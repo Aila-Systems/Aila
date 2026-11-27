@@ -246,6 +246,21 @@ done:
     return status;
 }
 
+int64_t ailang_execute_windows_image(const wchar_t *executable, wchar_t *line)
+{
+    PROCESS_INFORMATION process = {0};
+    const int launched = launch_child(executable, line, -1, -1, NULL, &process);
+    if (launched < 0)
+        return launched;
+    CloseHandle(process.hThread);
+    DWORD status;
+    const BOOL exited = WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0
+        && GetExitCodeProcess(process.hProcess, &status);
+    const int64_t result = exited ? (int64_t)status : windows_error(GetLastError());
+    CloseHandle(process.hProcess);
+    return result;
+}
+
 static struct child *find_child(int64_t pid)
 {
     for (struct child *child = children; child != NULL; child = child->next) {

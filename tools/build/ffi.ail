@@ -5,13 +5,14 @@ import { startBuildTiming } from "./timing.ail";
 import { timingCache } from "std/build-timing";
 import { endPlanStep, planDependencies, planNumber, planOutputs, planStep, planString } from "./plan.ail";
 import { addProviderTrace, prepareProviderInputs, recordProviderTrace } from "./provider-inputs.ail";
-import { fileClose, fileSize, pathReadLink, pathRemove, pathSymbolicLink, regularFileOpen } from "std/fs";
-import { fileReaderByte, fileReaderInit } from "std/io";
+import { fileAppend, fileClose, fileSize, fileSync, pathReadLink, pathRemove, pathSymbolicLink, regularFileOpen } from "std/fs";
+import { fileRead, fileReaderByte, fileReaderInit, fileWriteAll } from "std/io";
 import { cStringLength, equalBytes, parseUnsignedDecimal } from "std/text";
 
 // Metadata fields point into the captured package report at 520000..839999.
 // 410..441 holds pairs of library names and source paths. 450..483 holds
-// the bridge and companion paths in the staged or published bundle.
+// the bridge and companion paths in the staged or published bundle. Native
+// Windows also verifies the program behind its published launcher.
 function metadataError() { writeError("invalid compiler FFI metadata\n"); fail(); }
 
 function ffiField(limit) {
@@ -127,6 +128,10 @@ export function fingerprintFfiInputs() {
     const bridge = memory[387];
     const source = memory[388];
     fingerprintFile(bridge, bridge);
+    if (nativeWindowsFfi()) {
+        nativeWindowsLauncher(934096);
+        fingerprintFile(934096, 934096);
+    }
     if (memory[source] !== 0) {
         fingerprintFile(source, source);
         copyBytes(856200, "compiled FFI bridge\0");
@@ -222,6 +227,11 @@ function windowsSdkFile(name, output) {
     joinPath(930000, name, output);
 }
 
+function nativeWindowsLauncher(output) {
+    copyBytes(856200, "ailang-ffi-launch.exe\0");
+    windowsSdkFile(856200, output);
+}
+
 function windowsToolPath(path) {
     if (memory[path] === 47 && memory[path + 2] === 58) { return path + 1; }
     return path;
@@ -297,9 +307,43 @@ export function stageCompiledFfi(stage, trackInputs) {
     }
 }
 
+// A native Windows entry carries the same relative path as the Unix symlink,
+// in a fixed-size footer on the SDK's launcher executable.
+function readWindowsBundleFooter(artifact) {
+    const tail = 943000;
+    const width = 64;
+    nativeWindowsLauncher(938192);
+    const launcher = regularFileOpen(938192);
+    if (launcher < 0) { return -1; }
+    let skip = fileSize(launcher);
+    fileClose(launcher);
+    const fd = regularFileOpen(artifact);
+    if (fd < 0) { return -1; }
+    let count = -1;
+    if (skip > 0 && fileSize(fd) === skip + width) {
+        while (skip > 0) {
+            let block = skip;
+            if (block > 4096) { block = 4096; }
+            const consumed = fileRead(fd, 944000, block);
+            if (consumed <= 0) { break; }
+            skip = skip - consumed;
+        }
+        if (skip === 0) { count = fileRead(fd, tail, width); }
+    }
+    if (fileClose(fd) < 0 || count !== width) { return -1; }
+    const magic = copyBytes(856200, "AILB1\n");
+    if (!equalBytes(856200, tail, magic)) { return -1; }
+    const length = cStringLength(tail + magic, width - magic);
+    if (length < 0) { return -1; }
+    textCopy(tail + magic, 930000, length);
+    return length;
+}
+
 function publishedBundle(profile, artifact) {
     const link = 930000;
-    const length = pathReadLink(artifact, link, 4096);
+    let length = -1;
+    if (nativeWindowsFfi()) { length = readWindowsBundleFooter(artifact); }
+    else { length = pathReadLink(artifact, link, 4096); }
     const prefix = copyBytes(856100, ".ailang-");
     let suffix = 0;
     if (windowsFfi()) { suffix = copyBytes(856120, "/program.exe"); }
@@ -317,12 +361,18 @@ function publishedBundle(profile, artifact) {
     return true;
 }
 
+function stagedWindowsFfiProgram() {
+    copyBytes(856200, "program.exe\0");
+    joinPath(934096, 856200, 938192);
+    return 938192;
+}
+
 export function windowsFfiImage(profile, artifact) {
+    if (nativeWindowsFfi()) { return artifact; }
     if (!publishedBundle(profile, artifact)) {
         writeError("cannot resolve the published Windows FFI bundle\n"); fail();
     }
-    copyBytes(856200, "program.exe\0"); joinPath(934096, 856200, 938192);
-    return 938192;
+    return stagedWindowsFfiProgram();
 }
 
 export function reuseFfiBundle(profile, artifact) {
@@ -333,7 +383,14 @@ export function reuseFfiBundle(profile, artifact) {
         return false;
     }
     ffiFilePaths(934096);
-    return reuseFingerprintWithFiles(artifact, 450, ffiFileCount());
+    let count = ffiFileCount();
+    if (nativeWindowsFfi()) {
+        copyBytes(856128, "FFI program\0");
+        memory[450 + count * 2] = 856128;
+        memory[451 + count * 2] = stagedWindowsFfiProgram();
+        count = count + 1;
+    }
+    return reuseFingerprintWithFiles(artifact, 450, count);
 }
 
 function binaryInteger(reader, width) {
@@ -439,10 +496,35 @@ export function publishFfiBundle(profile, stage, image, artifact) {
         i = i + 1;
     }
     const relative = image + textSize(profile) + 1;
+    if (nativeWindowsFfi()) { nativeWindowsLauncher(934096); }
     copyBytes(856200, ".publish\0"); joinPath(stage, 856200, 930000);
+    if (nativeWindowsFfi()) {
+        copyArtifact(934096, 930000);
+        addWindowsBundleFooter(relative, 930000);
+        copyBytes(856128, "FFI program\0"); fingerprintFile(856128, image);
+        publishFingerprintEntry(930000, artifact, 930000);
+        return;
+    }
     const result = pathSymbolicLink(relative, 930000);
     copyBytes(856200, "create FFI bundle entry\0"); hostCheck(result, 856200);
     publishFingerprintEntry(image, artifact, 930000);
+}
+
+function addWindowsBundleFooter(relative, entry) {
+    const tail = 943000;
+    const width = 64;
+    const magic = copyBytes(tail, "AILB1\n");
+    const size = textSize(relative);
+    if (magic + size >= width) { writeError("FFI bundle path is too long\n"); fail(); }
+    const end = textCopy(relative, tail + magic, size);
+    let offset = end;
+    while (offset < tail + width) { memory[offset] = 0; offset = offset + 1; }
+    copyBytes(856200, "write Windows FFI bundle entry\0");
+    const fd = hostCheck(fileAppend(entry), 856200);
+    let status = fileWriteAll(fd, tail, width);
+    if (status >= 0) { status = fileSync(fd); }
+    const closed = fileClose(fd);
+    hostCheck(status, 856200); hostCheck(closed, 856200);
 }
 
 export function removeFfiBundle(stage) {
