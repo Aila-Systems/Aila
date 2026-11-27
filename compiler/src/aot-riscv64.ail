@@ -1,0 +1,499 @@
+import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
+import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
+import { elfHeader, putLittleEndian, segment, zeros } from "./elf.ail";
+import { timingFinish, timingStart } from "std/build-timing";
+
+// Linux RV64GC/LP64D. s0 and s1 address the Core register file and memory.
+// s2..s4 hold the stdout buffer, s5 the call depth, s6 the stack floor,
+// and s7 the process entry stack. Reserve t0 for PC-relative references.
+function rvPage() { return 4096; }
+function rvImageBase() { return 0x400000; }
+function rvDataBase() { return 65536 * 65536; }
+function rvMemorySize() { return 1048576; } // 64-bit cells
+function rvStackFloor() { return rvDataBase() + rvPage() + rvMemorySize() * 8; }
+function rvStackTop() { return rvStackFloor() + 0x2800000; }
+
+function rvLabel() {
+    const label = memory[1];
+    memory[1] = label + 1;
+    return label;
+}
+
+function rvBind(label) { arenaWrite(1, label, memory[0] + 1); }
+
+function rvWord(word) {
+    arenaWrite(3, memory[0], word);
+    memory[0] = memory[0] + 1;
+}
+
+function rvI(opcode, kind, dest, source, immediate) {
+    return opcode + dest * 128 + kind * 4096 + source * 32768
+        + (immediate + 4096) % 4096 * 1048576;
+}
+
+function rvR(kind, variant, dest, left, right) {
+    rvWord(0x33 + dest * 128 + kind * 4096 + left * 32768 + right * 1048576 + variant * 33554432);
+}
+
+function rvStore(kind, source, base, offset) {
+    const bits = (offset + 4096) % 4096;
+    rvWord(0x23 + bits % 32 * 128 + kind * 4096 + base * 32768
+        + source * 1048576 + bits / 32 * 33554432);
+}
+
+function rvAddSmall(dest, source, value) { rvWord(rvI(0x13, 0, dest, source, value)); }
+function rvMove(dest, source) { rvAddSmall(dest, source, 0); }
+function rvShift(dest, source, value) { rvWord(rvI(0x13, 1, dest, source, value)); }
+function rvLoad64(dest, base, offset) { rvWord(rvI(0x03, 3, dest, base, offset)); }
+function rvLoadByte(dest, base, offset) { rvWord(rvI(0x03, 4, dest, base, offset)); }
+function rvRet() { rvWord(rvI(0x67, 0, 0, 1, 0)); }
+
+function rvImmediate(dest, value) {
+    if (value >= -2048 && value <= 2047) {
+        rvAddSmall(dest, 0, value);
+        return;
+    }
+    let high = value / 4096;
+    let low = value % 4096;
+    if (low > 2047) { high = high + 1; low = low - 4096; }
+    else if (low < -2048) { high = high - 1; low = low + 4096; }
+    rvImmediate(dest, high);
+    rvShift(dest, dest, 12);
+    if (low) { rvAddSmall(dest, dest, low); }
+}
+
+function rvReference(secondOpcode, dest, target) {
+    const reference = memory[2] * 2;
+    arenaWrite(2, reference, memory[0]);
+    arenaWrite(2, reference + 1, target);
+    memory[2] = memory[2] + 1;
+    rvWord(0x17 + 5 * 128); // auipc t0, high
+    rvWord(rvI(secondOpcode, 0, dest, 5, 0));
+}
+
+function rvJump(target) { rvReference(0x67, 0, target); }
+function rvCall(target) { rvReference(0x67, 1, target); }
+function rvAddress(dest, target) { rvReference(0x13, dest, target); }
+
+function rvBranch(condition, left, right, target) {
+    let inverse = condition + 1;
+    if (condition % 2) { inverse = condition - 1; }
+    // Invert the condition and skip the two-instruction jump (+12 bytes).
+    rvWord(0x63 + 6 * 256 + inverse * 4096 + left * 32768 + right * 1048576);
+    rvJump(target);
+}
+
+function rvFixupReferences() {
+    let reference = 0;
+    while (reference < memory[2] * 2) {
+        const slot = arenaRead(2, reference);
+        const label = arenaRead(1, arenaRead(2, reference + 1));
+        if (!label) { writeError("unbound RISC-V machine label\n"); fail(); }
+        const delta = (label - 1 - slot) * 4;
+        let low = delta % 4096;
+        if (low > 2047) { low = low - 4096; }
+        else if (low < -2048) { low = low + 4096; }
+        const high = (delta - low) / 4096;
+        if (high < -524288 || high >= 524288) {
+            rejectBackendOperation(Bytes("TARGET006 RISC-V machine reference is out of range"));
+        }
+        arenaWrite(3, slot, arenaRead(3, slot) + (high + 1048576) % 1048576 * 4096);
+        arenaWrite(3, slot + 1, arenaRead(3, slot + 1) + (low + 4096) % 4096 * 1048576);
+        reference = reference + 2;
+    }
+}
+
+record RvRuntime {
+    haltEntry: i64, failEntry: i64, readEntry: i64, writeEntry: i64,
+    diagnosticEntry: i64, arguments: i64, stackFull: i64, emptyStack: i64,
+    addressError: i64, divisionError: i64, remainderError: i64, fallthrough: i64,
+}
+
+function rvLoadCore(dest, cell) { rvLoad64(dest, 8, cell * 8); }
+function rvStoreCore(source, cell) { rvStore(3, source, 8, cell * 8); }
+
+function rvPushLink() {
+    rvAddSmall(2, 2, -16);
+    rvStore(3, 1, 2, 0);
+}
+
+function rvPopLink() {
+    rvLoad64(1, 2, 0);
+    rvAddSmall(2, 2, 16);
+}
+
+function rvHelper(target) {
+    rvPushLink();
+    rvCall(target);
+    rvPopLink();
+}
+
+function rvStackCheck(error) {
+    rvImmediate(6, 65536);
+    rvBranch(7, 21, 6, error); // bgeu
+    rvBranch(6, 2, 22, error); // bltu
+}
+
+function rvSnapshot(save) {
+    rvAddSmall(10, 8, 8);
+    rvAddSmall(11, 2, 8);
+    if (!save) {
+        rvAddSmall(10, 2, 8);
+        rvAddSmall(11, 8, 8);
+    }
+    rvImmediate(12, 63);
+    const loop = rvLabel();
+    rvBind(loop);
+    rvLoad64(13, 10, 0);
+    rvStore(3, 13, 11, 0);
+    rvAddSmall(10, 10, 8);
+    rvAddSmall(11, 11, 8);
+    rvAddSmall(12, 12, -1);
+    rvBranch(1, 12, 0, loop); // bne
+}
+
+function rvCoreCall(target, save, runtime: RvRuntime) {
+    rvStackCheck(runtime.stackFull);
+    rvAddSmall(21, 21, 1);
+    rvPushLink();
+    if (save) {
+        rvAddSmall(2, 2, -512);
+        rvSnapshot(true);
+    }
+    rvCall(target);
+    if (save) {
+        rvSnapshot(false);
+        rvAddSmall(2, 2, 512);
+    }
+    rvPopLink();
+    rvAddSmall(21, 21, -1);
+}
+
+function rvDivision(op, runtime: RvRuntime) {
+    let error = runtime.divisionError;
+    if (op === 8) { error = runtime.remainderError; }
+    rvBranch(0, 11, 0, error);
+    rvImmediate(6, -1);
+    const divide = rvLabel();
+    rvBranch(1, 11, 6, divide);
+    rvImmediate(6, -2147483648 * 65536 * 65536);
+    rvBranch(0, 10, 6, error);
+    rvBind(divide);
+    if (op === 7) { rvR(4, 1, 10, 10, 11); } // div
+    else { rvR(6, 1, 10, 10, 11); } // rem
+}
+
+function rvBinary(op, a, b, c, runtime: RvRuntime) {
+    rvLoadCore(10, b);
+    rvLoadCore(11, c);
+    if (op === 4) { rvR(0, 0, 10, 10, 11); } // add
+    else if (op === 5) { rvR(0, 32, 10, 10, 11); } // sub
+    else if (op === 6) { rvR(0, 1, 10, 10, 11); } // mul
+    else if (op === 7 || op === 8) { rvDivision(op, runtime); }
+    else if (op === 9) {
+        rvR(4, 0, 10, 10, 11); // xor
+        rvWord(rvI(0x13, 3, 10, 10, 1)); // seqz
+    } else { rvR(2, 0, 10, 10, 11); } // slt
+    rvStoreCore(10, a);
+}
+
+function rvMemory(op, a, b, runtime: RvRuntime) {
+    if (op === 17) { rvLoadCore(10, b); }
+    else { rvLoadCore(10, a); }
+    rvImmediate(6, rvMemorySize());
+    rvBranch(7, 10, 6, runtime.addressError);
+    rvShift(10, 10, 3);
+    rvR(0, 0, 10, 10, 9);
+    if (op === 17) {
+        rvLoad64(11, 10, 0);
+        rvStoreCore(11, a);
+    } else {
+        rvLoadCore(11, b);
+        rvStore(3, 11, 10, 0);
+    }
+}
+
+function rvUnsupported(op) {
+    if (!memory[137]) { writeError("RISC-V Core opcode "); printDecimal(op); writeError("\n"); }
+    rejectBackendOperation(Bytes("TARGET006 instruction is unavailable in the Linux RISC-V backend"));
+}
+
+function rvCoreInstruction(op, a, b, c, runtime: RvRuntime) {
+    if (op === 0) { rvJump(runtime.haltEntry); }
+    else if (op === 1) { rvJump(runtime.failEntry); }
+    else if (op === 2) { rvImmediate(10, b); rvStoreCore(10, a); }
+    else if (op === 3) { rvLoadCore(10, b); rvStoreCore(10, a); }
+    else if (op >= 4 && op <= 10) { rvBinary(op, a, b, c, runtime); }
+    else if (op === 11) { rvJump(a); }
+    else if (op === 12) { rvLoadCore(10, a); rvBranch(0, 10, 0, b); }
+    else if ((op === 13 || op === 19) && !b && !c) { rvCoreCall(a, op === 19, runtime); }
+    else if (op === 14) { rvBranch(0, 21, 0, runtime.emptyStack); rvRet(); }
+    else if (op === 15) { rvHelper(runtime.readEntry); rvStoreCore(10, a); }
+    else if (op === 16) { rvLoadCore(10, a); rvHelper(runtime.writeEntry); }
+    else if (op === 17 || op === 18) { rvMemory(op, a, b, runtime); }
+    else if (op === 20) { rvLoadCore(10, a); rvHelper(runtime.diagnosticEntry); }
+    else if (op === 21) {
+        rvLoadCore(10, b);
+        rvLoadCore(11, c);
+        rvHelper(runtime.arguments);
+        rvStoreCore(10, a);
+    } else if (op === 35) { return; } // eliminated by the frontend
+    else if (op === 39) { rvStackCheck(runtime.stackFull); }
+    else { rvUnsupported(op); }
+}
+
+function rvSyscall(number) {
+    rvImmediate(17, number);
+    rvWord(0x73); // ecall
+}
+
+function rvExit(status) {
+    rvImmediate(10, status);
+    rvSyscall(93);
+    rvWord(0x00100073); // ebreak if the exit syscall returns
+}
+
+function rvStart(allocationError) {
+    rvMove(23, 2); // preserve argc and argv for argument()
+    rvImmediate(8, rvDataBase());
+    rvImmediate(9, rvDataBase() + rvPage());
+    rvImmediate(22, rvStackFloor() + rvPage());
+    rvImmediate(2, rvStackTop());
+    rvImmediate(19, 0);
+    rvImmediate(20, rvPage());
+    rvImmediate(21, 0);
+
+    rvImmediate(10, 0);
+    rvMove(11, 20);
+    rvImmediate(12, 3); // PROT_READ | PROT_WRITE
+    rvImmediate(13, 0x22); // MAP_PRIVATE | MAP_ANONYMOUS
+    rvImmediate(14, -1);
+    rvImmediate(15, 0);
+    rvSyscall(222); // mmap
+    rvBranch(4, 10, 0, allocationError); // blt
+    rvMove(18, 10);
+    rvJump(0);
+}
+
+function rvReadRuntime(entry, error) {
+    const retry = rvLabel();
+    const byteRead = rvLabel();
+    rvBind(entry);
+    rvBind(retry);
+    rvImmediate(10, 0);
+    rvAddSmall(11, 2, 8);
+    rvImmediate(12, 1);
+    rvSyscall(63); // read
+    rvImmediate(6, -4); // EINTR
+    rvBranch(0, 10, 6, retry);
+    rvBranch(4, 10, 0, error);
+    rvBranch(1, 10, 0, byteRead);
+    rvImmediate(10, -1);
+    rvRet();
+    rvBind(byteRead);
+    rvLoadByte(10, 2, 8);
+    rvRet();
+}
+
+function rvArgumentsRuntime(entry, error) {
+    const missing = rvLabel();
+    const loop = rvLabel();
+    const done = rvLabel();
+    rvBind(entry);
+    rvLoad64(6, 23, 0);
+    rvBranch(7, 10, 6, missing);
+    rvShift(10, 10, 3);
+    rvR(0, 0, 10, 23, 10);
+    rvLoad64(12, 10, 8);
+    rvImmediate(10, 0);
+    rvImmediate(6, rvMemorySize());
+    rvBind(loop);
+    rvBranch(7, 11, 6, error);
+    rvLoadByte(13, 12, 0);
+    rvShift(14, 11, 3);
+    rvR(0, 0, 14, 9, 14);
+    rvStore(3, 13, 14, 0);
+    rvBranch(0, 13, 0, done);
+    rvAddSmall(10, 10, 1);
+    rvAddSmall(11, 11, 1);
+    rvAddSmall(12, 12, 1);
+    rvJump(loop);
+    rvBind(done);
+    rvRet();
+    rvBind(missing);
+    rvImmediate(10, -1);
+    rvRet();
+}
+
+function rvAppendRuntime(entry, invalid, allocationError) {
+    const append = rvLabel();
+    rvBind(entry);
+    rvImmediate(6, 256);
+    rvBranch(7, 10, 6, invalid);
+    rvBranch(1, 19, 20, append);
+    rvMove(16, 10);
+    rvMove(10, 18);
+    rvMove(11, 20);
+    rvShift(12, 20, 1);
+    rvImmediate(13, 1); // MREMAP_MAYMOVE
+    rvSyscall(216); // mremap
+    rvBranch(4, 10, 0, allocationError);
+    rvMove(18, 10);
+    rvMove(20, 12);
+    rvMove(10, 16);
+    rvBind(append);
+    rvR(0, 0, 6, 18, 19);
+    rvStore(0, 10, 6, 0);
+    rvAddSmall(19, 19, 1);
+    rvRet();
+}
+
+function rvWriteAll(entry) {
+    const retry = rvLabel();
+    const error = rvLabel();
+    const done = rvLabel();
+    rvBind(entry);
+    rvMove(13, 10);
+    rvBind(retry);
+    rvBranch(0, 12, 0, done);
+    rvMove(10, 13);
+    rvSyscall(64); // write
+    rvImmediate(6, -4);
+    rvBranch(0, 10, 6, retry);
+    rvBranch(5, 0, 10, error);
+    rvR(0, 0, 11, 11, 10);
+    rvR(0, 32, 12, 12, 10);
+    rvJump(retry);
+    rvBind(done);
+    rvImmediate(10, 0);
+    rvRet();
+    rvBind(error);
+    rvImmediate(10, 1);
+    rvRet();
+}
+
+function rvRuntimeMessage(entry, report, size) {
+    rvBind(entry);
+    const message = rvLabel();
+    rvAddress(11, message);
+    rvImmediate(12, size);
+    rvJump(report);
+    rvBind(message);
+    let offset = 0;
+    while (offset < size) {
+        let word = 0;
+        let place = 1;
+        let index = 0;
+        while (index < 4 && offset < size) {
+            word = word + memory[980000 + offset] * place;
+            place = place * 256;
+            offset = offset + 1;
+            index = index + 1;
+        }
+        rvWord(word);
+    }
+}
+
+function rvBuildRuntime(runtime: RvRuntime) {
+    const report = rvLabel();
+    const writeAll = rvLabel();
+    const invalid = rvLabel();
+    const allocationError = rvLabel();
+    const inputError = rvLabel();
+    const outputError = rvLabel();
+    const diagnosticError = rvLabel();
+    rvStart(allocationError);
+    rvReadRuntime(runtime.readEntry, inputError);
+    rvArgumentsRuntime(runtime.arguments, runtime.addressError);
+    rvAppendRuntime(runtime.writeEntry, invalid, allocationError);
+    rvWriteAll(writeAll);
+
+    rvBind(runtime.haltEntry);
+    rvImmediate(10, 1);
+    rvMove(11, 18);
+    rvMove(12, 19);
+    rvCall(writeAll);
+    rvBranch(1, 10, 0, outputError);
+    rvExit(0);
+
+    rvBind(runtime.diagnosticEntry);
+    rvImmediate(6, 256);
+    rvBranch(7, 10, 6, invalid);
+    rvPushLink();
+    rvStore(0, 10, 2, 8);
+    rvImmediate(10, 2);
+    rvAddSmall(11, 2, 8);
+    rvImmediate(12, 1);
+    rvCall(writeAll);
+    rvBranch(1, 10, 0, diagnosticError);
+    rvPopLink();
+    rvRet();
+
+    rvBind(report);
+    rvImmediate(10, 2);
+    rvCall(writeAll);
+    rvBind(diagnosticError);
+    rvExit(2);
+    rvRuntimeMessage(runtime.failEntry, report, copyBytes(980000, "program rejected its input (fail)\n"));
+    rvRuntimeMessage(runtime.stackFull, report, copyBytes(980000, "call stack overflow\n"));
+    rvRuntimeMessage(runtime.emptyStack, report, copyBytes(980000, "return with an empty call stack\n"));
+    rvRuntimeMessage(runtime.addressError, report, copyBytes(980000, "memory address out of range\n"));
+    rvRuntimeMessage(runtime.divisionError, report, copyBytes(980000, "division by zero or overflow\n"));
+    rvRuntimeMessage(runtime.remainderError, report, copyBytes(980000, "remainder by zero or overflow\n"));
+    rvRuntimeMessage(runtime.fallthrough, report, copyBytes(980000, "execution reached the end without halt\n"));
+    rvRuntimeMessage(invalid, report, copyBytes(980000, "write expects a byte in 0..256\n"));
+    rvRuntimeMessage(allocationError, report, copyBytes(980000, "cannot grow stdout buffer\n"));
+    rvRuntimeMessage(inputError, report, copyBytes(980000, "cannot read stdin\n"));
+    rvRuntimeMessage(outputError, report, copyBytes(980000, "cannot write stdout\n"));
+}
+
+function rvEmitElf() {
+    const codeOffset = 64 + 3 * 56;
+    const textEnd = codeOffset + memory[0] * 4;
+    const dataOffset = (textEnd + rvPage() - 1) / rvPage() * rvPage();
+    elfHeader(243, rvImageBase() + codeOffset, 3, 4); // EM_RISCV, EF_RISCV_FLOAT_ABI_DOUBLE
+    segment(1, 5, 0, rvImageBase(), textEnd, textEnd, rvPage());
+    segment(1, 6, dataOffset, rvDataBase(), 0, rvStackTop() - rvDataBase(), rvPage());
+    segment(0x6474e551, 6, 0, 0, 0, 0, 16); // GNU_STACK
+    let index = 0;
+    while (index < memory[0]) {
+        putLittleEndian(arenaRead(3, index), 4);
+        index = index + 1;
+    }
+    zeros(dataOffset - textEnd);
+}
+
+export function emitLinuxRiscv64() {
+    if (ffiMode()) { rejectBackendOperation(Bytes("TARGET006 FFI is unavailable in the Linux RISC-V backend")); }
+    if (memory[115] || memory[116]) {
+        rejectBackendOperation(Bytes("TARGET006 the property oracle is unavailable in the Linux RISC-V backend"));
+    }
+    const machine = timingStart(memory[170]);
+    memory[0] = 0;
+    memory[1] = memory[3];
+    memory[2] = 0;
+    const runtime = RvRuntime {
+        haltEntry: rvLabel(), failEntry: rvLabel(), readEntry: rvLabel(), writeEntry: rvLabel(),
+        diagnosticEntry: rvLabel(), arguments: rvLabel(), stackFull: rvLabel(), emptyStack: rvLabel(),
+        addressError: rvLabel(), divisionError: rvLabel(), remainderError: rvLabel(), fallthrough: rvLabel(),
+    };
+    rvBuildRuntime(runtime);
+    let index = 0;
+    while (index < memory[3]) {
+        const position = coreRecord(index);
+        const op = coreCell(position);
+        const a = coreCell(position + 1);
+        const b = coreCell(position + 2);
+        const c = coreCell(position + 3);
+        validateCoreInstruction(op, a, b, c);
+        rvBind(index);
+        rvCoreInstruction(op, a, b, c, runtime);
+        index = index + 1;
+    }
+    rvJump(runtime.fallthrough);
+    timingFinish(machine, Bytes("compiler"), Bytes("machine-code"));
+    const link = timingStart(memory[170]);
+    rvFixupReferences();
+    rvEmitElf();
+    timingFinish(link, Bytes("compiler"), Bytes("link-elf"));
+}

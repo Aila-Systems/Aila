@@ -38,6 +38,7 @@ python3 native/check-native-publication.py
 sh native/check-targets.sh "$seed"
 AILANGC="$seed" python3 native/check-aarch64.py
 AILANGC="$seed" python3 native/check-windows.py
+AILANGC="$seed" python3 native/check-riscv64.py
 AILANGC="$seed" python3 native/check-target-execution.py
 AILANGC="$seed" python3 native/check-conditionals.py
 AILANGC="$seed" python3 native/check-dependency-plan.py

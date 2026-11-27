@@ -1,0 +1,103 @@
+"""Verify Linux RISC-V ELF generation and execution with an optional runner."""
+
+import json
+import os
+import struct
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+compiler = os.environ.get("AILANGC", "target/native/ailangc")
+runner = os.environ.get("AILANG_RISCV64_RUNNER")
+target = "riscv64-unknown-linux-gnu"
+cli = Path(__file__).resolve().with_name("ailang")
+
+
+def invoke(*argv, stdin=b"", status=0):
+    result = subprocess.run(argv, input=stdin, capture_output=True, timeout=45)
+    assert result.returncode == status, (argv, result)
+    return result
+
+
+def verify_elf(image):
+    elf = image.read_bytes()
+    assert elf[:7] == b"\x7fELF\x02\x01\x01"
+    assert struct.unpack_from("<HH", elf, 16) == (2, 243)
+    assert struct.unpack_from("<I", elf, 48) == (4,)  # double-float ABI
+    assert struct.unpack_from("<H", elf, 56) == (3,)
+    entry = struct.unpack_from("<Q", elf, 24)[0]
+    text = struct.unpack_from("<IIQQQQQQ", elf, 64)
+    data = struct.unpack_from("<IIQQQQQQ", elf, 120)
+    stack = struct.unpack_from("<II", elf, 176)
+    assert text[:2] == (1, 5) and data[:2] == (1, 6)
+    assert text[3] <= entry < text[3] + text[6]
+    assert text[3] + text[6] <= data[3] and data[5] == 0 < data[6]
+    assert text[7] == data[7] == 4096
+    assert text[2] % text[7] == text[3] % text[7]
+    assert data[2] % data[7] == data[3] % data[7]
+    assert stack == (0x6474E551, 6)  # GNU_STACK, writable, non-executable
+    return elf
+
+
+with TemporaryDirectory(prefix="ailang-riscv64-") as directory:
+    root = Path(directory)
+    source = root / "binary.ail"
+    source.write_text("""\
+function fib(n) {
+    if (n < 2) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+const minimum = 2147483648 * 65536 * 65536;
+if (fib(10) !== 55 || minimum >= 0 || minimum - 1 <= 0) { fail(); }
+if (4294967295 + 1 !== 65536 * 65536) { fail(); }
+if (-65537 / 65536 !== -1 || -65537 % 65536 !== -1) { fail(); }
+const length = argument(1, 100);
+if (length !== 5 || argument(2, 200) !== -1 || memory[105] !== 0) { fail(); }
+let index = 0;
+while (index < length) { write(memory[100 + index]); index = index + 1; }
+let byte = read();
+while (byte >= 0) {
+    memory[1048575] = byte;
+    write(memory[1048575]);
+    byte = read();
+}
+writeError("ok\\n");
+""")
+    payload = bytes(range(256)) * 1025
+    argument = "я rv"
+    image = root / "program"
+    for profile in ("debug", "release"):
+        flags = ("--release",) if profile == "release" else ()
+        invoke(compiler, source, "-o", image, "--target", target, *flags)
+        verify_elf(image)
+        if runner:
+            result = invoke(runner, image, argument, stdin=payload)
+            assert result.stdout == argument.encode() + payload and result.stderr == b"ok\n", result
+        print(f"{target} {profile} BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
+
+    original = image.read_bytes()
+    source.write_text("function worker() { return 42; }\nconst task = spawn worker();\n")
+    rejected = invoke(compiler, source, "-o", image, "--target", target, "--diagnostics=json", status=2)
+    assert not rejected.stdout and json.loads(rejected.stderr)["code"] == "TARGET006", rejected
+    assert image.read_bytes() == original
+
+    for program, reason in (
+        ('write("discarded"); fail();', "program rejected its input (fail)"),
+        ('let divisor = read(); write(1 / divisor);', "division by zero or overflow"),
+        ('write((2147483648 * 65536 * 65536) % -1);', "remainder by zero or overflow"),
+        ('write(memory[-1]);', "memory address out of range"),
+        ('write(256);', "write expects a byte in 0..256"),
+    ):
+        source.write_text(program + "\n")
+        invoke(compiler, source, "-o", image, "--target", target)
+        if runner:
+            failed = invoke(runner, image, stdin=b"\0", status=2)
+            assert not failed.stdout and failed.stderr == reason.encode() + b"\n", failed
+
+    bytecode = root / "echo.alc"
+    invoke(cli, "core", "compile", cli.parent.parent / "examples/core/echo.ail", bytecode)
+    invoke(cli, "core", "link", bytecode, image, "--target", target)
+    verify_elf(image)
+    if runner:
+        result = invoke(runner, image, stdin=bytes(range(256)))
+        assert result.stdout == bytes(range(256)) and not result.stderr, result
