@@ -83,9 +83,59 @@ grep -aFq 'bridge-input-A' "$(dirname "$(realpath "$artifact")")/libailang-ffi.s
 build_with_header
 [ "$(readlink "$artifact")" = "$bundle_a" ]
 printf '%s\n' '__attribute__((used)) static const char cache_marker[] = "bridge-input-B";' > "$work/bridge-header.h"
-build_with_header
+build_with_header 2> "$work/trace"
 [ "$(readlink "$artifact")" != "$bundle_a" ]
 grep -aFq 'bridge-input-B' "$(dirname "$(realpath "$artifact")")/libailang-ffi.so"
+
+current_bridge() { dirname "$(realpath "$artifact")"; }
+cp "$(current_bridge)/libailang-ffi.so" "$work/expected-bridge"
+if ! grep -Fq 'FFI toolchain inputs could not be recorded' "$work/trace"; then
+    before=$(readlink "$artifact")
+    printf '%s\n' '/* header input changed without changing the ELF */' >> "$work/bridge-header.h"
+    build_with_header 2> "$work/cache"
+    grep -Fxq 'rebuild: FFI toolchain inputs' "$work/cache"
+    test "$(readlink "$artifact")" != "$before"
+    cmp "$work/expected-bridge" "$(current_bridge)/libailang-ffi.so"
+
+    printf '%s\n' 'int unused_symbol = 1;' > "$work/unused.c"
+    compile_unused() {
+        "${CC:-cc}" -fPIC -shared "$work/unused.c" -o "$work/libunused.so"
+    }
+    compile_unused
+    cat > "$work/bridge-cc" <<'SH'
+#!/bin/sh
+exec "$AILANG_TEST_CC" -include "$AILANG_TEST_HEADER" "$@" -Wl,--as-needed "$AILANG_TEST_LIBRARY"
+SH
+    export AILANG_TEST_LIBRARY="$work/libunused.so"
+    build_with_header
+    cmp "$work/expected-bridge" "$(current_bridge)/libailang-ffi.so"
+    before=$(readlink "$artifact")
+    printf '%s\n' 'int unused_symbol = 2;' > "$work/unused.c"
+    compile_unused
+    build_with_header 2> "$work/cache"
+    grep -Fxq 'rebuild: FFI toolchain inputs' "$work/cache"
+    test "$(readlink "$artifact")" != "$before"
+    cmp "$work/expected-bridge" "$(current_bridge)/libailang-ffi.so"
+
+    before=$(readlink "$artifact")
+    printf '%s\n' '# compiler wrapper input changed' >> "$work/bridge-cc"
+    build_with_header 2> "$work/cache"
+    grep -Fxq 'rebuild: FFI toolchain inputs' "$work/cache"
+    test "$(readlink "$artifact")" != "$before"
+    cmp "$work/expected-bridge" "$(current_bridge)/libailang-ffi.so"
+
+    sed -i '2i cd "$PWD"' "$work/bridge-cc"
+    build_with_header 2> "$work/cache"
+    grep -Fq 'FFI toolchain inputs could not be recorded' "$work/cache"
+    before=$(readlink "$artifact")
+    build_with_header 2> "$work/cache"
+    grep -Fq 'FFI toolchain inputs could not be recorded' "$work/cache"
+    test "$(readlink "$artifact")" = "$before"
+    cmp "$work/expected-bridge" "$(current_bridge)/libailang-ffi.so"
+    printf '%s\n' 'The FFI cache tracked headers, linker inputs and compiler tools with identical output.'
+else
+    printf '%s\n' 'Native input tracing unavailable. FFI reuse checked freshly compiled output.'
+fi
 
 sed -i 's|bridge = "toolchain"|bridge = "native/bridge.so"|' "$manifest"
 CC=false native/ailang run --manifest-path "$manifest" -- '$ORIGIN/libfixture.so' > "$work/actual"

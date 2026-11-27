@@ -82,6 +82,27 @@ write("; }\\n");
         assert (root / "runs").read_bytes() == count
         assert not invoke(root / "clean", *options)
         assert (root / "clean/release/audit-style").read_bytes() == incremental
+
+        adapter_reader = reader.replace("style alias", style.name).replace(
+            "import { fileAppend, fileClose }", "import { fileAppend, fileClose, fileOpen }"
+        ).replace(
+            "import { fileWriteAll, writeI64 }", "import { fileRead, fileWriteAll, writeI64 }"
+        ).replace(
+            "inputFrom(128);\nconst value = read();",
+            "const input = fileOpen(128);\n"
+            "if (input < 0 || fileRead(input, 256, 1) !== 1 || fileClose(input) !== 0) { fail(); }\n"
+            "const value = memory[256];",
+        )
+        generator.write_text(adapter_reader)
+        manifest.write_text(original)
+        issues = invoke(strict, *options, status=2)
+        assert (issues[0]["code"], issues[0]["path"]) == ("BUILD007", str(style)), issues
+        assert binary.read_bytes() == incremental
+        manifest.write_text(original + f'inputs = ["{style.name}"]\n')
+        assert not invoke(strict, *options)
+        assert subprocess.check_output([binary], timeout=10) == b"B"
+        incremental = binary.read_bytes()
+
         generator.write_text(
             'import { directoryChange } from "std/fs";\n'
             'copyBytes(1024, ".\\0");\n'
