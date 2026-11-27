@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from linux_files import check_linux_files
+
 compiler = os.environ.get("AILANGC", "target/native/ailangc")
 runner = os.environ.get("AILANG_RISCV64_RUNNER")
 target = "riscv64-unknown-linux-gnu"
@@ -121,7 +123,7 @@ while (index < 1024) {
 }
 if (initial.value !== 42 || linuxIo(7, -1, 0, 0) !== -9
     || linuxIo(8, -1, 0, 0) !== -9 || linuxIo(52, 0, 0, 0) <= 0
-    || linuxIo(1, 0, 0, 0) !== -38) { fail(); }
+    || linuxIo(17, 0, 0, 0) !== -38) { fail(); }
 throw 2147483648 * 65536 * 65536;
 """)
     invoke(compiler, source, "-o", image, "--target", target)
@@ -152,6 +154,8 @@ write("ownership ok\\n");
             completed = invoke(runner, image)
             assert completed.stdout == b"ownership ok\n" and not completed.stderr, completed
         print(f"{target} {profile} ownership BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
+
+    check_linux_files(invoke, compiler, runner, target, root, source, image)
 
     bytecode = root / "echo.alc"
     invoke(cli, "core", "compile", cli.parent.parent / "examples/core/echo.ail", bytecode)
