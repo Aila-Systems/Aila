@@ -8,10 +8,10 @@ import { listingTests, showBlockedTest, showListedTest, showTestResult, showTest
     testTimeoutOption } from "../test-runner.ail";
 import { generatorAuditRequired, generatorTracerPath, requireGeneratorAudit } from "../generator-audit.ail";
 import { discardGeneration, generatedDirectory, generatorCacheRoot, reportGeneratorPlan, runGenerators, workspaceGeneratorRoot } from "../generation.ail";
-import { beginFingerprint, clearFingerprint, fingerprintCompilerInputs, fingerprintFile, fingerprintStartsWithFile,
+import { beginFingerprint, clearFingerprint, fingerprintCompilerInputs, fingerprintFile, fingerprintHasOpeningFile,
     openDependencyReport, publishFingerprint, reuseFingerprint } from "../fingerprint.ail";
 import { collectDependencyPlan, createDependencyPlan, discardDependencyPlan, locateDependencyPlan,
-    publishDependencyPlan, savedDependencyPlan, stagedDependencyPlan } from "../dependency-plan.ail";
+    publishDependencyPlan, savedDependencyPlan, savedLibraryPlan, stagedDependencyPlan, stagedLibraryPlan } from "../dependency-plan.ail";
 import { fingerprintFfiInputs, hasFfi, publishFfiBundle, readFfiMetadata, removeFfiBundle, reportFfiAdapterPlan, reportFfiBundlePlan,
     reuseFfiBundle, stageFfiAdapterSources, stageFfiBundle } from "../ffi.ail";
 import { currentDirectory, directoryChange, directoryCreate, directoryRemove, fileClose,
@@ -124,10 +124,13 @@ function compile(source, output, library) {
     return runArguments();
 }
 
-function hashApplicationInputs(plan) {
+function hashApplicationInputs(plan, libraryPlan) {
     const hashing = startBuildTiming();
     if (plan) {
         copyBytes(90000, "dependency plan\0"); fingerprintFile(90000, plan);
+        if (libraryPlan) {
+            copyBytes(90000, "library dependency plan\0"); fingerprintFile(90000, libraryPlan);
+        }
         if (memory[packagePinPath()]) {
             copyBytes(90000, "package pins\0"); fingerprintFile(90000, packagePinPath());
         }
@@ -139,50 +142,69 @@ function hashApplicationInputs(plan) {
     finishBuildTiming(hashing, Bytes("read-and-hash"));
 }
 
-function unpackApplicationPlan(plan, validate) {
+function unpackApplicationPlan(plan, libraryPlan, validate) {
     const report = openDependencyReport();
-    const accepted = collectDependencyPlan(plan, generatedDirectory(), report, validate);
+    const generated = generatedDirectory();
+    const accepted = collectDependencyPlan(plan, generated, report, validate)
+        && (!libraryPlan || collectDependencyPlan(libraryPlan, generated, report, validate));
     const closed = fileClose(report);
     return accepted && closed >= 0;
 }
 
-function fingerprintApplication() {
+function captureDependencyPlan(path, source, library) {
+    compileArguments(source, library);
+    copyBytes(90000, "--dependency-plan\0"); addArgument(90000);
+    if (library) { copyBytes(90000, "--library\0"); addArgument(90000); }
+    const report = createDependencyPlan(path);
+    const status = runArgumentsTo(report);
+    const closed = fileClose(report);
+    if (status !== 0 || closed < 0) { fail(); }
+}
+
+function fingerprintApplication(library) {
     beginFingerprint(toolPath(10), toolPath(8), toolPath(4));
-    compileArguments(toolPath(5), false);
     const dependencies = startBuildTiming();
     let plan = 0;
+    let libraryPlan = 0;
     if (hasFfi()) {
+        compileArguments(toolPath(5), false);
         copyBytes(90000, "--dependencies\0"); addArgument(90000);
         const report = openDependencyReport();
         const status = runArgumentsTo(report);
         const closed = fileClose(report);
         if (status !== 0 || closed < 0) { fail(); }
     } else {
-        copyBytes(90000, "--dependency-plan\0"); addArgument(90000);
-        const report = createDependencyPlan();
-        const status = runArgumentsTo(report);
-        const closed = fileClose(report);
-        if (status !== 0 || closed < 0) { fail(); }
+        if (library) {
+            libraryPlan = stagedLibraryPlan();
+            captureDependencyPlan(libraryPlan, 0, true);
+        }
         plan = stagedDependencyPlan();
-        if (!unpackApplicationPlan(plan, false)) {
+        captureDependencyPlan(plan, toolPath(5), false);
+        if (!unpackApplicationPlan(plan, libraryPlan, false)) {
             writeError("invalid compiler dependency plan\n"); fail();
         }
     }
     finishBuildTiming(dependencies, Bytes("dependencies"));
-    hashApplicationInputs(plan);
+    hashApplicationInputs(plan, libraryPlan);
 }
 
-function reuseApplicationPlan() {
+function savedPlansMatch(libraryPlan) {
+    copyBytes(90000, "dependency plan\0");
+    if (!fingerprintHasOpeningFile(90000, savedDependencyPlan(), 0)) { return false; }
+    if (!libraryPlan) { return true; }
+    copyBytes(90000, "library dependency plan\0");
+    return fingerprintHasOpeningFile(90000, libraryPlan, 1);
+}
+
+function reuseApplicationPlan(library) {
     beginFingerprint(toolPath(10), toolPath(8), toolPath(4));
     const checking = startBuildTiming();
-    copyBytes(90000, "dependency plan\0");
-    if (!fingerprintStartsWithFile(90000, savedDependencyPlan()) || !unpackApplicationPlan(savedDependencyPlan(), true)) {
-        finishBuildTiming(checking, Bytes("validate-dependency-plan"));
-        clearFingerprint();
-        return 0;
-    }
+    let libraryPlan = 0;
+    if (library) { libraryPlan = savedLibraryPlan(); }
+    const checked = savedPlansMatch(libraryPlan) && unpackApplicationPlan(savedDependencyPlan(), libraryPlan, true);
     finishBuildTiming(checking, Bytes("validate-dependency-plan"));
-    hashApplicationInputs(savedDependencyPlan());
+    if (!checked) { clearFingerprint(); return 0; }
+    hashApplicationInputs(savedDependencyPlan(), libraryPlan);
     const reusable = reuseFingerprint(toolPath(9));
     clearFingerprint();
     if (reusable) { return 1; }
@@ -259,17 +281,17 @@ function removeStage() {
 
 function buildPackage(application, library) {
     if (!application) { checkPackage(false, library); return; }
-    if (library && compile(0, 0, true) !== 0) { fail(); }
+    if (library && hasFfi() && compile(0, 0, true) !== 0) { fail(); }
     createStage();
     try {
         let planned = 0;
         if (hasFfi()) { stageFfiAdapterSources(toolPath(10)); }
         else {
             locateDependencyPlan(toolPath(10), toolPath(8), toolPath(4));
-            planned = reuseApplicationPlan();
+            planned = reuseApplicationPlan(library);
             if (planned === 1) { removeStage(); return; }
         }
-        fingerprintApplication();
+        fingerprintApplication(library);
         if (hasFfi()) {
             if (!reuseFfiBundle(toolPath(8), toolPath(9))) {
                 if (compile(toolPath(5), toolPath(11), false) !== 0) { throw 2; }
@@ -283,11 +305,11 @@ function buildPackage(application, library) {
                 return;
             }
         } else {
-            if (planned !== 2 && reuseFingerprint(toolPath(9))) { publishDependencyPlan(); }
+            if (planned !== 2 && reuseFingerprint(toolPath(9))) { publishDependencyPlan(library); }
             else {
                 if (compile(toolPath(5), toolPath(11), false) !== 0) { throw 2; }
                 const publish = startBuildTiming();
-                publishDependencyPlan();
+                publishDependencyPlan(library);
                 publishFingerprint(toolPath(11), toolPath(9));
                 finishBuildTiming(publish, Bytes("publish"));
             }

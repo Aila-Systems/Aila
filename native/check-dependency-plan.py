@@ -105,4 +105,19 @@ with TemporaryDirectory(prefix="ailang plan cache данные ") as temporary:
     assert saved.read_bytes().startswith(b"AILDEP\x01\0")
     assert image.read_bytes() == good
     assert "dependencies" not in build()
+    library = source / "lib.ail"
+    library.write_text("export function independent() { return 1; }\n")
+    assert "dependencies" in build()
+    assert "dependencies" not in build()
+    library_plan = output / "debug/.probe.library-dependency-plan"
+    assert library_plan.read_bytes().startswith(b"AILDEP\x01\0")
+
+    library.write_text("const invalid = ;\n")
+    build(expected_status=2)
+    assert image.read_bytes() == good
+
+    library.unlink()
+    assert "dependencies" in build()
+    assert not library_plan.exists()
+    assert "dependencies" not in build()
 print("Validated plans avoid dependency parsing and recover from retargeted imports and corrupt caches.")
