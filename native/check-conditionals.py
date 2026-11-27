@@ -33,6 +33,14 @@ def check_error(path, target, code, line, column=None):
         assert location["column"] == column, diagnostic
 
 
+def build_cache_result(manifest, output):
+    result = invoke(CLI, "build", "--manifest-path", manifest, "--target-dir", output,
+                    "--target", HOST, "--timings", "--diagnostics=json")
+    reports = [json.loads(line) for line in result.stderr.splitlines()]
+    [cache] = [report for report in reports if report["phase"] == "artifact-cache"]
+    return cache
+
+
 with tempfile.TemporaryDirectory(prefix="ailang-conditional-") as directory:
     root = Path(directory)
     src = root / "src"
@@ -82,6 +90,26 @@ export function neverSelected() -> i64 { return 82; }
                          "--diagnostics=json", status=2)
     assert json.loads(unavailable.stderr)["code"] == "TARGET002"
     assert not (root / "windows").exists()
+
+    cache_root = root / "cache"
+    assert build_cache_result(manifest, cache_root)["result"] == "miss"
+    published = cache_root / HOST / "debug/conditional"
+    first = published.stat()
+    (src / "windows.ail").write_text('export function label() -> i64 { return 90; }\n')
+    assert build_cache_result(manifest, cache_root)["result"] == "hit"
+    current = published.stat()
+    assert (current.st_ino, current.st_mtime_ns) == (first.st_ino, first.st_mtime_ns)
+    linux = src / "linux.ail"
+    linux.write_text(linux.read_text().replace("return 76;", "return 78;"))
+    active_change = build_cache_result(manifest, cache_root)
+    assert active_change["result"] == "miss" and active_change["path"] == str(linux), active_change
+    assert invoke(published).stdout == b"NX#[endif]\n"
+    main.write_text(main.read_text().replace("return 65;", "return 67;"))
+    physical_change = build_cache_result(manifest, cache_root)
+    assert physical_change["result"] == "miss" and physical_change["path"] == str(main), physical_change
+    clean_root = root / "clean"
+    assert build_cache_result(manifest, clean_root)["result"] == "miss"
+    assert published.read_bytes() == (clean_root / HOST / "debug/conditional").read_bytes()
 
     forward = root / "forward.ail"
     forward.write_text('''#[if target=linux]
