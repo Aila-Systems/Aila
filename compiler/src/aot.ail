@@ -159,7 +159,8 @@ function patchBranches() {
 }
 
 function movImmediate(register, value) {
-    emitByte(0xb8 + register);
+    if (register >= 8) { emitByte(0x41); }
+    emitByte(0xb8 + register % 8);
     emitBytes(value, 4);
 }
 
@@ -3229,17 +3230,33 @@ function winBuffer() { return 992; }
 function winLength() { return 1000; }
 function winCapacity() { return 1008; }
 function winTransfer() { return 1016; }
+function winArgIndex() { return 1056; }
+function winArgVector() { return 1064; }
+function winArgCount() { return 1072; }
+function winArgDestination() { return 1080; }
+function winArgWide() { return 1088; }
+function winArgBuffer() { return 1096; }
+// CreateProcessW limits the command line to 32767 UTF-16 code units.
+function winArgCapacity() { return 3 * 32768; }
 
-function winApi(index) {
+function winPrepareCall(space) {
     emitByte(0x55); // push rbp
     emitBytes(0xe58948, 3); // mov rbp, rsp
     emitBytes(0xf0e48348, 4); // and rsp, -16
-    emitBytes(0x30ec8348, 4); // home space and fifth argument
-    emitBytes(0x2444c748, 4); emitByte(32); emitBytes(0, 4); // null OVERLAPPED
+    emitBytes(0xec8348, 3); emitByte(space); // shadow space and stack arguments
+}
+
+function winCallPrepared(index) {
     movImmediate(0, imageBase() + peAddressSlot(index));
     emitBytes(0x10ff, 2); // call [rax]
     emitBytes(0xec8948, 3); // mov rsp, rbp
     emitByte(0x5d);
+}
+
+function winApi(index) {
+    winPrepareCall(48);
+    emitBytes(0x2444c748, 4); emitByte(32); emitBytes(0, 4); // null OVERLAPPED
+    winCallPrepared(index);
 }
 
 function winExit(status) {
@@ -3274,6 +3291,79 @@ function winInitialize(allocationError) {
     branch(0x84, allocationError);
     saveContext(0, winBuffer());
     jump(instructionLabel(0));
+}
+
+function winArguments(argumentError) {
+    const ready = label();
+    const convert = label();
+    const copy = label();
+    const missing = label();
+    bind(argumentLabel());
+    saveContext(0, winArgIndex());
+    saveContext(1, winArgDestination());
+    loadContext(2, winArgVector());
+    emitBytes(0xd28548, 3); // test rdx, rdx
+    branch(0x85, ready);
+    winApi(8); // GetCommandLineW
+    emitBytes(0xc18948, 3); // mov rcx, rax
+    contextAddress(2, winArgCount());
+    winApi(10); // CommandLineToArgvW, retained for the process lifetime
+    emitBytes(0xc08548, 3);
+    branch(0x84, argumentError);
+    saveContext(0, winArgVector());
+    emitBytes(0xc28948, 3); // mov rdx, rax
+    bind(ready);
+    loadContext(0, winArgIndex());
+    contextOperand(0x8b, 1, winArgCount(), false); // zero-extended argc
+    emitBytes(0xc83948, 3); // cmp rax, rcx
+    branch(0x83, missing);
+    emitBytes(0xc2048b4c, 4); // mov r8, [rdx + rax*8]
+    saveContext(8, winArgWide());
+    loadContext(0, winArgBuffer());
+    emitBytes(0xc08548, 3);
+    branch(0x85, convert);
+    loadContext(1, winHeap());
+    movImmediate(2, 0);
+    movImmediate(8, winArgCapacity());
+    winApi(5); // HeapAlloc
+    emitBytes(0xc08548, 3);
+    branch(0x84, argumentError);
+    saveContext(0, winArgBuffer());
+
+    bind(convert);
+    movImmediate(1, 65001); // CP_UTF8
+    movImmediate(2, 128); // WC_ERR_INVALID_CHARS
+    loadContext(8, winArgWide());
+    movImmediate(9, 0xffffffff); // NUL-terminated UTF-16
+    winPrepareCall(64);
+    emitBytes(0x24448948, 4); emitByte(32); // mov [rsp + 32], rax (UTF-8 output)
+    emitBytes(0x2444c748, 4); emitByte(40); emitBytes(winArgCapacity(), 4);
+    emitBytes(0x2444c748, 4); emitByte(48); emitBytes(0, 4);
+    emitBytes(0x2444c748, 4); emitByte(56); emitBytes(0, 4);
+    winCallPrepared(9); // WideCharToMultiByte
+    emitBytes(0xc085, 2);
+    branch(0x84, argumentError);
+    emitBytes(0xc089, 2); // zero-extend the int result before checking Core bounds
+    movImmediate(1, 1048576);
+    emitBytes(0xc12948, 3); // sub rcx, rax
+    loadContext(2, winArgDestination());
+    emitBytes(0xca3948, 3); // cmp rdx, rcx
+    branch(0x87, addressErrorLabel());
+    emitBytes(0xd33c8d48, 4); // lea rdi, [rbx + rdx*8]
+    loadContext(6, winArgBuffer());
+    emitBytes(0xc18948, 3); // mov rcx, rax
+    bind(copy);
+    emitBytes(0x16b60f, 3); // movzx edx, byte [rsi]
+    emitBytes(0x178948, 3); // mov [rdi], rdx
+    emitBytes(0xc6ff48, 3); // inc rsi
+    emitBytes(0x8c78348, 4); // add rdi, 8
+    emitBytes(0xc9ff48, 3); // dec rcx
+    branch(0x85, copy);
+    emitBytes(0xc8ff48, 3); // exclude the terminating NUL
+    emitByte(0xc3);
+    bind(missing);
+    negativeResult(-1);
+    emitByte(0xc3);
 }
 
 function winReadByte(inputError) {
@@ -3454,11 +3544,13 @@ function emitWindowsRuntime() {
     const writeException = label();
     const invalidByte = label();
     const allocationError = label();
+    const argumentError = label();
     const inputError = label();
     const outputError = label();
     const diagnosticError = label();
     winInitialize(allocationError);
     winReadByte(inputError);
+    winArguments(argumentError);
     winAppendByte(invalidByte, allocationError);
     winWriteAll(writeAll);
     winValueRuntime();
@@ -3507,13 +3599,14 @@ function emitWindowsRuntime() {
     runtimeMessage(fallthroughLabel(), report, copyBytes(980000, "execution reached the end without halt\n"), -1007);
     runtimeMessage(invalidByte, report, copyBytes(980000, "write expects a byte in 0..256\n"), -1008);
     runtimeMessage(allocationError, report, copyBytes(980000, "cannot grow stdout buffer\n"), -1009);
+    runtimeMessage(argumentError, report, copyBytes(980000, "cannot read the Windows command line\n"), -1017);
     runtimeMessage(inputError, report, copyBytes(980000, "cannot read stdin\n"), -1010);
     runtimeMessage(outputError, report, copyBytes(980000, "cannot write stdout\n"), -1011);
     runtimeMessage(malformedTryLabel(), report, copyBytes(980000, "invalid Core control flow across a try block\n"), -1015);
 }
 
 function validateWindowsInstruction(op, b, c) {
-    if ((op <= 20 && ((op !== 13 && op !== 19) || (!b && !c))) || (op >= 24 && op <= 27)
+    if ((op <= 21 && ((op !== 13 && op !== 19) || (!b && !c))) || (op >= 24 && op <= 27)
         || (op >= 32 && op <= 35) || op === 39) { return; }
     if (!memory[137]) { writeError("Windows x86-64 Core opcode "); printDecimal(op); writeError("\n"); }
     rejectBackendOperation(Bytes("TARGET006 instruction is unavailable in the Windows x86-64 backend"));

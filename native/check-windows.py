@@ -60,6 +60,29 @@ writeError("PE marker\\n");
             assert completed.stdout == payload and completed.stderr == b"PE marker\n", completed
         print(f"{target} {profile} BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
 
+    program.write_text("""\
+memory[500] = 77;
+if (argument(0, 1000) < 1 || argument(-1, 500) !== -1 || argument(4, 500) !== -1
+    || memory[500] !== 77 || argument(3, 1048575) !== 0 || memory[1048575] !== 0) { fail(); }
+let index = 1;
+while (index < 4) {
+    const count = argument(index, 5000);
+    if (count < 0 || memory[5000 + count] !== 0) { fail(); }
+    let byte = 0;
+    while (byte < count) { write(memory[5000 + byte]); byte = byte + 1; }
+    write("\\n");
+    index = index + 1;
+}
+""")
+    arguments = ("путь с пробелом 😀", 'quote" then slash\\', "")
+    for profile in ("debug", "release"):
+        flags = ("--release",) if profile == "release" else ()
+        invoke(compiler, program, "-o", image, "--target", target, *flags)
+        if runner:
+            completed = invoke(runner, image, *arguments)
+            expected = ("\n".join(arguments) + "\n").encode()
+            assert completed.stdout == expected and not completed.stderr, completed
+
     original = image.read_bytes()
     program.write_text("function worker() { return 42; }\nconst task = spawn worker();\n")
     rejected = invoke(compiler, program, "-o", image, "--target", target, "--diagnostics=json", status=2)
@@ -71,6 +94,12 @@ writeError("PE marker\\n");
     if runner:
         failure = invoke(runner, image, status=2)
         assert not failure.stdout and failure.stderr == b"program rejected its input (fail)\n", failure
+
+    program.write_text("argument(1, 1048575);\n")
+    invoke(compiler, program, "-o", image, "--target", target)
+    if runner:
+        failure = invoke(runner, image, "nonempty argument", status=2)
+        assert not failure.stdout and failure.stderr == b"memory address out of range\n", failure
 
     program.write_text("""\
 record Value { number: i64 }
