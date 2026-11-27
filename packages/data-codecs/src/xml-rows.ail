@@ -1,0 +1,400 @@
+import { ByteStorage } from "std/byte-storage";
+import { String, StringBuilder, decodeUtf8 } from "std/string";
+import { CodecDiagnostic } from "./codec.ail";
+import { DataRecord } from "./record.ail";
+import { DataSchema } from "./schema.ail";
+import { setFromText, valueText } from "./text-values.ail";
+import { XmlEntries, XmlEvents } from "./xml-events.ail";
+import { xmlCharacter, xmlLocalName, xmlSpace } from "./xml-input.ail";
+
+function checkedName(name: Bytes) -> String {
+    const text: String = decodeUtf8(name);
+    if (!xmlLocalName(view text)) { throw -22; }
+    return give text;
+}
+
+function checkedUri(uri: Bytes) -> String {
+    if (uri === Bytes("http://www.w3.org/2000/xmlns/")) { throw -22; }
+    return decodeUtf8(uri);
+}
+
+export class XmlMapping {
+    schemaName: Bytes;
+    revision: i64;
+    rootTag: String;
+    rootSpace: String;
+    rowTag: String;
+    rowSpace: String;
+    columns: XmlEntries;
+    limit: i64;
+    skipUnknown: i64;
+
+    init(view schema: DataSchema, root: Bytes, rootUri: Bytes, row: Bytes, rowUri: Bytes,
+        maxLabels: i64, skipUnknown: i64) {
+        self.rootTag = checkedName(root);
+        self.rootSpace = checkedUri(rootUri);
+        self.rowTag = checkedName(row);
+        self.rowSpace = checkedUri(rowUri);
+        self.schemaName = schema.name();
+        self.revision = schema.version();
+        self.limit = schema.fieldCount();
+        self.columns = new XmlEntries(self.limit, maxLabels);
+        self.skipUnknown = skipUnknown !== 0;
+    }
+
+    public method ignoreUnknown(view self) -> i64 { return self.skipUnknown; }
+    public method rootName(view self) -> String { return self.rootTag.slice(0, self.rootTag.byteLength()); }
+    public method rootUri(view self) -> String { return self.rootSpace.slice(0, self.rootSpace.byteLength()); }
+    public method rowName(view self) -> String { return self.rowTag.slice(0, self.rowTag.byteLength()); }
+    public method rowUri(view self) -> String { return self.rowSpace.slice(0, self.rowSpace.byteLength()); }
+    public method isRoot(view self, view events: XmlEvents) -> i64 {
+        return events.isElement(view self.rootSpace, view self.rootTag);
+    }
+    public method isRow(view self, view events: XmlEvents) -> i64 {
+        return events.isElement(view self.rowSpace, view self.rowTag);
+    }
+
+    public method columnName(view self, index: i64) -> String { return self.columns.key(index); }
+    public method columnUri(view self, index: i64) -> String { return self.columns.value(index); }
+    public method isAttribute(view self, index: i64) -> i64 { return self.columns.depth(index) === 1; }
+    public method allowsNil(view self, index: i64) -> i64 { return self.columns.depth(index) === 3; }
+
+    public method add(use self, local: Bytes, uri: Bytes, attribute: i64, allowNil: i64) {
+        if (self.columns.count() >= self.limit || (attribute && allowNil)
+            || (attribute && local === Bytes("xmlns") && uri === Bytes(""))) { throw -22; }
+        const tag: String = checkedName(local);
+        const space: String = checkedUri(uri);
+        let index = 0;
+        while (index < self.columns.count()) {
+            const prior: String = self.columns.key(index);
+            const priorUri: String = self.columns.value(index);
+            if (self.isAttribute(index) === (attribute !== 0) && prior.equals(view tag)
+                && priorUri.equals(view space)) { throw -17; }
+            index = index + 1;
+        }
+        let mode = 2;
+        if (attribute) { mode = 1; }
+        else if (allowNil) { mode = 3; }
+        (use self.columns).add(mode, view tag, view space);
+    }
+
+    public method check(view self, view schema: DataSchema) {
+        if (self.schemaName !== schema.name() || self.revision !== schema.version()
+            || self.columns.count() !== schema.fieldCount()) { throw -22; }
+    }
+}
+
+function whitespace(view text: String) -> i64 {
+    let index = 0;
+    while (index < text.byteLength()) {
+        if (!xmlSpace(text.byteAt(index))) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+export class XmlRowsReader {
+    events: XmlEvents;
+    staged: DataRecord;
+    textLimit: i64;
+    rowLimit: i64;
+    recordStart: i64;
+    recordNumber: i64;
+    currentField: i64;
+    document: Bytes;
+
+    init(take events: XmlEvents, view schema: DataSchema, maxPayload: i64, maxText: i64, maxRowBytes: i64) {
+        if (maxText < 1 || maxRowBytes < 1) { throw -22; }
+        self.events = give events;
+        self.staged = new DataRecord(view schema, maxPayload);
+        self.textLimit = maxText;
+        self.rowLimit = maxRowBytes;
+        self.recordStart = -1;
+        self.recordNumber = 0;
+        self.currentField = -1;
+        self.document = Bytes("Open");
+    }
+
+    public method documentStatus(view self) -> Bytes { return self.document; }
+
+    method event(use self) -> i64 io {
+        const available = (use self.events).next();
+        if (self.recordStart >= 0 && self.events.byteEnd() - self.recordStart > self.rowLimit) { throw -28; }
+        return available;
+    }
+
+    method skipElement(use self) io {
+        const depth = self.events.depth();
+        while ((use self).event()) {
+            if (self.events.kind() === Bytes("End") && self.events.depth() === depth) { return; }
+        }
+        throw -61;
+    }
+
+    method fieldElement(view self, view schema: DataSchema, view mapping: XmlMapping) -> i64 {
+        let field = 0;
+        while (field < schema.fieldCount()) {
+            if (!mapping.isAttribute(field)) {
+                const uri: String = mapping.columnUri(field);
+                const tag: String = mapping.columnName(field);
+                if (self.events.isElement(view uri, view tag)) { return field; }
+            }
+            field = field + 1;
+        }
+        return -1;
+    }
+
+    method nil(view self, view mapping: XmlMapping, field: i64) -> i64 {
+        const uri: String = decodeUtf8(Bytes("http://www.w3.org/2001/XMLSchema-instance"));
+        const name: String = decodeUtf8(Bytes("nil"));
+        const offset = self.events.attributeIndex(view uri, view name);
+        if (offset < 0) { return false; }
+        if (!mapping.allowsNil(field)) { throw -22; }
+        const text: String = self.events.attributeValue(offset);
+        const yes: String = decodeUtf8(Bytes("true"));
+        const one: String = decodeUtf8(Bytes("1"));
+        const no: String = decodeUtf8(Bytes("false"));
+        const zero: String = decodeUtf8(Bytes("0"));
+        if (text.equals(view yes) || text.equals(view one)) { return true; }
+        if (text.equals(view no) || text.equals(view zero)) { return false; }
+        throw -22;
+    }
+
+    method child(use self, view schema: DataSchema, view mapping: XmlMapping, field: i64) io {
+        if (self.staged.status(field) !== Bytes("absent")) { throw -17; }
+        const nil = self.nil(view mapping, field);
+        const text = new StringBuilder(self.textLimit);
+        const depth = self.events.depth();
+        while ((use self).event()) {
+            if (self.events.kind() === Bytes("End") && self.events.depth() === depth) {
+                if (nil) {
+                    if (text.byteLength() !== 0) { throw -22; }
+                    (use self.staged).setNull(view schema, field);
+                } else {
+                    const value = (give text).finish();
+                    setFromText(view schema, field, view value, use self.staged);
+                }
+                return;
+            }
+            if (self.events.kind() === Bytes("Start")) { throw -95; }
+            const part: String = self.events.text();
+            if (part.byteLength() > self.textLimit - text.byteLength()) { throw -28; }
+            (use text).append(view part);
+        }
+        throw -61;
+    }
+
+    method readRow(use self, view schema: DataSchema, view mapping: XmlMapping) io {
+        self.recordStart = self.events.byteStart();
+        let field = 0;
+        (use self.staged).clear();
+        while (field < schema.fieldCount()) {
+            if (mapping.isAttribute(field)) {
+                const uri: String = mapping.columnUri(field);
+                const name: String = mapping.columnName(field);
+                const offset = self.events.attributeIndex(view uri, view name);
+                if (offset >= 0) {
+                    self.currentField = field;
+                    const text: String = self.events.attributeValue(offset);
+                    setFromText(view schema, field, view text, use self.staged);
+                }
+            }
+            field = field + 1;
+        }
+        while ((use self).event()) {
+            const kind = self.events.kind();
+            if (kind === Bytes("End") && self.events.depth() === 2) {
+                self.currentField = self.staged.firstUnwritable(view schema);
+                if (self.currentField >= 0) { throw -22; }
+                (use self.staged).locate(self.recordNumber + 1, self.recordStart, self.events.byteEnd());
+                return;
+            }
+            if (kind === Bytes("Text")) {
+                const text: String = self.events.text();
+                if (!whitespace(view text)) { throw -95; }
+            } else if (kind === Bytes("Start")) {
+                self.currentField = self.fieldElement(view schema, view mapping);
+                if (self.currentField < 0) {
+                    if (!mapping.ignoreUnknown()) { throw -2; }
+                    (use self).skipElement();
+                } else {
+                    (use self).child(view schema, view mapping, self.currentField);
+                }
+            }
+        }
+        throw -61;
+    }
+
+    public method next(use self, view schema: DataSchema, view mapping: XmlMapping,
+        use row: DataRecord, use diagnostic: CodecDiagnostic) -> i64 io {
+        if (self.document === Bytes("Partial")) { throw -22; }
+        if (self.document === Bytes("Complete")) { return false; }
+        mapping.check(view schema);
+        row.requireSchema(view schema);
+        (use diagnostic).clear(Bytes("decode"));
+        self.currentField = -1;
+        try {
+            while ((use self).event()) {
+                const depth = self.events.depth();
+                if (self.events.kind() === Bytes("Start")) {
+                    if (depth === 1 && !mapping.isRoot(view self.events)) { throw -2; }
+                    if (depth === 2) {
+                        if (!mapping.isRow(view self.events)) {
+                            if (!mapping.ignoreUnknown()) { throw -2; }
+                            (use self).skipElement();
+                            continue;
+                        }
+                        (use self).readRow(view schema, view mapping);
+                        (use row).copyFrom(view self.staged);
+                        self.recordStart = -1;
+                        self.recordNumber = self.recordNumber + 1;
+                        return true;
+                    }
+                } else if (depth === 1 && self.events.kind() === Bytes("Text")) {
+                    const text: String = self.events.text();
+                    if (!whitespace(view text)) { throw -95; }
+                }
+            }
+            self.document = Bytes("Complete");
+        } catch (code) {
+            self.document = Bytes("Partial");
+            let category = Bytes("InvalidXml");
+            if (code === -93) { category = Bytes("ForbiddenXml"); }
+            else if (code === -61) { category = Bytes("Truncated"); }
+            else if (code === -28 || code === -2101) { category = Bytes("LimitExceeded"); }
+            else if (code === -95) { category = Bytes("UnsupportedMapping"); }
+            let start = self.recordStart;
+            if (start < 0) { start = self.events.byteStart(); }
+            (use diagnostic).failure(code, category, self.recordNumber + 1, self.currentField,
+                start, self.events.readEnd());
+            (use diagnostic).textLocation(self.events.line(), self.events.column());
+            throw code;
+        }
+        return false;
+    }
+}
+
+function escaped(use output: ByteStorage, view text: String, attribute: i64) {
+    let index = 0;
+    while (index < text.byteLength()) {
+        const byte = text.byteAt(index);
+        if (byte / 64 !== 2 && !xmlCharacter(text.scalarAt(index))) { throw -84; }
+        if (byte === 38) { (use output).appendBytes(Bytes("&amp;")); }
+        else if (byte === 60) { (use output).appendBytes(Bytes("&lt;")); }
+        else if (byte === 62) { (use output).appendBytes(Bytes("&gt;")); }
+        else if (byte === 34 && attribute) { (use output).appendBytes(Bytes("&quot;")); }
+        else if (byte === 10 && attribute) { (use output).appendBytes(Bytes("&#10;")); }
+        else if (byte === 9 && attribute) { (use output).appendBytes(Bytes("&#9;")); }
+        else if (byte === 13) { (use output).appendBytes(Bytes("&#13;")); }
+        else { (use output).append(byte); }
+        index = index + 1;
+    }
+}
+
+function namespace(use output: ByteStorage, view uri: String) {
+    (use output).appendBytes(Bytes(" xmlns=\""));
+    escaped(use output, view uri, true);
+    (use output).append(34);
+}
+
+export function encodeXmlBoundary(view mapping: XmlMapping, opening: i64, maxBytes: i64) -> Buffer<Byte> {
+    const output = new ByteStorage(maxBytes);
+    const root: String = mapping.rootName();
+    if (opening) {
+        (use output).appendBytes(Bytes("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<"));
+        (use output).appendText(view root);
+        const uri: String = mapping.rootUri();
+        if (uri.byteLength() > 0) { namespace(use output, view uri); }
+    } else {
+        (use output).appendBytes(Bytes("</"));
+        (use output).appendText(view root);
+    }
+    (use output).appendBytes(Bytes(">\n"));
+    return output.copy(0, output.length());
+}
+
+function attributePrefix(use output: ByteStorage, view uri: String, index: i64) {
+    if (uri.byteLength() === 0) { return; }
+    const reserved: String = decodeUtf8(Bytes("http://www.w3.org/XML/1998/namespace"));
+    if (uri.equals(view reserved)) {
+        (use output).appendBytes(Bytes("xml:"));
+        return;
+    }
+    const builder = new StringBuilder(20);
+    (use builder).appendI64(index);
+    const suffix = (give builder).finish();
+    (use output).appendBytes(Bytes("xmlns:a"));
+    (use output).appendText(view suffix);
+    (use output).appendBytes(Bytes("=\""));
+    escaped(use output, view uri, true);
+    (use output).appendBytes(Bytes("\" a"));
+    (use output).appendText(view suffix);
+    (use output).append(58);
+}
+
+export function encodeXmlRow(view schema: DataSchema, view mapping: XmlMapping, view row: DataRecord,
+    maxBytes: i64, use diagnostic: CodecDiagnostic) -> Buffer<Byte> {
+    (use diagnostic).clear(Bytes("encode"));
+    mapping.check(view schema);
+    let field = row.firstUnwritable(view schema);
+    try {
+        if (field >= 0) { throw -22; }
+        const output = new ByteStorage(maxBytes);
+        const rowName: String = mapping.rowName();
+        const rowUri: String = mapping.rowUri();
+        const parentUri: String = mapping.rootUri();
+        (use output).append(60);
+        (use output).appendText(view rowName);
+        if (!rowUri.equals(view parentUri)) { namespace(use output, view rowUri); }
+        field = 0;
+        while (field < schema.fieldCount()) {
+            if (mapping.isAttribute(field) && row.status(field) !== Bytes("absent")) {
+                if (row.status(field) !== Bytes("known")) { throw -22; }
+                const tag: String = mapping.columnName(field);
+                const uri: String = mapping.columnUri(field);
+                const value: String = valueText(view schema, field, view row);
+                (use output).append(32);
+                attributePrefix(use output, view uri, field);
+                (use output).appendText(view tag);
+                (use output).appendBytes(Bytes("=\""));
+                escaped(use output, view value, true);
+                (use output).append(34);
+            }
+            field = field + 1;
+        }
+        (use output).append(62);
+        field = 0;
+        while (field < schema.fieldCount()) {
+            if (!mapping.isAttribute(field) && row.status(field) !== Bytes("absent")) {
+                const tag: String = mapping.columnName(field);
+                const uri: String = mapping.columnUri(field);
+                (use output).append(60);
+                (use output).appendText(view tag);
+                if (!uri.equals(view rowUri)) { namespace(use output, view uri); }
+                if (row.status(field) === Bytes("null")) {
+                    if (!mapping.allowsNil(field)) { throw -22; }
+                    (use output).appendBytes(Bytes(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:nil=\"true\"/>"));
+                } else {
+                    const text: String = valueText(view schema, field, view row);
+                    (use output).append(62);
+                    escaped(use output, view text, false);
+                    (use output).appendBytes(Bytes("</"));
+                    (use output).appendText(view tag);
+                    (use output).append(62);
+                }
+            }
+            field = field + 1;
+        }
+        (use output).appendBytes(Bytes("</"));
+        (use output).appendText(view rowName);
+        (use output).appendBytes(Bytes(">\n"));
+        return output.copy(0, output.length());
+    } catch (code) {
+        let category = Bytes("Unrepresentable");
+        if (code === -28) { category = Bytes("LimitExceeded"); }
+        else if (code === -95) { category = Bytes("UnsupportedMapping"); }
+        (use diagnostic).failure(code, category, row.rowId(), field, row.byteStart(), row.byteEnd());
+        throw code;
+    }
+    throw -22;
+}

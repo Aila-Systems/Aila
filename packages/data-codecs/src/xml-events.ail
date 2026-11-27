@@ -1,0 +1,470 @@
+import { ByteStorage } from "std/byte-storage";
+import { I64List } from "std/collections";
+import { Reader } from "std/stream";
+import { String, StringBuilder, decodeUtf8 } from "std/string";
+import { XmlInput, xmlLocalName, xmlSpace } from "./xml-input.ail";
+
+function equalsLiteral(view text: String, bytes: Bytes) -> i64 {
+    const expected: String = decodeUtf8(bytes);
+    return text.equals(view expected);
+}
+
+class XmlName {
+    prefixText: String;
+    localText: String;
+
+    init(view qualified: String) {
+        const colon: String = decodeUtf8(Bytes(":"));
+        const split = qualified.find(view colon, 0);
+        if (split < 0) {
+            self.prefixText = decodeUtf8(Bytes(""));
+            self.localText = qualified.slice(0, qualified.byteLength());
+        } else {
+            if (split === 0 || split + 1 === qualified.byteLength()
+                || qualified.find(view colon, split + 1) >= 0) { throw -22; }
+            self.prefixText = qualified.slice(0, split);
+            self.localText = qualified.slice(split + 1, qualified.byteLength());
+        }
+        if (!xmlLocalName(view self.localText)
+            || (self.prefixText.byteLength() > 0 && !xmlLocalName(view self.prefixText))) { throw -22; }
+    }
+
+    public method prefix(view self) -> String { return self.prefixText.slice(0, self.prefixText.byteLength()); }
+    public method local(view self) -> String { return self.localText.slice(0, self.localText.byteLength()); }
+}
+
+// A bounded stack of name/value pairs. Depth tags delimit namespace scopes.
+export class XmlEntries {
+    pairs: I64List;
+    labels: ByteStorage;
+    limit: i64;
+
+    init(maxEntries: i64, maxBytes: i64) {
+        if (maxEntries < 0 || maxEntries > 4294967295 / 40) { throw -34; }
+        self.pairs = new I64List(0, maxEntries * 5);
+        self.labels = new ByteStorage(maxBytes);
+        self.limit = maxEntries;
+    }
+
+    public method count(view self) -> i64 { return self.pairs.length() / 5; }
+    public method depth(view self, index: i64) -> i64 { return self.pairs.at(index * 5); }
+
+    method text(view self, index: i64, offset: i64) -> String {
+        const position = index * 5 + offset;
+        const data = self.labels.copy(self.pairs.at(position), self.pairs.at(position + 1));
+        return new String(give data);
+    }
+
+    public method key(view self, index: i64) -> String { return self.text(index, 1); }
+    public method value(view self, index: i64) -> String { return self.text(index, 3); }
+
+    public method find(view self, view key: String) -> i64 {
+        let index = self.count() - 1;
+        while (index >= 0) {
+            const length = self.pairs.at(index * 5 + 2);
+            if (length === key.byteLength()) {
+                const start = self.pairs.at(index * 5 + 1);
+                let byte = 0;
+                while (byte < length && self.labels.byteAt(start + byte) === key.byteAt(byte)) {
+                    byte = byte + 1;
+                }
+                if (byte === length) { return index; }
+            }
+            index = index - 1;
+        }
+        return -1;
+    }
+
+    public method add(use self, depth: i64, view key: String, view value: String) {
+        const keySize = key.byteLength();
+        const valueSize = value.byteLength();
+        if (self.count() === self.limit || keySize > self.labels.remaining()
+            || valueSize > self.labels.remaining() - keySize) { throw -28; }
+        const keyOffset = self.labels.length();
+        (use self.labels).appendText(view key);
+        const valueOffset = self.labels.length();
+        (use self.labels).appendText(view value);
+        (use self.pairs).append(depth);
+        (use self.pairs).append(keyOffset);
+        (use self.pairs).append(keySize);
+        (use self.pairs).append(valueOffset);
+        (use self.pairs).append(valueSize);
+    }
+
+    public method pop(use self) {
+        const offset = self.pairs.at((self.count() - 1) * 5 + 1);
+        (use self.labels).truncate(offset);
+        let word = 0;
+        while (word < 5) { (use self.pairs).pop(); word = word + 1; }
+    }
+
+    public method clear(use self) {
+        (use self.pairs).clear();
+        (use self.labels).truncate(0);
+    }
+}
+
+function namespaceDeclaration(view name: XmlName) -> i64 {
+    const prefix: String = name.prefix();
+    const local: String = name.local();
+    return equalsLiteral(view prefix, Bytes("xmlns"))
+        || (prefix.byteLength() === 0 && equalsLiteral(view local, Bytes("xmlns")));
+}
+
+export class XmlEvents {
+    input: XmlInput;
+    elements: XmlEntries;
+    bindings: XmlEntries;
+    attributes: XmlEntries;
+    maximumDepth: i64;
+    nameLimit: i64;
+    textLimit: i64;
+    level: i64;
+    state: Bytes;
+    emptyElement: i64;
+    sawRoot: i64;
+    declarationPossible: i64;
+    eventStart: i64;
+    content: ByteStorage;
+
+    init(take source: Reader, blockSize: i64, maxDepth: i64, maxAttributes: i64,
+        maxName: i64, maxText: i64, maxTreeBytes: i64) {
+        if (maxDepth < 1 || maxAttributes < 0 || maxName < 1 || maxText < 1
+            || maxDepth > 4294967295 / 40
+            || maxAttributes > (4294967295 / 40) / maxDepth) { throw -34; }
+        self.input = new XmlInput(give source, blockSize);
+        self.elements = new XmlEntries(maxDepth, maxTreeBytes);
+        self.bindings = new XmlEntries(maxDepth * maxAttributes, maxTreeBytes);
+        self.attributes = new XmlEntries(maxAttributes, maxTreeBytes);
+        self.maximumDepth = maxDepth;
+        self.nameLimit = maxName;
+        self.textLimit = maxText;
+        self.level = 0;
+        self.state = Bytes("");
+        self.emptyElement = false;
+        self.sawRoot = false;
+        self.declarationPossible = true;
+        self.eventStart = 0;
+        self.content = new ByteStorage(maxText);
+    }
+
+    public method kind(view self) -> Bytes { return self.state; }
+    public method depth(view self) -> i64 { return self.level; }
+    public method byteStart(view self) -> i64 { return self.eventStart; }
+    public method byteEnd(view self) -> i64 { return self.input.position(); }
+    public method readEnd(view self) -> i64 { return self.input.inputPosition(); }
+    public method line(view self) -> i64 { return self.input.line(); }
+    public method column(view self) -> i64 { return self.input.column(); }
+
+    method resolve(view self, view name: XmlName, attribute: i64) -> String {
+        const prefix: String = name.prefix();
+        if (prefix.byteLength() === 0 && attribute) { return decodeUtf8(Bytes("")); }
+        if (equalsLiteral(view prefix, Bytes("xml"))) { return decodeUtf8(Bytes("http://www.w3.org/XML/1998/namespace")); }
+        if (equalsLiteral(view prefix, Bytes("xmlns"))) { throw -22; }
+        const binding = self.bindings.find(view prefix);
+        if (binding < 0) {
+            if (prefix.byteLength() > 0) { throw -22; }
+            return decodeUtf8(Bytes(""));
+        }
+        return self.bindings.value(binding);
+    }
+
+    public method isElement(view self, view uri: String, view local: String) -> i64 {
+        if (self.state !== Bytes("Start") && self.state !== Bytes("End")) { return false; }
+        const raw: String = self.elements.key(self.level - 1);
+        const name = new XmlName(view raw);
+        const actual: String = name.local();
+        if (!actual.equals(view local)) { return false; }
+        const space: String = self.resolve(view name, false);
+        return space.equals(view uri);
+    }
+
+    public method attributeCount(view self) -> i64 { return self.attributes.count(); }
+
+    public method attributeIndex(view self, view uri: String, view local: String) -> i64 {
+        let index = 0;
+        while (index < self.attributeCount()) {
+            const raw: String = self.attributes.key(index);
+            const name = new XmlName(view raw);
+            if (!namespaceDeclaration(view name)) {
+                const actual: String = name.local();
+                const space: String = self.resolve(view name, true);
+                if (actual.equals(view local) && space.equals(view uri)) { return index; }
+            }
+            index = index + 1;
+        }
+        return -1;
+    }
+
+    public method attributeValue(view self, index: i64) -> String { return self.attributes.value(index); }
+
+    public method text(view self) -> String {
+        if (self.state !== Bytes("Text")) { throw -22; }
+        const bytes = self.content.copy(0, self.content.length());
+        return new String(give bytes);
+    }
+
+    method publishText(use self, view text: String) {
+        (use self.content).truncate(0);
+        (use self.content).appendText(view text);
+        self.state = Bytes("Text");
+    }
+
+    method addBinding(use self, view name: XmlName, view value: String) {
+        const local: String = name.local();
+        const prefix: String = name.prefix();
+        const empty: String = decodeUtf8(Bytes(""));
+        const isDefault = prefix.byteLength() === 0;
+        const xmlUri = equalsLiteral(view value, Bytes("http://www.w3.org/XML/1998/namespace"));
+        if (equalsLiteral(view value, Bytes("http://www.w3.org/2000/xmlns/"))) { throw -22; }
+        if (!isDefault) {
+            if (equalsLiteral(view local, Bytes("xmlns")) || value.byteLength() === 0
+                || xmlUri !== equalsLiteral(view local, Bytes("xml"))) { throw -22; }
+            (use self.bindings).add(self.level, view local, view value);
+        } else {
+            if (xmlUri) { throw -22; }
+            (use self.bindings).add(self.level, view empty, view value);
+        }
+    }
+
+    method validateAttributes(view self) {
+        let current = 0;
+        while (current < self.attributes.count()) {
+            const raw: String = self.attributes.key(current);
+            const name = new XmlName(view raw);
+            if (!namespaceDeclaration(view name)) {
+                const uri: String = self.resolve(view name, true);
+                const local: String = name.local();
+                if (self.attributeIndex(view uri, view local) !== current) { throw -17; }
+            }
+            current = current + 1;
+        }
+    }
+
+    method startElement(use self) io {
+        if (self.level === self.maximumDepth) { throw -28; }
+        if (self.level === 0 && self.sawRoot) { throw -22; }
+        const name: String = (use self.input).name(self.nameLimit);
+        const named = new XmlName(view name);
+        const empty: String = decodeUtf8(Bytes(""));
+        self.level = self.level + 1;
+        (use self.elements).add(self.level, view name, view empty);
+        while (true) {
+            const space = (use self.input).space();
+            const next = (use self.input).peek();
+            if (next === 62 || next === 47) { break; }
+            if (next < 0) { throw -61; }
+            if (space === 0) { throw -22; }
+            const key: String = (use self.input).name(self.nameLimit);
+            const attribute = new XmlName(view key);
+            if (self.attributes.find(view key) >= 0) { throw -17; }
+            (use self.input).space();
+            (use self.input).expect(61);
+            (use self.input).space();
+            const value: String = (use self.input).quoted(self.textLimit);
+            (use self.attributes).add(self.level, view key, view value);
+            if (namespaceDeclaration(view attribute)) { (use self).addBinding(view attribute, view value); }
+        }
+        self.emptyElement = (use self.input).peek() === 47;
+        if (self.emptyElement) { (use self.input).take(); }
+        (use self.input).expect(62);
+        const uri: String = self.resolve(view named, false);
+        self.validateAttributes();
+        self.sawRoot = true;
+        self.state = Bytes("Start");
+    }
+
+    method endElement(use self) io {
+        if (self.level === 0) { throw -22; }
+        const name: String = (use self.input).name(self.nameLimit);
+        const expected: String = self.elements.key(self.level - 1);
+        if (!name.equals(view expected)) { throw -22; }
+        (use self.input).space();
+        (use self.input).expect(62);
+        self.state = Bytes("End");
+    }
+
+    method closeScope(use self) {
+        while (self.bindings.count() > 0 && self.bindings.depth(self.bindings.count() - 1) === self.level) {
+            (use self.bindings).pop();
+        }
+        (use self.elements).pop();
+        self.level = self.level - 1;
+    }
+
+    method comment(use self) io {
+        (use self.input).literal(Bytes("--"));
+        let prior = 0;
+        while (true) {
+            const byte = (use self.input).take();
+            if (byte < 0) { throw -61; }
+            if (prior === 45 && byte === 45) {
+                (use self.input).expect(62);
+                return;
+            }
+            prior = byte;
+        }
+    }
+
+    method declaration(use self) io {
+        if (!self.declarationPossible || (use self.input).space() === 0) { throw -22; }
+        (use self.input).literal(Bytes("version"));
+        (use self.input).space();
+        (use self.input).expect(61);
+        (use self.input).space();
+        const version: String = (use self.input).quoted(self.nameLimit);
+        if (!equalsLiteral(view version, Bytes("1.0"))) { throw -95; }
+        let space = (use self.input).space();
+        if (space > 0 && (use self.input).peek() === 101) {
+            (use self.input).literal(Bytes("encoding"));
+            (use self.input).space();
+            (use self.input).expect(61);
+            (use self.input).space();
+            const encoding: String = (use self.input).quoted(self.nameLimit);
+            let correct = false;
+            if (self.input.encoding() === 8) {
+                correct = equalsLiteral(view encoding, Bytes("UTF-8")) || equalsLiteral(view encoding, Bytes("utf-8"));
+            } else {
+                correct = equalsLiteral(view encoding, Bytes("UTF-16")) || equalsLiteral(view encoding, Bytes("utf-16"));
+                if (self.input.encoding() === 16) {
+                    correct = correct || equalsLiteral(view encoding, Bytes("UTF-16LE"));
+                } else {
+                    correct = correct || equalsLiteral(view encoding, Bytes("UTF-16BE"));
+                }
+            }
+            if (!correct) { throw -84; }
+            space = (use self.input).space();
+        }
+        if (space > 0 && (use self.input).peek() === 115) {
+            (use self.input).literal(Bytes("standalone"));
+            (use self.input).space();
+            (use self.input).expect(61);
+            (use self.input).space();
+            const independent: String = (use self.input).quoted(self.nameLimit);
+            if (!equalsLiteral(view independent, Bytes("yes")) && !equalsLiteral(view independent, Bytes("no"))) { throw -22; }
+            (use self.input).space();
+        }
+        (use self.input).literal(Bytes("?>"));
+    }
+
+    method instruction(use self) io {
+        const name: String = (use self.input).name(self.nameLimit);
+        if (equalsLiteral(view name, Bytes("xml"))) {
+            (use self).declaration();
+            return;
+        }
+        if (name.byteLength() === 3 && (name.byteAt(0) === 88 || name.byteAt(0) === 120)
+            && (name.byteAt(1) === 77 || name.byteAt(1) === 109)
+            && (name.byteAt(2) === 76 || name.byteAt(2) === 108)) { throw -22; }
+        if ((use self.input).space() === 0) {
+            (use self.input).literal(Bytes("?>"));
+            return;
+        }
+        let prior = 0;
+        while (true) {
+            const byte = (use self.input).take();
+            if (byte < 0) { throw -61; }
+            if (prior === 63 && byte === 62) { return; }
+            prior = byte;
+        }
+    }
+
+    method cdata(use self) -> String io {
+        if (self.level === 0) { throw -22; }
+        (use self.input).literal(Bytes("[CDATA["));
+        const text = new StringBuilder(self.textLimit);
+        let brackets = 0;
+        while (true) {
+            const byte = (use self.input).take();
+            if (byte < 0) { throw -61; }
+            if (byte === 93) {
+                brackets = brackets + 1;
+                if (brackets > 2) { (use text).appendScalar(93); brackets = 2; }
+            } else {
+                if (byte === 62 && brackets === 2) { return (give text).finish(); }
+                while (brackets > 0) { (use text).appendScalar(93); brackets = brackets - 1; }
+                (use text).appendScalar(byte);
+            }
+        }
+        throw -61;
+    }
+
+    method characterData(use self) -> String io {
+        const text = new StringBuilder(self.textLimit);
+        let brackets = 0;
+        let byte = (use self.input).peek();
+        while (byte >= 0 && byte !== 60) {
+            (use self.input).take();
+            if (self.level === 0 && !xmlSpace(byte)) { throw -22; }
+            if (byte === 38) {
+                byte = (use self.input).reference();
+                brackets = 0;
+            } else if (byte === 93) {
+                if (brackets < 2) { brackets = brackets + 1; }
+            } else {
+                if (byte === 62 && brackets === 2) { throw -22; }
+                brackets = 0;
+            }
+            if (self.level > 0) { (use text).appendScalar(byte); }
+            byte = (use self.input).peek();
+        }
+        return (give text).finish();
+    }
+
+    public method next(use self) -> i64 io {
+        if (self.state === Bytes("End")) { (use self).closeScope(); }
+        (use self.attributes).clear();
+        if (self.emptyElement) {
+            self.emptyElement = false;
+            self.eventStart = self.input.position();
+            self.state = Bytes("End");
+            return true;
+        }
+        while (true) {
+            const next = (use self.input).peek();
+            self.eventStart = self.input.position();
+            if (next < 0) {
+                if (!self.sawRoot || self.level !== 0) { throw -61; }
+                self.state = Bytes("");
+                return false;
+            }
+            if (next !== 60) {
+                self.declarationPossible = false;
+                const text: String = (use self).characterData();
+                if (self.level === 0) { continue; }
+                (use self).publishText(view text);
+                return true;
+            }
+            (use self.input).take();
+            const kind = (use self.input).peek();
+            if (kind === 63) {
+                (use self.input).take();
+                (use self).instruction();
+                self.declarationPossible = false;
+                continue;
+            }
+            self.declarationPossible = false;
+            if (kind === 47) {
+                (use self.input).take();
+                (use self).endElement();
+                return true;
+            }
+            if (kind !== 33) {
+                (use self).startElement();
+                return true;
+            }
+            (use self.input).take();
+            const declaration = (use self.input).peek();
+            if (declaration === 45) { (use self).comment(); }
+            else if (declaration === 91) {
+                const text: String = (use self).cdata();
+                (use self).publishText(view text);
+                return true;
+            } else {
+                // No DTD, external entity, or external schema is opened.
+                throw -93;
+            }
+        }
+        return false;
+    }
+}
