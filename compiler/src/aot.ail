@@ -3656,17 +3656,22 @@ function winPathError(entry, invalid, tooLong) {
     const badHandle = label();
     const exists = label();
     const endOfPipe = label();
+    const locked = label();
     const notDirectory = label();
+    const notEmpty = label();
     bind(entry);
     winApi(7); // GetLastError
     ioDispatch(2, missing); // ERROR_FILE_NOT_FOUND
     ioDispatch(3, missing); // ERROR_PATH_NOT_FOUND
     ioDispatch(5, denied); // ERROR_ACCESS_DENIED
     ioDispatch(6, badHandle); // ERROR_INVALID_HANDLE
+    ioDispatch(33, locked); // ERROR_LOCK_VIOLATION
     ioDispatch(80, exists); // ERROR_FILE_EXISTS
     ioDispatch(109, endOfPipe); // ERROR_BROKEN_PIPE
     ioDispatch(122, tooLong); // ERROR_INSUFFICIENT_BUFFER
     ioDispatch(123, invalid); // ERROR_INVALID_NAME
+    emitByte(0x3d); emitBytes(145, 4); // ERROR_DIR_NOT_EMPTY
+    branch(0x84, notEmpty);
     emitByte(0x3d); emitBytes(206, 4); // ERROR_FILENAME_EXCED_RANGE
     branch(0x84, tooLong);
     emitByte(0x3d); emitBytes(183, 4); // ERROR_ALREADY_EXISTS
@@ -3690,8 +3695,14 @@ function winPathError(entry, invalid, tooLong) {
     bind(endOfPipe);
     negativeResult(-32);
     emitByte(0xc3);
+    bind(locked);
+    negativeResult(-11);
+    emitByte(0xc3);
     bind(notDirectory);
     negativeResult(-20);
+    emitByte(0xc3);
+    bind(notEmpty);
+    negativeResult(-39);
     emitByte(0xc3);
     bind(tooLong);
     negativeResult(-36);
@@ -3831,16 +3842,102 @@ function winFileStatus(systemError) {
 
 record WinFilePaths { widePath: i64, systemError: i64, result: i64 }
 
-function winFileOpen(entry, path, access, creation, attributes, check, labels: WinFilePaths) {
-    bind(entry);
+function winFilePath(path, labels: WinFilePaths) {
     loadRegister(0, path);
     call(labels.widePath);
     emitBytes(0xc08548, 3);
     branch(0x88, labels.result);
     contextAddress(1, winWidePath());
+}
+
+function winFileOpen(entry, path, access, creation, attributes, check, labels: WinFilePaths) {
+    bind(entry);
+    winFilePath(path, labels);
     winCreateFile(access, creation, attributes, labels.systemError);
     if (check) { jump(check); }
     else { emitByte(0xc3); }
+}
+
+function winDirectoryOperation(entry, api, start, paths: WinFilePaths) {
+    bind(entry);
+    winFilePath(start, paths);
+    movImmediate(2, 0); // inherit directory security when creating one
+    winApi(api);
+    winFileStatus(paths.systemError);
+}
+
+function winPathMutations(paths: WinFilePaths) {
+    const next = label();
+    const create = label();
+    const change = label();
+    const remove = label();
+    const delete = label();
+    const deletePath = label();
+    const rename = label();
+    ioDispatch(10, delete);
+    ioDispatch(43, create);
+    ioDispatch(48, rename);
+    ioDispatch(50, change);
+    ioDispatch(51, remove);
+    jump(next);
+    winDirectoryOperation(create, 21, 1, paths);
+    winDirectoryOperation(change, 22, 1, paths);
+    winDirectoryOperation(remove, 23, 1, paths);
+    bind(delete);
+    loadRegister(0, 1);
+    ioDispatch(-100, deletePath); // AT_FDCWD
+    negativeResult(-38);
+    emitByte(0xc3);
+    winDirectoryOperation(deletePath, 24, 2, paths);
+
+    bind(rename);
+    winFilePath(1, paths);
+    emitBytes(0xc189, 2); // mov ecx, eax (include the UTF-16 NUL)
+    contextAddress(6, winWidePath());
+    contextAddress(7, winNameBuffer());
+    emitBytes(0xa566f3, 3); // rep movsw, retain the source before converting the target
+    winFilePath(2, paths);
+    emitBytes(0xca8948, 3); // mov rdx, rcx (target path)
+    contextAddress(1, winNameBuffer());
+    movImmediate(8, 9); // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    winApi(25);
+    winFileStatus(paths.systemError);
+    bind(next);
+}
+
+function winLock(entry, wait, handle, systemError) {
+    bind(entry);
+    call(handle);
+    emitBytes(0xc031, 2);
+    let offset = 0;
+    while (offset < 32) {
+        saveContext(0, winFileBuffer() + offset); // zero the OVERLAPPED structure
+        offset = offset + 8;
+    }
+    if (wait) { movImmediate(2, 2); } // LOCKFILE_EXCLUSIVE_LOCK
+    else { movImmediate(2, 3); } // also LOCKFILE_FAIL_IMMEDIATELY
+    movImmediate(8, 0);
+    movImmediate(9, 0xffffffff);
+    contextAddress(10, winFileBuffer());
+    winPrepareCall(48);
+    winStackImmediate(32, 0x7fffffff);
+    emitBytes(0x2454894c, 4); emitByte(40); // mov [rsp + 40], r10
+    winCallPrepared(26);
+    winFileStatus(systemError);
+}
+
+function winFileTruncate(entry, handle, invalid, systemError) {
+    bind(entry);
+    loadRegister(0, 2);
+    emitBytes(0xc08548, 3);
+    branch(0x88, invalid);
+    saveContext(0, winFileBuffer()); // FILE_END_OF_FILE_INFO
+    call(handle);
+    movImmediate(2, 6); // FileEndOfFileInfo
+    contextAddress(8, winFileBuffer());
+    movImmediate(9, 8);
+    winApi(27);
+    winFileStatus(systemError);
 }
 
 function winValidateFile(entry, directory, systemError) {
@@ -3948,6 +4045,7 @@ function winFileTransfer(entry, writing, handle, systemError, invalid) {
 function winFileServices(widePath, systemError, invalid) {
     const next = label();
     const openRead = label();
+    const openAppend = label();
     const create = label();
     const createPath = label();
     const openDirectory = label();
@@ -3958,6 +4056,9 @@ function winFileServices(widePath, systemError, invalid) {
     const sync = label();
     const mode = label();
     const size = label();
+    const truncate = label();
+    const lock = label();
+    const waitLock = label();
     const process = label();
     const handle = label();
     const checked = label();
@@ -3966,6 +4067,7 @@ function winFileServices(widePath, systemError, invalid) {
     const result = label();
     const paths = WinFilePaths { widePath: widePath, systemError: systemError, result: result };
     ioDispatch(1, openRead);
+    ioDispatch(2, openAppend);
     ioDispatch(3, create);
     ioDispatch(4, openDirectory);
     ioDispatch(5, readBlock);
@@ -3973,14 +4075,19 @@ function winFileServices(widePath, systemError, invalid) {
     ioDispatch(7, close);
     ioDispatch(8, sync);
     ioDispatch(11, mode);
+    ioDispatch(12, lock);
     ioDispatch(13, size);
+    ioDispatch(14, truncate);
     ioDispatch(52, process);
+    ioDispatch(53, waitLock);
     ioDispatch(54, openFollowing);
+    winPathMutations(paths);
     jump(next);
     winFileHandle(handle);
     winValidateFile(checked, false, systemError);
     winValidateFile(checkedDirectory, true, systemError);
     winFileOpen(openRead, 1, 0x80000000, 3, 0x02200000, checked, paths);
+    winFileOpen(openAppend, 1, 0x80000004, 4, 0x02200000, checked, paths);
     winFileOpen(openDirectory, 1, 0x80, 3, 0x02200000, checkedDirectory, paths);
     winFileOpen(openFollowing, 1, 0x80000000, 3, 0x02000000, 0, paths);
     bind(create);
@@ -3990,6 +4097,9 @@ function winFileServices(widePath, systemError, invalid) {
     winFileOpen(createPath, 2, 0x40000000, 1, 128, 0, paths);
     winFileTransfer(readBlock, false, handle, systemError, invalid);
     winFileTransfer(writeBlock, true, handle, systemError, invalid);
+    winFileTruncate(truncate, handle, invalid, systemError);
+    winLock(lock, false, handle, systemError);
+    winLock(waitLock, true, handle, systemError);
     bind(close);
     call(handle);
     winApi(12); // CloseHandle
@@ -4025,6 +4135,29 @@ function winFileServices(widePath, systemError, invalid) {
     bind(next);
 }
 
+function winClocks() {
+    const monotonic = label();
+    const realtime = label();
+    const next = label();
+    ioDispatch(32, monotonic);
+    ioDispatch(36, realtime);
+    jump(next);
+    bind(monotonic);
+    winApi(28); // GetTickCount64
+    emitByte(0xc3);
+    bind(realtime);
+    contextAddress(1, winFileBuffer());
+    winApi(29); // GetSystemTimeAsFileTime, 100 ns since 1601
+    loadContext(0, winFileBuffer());
+    emitBytes(0xba48, 2); emitBytes(0xd53e8000, 4); emitBytes(0x019db1de, 4); // Unix epoch in FILETIME
+    emitBytes(0xd02948, 3); // sub rax, rdx (Unix epoch)
+    emitBytes(0x9948, 2); // cqo
+    movImmediate(1, 10000);
+    emitBytes(0xf9f748, 3); // idiv rcx
+    emitByte(0xc3);
+    bind(next);
+}
+
 function winValueRuntime() {
     const arena = label();
     const values = label();
@@ -4052,6 +4185,7 @@ function winValueRuntime() {
     ioDispatch(58, work);
     winPathServices(widePath, systemError, invalid);
     winFileServices(widePath, systemError, invalid);
+    winClocks();
     negativeResult(-38);
     emitByte(0xc3);
     winLegacyIo(invalid);

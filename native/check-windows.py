@@ -274,6 +274,48 @@ write("file descriptors ok\\n");
             assert created.read_bytes() == bytes(range(256)) * 16
             created.unlink()
 
+    program.write_text("""\
+import { currentDirectory, directoryChange, directoryCreate, directoryRemove, fileAppend,
+    fileClose, fileCreate, fileLock, fileSize, fileTruncate, fileWaitLock, pathRemove, pathRename } from "std/fs";
+import { fileWrite } from "std/io";
+import { monotonicMillis, realtimeMillis } from "std/time";
+const before = monotonicMillis();
+if (before < 0 || realtimeMillis() < 1500000000 * 1000) { fail(); }
+copyBytes(10000, "рабочий каталог\\0");
+copyBytes(15000, "публикация.bin\\0");
+copyBytes(20000, "запись.tmp\\0");
+copyBytes(25000, "..\\0");
+if (directoryCreate(10000, 448) !== 0 || directoryChange(10000) !== 0
+    || currentDirectory(30000, 4096) < 4 || memory[30000] !== 47) { fail(); }
+const original = fileCreate(15000);
+const replacement = fileCreate(20000);
+if (original < 0 || replacement < 0) { fail(); }
+copyBytes(35000, "ABC");
+copyBytes(36000, "OLD");
+if (fileWrite(original, 36000, 3) !== 3 || fileClose(original) !== 0
+    || fileWrite(replacement, 35000, 3) !== 3 || fileTruncate(replacement, 2) !== 0
+    || fileSize(replacement) !== 2 || fileClose(replacement) !== 0
+    || pathRename(20000, 15000) !== 0 || pathRemove(20000) !== -2) { fail(); }
+const first = fileAppend(15000);
+const second = fileAppend(15000);
+if (first < 0 || second < 0 || fileLock(first) !== 0 || fileLock(second) !== -11
+    || fileClose(first) !== 0 || fileWaitLock(second) !== 0
+    || fileWrite(second, 35002, 1) !== 1 || fileSize(second) !== 3 || fileClose(second) !== 0) { fail(); }
+if (directoryChange(25000) !== 0 || directoryRemove(10000) !== -39 || monotonicMillis() < before) { fail(); }
+write("file publication ok\\n");
+""")
+    for profile in ("debug", "release"):
+        flags = ("--release",) if profile == "release" else ()
+        invoke(compiler, program, "-o", image, "--target", target, *flags)
+        if runner:
+            completed = invoke(runner, image, cwd=root)
+            assert completed.stdout == b"file publication ok\n" and not completed.stderr, completed
+            fixture = root / "рабочий каталог"
+            output = fixture / "публикация.bin"
+            assert output.read_bytes() == b"ABC"
+            output.unlink()
+            fixture.rmdir()
+
     (root / "src").mkdir()
     (root / "tests").mkdir()
     manifest = root / "ailang.toml"
