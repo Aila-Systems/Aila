@@ -1,4 +1,4 @@
-import { DataBatch, DataRecord, DataSchema } from "data_codecs";
+import { DataBatch, DataRecord, DataSchema, exactDecimal, setFromText, valueText } from "data_codecs";
 import { I64List } from "std/collections";
 import { Decimal } from "std/decimal";
 import { compareI64 } from "std/int";
@@ -7,47 +7,110 @@ import { UInt64 } from "std/uint64";
 
 export class ColumnProjection {
     fields: I64List;
+    conversions: I64List;
+    sourceName: Bytes;
+    sourceVersion: i64;
+    targetName: Bytes;
+    targetVersion: i64;
 
     init(targetFields: i64) {
         self.fields = new I64List(targetFields, targetFields);
+        self.conversions = new I64List(targetFields, targetFields);
+        self.sourceName = Bytes("");
+        self.sourceVersion = 0;
+        self.targetName = Bytes("");
+        self.targetVersion = 0;
         let index = 0;
-        while (index < targetFields) { (use self.fields).append(-1); index = index + 1; }
+        while (index < targetFields) {
+            (use self.fields).append(-1);
+            (use self.conversions).append(false);
+            index = index + 1;
+        }
     }
 
-    public method bind(use self, view source: DataSchema, sourceFieldId: i64,
-        view target: DataSchema, targetFieldId: i64) {
+    method verifySchemas(view self, view source: DataSchema, view target: DataSchema) {
+        if (self.fields.length() !== target.fieldCount()) { throw -22; }
+        if (self.sourceVersion !== 0 && (self.sourceName !== source.name() || self.sourceVersion !== source.version()
+            || self.targetName !== target.name() || self.targetVersion !== target.version())) { throw -22; }
+    }
+
+    method bindColumn(use self, view source: DataSchema, sourceFieldId: i64,
+        view target: DataSchema, targetFieldId: i64, convert: i64) {
+        self.verifySchemas(view source, view target);
         const to = target.indexOfId(targetFieldId);
         const from = source.indexOfId(sourceFieldId);
-        if (to < 0 || from < 0 || self.fields.length() !== target.fieldCount()) { throw -2; }
-        if (source.fieldKind(from) !== target.fieldKind(to) || source.fieldSize(from) !== target.fieldSize(to)) { throw -22; }
+        if (to < 0 || from < 0) { throw -2; }
+        const previous = source.fieldKind(from);
+        const next = target.fieldKind(to);
+        if (!convert && (previous !== next || source.fieldSize(from) !== target.fieldSize(to))) { throw -22; }
+        if (convert && (!scalar(previous) || !scalar(next))) { throw -95; }
         const sourceUnit: String = source.unit(from);
         const targetUnit: String = target.unit(to);
         if (!sourceUnit.equals(view targetUnit)) { throw -22; }
-        if (source.fieldKind(from) === Bytes("timestamp")) {
+        if (previous === Bytes("timestamp") || next === Bytes("timestamp")) {
             const sourceEpoch: String = source.epoch(from);
             const targetEpoch: String = target.epoch(to);
             if (!sourceEpoch.equals(view targetEpoch)) { throw -22; }
         }
         if (self.fields.at(to) >= 0) { throw -17; }
-        (use self.fields).set(to, from);
+        (use self.fields).set(to, sourceFieldId);
+        (use self.conversions).set(to, convert);
+        self.sourceName = source.name();
+        self.sourceVersion = source.version();
+        self.targetName = target.name();
+        self.targetVersion = target.version();
     }
 
-    public method project(view self, view inputSchema: DataSchema, view input: DataRecord,
+    public method bind(use self, view source: DataSchema, sourceFieldId: i64,
+        view target: DataSchema, targetFieldId: i64) {
+        (use self).bindColumn(view source, sourceFieldId, view target, targetFieldId, false);
+    }
+
+    public method bindExact(use self, view source: DataSchema, sourceFieldId: i64,
+        view target: DataSchema, targetFieldId: i64) {
+        (use self).bindColumn(view source, sourceFieldId, view target, targetFieldId, true);
+    }
+
+    method fill(view self, view inputSchema: DataSchema, view input: DataRecord,
         view targetSchema: DataSchema, use row: DataRecord) {
-        if (self.fields.length() !== targetSchema.fieldCount()) { throw -22; }
-        (use row).clear();
+        self.verifySchemas(view inputSchema, view targetSchema);
         let field = 0;
         while (field < self.fields.length()) {
-            const original = self.fields.at(field);
-            if (original >= 0) {
+            const originalId = self.fields.at(field);
+            if (originalId >= 0) {
+                const original = inputSchema.indexOfId(originalId);
+                if (original < 0) { throw -2; }
                 if (targetSchema.required(field) && input.status(original) === Bytes("absent")) { throw -2; }
-                (use row).copyField(view targetSchema, field, view input, view inputSchema, original);
+                if (input.status(original) === Bytes("known") && self.conversions.at(field)) {
+                    const text: String = valueText(view inputSchema, original, view input);
+                    const kind = targetSchema.fieldKind(field);
+                    if (inputSchema.fieldKind(original) === Bytes("decimal")
+                        && (kind === Bytes("signed") || kind === Bytes("unsigned"))) {
+                        const value: Decimal = exactDecimal(view text, 0);
+                        (use row).setInteger(view targetSchema, field, value.coefficient());
+                    } else { setFromText(view targetSchema, field, view text, use row); }
+                } else {
+                    (use row).copyField(view targetSchema, field, view input, view inputSchema, original);
+                }
             } else if (targetSchema.required(field)) { throw -2; }
             field = field + 1;
         }
         if (input.byteStart() >= 0) { (use row).locate(input.rowId(), input.byteStart(), input.byteEnd()); }
         else { (use row).identify(input.rowId()); }
     }
+
+    public method project(view self, view inputSchema: DataSchema, view input: DataRecord,
+        view targetSchema: DataSchema, use row: DataRecord) {
+        row.requireSchema(view targetSchema);
+        const staged = new DataRecord(view targetSchema, row.payloadLimit());
+        self.fill(view inputSchema, view input, view targetSchema, use staged);
+        (use row).copyFrom(view staged);
+    }
+}
+
+function scalar(kind: Bytes) -> i64 {
+    return kind === Bytes("signed") || kind === Bytes("unsigned") || kind === Bytes("decimal")
+        || kind === Bytes("bool") || kind === Bytes("text") || kind === Bytes("timestamp");
 }
 
 export function projectRows(view source: DataBatch, view sourceSchema: DataSchema,

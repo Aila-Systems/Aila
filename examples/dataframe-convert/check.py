@@ -92,7 +92,7 @@ def main():
         invalid = work / "invalid.jsonl"
         invalid.write_text('{"sensor":"T7","raw":70000}\n', encoding="utf-8")
         result = convert(program, "jsonl", "binary", invalid, output, check=False)
-        assert result.returncode and b"Unrepresentable row 1 field raw" in result.stderr
+        assert result.returncode and b"Unrepresentable row 1 field raw expected 0..65535 actual 70000" in result.stderr
         assert output.read_bytes() == b"previous complete output"
 
         partial = work / "partial.xml"

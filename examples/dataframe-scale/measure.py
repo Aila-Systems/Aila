@@ -110,6 +110,7 @@ def measure(program, compiler, size, seed, workers, directory):
         "largest_child_peak_rss_bytes": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024,
         "sampled_sum_rss_bytes": peak_sum_rss,
         "compiler_sha256": sha256(compiler),
+        "program_sha256": sha256(program),
         "os": platform.platform(),
         "cpu": cpu_model(),
     }
