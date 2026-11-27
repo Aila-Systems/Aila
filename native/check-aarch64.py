@@ -100,3 +100,17 @@ throw minimum;
     if runner:
         failed = invoke(runner, image, stdin=b"\0", status=2)
         assert not failed.stdout and failed.stderr == b"uncaught exception: -9223372036854775808\n", failed
+
+    # The standalone linker receives the same validated Core records.
+    cli = Path(__file__).resolve().with_name("ailang")
+    core_source = cli.parent.parent / "examples/core/echo.ail"
+    bytecode = root / "echo.alc"
+    invoke(cli, "core", "compile", core_source, bytecode)
+    invoke(cli, "core", "link", bytecode, image, "--target", target)
+    elf = image.read_bytes()
+    assert struct.unpack_from("<HH", elf, 16) == (2, 183)
+    if runner:
+        executed = invoke(runner, image, stdin=bytes(range(256)))
+        assert executed.stdout == bytes(range(256)) and not executed.stderr, executed
+    rejected = invoke(cli, "core", "link", bytecode, image, "--target", "x86_64-pc-windows-msvc", status=2)
+    assert b"TARGET002" in rejected.stderr and image.read_bytes() == elf
