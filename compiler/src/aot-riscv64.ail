@@ -6,13 +6,16 @@ import { timingFinish, timingStart } from "std/build-timing";
 // Linux RV64GC/LP64D. s0 and s1 address the Core register file and memory.
 // s2..s4 hold the stdout buffer, s5 the call depth, s6 the stack floor,
 // s7 the entry stack, s8 the apply frame, s9 the exception frame, and
-// s10 the stdin offset. Reserve t0 for PC-relative references.
+// s10 the stdin offset and s11 the saved script stack during resource
+// cleanup. Reserve t0 for PC-relative references.
 function rvPage() { return 4096; }
 function rvImageBase() { return 0x400000; }
 function rvDataBase() { return 65536 * 65536; }
 function rvMemorySize() { return 1048576; } // 64-bit cells
-function rvStackFloor() { return rvDataBase() + rvPage() + rvMemorySize() * 8; }
+function rvResourceStackSize() { return 8 * rvPage(); }
+function rvStackFloor() { return rvDataBase() + rvPage() + rvMemorySize() * 8 + rvResourceStackSize(); }
 function rvStackTop() { return rvStackFloor() + 0x2800000; }
+function rvResourceActive() { return 67; }
 
 function rvLabel() {
     const label = memory[1];
@@ -175,7 +178,117 @@ function rvCoreCall(target, save, runtime: RvRuntime) {
     rvAddSmall(21, 21, -1);
 }
 
-function rvBeginTry(target, runtime: RvRuntime) {
+function rvGuardResourceStack(error) {
+    rvImmediate(6, 65536 - 32);
+    rvBranch(7, 21, 6, error);
+    rvImmediate(6, 4 * rvPage());
+    rvR(0, 32, 6, 2, 6); // sub t1, sp, t1
+    rvBranch(6, 6, 22, error);
+}
+
+function rvResourceStackAvailable(target) {
+    const unavailable = rvLabel();
+    const done = rvLabel();
+    rvGuardResourceStack(unavailable);
+    rvImmediate(10, 1);
+    rvJump(done);
+    rvBind(unavailable);
+    rvImmediate(10, 0);
+    rvBind(done);
+    rvStoreCore(10, target);
+}
+
+function rvResourceCall(entry, runtime: RvRuntime) {
+    if (!entry) { fail(); }
+    rvPushLink();
+    rvAddSmall(2, 2, -32);
+    rvLoadCore(10, 0);
+    rvStore(3, 10, 2, 0);
+    rvStore(3, 27, 2, 8);
+    rvStore(3, 21, 2, 16);
+    rvStore(3, 25, 2, 24);
+    rvMove(27, 2);
+    rvImmediate(6, rvPage());
+    rvR(0, 32, 2, 22, 6); // start at the top of the separate cleanup stack
+    rvImmediate(6, rvResourceStackSize());
+    rvR(0, 32, 22, 22, 6);
+    rvImmediate(10, 1);
+    rvStoreCore(10, rvResourceActive());
+    rvImmediate(21, 0);
+    rvImmediate(25, 0);
+    rvCoreCall(entry - 1, true, runtime);
+    rvStoreCore(0, rvResourceActive());
+    rvImmediate(6, rvResourceStackSize());
+    rvR(0, 0, 22, 22, 6);
+    rvMove(2, 27);
+    rvLoad64(10, 2, 0);
+    rvStoreCore(10, 0);
+    rvLoad64(27, 2, 8);
+    rvLoad64(21, 2, 16);
+    rvLoad64(25, 2, 24);
+    rvAddSmall(2, 2, 32);
+    rvPopLink();
+}
+
+function rvOwnershipInstruction(op, a, b, c, runtime: RvRuntime) {
+    if (op === 37) {
+        rvStoreCore(24, 1);
+        rvImmediate(10, a);
+        rvStoreCore(10, 2);
+        rvStoreCore(0, 3);
+        rvResourceCall(memory[110], runtime);
+    } else {
+        rvLoadCore(10, a);
+        rvStoreCore(10, 1);
+        rvImmediate(10, b);
+        rvStoreCore(10, 2);
+        if (op === 36) {
+            rvStoreCore(24, 3);
+            rvImmediate(10, c);
+            rvStoreCore(10, 4);
+            rvResourceCall(memory[111], runtime);
+        } else { rvResourceCall(memory[112], runtime); }
+    }
+}
+
+function rvUnwindResources(caught, runtime: RvRuntime) {
+    if (!memory[110]) { return; }
+    const done = rvLabel();
+    rvLoadCore(12, rvResourceActive());
+    rvBranch(1, 12, 0, done);
+    rvAddSmall(2, 2, -48);
+    rvStore(3, 10, 2, 0); // exception
+    rvStore(3, 6, 2, 8); // catch address
+    let reg = 1;
+    while (reg <= 4) {
+        rvLoadCore(10, reg);
+        rvStore(3, 10, 2, 8 + reg * 8);
+        reg = reg + 1;
+    }
+    if (caught) {
+        rvStoreCore(24, 1);
+        rvStoreCore(11, 2);
+    } else {
+        rvStoreCore(0, 1);
+        rvImmediate(10, 1);
+        rvStoreCore(10, 2);
+    }
+    rvImmediate(10, 1);
+    rvStoreCore(10, 3);
+    rvResourceCall(memory[110], runtime);
+    reg = 1;
+    while (reg <= 4) {
+        rvLoad64(10, 2, 8 + reg * 8);
+        rvStoreCore(10, reg);
+        reg = reg + 1;
+    }
+    rvLoad64(6, 2, 8);
+    rvLoad64(10, 2, 0);
+    rvAddSmall(2, 2, 48);
+    rvBind(done);
+}
+
+function rvBeginTry(target, scope, runtime: RvRuntime) {
     rvStackCheck(runtime.stackFull);
     rvAddSmall(2, 2, -48);
     rvStore(3, 25, 2, 0);
@@ -184,6 +297,8 @@ function rvBeginTry(target, runtime: RvRuntime) {
     rvStore(3, 21, 2, 16);
     rvStore(3, 24, 2, 24);
     rvStore(3, 1, 2, 32);
+    rvImmediate(6, scope);
+    rvStore(3, 6, 2, 40);
     rvMove(25, 2);
 }
 
@@ -193,11 +308,11 @@ function rvEndTry(error) {
     rvAddSmall(2, 2, 48);
 }
 
-function rvRaiseRuntime(entry) {
+function rvRaiseRuntime(runtime: RvRuntime) {
     const unwind = rvLabel();
     const caught = rvLabel();
     const uncaught = rvLabel();
-    rvBind(entry);
+    rvBind(runtime.raiseEntry);
     rvBranch(0, 25, 0, uncaught);
     rvLoad64(11, 25, 24);
     rvBind(unwind);
@@ -213,9 +328,12 @@ function rvRaiseRuntime(entry) {
     rvLoad64(21, 2, 16);
     rvLoad64(24, 2, 24);
     rvLoad64(1, 2, 32);
+    rvLoad64(11, 2, 40);
     rvAddSmall(2, 2, 48);
+    rvUnwindResources(true, runtime);
     rvWord(rvI(0x67, 0, 0, 6, 0)); // jr t1
     rvBind(uncaught);
+    rvUnwindResources(false, runtime);
     rvRet();
 }
 
@@ -286,7 +404,10 @@ function rvCoreInstruction(op, a, b, c, runtime: RvRuntime) {
     else if (op >= 4 && op <= 10) { rvBinary(op, a, b, c, runtime); }
     else if (op === 11) { rvJump(a); }
     else if (op === 12) { rvLoadCore(10, a); rvBranch(0, 10, 0, b); }
-    else if ((op === 13 || op === 19) && !b && !c) { rvCoreCall(a, op === 19, runtime); }
+    else if ((op === 13 || op === 19) && !c) {
+        if (b) { rvGuardResourceStack(runtime.stackFull); }
+        rvCoreCall(a, op === 19, runtime);
+    }
     else if (op === 14) { rvCoreReturn(runtime); }
     else if (op === 15) { rvHelper(runtime.readEntry); rvStoreCore(10, a); }
     else if (op === 16) { rvLoadCore(10, a); rvHelper(runtime.writeEntry); }
@@ -297,7 +418,7 @@ function rvCoreInstruction(op, a, b, c, runtime: RvRuntime) {
         rvLoadCore(11, c);
         rvHelper(runtime.arguments);
         rvStoreCore(10, a);
-    } else if (op === 25) { rvBeginTry(a, runtime); }
+    } else if (op === 25) { rvBeginTry(a, b, runtime); }
     else if (op === 26) { rvEndTry(runtime.malformedHandler); }
     else if (op === 27) {
         rvLoadCore(10, a);
@@ -317,7 +438,11 @@ function rvCoreInstruction(op, a, b, c, runtime: RvRuntime) {
         rvLoadCore(10, 0);
         rvStoreCore(10, a);
     } else if (op === 35) { return; } // eliminated by the frontend
+    else if (op >= 36 && op <= 38) { rvOwnershipInstruction(op, a, b, c, runtime); }
     else if (op === 39) { rvStackCheck(runtime.stackFull); }
+    else if (op === 42) { rvResourceCall(a + 1, runtime); }
+    else if (op === 43) { rvGuardResourceStack(runtime.stackFull); }
+    else if (op === 44) { rvResourceStackAvailable(a); }
     else { rvUnsupported(op); }
 }
 
@@ -654,7 +779,7 @@ function rvBuildRuntime(runtime: RvRuntime) {
     rvArgumentsRuntime(runtime.arguments, runtime.addressError);
     rvAppendRuntime(runtime.writeEntry, invalid, allocationError);
     rvWriteAll(writeAll);
-    rvRaiseRuntime(runtime.raiseEntry);
+    rvRaiseRuntime(runtime);
     rvUncaughtRuntime(runtime.uncaught, writeAll);
     rvValueRuntime(runtime.records);
     rvDescriptorRuntime(runtime.descriptors);

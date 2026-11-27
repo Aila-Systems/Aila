@@ -129,6 +129,30 @@ throw 2147483648 * 65536 * 65536;
         failed = invoke(runner, image, stdin=b"\0", status=2)
         assert not failed.stdout and failed.stderr == b"uncaught exception: -9223372036854775808\n", failed
 
+    source.write_text("""\
+import { appendBytes, bufferLength, freeze } from "std/bytes";
+function pass(take buffer: Buffer<Byte>) -> Buffer<Byte> { return give buffer; }
+function interrupt(take buffer: Buffer<Byte>) { throw -77; }
+const initial = Buffer.bytes(3);
+appendBytes(use initial, Bytes("AB"));
+const moved = pass(give initial);
+try { appendBytes(use moved, Bytes("CD")); fail(); }
+catch (reason) { if (reason !== -2101 || bufferLength(use moved) !== 2) { fail(); } }
+appendBytes(use moved, Bytes("C"));
+if (freeze(give moved) !== Bytes("ABC")) { fail(); }
+const discarded = Buffer.bytes(8);
+try { interrupt(give discarded); }
+catch (reason) { if (reason !== -77) { fail(); } }
+write("ownership ok\\n");
+""")
+    for profile in ("debug", "release"):
+        flags = ("--release",) if profile == "release" else ()
+        invoke(compiler, source, "-o", image, "--target", target, *flags)
+        if runner:
+            completed = invoke(runner, image)
+            assert completed.stdout == b"ownership ok\n" and not completed.stderr, completed
+        print(f"{target} {profile} ownership BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
+
     bytecode = root / "echo.alc"
     invoke(cli, "core", "compile", cli.parent.parent / "examples/core/echo.ail", bytecode)
     invoke(cli, "core", "link", bytecode, image, "--target", target)
