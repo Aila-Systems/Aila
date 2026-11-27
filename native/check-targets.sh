@@ -88,10 +88,10 @@ for capability in ffi netlink; do
     "$AILANGC" --require-target "$capability" --target "$native_target" > "$work/probe"
     cmp "$work/probe" "$work/target-name"
     for target in "$arm" "$windows" "$foreign" "$riscv"; do
-        if [ "$capability" = ffi ] && [ "$target" = "$windows" ]; then
-            "$AILANGC" --require-target ffi --target "$windows" > "$work/probe"
-            printf '%s\0' "$windows" > "$work/windows-target-name"
-            cmp "$work/probe" "$work/windows-target-name"
+        if [ "$capability" = ffi ] && { [ "$target" = "$windows" ] || [ "$target" = "$arm" ]; }; then
+            "$AILANGC" --require-target ffi --target "$target" > "$work/probe"
+            printf '%s\0' "$target" > "$work/cross-target-name"
+            cmp "$work/probe" "$work/cross-target-name"
             continue
         fi
         check_failure TARGET006 "$AILANGC" --require-target "$capability" --target "$target"

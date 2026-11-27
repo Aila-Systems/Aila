@@ -3,9 +3,9 @@ import { armAddPages, armAddress, armBind, armBranch, armCall, armCompare, armCo
     armPopLink, armPushLink, armReg, armRet, armStackLoad, armStackStore, armStore, armSubtract,
     armSubtractPages, armSyscall, armWord } from "./aarch64-code.ail";
 import { armProcessServices } from "./aot-aarch64-process.ail";
-import { arenaRead, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
+import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
 import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
-import { elfHeader, putLittleEndian, segment, zeros } from "./elf.ail";
+import { elfHeader, ffiBridgeOffset, ffiElfData, ffiElfImage, ffiElfPrefix, putLittleEndian, segment, zeros } from "./elf.ail";
 import { timingFinish, timingStart } from "std/build-timing";
 
 // Linux AArch64. x19 points to the 64 Core registers, x20 to Core memory.
@@ -25,6 +25,7 @@ function armStackTop() { return armStackFloor() + 0x2800000; }
 
 function armInputDescriptor() { return 66; } // context cell after the value arena
 function armResourceActive() { return 67; }
+function armBridgeCell() { return ffiBridgeOffset() / 8; }
 
 record ArmRuntime {
     haltEntry: i64, failEntry: i64, readEntry: i64, writeEntry: i64, diagnosticEntry: i64, arguments: i64,
@@ -368,8 +369,30 @@ function armCoreInstruction(op, a, b, c, runtime: ArmRuntime) {
     else { armUnsupported(op); }
 }
 
-function armStart(allocationError) {
+function armFfiInvoke() {
+    armPushLink();
+    armStackStore(17, 8); // resource cleanup saves the script stack here
+    armLoad(16, armBridgeCell());
+    armWord(0xd63f0200); // blr x16
+    armStackLoad(17, 8);
+    armPopLink();
+}
+
+function armFfiExit() {
+    armImmediate(0, 0);
+    armImmediate(2, 0);
+    armMove(3, 20);
+    armFfiInvoke();
+}
+
+function armTerminate(status) {
+    if (ffiMode()) { armImmediate(1, status); armFfiExit(); }
+    armExit(status);
+}
+
+function armStart(allocationError, ffiError) {
     armAddress(28, 31, 0); // preserve the process entry stack for argument()
+    if (ffiMode()) { armMove(1, 0); } // preserve the dynamic loader finalizer
     armImmediate(19, armDataBase());
     armImmediate(20, armDataBase() + armPage());
     armImmediate(27, armStackFloor() + 4096); // leave room below the stack check for helpers
@@ -382,6 +405,14 @@ function armStart(allocationError) {
     armImmediate(22, 0);
     armImmediate(23, armPage());
 
+    if (ffiMode()) {
+        armImmediate(0, 13);
+        armImmediate(2, 0);
+        armMove(3, 20);
+        armFfiInvoke();
+        armCompareSmall(0, 0);
+        armBranch(11, ffiError);
+    }
     armImmediate(0, 0);
     armMove(1, 23);
     armImmediate(2, 3); // PROT_READ | PROT_WRITE
@@ -659,7 +690,7 @@ function armUncaughtRuntime(entry, writeAll) {
     armReg(0xcb000000, 2, 2, 1); // sub x2, x2, x1
     armImmediate(0, 2);
     armCall(writeAll);
-    armExit(2);
+    armTerminate(2);
 
     armBind(prefix);
     const size = copyBytes(980000, "uncaught exception: ");
@@ -857,6 +888,8 @@ function armValueRuntime(entry, arena) {
     const open = armLabel();
     const readBytes = armLabel();
     const writeBytes = armLabel();
+    let ffiBytes = 0;
+    if (memory[126]) { ffiBytes = armLabel(); }
 
     armBind(entry);
     armDispatch(56, cells);
@@ -869,6 +902,7 @@ function armValueRuntime(entry, arena) {
     armDispatch(69, openAppend);
     armDispatch(84, openCreate);
     armDispatch(85, openFollowing);
+    if (ffiBytes) { armDispatch(83, ffiBytes); }
     armImmediate(0, -38); // ENOSYS
     armRet();
 
@@ -879,6 +913,7 @@ function armValueRuntime(entry, arena) {
     armPrivateOpen(open, invalid);
     armPrivateRead(readBytes, invalid, error);
     armPrivateWrite(writeBytes, invalid, success);
+    if (ffiBytes) { armFfiBytes(ffiBytes, invalid); }
 
     armBind(cells);
     armLoad(1, 1);
@@ -895,6 +930,46 @@ function armValueRuntime(entry, arena) {
     armBind(invalid);
     armImmediate(0, -22);
     armRet();
+}
+
+function armFfiBytes(entry, invalid) {
+    armBind(entry);
+    armLoad(0, 64); // private arena base
+    armCompareSmall(0, 0);
+    armBranch(0, invalid);
+    armLoad(2, 65); // private capacity in bytes
+    armWord(0xd343fc42); // lsr x2, x2, #3
+    armWord(0xf9400001); // ldr x1, [x0], allocation cursor
+    armCompare(1, 2);
+    armBranch(8, invalid);
+    armSubtract(31, 31, 32);
+    armStackStore(0, 0);
+    armStackStore(1, 8);
+    armLoad(0, 1); armStackStore(0, 16); // adapter alias
+    armLoad(0, 2); armStackStore(0, 24); // validated request record
+    armAddress(2, 31, 0);
+    const instruction = memory[0];
+    armWord(0x10000001); // adr x1, adapter table
+    armImmediate(0, 14);
+    armMove(3, 20);
+    armFfiInvoke();
+    armAddress(31, 31, 32);
+    armRet();
+    const delta = (memory[0] - instruction) * 4;
+    arenaWrite(3, instruction, 0x10000001 + delta / 4 * 32);
+    let index = 0;
+    while (index < memory[126]) {
+        let word = 0;
+        let scale = 1;
+        let byte = 0;
+        while (byte < 4 && index < memory[126]) {
+            word = word + arenaRead(4, index) * scale;
+            scale = scale * 256;
+            index = index + 1;
+            byte = byte + 1;
+        }
+        armWord(word);
+    }
 }
 
 function armCheckedFilePath(path, slot, result) {
@@ -1218,6 +1293,8 @@ function armDescriptorRuntime(entry, arena) {
     const path = armLabel();
     const result = armLabel();
     const invalid = armLabel();
+    let ffi = 0;
+    if (ffiMode()) { ffi = armLabel(); }
     armDispatch(1, openRead);
     armDispatch(2, openAppend);
     armDispatch(3, openCreate);
@@ -1236,6 +1313,7 @@ function armDescriptorRuntime(entry, arena) {
     armDispatch(16, exitProcess);
     armDispatch(32, monotonic);
     armDispatch(36, realtime);
+    if (ffi) { armDispatch(39, ffi); }
     armDispatch(40, readLink);
     armDispatch(41, currentDirectory);
     armDispatch(42, pathMode);
@@ -1254,6 +1332,15 @@ function armDescriptorRuntime(entry, arena) {
     armProcessServices(invalid);
     armImmediate(0, -38); // ENOSYS for other file or system operations
     armRet();
+    if (ffi) {
+        armBind(ffi);
+        armLoad(0, 1);
+        armLoad(1, 2);
+        armLoad(2, 3);
+        armMove(3, 20);
+        armFfiInvoke();
+        armRet();
+    }
 
     armCopyPathRuntime(path, invalid, invalid, invalid);
     // ARM Linux has its own O_DIRECTORY and O_NOFOLLOW bits.
@@ -1325,6 +1412,7 @@ function armDescriptorRuntime(entry, arena) {
     armBranch(0, waitLock);
     armRet();
     armBind(exitProcess);
+    if (ffiMode()) { armLoad(1, 1); armFfiExit(); }
     armLoad(0, 1);
     armSyscall(94);
     armBind(process);
@@ -1350,7 +1438,8 @@ function armBuildRuntime(runtime: ArmRuntime) {
     const openError = armLabel();
     const stdout = armLabel();
     const flush = armLabel();
-    armStart(allocationError);
+    const ffiError = armLabel();
+    armStart(allocationError, ffiError);
     armReadRuntime(runtime.readEntry, inputError);
     armArgumentsRuntime(runtime.arguments, runtime.addressError);
     armAppendRuntime(runtime.writeEntry, invalidByte, allocationError);
@@ -1383,7 +1472,7 @@ function armBuildRuntime(runtime: ArmRuntime) {
     armCall(writeAll);
     armCompareSmall(0, 0);
     armBranch(1, outputError);
-    armExit(0);
+    armTerminate(0);
 
     armBind(runtime.diagnosticEntry);
     armCompareSmall(0, 255);
@@ -1403,7 +1492,7 @@ function armBuildRuntime(runtime: ArmRuntime) {
     armImmediate(0, 2);
     armCall(writeAll);
     armBind(diagnosticError);
-    armExit(2);
+    armTerminate(2);
     armRuntimeMessage(runtime.failEntry, report, runtime, -1001, copyBytes(980000, "program rejected its input (fail)\n"));
     armRuntimeMessage(runtime.stackFull, report, runtime, -1003, copyBytes(980000, "call stack overflow\n"));
     armRuntimeMessage(runtime.emptyStack, report, runtime, -1002, copyBytes(980000, "return with an empty call stack\n"));
@@ -1415,29 +1504,39 @@ function armBuildRuntime(runtime: ArmRuntime) {
     armRuntimeMessage(allocationError, report, runtime, -1009, copyBytes(980000, "cannot grow stdout buffer\n"));
     armRuntimeMessage(inputError, report, runtime, -1010, copyBytes(980000, "cannot read stdin\n"));
     armRuntimeMessage(outputError, report, runtime, -1011, copyBytes(980000, "cannot write stdout\n"));
+    if (ffiMode()) {
+        armRuntimeMessage(ffiError, report, runtime, -1017, copyBytes(980000, "cannot initialize FFI bridge\n"));
+    }
     armRuntimeMessage(badPath, report, runtime, -1012, copyBytes(980000, "empty file path or path too long\n"));
     armRuntimeMessage(openError, report, runtime, -1013, copyBytes(980000, "cannot open file\n"));
     armRuntimeMessage(runtime.malformedHandler, report, runtime, -1015, copyBytes(980000, "invalid Core control flow across a try block\n"));
 }
 
 function armEmitElf() {
-    const codeOffset = 64 + 3 * 56;
+    let codeOffset = 64 + 3 * 56;
+    if (ffiMode()) { codeOffset = armPage(); }
     const textEnd = codeOffset + memory[0] * 4;
     const dataOffset = (textEnd + armPage() - 1) / armPage() * armPage();
-    elfHeader(183, armImageBase() + codeOffset, 3, 0); // EM_AARCH64
-    segment(1, 5, 0, armImageBase(), textEnd, textEnd, armPage());
-    segment(1, 6, dataOffset, armDataBase(), 0, armStackTop() - armDataBase(), armPage());
-    segment(0x6474e551, 6, 0, 0, 0, 0, 16); // GNU_STACK
+    if (ffiMode()) {
+        const layout = ffiElfImage(183, 0, armImageBase(), armDataBase(), armStackTop() - armDataBase(),
+            armPage(), 1025, Bytes("/lib/ld-linux-aarch64.so.1"));
+        ffiElfPrefix(layout, textEnd, dataOffset);
+    } else {
+        elfHeader(183, armImageBase() + codeOffset, 3, 0); // EM_AARCH64
+        segment(1, 5, 0, armImageBase(), textEnd, textEnd, armPage());
+        segment(1, 6, dataOffset, armDataBase(), 0, armStackTop() - armDataBase(), armPage());
+        segment(0x6474e551, 6, 0, 0, 0, 0, 16); // GNU_STACK
+    }
     let index = 0;
     while (index < memory[0]) {
         putLittleEndian(arenaRead(3, index), 4);
         index = index + 1;
     }
     zeros(dataOffset - textEnd);
+    if (ffiMode()) { ffiElfData(armImageBase(), armPage()); }
 }
 
 export function emitLinuxAArch64() {
-    if (ffiMode()) { rejectBackendOperation(Bytes("TARGET006 FFI is unavailable in the Linux AArch64 backend")); }
     if (memory[115] || memory[116]) {
         rejectBackendOperation(Bytes("TARGET006 the property oracle is unavailable in the Linux AArch64 backend"));
     }
