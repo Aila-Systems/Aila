@@ -175,6 +175,18 @@ try { appendBytes(use moved, Bytes("CD")); fail(); }
 catch (error) { if (error !== -2101 || bufferLength(use moved) !== 2) { fail(); } }
 appendBytes(use moved, Bytes("C"));
 if (freeze(give moved) !== Bytes("ABC")) { fail(); }
+if (linuxIo(56, 0, 4, 0) !== 0 || linuxIo(58, 0, 3, -45000) !== 0
+    || linuxIo(56, 0, 8192, 0) !== 0 || linuxIo(57, 0, 3, 0) !== -45000
+    || linuxIo(57, 0, 8191, 0) !== 0 || linuxIo(57, 0, 8192, 0) !== -22
+    || linuxIo(56, 15, 1, 0) !== -22 || linuxIo(57, 14, 0, 0) !== -22) { fail(); }
+memory[200] = 14;
+memory[201] = 9;
+memory[202] = 0;
+if (linuxIo(56, 200) !== 0 || linuxIo(57, 200) !== -22) { fail(); }
+memory[201] = 8;
+memory[202] = 42;
+if (linuxIo(58, 200) !== 0 || linuxIo(57, 200) !== 42
+    || linuxIo(57, 0, 8, 0) !== 0 || linuxIo(57, -1) !== -22) { fail(); }
 write("ownership ok\\n");
 """)
     for profile in ("debug", "release"):
@@ -184,6 +196,40 @@ write("ownership ok\\n");
             completed = invoke(runner, image)
             assert completed.stdout == b"ownership ok\n" and not completed.stderr, completed
         print(f"{target} {profile} ownership BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
+
+    program.write_text("""\
+import { portableWindowsPath } from "std/os/windows/path";
+const folder = 10000;
+const file = 15000;
+const result = 20000;
+const suffix = 25000;
+const name = copyBytes(file, "данные ✨.bin\\0");
+copyBytes(folder, ".\\0");
+if (linuxIo(42, folder, 0, 0) / 4096 !== 4 || linuxIo(42, file, 0, 0) / 4096 !== 8
+    || linuxIo(42, -1, 0, 0) !== -22 || linuxIo(41, result, -1, 0) !== -22
+    || linuxIo(102, file, result, 1) !== -36) { fail(); }
+const count = linuxIo(102, file, result, 4096);
+const pathSize = portableWindowsPath(result, count, 4096);
+if (pathSize < name + 4 || memory[result] !== 47 || memory[result + pathSize - 1] !== 0
+    || linuxIo(42, result, 0, 0) / 4096 !== 8) { fail(); }
+let index = 0;
+while (index < name) {
+    if (memory[result + pathSize - name + index] !== memory[file + index]) { fail(); }
+    index = index + 1;
+}
+const cwd = linuxIo(41, result, 4096, 0);
+if (portableWindowsPath(result, cwd, 4096) < 4 || memory[result] !== 47) { fail(); }
+const executable = linuxIo(103, result, 4096, 0);
+if (portableWindowsPath(result, executable, 4096) < 4 || memory[result] !== 47) { fail(); }
+copyBytes(suffix, "отсутствует\\0");
+if (linuxIo(42, suffix, 0, 0) !== -2 || linuxIo(102, suffix, result, 4096) !== -2) { fail(); }
+write("paths ok\\n");
+""")
+    (root / "данные ✨.bin").touch()
+    invoke(compiler, program, "-o", image, "--target", target)
+    if runner:
+        completed = invoke(runner, image, cwd=root)
+        assert completed.stdout == b"paths ok\n" and not completed.stderr, completed
 
     (root / "src").mkdir()
     (root / "tests").mkdir()
