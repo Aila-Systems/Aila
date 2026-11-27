@@ -2,7 +2,10 @@
 macos_compile() (
     language=$1
     shift
+    probe=false
+    if [ "$#" -eq 1 ] && [ "$1" = --probe ]; then probe=true; fi
     if [ -n "${DARWIN_ZIG:-}" ]; then
+        if "$probe"; then command -v "$DARWIN_ZIG"; exit; fi
         driver=cc
         if [ "$language" = cpp ]; then driver=c++; fi
         exec "$DARWIN_ZIG" "$driver" -target aarch64-macos.11.0 "$@"
@@ -21,6 +24,11 @@ macos_compile() (
     if [ ! -f "$sdk/usr/lib/libSystem.tbd" ]; then
         printf 'macOS SDK is missing usr/lib/libSystem.tbd in %s\n' "$sdk" >&2
         exit 2
+    fi
+    if "$probe"; then
+        if [ -n "${DARWIN_LINKER:-}" ]; then command -v "$DARWIN_LINKER" || exit; fi
+        command -v "$compiler"
+        exit
     fi
     if [ -n "${DARWIN_LINKER:-}" ]; then set -- "$@" "--ld-path=$DARWIN_LINKER"; fi
     exec "$compiler" --target=arm64-apple-macos11 -isysroot "$sdk" -Wl,-adhoc_codesign "$@"

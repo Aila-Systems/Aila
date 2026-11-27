@@ -1,5 +1,11 @@
 #!/bin/sh
 set -eu
+native=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+. "$native/macos-toolchain.sh"
+if [ "$#" -eq 1 ] && [ "$1" = --probe ]; then
+    macos_compile c --probe >/dev/null 2>&1
+    exit
+fi
 case "$#:${3:-}" in
     2:|3:--ffi) ;;
     *) printf '%s\n' 'usage: sh native/link-macos.sh INPUT.o OUTPUT [--ffi]' >&2; exit 2 ;;
@@ -7,8 +13,6 @@ esac
 object=$1
 output=$2
 ffi=${3:-}
-native=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
-. "$native/macos-toolchain.sh"
 if [ -d "$output" ]; then
     printf 'output names a directory: %s\n' "$output" >&2
     exit 2

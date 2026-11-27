@@ -40,7 +40,9 @@ cli="$sdk/ailang"
 artifact=target/release/sdk-client
 printf '42\n' > "$work/expected"
 "$cli" targets > "$work/targets"
-awk -F '\t' '$1 == "aarch64-apple-darwin" && $11 == "experimental" && $12 == "available" { found = 1 } END { exit !found }' "$work/targets"
+awk -F '\t' '$1 == "aarch64-apple-darwin" && $11 == "experimental" && $12 == "available" && $13 == "available" {
+    found = 1
+} END { exit !found }' "$work/targets"
 "$cli" compile src/main.ail direct
 ./direct 'раз два' > "$work/direct"
 cmp "$work/expected" "$work/direct"

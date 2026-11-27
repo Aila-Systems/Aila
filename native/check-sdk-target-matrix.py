@@ -16,11 +16,13 @@ host = "x86_64-unknown-linux-gnu"
 aarch64 = "aarch64-unknown-linux-gnu"
 windows = "x86_64-pc-windows-msvc"
 riscv64 = "riscv64-unknown-linux-gnu"
+macos = "aarch64-apple-darwin"
 platforms = {
     host: (b"linux/x86_64", 62),
     aarch64: (b"linux/aarch64", 183),
     windows: (b"windows/x86_64", 0x8664),
     riscv64: (b"linux/riscv64", 243),
+    macos: (b"macos/aarch64", 0x0100000C),
 }
 
 
@@ -75,6 +77,8 @@ def matches_target(image, target):
                     return False
                 executable.seek(struct.unpack_from("<I", header, 60)[0])
                 return executable.read(6) == b"PE\0\0" + struct.pack("<H", machine)
+            if target == macos:
+                return len(header) >= 16 and struct.unpack_from("<4I", header) == (0xFEEDFACF, machine, 0, 2)
             return header[:7] == b"\x7fELF\x02\x01\x01" and header[18:20] == struct.pack("<H", machine)
     except OSError:
         return False
@@ -139,12 +143,16 @@ def main():
     parser.add_argument("--runner", type=Path, help="Linux AArch64 runner")
     parser.add_argument("--windows-runner", type=Path, help="include Windows x86-64 with this runner")
     parser.add_argument("--riscv64-runner", type=Path, help="include Linux RISC-V 64 with this runner")
+    parser.add_argument("--macos", action="store_true", help="include macOS AArch64 using the configured toolchain")
+    parser.add_argument("--macos-runner", type=Path, help="include macOS AArch64 with this runner")
     args = parser.parse_args()
     runners = {host: "native", aarch64: args.runner.resolve() if args.runner else None}
     if args.windows_runner:
         runners[windows] = args.windows_runner.resolve()
     if args.riscv64_runner:
         runners[riscv64] = args.riscv64_runner.resolve()
+    if args.macos or args.macos_runner:
+        runners[macos] = args.macos_runner.resolve() if args.macos_runner else None
     checksum = verify_archive(args.archive)
     with TemporaryDirectory(prefix="ailang-sdk-matrix-") as directory:
         root = Path(directory)

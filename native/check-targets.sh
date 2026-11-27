@@ -72,11 +72,11 @@ check_failure() {
 }
 
 check_failure TARGET001 "$cli" build --manifest-path "$manifest" --target invalid-target
-check_failure TARGET002 "$cli" build --manifest-path "$manifest" --target "$foreign" --target-dir "$work/foreign"
+check_failure TARGET002 env -u DARWIN_ZIG -u SDKROOT "$cli" build --manifest-path "$manifest" --target "$foreign" --target-dir "$work/foreign"
 [ ! -e "$work/foreign" ]
-check_failure TARGET002 "$AILANGC" examples/script/hello.ail -o "$work/foreign-program" --target "$foreign"
+check_failure TARGET002 env -u DARWIN_ZIG -u SDKROOT "$AILANGC" examples/script/hello.ail -o "$work/foreign-program" --target "$foreign"
 [ ! -e "$work/foreign-program" ]
-check_failure TARGET002 "$AILANGC" examples/script/hello.ail -o "$work/selected" --target "$foreign"
+check_failure TARGET002 env -u DARWIN_ZIG -u SDKROOT "$AILANGC" examples/script/hello.ail -o "$work/selected" --target "$foreign"
 cmp "$work/default" "$work/selected"
 check_failure TARGET004 "$cli" test --manifest-path "$manifest" --target "$arm"
 "$cli" check --manifest-path "$manifest" --target "$foreign"

@@ -17,3 +17,5 @@ AILANG_AARCH64_RUNNER=/path/to/qemu-aarch64 sh examples/telemetry-normalizer/che
 ```
 
 `--verify-generator-inputs` требует доступной трассировки чтений генератора. Без этого флага сценарий также работает в режиме локальной сборки. Без `AILANG_AARCH64_RUNNER` сценарий сообщает `BUILT` и `RUN BLOCKED` для AArch64. С `AILANG_WINDOWS_RUNNER=/path/to/wine64` и `AILANG_RISCV64_RUNNER=/path/to/qemu-riscv64` сценарий дополнительно проверяет те же данные на Windows x86-64 и Linux RISC-V 64. При отсутствии настройки для Windows она проверяется в режиме анализа.
+
+`AILANG_CHECK_MACOS=1` добавляет сборку для macOS arm64. На Linux задайте `DARWIN_ZIG` или macOS `SDKROOT` с целевым линковщиком. `AILANG_MACOS_RUNNER` включает воспроизведение на macOS. Без исполнителя сценарий сообщает `RUN BLOCKED` после успешной сборки.

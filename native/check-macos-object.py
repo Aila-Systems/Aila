@@ -103,6 +103,15 @@ def check_native_driver(options, compiler, work, hello):
     output.write_bytes(native(stdin=hello.read_bytes()).stdout)
     check_executable(output)
     print("The Darwin compiler driver preserved prior output and linked both named and streamed artifacts.")
+    unconfigured = dict(environment)
+    unconfigured.pop("DARWIN_ZIG", None)
+    unconfigured.pop("SDKROOT", None)
+    probe = (compiler, "--require-target", "backend", "--target", target)
+    assert b"TARGET002" in invoke(*probe, status=2, env=unconfigured).stderr
+    assert invoke(*probe, env=environment).stdout == target.encode() + b"\0"
+    invoke(compiler, hello, "--target", target, "-o", output, env=environment)
+    check_executable(output)
+    print("The Linux compiler selected the configured Darwin toolchain and linked Mach-O.")
     return sdk, environment
 
 

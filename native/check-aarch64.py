@@ -117,7 +117,8 @@ throw minimum;
     if runner:
         executed = invoke(runner, image, stdin=bytes(range(256)))
         assert executed.stdout == bytes(range(256)) and not executed.stderr, executed
-    rejected = invoke(cli, "core", "link", bytecode, image, "--target", "aarch64-apple-darwin", status=2)
+    rejected = invoke("env", "-u", "DARWIN_ZIG", "-u", "SDKROOT", cli, "core", "link",
+                      bytecode, image, "--target", "aarch64-apple-darwin", status=2)
     assert b"TARGET002" in rejected.stderr and image.read_bytes() == elf
 
     check_linux_files(invoke, compiler, runner, target, root, source, image)
