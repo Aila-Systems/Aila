@@ -1,5 +1,6 @@
 """Check that a dependency plan preserves the paths used to resolve imports."""
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -50,3 +51,58 @@ with TemporaryDirectory(prefix="ailang dependency plan данные ") as tempor
             alias.unlink()
             alias.symlink_to(second.name)
 print("Dependency plans record import resolution, while the plain dependency list remains unchanged.")
+
+cli = Path(__file__).resolve().with_name("ailang")
+
+with TemporaryDirectory(prefix="ailang plan cache данные ") as temporary:
+    root = Path(temporary)
+    source = root / "src"
+    source.mkdir()
+    manifest = root / "ailang.toml"
+    manifest.write_text('[package]\nname = "probe"\nversion = "0.1.0"\nmode = "raw"\n')
+    (source / "main.ail").write_text('import { value } from "./alias.ail";\nwrite(value());\n')
+    (source / "first.ail").write_text("export function value() { return 65; }\n")
+    second = source / "second.ail"
+    normal = "export function value() { return 66; }\n"
+    second.write_text(normal)
+    alias = source / "alias.ail"
+    alias.symlink_to("first.ail")
+    output = root / "target"
+    image = output / "debug/probe"
+
+    def build(output_dir=output, expected_status=0):
+        result = subprocess.run(
+            [cli, "build", "--manifest-path", manifest, "--target-dir", output_dir, "--timings", "--diagnostics=json"],
+            capture_output=True, timeout=45,
+        )
+        assert result.returncode == expected_status, result
+        return {row.get("phase") for line in result.stderr.splitlines()
+                if line.startswith(b"{") and (row := json.loads(line)).get("kind") == "timing"}
+
+    assert "dependencies" in build()
+    first_inode = image.stat().st_ino
+    warm = build()
+    assert "validate-dependency-plan" in warm and "dependencies" not in warm
+    assert image.stat().st_ino == first_inode
+
+    alias.unlink()
+    alias.symlink_to("second.ail")
+    assert "dependencies" in build()
+    assert subprocess.check_output([image], timeout=10) == b"B"
+    good = image.read_bytes()
+    clean = root / "clean"
+    build(clean)
+    assert (clean / "debug/probe").read_bytes() == good
+
+    second.write_text("export function value(required) { return required; }\n")
+    build(expected_status=2)
+    assert image.read_bytes() == good
+    second.write_text(normal)
+
+    saved = output / "debug/.probe.dependency-plan"
+    saved.write_bytes(b"invalid dependency plan\0")
+    assert "dependencies" in build()
+    assert saved.read_bytes().startswith(b"AILDEP\x01\0")
+    assert image.read_bytes() == good
+    assert "dependencies" not in build()
+print("Validated plans avoid dependency parsing and recover from retargeted imports and corrupt caches.")

@@ -39,6 +39,7 @@ sh native/check-targets.sh "$seed"
 AILANGC="$seed" python3 native/check-aarch64.py
 AILANGC="$seed" python3 native/check-target-execution.py
 AILANGC="$seed" python3 native/check-conditionals.py
+AILANGC="$seed" python3 native/check-dependency-plan.py
 AILANGC="$seed" python3 native/check-build-plan.py
 AILANGC="$seed" python3 native/measure-build-timings.py --package csv-json --repeats 1
 sh native/check-test-runner.sh "$seed"

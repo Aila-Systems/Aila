@@ -17,7 +17,7 @@ REPOSITORY = Path(__file__).resolve().parent.parent
 PACKAGES = {"csv-json": "examples/csv-json", "ailangc": "compiler"}
 REQUIRED = {
     "resolve-package-graph", "package-graph", "parse-units", "resolve-imports",
-    "checks", "dependencies", "read-and-hash", "artifact-cache",
+    "checks", "validate-dependency-plan", "read-and-hash", "artifact-cache",
 }
 EMISSION = {"machine-code", "link-elf", "publish"}
 GENERATION = {"generator-build", "generator-run", "generator-publish"}
@@ -73,6 +73,7 @@ def build(root, output, package, timings=True):
 def verify(rows, emitted, generated):
     phases = {row["phase"] for row in rows}
     assert REQUIRED <= phases, phases
+    assert ("dependencies" in phases) == emitted, phases
     assert EMISSION & phases == (EMISSION if emitted else set()), phases
     assert GENERATION & phases == (GENERATION if generated else set()), phases
     outcomes = [row["result"] for row in rows if row["phase"] == "artifact-cache"]
