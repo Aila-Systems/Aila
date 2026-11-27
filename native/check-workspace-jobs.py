@@ -28,7 +28,14 @@ with TemporaryDirectory(prefix="ailang jobs данные ") as directory:
         (package / "ailang.toml").write_text(package_manifest)
         (package / "src/main.ail").write_text(text + "\n")
     generator = root / "first/src/generate.ail"
-    normal = 'write("export function code() { return 65; }\\n");\n'
+    normal = """\
+import { fileAppend, fileClose } from "std/fs";
+import { fileWriteAll } from "std/io";
+copyBytes(128, "generator-runs\\0");
+const runLog = fileAppend(128);
+if (runLog < 0 || fileWriteAll(runLog, 256, copyBytes(256, "x")) < 0 || fileClose(runLog) < 0) { fail(); }
+write("export function code() { return 65; }\\n");
+"""
     generator.write_text(normal)
     output = root / "build output"
     common = ("--workspace", "--manifest-path", manifest)
@@ -43,6 +50,8 @@ with TemporaryDirectory(prefix="ailang jobs данные ") as directory:
 
     invoke("build", "--jobs", "1", "--target", host)
     serial = [image(name).read_bytes() for name in ("first", "second")]
+    runs = root / "first/generator-runs"
+    assert runs.read_bytes() == b"x"
     shutil.rmtree(output)
     processes = [
         subprocess.Popen([cli, "build", *common, "--jobs", "4", "--target", target],
@@ -53,16 +62,17 @@ with TemporaryDirectory(prefix="ailang jobs данные ") as directory:
         stdout, stderr = process.communicate(timeout=60)
         assert process.returncode == 0, (stdout, stderr)
     assert [image(name).read_bytes() for name in ("first", "second")] == serial
+    assert runs.read_bytes() == b"xx", "Each cold build shares one generated source across both targets"
     for name, byte in (("first", b"A"), ("second", b"B")):
         assert subprocess.check_output([image(name)], timeout=10) == byte
         assert image(name, arm).read_bytes()[18:20] == b"\xb7\0"
 
     generator.write_text("""\
-import { fileAppend, fileClose } from "std/fs";
+import { fileAppend as markerAppend, fileClose as markerClose } from "std/fs";
 import { monotonicMillis } from "std/time";
 copyBytes(128, "generator-started\\0");
-const fd = fileAppend(128);
-if (fd < 0 || fileClose(fd) < 0) { fail(); }
+const fd = markerAppend(128);
+if (fd < 0 || markerClose(fd) < 0) { fail(); }
 const started = monotonicMillis();
 while (monotonicMillis() - started < 30000) {}
 """ + normal)

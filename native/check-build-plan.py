@@ -51,7 +51,10 @@ with tempfile.TemporaryDirectory(prefix="ailang-plan-данные-") as director
         'if (!isHost && !isArm) { fail(); }\n'
         'inputFrom(1000);\n'
         'write("export function degrees() { return ");\n'
-        'write(read()); write(read()); write("; }\\n");\n'
+        'write(read());\n'
+        'const units = read();\n'
+        'if (!isHost) { write(units + 1); } else { write(units); }\n'
+        'write("; }\\n");\n'
     )
     (source / "main.ail").write_text(
         'import { degrees } from "generated/reading.ail";\n'
@@ -115,7 +118,7 @@ with tempfile.TemporaryDirectory(prefix="ailang-plan-данные-") as director
     runner = os.environ.get("AILANG_AARCH64_RUNNER")
     if runner:
         emulated = subprocess.run([runner, paths[AARCH64]], capture_output=True, text=True, check=True, timeout=45)
-        assert (emulated.stdout, emulated.stderr) == (ran.stdout, ran.stderr), emulated
+        assert emulated.stdout == "240\n" and not emulated.stderr, emulated
     implicit = invoke("run", "--manifest-path", str(manifest))
     assert implicit.stdout == ran.stdout
     print("The host generator and both ELF targets follow the plan and keep separate outputs.")
