@@ -20,6 +20,30 @@ function powerOfTwo(exponent: i64) -> i64 {
 // Known scalar cells have zero span length. The second word is used by u64.
 function slotSize() -> i64 { return 5; }
 
+// Batch fields are stored by column. Variable-sized values share one bounded
+// allocation, and each row owns a nonoverlapping slice of that allocation.
+class PackedColumns {
+    words: I64List;
+    data: ByteStorage;
+
+    init(maxCells: i64, maxBytes: i64) {
+        if (maxCells < 0 || maxCells > 4294967295 / (slotSize() * 8)) { throw -34; }
+        const slots = maxCells * slotSize();
+        self.words = new I64List(slots, slots);
+        self.data = new ByteStorage(maxBytes);
+        let index = 0;
+        while (index < slots) { (use self.words).append(0); index = index + 1; }
+    }
+
+    public method word(view self, index: i64) -> i64 { return self.words.at(index); }
+    public method put(use self, index: i64, value: i64) { (use self.words).set(index, value); }
+    public method byteAt(view self, index: i64) -> i64 { return self.data.byteAt(index); }
+    public method append(use self, byte: i64) { (use self.data).append(byte); }
+    public method byteLength(view self) -> i64 { return self.data.length(); }
+    public method remaining(view self) -> i64 { return self.data.remaining(); }
+    public method clear(use self) { (use self.data).truncate(0); }
+}
+
 export class DataRecord {
     schemaName: Bytes;
     revision: i64;
@@ -60,6 +84,11 @@ export class DataRecord {
         self.index = rowId;
         self.firstByte = firstByte;
         self.endByte = endByte;
+    }
+
+    public method identify(use self, rowId: i64) {
+        if (rowId < 0) { throw -34; }
+        self.index = rowId;
     }
 
     public method clear(use self) {
@@ -311,6 +340,135 @@ export class DataRecord {
         const slot = self.slot(index);
         if (self.cells.at(slot) !== 4) { throw -2; }
         return self.copyPayload(slot);
+    }
+
+    public method copyField(use self, view schema: DataSchema, index: i64,
+        view source: DataRecord, view sourceSchema: DataSchema, field: i64) {
+        self.requireSchema(view schema);
+        source.requireSchema(view sourceSchema);
+        if (schema.fieldKind(index) !== sourceSchema.fieldKind(field)
+            || schema.fieldSize(index) !== sourceSchema.fieldSize(field)) { throw -22; }
+        const from = field * slotSize();
+        const to = self.slot(index);
+        const state = source.cellWord(from);
+        if (state === 2 && !schema.nullable(index)) { throw -22; }
+        const length = source.cellWord(from + 4);
+        const start = source.cellWord(from + 3);
+        (use self).prepare(to, length);
+        const offset = self.data.length();
+        let byte = 0;
+        while (byte < length) {
+            (use self.data).append(source.payloadByte(start + byte));
+            byte = byte + 1;
+        }
+        (use self).store(to, state, source.cellWord(from + 1), source.cellWord(from + 2), offset, length);
+    }
+
+    public method pack(view self, use columns: PackedColumns, index: i64, stride: i64) {
+        let field = 0;
+        while (field < self.fieldCount()) {
+            const target = (field * stride + index) * slotSize();
+            const source = field * slotSize();
+            let word = 0;
+            while (word < slotSize()) {
+                (use columns).put(target + word, self.cells.at(source + word));
+                word = word + 1;
+            }
+            field = field + 1;
+        }
+        let byte = 0;
+        while (byte < self.data.length()) {
+            (use columns).append(self.data.byteAt(byte));
+            byte = byte + 1;
+        }
+    }
+
+    public method unpack(use self, view columns: PackedColumns, index: i64, stride: i64, start: i64, bytes: i64) {
+        if (bytes > self.payloadLimit()) { throw -28; }
+        (use self.data).truncate(0);
+        let byte = 0;
+        while (byte < bytes) {
+            (use self.data).append(columns.byteAt(start + byte));
+            byte = byte + 1;
+        }
+        let field = 0;
+        while (field < self.fieldCount()) {
+            const source = (field * stride + index) * slotSize();
+            const target = field * slotSize();
+            let word = 0;
+            while (word < slotSize()) {
+                (use self.cells).set(target + word, columns.word(source + word));
+                word = word + 1;
+            }
+            field = field + 1;
+        }
+    }
+}
+
+export class DataBatch {
+    columns: PackedColumns;
+    location: I64List;
+    schemaName: Bytes;
+    revision: i64;
+    fields: i64;
+    limit: i64;
+
+    init(view schema: DataSchema, maxRows: i64, maxPayloadBytes: i64) {
+        const fields = schema.fieldCount();
+        const metadata = 4294967295 / (slotSize() * 8);
+        if (maxRows < 1 || maxRows > metadata || (fields > 0 && maxRows > metadata / fields)) { throw -34; }
+        self.schemaName = schema.name();
+        self.revision = schema.version();
+        self.fields = fields;
+        self.limit = maxRows;
+        self.columns = new PackedColumns(maxRows * fields, maxPayloadBytes);
+        self.location = new I64List(0, maxRows * 5);
+    }
+
+    public method count(view self) -> i64 { return self.location.length() / 5; }
+    public method capacity(view self) -> i64 { return self.limit; }
+    public method payloadBytes(view self) -> i64 { return self.columns.byteLength(); }
+    public method payloadRoom(view self) -> i64 { return self.columns.remaining(); }
+    public method requireSchema(view self, view schema: DataSchema) {
+        if (self.schemaName !== schema.name() || self.revision !== schema.version()
+            || self.fields !== schema.fieldCount()) { throw -22; }
+    }
+
+    method requireRow(view self, view row: DataRecord) {
+        if (self.schemaName !== row.name() || self.revision !== row.version()
+            || self.fields !== row.fieldCount()) { throw -22; }
+    }
+
+    public method append(use self, view row: DataRecord) {
+        self.requireRow(view row);
+        if (self.count() === self.limit || row.payloadBytes() > self.columns.remaining()) { throw -28; }
+        const position = self.columns.byteLength();
+        row.pack(use self.columns, self.count(), self.limit);
+        (use self.location).append(row.rowId());
+        (use self.location).append(row.byteStart());
+        (use self.location).append(row.byteEnd());
+        (use self.location).append(position);
+        (use self.location).append(row.payloadBytes());
+    }
+
+    public method read(view self, index: i64, use row: DataRecord) {
+        self.requireRow(view row);
+        if (index < 0 || index >= self.count()) { throw -34; }
+        const location = index * 5;
+        const size = self.location.at(location + 4);
+        if (size > row.payloadLimit()) { throw -28; }
+        (use row).clear();
+        (use row).unpack(view self.columns, index, self.limit, self.location.at(location + 3), size);
+        if (self.location.at(location + 1) >= 0) {
+            (use row).locate(self.location.at(location), self.location.at(location + 1), self.location.at(location + 2));
+        } else {
+            (use row).identify(self.location.at(location));
+        }
+    }
+
+    public method clear(use self) {
+        (use self.location).clear();
+        (use self.columns).clear();
     }
 }
 

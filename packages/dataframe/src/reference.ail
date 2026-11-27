@@ -1,0 +1,341 @@
+import { DataRecord } from "data_codecs";
+import { I64List } from "std/collections";
+import { checkedAddI64 } from "std/int";
+import { String } from "std/string";
+import { I64Lookup, StringI64Map, StringI64Snapshot } from "std/string-map";
+
+// The rule receives exactly the fact tied to the declared dependency key.
+// A caller changing the key for a row rebinds that row before evaluating it.
+export protocol ReferenceCalculation {
+    method name(view self) -> Bytes;
+    method version(view self) -> i64;
+    method calculate(view self, raw: i64, fact: i64) -> i64;
+}
+
+export class ReferenceDelta {
+    keys: StringI64Map;
+    changes: I64List;
+    limit: i64;
+
+    init(maxChanges: i64, maxKeyBytes: i64) {
+        if (maxChanges < 1 || maxChanges > 67108864) { throw -34; }
+        self.keys = new StringI64Map(maxChanges, maxKeyBytes);
+        self.changes = new I64List(0, maxChanges * 2);
+        self.limit = maxChanges;
+    }
+    public method count(view self) -> i64 { return self.keys.length(); }
+    public method keysSnapshot(view self) -> StringI64Snapshot { return self.keys.snapshot(); }
+    public method present(view self, index: i64) -> i64 { return self.changes.at(index * 2); }
+    public method value(view self, index: i64) -> i64 { return self.changes.at(index * 2 + 1); }
+
+    method change(use self, view key: String, present: i64, value: i64) {
+        if (key.byteLength() === 0) { throw -22; }
+        const existing: I64Lookup = self.keys.get(view key);
+        if (existing.found()) { throw -17; }
+        const index = self.count();
+        if (index === self.limit) { throw -28; }
+        const prior: I64Lookup = (use self.keys).put(view key, index);
+        (use self.changes).append(present);
+        (use self.changes).append(value);
+    }
+    public method put(use self, view key: String, value: i64) { (use self).change(view key, true, value); }
+    public method remove(use self, view key: String) { (use self).change(view key, false, 0); }
+}
+
+export class ReferenceUpdate {
+    revision: i64;
+    examined: i64;
+    evaluated: i64;
+    changed: i64;
+
+    init(revision: i64, examined: i64, evaluated: i64, changed: i64) {
+        self.revision = revision;
+        self.examined = examined;
+        self.evaluated = evaluated;
+        self.changed = changed;
+    }
+    public method version(view self) -> i64 { return self.revision; }
+    public method candidates(view self) -> i64 { return self.examined; }
+    public method recalculated(view self) -> i64 { return self.evaluated; }
+    public method changes(view self) -> i64 { return self.changed; }
+}
+
+class ReferenceResult {
+    outcome: i64;
+    coefficient: i64;
+    error: i64;
+
+    init(view calculation: ReferenceCalculation, present: i64, raw: i64, fact: i64) {
+        let status = 0;
+        let value = 0;
+        let error = 0;
+        if (present) {
+            try {
+                value = calculation.calculate(raw, fact);
+                status = 1;
+            } catch (code) { status = 2; error = code; }
+        }
+        self.outcome = status;
+        self.coefficient = value;
+        self.error = error;
+    }
+
+    public method state(view self) -> i64 { return self.outcome; }
+    public method value(view self) -> i64 { return self.coefficient; }
+    public method code(view self) -> i64 { return self.error; }
+}
+
+export class ReferenceExplanation {
+    dependency: String;
+    stateCode: i64;
+    coefficient: i64;
+    original: i64;
+    rule: Bytes;
+    ruleRevision: i64;
+    metadata: I64List;
+
+    init(take key: String, status: i64, value: i64, raw: i64, rule: Bytes, version: i64, take metadata: I64List) {
+        self.dependency = give key;
+        self.stateCode = status;
+        self.coefficient = value;
+        self.original = raw;
+        self.rule = rule;
+        self.ruleRevision = version;
+        self.metadata = give metadata;
+    }
+    public method key(view self) -> String { return self.dependency.slice(0, self.dependency.byteLength()); }
+    public method status(view self) -> Bytes {
+        if (self.stateCode === 1) { return Bytes("known"); }
+        if (self.stateCode === 2) { return Bytes("invalid"); }
+        return Bytes("pending");
+    }
+    public method value(view self) -> i64 {
+        if (self.stateCode !== 1) { throw -2; }
+        return self.coefficient;
+    }
+    public method raw(view self) -> i64 { return self.original; }
+    public method ruleName(view self) -> Bytes { return self.rule; }
+    public method ruleVersion(view self) -> i64 { return self.ruleRevision; }
+    public method rowId(view self) -> i64 { return self.metadata.at(0); }
+    public method firstByte(view self) -> i64 { return self.metadata.at(1); }
+    public method endByte(view self) -> i64 { return self.metadata.at(2); }
+    public method factVersion(view self) -> i64 { return self.metadata.at(3); }
+    public method factValue(view self) -> i64 {
+        if (self.stateCode === 0) { throw -2; }
+        return self.metadata.at(4);
+    }
+    public method errorCode(view self) -> i64 { return self.metadata.at(5); }
+}
+
+// Group slots hold head, presence, fact value and the last committed revision.
+// Row slots hold group, next, raw, source id/range, outcome, value and error.
+function rowWidth() -> i64 { return 9; }
+
+export class ReferenceIndex {
+    keys: StringI64Map;
+    facts: I64List;
+    rows: I64List;
+    calculation: ReferenceCalculation;
+    revision: i64;
+    rowLimit: i64;
+    groupLimit: i64;
+    keyLimit: i64;
+    keyBytes: i64;
+
+    init(take calculation: ReferenceCalculation, maxRows: i64, maxKeys: i64, maxKeyBytes: i64) {
+        if (maxRows < 1 || maxRows > 4294967295 / (rowWidth() * 8)
+            || maxKeys < 1 || maxKeys > 67108864 || maxKeyBytes < 0) { throw -34; }
+        self.keys = new StringI64Map(maxKeys, maxKeyBytes);
+        self.facts = new I64List(0, maxKeys * 4);
+        self.rows = new I64List(0, maxRows * rowWidth());
+        self.calculation = give calculation;
+        self.revision = 0;
+        self.rowLimit = maxRows;
+        self.groupLimit = maxKeys;
+        self.keyLimit = maxKeyBytes;
+        self.keyBytes = 0;
+    }
+
+    public method rows(view self) -> i64 { return self.rows.length() / rowWidth(); }
+    public method version(view self) -> i64 { return self.revision; }
+
+    method find(view self, view key: String) -> i64 {
+        const existing: I64Lookup = self.keys.get(view key);
+        if (!existing.found()) { return -1; }
+        return existing.value();
+    }
+
+    method ensure(use self, view key: String) -> i64 {
+        if (key.byteLength() === 0) { throw -22; }
+        const existing = self.find(view key);
+        if (existing >= 0) { return existing; }
+        if (self.keys.length() === self.groupLimit || key.byteLength() > self.keyLimit - self.keyBytes) { throw -28; }
+        const slot = self.facts.length();
+        const prior: I64Lookup = (use self.keys).put(view key, slot);
+        (use self.facts).append(-1);
+        (use self.facts).append(false);
+        (use self.facts).append(0);
+        (use self.facts).append(0);
+        self.keyBytes = self.keyBytes + key.byteLength();
+        return slot;
+    }
+
+    public method append(use self, view key: String, raw: i64, view source: DataRecord) -> i64 {
+        if (self.rows() === self.rowLimit) { throw -28; }
+        const group = (use self).ensure(view key);
+        const index = self.rows.length();
+        const result = new ReferenceResult(view self.calculation, self.facts.at(group + 1), raw, self.facts.at(group + 2));
+        (use self.rows).append(group);
+        (use self.rows).append(self.facts.at(group));
+        (use self.rows).append(raw);
+        (use self.rows).append(source.rowId());
+        (use self.rows).append(source.byteStart());
+        (use self.rows).append(source.byteEnd());
+        (use self.rows).append(result.state());
+        (use self.rows).append(result.value());
+        (use self.rows).append(result.code());
+        (use self.facts).set(group, index);
+        return index / rowWidth();
+    }
+
+    method unlink(use self, slot: i64) {
+        const group = self.rows.at(slot);
+        if (group < 0) { throw -2; }
+        const next = self.rows.at(slot + 1);
+        let current = self.facts.at(group);
+        if (current === slot) { (use self.facts).set(group, next); }
+        else {
+            while (self.rows.at(current + 1) !== slot) { current = self.rows.at(current + 1); }
+            (use self.rows).set(current + 1, next);
+        }
+    }
+
+    public method remove(use self, index: i64) {
+        if (index < 0 || index >= self.rows()) { throw -34; }
+        const slot = index * rowWidth();
+        (use self).unlink(slot);
+        (use self.rows).set(slot, -1);
+    }
+
+    public method rebind(use self, index: i64, view key: String, raw: i64) {
+        if (index < 0 || index >= self.rows()) { throw -34; }
+        const slot = index * rowWidth();
+        if (self.rows.at(slot) < 0) { throw -2; }
+        const group = (use self).ensure(view key);
+        const result = new ReferenceResult(view self.calculation, self.facts.at(group + 1), raw, self.facts.at(group + 2));
+        (use self).unlink(slot);
+        (use self.rows).set(slot, group);
+        (use self.rows).set(slot + 1, self.facts.at(group));
+        (use self.rows).set(slot + 2, raw);
+        (use self.rows).set(slot + 6, result.state());
+        (use self.rows).set(slot + 7, result.value());
+        (use self.rows).set(slot + 8, result.code());
+        (use self.facts).set(group, slot);
+    }
+
+    public method applyChanges(use self, view delta: ReferenceDelta, maxRecalculated: i64) -> ReferenceUpdate {
+        if (maxRecalculated < 0 || maxRecalculated > 4294967295 / 32) { throw -34; }
+        const changes: StringI64Snapshot = delta.keysSnapshot();
+        const staged = new I64List(0, maxRecalculated * 4);
+        const affected = new I64List(0, delta.count());
+        let newKeys = 0;
+        let newBytes = 0;
+        let candidates = 0;
+        let changed = 0;
+        let index = 0;
+        while (index < changes.length()) {
+            const key: String = changes.keyAt(index);
+            const change = changes.valueAt(index);
+            const group = self.find(view key);
+            const present = delta.present(change);
+            const value = delta.value(change);
+            if (group < 0) {
+                if (present) {
+                    (use affected).append(index);
+                    newKeys = newKeys + 1;
+                    newBytes = checkedAddI64(newBytes, key.byteLength());
+                }
+            } else {
+                let slot = self.facts.at(group);
+                const effective = present !== self.facts.at(group + 1) || (present && value !== self.facts.at(group + 2));
+                if (effective) { (use affected).append(index); }
+                while (slot >= 0) {
+                    candidates = candidates + 1;
+                    if (effective) {
+                        if (staged.length() / 4 === maxRecalculated) { throw -28; }
+                        const result = new ReferenceResult(view self.calculation, present, self.rows.at(slot + 2), value);
+                        (use staged).append(slot);
+                        (use staged).append(result.state());
+                        (use staged).append(result.value());
+                        (use staged).append(result.code());
+                        if (self.rows.at(slot + 6) !== result.state() || self.rows.at(slot + 7) !== result.value()
+                            || self.rows.at(slot + 8) !== result.code()) { changed = changed + 1; }
+                    }
+                    slot = self.rows.at(slot + 1);
+                }
+            }
+            index = index + 1;
+        }
+        if (newKeys > self.groupLimit - self.keys.length() || newBytes > self.keyLimit - self.keyBytes) { throw -28; }
+        if (affected.length() === 0) { return new ReferenceUpdate(self.revision, candidates, 0, 0); }
+
+        const version = checkedAddI64(self.revision, 1);
+        index = 0;
+        while (index < affected.length()) {
+            const offset = affected.at(index);
+            const key: String = changes.keyAt(offset);
+            const change = changes.valueAt(offset);
+            const group = (use self).ensure(view key);
+            (use self.facts).set(group + 1, delta.present(change));
+            (use self.facts).set(group + 2, delta.value(change));
+            (use self.facts).set(group + 3, version);
+            index = index + 1;
+        }
+        index = 0;
+        while (index < staged.length()) {
+            const slot = staged.at(index);
+            (use self.rows).set(slot + 6, staged.at(index + 1));
+            (use self.rows).set(slot + 7, staged.at(index + 2));
+            (use self.rows).set(slot + 8, staged.at(index + 3));
+            index = index + 4;
+        }
+        self.revision = version;
+        return new ReferenceUpdate(version, candidates, staged.length() / 4, changed);
+    }
+
+    method liveSlot(view self, index: i64) -> i64 {
+        if (index < 0 || index >= self.rows()) { throw -34; }
+        const slot = index * rowWidth();
+        if (self.rows.at(slot) < 0) { throw -2; }
+        return slot;
+    }
+
+    public method status(view self, index: i64) -> Bytes {
+        const state = self.rows.at(self.liveSlot(index) + 6);
+        if (state === 1) { return Bytes("known"); }
+        if (state === 2) { return Bytes("invalid"); }
+        return Bytes("pending");
+    }
+
+    public method value(view self, index: i64) -> i64 {
+        const slot = self.liveSlot(index);
+        if (self.rows.at(slot + 6) !== 1) { throw -2; }
+        return self.rows.at(slot + 7);
+    }
+
+    public method explain(view self, index: i64) -> ReferenceExplanation {
+        const slot = self.liveSlot(index);
+        const group = self.rows.at(slot);
+        const names: StringI64Snapshot = self.keys.snapshot();
+        const key: String = names.keyAt(group / 4);
+        const metadata = new I64List(6, 6);
+        (use metadata).append(self.rows.at(slot + 3));
+        (use metadata).append(self.rows.at(slot + 4));
+        (use metadata).append(self.rows.at(slot + 5));
+        (use metadata).append(self.facts.at(group + 3));
+        (use metadata).append(self.facts.at(group + 2));
+        (use metadata).append(self.rows.at(slot + 8));
+        return new ReferenceExplanation(give key, self.rows.at(slot + 6), self.rows.at(slot + 7), self.rows.at(slot + 2),
+            self.calculation.name(), self.calculation.version(), give metadata);
+    }
+}

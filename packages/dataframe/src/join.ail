@@ -1,0 +1,153 @@
+import { DataBatch, DataRecord, DataSchema, valueText } from "data_codecs";
+import { I64List } from "std/collections";
+import { String } from "std/string";
+import { I64Lookup, StringI64Map } from "std/string-map";
+
+class JoinIndex {
+    heads: StringI64Map;
+    links: I64List;
+    unique: i64;
+
+    init(count: i64, maxRightRows: i64, maxKeyBytes: i64, unique: i64) {
+        if (count > maxRightRows) { throw -28; }
+        self.heads = new StringI64Map(count, maxKeyBytes);
+        self.links = new I64List(count, count);
+        self.unique = unique;
+        let index = 0;
+        while (index < count) { (use self.links).append(-1); index = index + 1; }
+    }
+
+    public method find(view self, view key: String) -> i64 {
+        const found: I64Lookup = self.heads.get(view key);
+        if (!found.found()) { return -1; }
+        return found.value();
+    }
+
+    public method add(use self, view key: String, index: i64) {
+        const previous = self.find(view key);
+        if (previous >= 0 && self.unique) { throw -17; }
+        const prior: I64Lookup = (use self.heads).put(view key, index);
+        (use self.links).set(index, previous);
+    }
+
+    public method after(view self, index: i64) -> i64 { return self.links.at(index); }
+}
+
+export class JoinPlan {
+    leftId: i64;
+    rightId: i64;
+    leftOuter: i64;
+    unique: i64;
+    bindings: I64List;
+    maxIndexedRows: i64;
+    keyBudget: i64;
+
+    init(leftFieldId: i64, rightFieldId: i64, operation: Bytes, manyToOne: i64,
+        targetFields: i64, maxRightRows: i64, maxKeyBytes: i64) {
+        if ((operation !== Bytes("left") && operation !== Bytes("inner")) || leftFieldId < 1 || rightFieldId < 1
+            || targetFields < 0 || targetFields > 4294967295 / 16 || maxRightRows < 0 || maxKeyBytes < 0) { throw -22; }
+        self.leftId = leftFieldId;
+        self.rightId = rightFieldId;
+        self.leftOuter = operation === Bytes("left");
+        self.unique = manyToOne !== 0;
+        self.bindings = new I64List(targetFields * 2, targetFields * 2);
+        self.maxIndexedRows = maxRightRows;
+        self.keyBudget = maxKeyBytes;
+        let field = 0;
+        while (field < targetFields * 2) { (use self.bindings).append(0); field = field + 1; }
+    }
+
+    public method bind(use self, view input: DataSchema, fromId: i64,
+        view output: DataSchema, toId: i64, fromRight: i64) {
+        const from = input.indexOfId(fromId);
+        const to = output.indexOfId(toId);
+        if (from < 0 || to < 0 || output.fieldCount() * 2 !== self.bindings.length()) { throw -2; }
+        if (self.leftOuter && fromRight && output.required(to)) { throw -22; }
+        if (input.fieldKind(from) !== output.fieldKind(to) || input.fieldSize(from) !== output.fieldSize(to)) { throw -22; }
+        const unit: String = input.unit(from);
+        const expected: String = output.unit(to);
+        if (!unit.equals(view expected)) { throw -22; }
+        const binding = to * 2;
+        if (self.bindings.at(binding) !== 0) { throw -17; }
+        (use self.bindings).set(binding, 1 + (fromRight !== 0));
+        (use self.bindings).set(binding + 1, from);
+    }
+
+    method prepare(view self, view leftSchema: DataSchema, leftField: i64,
+        view rightSchema: DataSchema, rightField: i64, view output: DataSchema) {
+        if (leftField < 0 || rightField < 0 || output.fieldCount() * 2 !== self.bindings.length()) { throw -2; }
+        if (leftSchema.fieldKind(leftField) !== rightSchema.fieldKind(rightField)
+            || leftSchema.fieldSize(leftField) !== rightSchema.fieldSize(rightField)) { throw -22; }
+        const a: String = leftSchema.unit(leftField);
+        const b: String = rightSchema.unit(rightField);
+        if (!a.equals(view b)) { throw -22; }
+        let field = 0;
+        while (field < output.fieldCount()) {
+            if (output.required(field) && self.bindings.at(field * 2) === 0) { throw -2; }
+            field = field + 1;
+        }
+    }
+
+    method combine(view self, view leftSchema: DataSchema, view left: DataRecord,
+        view rightSchema: DataSchema, view right: DataRecord, hasRight: i64,
+        view outputSchema: DataSchema, use record: DataRecord) {
+        (use record).clear();
+        let field = 0;
+        while (field < outputSchema.fieldCount()) {
+            const side = self.bindings.at(field * 2);
+            const from = self.bindings.at(field * 2 + 1);
+            if (side === 1) { (use record).copyField(view outputSchema, field, view left, view leftSchema, from); }
+            if (side === 2 && hasRight) {
+                (use record).copyField(view outputSchema, field, view right, view rightSchema, from);
+            }
+            if (outputSchema.required(field) && record.status(field) === Bytes("absent")) { throw -2; }
+            field = field + 1;
+        }
+    }
+
+    public method run(view self, view leftSchema: DataSchema, view left: DataBatch,
+        view rightSchema: DataSchema, view right: DataBatch,
+        view outputSchema: DataSchema, use output: DataBatch, maxRowPayload: i64) {
+        left.requireSchema(view leftSchema);
+        right.requireSchema(view rightSchema);
+        output.requireSchema(view outputSchema);
+        const leftField = leftSchema.indexOfId(self.leftId);
+        const rightField = rightSchema.indexOfId(self.rightId);
+        self.prepare(view leftSchema, leftField, view rightSchema, rightField, view outputSchema);
+        const index = new JoinIndex(right.count(), self.maxIndexedRows, self.keyBudget, self.unique);
+        const lrow = new DataRecord(view leftSchema, maxRowPayload);
+        const rrow = new DataRecord(view rightSchema, maxRowPayload);
+        const result = new DataRecord(view outputSchema, maxRowPayload);
+        let position = right.count();
+        // Inserting in reverse means each match chain follows right input order.
+        while (position > 0) {
+            position = position - 1;
+            right.read(position, use rrow);
+            if (rrow.status(rightField) === Bytes("known")) {
+                const key: String = valueText(view rightSchema, rightField, view rrow);
+                (use index).add(view key, position);
+            }
+        }
+        while (position < left.count()) {
+            left.read(position, use lrow);
+            let match = -1;
+            if (lrow.status(leftField) === Bytes("known")) {
+                const key: String = valueText(view leftSchema, leftField, view lrow);
+                match = index.find(view key);
+            }
+            if (match < 0 && self.leftOuter) {
+                self.combine(view leftSchema, view lrow, view rightSchema, view rrow, false, view outputSchema, use result);
+                (use result).identify(output.count() + 1);
+                (use output).append(view result);
+            }
+            while (match >= 0) {
+                right.read(match, use rrow);
+                self.combine(view leftSchema, view lrow, view rightSchema, view rrow, true, view outputSchema, use result);
+                (use result).identify(output.count() + 1);
+                (use output).append(view result);
+                match = index.after(match);
+            }
+            position = position + 1;
+        }
+    }
+}
