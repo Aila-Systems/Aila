@@ -108,3 +108,82 @@ while (monotonicMillis() - started < 30000) {}
     assert b"CLI001" in invoke("build", "--diagnostics=json", "--jobs", "0", status=2).stderr
 
 print("Concurrent workspaces preserve target outputs and ordered diagnostics and recover after cancellation.")
+
+with TemporaryDirectory(prefix="ailang generator jobs данные ") as directory:
+    root = Path(directory)
+    source = root / "src"
+    source.mkdir()
+    manifest = root / "ailang.toml"
+    manifest.write_text("""\
+[package]
+name = "generators"
+version = "0.1.0"
+mode = "raw"
+
+[generate.alpha]
+tool = "src/alpha.ail"
+output = "alpha.ail"
+
+[generate.beta]
+tool = "src/beta.ail"
+output = "beta.ail"
+""")
+    (source / "main.ail").write_text("""\
+import { alpha } from "generated/alpha.ail";
+import { beta } from "generated/beta.ail";
+write(alpha());
+write(beta());
+""")
+    names = ("alpha", "beta")
+    common = ("--manifest-path", manifest, "--verify-generator-inputs")
+
+    def write_generators(wait=False):
+        for name, value in zip(names, (65, 66)):
+            program = f'writeError("{name}\\n");\nwrite("export function {name}() {{ return {value}; }}\\n");\n'
+            if wait:
+                program = f'''\
+import {{ fileAppend, fileClose }} from "std/fs";
+import {{ monotonicMillis }} from "std/time";
+copyBytes(128, "{name}-started\\0");
+const fd = fileAppend(128);
+if (fd < 0 || fileClose(fd) < 0) {{ fail(); }}
+const started = monotonicMillis();
+while (monotonicMillis() - started < 30000) {{}}
+''' + program
+            (source / f"{name}.ail").write_text(program)
+
+    def build(output, jobs):
+        return [cli, "build", *common, "--target-dir", output, "--jobs", str(jobs)]
+
+    write_generators()
+    outputs = (root / "serial", root / "parallel")
+    for output, jobs in zip(outputs, (1, 4)):
+        result = subprocess.run(build(output, jobs), capture_output=True, timeout=60)
+        messages = [line for line in result.stderr.splitlines() if not line.startswith(b"rebuild: ")]
+        assert result.returncode == 0 and messages == [b"alpha", b"beta"], result
+    serial, parallel = [output / "debug/generators" for output in outputs]
+    expected = serial.read_bytes()
+    assert parallel.read_bytes() == expected
+    assert subprocess.check_output([parallel], timeout=10) == b"AB"
+    assert not list(outputs[1].rglob(".generator-job"))
+
+    write_generators(wait=True)
+    interrupted = subprocess.Popen(
+        build(outputs[1], 4), start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not all((root / f"{name}-started").exists() for name in names):
+            assert interrupted.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+    finally:
+        if interrupted.poll() is None:
+            os.killpg(interrupted.pid, signal.SIGTERM)
+        interrupted.communicate(timeout=15)
+    assert interrupted.returncode == -signal.SIGTERM
+    assert parallel.read_bytes() == expected
+    write_generators()
+    result = subprocess.run(build(outputs[1], 4), capture_output=True, timeout=60)
+    assert result.returncode == 0 and parallel.read_bytes() == expected, result
+
+print("Independent generators overlap, retain ordered diagnostics, and survive cancellation.")

@@ -1,13 +1,14 @@
-import { addArgument, addDiagnosticFlag, addPackagePinFlags, appendNumber, buildJsonText, hostCheck, hostDirectories, joinPath, jsonDiagnostics,
-    readMetadataField, runArguments, sameText, showText, spawnDiagnosticArguments, startArguments, streamArguments, textCopy, textSize } from "./host.ail";
+import { addArgument, addDiagnosticFlag, addPackagePinFlags, appendNumber, buildJsonText, hostCheck, joinPath, jsonDiagnostics,
+    readMetadataField, runArguments, sameText, showText, startArguments, streamArguments, textCopy, textSize } from "./host.ail";
 import { generatorAuditRequired, generatorTracerPath } from "./generator-audit.ail";
 import { workspaceGeneratorRoot } from "./generation.ail";
 import { executionRunner } from "./execution.ail";
 import { listingTests, testFilterPath, testJson, testTimeoutOption } from "./test-runner.ail";
 import { buildTimingsEnabled } from "./timing.ail";
-import { fileClose, fileCreate, fileOpen, pathRemove } from "std/fs";
-import { fileRead, fileReaderInit, writeErrorSpan } from "std/io";
-import { processId, processWait } from "std/process";
+import { buildJobs, finishBuildJob, startBuildJob } from "./jobs.ail";
+import { fileClose } from "std/fs";
+import { fileReaderInit } from "std/io";
+import { processWait } from "std/process";
 
 // The metadata is streamed one member at a time. Only the current pair of
 // paths and a small input buffer occupy the coordinator's memory.
@@ -17,7 +18,9 @@ function workspaceField(reader, field) {
     return hostCheck(size, 486400) > 0;
 }
 
-function memberArguments(builder, compiler, action, manifest, output, release, arguments, target) {
+record MemberOptions { release: i64, jobs: i64 }
+
+function memberArguments(builder, compiler, action, manifest, output, arguments, target, options: MemberOptions) {
     startArguments();
     addArgument(builder); addArgument(compiler); addArgument(action);
     addDiagnosticFlag();
@@ -25,13 +28,17 @@ function memberArguments(builder, compiler, action, manifest, output, release, a
     copyBytes(490480, "--manifest-path\0"); addArgument(490480); addArgument(manifest);
     copyBytes(490480, "--target-dir\0"); addArgument(490480); addArgument(output);
     copyBytes(490480, "--workspace-generator-root\0"); addArgument(490480); addArgument(workspaceGeneratorRoot());
+    if (options.jobs > 1) {
+        copyBytes(490480, "--jobs\0"); addArgument(490480);
+        appendNumber(490480, options.jobs); addArgument(490480);
+    }
     if (memory[target]) { copyBytes(490480, "--target\0"); addArgument(490480); addArgument(target); }
     const runner = executionRunner();
     if (memory[runner]) { copyBytes(490480, "--runner\0"); addArgument(490480); addArgument(runner); }
     if (generatorAuditRequired()) { copyBytes(490480, "--verify-generator-inputs\0"); addArgument(490480); }
     const tracer = generatorTracerPath();
     if (memory[tracer]) { copyBytes(490480, "--generator-tracer\0"); addArgument(490480); addArgument(tracer); }
-    if (release) { copyBytes(490480, "--release\0"); addArgument(490480); }
+    if (options.release) { copyBytes(490480, "--release\0"); addArgument(490480); }
     if (buildTimingsEnabled()) { copyBytes(490480, "--timings\0"); addArgument(490480); }
     if (listingTests()) { copyBytes(490480, "--list\0"); addArgument(490480); }
     if (testJson()) { copyBytes(490480, "--json\0"); addArgument(490480); }
@@ -47,65 +54,6 @@ function memberArguments(builder, compiler, action, manifest, output, release, a
         let index = arguments;
         while (argument(index, 850000) >= 0) { addArgument(850000); index = index + 1; }
     }
-}
-
-export function workspaceJobs() { return memory[23]; }
-export function setWorkspaceJobs(jobs) { memory[23] = jobs; }
-
-// The queue stores pairs of child PIDs and read descriptors. Each log is
-// unlinked after opening, so only its descriptors keep it alive.
-function startMember(root, slot, number) {
-    const logPath = 491000;
-    const logName = 490480;
-    const diagnostics = 486400;
-    hostDirectories(root);
-    let end = logName + copyBytes(logName, ".ailang-job-");
-    end = appendNumber(end, processId());
-    memory[end] = 45;
-    appendNumber(end + 1, number);
-    joinPath(root, logName, logPath);
-    copyBytes(diagnostics, "create workspace job log\0");
-    const output = hostCheck(fileCreate(logPath), diagnostics);
-    const input = fileOpen(logPath);
-    const removed = pathRemove(logPath);
-    if (input < 0 || removed < 0) {
-        fileClose(output);
-        if (input >= 0) { fileClose(input); }
-        copyBytes(diagnostics, "open and unlink workspace job log\0");
-        hostCheck(input, diagnostics);
-        hostCheck(removed, diagnostics);
-    }
-
-    const row = slot * 2;
-    if (row + 2 > memory[24]) {
-        const capacity = row + 2;
-        copyBytes(diagnostics, "grow workspace job queue\0");
-        hostCheck(linuxIo(56, 0, capacity, 0), diagnostics);
-        memory[24] = capacity;
-    }
-    const pid = spawnDiagnosticArguments(output);
-    linuxIo(58, 0, row, pid);
-    linuxIo(58, 0, row + 1, input);
-}
-
-function finishMember(slot) {
-    const diagnostics = 486400;
-    const row = slot * 2;
-    const pid = linuxIo(57, 0, row, 0);
-    const input = linuxIo(57, 0, row + 1, 0);
-    const status = processWait(pid);
-    const buffer = 491000;
-    let count = 0;
-    while (true) {
-        count = fileRead(input, buffer, 4096);
-        if (count <= 0) { break; }
-        writeErrorSpan(buffer, count);
-    }
-    fileClose(input);
-    copyBytes(diagnostics, "read workspace job log\0");
-    hostCheck(count, diagnostics);
-    copyBytes(diagnostics, "wait for workspace job\0");
-    return hostCheck(status, diagnostics);
 }
 
 export function buildWorkspace(builder, compiler, action, manifest, selector, release, arguments, target) {
@@ -127,7 +75,11 @@ export function buildWorkspace(builder, compiler, action, manifest, selector, re
     const ready = workspaceField(reader, root);
     let selected = false;
     let failed = false;
-    const jobs = workspaceJobs();
+    const jobs = buildJobs();
+    // A single selected member can use the whole job budget.
+    let memberJobs = 1;
+    if (selector) { memberJobs = jobs; }
+    const options = MemberOptions { release: release, jobs: memberJobs };
     let submitted = 0;
     let completed = 0;
     if (ready) {
@@ -137,12 +89,12 @@ export function buildWorkspace(builder, compiler, action, manifest, selector, re
             if (selector === 0 || sameText(name, selector)) {
                 selected = true;
                 joinPath(root, name, output);
-                memberArguments(builder, compiler, action, member, output, release, arguments, target);
-                if (jobs > 1) {
-                    startMember(root, submitted % jobs, submitted);
+                memberArguments(builder, compiler, action, member, output, arguments, target, options);
+                if (jobs > 1 && !selector) {
+                    startBuildJob(root, submitted % jobs, submitted);
                     submitted = submitted + 1;
                     if (submitted - completed === jobs) {
-                        if (finishMember(completed % jobs) !== 0) { failed = true; }
+                        if (finishBuildJob(completed % jobs) !== 0) { failed = true; }
                         completed = completed + 1;
                     }
                 } else if (runArguments() !== 0) { failed = true; }
@@ -151,7 +103,7 @@ export function buildWorkspace(builder, compiler, action, manifest, selector, re
     }
     fileClose(memory[reader]);
     while (completed < submitted) {
-        if (finishMember(completed % jobs) !== 0) { failed = true; }
+        if (finishBuildJob(completed % jobs) !== 0) { failed = true; }
         completed = completed + 1;
     }
     const status = processWait(pid);
