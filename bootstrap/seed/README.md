@@ -1,15 +1,13 @@
-# Стартовый ELF
+# Стартовый `ailangc-linux-x86_64` собран из пакета `compiler` ревизии `8268bb92a137eeb19a31d0112adf1871a2d1deb0` и поддерживает отладочную карту исходников Linux x86-64. SHA-256 списка фактических входов `sources.sha256` составляет `43fdc57f7e1a4e7f444f72e01bbdbc01aeb03be5fa337419a4bf4f96c3f0cd4a`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
 
-Стартовый `ailangc-linux-x86_64` собран из пакета `compiler` ревизии `30517593daec3e99b5ca47300ee744ab81d504a2` и поддерживает условные директивы Script. SHA-256 списка фактических входов `sources.sha256` составляет `337fc2e036d583e63d9edcf8d6ecc6bc2844f3944e07da10bfab5bfac8b833a4`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
-
-Предыдущий ELF из `db618da` собрал исходники с поддержкой директив. Стадии 2 и 3 совпали побайтно. Отдельная проверка повторила самосборку в изолированном корне и прогнала сборку пакетов и Packet replay. Для воспроизведения перехода из корня репозитория выполните следующие команды.
+Предыдущий ELF из `edf9a79` собирает исходники с отладочной картой. Стадии 2 и 3 совпадают побайтно. Для воспроизведения перехода выполните следующие команды из корня репозитория.
 
 ```sh
 mkdir -p target/previous-seed
-git show db618da:bootstrap/seed/ailangc-linux-x86_64 > target/previous-seed/ailangc
+git show edf9a79:bootstrap/seed/ailangc-linux-x86_64 > target/previous-seed/ailangc
 chmod 0755 target/previous-seed/ailangc
-sh bootstrap/build.sh target/conditional-transition target/previous-seed/ailangc
-cmp target/conditional-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
+sh bootstrap/build.sh target/debug-map-transition target/previous-seed/ailangc
+cmp target/debug-map-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
 ```
 
 Обычная установка пробует уже установленный компилятор и при сбое самосборки повторяет её из стартового ELF. Рецепты перехода для более ранних поколений содержат совместимые исходники. [Переход SDK](../sdk-transition/README.md) · [Переход ООП](../transition/README.md)
