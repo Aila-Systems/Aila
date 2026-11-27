@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/../.."
+. native/test-prerequisites.sh
+require_example_commands observable-map python3
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 compiler=${AILANGC:-target/native/ailangc}
@@ -11,11 +13,13 @@ printf '%s\n' 'A Missing event=0 evaluations=0 changes=0' 'B Missing event=0 eva
     'A Yes event=1 evaluations=1 changes=1' 'A Yes event=2 evaluations=2 changes=1' \
     'B No event=3 evaluations=1 changes=1' > "$work/expected"
 for profile in debug release; do
+    record_example_profile "$profile" START
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
     native/ailang build ${flag:+"$flag"} --manifest-path examples/observable-map/ailang.toml --target-dir "$work/build"
     "$work/build/$profile/observable-map" < "$work/input.ailtr" > "$work/actual"
     cmp "$work/expected" "$work/actual"
+    record_example_profile "$profile" PASS
 done
 
 "$compiler" --safe --transition-report examples/observable-map/src/main.ail -o "$work/instrumented"

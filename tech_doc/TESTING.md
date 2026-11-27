@@ -37,6 +37,7 @@
 | Транспорт и «Возможно» | [Переходы и версии положений](../native/check-state.sh) · [Ответы, история и расхождение](../native/check-maybe.sh) |
 | HTTP и монитор | [Живой HTTP](../examples/http/check.sh) · [Отказ и восстановление TCP, свойства и сравнение](../examples/monitor/check.sh) |
 | AILT и GTK | [Два узла через UDP и TUN, ping и HTTP](../examples/tunnel/check.sh) · [Открытие и закрытие окна](../examples/gtk/check.sh) |
+| WebView | [HTML/JS, проверка команд и воспроизведение событий](../examples/webview/check.sh). Живой сценарий запускается отдельно с WebKitGTK. |
 | Исполняемые фрагменты справочника | [Извлечение, компиляция и запуск](../native/check-doc-examples.sh) |
 
 `sh native/check-properties.sh` генерирует JSON, трассы AILTR, пакеты и повреждённые входы компилятора. `AILANG_TEST_SEED` меняет начальное значение, а `AILANG_FUZZ_CASES` — число случаев. При сбое вход и параметры сохраняются в `target/property-failures/`. Для ошибок обработки повреждённого исходника там же сохраняется сокращённый вход. [Генераторы и критерии](../tests/native/properties.py)

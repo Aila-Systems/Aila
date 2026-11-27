@@ -1,10 +1,22 @@
 # Приёмка стандартной библиотеки
 
+## Упаковка и проверка нового выпуска
+
+Создайте ZIP из нужной ревизии Git и передайте проверяющему скрипту этот же файл. Gitea Actions запускает приёмку на свежей распаковке и публикует проверенный ZIP вместе с SHA-256. При подготовке копии для передачи сохраняйте ZIP как файл. Приёмка сверяет цели обеих символических ссылок и показывает фактический тип записи при ошибке. [Workflow](../../.gitea/workflows/ailang.yml) · [Артефакты Gitea](https://docs.gitea.com/usage/actions/artifacts/)
+
+```sh
+mkdir -p target/release
+git archive --format=zip --output=target/release/ailang-stdlib-linux-x86_64.zip HEAD
+sh native/check-stdlib-release.sh target/release/ailang-stdlib-linux-x86_64.zip target/release/evidence
+```
+
+В новой матрице `references/results.tsv` указаны общая оценка сценария и исход каждого профиля. `NOT_RUN` означает, что профиль не начался. Если проверка среды возвращает код 77 после запуска профиля, этот профиль получает `BLOCKED`. Подробности остаются в журнале сценария.
+
 ## Итоговый выпуск Linux x86-64
 
 **10 из 10 эталонов** прошли в `safe` в debug и release из чистого ZIP ревизии `db618dafee412874ff6bb5546ced6ca57616b0c2`. В каждом профиле прошли все 39 тестов stdlib. Полный Linux-прогон подтвердил нативный IPv6, `join all`, проверяемые FFI-провайдеры и живые сценарии. Внешнее safe-приложение собрано и запущено в изолированном корне через установленный SDK. [Матрица](final/references/results.tsv) · [Полный журнал](final/full.log) · [Проверка установленного SDK](final/installed-sdk.log)
 
-Текущий `ailangc` имеет SHA-256 `b2c912201917a971ce8e86f0b21d837d4524f9dbfbbb372802d4e703779f1252`. `stage2` и `stage3` совпали побайтно при сборке из обновлённого seed, seed предыдущего выпуска и исторического seed. [Обновлённый seed](final/bootstrap.log) · [Предыдущий](final/predecessor-bootstrap.log) · [Исторический](final/historical-bootstrap.log)
+`ailangc` ревизии `db618da` имеет SHA-256 `b2c912201917a971ce8e86f0b21d837d4524f9dbfbbb372802d4e703779f1252`. `stage2` и `stage3` совпали побайтно при сборке из обновлённого seed, seed предыдущего выпуска и исторического seed. [Обновлённый seed](final/bootstrap.log) · [Предыдущий](final/predecessor-bootstrap.log) · [Исторический](final/historical-bootstrap.log)
 
 ```sh
 mkdir -p target/stdlib-release-final

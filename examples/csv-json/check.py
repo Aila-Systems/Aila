@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import os
 import resource
@@ -31,6 +33,22 @@ for chunk in range(1, 8):
         child.stdin.close()
         assert json.load(child.stdout) == expected, chunk
         assert child.wait() == 0
+
+names = ['ключ,"номер"', "строка\nключ", "slash\\", ""] + [f"column{n}" for n in range(60)]
+wide = io.StringIO()
+writer = csv.writer(wide, lineterminator="\r\n")
+writer.writerow(names)
+wide_rows = [[str(row * len(names) + column) for column in range(len(names))] for row in range(4)]
+writer.writerows(wide_rows)
+child = subprocess.run([program], input=wide.getvalue().encode(), capture_output=True)
+assert child.returncode == 0 and not child.stderr, child
+assert b"\\u000a" in child.stdout, child.stdout
+decoded = json.loads(child.stdout)
+assert [list(row.items()) for row in decoded] == [list(zip(names, row, strict=True)) for row in wide_rows]
+
+duplicate = subprocess.run([program], input=b"id,id\n", capture_output=True)
+assert duplicate.returncode == 2 and not duplicate.stdout, duplicate
+assert b"duplicate CSV header at field 2\n" in duplicate.stderr, duplicate.stderr
 
 malformed = header + records[:-3]
 child = subprocess.run([program], input=malformed, capture_output=True)

@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/../.."
+. native/test-prerequisites.sh
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/tree/sub"
@@ -15,6 +16,7 @@ printf '%s\n' '\xff.raw' > "$work/raw"
 printf '%s\n' '\x01.ord' 'A.ord' > "$work/byte-order"
 
 for profile in debug release; do
+    record_example_profile "$profile" START
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
     native/ailang build ${flag:+"$flag"} --manifest-path examples/tree-search/ailang.toml --target-dir "$work/build"
@@ -30,5 +32,6 @@ for profile in debug release; do
     [ "$status" = 2 ]
     [ ! -s "$work/actual" ]
     grep -Fxq "directory search failed for $work/missing" "$work/error"
+    record_example_profile "$profile" PASS
 done
 printf '%s\n' 'PASS tree-search: relative traversal, symlink cycle, raw names and byte order'

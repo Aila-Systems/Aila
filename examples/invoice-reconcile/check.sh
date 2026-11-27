@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/../.."
+. native/test-prerequisites.sh
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -10,6 +11,7 @@ printf '%s\n' 'A = 3.00' 'B = -2.36' 'total = 0.64' > "$work/expected"
 cp "$work/input" "$work/bad"
 printf '%s\n' B,2x >> "$work/bad"
 for profile in debug release; do
+    record_example_profile "$profile" START
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
     native/ailang build ${flag:+"$flag"} --manifest-path examples/invoice-reconcile/ailang.toml --target-dir "$work/build"
@@ -23,5 +25,6 @@ for profile in debug release; do
     [ "$status" -eq 2 ]
     [ ! -s "$work/actual" ]
     grep -Fxq 'invalid amount at data record 4' "$work/error"
+    record_example_profile "$profile" PASS
 done
 printf '%s\n' 'PASS invoice-reconcile: exact half-even totals, permuted rows, malformed amount without publication'

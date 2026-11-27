@@ -16,7 +16,29 @@ unzip -z "$archive" > "$evidence/archive-source.txt"
 unzip -q "$archive" -d "$work"
 cd "$work"
 test ! -e target
-test -L examples/state-transport.ail
+
+require_release_link() {
+    path=$1
+    expected=$2
+    if [ -L "$path" ]; then
+        actual=$(readlink -- "$path")
+        if [ "$actual" = "$expected" ] && [ -e "$path" ]; then return; fi
+        description="symbolic link to '$actual'"
+        if [ ! -e "$path" ]; then description="$description (dangling)"; fi
+    elif [ -e "$path" ]; then
+        description=$(stat -c '%F' -- "$path")
+    else
+        description=missing
+    fi
+    printf "FAIL release entry %s: expected symbolic link to '%s', found %s\n" "$path" "$expected" "$description" >&2
+    return 1
+}
+
+links_ok=0
+require_release_link examples/state-transport.ail state-transport/src/main.ail || links_ok=1
+require_release_link stdlib/tests/fixtures/directory/sub/back .. || links_ok=1
+[ "$links_ok" -eq 0 ]
+printf '%s\n' 'PASS both release symlinks and their targets'
 {
     uname -srvmo
     cat /etc/os-release

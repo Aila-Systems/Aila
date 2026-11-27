@@ -34,22 +34,92 @@ def limit_descriptors():
     resource.setrlimit(resource.RLIMIT_NOFILE, (6, 6))
 
 
+def task_children(pid):
+    path = Path(f"/proc/{pid}/task/{pid}/children")
+    return {int(value) for value in path.read_text().split()}
+
+
+def status_children(pid):
+    children = set()
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            status = (process / "status").read_bytes()
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue  # Process exited, or the mount limits visibility to our own processes.
+        for line in status.splitlines():
+            if line.startswith(b"PPid:"):
+                if int(line.split()[1]) == pid:
+                    children.add(int(process.name))
+                break
+    return children
+
+
+def available_observers():
+    observers = []
+    reasons = []
+    # Keep a child alive while proving that each view can see our own children.
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+                          stdin=subprocess.PIPE) as control:
+        try:
+            for observe in (task_children, status_children):
+                try:
+                    if control.pid in observe(os.getpid()):
+                        observers.append(observe)
+                    else:
+                        reasons.append(f"{observe.__name__} did not see child {control.pid}")
+                except OSError as error:
+                    reasons.append(f"{observe.__name__}: {error}")
+        finally:
+            control.stdin.close()
+            control.wait(timeout=8)
+    if not observers:
+        print("SKIP child-capture (procfs child check unavailable: " + "; ".join(reasons) + ")", file=sys.stderr)
+        raise SystemExit(77)
+    print("child-capture procfs control: " + ", ".join(observe.__name__ for observe in observers))
+    return observers
+
+
+def check_no_children(pid, observers):
+    failures = []
+    for observe in observers:
+        try:
+            found = observe(pid)
+        except OSError as error:
+            failures.append(str(error))
+            continue
+        assert not found, (observe.__name__, pid, found)
+    if len(failures) == len(observers):
+        print("SKIP child-capture (procfs child check unavailable: " + "; ".join(failures) + ")", file=sys.stderr)
+        raise SystemExit(77)
+
+
+def descriptors_of(child):
+    try:
+        return {entry.name: os.readlink(entry) for entry in Path(f"/proc/{child.pid}/fd").iterdir()}
+    except (FileNotFoundError, PermissionError) as error:
+        if child.poll() is not None:
+            raise
+        print(f"SKIP child-capture (procfs descriptor check unavailable: {error})", file=sys.stderr)
+        raise SystemExit(77)
+
+
+observers = available_observers()
 for scenario, prepare in [("descriptors", None), ("pipe-failure", limit_descriptors)]:
     with subprocess.Popen([program, scenario, fixture, missing], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=prepare) as child:
         try:
-            descriptors = Path(f"/proc/{child.pid}/fd")
-            descendants = Path(f"/proc/{child.pid}/task/{child.pid}/children")
             marker(child, b"before\n")
-            original = {entry.name: os.readlink(entry) for entry in descriptors.iterdir()}
+            original = descriptors_of(child)
             assert set(original) == {"0", "1", "2"}, original
-            assert not descendants.read_text().strip()
+            check_no_children(child.pid, observers)
             child.stdin.write(b"+")
             child.stdin.flush()
             marker(child, b"after\n")
-            final = {entry.name: os.readlink(entry) for entry in descriptors.iterdir()}
+            final = descriptors_of(child)
             assert final == original, (original, final)
-            assert not descendants.read_text().strip()
+            check_no_children(child.pid, observers)
             child.stdin.write(b"+")
             child.stdin.flush()
             stdout, stderr = child.communicate(timeout=8)
