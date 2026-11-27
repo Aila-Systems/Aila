@@ -66,6 +66,8 @@ libraries = ["native/libbridge.so"]
 
 `bridge = "toolchain"` собирает `libailang-ffi.so` из поставляемого исходника. Нужны Linux x86-64 с glibc, C-компилятор, `pkg-config` и заголовки libffi. Вместо `toolchain` можно указать путь внутри пакета к готовой прослойке с экспортом `ailang_ffi_dispatch`. Необязательный массив `libraries` перечисляет готовые C- или C++-библиотеки внутри пакета. Сборщик помещает их рядом с ELF, а `ffiOpen` принимает путь вида `$ORIGIN/libbridge.so`. Системные библиотеки можно открыть по имени, как `libgtk-3.so.0`.
 
+Для `--target x86_64-pc-windows-msvc` сборщик на Linux принимает готовую прослойку AMD64 PE32+ DLL или компилирует её с MinGW-w64 при `bridge = "toolchain"`. `AILANG_MINGW_SYSROOT` задаёт корень с `include/ffi.h` и `lib/libffi.a`. `MINGW_CC` и `MINGW_CXX` задают целевые компиляторы. Имена выходов `[ffi.adapters]` и библиотек пакета должны оканчиваться на `.dll`. В опубликованном комплекте рядом с `.exe` лежат прослойка и адаптеры, доступные по `$ORIGIN/`. [Проверка Windows FFI](../native/check-windows-ffi.sh)
+
 `ailang check` проверяет исходники и манифест. `ailang build`, `ailang run` и `ailang test` подготавливают прослойку для запуска. `target/debug/<имя>` указывает на опубликованный каталог с ELF и библиотеками. При переносе результата используйте весь каталог, адрес которого можно получить через `realpath`. Прежняя однофайловая команда `native/ailang ffi compile source.ail program` по-прежнему выпускает ELF и библиотеку рядом с ним.
 
 Программа называет библиотеку и функцию, а также задаёт сигнатуру. Прослойка загружает динамическую библиотеку, разрешает символ и вызывает функцию по ABI платформы. [Документация libffi](https://github.com/libffi/libffi/blob/master/doc/libffi.texi)

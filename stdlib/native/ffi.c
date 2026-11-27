@@ -110,8 +110,25 @@ static void *loader_open(const char *name)
 {
 #ifdef _WIN32
     wchar_t wide[STRING_BYTES];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, STRING_BYTES) == 0)
+    DWORD prefix = 0;
+    bool origin = strncmp(name, "$ORIGIN/", 8) == 0;
+    if (origin) {
+        prefix = GetModuleFileNameW(NULL, wide, STRING_BYTES);
+        if (prefix == 0 || prefix >= STRING_BYTES)
+            return NULL;
+        while (prefix > 0 && wide[prefix - 1] != L'\\' && wide[prefix - 1] != L'/')
+            prefix--;
+        if (prefix == 0) {
+            SetLastError(ERROR_INVALID_NAME);
+            return NULL;
+        }
+        name += 8;
+    }
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1,
+                            wide + prefix, (int)(STRING_BYTES - prefix)) == 0)
         return NULL;
+    if (origin)
+        return LoadLibraryExW(wide, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     return LoadLibraryW(wide);
 #else
     return dlopen(name, RTLD_NOW | RTLD_LOCAL);
