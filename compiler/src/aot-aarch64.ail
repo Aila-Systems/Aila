@@ -1,4 +1,9 @@
-import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
+import { armAddPages, armAddress, armBind, armBranch, armCall, armCompare, armCompareSmall, armDispatch,
+    armExit, armFixupBranches, armImmediate, armJump, armLabel, armLoad, armMove, armPathBuffer,
+    armPopLink, armPushLink, armReg, armRet, armStackLoad, armStackStore, armStore, armSubtract,
+    armSubtractPages, armSyscall, armWord } from "./aarch64-code.ail";
+import { armProcessServices } from "./aot-aarch64-process.ail";
+import { arenaRead, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
 import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
 import { elfHeader, putLittleEndian, segment, zeros } from "./elf.ail";
 import { timingFinish, timingStart } from "std/build-timing";
@@ -18,106 +23,8 @@ function armResourceStackPages() { return 8; }
 function armStackFloor() { return armDataBase() + armPage() + armMemorySize() * 8 + armResourceStackPages() * 4096; }
 function armStackTop() { return armStackFloor() + 0x2800000; }
 
-function armLabel() {
-    const id = memory[1];
-    memory[1] = id + 1;
-    return id;
-}
-
-function armBind(id) { arenaWrite(1, id, memory[0] + 1); }
-
-function armWord(word) {
-    const index = memory[0];
-    arenaWrite(3, index, word);
-    memory[0] = index + 1;
-}
-
-function armReference(opcode, target) {
-    const fixup = memory[2] * 2;
-    arenaWrite(2, fixup, memory[0]);
-    arenaWrite(2, fixup + 1, target);
-    memory[2] = memory[2] + 1;
-    armWord(opcode);
-}
-
-function armJump(target) { armReference(0x14000000, target); }
-function armCall(target) { armReference(0x94000000, target); }
-
-function armBranch(condition, target) {
-    // Invert the condition around an unconditional branch for its full range.
-    const inverse = condition + 1 - 2 * (condition % 2);
-    armWord(0x54000040 + inverse); // b.<inverse> .+8
-    armJump(target);
-}
-
-function armFixupBranches() {
-    let index = 0;
-    while (index < memory[2]) {
-        const position = arenaRead(2, index * 2);
-        const destination = arenaRead(1, arenaRead(2, index * 2 + 1)) - 1;
-        const delta = destination - position;
-        if (destination < 0 || delta < -33554432 || delta >= 33554432) {
-            writeError("AArch64 branch target is out of range\n");
-            fail();
-        }
-        let encoded = delta;
-        if (delta < 0) { encoded = delta + 67108864; }
-        arenaWrite(3, position, arenaRead(3, position) + encoded);
-        index = index + 1;
-    }
-}
-
-function armImmediate(reg, value) {
-    let opcode = 0xd2800000; // movz
-    let digits = value;
-    if (value < 0) {
-        opcode = 0x92800000; // movn
-        digits = -1 - value;
-    }
-    armWord(opcode + (digits % 65536) * 32 + reg);
-    digits = digits / 65536;
-    let half = 1;
-    while (digits) {
-        let digit = digits % 65536;
-        if (value < 0) { digit = 65535 - digit; }
-        armWord(0xf2800000 + half * 0x200000 + digit * 32 + reg); // movk
-        digits = digits / 65536;
-        half = half + 1;
-    }
-}
-
-function armReg(opcode, dest, left, right) {
-    armWord(opcode + dest + left * 32 + right * 65536);
-}
-
-function armMove(dest, source) { armReg(0xaa000000, dest, 31, source); }
-function armCompare(left, right) { armReg(0xeb000000, 31, left, right); }
-function armCompareSmall(reg, value) { armWord(0xf100001f + reg * 32 + value * 1024); }
-function armAddress(dest, base, offset) { armWord(0x91000000 + dest + base * 32 + offset * 1024); }
-function armSubtract(dest, base, offset) { armWord(0xd1000000 + dest + base * 32 + offset * 1024); }
-function armLoad(reg, cell) { armWord(0xf9400260 + reg + cell * 1024); }
-function armStore(reg, cell) { armWord(0xf9000260 + reg + cell * 1024); }
-function armStackLoad(reg, offset) { armWord(0xf94003e0 + reg + offset / 8 * 1024); }
-function armStackStore(reg, offset) { armWord(0xf90003e0 + reg + offset / 8 * 1024); }
-function armSubtractPages(dest, base, pages) { armWord(0xd1400000 + dest + base * 32 + pages * 1024); }
-function armAddPages(dest, base, pages) { armWord(0x91400000 + dest + base * 32 + pages * 1024); }
-
-function armPathBuffer(reg, slot) {
-    armWord(0x91400260 + reg + slot * 1024); // add xN, x19, slot, lsl #12
-}
-
 function armInputDescriptor() { return 66; } // context cell after the value arena
 function armResourceActive() { return 67; }
-
-function armSyscall(number) {
-    armImmediate(8, number);
-    armWord(0xd4000001); // svc #0
-}
-
-function armExit(status) { armImmediate(0, status); armSyscall(93); }
-function armRet() { armWord(0xd65f03c0); }
-function armPushLink() { armWord(0xf81f0ffe); } // str x30, [sp, #-16]!
-function armPopLink() { armWord(0xf84107fe); } // ldr x30, [sp], #16
 
 record ArmRuntime {
     haltEntry: i64, failEntry: i64, readEntry: i64, writeEntry: i64, diagnosticEntry: i64, arguments: i64,
@@ -1192,9 +1099,32 @@ function armFileRename(entry, relative, path, result) {
     armRet();
 }
 
-function armDispatch(operation, entry) {
-    armCompareSmall(0, operation);
-    armBranch(0, entry);
+function armDirectoryOperation(entry, operation, path, result) {
+    armBind(entry);
+    armLoad(0, 1);
+    armCheckedFilePath(path, 3, result);
+    if (operation === 49) {
+        armMove(0, 1);
+    } else {
+        armImmediate(0, -100);
+        if (operation === 34) { armLoad(2, 2); }
+        else { armImmediate(2, 512); } // AT_REMOVEDIR
+    }
+    armSyscall(operation);
+    armRet();
+}
+
+function armSymbolicLink(entry, path, result) {
+    armBind(entry);
+    armLoad(0, 1);
+    armCheckedFilePath(path, 3, result);
+    armLoad(0, 2);
+    armCheckedFilePath(path, 4, result);
+    armMove(2, 1);
+    armPathBuffer(0, 3);
+    armImmediate(1, -100);
+    armSyscall(36); // symlinkat
+    armRet();
 }
 
 function armFileClock(monotonic, realtime, result) {
@@ -1275,6 +1205,10 @@ function armDescriptorRuntime(entry, arena) {
     const pathMode = armLabel();
     const readLink = armLabel();
     const currentDirectory = armLabel();
+    const makeDirectory = armLabel();
+    const changeDirectory = armLabel();
+    const removeDirectory = armLabel();
+    const symbolicLink = armLabel();
     const movePath = armLabel();
     const exitProcess = armLabel();
     const process = armLabel();
@@ -1305,14 +1239,19 @@ function armDescriptorRuntime(entry, arena) {
     armDispatch(40, readLink);
     armDispatch(41, currentDirectory);
     armDispatch(42, pathMode);
+    armDispatch(43, makeDirectory);
     armDispatch(45, readDirectory);
     armDispatch(48, movePath);
+    armDispatch(50, changeDirectory);
+    armDispatch(51, removeDirectory);
     armDispatch(52, process);
     armDispatch(53, waitLock);
     armDispatch(54, openRegular);
+    armDispatch(55, symbolicLink);
     armDispatch(56, workArena);
     armDispatch(57, workArena);
     armDispatch(58, workArena);
+    armProcessServices(invalid);
     armImmediate(0, -38); // ENOSYS for other file or system operations
     armRet();
 
@@ -1321,8 +1260,8 @@ function armDescriptorRuntime(entry, arena) {
     armFileOpenEntry(openRead, open, 0x88000, false);
     armFileOpenEntry(openAppend, open, 0x88441, false);
     armFileOpenEntry(openCreate, open, 0x880c1, true);
-    armFileOpenEntry(openDirectory, open, 0x84000, false);
-    armFileOpenEntry(openRegular, open, 0x88800, false);
+    armFileOpenEntry(openDirectory, open, 0x8c000, false);
+    armFileOpenEntry(openRegular, open, 0x80800, false);
     armFileOpen(open, path, result);
     armFileRead(readBlock, 63, invalid, result); // read
     armFileRead(readDirectory, 61, invalid, result); // getdents64
@@ -1333,6 +1272,10 @@ function armDescriptorRuntime(entry, arena) {
     armFileRename(movePath, false, path, result);
     armPathReadLink(readLink, path, invalid, result);
     armCurrentDirectory(currentDirectory, invalid, result);
+    armDirectoryOperation(makeDirectory, 34, path, result); // mkdirat
+    armDirectoryOperation(changeDirectory, 49, path, result); // chdir
+    armDirectoryOperation(removeDirectory, 35, path, result); // unlinkat
+    armSymbolicLink(symbolicLink, path, result);
     armFileClock(monotonic, realtime, result);
 
     armBind(workArena);
@@ -1366,6 +1309,8 @@ function armDescriptorRuntime(entry, arena) {
     armLoad(0, 1);
     armLoad(1, 2);
     armSyscall(52); // fchmod
+    armWord(0xb100101f);
+    armBranch(0, chmod);
     armRet();
     armBind(lock);
     armLoad(0, 1);
