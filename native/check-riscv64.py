@@ -7,16 +7,19 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from linux_files import check_linux_files
+from linux_files import check_linux_files, check_linux_ownership
+from linux_process import check_linux_process
 
 compiler = os.environ.get("AILANGC", "target/native/ailangc")
 runner = os.environ.get("AILANG_RISCV64_RUNNER")
+if runner and "/" in runner:
+    runner = os.path.abspath(runner)
 target = "riscv64-unknown-linux-gnu"
 cli = Path(__file__).resolve().with_name("ailang")
 
 
-def invoke(*argv, stdin=b"", status=0):
-    result = subprocess.run(argv, input=stdin, capture_output=True, timeout=45)
+def invoke(*argv, stdin=b"", status=0, cwd=None):
+    result = subprocess.run(argv, input=stdin, capture_output=True, timeout=45, cwd=cwd)
     assert result.returncode == status, (argv, result)
     return result
 
@@ -156,6 +159,11 @@ write("ownership ok\\n");
         print(f"{target} {profile} ownership BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
 
     check_linux_files(invoke, compiler, runner, target, root, source, image)
+
+    check_linux_ownership(invoke, compiler, runner, target, root, source, image,
+                          cli.parent.parent / "tests/native")
+
+    check_linux_process(invoke, compiler, runner, target, root, source, image)
 
     bytecode = root / "echo.alc"
     invoke(cli, "core", "compile", cli.parent.parent / "examples/core/echo.ail", bytecode)

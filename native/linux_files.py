@@ -81,3 +81,33 @@ if (pathRename(13000, 17000) !== 0 || pathRemove(13000) !== -2) { fail(); }
             assert final.read_bytes() == payload and final.stat().st_mode & 0o777 == 0o600
             assert not published.exists() and not list(files.glob("*.tmp"))
         print(f"{target} {profile} file API BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
+
+
+def check_linux_ownership(invoke, compiler, runner, target, root, source, image, ownership):
+    (root / "packet.bin").write_bytes(b"007:042:120:055\n\0")
+    (root / "empty.bin").touch()
+    source.write_text("""\
+import { close, openAppend, openCreate, writeBytes } from "std/bytes";
+const first = openCreate(Bytes("двоичная запись"));
+const original = Bytes("A\\0");
+if (writeBytes(use first, original, 0, 2) !== 2 || close(give first) !== 0) { fail(); }
+const second = openAppend(Bytes("двоичная запись"));
+const appended = Bytes("B");
+if (writeBytes(use second, appended, 0, 1) !== 1 || close(give second) !== 0) { fail(); }
+""")
+    for profile in ("debug", "release"):
+        flags = ("--release",) if profile == "release" else ()
+        for fixture, expected in (
+            (ownership / "owned-bytes.ail", b"bounded packet ok\n"),
+            (ownership / "ownership.ail", b"ownership flow ok\n"),
+            (source, b""),
+        ):
+            invoke(compiler, fixture, "-o", image, "--target", target, *flags)
+            if runner:
+                completed = invoke(runner, image, cwd=root)
+                assert completed.stdout == expected and not completed.stderr, completed
+        if runner:
+            written = root / "двоичная запись"
+            assert written.read_bytes() == b"A\0B"
+            written.unlink()
+        print(f"{target} {profile} ownership BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
