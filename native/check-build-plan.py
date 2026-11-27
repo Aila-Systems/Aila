@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -111,6 +112,8 @@ with tempfile.TemporaryDirectory(prefix="ailang-plan-данные-") as director
     assert paths[AARCH64].read_bytes()[18:20] == b"\xb7\x00"
     assert paths[HOST].read_bytes() == native_image
     native_inode = paths[HOST].stat().st_ino
+    for generated in (target_dir / HOST / "generated").glob("build-*"):
+        shutil.rmtree(generated)
     invoke("build", *common, "--target", HOST)
     assert paths[HOST].stat().st_ino == native_inode
     ran = subprocess.run([paths[HOST]], capture_output=True, text=True, check=True)
