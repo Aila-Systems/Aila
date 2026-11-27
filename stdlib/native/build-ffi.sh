@@ -22,7 +22,7 @@ if [ "${1:-}" = --windows ]; then
     fi
     exec "${MINGW_CC:-x86_64-w64-mingw32-gcc}" -std=c11 -O2 -Wall -Wextra -Werror \
         -shared -static "$linker_flags" -DFFI_STATIC_BUILD \
-        -I"$sysroot/include" "$1" "$sysroot/lib/libffi.a" -o "$2"
+        -I"$sysroot/include" "$1" "${1%/*}/process-win64.c" "$sysroot/lib/libffi.a" -o "$2"
 fi
 if [ "$#" -eq 3 ]; then
     case "$3" in

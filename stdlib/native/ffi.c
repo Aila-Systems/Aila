@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #define AILANG_FFI_EXPORT __declspec(dllexport)
+int64_t ailang_windows_process(int64_t operation, const int64_t *args, int64_t *core);
 #else
 #include <dlfcn.h>
 #include <link.h>
@@ -612,6 +613,9 @@ int64_t ailang_ffi_dispatch(int64_t operation, int64_t first, int64_t second, in
         return -ENOMEM;
     case 14: return invoke_bytes((const struct bytes_request *)(uintptr_t)second,
                                  (const char *)(uintptr_t)first);
+#ifdef _WIN32
+    case 15: return ailang_windows_process(first, (const int64_t *)(uintptr_t)second, core);
+#endif
     default: return -ENOSYS;
     }
 }
