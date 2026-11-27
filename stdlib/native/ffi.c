@@ -1,14 +1,22 @@
 #define _GNU_SOURCE
 
-#include <dlfcn.h>
 #include <errno.h>
 #include <ffi.h>
-#include <link.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#define AILANG_FFI_EXPORT __declspec(dllexport)
+#else
+#include <dlfcn.h>
+#include <link.h>
+#define AILANG_FFI_EXPORT __attribute__((visibility("default")))
+#endif
 
 enum {
     CORE_CELLS = 1048572,
@@ -21,7 +29,7 @@ enum {
 };
 
 enum value_type {
-    VOID, I32, U32, I64, U64, POINTER, F32, F64, CSTRING, I8, U8, I16, U16,
+    VALUE_VOID, I32, U32, I64, U64, POINTER, F32, F64, CSTRING, I8, U8, I16, U16,
 };
 
 struct library {
@@ -87,6 +95,68 @@ static int64_t loader_error(const char *message, int error)
     return -error;
 }
 
+static const char *last_loader_error(void)
+{
+#ifdef _WIN32
+    static char message[64];
+    snprintf(message, sizeof(message), "Windows loader error %lu", (unsigned long)GetLastError());
+    return message;
+#else
+    return dlerror();
+#endif
+}
+
+static void *loader_open(const char *name)
+{
+#ifdef _WIN32
+    wchar_t wide[STRING_BYTES];
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, STRING_BYTES) == 0)
+        return NULL;
+    return LoadLibraryW(wide);
+#else
+    return dlopen(name, RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+static void *loader_symbol(void *handle, const char *name, const char **failure)
+{
+#ifdef _WIN32
+    void *address = (void *)GetProcAddress(handle, name);
+    *failure = address == NULL ? last_loader_error() : NULL;
+#else
+    dlerror();
+    void *address = dlsym(handle, name);
+    *failure = dlerror();
+#endif
+    return address;
+}
+
+static bool loader_close(void *handle)
+{
+#ifdef _WIN32
+    return FreeLibrary(handle) != 0;
+#else
+    return dlclose(handle) == 0;
+#endif
+}
+
+static bool loader_owns_symbol(void *handle, void *address)
+{
+#ifdef _WIN32
+    HMODULE definition = NULL;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+               | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)address, &definition)
+        && definition == handle;
+#else
+    struct link_map *library = NULL;
+    void *definition = NULL;
+    Dl_info info;
+    return dlinfo(handle, RTLD_DI_LINKMAP, &library) == 0
+        && dladdr1(address, &info, &definition, RTLD_DL_LINKMAP) != 0
+        && definition == library;
+#endif
+}
+
 static struct library *find_library(int64_t id)
 {
     for (size_t index = 0; id > 0 && index < MAX_LIBRARIES; index++) {
@@ -125,9 +195,9 @@ static int64_t open_library(const int64_t *core, int64_t start)
             continue;
         if (next_id == INT64_MAX)
             return -EOVERFLOW;
-        void *handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+        void *handle = loader_open(name);
         if (handle == NULL)
-            return loader_error(dlerror(), ENOENT);
+            return loader_error(last_loader_error(), ENOENT);
         libraries[index] = (struct library){next_id++, handle};
         return libraries[index].id;
     }
@@ -143,9 +213,8 @@ static int64_t lookup_symbol(const int64_t *core, int64_t id, int64_t start)
     int copied = copy_string(core, start, name);
     if (copied < 0)
         return copied;
-    dlerror();
-    void *address = dlsym(library->handle, name);
-    const char *failure = dlerror();
+    const char *failure;
+    void *address = loader_symbol(library->handle, name, &failure);
     if (failure != NULL)
         return loader_error(failure, ENOENT);
     if (address == NULL)
@@ -171,8 +240,8 @@ static int close_library(int64_t id)
     struct library *library = find_library(id);
     if (library == NULL)
         return -EBADF;
-    if (dlclose(library->handle) != 0)
-        return (int)loader_error(dlerror(), EIO);
+    if (!loader_close(library->handle))
+        return (int)loader_error(last_loader_error(), EIO);
     *library = (struct library){0};
     for (size_t index = 0; index < MAX_SYMBOLS; index++) {
         if (symbols[index].library_id == id)
@@ -184,7 +253,7 @@ static int close_library(int64_t id)
 static ffi_type *c_type(int64_t type)
 {
     switch (type) {
-    case VOID: return &ffi_type_void;
+    case VALUE_VOID: return &ffi_type_void;
     case I32: return &ffi_type_sint32;
     case U32: return &ffi_type_uint32;
     case I64: return &ffi_type_sint64;
@@ -279,7 +348,7 @@ static int invoke(int64_t *core, int64_t start)
     for (int64_t index = 0; index < count; index++) {
         int64_t type = frame[4 + index * 2];
         types[index] = c_type(type);
-        if (types[index] == NULL || type == VOID)
+        if (types[index] == NULL || type == VALUE_VOID)
             return -EINVAL;
         int status = write_argument(&values[index], type, frame[5 + index * 2], core, strings[index]);
         if (status < 0)
@@ -420,19 +489,16 @@ static int load_bytes_adapter(const char *path, bytes_transform *transform)
     struct bytes_adapter *item = malloc(sizeof(*item));
     if (item == NULL)
         return -ENOMEM;
-    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    void *handle = loader_open(path);
     if (handle == NULL) {
+        int failure = (int)loader_error(last_loader_error(), ENOENT);
         free(item);
-        return (int)loader_error(dlerror(), ENOENT);
+        return failure;
     }
-    dlerror();
-    void *address = dlsym(handle, "ailang_bytes_v1");
-    struct link_map *library = NULL;
-    void *definition = NULL;
-    Dl_info info;
-    if (dlerror() != NULL || address == NULL || dlinfo(handle, RTLD_DI_LINKMAP, &library) != 0
-        || dladdr1(address, &info, &definition, RTLD_DL_LINKMAP) == 0 || definition != library) {
-        dlclose(handle);
+    const char *failure;
+    void *address = loader_symbol(handle, "ailang_bytes_v1", &failure);
+    if (failure != NULL || address == NULL || !loader_owns_symbol(handle, address)) {
+        loader_close(handle);
         free(item);
         return (int)loader_error("the adapter must export ailang_bytes_v1", ENOENT);
     }
@@ -497,7 +563,7 @@ done:
     return result;
 }
 
-__attribute__((visibility("default")))
+AILANG_FFI_EXPORT
 int64_t ailang_ffi_dispatch(int64_t operation, int64_t first, int64_t second, int64_t *core)
 {
     switch (operation) {
