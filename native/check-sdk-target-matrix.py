@@ -136,6 +136,34 @@ def run_configuration(root, row, trace):
     return True
 
 
+def export_macos_artifacts(destination, root, rows, trace):
+    builds = [row for row in rows if row["target"] == macos and row["build"] == "BUILT"]
+    if len(builds) != 2:
+        return
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as temporary:
+        replay = Path(temporary) / "replay"
+        replay.mkdir()
+        fixture_path = replay / "legacy.ailtr"
+        fixture_path.write_bytes(trace)
+        hashed = [fixture_path]
+        for row in builds:
+            relative = Path(row["profile"]) / "telemetry-normalizer"
+            output = replay / relative
+            output.parent.mkdir()
+            shutil.copy2(root / "build" / macos / relative, output)
+            hashed.append(output)
+        info = replay / "build-info.json"
+        info.write_text(json.dumps(builds, indent=2) + "\n")
+        hashed.append(info)
+        (replay / "SHA256SUMS").write_text("".join(
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(replay).as_posix()}\n"
+            for path in hashed
+        ))
+        replay.replace(destination)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
@@ -145,13 +173,19 @@ def main():
     parser.add_argument("--riscv64-runner", type=Path, help="include Linux RISC-V 64 with this runner")
     parser.add_argument("--macos", action="store_true", help="include macOS AArch64 using the configured toolchain")
     parser.add_argument("--macos-runner", type=Path, help="include macOS AArch64 with this runner")
+    parser.add_argument("--macos-artifacts", type=Path, help="export the strict macOS builds and replay input")
     args = parser.parse_args()
+    artifacts = args.macos_artifacts
+    if artifacts:
+        artifacts = artifacts.resolve()
+        if artifacts.exists() and (not artifacts.is_dir() or any(artifacts.iterdir())):
+            parser.error("--macos-artifacts requires an empty or new directory")
     runners = {host: "native", aarch64: args.runner.resolve() if args.runner else None}
     if args.windows_runner:
         runners[windows] = args.windows_runner.resolve()
     if args.riscv64_runner:
         runners[riscv64] = args.riscv64_runner.resolve()
-    if args.macos or args.macos_runner:
+    if args.macos or args.macos_runner or artifacts:
         runners[macos] = args.macos_runner.resolve() if args.macos_runner else None
     checksum = verify_archive(args.archive)
     with TemporaryDirectory(prefix="ailang-sdk-matrix-") as directory:
@@ -167,6 +201,8 @@ def main():
             for row in rows:
                 if not run_configuration(root, row, trace):
                     break
+            if artifacts:
+                export_macos_artifacts(artifacts, root, rows, trace)
         finally:
             args.report.parent.mkdir(parents=True, exist_ok=True)
             args.report.write_text(json.dumps(rows, indent=2, ensure_ascii=False) + "\n")

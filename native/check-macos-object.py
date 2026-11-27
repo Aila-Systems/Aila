@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import shutil
 import struct
 import subprocess
 from pathlib import Path
@@ -158,35 +159,12 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
         assert run_ffi(obj, posix, linux_library) == expected
 
     app = work / "пакет FFI"
-    (app / "src").mkdir(parents=True)
-    native_dir = app / "исходники C"
-    native_dir.mkdir()
+    shutil.copytree(project / "native/fixtures/macos-ffi-sdk", app)
     manifest = app / "ailang.toml"
-    manifest.write_text(
-        '[package]\nname = "darwin-ffi"\nversion = "0.1.0"\nmode = "safe"\n'
-        'trusted-adapters = ["std/ffi-bytes"]\n[ffi]\nbridge = "toolchain"\n[ffi.adapters]\n'
-        'upper = { source = "исходники C/верх.c", library = "libupper.dylib" }\n'
-    )
-    adapter = native_dir / "верх.c"
-    adapter.write_text(
-        '#include <stddef.h>\n#include <stdint.h>\n'
-        'int64_t ailang_bytes_v1(const uint8_t *in, size_t size, uint8_t *out, size_t capacity) {\n'
-        '    if (size > capacity) return -28;\n'
-        '    for (size_t i = 0; i < size; i++) out[i] = (uint8_t)(in[i] - 32);\n'
-        '    return (int64_t)size;\n}\n'
-    )
+    native_dir = app / "код C"
     source = app / "src/main.ail"
-    source.write_text(
-        'import { bufferLength, freeze } from "std/bytes";\n'
-        'import { callBytes } from "std/ffi-bytes";\n'
-        'const input = Bytes("abc");\nconst output = Buffer.bytes(3);\n'
-        'try { callBytes(Bytes("upper"), input, 2, 2, use output, 2); fail(); }\n'
-        'catch (error) { if (error !== -2101 || bufferLength(use output) !== 0) { fail(); } }\n'
-        'if (callBytes(Bytes("upper"), input, 0, 3, use output, 3) !== 3\n'
-        '    || freeze(give output) !== Bytes("ABC")) { fail(); }\n'
-        'write("adapter passed\\n");\n'
-    )
-    invoke("sh", compile_ffi, "--aarch64", adapter, posix / "libupper.dylib", "c", env=environment)
+    invoke("sh", compile_ffi, "--aarch64", native_dir / "верх.c", posix / "libupper.dylib", "c", env=environment)
+    invoke("sh", compile_ffi, "--aarch64", native_dir / "конец.cpp", posix / "libsuffix.dylib", "cpp", env=environment)
     for profile in ((), ("--release",)):
         obj = object_file(source, "--manifest-path", manifest, *profile)
         assert run_ffi(obj, posix) == b"adapter passed\n"
@@ -208,11 +186,14 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
     published = entry.resolve()
     assert (published.parent / bridge.name).is_file()
     assert (published.parent / "libupper.dylib").is_file()
+    assert (published.parent / "libsuffix.dylib").is_file()
     check_executable(published)
     build()
     assert entry.resolve() == published
     (app / "libupper.dylib").write_bytes((posix / "libupper.dylib").read_bytes())
-    manifest.write_text(manifest.read_text().split("upper =")[0] + 'upper = "libupper.dylib"\n')
+    manifest.write_text(manifest.read_text().replace(
+        'upper = { source = "код C/верх.c", library = "libupper.dylib" }', 'upper = "libupper.dylib"'
+    ))
     rejected = build("--diagnostics=json", status=2)
     assert b'"code":"TARGET006"' in rejected.stderr and entry.resolve() == published, rejected
     print("Darwin C/C++ and checked FFI calls passed via the POSIX fixture. Mach-O publication rejected an ELF dylib.")
