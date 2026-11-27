@@ -16,8 +16,8 @@ target = "aarch64-apple-darwin"
 runtime = project / "stdlib/native/darwin-arm64.c"
 
 
-def invoke(*command, status=0, cwd=None):
-    result = subprocess.run(command, capture_output=True, timeout=100, cwd=cwd)
+def invoke(*command, status=0, cwd=None, stdin=None, env=None):
+    result = subprocess.run(command, capture_output=True, timeout=100, cwd=cwd, input=stdin, env=env)
     assert result.returncode == status, (command, result)
     return result
 
@@ -57,6 +57,52 @@ def linux_link(options, work, image, text, branch):
     invoke(options.linux_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", runtime, assembly, "-o", image)
 
 
+def check_executable(image):
+    data = image.read_bytes()
+    magic, cpu, _, file_type, commands = struct.unpack_from("<5I", data)
+    assert (magic, cpu, file_type) == (0xFEEDFACF, 0x0100000C, 2)
+    position = 32
+    kinds = set()
+    for _ in range(commands):
+        kind, size = struct.unpack_from("<II", data, position)
+        kinds.add(kind)
+        position += size
+    assert {0xE, 0x1D, 0x80000028}.issubset(kinds)  # DYLINKER, CODE_SIGNATURE, MAIN
+    assert b"/usr/lib/libSystem.B.dylib\0" in data
+
+
+def check_native_driver(options, compiler, work, hello):
+    sdk = work / "SDK для macOS"
+    sdk.mkdir()
+    (sdk / "stdlib").symlink_to(project / "stdlib", target_is_directory=True)
+    driver = sdk / "ailangc"
+    obj = sdk / "driver.o"
+    invoke(compiler, "--emit-object", "--target", target, "--package",
+           "--manifest-path", project / "compiler/ailang.toml", "-o", obj)
+    text, branch = text_and_relocation(obj)
+    linux_link(options, work, driver, text, branch)
+    environment = dict(os.environ, DARWIN_ZIG=str(Path(options.zig).resolve()), QEMU_LD_PREFIX=options.sysroot)
+    environment["ZIG_GLOBAL_CACHE_DIR"] = str(work / "zig-cache")
+
+    def native(*arguments, status=0, stdin=None):
+        return invoke("sh", project / "native/with-linux-emulation.sh", "aarch64", options.qemu,
+                      driver, *arguments, status=status, stdin=stdin, env=environment)
+
+    output = work / "привет Mac"
+    native(hello, "-o", output)
+    check_executable(output)
+    original = output.read_bytes()
+    broken = work / "broken.ail"
+    broken.write_text("missingFunction();\n")
+    rejected = native(broken, "-o", output, status=2)
+    assert b"unknown function" in rejected.stderr and output.read_bytes() == original
+    output.write_bytes(native(hello, "--target", target, "-o", "-").stdout)
+    check_executable(output)
+    output.write_bytes(native(stdin=hello.read_bytes()).stdout)
+    check_executable(output)
+    print("The Darwin compiler driver preserved prior output and linked both named and streamed artifacts.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=Path(os.environ.get("AILANGC", "target/native/ailangc")))
@@ -65,6 +111,7 @@ def main():
     parser.add_argument("--sysroot", required=True)
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--macho-linker", required=True)
+    parser.add_argument("--zig", help="also check the native compiler driver with actual Darwin libc")
     options = parser.parse_args()
     compiler = options.compiler.resolve()
 
@@ -112,16 +159,7 @@ def main():
         macho = work / "linked-macho"
         invoke(options.macho_linker, "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
                "-adhoc_codesign", "-e", "_main", obj, stub_obj, tbd, "-o", macho)
-        data = macho.read_bytes()
-        _, _, _, file_type, commands = struct.unpack_from("<5I", data)
-        assert file_type == 2
-        position = 32
-        kinds = set()
-        for _ in range(commands):
-            kind, size = struct.unpack_from("<II", data, position)
-            kinds.add(kind)
-            position += size
-        assert {0xE, 0x1D, 0x80000028}.issubset(kinds)  # DYLINKER, CODE_SIGNATURE, MAIN
+        check_executable(macho)
         print("Mach-O arm64 object and executable layout passed.")
 
         source = work / "fixture.ail"
@@ -141,6 +179,8 @@ def main():
                               project / "tests/native")
         check_linux_process(fixture, compiler, options.qemu, label, work, source, image)
         print(f"{label} passed under QEMU.")
+        if options.zig:
+            check_native_driver(options, compiler, work, hello)
 
 
 if __name__ == "__main__":
