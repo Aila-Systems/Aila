@@ -1,88 +1,8 @@
-import { loweredOperandRoles } from "./core-operands.ail";
+import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
+import { elfHeader, putLittleEndian, segment, zeros } from "./elf.ail";
 import { timingFinish, timingStart } from "std/build-timing";
 
-// AILang AOT backend. Read validated Core records from stdin, emit ELF64 to stdout.
-// Counters use 0..3. Native work areas 0..3 hold Core, labels, fixups and
-// packed machine code. 980000 holds messages and 981000+ tracks capacities.
-
-export function arenaRead(area, index) {
-    if (index < 0) { fail(); }
-    if (index >= memory[981000 + area]) { return 0; }
-    return linuxIo(57, area, index, 0);
-}
-
-export function arenaWrite(area, index, value) {
-    if (index < 0) { fail(); }
-    const capacity = memory[981000 + area];
-    if (index >= capacity) {
-        let next = capacity * 2;
-        if (next < 512) { next = 512; }
-        if (next <= index) { next = index + 1; }
-        const status = linuxIo(56, area, next, 0);
-        if (status < 0) { writeError("cannot grow the compiler work area\n"); fail(); }
-        memory[981000 + area] = next;
-    }
-    if (linuxIo(58, area, index, value) < 0) { fail(); }
-}
-
-export function checkCoreIndex(index) {
-    if (index > 4294967295) { writeError("AILCORE instruction index exceeds 32 bits\n"); fail(); }
-}
-
-export function coreRecord(index) { return index * 4; }
-export function coreCell(index) { return arenaRead(0, index); }
-export function setCoreCell(index, value) { arenaWrite(0, index, value); }
-
-export function loadCore() {
-    const signature = 980000;
-    const length = copyBytes(signature, "AILCORE");
-    let index = 0;
-    while (index < length) {
-        if (requiredByte() !== memory[signature + index]) { fail(); }
-        index = index + 1;
-    }
-    if (requiredByte() !== 1) { fail(); }
-    let count = 0;
-    while (true) {
-        const first = read();
-        if (first < 0) { break; }
-        checkCoreIndex(count);
-        const record = coreRecord(count);
-        const op = first + 256 * requiredByte() + 65536 * requiredByte()
-            + 16777216 * requiredByte();
-        if (op >= 35) { fail(); } // ownership instructions require compiler-resolved helpers
-        setCoreCell(record, op);
-        setCoreCell(record + 1, readWord());
-        const second = readWord();
-        if ((op === 19 || op === 25) && second !== 0) { fail(); }
-        setCoreCell(record + 2, second);
-        const third = readWord();
-        if ((op === 19 || op === 28) && third !== 0) { fail(); }
-        setCoreCell(record + 3, third);
-        count = count + 1;
-    }
-    if (count === 0) { fail(); }
-    memory[3] = count;
-    memory[1] = count + runtimeLabelCount();
-}
-
-function requiredByte() {
-    const value = read();
-    if (value < 0) { fail(); }
-    return value;
-}
-
-function readWord() {
-    return requiredByte() + 256 * requiredByte() + 65536 * requiredByte()
-        + 16777216 * requiredByte();
-}
-
-function checkOperand(role, value) {
-    if (role === 0 && value !== 0) { fail(); }
-    if (role === 1 && value >= 64) { fail(); }
-    if (role === 3 && value >= memory[3]) { fail(); }
-}
-
+// Linux x86-64 backend. Areas 1..3 hold labels, fixups and packed code.
 function page() { return 4096; }
 function imageBase() { return 0x400000; }
 function dataBase() {
@@ -91,7 +11,6 @@ function dataBase() {
 }
 function coreBase() { return dataBase() + 15 * page(); }
 function stackTop() { return coreBase() + 0x2801000; }
-export function ffiMode() { return memory[50] !== 0; }
 function ffiDispatchPointer() { return dataBase() + 1536; }
 
 // Offsets in each native thread context, after the 64 Core registers.
@@ -152,7 +71,7 @@ function ioArgsLabel() { return 22; }
 function liveTasksLabel() { return 23; }
 function recordIoLabel() { return 24; }
 function abandonTaskLabel() { return 25; }
-export function runtimeLabelCount() { return 26; }
+function runtimeLabelCount() { return 26; }
 function instructionLabel(index) { return runtimeLabelCount() + index; }
 
 function byteScale(index) {
@@ -3290,29 +3209,6 @@ function emitRuntime() {
     }
 }
 
-export function putLittleEndian(value, bytes) {
-    while (bytes > 0) {
-        write(value % 256);
-        value = value / 256;
-        bytes = bytes - 1;
-    }
-}
-
-function zeros(count) {
-    while (count > 0) { write(0); count = count - 1; }
-}
-
-function segment(kind, flags, offset, address, fileSize, memorySize, alignment) {
-    putLittleEndian(kind, 4);
-    putLittleEndian(flags, 4);
-    putLittleEndian(offset, 8);
-    putLittleEndian(address, 8);
-    putLittleEndian(address, 8); // physical address field
-    putLittleEndian(fileSize, 8);
-    putLittleEndian(memorySize, 8);
-    putLittleEndian(alignment, 8);
-}
-
 function dynamicEntry(kind, value) {
     putLittleEndian(kind, 8);
     putLittleEndian(value, 8);
@@ -3373,18 +3269,7 @@ function emitElf(layout: ElfLayout) {
     const programHeaderSize = 56;
     let headers = 3;
     if (layout.ffi) { headers = 6; }
-    write(0x7f); write("ELF");
-    write(2); write(1); write(1); zeros(9); // ELF64, little endian, current version
-    putLittleEndian(2, 2); // ET_EXEC
-    putLittleEndian(62, 2); // EM_X86_64
-    putLittleEndian(1, 4); // EV_CURRENT
-    putLittleEndian(imageBase() + page(), 8);
-    putLittleEndian(elfHeaderSize, 8);
-    zeros(12); // section offset and flags
-    putLittleEndian(elfHeaderSize, 2);
-    putLittleEndian(programHeaderSize, 2);
-    putLittleEndian(headers, 2);
-    zeros(6); // no section table
+    elfHeader(62, imageBase() + page(), headers); // EM_X86_64
     if (layout.ffi) { ffiElfHeaders(textEnd, dataOffset); }
     else {
         segment(1, 5, 0, imageBase(), textEnd, textEnd, page());
@@ -3410,10 +3295,7 @@ function emitMachineCode() {
         const a = coreCell(position + 1);
         const b = coreCell(position + 2);
         const c = coreCell(position + 3);
-        const roles = loweredOperandRoles(op);
-        checkOperand(roles % 4, a);
-        checkOperand(roles / 4 % 4, b);
-        checkOperand(roles / 16 % 4, c);
+        validateCoreInstruction(op, a, b, c);
         bind(instructionLabel(index));
         coreInstruction(op, a, b, c);
         index = index + 1;
