@@ -64,6 +64,7 @@ run_live zip-flat
 sh examples/event-log/check.sh
 sh examples/kv-store/check.sh
 sh examples/schema-evolution/check.sh
+sh examples/telemetry-normalizer/check.sh
 sh examples/semaphore/check.sh
 sh stdlib/tests/fixtures/config-live.sh
 run_live tunnel

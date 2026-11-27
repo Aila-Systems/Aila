@@ -5,20 +5,26 @@ formatter=$2
 shift 2
 check=0
 dialect=auto
+target=
 manifest=()
 workspace=0
 selected=
 files=()
 
 usage() {
-    printf '%s\n' 'usage: ailang fmt [--check] [--dialect script|packet|probe|core] [source.ail ...|-]' \
-        '       ailang fmt [--check] [--workspace|-p package] [--manifest-path ailang.toml]' >&2
+    printf '%s\n' 'usage: ailang fmt [--check] [--target TARGET] [--dialect script|packet|probe|core] [source.ail ...|-]' \
+        '       ailang fmt [--check] [--target TARGET] [--workspace|-p package] [--manifest-path ailang.toml]' >&2
     exit 2
 }
 
 while (( $# )); do
     case $1 in
         --check) (( !check )) || usage; check=1 ;;
+        --target)
+            (( $# >= 2 )) && [[ -z $target && -n $2 ]] || usage
+            target=$2
+            shift
+            ;;
         --dialect)
             (( $# >= 2 )) && [[ $dialect == auto ]] || usage
             shift
@@ -49,6 +55,8 @@ if (( ${#files[@]} )); then
 elif [[ $dialect != auto ]]; then
     usage
 fi
+
+if [[ -n $target ]]; then "$compiler" --require-target known --target "$target" > /dev/null; fi
 
 work=$(mktemp -d)
 replacement=

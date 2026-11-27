@@ -14,7 +14,7 @@ native/ailang targets > "$work/cli-targets"
 cmp "$work/cli-targets" "$work/compiler-targets"
 awk -F '\t' -v native="$native_target" -v other="$foreign" '
     $1 == native && $10 == "available" && $11 == "available" && $12 == "available" && $13 == "available" { host = 1 }
-    $1 == other && $10 == "pending" && $11 == "pending" && $12 == "pending" && $13 == "pending" { foreign = 1 }
+    $1 == other && $10 == "available" && $11 == "pending" && $12 == "pending" && $13 == "pending" { foreign = 1 }
     END { exit !(host && foreign) }
 ' "$work/cli-targets"
 
@@ -73,7 +73,7 @@ check_failure TARGET002 "$AILANGC" examples/script/hello.ail -o "$work/foreign-p
 check_failure TARGET002 "$AILANGC" examples/script/hello.ail -o "$work/selected" --target "$foreign"
 cmp "$work/default" "$work/selected"
 check_failure TARGET004 "$cli" test --manifest-path "$manifest" --target "$foreign"
-check_failure TARGET005 "$cli" check --manifest-path "$manifest" --target "$foreign"
+"$cli" check --manifest-path "$manifest" --target "$foreign"
 check_failure TARGET003 "$AILANGC" --require-target sdk --target "$foreign"
 "$AILANGC" --require-target sdk --target "$native_target" > "$work/probe"
 printf '%s\0' "$native_target" > "$work/target-name"
