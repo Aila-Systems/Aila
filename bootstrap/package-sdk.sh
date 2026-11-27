@@ -12,6 +12,7 @@ architecture=$("$compiler" --require-target backend --target native | tr -d '\00
 case "$architecture" in
     x86_64-unknown-linux-gnu) machine=3e00 ;;
     aarch64-unknown-linux-gnu) machine=b700 ;;
+    riscv64-unknown-linux-gnu) machine=f300 ;;
     *)
         printf 'Native SDK packaging is unavailable for %s\n' "$architecture" >&2
         exit 2

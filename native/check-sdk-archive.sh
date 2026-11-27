@@ -13,7 +13,7 @@ tar -xzf "$archive" -C "$work/sdk"
 (cd "$work/sdk" && sha256sum --check SHA256SUMS)
 target=$(awk -F '\t' '$1 == "target" { print $2 }' "$work/sdk/build-info.tsv")
 case "$target" in
-    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|riscv64-unknown-linux-gnu) ;;
     *) printf 'Unsupported archive target %s\n' "$target" >&2; exit 2 ;;
 esac
 app="$work/внешнее приложение"
@@ -48,4 +48,8 @@ cmp "$work/expected" "$work/direct.out"
 cmp "$work/expected" "$work/run.out"
 isolated /sdk/ailang test --release > "$work/tests" 2>&1
 grep -Fxq '1 passed, 0 failed' "$work/tests"
-printf '%s\n' 'The extracted native SDK compiled, built, ran and tested an external project in a clean root.'
+isolated /sdk/ailang-fmt script src/main.ail src/main.ail > "$work/formatted.ail"
+test -s "$work/formatted.ail"
+isolated /sdk/ailang-fmt script /formatted.ail src/main.ail > "$work/formatted-again.ail"
+cmp "$work/formatted.ail" "$work/formatted-again.ail"
+printf '%s\n' 'The extracted native SDK compiled, built, ran, tested and formatted an external project in a clean root.'
