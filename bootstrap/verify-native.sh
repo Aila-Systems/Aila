@@ -53,10 +53,11 @@ if (operandRoles(2) !== 9 || operandRoles(34) !== 53 || loweredOperandRoles(19) 
 AIL
 isolated /stage3 --safe /compiler/src/core-operands-probe.ail -o /core-operands-probe
 isolated /core-operands-probe
-cp "$root/compiler/src/core-operands.ail" "$root/unsafe-core-operands.ail"
-printf '%s\n' 'export function badOperand() { return memory[0]; }' >> "$root/unsafe-core-operands.ail"
+unsafe=/compiler/src/unsafe-core-operands.ail
+cp "$root/compiler/src/core-operands.ail" "$root$unsafe"
+printf '%s\n' 'export function badOperand() { return memory[0]; }' >> "$root$unsafe"
 status=0
-isolated /stage3 --safe --check /unsafe-core-operands.ail > "$root/unsafe.out" 2> "$root/unsafe.err" || status=$?
+isolated /stage3 --safe --check "$unsafe" > "$root/unsafe.out" 2> "$root/unsafe.err" || status=$?
 [ "$status" = 2 ]
 grep -Fq "SAFE001 raw operation is unavailable in safe mode 'memory'" "$root/unsafe.err"
 isolated /stage3 /tools/build/src/main.ail -o /bootstrap-build
