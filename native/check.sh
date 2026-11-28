@@ -18,6 +18,7 @@ sh native/check-tasks.sh "$seed"
 sh native/check-task-groups.sh "$seed"
 sh native/check-units.sh "$seed"
 sh native/check-nominal.sh "$seed"
+AILANGC="$seed" python3 native/check-floats.py
 sh native/check-enums.sh "$seed"
 sh native/check-truth3.sh "$seed"
 sh native/check-records.sh "$seed"

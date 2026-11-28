@@ -2,6 +2,9 @@ import { beginRelatedDiagnostic, diagnosticBuffer, diagnosticName, finishDiagnos
     finishRelatedDiagnostic, openDiagnostic, printName } from "./diagnostics.ail";
 import { arenaRead, arenaWrite, checkCoreIndex, coreCell, coreRecord, ffiMode,
     setCoreCell } from "./core.ail";
+import { decimalFloatBits } from "./float-literal.ail";
+import { floatBinary, floatBuiltin, floatNegate, initFloatWords, lowerFloatBuiltin,
+    rememberScalar, resolveScalarOperations } from "./float-operations.ail";
 import { rememberDebugPoint } from "./debug-map.ail";
 import { advanceConditionalDirective, beginConditionalSource, nextConditionalToken } from "./conditional.ail";
 import { declareEnum, enumInfo, enumMatchStatement, initEnumWords, lowerTruthBinary, lowerTruthNot,
@@ -32,7 +35,7 @@ import { checkedSpawnStatement, initTaskWords, lowerCheckedJoin, lowerCheckedJoi
     setTaskBinding } from "./tasks.ail";
 import { emitTraceOperations, lowerTrace, parseTraceMethod } from "./trace.ail";
 import { writeSelectedTargetError } from "./targets.ail";
-import { bindingType, bytesType, callType, conditionResult, declareValueType, initBuiltinTypes,
+import { bindingType, bytesType, callType, conditionResult, declareValueType, f32Type, f64Type, floatType, initBuiltinTypes,
     lastBindingType, nominalType, rawExpression, rawResult, readValueType, registerType,
     rememberArgumentTypes, requireType, setSignature, signatureType, truthType, typeCell, verifyRawArguments,
     verifyTypes } from "./types.ail";
@@ -45,8 +48,8 @@ import { bindUnitVariable, findImport, importCell, initializeUnitPaths, noteFunc
 // Work area 6 holds declarations and unit data, and area 7 holds syntax.
 
 // Separate lanes let declaration, import and package tables grow independently.
-export function frontCell(table, index) { return arenaRead(6, index * 19 + table); }
-export function setFrontCell(table, index, value) { arenaWrite(6, index * 19 + table, value); }
+export function frontCell(table, index) { return arenaRead(6, index * 20 + table); }
+export function setFrontCell(table, index, value) { arenaWrite(6, index * 20 + table, value); }
 
 export function syntaxCell(index) { return arenaRead(7, index); }
 export function setSyntaxCell(index, value) { arenaWrite(7, index, value); }
@@ -298,6 +301,8 @@ function sourceErrorMessage(reason) {
     else if (reason === 148) { copyBytes(diagnosticBuffer(), "CFG007 elif follows else in conditional block\0"); }
     else if (reason === 149) { copyBytes(diagnosticBuffer(), "CFG008 unknown conditional key\0"); }
     else if (reason === 150) { copyBytes(diagnosticBuffer(), "CFG009 unknown conditional value\0"); }
+    else if (reason === 151) { copyBytes(diagnosticBuffer(), "FLOAT001 remainder is unavailable for floating-point values\0"); }
+    else if (reason === 152) { copyBytes(diagnosticBuffer(), "FLOAT002 expected i64, f32 or f64 for numeric conversion\0"); }
     else { copyBytes(diagnosticBuffer(), "internal compiler error\0"); }
 }
 
@@ -646,6 +651,13 @@ function parsePrimary(beforeArm) {
         nextToken();
         return node(1, value, 0, 0, line, column);
     }
+    if (kind === 4 || kind === 5) {
+        const bits = decimalFloatBits(value, lexLength(), kind === 4);
+        let type = f64Type();
+        if (kind === 4) { type = f32Type(); }
+        nextToken();
+        return node(30, bits, type, 0, line, column);
+    }
     if (kind === 3) {
         const size = lexLength();
         nextToken();
@@ -758,6 +770,11 @@ export function lowerExpression(expr, target) {
     const b = syntaxCell(expr + 2);
     let type = 0;
     if (kind === 1) { emitCore(2, target, a, 0); }
+    else if (kind === 30) {
+        const word = 0xffffffff + 1;
+        emitCore(66, target, a % word, a / word);
+        type = b;
+    }
     else if (kind === 2) { exprError(19, expr, 0); }
     else if (kind === 3) {
         const binding = variable(a, expr);
@@ -777,12 +794,26 @@ export function lowerExpression(expr, target) {
             lowerTruthNot(b, target);
             type = truthType();
         } else {
-            if (a === 45) { rawExpression(b, target); }
-            else { requireType(lowerExpression(b, target), 0, b, 5); }
-            const zero = newRegister();
-            emitCore(2, zero, 0, 0);
-            if (a === 45) { emitCore(5, target, zero, target); }
-            else { emitCore(9, target, zero, target); }
+            const operand = lowerExpression(b, target);
+            if (a === 45 && floatType(operand)) {
+                floatNegate(operand, target);
+                type = operand;
+            } else {
+                const zero = newRegister();
+                emitCore(2, zero, 0, 0);
+                if (a === 45) {
+                    if (operand < 0) {
+                        rememberScalar(1, operand, emitCore(5, target, zero, target), b, 0);
+                        type = operand;
+                    } else {
+                        requireType(operand, 0, b, false);
+                        emitCore(5, target, zero, target);
+                    }
+                } else {
+                    requireType(operand, 0, b, 5);
+                    emitCore(9, target, zero, target);
+                }
+            }
         }
     } else if (kind === 8) {
         requireType(lowerExpression(a, target), b, expr, true);
@@ -842,25 +873,50 @@ function lowerBinary(op, target, expr) {
         return 0;
     }
     const other = resultValue(right);
-    if (precedence(op) >= 5) {
-        requireType(registerType(target), 0, syntaxCell(expr + 2), false);
-        requireType(registerType(other), 0, right, false);
-    } else {
-        const left = registerType(target);
-        requireType(left, 0, syntaxCell(expr + 2), 4);
-        requireType(registerType(other), 0, right, 4);
-        requireType(registerType(other), left, right, false);
-        if (op === 128 || op === 129) { rememberEquality(left, emitCore(9, target, target, other)); }
-        else { requireType(left, 0, syntaxCell(expr + 2), 2); }
+    const left = registerType(target);
+    const rightType = registerType(other);
+    const lhs = syntaxCell(expr + 2);
+    let float = left;
+    if (!floatType(float)) { float = rightType; }
+    if (floatType(float)) {
+        requireType(left, float, lhs, false);
+        requireType(rightType, float, right, false);
+        floatBinary(op, float, target, other, expr);
+        if (op === 129) { negateBoolean(target); }
+        if (precedence(op) >= 5) { return float; }
+        return 0;
     }
-    if (op === 43) { emitCore(4, target, target, other); }
-    else if (op === 45) { emitCore(5, target, target, other); }
-    else if (op === 42) { emitCore(6, target, target, other); }
-    else if (op === 47) { emitCore(7, target, target, other); }
-    else if (op === 37) { emitCore(8, target, target, other); }
-    else if (op === 60 || op === 131) { emitCore(10, target, target, other); }
-    else if (op === 62 || op === 130) { emitCore(10, target, other, target); }
+    const pending = left < 0 && rightType < 0;
+    if (precedence(op) >= 5 && !pending) {
+        requireType(left, 0, lhs, false);
+        requireType(rightType, 0, right, false);
+    } else {
+        requireType(rightType, left, right, false);
+        if (precedence(op) < 5) {
+            requireType(left, 0, lhs, 4);
+            requireType(rightType, 0, right, 4);
+            if (!pending && op !== 128 && op !== 129) { requireType(left, 0, lhs, 2); }
+        }
+    }
+    let instruction = 0;
+    if (op === 43) { instruction = emitCore(4, target, target, other); }
+    else if (op === 45) { instruction = emitCore(5, target, target, other); }
+    else if (op === 42) { instruction = emitCore(6, target, target, other); }
+    else if (op === 47) { instruction = emitCore(7, target, target, other); }
+    else if (op === 37) { instruction = emitCore(8, target, target, other); }
+    else if (op === 60 || op === 131) { instruction = emitCore(10, target, target, other); }
+    else if (op === 62 || op === 130) { instruction = emitCore(10, target, other, target); }
+    else if (op === 128 || op === 129) {
+        instruction = emitCore(9, target, target, other);
+        if (!pending) { rememberEquality(left, instruction); }
+    }
     if (op === 129 || op === 130 || op === 131) { negateBoolean(target); }
+    if (pending) {
+        let inversion = 0;
+        if (op === 130 || op === 131) { inversion = memory[3] - 1; }
+        rememberScalar(op, left, instruction, expr, inversion);
+        if (precedence(op) >= 5) { return left; }
+    }
     return 0;
 }
 
@@ -892,7 +948,13 @@ export function lowerCall(expr, target, direct, dispatch) {
     if (safeRawBuiltin(builtin)) { checkSafePrimitive(syntaxCell(expr + 4), syntaxCell(expr + 5), builtin); }
     if (externalBuiltinEffect(builtin, args, count)) { markEffect(syntaxCell(expr + 4), syntaxCell(expr + 5), builtin); }
     if (builtin === 0 && direct === 0) {
-        const type = nominalType(memory[44], syntaxCell(expr + 1));
+        const name = syntaxCell(expr + 1);
+        const conversion = floatBuiltin(name);
+        if (conversion !== 0) {
+            builtinArity(expr, 1);
+            return lowerFloatBuiltin(conversion, syntaxCell(args), target);
+        }
+        const type = nominalType(memory[44], name);
         if (type !== 0) {
             if (enumInfo(type)) { exprError(101, expr, syntaxCell(expr + 1)); }
             if (resourceKind(type)) { exprError(63, expr, syntaxCell(expr + 1)); }
@@ -1550,6 +1612,7 @@ function initializeFrontend(source, output) {
     initTaskWords();
     initEnumWords();
     if (memory[115] || memory[116]) { initStateReplayWords(); }
+    initFloatWords();
     initBuiltinTypes();
     initRecordNames();
     memory[45] = 1;
@@ -1598,6 +1661,7 @@ function verifyFrontend() {
     resolveTaskKinds();
     resolveProjections();
     verifyTypes();
+    resolveScalarOperations();
     finishOwnership();
     resolveRecordEqualities();
     verifySchemaHistory();

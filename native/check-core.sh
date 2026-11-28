@@ -52,6 +52,23 @@ core run "$work/calls.ail" > "$work/actual"
 printf 'BBC' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+cat > "$work/floats.ail" <<'AILANG'
+lit64 1 0 1073217536
+lit64 2 0 1073741824
+f64add 3 1 2
+lit64 4 0 1074528256
+f64eq 5 3 4
+jz 5 failed
+lit 0 65
+write 0
+halt
+rule failed
+fail
+AILANG
+core run "$work/floats.ail" > "$work/actual"
+printf 'A' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 cat > "$work/concurrency.ail" <<'AILANG'
 lit 1 65
 spawn worker
