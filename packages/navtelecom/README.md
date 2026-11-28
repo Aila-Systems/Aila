@@ -12,7 +12,7 @@ their length against the enclosing record. Static values are raw
 physical integers so the original fixed-width bits can be reconstructed.
 
 ```sh
-ailang test -p navtelecom
+ailang test --manifest-path packages/navtelecom/ailang.toml
 ```
 
 ## Архивы Навтелеком
