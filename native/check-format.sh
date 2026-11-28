@@ -173,6 +173,13 @@ format --check "$work/behavior.ail"
 grep -Fxq ok "$work/behavior.before"
 cmp "$work/behavior.before" "$work/behavior.after"
 
+cp tests/native/type-collections.ail "$work/collections.ail"
+format "$work/collections.ail"
+format --check "$work/collections.ail"
+"$project/native/ailang" compile "$work/collections.ail" "$work/collections"
+"$work/collections" > "$work/collections.actual"
+grep -Fxq 'collections ok' "$work/collections.actual"
+
 workspace="$work/workspace with spaces"
 first="$workspace/first package"
 second="$workspace/second package"
