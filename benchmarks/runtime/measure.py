@@ -59,6 +59,9 @@ for kernel in numeric.KERNELS:
 for kernel in ("utf8-validate-valid", "utf8-validate-invalid", "utf8-walk", "utf8-find-tail", "utf8-find-miss"):
     for scale, size, initial_passes in (("short", 64, 500), ("large", 4096, 20)):
         CASES[f"{kernel}-{scale}"] = Case(kernel, size, initial_passes, group="utf8")
+for kernel in ("call-method", "call-virtual-single", "call-interface-single", "call-interface-mixed",
+               "call-owned-ok", "call-owned-error"):
+    CASES[kernel] = Case(kernel, 1, 50_000, group="methods")
 
 
 def command_output(command, *, text=True, timeout=120):
@@ -107,6 +110,9 @@ def build(output, ailangc, rustc, group):
     elif group == "utf8":
         ailang_source = HERE / "utf8.ail"
         rust_inputs = [HERE / "utf8.rs"]
+    elif group == "methods":
+        ailang_source = HERE / "methods.ail"
+        rust_inputs = [HERE / "methods.rs"]
     else:
         ailang_source = HERE / "main.ail"
         rust_inputs = [HERE / "reference.rs", HERE / "byte_kernels.rs", HERE / "memory.rs"]
@@ -238,7 +244,32 @@ def expected_pair(case, iterations, seed):
         return numeric.oracle(case.kernel, iterations, seed)
     if case.group == "utf8":
         return utf8_oracle(case, iterations, seed)
+    if case.group == "methods":
+        return methods_oracle(case.kernel, iterations, seed)
     return None
+
+
+def methods_oracle(kernel, iterations, seed):
+    # This generator visits each 16-bit input once and then repeats.
+    period = 65536
+    state = seed
+    prefix = [0]
+    for _ in range(period):
+        state = (state * 17 + 11) % period
+        value = state + 3
+        if kernel == "call-owned-ok":
+            value = state % 256
+        elif kernel == "call-owned-error":
+            value = -(state % 256) - 1
+        elif kernel == "call-interface-mixed" and state >= 32768:
+            value = state - 5
+        prefix.append(prefix[-1] + value)
+
+    def result(work):
+        cycles, remainder = divmod(work, period)
+        return seed + cycles * prefix[-1] + prefix[remainder]
+
+    return result(iterations), result(iterations // 20 + 1), seed
 
 
 def calibrate(output, case, seed, minimum, maximum):
