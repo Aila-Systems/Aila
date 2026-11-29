@@ -28,7 +28,7 @@ pub fn run_memory(mode: &str, seed: i64, work: i64, cells: &mut [i64], offsets: 
     let mut total = seed;
     for _ in 0..work {
         match mode {
-            "memory-read-sequential" | "memory-list-sum" => {
+            "memory-read-sequential" => {
                 for &value in black_box(&*cells) {
                     total = total.wrapping_add(value);
                 }

@@ -145,7 +145,12 @@ def build(output, ailangc, rustc, group):
 
 
 def run_case(output, engine, case, iterations, seed):
-    command = [output / engine, case.kernel, str(iterations), str(case.size), str(seed)]
+    # The Rust Vec workload is already the sequential raw-memory reference.
+    # Keep its binary unchanged for both pairs.
+    kernel = case.kernel
+    if engine == "rust" and kernel == "memory-list-sum":
+        kernel = "memory-read-sequential"
+    command = [output / engine, kernel, str(iterations), str(case.size), str(seed)]
     result, record = timed(command, output, engine, timeout=60)
     try:
         lines = result.stdout.splitlines()
