@@ -1,16 +1,16 @@
 # Стартовый `ailangc-linux-x86_64`
 
-Стартовый ELF собран из пакета `compiler` ревизии `9010620ae055eae9c7e2683bc72b7a048faf5f2c` с прямыми вызовами методов с единственной реализацией и встраиванием коротких скалярных функций. SHA-256 списка фактических входов `sources.sha256` составляет `0bc1aefbe7f07202a56fb0e8be1a7c63992cc80679abb650dc82270826029c3b`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
+Стартовый ELF собран из пакета `compiler` ревизии `546489e5308f3021be9c0d310a17cf0e4581dba8` с прямой записью в арену и нативной очисткой буферов на x86-64. SHA-256 списка фактических входов `sources.sha256` составляет `d06304ce279bceb6ecdcdfc26ef1b33486502b2ac633f437efaea833127b4698`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
 
-Предыдущий ELF из `ee590e9` собирает эту ревизию на текущем SDK. Стадии 2 и 3 совпадают побайтно. Для воспроизведения перехода выполните команды из корня репозитория.
+Предыдущий ELF из `b930e8c` собирает эту ревизию на текущем SDK. Стадии 2 и 3 совпадают побайтно. Для воспроизведения перехода выполните команды из корня репозитория.
 
 ```sh
 mkdir -p target
-x86_previous=$(mktemp -d target/x86-direct-methods-previous.XXXXXX)
-git show ee590e9:bootstrap/seed/ailangc-linux-x86_64 > "$x86_previous/ailangc"
+x86_previous=$(mktemp -d target/x86-owned-buffers-previous.XXXXXX)
+git show b930e8c:bootstrap/seed/ailangc-linux-x86_64 > "$x86_previous/ailangc"
 chmod 0755 "$x86_previous/ailangc"
-sh bootstrap/build.sh target/x86-direct-methods-transition "$x86_previous/ailangc"
-cmp target/x86-direct-methods-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
+sh bootstrap/build.sh target/x86-owned-buffers-transition "$x86_previous/ailangc"
+cmp target/x86-owned-buffers-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
 ```
 
 Обычная установка пробует уже установленный компилятор и при сбое самосборки повторяет её из стартового ELF. Рецепты перехода для более ранних поколений содержат совместимые исходники. [Переход SDK](../sdk-transition/README.md) · [Переход ООП](../transition/README.md)
