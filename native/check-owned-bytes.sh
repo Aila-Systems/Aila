@@ -175,16 +175,18 @@ sed -i '/^export function appendByte(use buffer: Buffer<Byte>, byte: i64) {/a\  
     "$work/stdlib/src/internal/buffers.ail"
 sed -i '/^export function bufferReadByte(token: i64, index: i64) -> i64 {/a\    write("R");' \
     "$work/stdlib/src/internal/buffers.ail"
+sed -i '/^export function bufferLength(use buffer: Buffer<Byte>) {/a\    write("L");' \
+    "$work/stdlib/src/internal/buffers.ail"
 cat > "$work/byte-override.ail" <<'AILANG'
-import { appendByte, bufferByteAt } from "std/bytes";
+import { appendByte, bufferByteAt, bufferLength } from "std/bytes";
 function access() {
     const buffer = Buffer.bytes(1);
     appendByte(use buffer, 42);
-    if (bufferByteAt(use buffer, 0) !== 42) { fail(); }
+    if (bufferByteAt(use buffer, 0) !== 42 || bufferLength(use buffer) !== 1) { fail(); }
 }
 access();
 access();
 AILANG
 "$work/ailangc" --release "$work/byte-override.ail" -o "$work/byte-override"
-[ "$("$work/byte-override")" = 'NARNAR' ]
+[ "$("$work/byte-override")" = 'NARLNARL' ]
 printf '%s\n' 'Protected buffers, short file reads, owner lifetimes and slot generations verified.'
