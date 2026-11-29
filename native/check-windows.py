@@ -221,6 +221,20 @@ write("ownership ok\\n");
         assert completed.stdout == b"nested throw and ownership ok\n" and not completed.stderr, completed
     print(f"{target} release call frames BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
 
+    scalar_result = cli.parent.parent / "tests/native/release-scalar-result.ail"
+    invoke(compiler, scalar_result, "-o", image, "--target", target, "--release")
+    if runner:
+        completed = invoke(runner, image)
+        assert completed.stdout == b"scalar results ok\n" and not completed.stderr, completed
+    print(f"{target} release scalar result BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
+
+    memory_copy = cli.parent.parent / "stdlib/tests/memory-copy.ail"
+    invoke(compiler, memory_copy, "-o", image, "--target", target, "--release")
+    if runner:
+        completed = invoke(runner, image)
+        assert not completed.stdout and not completed.stderr, completed
+    print(f"{target} release cell copy BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
+
     program.write_text("""\
 import { portableWindowsPath } from "std/os/windows/path";
 const folder = 10000;
