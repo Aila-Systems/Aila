@@ -8,7 +8,7 @@ import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiv
 import { forwardedArenaCall, inlineSlot, ownedRelayInput, planInlineCall, planLoopInlineCall } from "./core-inline.ail";
 import { boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum,
     loopHasInlineCalls, loopInlineSaved, loopRegisterSlot, loopWritesRegister, planLoopRegisters,
-    rawLoopBase, rawLoopBaseSlot, rawLoopSum, sequenceLoopReader } from "./core-loop.ail";
+    rawLoopBase, rawLoopBaseSlot, rawLoopSum, sequenceLoopReader, utf8LoopTotal } from "./core-loop.ail";
 import { debugEnabled, rememberDebugCall, resetDebugCalls, writeDebugMap } from "./debug-map.ail";
 import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
 import { emitPeHeaders, finishPeCode, peAddressSlot, peArgvImport, peCodeRva, peFfiImport, peSectionRound } from "./pe.ail";
@@ -96,7 +96,8 @@ function ownedRequestLabel() { return 33; }
 function bufferCleanupLabel() { return 34; }
 function attachBufferLabel() { return 35; }
 function sequenceCellLabel() { return 36; }
-function runtimeLabelCount() { return 37; }
+function utf8SumLabel() { return 37; }
+function runtimeLabelCount() { return 38; }
 function instructionLabel(index) { return runtimeLabelCount() + index; }
 
 function byteScale(index) {
@@ -2489,6 +2490,8 @@ function ownedRequestRuntime(invalid) {
     const bufferByte = label();
     const appendByte = label();
     const reuse = label();
+    const utf8Span = label();
+    const utf8Scalar = label();
     bind(ownedRequestLabel());
     emitBytes(0xf68548, 3); // test rsi, rsi (negated token)
     branch(0x89, invalid);
@@ -2503,6 +2506,10 @@ function ownedRequestRuntime(invalid) {
     branch(0x84, reuse);
     emitBytes(0xf98149, 3); emitBytes(260, 4); // cmp r9, 260 (collection word)
     branch(0x84, sequenceCellLabel());
+    emitBytes(0xf98149, 3); emitBytes(261, 4); // cmp r9, 261 (UTF-8 error offset)
+    branch(0x84, utf8Span);
+    emitBytes(0xf98149, 3); emitBytes(262, 4); // cmp r9, 262 (UTF-8 scalar)
+    branch(0x84, utf8Scalar);
     jump(invalid);
     bind(reuse);
     reusePrivateBufferHead(invalid);
@@ -2535,6 +2542,227 @@ function ownedRequestRuntime(invalid) {
     ownedSlot(1, 10, invalid);
     appendPrivateBufferByte(invalid);
     sequenceCellRuntime(invalid);
+    utf8SpanRuntime(utf8Span, invalid);
+    utf8ScalarRuntime(utf8Scalar, invalid);
+    utf8SumRuntime(invalid);
+}
+
+// RSI points to the current tag/value pair, R11 to the exclusive end.
+// Consume one non-ASCII scalar only after validating all of its bytes.
+function utf8Continuation(offset, malformed) {
+    emitBytes(0x568b48, 3); emitByte(offset); // mov rdx, [rsi + offset]
+    emitBytes(0x80c28348, 4); // add rdx, -128 (remove continuation prefix)
+    emitBytes(0x3ffa8348, 4); // cmp rdx, 63
+    branch(0x87, malformed);
+}
+
+function utf8SecondByte(lead, boundary, below, malformed) {
+    const done = label();
+    emitByte(0x3c); emitByte(lead); // cmp al, lead
+    branch(0x85, done);
+    emitBytes(0xfa83, 2); emitByte(boundary); // cmp edx, second-byte payload boundary
+    if (below) { branch(0x82, malformed); }
+    else { branch(0x87, malformed); }
+    bind(done);
+}
+
+function utf8MultibyteCase(width, prefix, result, next, malformed) {
+    emitBytes(0x7e8d48, 3); emitByte(width * 16); // lea rdi, [rsi + width*16]
+    emitBytes(0xdf394c, 3); // cmp rdi, r11
+    branch(0x87, malformed);
+    utf8Continuation(24, malformed);
+    if (width === 3) {
+        utf8SecondByte(224, 32, true, malformed); // reject overlong sequences
+        utf8SecondByte(237, 31, false, malformed); // reject surrogates
+    } else if (width === 4) {
+        utf8SecondByte(240, 16, true, malformed);
+        utf8SecondByte(244, 15, false, malformed); // cap at U+10FFFF
+    }
+    if (result) {
+        emitByte(0x2d); emitBytes(prefix, 4); // sub eax, leading byte prefix
+        emitBytes(0x06e0c1, 3); // shl eax, 6
+        emitBytes(0xd001, 2); // add eax, edx
+    }
+    let byte = 2;
+    while (byte < width) {
+        utf8Continuation(byte * 16 + 8, malformed);
+        if (result) {
+            emitBytes(0x06e0c1, 3); // shl eax, 6
+            emitBytes(0xd001, 2); // add eax, edx
+        }
+        byte = byte + 1;
+    }
+    if (result === 1) { emitByte(0xc3); return; }
+    if (result === 2) { emitBytes(0xc10149, 3); } // add r9, rax
+    emitBytes(0xfe8948, 3); // mov rsi, rdi
+    jump(next);
+}
+
+function utf8Multibyte(result, next, malformed) {
+    const two = label();
+    const three = label();
+    emitBytes(0x3d48, 2); emitBytes(194, 4); // cmp rax, first valid non-ASCII lead
+    branch(0x82, malformed);
+    emitBytes(0xe03c, 2); // cmp al, 224
+    branch(0x82, two);
+    emitBytes(0xf03c, 2); // cmp al, 240
+    branch(0x82, three);
+    utf8MultibyteCase(4, 240, result, next, malformed);
+    bind(two);
+    utf8MultibyteCase(2, 192, result, next, malformed);
+    bind(three);
+    utf8MultibyteCase(3, 224, result, next, malformed);
+}
+
+// Reduce eight whole value cells before testing their upper bits.
+function utf8AsciiGroup(sum) {
+    let pair = 0;
+    while (pair < 4) {
+        let target = 0x46;
+        if (pair) { target = 0x4e; }
+        emitBytes(0x7e0ff3, 3); emitByte(target); emitByte(pair * 32 + 8); // movq xmm, [rsi + offset]
+        emitBytes(0x160f, 2); emitByte(target); emitByte(pair * 32 + 24); // movhps xmm, [rsi + offset]
+        if (sum && !pair) { emitBytes(0xd06f0f66, 4); } // movdqa xmm2, xmm0
+        if (sum && pair) { emitBytes(0xd1d40f66, 4); } // paddq xmm2, xmm1
+        if (pair) { emitBytes(0xc1eb0f66, 4); } // por xmm0, xmm1
+        pair = pair + 1;
+    }
+    emitBytes(0xd0730f66, 4); emitByte(7); // psrlq xmm0, 7
+    emitBytes(0xc9ef0f66, 4); // pxor xmm1, xmm1
+    emitBytes(0xc1760f66, 4); // pcmpeqd xmm0, xmm1
+    emitBytes(0xc0d70f66, 4); // pmovmskb eax, xmm0
+    emitByte(0x3d); emitBytes(65535, 4); // eight ASCII values if all bits match
+}
+
+function utf8SpanRuntime(entry, invalid) {
+    const malformed = label();
+    const complete = label();
+    bind(entry);
+    loadContext(11, valueArenaOffset() + 8);
+    emitBytes(0x03ebc149, 4); // shr r11, 3 (mapped cells)
+    emitBytes(0x13fb8349, 4); // cmp r11, 19 (arena header)
+    branch(0x82, invalid);
+    loadContext(1, valueArenaOffset());
+    emitBytes(0x118b4c, 3); // mov r10, [rcx] (allocated end)
+    emitBytes(0xda394d, 3); // cmp r10, r11
+    branch(0x87, invalid);
+    emitBytes(0x13fe8348, 4); // cmp rsi, 19
+    branch(0x82, invalid);
+    emitBytes(0xf22949, 3); // sub r10, rsi (allocated cells after start)
+    branch(0x82, invalid);
+    emitBytes(0xead149, 3); // shr r10, 1 (complete pairs)
+    emitBytes(0xd7394c, 3); // cmp rdi, r10 (byte count)
+    branch(0x87, invalid);
+    emitBytes(0xf1348d48, 4); // lea rsi, [rcx + rsi*8] (first pair)
+    emitBytes(0xf18948, 3); // mov rcx, rsi (for the error offset)
+    emitBytes(0x04e7c148, 4); // shl rdi, 4
+    emitBytes(0x3e1c8d4c, 4); // lea r11, [rsi + rdi] (exclusive end)
+    scanUtf8Span(false, complete, malformed);
+    bind(malformed);
+    emitBytes(0xce2948, 3); // sub rsi, rcx
+    emitBytes(0x04eec148, 4); // shr rsi, 4 (byte offset)
+    emitBytes(0xf08948, 3); // mov rax, rsi
+    emitByte(0xc3);
+    bind(complete);
+    negativeResult(-1);
+    emitByte(0xc3);
+}
+
+function scanUtf8Span(sum, complete, malformed) {
+    const loop = label();
+    const ascii = label();
+    const one = label();
+    bind(loop);
+    emitBytes(0xde394c, 3); // cmp rsi, r11
+    branch(0x84, complete);
+    emitBytes(0x08468b48, 4); // mov rax, [rsi + 8] (lead)
+    emitBytes(0x3d48, 2); emitBytes(128, 4); // cmp rax, 128
+    branch(0x82, ascii);
+    emitBytes(0x3d48, 2); emitBytes(244, 4); // cmp rax, last valid lead
+    branch(0x87, malformed);
+    let result = 0;
+    if (sum) { result = 2; }
+    utf8Multibyte(result, loop, malformed);
+    bind(ascii);
+    emitBytes(0x868d48, 3); emitBytes(128, 4); // lea rax, [rsi + 128]
+    emitBytes(0xd8394c, 3); // cmp rax, r11
+    branch(0x87, one);
+    // Skip the vector setup when the ASCII scalar borders a multibyte one.
+    emitBytes(0x7e8148, 3); emitByte(24); emitBytes(128, 4); // cmp qword [rsi + 24], 128
+    branch(0x83, one);
+    utf8AsciiGroup(sum);
+    branch(0x85, one);
+    if (sum) {
+        emitBytes(0xca120f, 3); // movhlps xmm1, xmm2
+        emitBytes(0xd1d40f66, 4); // paddq xmm2, xmm1
+        emitBytes(0x7e0f4866, 4); emitByte(0xd0); // movq rax, xmm2
+        emitBytes(0xc10149, 3); // add r9, rax
+    }
+    emitBytes(0x80ee8348, 4); // sub rsi, -128
+    jump(loop);
+    bind(one);
+    if (sum) { emitBytes(0x084e034c, 4); } // add r9, [rsi + 8]
+    emitBytes(0x10c68348, 4); // add rsi, 16
+    jump(loop);
+}
+
+// RSI carries the buffer token and RDI the first byte offset. Keep its byte
+// length in RDX and leave RSI and R11 pointing at the checked span.
+function utf8BufferSpan(allowEnd, invalid) {
+    ownedSlot(1, 10, invalid);
+    emitBytes(0x20568b48, 4); // mov rdx, [rsi + 32] (length)
+    emitBytes(0x0aea8349, 4); // sub r10, 10 (header)
+    emitBytes(0xead149, 3); // shr r10, 1 (complete pairs)
+    emitBytes(0xd2394c, 3); // cmp rdx, r10
+    branch(0x87, invalid);
+    emitBytes(0xd73948, 3); // cmp rdi, rdx (offset and length)
+    if (allowEnd) { branch(0x87, invalid); }
+    else { branch(0x83, invalid); }
+    emitBytes(0x12148d4c, 4); // lea r10, [rdx + rdx]
+    emitBytes(0xd65c8d4e, 4); emitByte(80); // lea r11, [rsi + r10*8 + 80]
+    emitBytes(0xff0148, 3); // add rdi, rdi
+    emitBytes(0xfe748d48, 4); emitByte(80); // lea rsi, [rsi + rdi*8 + 80]
+}
+
+function utf8ScalarRuntime(entry, invalid) {
+    const ascii = label();
+    bind(entry);
+    utf8BufferSpan(false, invalid);
+    emitBytes(0x08468b48, 4); // mov rax, [rsi + 8] (lead)
+    emitBytes(0x3d48, 2); emitBytes(128, 4); // cmp rax, 128
+    branch(0x82, ascii);
+    emitBytes(0x3d48, 2); emitBytes(244, 4);
+    branch(0x87, invalid);
+    utf8Multibyte(1, 0, invalid);
+    bind(ascii);
+    emitByte(0xc3);
+}
+
+// RSI carries the String receiver, RDI the byte offset, and RDX the loop
+// limit. Read its buffer token exactly as the SDK's scalar accessor does.
+function utf8SumRuntime(invalid) {
+    const done = label();
+    bind(utf8SumLabel());
+    emitByte(0x57); // push rdi
+    emitByte(0x52); // push rdx
+    emitBytes(0xdef748, 3); // neg rsi (object-field request)
+    movImmediate(9, 256);
+    movImmediate(7, 1); // String.token field
+    call(ownedRequestLabel());
+    emitBytes(0x5941, 2); // pop r9 (loop limit)
+    emitByte(0x5f); // pop rdi
+    emitBytes(0xc68948, 3); // mov rsi, rax (token)
+    utf8BufferSpan(true, invalid);
+    emitBytes(0xca394c, 3); // cmp rdx, r9 (actual byte length and loop limit)
+    branch(0x85, invalid);
+    emitBytes(0xc88944, 3); // mov eax, r9d
+    emitBytes(0xc13949, 3); // cmp r9, rax (bound the accumulator to 32-bit lengths)
+    branch(0x85, invalid);
+    emitBytes(0xc93145, 3); // xor r9d, r9d (sum)
+    scanUtf8Span(true, done, invalid);
+    bind(done);
+    emitBytes(0xc8894c, 3); // mov rax, r9
+    emitByte(0xc3);
 }
 
 // The slot and index were checked by ownedSlot. Check the payload before
@@ -6103,12 +6331,33 @@ function emitLoopFallback(start, exit, windows, fallback) {
     memory[210] = 0;
 }
 
+function emitUtf8SumLoop(start, exit, windows, total) {
+    const fallback = label();
+    testCallStack(65534, fallback);
+    emitBytes(0x24848d48, 4); emitBytes(0xfffff800, 4); // lea rax, [rsp - 2048]
+    contextOperand(0x3b, 0, stackFloor(), true); // cmp rax, [r12 + stackFloor]
+    branch(0x82, fallback);
+    loadRegister(6, byteLoopHandle());
+    loadRegister(7, boundedLoopIndex());
+    loadRegister(2, boundedLoopLimit());
+    call(utf8SumLabel());
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x88, fallback);
+    registerOperand(0x03, 0, total); // add rax, previous total
+    storeRegister(total);
+    loadRegister(0, boundedLoopLimit());
+    storeRegister(boundedLoopIndex());
+    emitLoopFallback(start, exit, windows, fallback);
+}
+
 function emitRegisterLoop(start, exit, windows) {
     bind(instructionLabel(start));
     memory[197] = start;
     memory[208] = 0;
     memory[209] = loopHasInlineCalls();
     memory[211] = 0;
+    const utf8Total = utf8LoopTotal();
+    if (utf8Total) { emitUtf8SumLoop(start, exit, windows, utf8Total); return; }
     const rawTotal = rawLoopSum();
     if (rawTotal) {
         const fallback = label();
