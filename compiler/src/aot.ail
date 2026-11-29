@@ -3,6 +3,7 @@ import { floatCoreOperation, immediateScalar, loweredOperandRoles, powerOfTwoDiv
 import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
 import { buildCoreFlow, cacheCoreLeaves, coreBlockEnd, coreBlockReachable, coreLeafResult, coreLinearEnd,
     revalidateCoreFlow, simplifyCoreFlow } from "./core-flow.ail";
+import { beginNativeWrites, mergeNativeWrites, nativeWriteEdge, nativeWrites, noteNativeWrites } from "./core-clobber.ail";
 import { mayScalarizeResults, optimizeScalarResults, scalarResultCall } from "./scalar-results.ail";
 import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiveSlots, coreFlagsOnly,
     discardDeadCoreValues, markFlagBranches } from "./core-liveness.ail";
@@ -64,7 +65,9 @@ function label() {
     return id;
 }
 
-function bind(id) { arenaWrite(1, id, memory[0] + 1); }
+function bind(id) {
+    if (memory[216] !== 1) { arenaWrite(1, id, memory[0] + 1); }
+}
 function haltLabel() { return 0; }
 function failLabel() { return 1; }
 function readLabel() { return 2; }
@@ -131,6 +134,7 @@ function setCodeByte(index, value) {
 }
 
 function emitByte(value) {
+    if (memory[216] === 1) { return; }
     const index = memory[0];
     // The native code uses 32-bit absolute data addresses and rel32 branches.
     if (index > memory[5]) {
@@ -142,6 +146,7 @@ function emitByte(value) {
 }
 
 function emitBytes(word, count) {
+    if (memory[216] === 1) { return; }
     let index = 0;
     while (index < count) {
         emitByte(word % 256);
@@ -151,6 +156,7 @@ function emitBytes(word, count) {
 }
 
 function relative(target) {
+    if (memory[216] === 1) { return; }
     const count = memory[2];
     const pair = count * 2;
     arenaWrite(2, pair, memory[0]);
@@ -160,7 +166,13 @@ function relative(target) {
 }
 
 function jump(target) { emitByte(0xe9); relative(target); }
-function call(target) { emitByte(0xe8); relative(target); }
+function call(target) {
+    if (memory[216] === 1 && memory[217] && target < runtimeLabelCount()) {
+        memory[219] = u64Bits(u64Or(u64FromBits(memory[219]), u64FromBits(memory[220])));
+    }
+    emitByte(0xe8);
+    relative(target);
+}
 function branch(condition, target) {
     emitByte(0x0f);
     emitByte(condition);
@@ -216,7 +228,23 @@ function exit(status) {
     emitBytes(0x0b0f, 2); // ud2 if exit returns
 }
 
+function noteSlotWrite(slot) {
+    memory[219] = u64Bits(u64Or(u64FromBits(memory[219]), u64ShiftLeft(1u64, slot)));
+}
+
+// During the dry emission pass 217 identifies the originating Core block
+// plus one. Cells 219 and 220 accumulate actual slot writes and the shared
+// native helper effects. A promoted loop is attributed to its sole entry.
+function beginNativeBlock(block) {
+    if (memory[217]) { noteNativeWrites(memory[217] - 1, u64FromBits(memory[219])); }
+    memory[217] = block + 1;
+    memory[219] = 0;
+}
+
 function contextOperand(op, cpu, offset, wide) {
+    if (memory[216] === 1 && offset < 512 && (op === 0x89 || op === 0x88 || op === 0xc7)) {
+        noteSlotWrite(offset / 8);
+    }
     let rex = 0x41 + cpu / 8 * 4;
     if (wide) { rex = rex + 8; }
     emitByte(rex);
@@ -241,6 +269,7 @@ function registerOperand(op, cpu, slot) {
         return;
     }
     if (!memory[42] || slot >= 16) { contextOperand(op, cpu, slot * 8, true); return; }
+    if (memory[216] === 1 && op === 0x89) { noteSlotWrite(slot); }
     emitByte(0x49 + cpu / 8 * 4);
     emitByte(op);
     emitByte(0x44 + cpu % 8 * 8); // register plus an 8-bit displacement from r12
@@ -622,6 +651,10 @@ function copyCompactSnapshot(first, mask, saving) {
 
 function coreCall(target, save, live: u64) {
     const debug = debugEnabled();
+    if (memory[216] === 1 && memory[217]) { nativeWriteEdge(memory[217] - 1, target - runtimeLabelCount()); }
+    if (memory[216] === 2 && save && live !== 0u64) {
+        live = u64Or(1u64, u64And(live, nativeWrites(target - runtimeLabelCount())));
+    }
     checkCallStack();
     emitBytes(0xc5ff41, 3); // inc r13d
     let layout = 63;
@@ -6854,7 +6887,12 @@ function emitCoreRange(start, end, windows) {
     let index = start;
     let accumulator = -1;
     let comparison = 0;
+    let nextBlock = start;
     while (index < end) {
+        if (memory[216] === 1 && !memory[221] && index === nextBlock) {
+            beginNativeBlock(index);
+            nextBlock = coreBlockEnd(index);
+        }
         const position = coreRecord(index);
         const op = coreCell(position);
         let a = coreCell(position + 1);
@@ -7179,6 +7217,9 @@ function emitMachineCode(windows) {
     memory[196] = false;
     memory[210] = 0;
     memory[214] = 0; // delayed indirect loop faults
+    memory[217] = 0;
+    memory[219] = 0;
+    memory[221] = false;
     if (debugEnabled()) {
         resetDebugCalls();
         memory[186] = -1;
@@ -7186,6 +7227,9 @@ function emitMachineCode(windows) {
     }
     if (windows) { emitWindowsRuntime(); }
     else { emitRuntime(); }
+    // Private runtime entry points share a conservative set of slot writes.
+    // Restoring snapshot values has no additional effect on a caller.
+    if (memory[216] === 1) { memory[220] = memory[219]; }
     if (memory[42]) {
         emitSnapshotCopy(fullSnapshotLabel(), 63);
         emitSnapshotCopy(snapshot16Label(), 16);
@@ -7198,7 +7242,9 @@ function emitMachineCode(windows) {
                 let loopEnd = 0;
                 if (memory[207]) { loopEnd = planLoopRegisters(start, allowRawUpdates); }
                 if (loopEnd) {
+                    if (memory[216] === 1) { beginNativeBlock(start); memory[221] = true; }
                     emitRegisterLoop(start, loopEnd, windows);
+                    memory[221] = false;
                     start = loopEnd;
                 } else {
                     const end = coreLinearEnd(start);
@@ -7208,6 +7254,8 @@ function emitMachineCode(windows) {
             } else { start = coreBlockEnd(start); }
         }
     } else { emitCoreRange(0, memory[3], windows); }
+    // The deferred stubs publish the same slots as the normal loop exit.
+    if (memory[216] === 1) { beginNativeBlock(-1); }
     jump(fallthroughLabel());
     let fault = 0;
     while (fault < memory[214]) {
@@ -7218,10 +7266,22 @@ function emitMachineCode(windows) {
     if (memory[195]) { copyCellsRuntime(); }
 }
 
+function planNativeSnapshots(windows) {
+    if (!memory[207] || ffiMode()) { return; }
+    // Reuse the final lowering schedule, including physical slot remaps,
+    // without writing code bytes or relocations on this pass.
+    memory[216] = 1;
+    beginNativeWrites();
+    emitMachineCode(windows);
+    mergeNativeWrites();
+    memory[216] = 2;
+}
+
 export function emitLinuxX86_64() {
     const machine = timingStart(memory[170]);
     memory[5] = 0x7fffffff - imageBase() - workerMappingSize() - 2 * page();
     prepareReleaseCore(false);
+    planNativeSnapshots(false);
     emitMachineCode(false);
     const minimumData = imageBase() + imageDataOffset();
     if (minimumData > dataBase()) {
@@ -7245,6 +7305,7 @@ export function emitWindowsExecutable() {
     const dataSize = 15 * page() + 1048576 * 8;
     memory[5] = 0x7fffffff - imageBase() - dataSize - peCodeRva() - page();
     prepareReleaseCore(true);
+    planNativeSnapshots(true);
     emitMachineCode(true);
     // The Windows loader requires adjacent page-aligned PE sections.
     const nextData = imageBase() + peSectionRound(peCodeRva() + memory[0]);
