@@ -250,7 +250,7 @@ export function finishOwnership() {
                     const depth = ownershipBinding(owner, 3);
                     const frame = ownerEvent(row, 5);
                     patchOwnershipEvent(row, 36, reg, kind, depth);
-                    if (depth > ownershipMeta(3, frame)) { setOwnershipMeta(3, frame, depth); }
+                    if (!memory[42] && depth > ownershipMeta(3, frame)) { setOwnershipMeta(3, frame, depth); }
                     if (access === 2 && action === 1 && frame) {
                         setOwnershipMeta(4, functionCell(frame + 1), true);
                     }
@@ -264,16 +264,17 @@ export function finishOwnership() {
         memory[110] = ownershipHelper(954192);
         memory[111] = ownershipHelper(954224);
         memory[112] = ownershipHelper(954256);
-        row = 1;
-        while (row < end) {
-            if (ownerEvent(row, 0) === 5) {
-                const depth = ownerEvent(row, 1);
-                const deepestOwner = ownershipMeta(3, ownerEvent(row, 5));
-                // Normal cleanup only visits owners in this frame at or
-                // below the exiting scope. The unwinder keeps its own scan.
-                if (deepestOwner && deepestOwner >= depth) { patchOwnershipEvent(row, 37, depth, 0, 0); }
+        if (!memory[42]) {
+            row = 1;
+            while (row < end) {
+                if (ownerEvent(row, 0) === 5) {
+                    const depth = ownerEvent(row, 1);
+                    const deepestOwner = ownershipMeta(3, ownerEvent(row, 5));
+                    // Normal cleanup only visits owners at or below the exiting scope.
+                    if (deepestOwner && deepestOwner >= depth) { patchOwnershipEvent(row, 37, depth, 0, 0); }
+                }
+                row = row + 7;
             }
-            row = row + 7;
         }
     }
     let owner = 1;
@@ -289,21 +290,20 @@ function ownershipHelper(name) {
     return functionCell(entry + 1) + 1;
 }
 
-// Each pass follows one binding. A state is absent, dead, live, or mixed.
-// The move event is retained as a diagnostic witness along the same path.
+// Each pass follows one binding. The low bits represent dead and live paths.
+// The upper bits track an attached value and an earlier, unproven transfer.
+// Reassigning the binding does not discharge an earlier attachment.
 function flowCell(instruction, field) { return frontCell(15, instruction * 4 + field); }
 function setFlowCell(instruction, field, value) { setFrontCell(15, instruction * 4 + field, value); }
 
 function queueOwnerFlow(owner, instruction, state, witness) {
     let prior = 0;
     if (flowCell(instruction, 0) === owner) { prior = flowCell(instruction, 1); }
-    if (prior === state || prior === 3) { return; }
-    if (prior && prior !== state) {
-        state = 3;
-        if (witness === 0) { witness = flowCell(instruction, 2); }
-    }
+    const joined = u64Bits(u64Or(u64FromBits(prior), u64FromBits(state)));
+    if (prior === joined) { return; }
+    if (prior && prior % 4 !== state % 4 && witness === 0) { witness = flowCell(instruction, 2); }
     setFlowCell(instruction, 0, owner);
-    setFlowCell(instruction, 1, state);
+    setFlowCell(instruction, 1, joined);
     setFlowCell(instruction, 2, witness);
     setFlowCell(memory[95], 3, instruction);
     memory[95] = memory[95] + 1;
@@ -361,10 +361,47 @@ function functionCanReturn(entry) {
     return false;
 }
 
+function isCallOwnershipEvent(instruction) {
+    const event = ownershipControl(instruction, 1);
+    if (!event) { return false; }
+    const action = ownerEvent(event, 0);
+    return action === 2 || action === 3;
+}
+
+// Ordinary call lowering is one stack guard, up to eight argument ownership
+// events, then up to eight slot copies and apply. The guard can still take
+// the exception edge with the original owner. A plain consuming apply
+// adopts its arguments before running the body, including on a later throw.
+function movesIntoFramedCall(instruction) {
+    let first = instruction;
+    while (first > 0 && instruction - first < 8 && isCallOwnershipEvent(first - 1)) { first = first - 1; }
+    if (first === 0 || coreCell(coreRecord(first - 1)) !== 39) { return false; }
+    let next = instruction + 1;
+    while (next < memory[3] && next - instruction <= 16) {
+        const row = coreRecord(next);
+        const op = coreCell(row);
+        if (op !== 3 && !isCallOwnershipEvent(next)) {
+            return op === 19 && coreCell(row + 2) === 0 && coreCell(row + 3) === 0
+                && consumingEntry(coreCell(row + 1));
+        }
+        next = next + 1;
+    }
+    return false;
+}
+
+function detachesReturnedOwner(instruction, owner) {
+    const next = instruction + 1;
+    const event = ownershipControl(next, 1);
+    return event && ownerEvent(event, 0) === 6 && ownerEvent(event, 1) === owner
+        && coreCell(coreRecord(next)) === 38;
+}
+
 function verifyOwnerFlow(owner) {
     const frame = ownershipBinding(owner, 5);
     const depth = ownershipBinding(owner, 3);
     const task = ownershipBinding(owner, 2) === taskType();
+    const access = ownershipBinding(owner, 4);
+    const trackAttachment = memory[42] && !task && access !== 1 && access !== 3;
     let entry = 0;
     if (frame !== 0) { entry = functionCell(frame + 1); }
     memory[95] = 0;
@@ -375,25 +412,39 @@ function verifyOwnerFlow(owner) {
         const at = coreRecord(instruction);
         const op = coreCell(at);
         const event = ownershipControl(instruction, 1);
-        let state = flowCell(instruction, 1);
+        const incoming = flowCell(instruction, 1);
+        let state = incoming % 4;
+        let attachments = incoming / 4;
         let witness = flowCell(instruction, 2);
         if (event !== 0) {
             const action = ownerEvent(event, 0);
             const subject = ownerEvent(event, 1);
             if (action === 5 && depth >= subject) {
                 if (task && state !== 1) { ownerFlowError(owner, ownershipBinding(owner, 6), 0, 92); }
+                if (attachments) { patchOwnershipEvent(event, 37, subject, 0, 0); }
+                attachments = 0;
                 state = 1; witness = 0;
             } else if (action !== 5 && subject === owner) {
                 if (action === 2 || action === 3) {
                     if (state !== 2) { ownerFlowError(owner, event, witness, 69); }
-                    if (action === 3) { state = 1; witness = event; }
+                    if (action === 3) {
+                        state = 1; witness = event;
+                        if (attachments % 2) {
+                            attachments = attachments - 1;
+                            if (!detachesReturnedOwner(instruction, owner) && !movesIntoFramedCall(instruction)) {
+                                attachments = 2;
+                            }
+                        }
+                    }
                 } else if (action === 1 || action === 4) {
                     if (action === 4 && state !== 1) { ownerFlowError(owner, event, witness, 70); }
                     state = 2;
                     witness = 0;
+                    if (trackAttachment) { attachments = attachments / 2 * 2 + 1; }
                 }
             }
         }
+        state = state + 4 * attachments;
         const handler = ownershipControl(instruction, 0);
         if (handler && canRaise(op)) {
             const protected = coreRecord(handler - 1);
