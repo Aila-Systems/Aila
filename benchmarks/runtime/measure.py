@@ -44,7 +44,7 @@ CASES = {
     "bytes-scan-short": Case("bytes-scan", 64, 500, 64),
     "bytes-scan-large": Case("bytes-scan", 4096, 20, 4096),
 }
-for operation in ("read-sequential", "read-random", "update-sequential", "update-random"):
+for operation in ("read-sequential", "read-random", "update-sequential", "update-random", "list-sum"):
     kernel = f"memory-{operation}"
     for scale, size, initial_passes in (("short", 64, 500), ("large", 4096, 20)):
         CASES[f"{kernel}-{scale}"] = Case(kernel, size, initial_passes, size)
