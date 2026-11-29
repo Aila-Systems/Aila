@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from statistics import mean, median
 
-from measure import CASES, MAXIMUM_PAIRED_RATIO, expected_pair, verify_pair
+from measure import CASES, MAXIMUM_PAIRED_RATIO, case_arguments, expected_pair, verify_pair
 
 
 def verify_case(name, row, minimum):
@@ -35,8 +35,8 @@ def verify_case(name, row, minimum):
             raise ValueError(f"{name}: the two engines must alternate order")
         pair = sample["samples"]
         verify_pair(name, pair, expected)
-        for run in pair.values():
-            if run["command"][1:] != [case.kernel, str(iterations), str(case.size), str(seed)]:
+        for engine, run in pair.items():
+            if run["command"][1:] != case_arguments(engine, case, iterations, seed):
                 raise ValueError(f"{name}: the recorded command uses different inputs")
         times.append((pair["ailang"]["elapsed_ns"], pair["rust"]["elapsed_ns"]))
     if not times or any(min(pair) < 0 for pair in times):
