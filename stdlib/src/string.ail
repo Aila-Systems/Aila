@@ -1,5 +1,7 @@
 import { appendByte, appendBytes, byteLength } from "./bytes.ail";
-import { bufferLength, bufferReadByte, bufferReadBytes, bufferReadToken } from "./internal/buffers.ail";
+import { bufferLength, bufferReadByte, bufferReadBytes, bufferReadToken, bufferSlice,
+    checkedBytesHandle } from "./internal/buffers.ail";
+import { readCell } from "./internal/records.ail";
 import { unicodeWhitespace, utf8LeadValue, utf8LeadWidth, utf8Width } from "./text.ail";
 
 // Return the longest valid prefix of the scalar that starts at offset.
@@ -18,13 +20,28 @@ function utf8Prefix(token, offset, size, first, width) {
     return index;
 }
 
-function invalidUtf8Offset(token, size) {
+function continuationByte(byte) { return byte >= 128 && byte <= 191; }
+
+// Inspect a validated span of tag/value pairs. The leading byte marks the
+// error position even when a later byte is missing or inappropriate.
+function invalidUtf8Offset(payload, size) {
     let offset = 0;
+    let cell = payload + 1;
     while (offset < size) {
-        const first = bufferReadByte(token, offset);
-        const width = utf8LeadWidth(first);
-        if (width < 0 || utf8Prefix(token, offset, size, first, width) !== width) { return offset; }
+        const first = readCell(cell);
+        if (first >= 0 && first < 128) { offset = offset + 1; cell = cell + 2; continue; }
+        if (first < 194 || first > 244) { return offset; }
+        let width = 2;
+        if (first >= 240) { width = 4; }
+        else if (first >= 224) { width = 3; }
+        if (width > size - offset) { return offset; }
+        const second = readCell(cell + 2);
+        if (!continuationByte(second) || (first === 224 && second < 160) || (first === 237 && second >= 160)
+            || (first === 240 && second < 144) || (first === 244 && second >= 144)) { return offset; }
+        if (width > 2 && !continuationByte(readCell(cell + 4))) { return offset; }
+        if (width === 4 && !continuationByte(readCell(cell + 6))) { return offset; }
         offset = offset + width;
+        cell = cell + width * 2;
     }
     return -1;
 }
@@ -42,6 +59,16 @@ function copySpan(use target: Buffer<Byte>, source: i64, start: i64, limit: i64)
         appendByte(use target, bufferReadByte(source, index));
         index = index + 1;
     }
+}
+
+function equalValues(left, right, count) {
+    const limit = left + count * 2;
+    while (left < limit) {
+        if (readCell(left) !== readCell(right)) { return false; }
+        left = left + 2;
+        right = right + 2;
+    }
+    return true;
 }
 
 export class Char {
@@ -78,7 +105,7 @@ export class String {
     init(take data: Buffer<Byte>) {
         const token = bufferReadToken(use data);
         const size = bufferLength(use data);
-        if (invalidUtf8Offset(token, size) >= 0) { throw -84; }
+        if (invalidUtf8Offset(bufferSlice(token, 0, size), size) >= 0) { throw -84; }
         self.token = token;
         self.size = size;
         self.data = give data;
@@ -89,14 +116,16 @@ export class String {
     public method toBytes(view self) -> Bytes { return bufferReadBytes(self.token, 0, self.size); }
 
     public method scalarAt(view self, offset: i64) -> i64 {
-        if (offset >= self.size || !utf8Boundary(self.token, self.size, offset)) { throw -2101; }
-        const first = bufferReadByte(self.token, offset);
+        if (offset < 0 || offset >= self.size) { throw -2101; }
+        const cell = bufferSlice(self.token, offset, self.size - offset) + 1;
+        const first = readCell(cell);
+        if (continuationByte(first)) { throw -2101; }
         if (first < 128) { return first; }
         const width = utf8LeadWidth(first);
         let value = utf8LeadValue(first, width);
         let index = 1;
         while (index < width) {
-            value = value * 64 + bufferReadByte(self.token, offset + index) - 128;
+            value = value * 64 + readCell(cell + index * 2) - 128;
             index = index + 1;
         }
         return value;
@@ -122,14 +151,11 @@ export class String {
     }
 
     method matches(view self, view other: String, start: i64) -> i64 {
-        const count = other.byteLength();
+        const count = other.size;
         if (count > self.size - start) { return false; }
-        let index = 0;
-        while (index < count) {
-            if (bufferReadByte(self.token, start + index) !== other.byteAt(index)) { return false; }
-            index = index + 1;
-        }
-        return true;
+        const left = bufferSlice(self.token, start, count) + 1;
+        const right = bufferSlice(other.token, 0, count) + 1;
+        return equalValues(left, right, count);
     }
 
     public method equals(view self, view other: String) -> i64 {
@@ -169,14 +195,21 @@ export class String {
     }
 
     public method find(view self, view needle: String, start: i64) -> i64 {
-        const size = needle.byteLength();
+        const size = needle.size;
         if (size === 0) { throw -22; }
         if (!utf8Boundary(self.token, self.size, start)) { throw -2101; }
         const last = self.size - size;
+        if (start > last) { return -1; }
+        const pattern = bufferSlice(needle.token, 0, size) + 1;
+        const first = readCell(pattern);
+        let cell = bufferSlice(self.token, start, self.size - start) + 1;
         let offset = start;
+        // The leading byte of a nonempty UTF-8 string cannot match a
+        // continuation byte, so any matching position is a scalar boundary.
         while (offset <= last) {
-            if (self.matches(view needle, offset)) { return offset; }
-            offset = offset + utf8LeadWidth(bufferReadByte(self.token, offset));
+            if (readCell(cell) === first && equalValues(cell + 2, pattern + 2, size - 1)) { return offset; }
+            cell = cell + 2;
+            offset = offset + 1;
         }
         return -1;
     }
@@ -230,12 +263,13 @@ function copyBytesToBuffer(value: Bytes) -> Buffer<Byte> {
 }
 
 export function utf8ErrorOffset(value: Bytes) -> i64 {
-    const buffer = copyBytesToBuffer(value);
-    return utf8BufferErrorOffset(use buffer);
+    const handle = checkedBytesHandle(value);
+    return invalidUtf8Offset(handle + 1, readCell(handle));
 }
 
 export function utf8BufferErrorOffset(use buffer: Buffer<Byte>) -> i64 {
-    return invalidUtf8Offset(bufferReadToken(use buffer), bufferLength(use buffer));
+    const size = bufferLength(use buffer);
+    return invalidUtf8Offset(bufferSlice(bufferReadToken(use buffer), 0, size), size);
 }
 
 export function decodeUtf8(value: Bytes) -> String {
@@ -265,7 +299,7 @@ export function decodeUtf8Lossy(value: Bytes) -> String {
     const source = copyBytesToBuffer(value);
     const size = byteLength(value);
     const token = bufferReadToken(use source);
-    if (invalidUtf8Offset(token, size) < 0) {
+    if (invalidUtf8Offset(bufferSlice(token, 0, size), size) < 0) {
         const text = new String(give source);
         return give text;
     }
