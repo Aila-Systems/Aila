@@ -1,16 +1,16 @@
 # Стартовый `ailangc-linux-x86_64`
 
-Стартовый ELF собран из пакета `compiler` ревизии `fdfdeb57a1f23da3eb917c512b2403493add0993`. Эта ревизия пропускает очистку областей, глубже всех владельцев текущего кадра. SHA-256 списка фактических входов `sources.sha256` составляет `301ae877dcb86e1c462274cb035313332a9aa6ad11eec57968a6ef67bc5e1c01`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
+Стартовый ELF собран из пакета `compiler` ревизии `d16334b0ed8e620101704e5737827a8d753baa1b`. Ревизия добавляет проверку тега перед встраиванием метода, переход по флагам беззнакового сравнения и холодные блоки ошибок косвенного обновления. SHA-256 списка фактических входов `sources.sha256` составляет `0bf72b426d68adb2a8e5e64fb882031d1b3f363835a083e777357b10384d7437`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
 
-Предыдущий ELF из `c63d8ab` собирает эту ревизию на текущем SDK. Стадии 2 и 3 совпадают побайтно. Для воспроизведения перехода выполните команды из корня репозитория.
+Предыдущий ELF из `05b8c11` собирает эту ревизию на текущем SDK. Стадии 2 и 3 совпадают побайтно. Для воспроизведения перехода выполните команды из корня репозитория.
 
 ```sh
 mkdir -p target
-x86_previous=$(mktemp -d target/x86-cleanup-previous.XXXXXX)
-git show c63d8ab:bootstrap/seed/ailangc-linux-x86_64 > "$x86_previous/ailangc"
+x86_previous=$(mktemp -d target/x86-dispatch-previous.XXXXXX)
+git show 05b8c11:bootstrap/seed/ailangc-linux-x86_64 > "$x86_previous/ailangc"
 chmod 0755 "$x86_previous/ailangc"
-sh bootstrap/build.sh target/x86-cleanup-transition "$x86_previous/ailangc"
-cmp target/x86-cleanup-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
+sh bootstrap/build.sh target/x86-dispatch-transition "$x86_previous/ailangc"
+cmp target/x86-dispatch-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
 ```
 
 Обычная установка пробует уже установленный компилятор и при сбое самосборки повторяет её из стартового ELF. Рецепты перехода для более ранних поколений содержат совместимые исходники. [Переход SDK](../sdk-transition/README.md) · [Переход ООП](../transition/README.md)
