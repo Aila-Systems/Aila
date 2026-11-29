@@ -90,6 +90,11 @@ AILANG
 printf 'call registers ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+"$seed" --release tests/native/release-call-frames.ail -o "$work/release-exceptions"
+"$work/release-exceptions" > "$work/actual"
+printf 'nested throw and ownership ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 cat > "$work/floats.ail" <<'AILANG'
 lit64 1 0 1073217536
 lit64 2 0 1073741824

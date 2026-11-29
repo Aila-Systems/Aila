@@ -214,6 +214,13 @@ write("ownership ok\\n");
             assert completed.stdout == b"ownership ok\n" and not completed.stderr, completed
         print(f"{target} {profile} ownership BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
 
+    call_frames = cli.parent.parent / "tests/native/release-call-frames.ail"
+    invoke(compiler, call_frames, "-o", image, "--target", target, "--release")
+    if runner:
+        completed = invoke(runner, image)
+        assert completed.stdout == b"nested throw and ownership ok\n" and not completed.stderr, completed
+    print(f"{target} release call frames BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
+
     program.write_text("""\
 import { portableWindowsPath } from "std/os/windows/path";
 const folder = 10000;
