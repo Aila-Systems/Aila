@@ -1,0 +1,98 @@
+import { decodeBlockInto } from "./block.ail";
+import { xxh32, xxh32Range } from "checksum";
+import { BinaryReader } from "std/binary";
+import { appendByte, bufferLength, byteLength, freeze, growBuffer } from "std/bytes";
+
+record FrameHeader {
+    blockLimit: i64;
+    separateBlocks: bool;
+    blockChecksum: bool;
+    contentChecksum: bool;
+    contentLength: Option<u64>;
+}
+
+function readHeader(use input: BinaryReader, data: Bytes) -> FrameHeader {
+    if ((use input).readU32() !== 0x184d2204u32) { throw -74; }
+    const start = input.position();
+    const options = i64((use input).readU8());
+    const sizes = i64((use input).readU8());
+    if (options / 64 !== 1 || options / 2 % 2 !== 0) { throw -74; }
+    if (options % 2 !== 0) { throw -95; }
+    const sizeCode = sizes / 16;
+    if (sizes % 16 !== 0 || sizeCode < 4 || sizeCode > 7) { throw -74; }
+    let contentLength = Option<u64>.None;
+    if (options / 8 % 2 !== 0) { contentLength = Option<u64>.Some((use input).readU64()); }
+    const digest = xxh32Range(data, start, input.position(), 0u32);
+    if (u32((use input).readU8()) !== digest / 256u32 % 256u32) { throw -74; }
+    return FrameHeader {
+        blockLimit: i64(u64ShiftLeft(65536u64, (sizeCode - 4) * 2)),
+        separateBlocks: options / 32 % 2 !== 0,
+        blockChecksum: options / 16 % 2 !== 0,
+        contentChecksum: options / 4 % 2 !== 0,
+        contentLength: contentLength
+    };
+}
+
+export function decodeLz4Frame(data: Bytes, maximumBytes: i64) -> Bytes {
+    if (maximumBytes < 0) { throw -22; }
+    const input = new BinaryReader(data, true);
+    const header = readHeader(use input, data);
+    let limit = maximumBytes;
+    match header.contentLength {
+        Some(size) {
+            if (size > u64(maximumBytes)) { throw -28; }
+            limit = i64(size);
+        }
+        None {}
+    }
+
+    let output = Buffer.bytes(0);
+    let allocated = 0;
+    while (true) {
+        const word = (use input).readU32();
+        if (word === 0u32) { break; }
+        const literalBlock = word >= 0x80000000u32;
+        const size = i64(word % 0x80000000u32);
+        const start = input.position();
+        if (size > header.blockLimit) { throw -74; }
+        if (size > input.remaining()) { throw -61; }
+        const end = start + size;
+        const produced = bufferLength(use output);
+        let allowance = header.blockLimit;
+        if (allowance > limit - produced) { allowance = limit - produced; }
+        if (literalBlock) {
+            if (size > allowance) { throw -28; }
+            allowance = size;
+        }
+        const required = produced + allowance;
+        if (required > allocated) {
+            let expanded = limit;
+            if (allocated <= limit - allocated) { expanded = allocated * 2; }
+            if (expanded < required) { expanded = required; }
+            output = growBuffer(give output, expanded);
+            allocated = expanded;
+        }
+        if (literalBlock) {
+            while (input.position() < end) { appendByte(use output, i64((use input).readU8())); }
+        } else {
+            let windowStart = 0;
+            if (header.separateBlocks) { windowStart = produced; }
+            decodeBlockInto(use input, end, use output, windowStart, required);
+        }
+        if (header.blockChecksum) {
+            const actual = (use input).readU32();
+            if (actual !== xxh32Range(data, start, end, 0u32)) { throw -74; }
+        }
+    }
+
+    let checksum = 0u32;
+    if (header.contentChecksum) { checksum = (use input).readU32(); }
+    if (input.remaining() !== 0) { throw -74; }
+    const decoded = freeze(give output);
+    if (header.contentChecksum && xxh32(decoded, 0u32) !== checksum) { throw -74; }
+    match header.contentLength {
+        Some(size) { if (size !== u64(byteLength(decoded))) { throw -74; } }
+        None {}
+    }
+    return decoded;
+}
