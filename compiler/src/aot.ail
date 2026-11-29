@@ -6,7 +6,9 @@ import { buildCoreFlow, cacheCoreLeaves, coreBlockEnd, coreBlockReachable, coreL
 import { mayScalarizeResults, optimizeScalarResults, scalarResultCall } from "./scalar-results.ail";
 import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiveSlots, coreFlagsOnly,
     discardDeadCoreValues, markFlagBranches } from "./core-liveness.ail";
-import { forwardedArenaCall, inlineSlot, ownedRelayInput, planInlineCall, planLoopInlineCall } from "./core-inline.ail";
+import { forwardedArenaCall, inlineSlot, ownedInlineLive, ownedRelayInput, planInlineCall, planLoopInlineCall,
+    planOwnedInlineCall } from "./core-inline.ail";
+import { consumingEntry } from "./ownership.ail";
 import { isBytesEqualityHelper } from "./core-byte-reader.ail";
 import { afterLoopScratch, boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum,
     loopHasInlineCalls, loopInlineSaved, loopRegisterSlot, loopWritesRegister, planLoopRegisters,
@@ -957,7 +959,7 @@ function copyInlineInputs(entry) {
     }
 }
 
-function emitInlinedBlock(start, end, base, done, depth, windows) {
+function emitInlinedBlock(start, end, base, done, depth, windows, ownerLive: u64) {
     bind(base + start);
     const compareOnly = branchOnlyComparison(start, end - 1, false);
     let index = start;
@@ -977,10 +979,27 @@ function emitInlinedBlock(start, end, base, done, depth, windows) {
 
             if (op === 11) { jump(base + a); }
             else if (op === 12) { conditionalJump(a, base + b, accumulator, comparison); }
-            else if (op === 14) { if (base + index + 1 !== done) { jump(done); } }
+            else if (op === 14 || op === 114) {
+                if (op === 114) {
+                    loadRegister(0, 0);
+                    movImmediate(2, a);
+                }
+                if (base + index + 1 !== done) { jump(done); }
+            }
             else if (op === 19) {
-                checkCallStackDepth(depth - 1);
-                emitLeafResult(coreLeafResult(a), true);
+                if (ownerLive !== 0u64) {
+                    if (b || !inlineValueCall(a)) {
+                        if (b) { checkResourceStack(); }
+                        coreCall(instructionLabel(a), true, ownedInlineLive(index, ownerLive));
+                    }
+                } else {
+                    checkCallStackDepth(depth - 1);
+                    emitLeafResult(coreLeafResult(a), true);
+                }
+            } else if (op >= 36 && op <= 38) {
+                if (op === 36) { c = c + memory[215]; }
+                else if (op === 37) { a = a + memory[215]; }
+                ownershipInstruction(op, a, b, c, windows, ownedInlineLive(index, ownerLive));
             } else if (op === 33) { readValueCell(a, inlineSlot(1), true); }
             else if (index === compareOnly) {
                 if (immediateScalar(op)) { scalarImmediate(op, a, b, c, accumulator, true); }
@@ -1296,10 +1315,43 @@ function inlineSmallCall(target, live: u64, windows) {
     let block = entry;
     while (block < end) {
         const next = coreBlockEnd(block);
-        if (coreBlockReachable(block)) { emitInlinedBlock(block, next, base, done, depth, windows); }
+        if (coreBlockReachable(block)) { emitInlinedBlock(block, next, base, done, depth, windows, 0u64); }
         block = next;
     }
     bind(done);
+    return true;
+}
+
+function inlineOwnedCall(entry, live: u64, windows) {
+    if (!memory[207] || ffiMode() || !consumingEntry(entry)) { return false; }
+    const end = planOwnedInlineCall(entry, live);
+    if (!end) { return false; }
+    const base = memory[1] - entry;
+    memory[1] = memory[1] + end - entry;
+    const done = label();
+    checkCallStack();
+    emitBytes(0xc5ff41, 3); // retain the logical call depth for nested calls
+    const snapshot = snapshotLayout(live);
+    let slots = snapshot % 64;
+    if (snapshot >= compactSnapshotTag()) { slots = compactSnapshotSlots(snapshot % 256); }
+    else if (snapshot <= 0) {
+        slots = 0;
+        let packed = 0 - snapshot;
+        while (packed) { slots = slots + 1; packed = packed / 64; }
+    }
+    // Preserve the original stack budget for nested, potentially recursive calls.
+    // The reserved space holds no saved Core values or active apply frame.
+    const stackBytes = (savedSlotsOffset() + slots * 8 + 15) / 16 * 16 + 8;
+    emitBytes(0xec8148, 3); emitBytes(stackBytes, 4); // sub rsp, stackBytes
+    let block = entry;
+    while (block < end) {
+        const next = coreBlockEnd(block);
+        if (coreBlockReachable(block)) { emitInlinedBlock(block, next, base, done, 0, windows, live); }
+        block = next;
+    }
+    bind(done);
+    emitBytes(0xc48148, 3); emitBytes(stackBytes, 4); // add rsp, stackBytes
+    emitBytes(0xcdff41, 3); // dec r13d
     return true;
 }
 
@@ -1373,7 +1425,9 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
             return;
         }
         if (memory[42] && op === 19 && scalarResultCall(index)) {
-            coreCall(instructionLabel(a), true, coreCallLiveSlots(index));
+            const live = coreCallLiveSlots(index);
+            if (!b && !c && inlineOwnedCall(a, live, windows)) { return; }
+            coreCall(instructionLabel(a), true, live);
             return;
         }
         if (memory[42] && op === 19 && !b && !c && inlineValueCall(a)) { return; }
@@ -1390,6 +1444,7 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
         if (c !== 0) { loadRegister(0, c - 1); saveContext(0, passedTransaction()); }
         let live = 0u64;
         if (op === 19 && memory[42]) { live = coreCallLiveSlots(index); }
+        if (op === 19 && !b && !c && inlineOwnedCall(a, live, windows)) { return; }
         if (op === 19 && !b && !c && memory[207] && inlineGuardedDispatch(a, live, windows)) { return; }
         if (!b && !c && inlineSmallCall(a, live, windows)) { return; }
         coreCall(instructionLabel(a), op === 19, live);
@@ -6959,12 +7014,21 @@ function prepareReleaseCore(windows) {
     // the simplifier can erase a target capability check from emission.
     let index = 0;
     let unframedCalls = false;
+    // Inlined owners share their caller's apply frame. They need a scope
+    // above every original lexical scope so an outer catch abandons them.
+    memory[215] = 0;
     while (index < memory[3]) {
         const at = coreRecord(index);
         const op = coreCell(at);
         if (op === 13) { unframedCalls = true; }
         const c = coreCell(at + 3);
-        validateCoreInstruction(op, coreCell(at + 1), coreCell(at + 2), c);
+        const a = coreCell(at + 1);
+        let scope = 0;
+        if (op === 25) { scope = coreCell(at + 2); }
+        else if (op === 36) { scope = c; }
+        else if (op === 37) { scope = a; }
+        if (scope > memory[215]) { memory[215] = scope; }
+        validateCoreInstruction(op, a, coreCell(at + 2), c);
         if (windows) { validateWindowsInstruction(op, c); }
         index = index + 1;
     }

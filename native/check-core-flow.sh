@@ -38,6 +38,11 @@ cmp "$work/expected" "$work/actual"
 printf 'scalar results ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+"$compiler" --release tests/native/release-take-inline.ail -o "$work/take-inline"
+"$work/take-inline" > "$work/actual"
+printf 'take inlining ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 "$compiler" --release tests/native/release-arena-loops.ail -o "$work/arena-loops"
 "$work/arena-loops" > "$work/actual"
 printf 'arena loops ok\n' > "$work/expected"
