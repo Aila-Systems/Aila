@@ -8,7 +8,7 @@ import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiv
 import { forwardedArenaCall, inlineSlot, ownedRelayInput, planInlineCall, planLoopInlineCall } from "./core-inline.ail";
 import { boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum,
     loopHasInlineCalls, loopInlineSaved, loopRegisterSlot, loopWritesRegister, planLoopRegisters,
-    rawLoopBase, rawLoopBaseSlot, rawLoopSum } from "./core-loop.ail";
+    rawLoopBase, rawLoopBaseSlot, rawLoopSum, sequenceLoopReader } from "./core-loop.ail";
 import { debugEnabled, rememberDebugCall, resetDebugCalls, writeDebugMap } from "./debug-map.ail";
 import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
 import { emitPeHeaders, finishPeCode, peAddressSlot, peArgvImport, peCodeRva, peFfiImport, peSectionRound } from "./pe.ail";
@@ -95,7 +95,8 @@ function copyCellsLabel() { return 32; }
 function ownedRequestLabel() { return 33; }
 function bufferCleanupLabel() { return 34; }
 function attachBufferLabel() { return 35; }
-function runtimeLabelCount() { return 36; }
+function sequenceCellLabel() { return 36; }
+function runtimeLabelCount() { return 37; }
 function instructionLabel(index) { return runtimeLabelCount() + index; }
 
 function byteScale(index) {
@@ -985,6 +986,40 @@ function guardRawSum(fallback) {
     branch(0x87, fallback);
     emitBytes(0xc80148, 3); // add rax, rcx
     emitBytes(0xc3148d4c, 4); // lea r10, [rbx + rax*8]
+}
+
+function sequenceEndpoint(last) {
+    emitByte(0x51); // push rcx (index)
+    emitByte(0x52); // push rdx (exclusive end)
+    loadRegister(6, byteLoopHandle()); // rsi holds the collection token
+    if (last) { emitBytes(0xff7a8d48, 4); } // lea rdi, [rdx - 1]
+    else { emitBytes(0xcf8948, 3); } // mov rdi, rcx
+    call(sequenceCellLabel());
+    emitByte(0x5a); // pop rdx
+    emitByte(0x59); // pop rcx
+}
+
+function guardSequenceLoop(fallback) {
+    loadRegister(1, boundedLoopIndex());
+    loadRegister(2, boundedLoopLimit());
+    emitBytes(0xd13948, 3); // cmp rcx, rdx
+    branch(0x83, fallback);
+    sequenceEndpoint(false);
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x88, fallback);
+    emitBytes(0xc18949, 3); // mov r9, rax (first cell, preserved by the reader)
+    sequenceEndpoint(true);
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x88, fallback);
+    emitBytes(0xd68948, 3); // mov rsi, rdx
+    emitBytes(0xce2948, 3); // sub rsi, rcx
+    emitBytes(0xceff48, 3); // dec rsi
+    emitBytes(0xe6d148, 3); // shl rsi, 1
+    emitBytes(0xc8294c, 3); // sub rax, r9
+    emitBytes(0xf03948, 3); // cmp rax, rsi (span takes two cells per word)
+    branch(0x85, fallback);
+    loadContext(10, valueArenaOffset());
+    emitBytes(0xca148d4f, 4); // lea r10, [r10 + r9*8]
 }
 
 function loadSumLane(offset, packed, high) {
@@ -2397,6 +2432,55 @@ function attachBufferRuntime(invalid) {
     emitByte(0xc3);
 }
 
+// Resolve a List or Slice index to the word in its stable, contiguous backing.
+// The private request returns a negative status for the portable SDK path.
+function sequenceCellRuntime(invalid) {
+    const supported = label();
+    bind(sequenceCellLabel());
+    ownedSlot(5, 32, invalid); // object header plus seven collection fields
+    emitBytes(0x187e8348, 4); emitByte(7); // cmp qword [rsi + 24], 7 (field count)
+    branch(0x85, invalid);
+    movImmediate(2, 1);
+    emitBytes(0x20e2c148, 4); // shl rdx, 32 (collection class)
+    emitBytes(0x20563948, 4); // cmp [rsi + 32], rdx
+    branch(0x85, invalid);
+    let field = 0;
+    while (field <= 5) {
+        if (field !== 1 && field !== 3) {
+            emitBytes(0xbe8348, 3); emitBytes(88 + field * 24, 4); emitByte(0); // initialized field link
+            branch(0x84, invalid);
+        }
+        field = field + 1;
+    }
+    emitBytes(0x968b48, 3); emitBytes(224, 4); // mov rdx, [rsi + 224] (kind)
+    emitBytes(0x03fa8348, 4); // cmp rdx, 3 (List)
+    branch(0x84, supported);
+    emitBytes(0x08fa8348, 4); // cmp rdx, 8 (Slice)
+    branch(0x85, invalid);
+    bind(supported);
+    movImmediate(11, 0xffffffff);
+    emitBytes(0x68568b48, 4); // mov rdx, [rsi + 104] (length)
+    emitBytes(0xda394c, 3); // cmp rdx, r11
+    branch(0x87, invalid);
+    emitBytes(0xd73948, 3); // cmp rdi, rdx (index and length)
+    branch(0x83, invalid);
+    emitBytes(0x968b48, 3); emitBytes(200, 4); // mov rdx, [rsi + 200] (head)
+    emitBytes(0xda394c, 3); // cmp rdx, r11
+    branch(0x87, invalid);
+    emitBytes(0xd70148, 3); // add rdi, rdx
+    emitBytes(0xb68b48, 3); emitBytes(152, 4); // mov rsi, [rsi + 152] (backing token)
+    ownedSlot(1, 10, invalid);
+    emitBytes(0xc7ff48, 3); // inc rdi (skip reference count)
+    emitBytes(0x187e3b48, 4); // cmp rdi, [rsi + 24] (capacity)
+    branch(0x83, invalid);
+    emitBytes(0x0aea8349, 4); // sub r10, 10
+    emitBytes(0xead149, 3); // shr r10, 1 (allocated word pairs)
+    emitBytes(0xd7394c, 3); // cmp rdi, r10
+    branch(0x83, invalid);
+    emitBytes(0x78448d48, 4); emitByte(10); // lea rax, [rax + rdi*2 + 10]
+    emitByte(0xc3);
+}
+
 // The private byte query service reserves an out-of-range needle paired with
 // a negated resource token for owned operations. Earlier hosts return EINVAL and
 // the SDK falls back to its portable implementation.
@@ -2404,6 +2488,7 @@ function ownedRequestRuntime(invalid) {
     const objectField = label();
     const bufferByte = label();
     const appendByte = label();
+    const reuse = label();
     bind(ownedRequestLabel());
     emitBytes(0xf68548, 3); // test rsi, rsi (negated token)
     branch(0x89, invalid);
@@ -2415,7 +2500,11 @@ function ownedRequestRuntime(invalid) {
     emitBytes(0xf98149, 3); emitBytes(258, 4); // cmp r9, 258 (append byte)
     branch(0x84, appendByte);
     emitBytes(0xf98149, 3); emitBytes(259, 4); // cmp r9, 259 (reuse buffer)
-    branch(0x85, invalid);
+    branch(0x84, reuse);
+    emitBytes(0xf98149, 3); emitBytes(260, 4); // cmp r9, 260 (collection word)
+    branch(0x84, sequenceCellLabel());
+    jump(invalid);
+    bind(reuse);
     reusePrivateBufferHead(invalid);
 
     bind(bufferByte);
@@ -2445,6 +2534,7 @@ function ownedRequestRuntime(invalid) {
     bind(appendByte);
     ownedSlot(1, 10, invalid);
     appendPrivateBufferByte(invalid);
+    sequenceCellRuntime(invalid);
 }
 
 // The slot and index were checked by ownedSlot. Check the payload before
@@ -6035,7 +6125,8 @@ function emitRegisterLoop(start, exit, windows) {
         testCallStack(65534, fallback);
         memory[211] = byteLoopCall();
         if (memory[211]) {
-            guardByteLoop(fallback);
+            if (sequenceLoopReader()) { guardSequenceLoop(fallback); }
+            else { guardByteLoop(fallback); }
             const total = byteLoopSum();
             if (total) {
                 emitCellSum(total, 16);
