@@ -10,7 +10,7 @@ import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiv
 import { bufferRelayInput, forwardedArenaCall, inlineSlot, ownedInlineLive, planInlineCall, planLoopInlineCall,
     planOwnedInlineCall } from "./core-inline.ail";
 import { consumingEntry } from "./ownership.ail";
-import { isBufferByteAppender, isBufferByteReader, isBytesEqualityHelper } from "./core-byte-reader.ail";
+import { isBufferAllocator, isBufferByteAppender, isBufferByteReader, isBytesEqualityHelper } from "./core-byte-reader.ail";
 import { afterLoopScratch, boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum,
     loopHasInlineCalls, loopInlineSaved, loopRegisterSlot, loopWritesRegister, planLoopRegisters,
     rawLoopBase, rawLoopBaseSlot, rawLoopIndirect, rawLoopSum, rawLoopTargetBase, rawLoopTargetBaseSlot,
@@ -109,7 +109,8 @@ function packBytesLabel() { return 38; }
 function compareBytesLabel() { return 39; }
 function bufferAppendLabel() { return 40; }
 function bufferReadLabel() { return 41; }
-function runtimeLabelCount() { return 42; }
+function bufferReuseLabel() { return 42; }
+function runtimeLabelCount() { return 43; }
 function instructionLabel(index) { return runtimeLabelCount() + index; }
 
 function byteScale(index) {
@@ -1026,7 +1027,7 @@ function emitInlinedBlock(start, end, base, done, depth, windows, ownerLive: u64
                     if (b || !inlineValueCall(a)) {
                         const live = ownedInlineLive(index, ownerLive);
                         if (b) { checkResourceStack(); }
-                        if (b || !inlineBufferByteCall(a, live)) { coreCall(instructionLabel(a), true, live); }
+                        if (!inlineCheckedBufferCall(a, live, b)) { coreCall(instructionLabel(a), true, live); }
                     }
                 } else {
                     checkCallStackDepth(depth - 1);
@@ -1412,19 +1413,23 @@ function inlineBufferRelay(entry, index, windows) {
 
 // The checked private helper uses CPU registers and never changes Core slots.
 // Its refusal leaves the original SDK call responsible for errors and effects.
-function inlineBufferByteCall(entry, live: u64) {
+function inlineCheckedBufferCall(entry, live: u64, resourceCall) {
     // Keep the framed layout in the sizing pass, which records loop offsets.
     // The fast path writes only slot 0 and the fallback has the original writes.
     if (!memory[207] || ffiMode() || memory[216] === 1) { return false; }
-    let target = bufferAppendLabel();
+    let target = bufferReuseLabel();
     let forwarded = false;
-    if (!isBufferByteAppender(entry)) {
-        if (!isBufferByteReader(entry)) {
-            const body = forwardedArenaCall(entry);
-            if (body < 0 || !isBufferByteReader(body)) { return false; }
-            forwarded = true;
+    if (!isBufferAllocator(entry)) {
+        if (resourceCall) { return false; }
+        target = bufferAppendLabel();
+        if (!isBufferByteAppender(entry)) {
+            if (!isBufferByteReader(entry)) {
+                const body = forwardedArenaCall(entry);
+                if (body < 0 || !isBufferByteReader(body)) { return false; }
+                forwarded = true;
+            }
+            target = bufferReadLabel();
         }
-        target = bufferReadLabel();
     }
     const fallback = label();
     const done = label();
@@ -1434,13 +1439,19 @@ function inlineBufferByteCall(entry, live: u64) {
         emitBytes(0x248c8d48, 4); emitBytes(4294967295 + 1 - 536, 4); // lea rcx, [rsp - 536]
         contextOperand(0x3b, 1, stackFloor(), true);
         branch(0x82, fallback);
-    } else { checkCallStack(); }
-    loadRegister(6, 1);
-    loadRegister(7, 2);
-    if (target === bufferReadLabel()) { movImmediate(9, 264); }
+    } else if (!resourceCall) { checkCallStack(); }
+    // A resource apply has already reserved more stack than the leaf needs.
+    const reuses = target === bufferReuseLabel();
+    if (reuses) { loadRegister(7, 1); }
+    else {
+        loadRegister(6, 1);
+        loadRegister(7, 2);
+        if (target === bufferReadLabel()) { movImmediate(9, 264); }
+    }
     call(target);
     emitBytes(0xc08548, 3); // test rax, rax
-    branch(0x88, fallback);
+    if (reuses) { branch(0x8e, fallback); } // a reused token must be positive
+    else { branch(0x88, fallback); }
     storeRegister(0);
     jump(done);
     bind(fallback);
@@ -1530,7 +1541,7 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
         if (c !== 0) { loadRegister(0, c - 1); saveContext(0, passedTransaction()); }
         let live = 0u64;
         if (op === 19 && memory[42]) { live = coreCallLiveSlots(index); }
-        if (op === 19 && !b && !c && inlineBufferByteCall(a, live)) { return; }
+        if (op === 19 && !c && inlineCheckedBufferCall(a, live, b)) { return; }
         if (op === 19 && !b && !c && inlineOwnedCall(a, live, windows)) { return; }
         if (op === 19 && !b && !c && memory[207] && inlineGuardedDispatch(a, live, windows)) { return; }
         if (!b && !c && inlineSmallCall(a, live, windows)) { return; }
@@ -3048,6 +3059,9 @@ function ownedRequestRuntime(invalid) {
     branch(0x87, substring);
     jump(invalid);
     bind(reuse);
+    emitBytes(0x01fe8348, 4); // cmp rsi, 1 (the allocation request has no token)
+    branch(0x85, invalid);
+    bind(bufferReuseLabel());
     reusePrivateBufferHead(invalid);
 
     bind(bufferReadLabel());
@@ -3427,8 +3441,6 @@ function appendPrivateBufferByte(invalid) {
 // Reusing the first suitable free slot preserves the allocator's order.
 // A missing or undersized head leaves the search and growth to the SDK.
 function reusePrivateBufferHead(invalid) {
-    emitBytes(0x01fe8348, 4); // cmp rsi, 1 (the allocation request has no token)
-    branch(0x85, invalid);
     emitBytes(0xfa89, 2); // mov edx, edi
     emitBytes(0xfa3948, 3); // cmp rdx, rdi (nonnegative 32-bit capacity)
     branch(0x85, invalid);
