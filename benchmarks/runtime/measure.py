@@ -1,0 +1,269 @@
+"""Build and measure paired native AILang and Rust release workloads."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import shutil
+from statistics import median
+import subprocess
+from tempfile import mkdtemp
+from time import perf_counter_ns
+from typing import NamedTuple
+
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+MAX_ITERATIONS = 200_000_000
+NANOSECONDS_PER_MS = 1_000_000
+
+
+class Case(NamedTuple):
+    kernel: str
+    size: int
+    initial_iterations: int
+    operations_per_iteration: int = 1
+
+
+CASES = {
+    "loop-reduction": Case("loop-reduction", 1, 100_000),
+    "branch-predictable": Case("branch", 65536, 100_000),
+    "branch-mixed": Case("branch", 32768, 100_000),
+    "i64-div-rem": Case("i64-div-rem", 997, 100_000),
+    "call-leaf": Case("call-leaf", 1, 50_000),
+    "call-nested": Case("call-nested", 1, 50_000),
+    "call-recursive": Case("call-recursive", 1, 25_000),
+    "bytes-scan-short": Case("bytes-scan", 64, 500, 64),
+    "bytes-scan-large": Case("bytes-scan", 4096, 20, 4096),
+}
+
+
+def command_output(command, *, text=True, timeout=120):
+    command = [os.fspath(arg) for arg in command]
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=text, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(f"{command!r} exited with {result.returncode}\n{result.stderr}")
+    return result
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def executable(name):
+    path = shutil.which(name)
+    if path is None:
+        raise ValueError(f"Executable missing: {name}")
+    return Path(path).absolute()
+
+
+def timed(command, output, name, *, timeout):
+    command = [os.fspath(arg) for arg in command]
+    rss = output / f".{name}.rss"
+    start = perf_counter_ns()
+    result = command_output(["/usr/bin/time", "-f", "%M", "-o", rss, "--", *command],
+                            timeout=timeout)
+    wall_ns = perf_counter_ns() - start
+    return result, {
+        "command": command,
+        "process_wall_ns": wall_ns,
+        "peak_rss_kib": int(rss.read_text().strip()),
+    }
+
+
+def build(output, ailangc, rustc):
+    ailang_source = HERE / "main.ail"
+    dependency_command = [ailangc, "--dependencies", ailang_source]
+    paths = command_output(dependency_command, text=False).stdout.split(b"\0")
+    ailang_inputs = sorted({Path(os.fsdecode(path)) for path in paths if path} | {ailang_source})
+    rust_source = HERE / "reference.rs"
+    rust_options = ["--edition=2021", "-C", "opt-level=3", "-C", "target-cpu=x86-64"]
+    commands = {
+        "ailang": ([ailangc, "--release", ailang_source, "-o", output / "ailang"], ailang_inputs),
+        "rust": ([rustc, *rust_options, rust_source, "-o", output / "rust"], [rust_source]),
+    }
+    records = {}
+    for name, (command, inputs) in commands.items():
+        result, record = timed(command, output, f"build-{name}", timeout=120)
+        image = output / name
+        records[name] = {
+            **record,
+            "diagnostics": result.stderr,
+            "compiler_sha256": sha256(Path(command[0])),
+            "binary_sha256": sha256(image),
+            "binary_bytes": image.stat().st_size,
+            "inputs_sha256": {str(path): sha256(path) for path in inputs},
+        }
+    records["rust"]["toolchain"] = command_output([rustc, "--version", "--verbose"]).stdout
+    rust_sysroot = Path(command_output([rustc, "--print", "sysroot"]).stdout.strip())
+    rust_binary = rust_sysroot / "bin/rustc"
+    if rust_binary.is_file():
+        records["rust"]["toolchain_binary_sha256"] = sha256(rust_binary)
+    return records
+
+
+def run_case(output, engine, case, iterations, seed):
+    command = [output / engine, case.kernel, str(iterations), str(case.size), str(seed)]
+    result, record = timed(command, output, engine, timeout=60)
+    try:
+        lines = result.stdout.splitlines()
+        fields = dict(line.split("=", 1) for line in lines)
+        if len(lines) != 4 or set(fields) != {"elapsed_ns", "input_digest", "digest", "warmup_digest"}:
+            raise ValueError(fields)
+        values = {key: int(value) for key, value in fields.items()}
+        if values["elapsed_ns"] < 0:
+            raise ValueError(values)
+    except ValueError as error:
+        raise RuntimeError(f"Unexpected {engine} output for {case}: {result.stdout!r}") from error
+    return {**record, **values}
+
+
+def verify_pair(case, pair, expected=None):
+    def outputs(values):
+        return values["digest"], values["warmup_digest"], values["input_digest"]
+
+    oracle = outputs(pair["rust"])
+    candidate = outputs(pair["ailang"])
+    if candidate != oracle or (expected is not None and oracle != expected):
+        raise RuntimeError(f"{case}: output mismatch, expected {expected}, Rust {oracle}, AILang {candidate}")
+    return oracle
+
+
+def run_pair(output, case, iterations, seed, order):
+    return {engine: run_case(output, engine, case, iterations, seed) for engine in order}
+
+
+def calibrate(output, case, seed, minimum, maximum):
+    iterations = case.initial_iterations
+    attempts = []
+    for round_number in range(8):
+        order = ("rust", "ailang") if round_number % 2 else ("ailang", "rust")
+        pair = run_pair(output, case, iterations, seed, order)
+        verify_pair(case, pair)
+        attempts.append({"iterations": iterations, "samples": pair})
+        low, high = sorted(sample["elapsed_ns"] for sample in pair.values())
+        if low >= minimum and high <= maximum:
+            break
+        wanted = math.ceil(iterations * minimum * 1.2 / max(low, NANOSECONDS_PER_MS))
+        allowed = int(iterations * maximum * 0.8 / max(high, NANOSECONDS_PER_MS))
+        following = max(1, min(wanted, allowed, MAX_ITERATIONS))
+        if following == iterations or (high <= maximum and following < iterations):
+            break
+        if round_number < 7:
+            iterations = following
+    return iterations, attempts
+
+
+def measure(output, name, case, args):
+    minimum = args.min_ms * NANOSECONDS_PER_MS
+    maximum = args.max_ms * NANOSECONDS_PER_MS
+    if args.iterations is None:
+        iterations, calibration = calibrate(output, case, args.seed, minimum, maximum)
+    else:
+        iterations, calibration = args.iterations, []
+    inputs = {"kernel": case.kernel, "iterations": iterations, "size": case.size, "seed": args.seed}
+    input_sha256 = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    operations = iterations * case.operations_per_iteration
+    expected = None
+    samples = []
+    for round_number in range(args.repeats):
+        order = ("ailang", "rust") if round_number % 2 == 0 else ("rust", "ailang")
+        pair = run_pair(output, case, iterations, args.seed, order)
+        expected = verify_pair(name, pair, expected)
+        samples.append({"order": order, "samples": pair})
+
+    elapsed = {engine: [item["samples"][engine]["elapsed_ns"] for item in samples]
+               for engine in ("ailang", "rust")}
+    positive = all(value > 0 for values in elapsed.values() for value in values)
+    ratios = [left / right for left, right in zip(elapsed["ailang"], elapsed["rust"])] if positive else []
+    ratio = median(ratios) if ratios else None
+    enough_time = all(min(values) >= minimum for values in elapsed.values())
+    if enough_time:
+        status = "WITHIN" if ratio <= 1 else "OVER"
+    else:
+        status = "INCONCLUSIVE"
+    return {
+        "input": inputs,
+        "input_sha256": input_sha256,
+        "operations": operations,
+        "expected_digest": expected[0],
+        "expected_warmup_digest": expected[1],
+        "expected_input_digest": expected[2],
+        "status": status,
+        "median_paired_ratio": ratio,
+        "paired_ratios": ratios,
+        "ns_per_operation": {
+            engine: {"median": median(values) / operations, "min": min(values) / operations,
+                     "max": max(values) / operations}
+            for engine, values in elapsed.items()
+        },
+        "calibration": calibration,
+        "samples": samples,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", action="append", choices=CASES)
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=23591)
+    parser.add_argument("--cpu", type=int)
+    parser.add_argument("--min-ms", type=int, default=20)
+    parser.add_argument("--max-ms", type=int, default=1500)
+    parser.add_argument("--iterations", type=int)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--ailangc", default=os.environ.get("AILANGC", str(ROOT / "target/native/ailangc")))
+    parser.add_argument("--rustc", default=os.environ.get("RUSTC", "rustc"))
+    args = parser.parse_args()
+    if args.list:
+        print(*CASES, sep="\n")
+        return
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        parser.error("runtime parity is measured on Linux x86-64")
+    if (args.repeats < 1 or not 0 <= args.seed <= 65535 or not 1 <= args.min_ms < args.max_ms
+            or (args.iterations is not None and not 1 <= args.iterations <= MAX_ITERATIONS)):
+        parser.error("invalid sample count, seed, iteration count or timing limits")
+
+    allowed_cpus = os.sched_getaffinity(0)
+    cpu = min(allowed_cpus) if args.cpu is None else args.cpu
+    if cpu not in allowed_cpus:
+        parser.error(f"CPU {cpu} is outside process affinity")
+    os.sched_setaffinity(0, {cpu})
+    if args.output is None:
+        directory = ROOT / "target/runtime-perf"
+        directory.mkdir(parents=True, exist_ok=True)
+        output = Path(mkdtemp(prefix="run-", dir=directory))
+    else:
+        output = args.output.absolute()
+        output.mkdir(parents=True)
+    report = output / "report.json"
+    print(f"Report {report}", flush=True)
+    cpu_model = next(line.partition(":")[2].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                     if line.startswith("model name"))
+    result = {
+        "platform": platform.platform(),
+        "cpu": cpu,
+        "cpu_model": cpu_model,
+        "working_directory": str(ROOT),
+        "revision": command_output(["git", "rev-parse", "HEAD"]).stdout.strip(),
+        "tree_status": command_output(["git", "status", "--porcelain"]).stdout.splitlines(),
+        "minimum_elapsed_ns": args.min_ms * NANOSECONDS_PER_MS,
+        "calibration_cap_ns": args.max_ms * NANOSECONDS_PER_MS,
+        "builds": build(output, executable(args.ailangc), executable(args.rustc)),
+        "cases": {},
+    }
+    for name in dict.fromkeys(args.case or CASES):
+        row = measure(output, name, CASES[name], args)
+        result["cases"][name] = row
+        report.write_text(json.dumps(result, indent=2) + "\n")
+        ratio = row["median_paired_ratio"]
+        formatted = f"{ratio:.3f}×" if ratio is not None else "unavailable"
+        print(f"{name:22} {formatted:>12} {row['status']}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
