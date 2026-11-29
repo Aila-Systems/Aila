@@ -32,6 +32,32 @@ python3 benchmarks/runtime/measure.py --case call-leaf --case call-nested --cpu 
 
 [Первый замер и профили](BASELINE.md)
 
+## Проверка прикладных нагрузок
+
+Драйвер сопоставляет две release-сборки существующих примеров. Packet replay читает 16 384 события и проверяет, что запоздалый пакет на втором событии даёт P1 у исходного правила, P2 у кандидата и нарушение `position_stays_fresh`. DataFrame читает 8192 строки CSV, пишет JSONL и проверяет SHA-256 по независимой проекции. Время включает запуск приложения, разбор и вывод. Внешняя подготовка и сверка результата проходят после завершения замера или до его начала.
+
+Укажите два компилятора с их SDK и соберите примеры в раздельные каталоги.
+
+```sh
+before_compiler=/path/to/previous/ailangc
+after_compiler=/path/to/current/ailangc
+workload_output=target/runtime-applications
+for version in before after; do
+    compiler=$before_compiler
+    if [ "$version" = after ]; then compiler=$after_compiler; fi
+    for workload in packet dataframe-scale; do
+        AILANGC="$compiler" native/ailang build --release \
+            --manifest-path "examples/$workload/ailang.toml" \
+            --target-dir "$workload_output/$version/$workload"
+    done
+done
+python3 benchmarks/runtime/measure-applications.py "$workload_output/before" "$workload_output/after" \
+    --before-compiler "$before_compiler" --after-compiler "$after_compiler" \
+    --cpu 0 --repeats 5 --output "$workload_output/first"
+```
+
+Отчёт содержит результаты проверок, аргументы, хеши входов и бинарников, время и отношение текущей сборки к предыдущей. Паритет с Rust проверяет основная матрица.
+
 ## Копирование памяти
 
 `copy-disjoint` переносит блок через контрольную ячейку между непересекающимися диапазонами. `copy-overlap-left` и `copy-overlap-right` сдвигают перекрывающийся блок на одну ячейку. AILang вызывает `std/memory.copyCells`, Rust — `copy_within` над `[i64]`. Единица работы — один перенос 64 или 4096 ячеек. Перед замером содержимое восстанавливается после прогрева. В обеих программах начало рабочего диапазона имеет одинаковое смещение внутри страницы 4096 байтов.
