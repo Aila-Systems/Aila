@@ -9,7 +9,7 @@ import { forwardedArenaCall, inlineSlot, ownedRelayInput, planInlineCall, planLo
 import { isBytesEqualityHelper } from "./core-byte-reader.ail";
 import { boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum,
     loopHasInlineCalls, loopInlineSaved, loopRegisterSlot, loopWritesRegister, planLoopRegisters,
-    rawLoopBase, rawLoopBaseSlot, rawLoopSum, sequenceLoopReader, utf8LoopTotal } from "./core-loop.ail";
+    rawLoopBase, rawLoopBaseSlot, rawLoopSum, rawLoopUpdateDelta, sequenceLoopReader, utf8LoopTotal } from "./core-loop.ail";
 import { debugEnabled, rememberDebugCall, resetDebugCalls, writeDebugMap } from "./debug-map.ail";
 import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
 import { emitPeHeaders, finishPeCode, peAddressSlot, peArgvImport, peCodeRva, peFfiImport, peSectionRound } from "./pe.ail";
@@ -1030,12 +1030,16 @@ function loadSumLane(offset, packed, high) {
     if (packed) { emitBytes(0x6f0f41f3, 4); } // movdqu xmm1, [r10 + offset]
     else if (high) { emitBytes(0x160f41, 3); } // movhps xmm1, qword ptr [r10 + offset]
     else { emitBytes(0x7e0f41f3, 4); } // movq xmm1, qword ptr [r10 + offset]
+    sumLaneAddress(offset);
+}
+
+function sumLaneAddress(offset) {
     if (!offset) { emitByte(0x0a); }
     else if (offset < 128) { emitByte(0x4a); emitByte(offset); }
     else { emitByte(0x8a); emitBytes(offset, 4); }
 }
 
-function emitCellSum(total, cellSize) {
+function emitCellSum(total, cellSize, delta) {
     const vector = label();
     const reduce = label();
     const tail = label();
@@ -1044,15 +1048,26 @@ function emitCellSum(total, cellSize) {
     emitBytes(0xce2948, 3); // sub rsi, rcx (remaining cells)
     emitBytes(0xc0570f, 3); // xorps xmm0, xmm0
     emitBytes(0xd2570f, 3); // xorps xmm2, xmm2
+    if (delta) {
+        loadRegister(9, delta);
+        emitBytes(0x6e0f4966, 4); emitByte(0xd9); // movq xmm3, r9
+        emitBytes(0xdb6c0f66, 4); // punpcklqdq xmm3, xmm3
+    }
     emitBytes(0x10fe8348, 4); // cmp rsi, 16
     branch(0x82, reduce);
     bind(vector);
     let pair = 0;
     while (pair < 8) {
-        loadSumLane(pair * cellSize * 2, cellSize === 8, false);
+        const offset = pair * cellSize * 2;
+        loadSumLane(offset, cellSize === 8, false);
         if (cellSize === 16) { loadSumLane(pair * 32 + 16, false, true); }
         if (pair % 2) { emitBytes(0xd1d40f66, 4); } // paddq xmm2, xmm1
         else { emitBytes(0xc1d40f66, 4); } // paddq xmm0, xmm1
+        if (delta) {
+            emitBytes(0xcbd40f66, 4); // paddq xmm1, xmm3
+            emitBytes(0x7f0f41f3, 4); // movdqu [r10 + offset], xmm1
+            sumLaneAddress(offset);
+        }
         pair = pair + 1;
     }
     emitBytes(0xc28149, 3); emitBytes(16 * cellSize, 4); // add r10, 16 cells
@@ -1068,7 +1083,12 @@ function emitCellSum(total, cellSize) {
     emitBytes(0xf68548, 3); // test rsi, rsi
     branch(0x84, done);
     bind(tail);
-    emitBytes(0x020349, 3); // add rax, [r10]
+    if (delta) {
+        emitBytes(0x0a8b49, 3); // mov rcx, [r10]
+        emitBytes(0xc80148, 3); // add rax, rcx
+        emitBytes(0xc9014c, 3); // add rcx, r9
+        emitBytes(0x0a8949, 3); // mov [r10], rcx
+    } else { emitBytes(0x020349, 3); } // add rax, [r10]
     emitBytes(0xc28349, 3); emitByte(cellSize); // add r10, cell size
     emitBytes(0xceff48, 3); // dec rsi
     branch(0x85, tail);
@@ -6609,7 +6629,7 @@ function emitRegisterLoop(start, exit, windows) {
     if (rawTotal) {
         const fallback = label();
         guardRawSum(fallback);
-        emitCellSum(rawTotal, 8);
+        emitCellSum(rawTotal, 8, rawLoopUpdateDelta());
         emitLoopFallback(start, exit, windows, fallback);
         return;
     }
@@ -6625,7 +6645,7 @@ function emitRegisterLoop(start, exit, windows) {
             else { guardByteLoop(fallback); }
             const total = byteLoopSum();
             if (total) {
-                emitCellSum(total, 16);
+                emitCellSum(total, 16, 0);
                 memory[211] = 0;
                 emitLoopFallback(start, exit, windows, fallback);
                 return;
@@ -6806,6 +6826,18 @@ function copyCellsRuntime() {
     emitByte(0xc3);
 }
 
+function allowsRawUpdateVectorization() {
+    if (ffiMode()) { return false; }
+    // Native tasks share raw memory. Keep their individual loads and stores.
+    let at = 0;
+    const end = coreRecord(memory[3]);
+    while (at < end) {
+        if (coreCell(at) === 28) { return false; }
+        at = at + 4;
+    }
+    return true;
+}
+
 function emitMachineCode(windows) {
     memory[0] = 0;
     memory[1] = memory[3] + runtimeLabelCount();
@@ -6826,11 +6858,12 @@ function emitMachineCode(windows) {
         emitSnapshotCopy(snapshot16Label(), 16);
         emitSnapshotCopy(snapshot24Label(), 24);
         emitSnapshotCopy(snapshot32Label(), 32);
+        const allowRawUpdates = memory[207] && allowsRawUpdateVectorization();
         let start = 0;
         while (start < memory[3]) {
             if (coreBlockReachable(start)) {
                 let loopEnd = 0;
-                if (memory[207]) { loopEnd = planLoopRegisters(start); }
+                if (memory[207]) { loopEnd = planLoopRegisters(start, allowRawUpdates); }
                 if (loopEnd) {
                     emitRegisterLoop(start, loopEnd, windows);
                     start = loopEnd;
