@@ -62,6 +62,8 @@ for kernel in ("utf8-validate-valid", "utf8-validate-invalid", "utf8-walk", "utf
 for kernel in ("call-method", "call-virtual-single", "call-interface-single", "call-interface-mixed",
                "call-owned-ok", "call-owned-error", "call-owned-result-ok", "call-owned-result-error"):
     CASES[kernel] = Case(kernel, 1, 50_000, group="methods")
+for scale, size in (("short", 1), ("large", 4096)):
+    CASES[f"buffer-reuse-{scale}"] = Case("buffer-reuse", size, 50_000, group="buffers")
 
 OWNED_RESULT_REFERENCES = {
     "call-owned-result-ok": "call-owned-ok",
@@ -118,6 +120,9 @@ def build(output, ailangc, rustc, group):
     elif group == "methods":
         ailang_source = HERE / "methods.ail"
         rust_inputs = [HERE / "methods.rs"]
+    elif group == "buffers":
+        ailang_source = HERE / "buffers.ail"
+        rust_inputs = [HERE / "buffers.rs"]
     else:
         ailang_source = HERE / "main.ail"
         rust_inputs = [HERE / "reference.rs", HERE / "byte_kernels.rs", HERE / "memory.rs"]
@@ -260,6 +265,8 @@ def expected_pair(case, iterations, seed):
         return utf8_oracle(case, iterations, seed)
     if case.group == "methods":
         return methods_oracle(case.kernel, iterations, seed)
+    if case.group == "buffers":
+        return seed + iterations, seed + (iterations // 20 + 1), seed
     return None
 
 
