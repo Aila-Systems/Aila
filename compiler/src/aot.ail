@@ -1251,6 +1251,7 @@ function entry(allocationError, ffiInitializationError) {
         emitBytes(0xc78949, 3); // mov r15, rax (stdout cursor)
         emitBytes(0xc08949, 3); // mov r8, rax (stdout limit)
     }
+    detectByteCompareAvx2();
     jump(instructionLabel(0));
 }
 
@@ -2004,13 +2005,74 @@ function copyPrivateBytePairs(entry, invalid) {
     emitByte(0xc3);
 }
 
+function byteCompareAvx2Address() { return dataBase() + 1808; }
+
+// The main thread publishes the feature once before any workers can start.
+function detectByteCompareAvx2() {
+    const done = label();
+    emitByte(0x53); // push rbx (Core memory base)
+    emitBytes(0xc031, 2); // xor eax, eax
+    emitBytes(0xa20f, 2); // cpuid
+    emitBytes(0x07f883, 3); // cmp eax, 7
+    branch(0x82, done);
+    movImmediate(0, 1);
+    emitBytes(0xa20f, 2); // cpuid
+    emitBytes(0xe181, 2); emitBytes(0x18000000, 4); // and ecx, AVX | OSXSAVE
+    emitBytes(0xf981, 2); emitBytes(0x18000000, 4); // cmp ecx, AVX | OSXSAVE
+    branch(0x85, done);
+    emitBytes(0xc931, 2); // xor ecx, ecx
+    emitBytes(0xd0010f, 3); // xgetbv (XCR0)
+    emitBytes(0x06e083, 3); // and eax, XMM | YMM state
+    emitBytes(0x06f883, 3); // cmp eax, XMM | YMM state
+    branch(0x85, done);
+    movImmediate(0, 7);
+    emitBytes(0xc931, 2); // xor ecx, ecx (subleaf 0)
+    emitBytes(0xa20f, 2); // cpuid
+    emitBytes(0xc3f7, 2); emitBytes(0x20, 4); // test ebx, AVX2
+    emitBytes(0x2504950f, 4); emitBytes(byteCompareAvx2Address(), 4); // setne byte [feature]
+    bind(done);
+    emitByte(0x5b); // pop rbx
+}
+
+// Each vector compares two full tag/value pairs. Compare every lane, including the tags.
+function compareAvx2BytePairs(fallback, mismatch) {
+    const loop = label();
+    emitBytes(0x08fa8348, 4); // cmp rdx, 8
+    branch(0x82, fallback);
+    emitBytes(0x253c80, 3); emitBytes(byteCompareAvx2Address(), 4); emitByte(0); // cmp byte [feature], 0
+    branch(0x84, fallback);
+    bind(loop);
+    let vector = 0;
+    while (vector < 4) {
+        const offset = vector * 32;
+        emitBytes(0x6ffec5, 3); emitByte(0x46 + vector * 8); emitByte(offset); // vmovdqu ymm, [rsi + offset]
+        emitByte(0xc5); emitByte(0xfd - vector * 8); emitByte(0xef);
+        emitByte(0x47 + vector * 8); emitByte(offset); // vpxor ymm, ymm, [rdi + offset]
+        vector = vector + 1;
+    }
+    emitBytes(0xc1ebfdc5, 4); // vpor ymm0, ymm0, ymm1
+    emitBytes(0xd3ebedc5, 4); // vpor ymm2, ymm2, ymm3
+    emitBytes(0xc2ebfdc5, 4); // vpor ymm0, ymm0, ymm2
+    emitBytes(0x177de2c4, 4); emitByte(0xc0); // vptest ymm0, ymm0
+    branch(0x85, mismatch);
+    emitBytes(0x80ee8348, 4); // sub rsi, -128
+    emitBytes(0x80ef8348, 4); // sub rdi, -128
+    emitBytes(0x08ea8348, 4); // sub rdx, 8
+    emitBytes(0x08fa8348, 4); // cmp rdx, 8
+    branch(0x83, loop);
+    emitBytes(0x77f8c5, 3); // vzeroupper
+}
+
 // Typed Bytes records contain zero scalar tags followed by byte values.
 // Validate both spans against the allocated part of the task's arena.
 function comparePrivateBytePairs(entry, invalid) {
     const equal = label();
     const different = label();
+    const avx2Mismatch = label();
+    const sse2 = label();
     const vectors = label();
     const tail = label();
+    const tailLoop = label();
     bind(entry);
     loadRegister(6, 1);
     loadRegister(7, 2);
@@ -2055,6 +2117,8 @@ function comparePrivateBytePairs(entry, invalid) {
     emitBytes(0xf1748d48, 4); emitByte(8); // lea rsi, [rcx + rsi*8 + 8]
     emitBytes(0xf97c8d48, 4); emitByte(8); // lea rdi, [rcx + rdi*8 + 8]
     emitBytes(0xc28948, 3); // mov rdx, rax (remaining pairs)
+    compareAvx2BytePairs(sse2, avx2Mismatch);
+    bind(sse2);
     emitBytes(0x04fa8348, 4); // cmp rdx, 4
     branch(0x82, tail);
     bind(vectors);
@@ -2079,13 +2143,22 @@ function comparePrivateBytePairs(entry, invalid) {
     bind(tail);
     emitBytes(0xd28548, 3); // test rdx, rdx
     branch(0x84, equal);
-    emitBytes(0x120c8d48, 4); // lea rcx, [rdx + rdx]
-    emitBytes(0xa748f3, 3); // repe cmpsq
-    comparisonResult(true);
-    emitByte(0xc3);
+    bind(tailLoop);
+    emitBytes(0x066f0ff3, 4); // movdqu xmm0, [rsi]
+    emitBytes(0x0f6f0ff3, 4); // movdqu xmm1, [rdi]
+    emitBytes(0xc1740f66, 4); // pcmpeqb xmm0, xmm1
+    emitBytes(0xc0d70f66, 4); // pmovmskb eax, xmm0
+    emitBytes(0xfff88366, 4); // cmp ax, -1
+    branch(0x85, different);
+    emitBytes(0x10c68348, 4); // add rsi, 16
+    emitBytes(0x10c78348, 4); // add rdi, 16
+    emitBytes(0xcaff48, 3); // dec rdx
+    branch(0x85, tailLoop);
     bind(equal);
     movImmediate(0, 1);
     emitByte(0xc3);
+    bind(avx2Mismatch);
+    emitBytes(0x77f8c5, 3); // vzeroupper
     bind(different);
     emitBytes(0xc031, 2); // xor eax, eax
     emitByte(0xc3);
@@ -4659,6 +4732,7 @@ function winInitialize(allocationError) {
     emitBytes(0xc08548, 3);
     branch(0x84, allocationError);
     saveContext(0, winBuffer());
+    detectByteCompareAvx2();
     jump(instructionLabel(0));
 }
 
