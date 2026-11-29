@@ -6,6 +6,7 @@ import { buildCoreFlow, cacheCoreLeaves, coreBlockEnd, coreBlockReachable, coreL
 import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiveSlots, coreFlagsOnly,
     discardDeadCoreValues, markFlagBranches } from "./core-liveness.ail";
 import { forwardedArenaCall, inlineSlot, ownedRelayInput, planInlineCall, planLoopInlineCall } from "./core-inline.ail";
+import { isBytesEqualityHelper } from "./core-byte-reader.ail";
 import { boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum,
     loopHasInlineCalls, loopInlineSaved, loopRegisterSlot, loopWritesRegister, planLoopRegisters,
     rawLoopBase, rawLoopBaseSlot, rawLoopSum, sequenceLoopReader, utf8LoopTotal } from "./core-loop.ail";
@@ -97,7 +98,9 @@ function bufferCleanupLabel() { return 34; }
 function attachBufferLabel() { return 35; }
 function sequenceCellLabel() { return 36; }
 function utf8SumLabel() { return 37; }
-function runtimeLabelCount() { return 38; }
+function packBytesLabel() { return 38; }
+function compareBytesLabel() { return 39; }
+function runtimeLabelCount() { return 40; }
 function instructionLabel(index) { return runtimeLabelCount() + index; }
 
 function byteScale(index) {
@@ -1190,13 +1193,11 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
     } else if (op === 33) {
         if (c === 57) { readValueCell(a, 1, false); }
         else if (c === 58) { storeValueCell(a); }
+        else if (c === 106) { call(compareBytesLabel()); storeRegister(a); }
         else if (c === 107) { call(findByteLabel()); storeRegister(a); }
         else { loadRegister(0, b); call(recordIoLabel()); storeRegister(a); }
     } else if (op === 34) {
-        loadRegister(0, a); loadRegister(1, b);
-        saveContext(0, 8); saveContext(1, 16);
-        coreCall(instructionLabel(c), true, 0u64);
-        loadRegister(0, 0); storeRegister(a);
+        emitHeapEquality(a, b, c, index);
     } else if (op === 35) { return; } // a type-dependent instruction eliminated by the frontend
     else if (op >= 36 && op <= 38) {
         let live = 0u64;
@@ -1212,6 +1213,28 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
     else if (unsignedCoreOperation(op)) { unsignedInstruction(op, a, b, c); }
     else if (signedCoreOperation(op)) { signedInstruction(op, a, b, c); }
     else { memoryOperation(op, a, b); }
+}
+
+function emitHeapEquality(left, right, helper, index) {
+    loadRegister(0, left); loadRegister(1, right);
+    saveContext(0, 8); saveContext(1, 16);
+    let live = 0u64;
+    if (memory[42]) { live = coreCallLiveSlots(index); }
+    if (memory[207] && isBytesEqualityHelper(helper)) {
+        const ready = label();
+        checkCallStack();
+        call(compareBytesLabel());
+        emitBytes(0xc08548, 3); // test rax, rax
+        branch(0x89, ready);
+        coreCall(instructionLabel(helper), true, live);
+        loadRegister(0, 0);
+        bind(ready);
+        storeRegister(0);
+    } else {
+        coreCall(instructionLabel(helper), true, live);
+        loadRegister(0, 0);
+    }
+    storeRegister(left);
 }
 
 function guardResourceStack(rejected) {
@@ -2088,6 +2111,68 @@ function copyPrivateBytePairs(entry, invalid) {
     emitByte(0xc3);
 }
 
+// Materialize a zero-padded packed copy outside the source record. The SDK
+// publishes its address only after every tag and byte has been checked.
+function packPrivateBytes(invalid) {
+    const done = label();
+    const loop = label();
+    bind(packBytesLabel());
+    emitBytes(0xff8548, 3); // test rdi, rdi (zero destination probes support)
+    branch(0x84, done);
+    loadContext(11, valueArenaOffset() + 8);
+    emitBytes(0x03ebc149, 4); // shr r11, 3 (mapped cells)
+    emitBytes(0x13fb8349, 4); // cmp r11, 19 (arena header)
+    branch(0x82, invalid);
+    loadContext(1, valueArenaOffset());
+    emitBytes(0x118b4c, 3); // mov r10, [rcx] (allocated end)
+    emitBytes(0xda394d, 3); // cmp r10, r11
+    branch(0x87, invalid);
+    emitBytes(0x13fe8348, 4); // cmp rsi, 19
+    branch(0x82, invalid);
+    emitBytes(0xd6394c, 3); // cmp rsi, r10
+    branch(0x83, invalid);
+    emitBytes(0xf1148b48, 4); // mov rdx, [rcx + rsi*8]
+    emitBytes(0x40fa8348, 4); // cmp rdx, 64
+    branch(0x82, invalid);
+    emitBytes(0xd3894d, 3); // mov r11, r10
+    emitBytes(0xf32949, 3); // sub r11, rsi
+    emitBytes(0xcbff49, 3); // dec r11 (skip the header)
+    emitBytes(0xebd149, 3); // shr r11, 1 (complete pairs)
+    emitBytes(0xda394c, 3); // cmp rdx, r11
+    branch(0x87, invalid);
+    emitBytes(0x56448d48, 4); emitByte(1); // lea rax, [rsi + rdx*2 + 1]
+    emitBytes(0xc73948, 3); // cmp rdi, rax (avoid overlapping the source)
+    branch(0x82, invalid);
+    emitBytes(0x0f5a8d4c, 4); // lea r11, [rdx + 15]
+    emitBytes(0x04ebc149, 4); // shr r11, 4
+    emitBytes(0xdb014d, 3); // add r11, r11 (two cells per padded block)
+    emitBytes(0xfa2949, 3); // sub r10, rdi (destination capacity)
+    branch(0x82, invalid);
+    emitBytes(0xd3394d, 3); // cmp r11, r10
+    branch(0x87, invalid);
+    emitBytes(0xf1748d48, 4); emitByte(8); // lea rsi, [rcx + rsi*8 + 8]
+    emitBytes(0xf93c8d48, 4); // lea rdi, [rcx + rdi*8]
+    emitBytes(0xdf1c8d4e, 4); // lea r11, [rdi + r11*8] (padded end)
+    bind(loop);
+    emitBytes(0x003e8348, 4); // cmp qword [rsi], 0 (scalar tag)
+    branch(0x85, invalid);
+    emitBytes(0x08468b48, 4); // mov rax, [rsi + 8]
+    emitBytes(0x3d48, 2); emitBytes(255, 4); // cmp rax, 255
+    branch(0x87, invalid);
+    emitBytes(0x0788, 2); // mov [rdi], al
+    emitBytes(0xc7ff48, 3); // inc rdi
+    emitBytes(0x10c68348, 4); // add rsi, 16
+    emitBytes(0xcaff48, 3); // dec rdx
+    branch(0x85, loop);
+    emitBytes(0xd9894c, 3); // mov rcx, r11
+    emitBytes(0xf92948, 3); // sub rcx, rdi
+    emitBytes(0xc031, 2); // xor eax, eax
+    emitBytes(0xaaf3, 2); // rep stosb (zero padding)
+    bind(done);
+    emitBytes(0xc031, 2); // xor eax, eax
+    emitByte(0xc3);
+}
+
 function byteCompareAvx2Address() { return dataBase() + 1808; }
 
 // The main thread publishes the feature once before any workers can start.
@@ -2146,9 +2231,8 @@ function compareAvx2BytePairs(fallback, mismatch) {
     emitBytes(0x77f8c5, 3); // vzeroupper
 }
 
-// Typed Bytes records contain zero scalar tags followed by byte values.
-// Validate both spans against the allocated part of the task's arena.
-function comparePrivateBytePairs(entry, invalid) {
+// Validate the record spans before selecting their packed or cell storage.
+function comparePrivateBytePairs(invalid) {
     const equal = label();
     const different = label();
     const avx2Mismatch = label();
@@ -2156,7 +2240,11 @@ function comparePrivateBytePairs(entry, invalid) {
     const vectors = label();
     const tail = label();
     const tailLoop = label();
-    bind(entry);
+    const leftPacked = label();
+    const ordinary = label();
+    const mixed = label();
+    const compare = label();
+    bind(compareBytesLabel());
     loadRegister(6, 1);
     loadRegister(7, 2);
     emitBytes(0xfe3948, 3); // cmp rsi, rdi
@@ -2197,9 +2285,34 @@ function comparePrivateBytePairs(entry, invalid) {
     emitBytes(0xd03948, 3); // cmp rax, rdx
     branch(0x87, invalid);
 
+    emitBytes(0xf1548b48, 4); emitByte(8); // mov rdx, [rcx + rsi*8 + 8] (first tag)
+    emitBytes(0xf94c8b4c, 4); emitByte(8); // mov r9, [rcx + rdi*8 + 8]
+    emitBytes(0xd28548, 3); // test rdx, rdx
+    branch(0x88, leftPacked);
+    emitBytes(0xc9854d, 3); // test r9, r9
+    branch(0x88, mixed);
+    jump(ordinary);
+    bind(leftPacked);
+    emitBytes(0xc9854d, 3); // test r9, r9
+    branch(0x89, mixed);
+    packedBytePairSpan(invalid);
+    jump(compare);
+    bind(mixed);
+    emitBytes(0xd28548, 3); // test rdx, rdx
+    branch(0x8f, invalid); // a packed tag compares as a scalar tag
+    emitBytes(0xc9854d, 3); // test r9, r9
+    branch(0x8f, invalid);
+    emitBytes(0xf1548b48, 4); emitByte(16); // mov rdx, [rcx + rsi*8 + 16]
+    emitBytes(0xf9543b48, 4); emitByte(16); // cmp rdx, [rcx + rdi*8 + 16]
+    branch(0x85, different);
+    emitBytes(0xc8ff48, 3); // dec rax (already compared the first byte)
+    emitBytes(0x02c68348, 4); // add rsi, 2 (skip the first pair)
+    emitBytes(0x02c78348, 4); // add rdi, 2
+    bind(ordinary);
     emitBytes(0xf1748d48, 4); emitByte(8); // lea rsi, [rcx + rsi*8 + 8]
     emitBytes(0xf97c8d48, 4); emitByte(8); // lea rdi, [rcx + rdi*8 + 8]
     emitBytes(0xc28948, 3); // mov rdx, rax (remaining pairs)
+    bind(compare);
     compareAvx2BytePairs(sse2, avx2Mismatch);
     bind(sse2);
     emitBytes(0x04fa8348, 4); // cmp rdx, 4
@@ -2247,6 +2360,29 @@ function comparePrivateBytePairs(entry, invalid) {
     emitByte(0xc3);
 }
 
+// RDX and R9 carry negative offsets. Packed data is padded to whole blocks
+// so the existing vector loop can compare 16-byte units for either layout.
+function packedBytePairSpan(invalid) {
+    emitBytes(0xdaf748, 3); // neg rdx
+    emitBytes(0xd9f749, 3); // neg r9
+    emitBytes(0x0f588d4c, 4); // lea r11, [rax + 15]
+    emitBytes(0x04ebc149, 4); // shr r11, 4 (blocks)
+    emitBytes(0x1b048d4b, 4); // lea rax, [r11 + r11] (cells)
+    emitBytes(0xc22949, 3); // sub r10, rax (latest valid start)
+    branch(0x82, invalid);
+    emitBytes(0x13fa8348, 4); // cmp rdx, 19
+    branch(0x82, invalid);
+    emitBytes(0x13f98349, 4); // cmp r9, 19
+    branch(0x82, invalid);
+    emitBytes(0xd2394c, 3); // cmp rdx, r10
+    branch(0x87, invalid);
+    emitBytes(0xd1394d, 3); // cmp r9, r10
+    branch(0x87, invalid);
+    emitBytes(0xd1348d48, 4); // lea rsi, [rcx + rdx*8]
+    emitBytes(0xc93c8d4a, 4); // lea rdi, [rcx + r9*8]
+    emitBytes(0xda894c, 3); // mov rdx, r11
+}
+
 // Gather four byte values in source order by loading their low dwords.
 function gatherByteValues(offset) {
     let vector = 0;
@@ -2257,6 +2393,21 @@ function gatherByteValues(offset) {
     emitBytes(0xc1140f, 3); // unpcklps xmm0, xmm1
     emitBytes(0xd3140f, 3); // unpcklps xmm2, xmm3
     emitBytes(0xc2160f, 3); // movlhps xmm0, xmm2
+}
+
+function broadcastByteNeedle() {
+    emitBytes(0x6e0f4166, 4); emitByte(0xe1); // movd xmm4, r9d
+    emitBytes(0xe4700ff2, 4); emitByte(0); // pshuflw xmm4, xmm4, 0
+    emitBytes(0xe4700f66, 4); emitByte(0); // pshufd xmm4, xmm4, 0
+}
+
+function byteMatchMask() {
+    gatherByteValues(0);
+    emitBytes(0xe86f0f66, 4); // movdqa xmm5, xmm0
+    gatherByteValues(64);
+    emitBytes(0xe86b0f66, 4); // packssdw xmm5, xmm0 (eight values in 0..255)
+    emitBytes(0xec750f66, 4); // pcmpeqw xmm5, xmm4
+    emitBytes(0xc5d70f66, 4); // pmovmskb eax, xmm5
 }
 
 // Validate the immutable span before loading vectors or scalar tail bytes.
@@ -2305,16 +2456,9 @@ function findPrivateByte(entry, invalid) {
 
     emitBytes(0xd6394c, 3); // cmp rsi, r10
     branch(0x87, scalar);
-    emitBytes(0x6e0f4166, 4); emitByte(0xe1); // movd xmm4, r9d
-    emitBytes(0xe4700ff2, 4); emitByte(0); // pshuflw xmm4, xmm4, 0
-    emitBytes(0xe4700f66, 4); emitByte(0); // pshufd xmm4, xmm4, 0
+    broadcastByteNeedle();
     bind(vectors);
-    gatherByteValues(0);
-    emitBytes(0xe86f0f66, 4); // movdqa xmm5, xmm0
-    gatherByteValues(64);
-    emitBytes(0xe86b0f66, 4); // packssdw xmm5, xmm0 (eight values in 0..255)
-    emitBytes(0xec750f66, 4); // pcmpeqw xmm5, xmm4
-    emitBytes(0xc5d70f66, 4); // pmovmskb eax, xmm5
+    byteMatchMask();
     emitBytes(0xc085, 2); // test eax, eax
     branch(0x85, vectorMatch);
     emitBytes(0x80ee8348, 4); // sub rsi, -128 (advance eight pairs)
@@ -2492,6 +2636,7 @@ function ownedRequestRuntime(invalid) {
     const reuse = label();
     const utf8Span = label();
     const utf8Scalar = label();
+    const substring = label();
     bind(ownedRequestLabel());
     emitBytes(0xf68548, 3); // test rsi, rsi (negated token)
     branch(0x89, invalid);
@@ -2510,6 +2655,12 @@ function ownedRequestRuntime(invalid) {
     branch(0x84, utf8Span);
     emitBytes(0xf98149, 3); emitBytes(262, 4); // cmp r9, 262 (UTF-8 scalar)
     branch(0x84, utf8Scalar);
+    emitBytes(0xf98149, 3); emitBytes(263, 4); // cmp r9, 263 (pack Bytes)
+    branch(0x84, packBytesLabel());
+    // Buffer tokens encode a positive generation in their high word.
+    emitBytes(0xc88944, 3); // mov eax, r9d
+    emitBytes(0xc13949, 3); // cmp r9, rax
+    branch(0x87, substring);
     jump(invalid);
     bind(reuse);
     reusePrivateBufferHead(invalid);
@@ -2545,6 +2696,102 @@ function ownedRequestRuntime(invalid) {
     utf8SpanRuntime(utf8Span, invalid);
     utf8ScalarRuntime(utf8Scalar, invalid);
     utf8SumRuntime(invalid);
+    findBufferSubstringRuntime(substring, invalid);
+}
+
+// A SIMD filter over the first byte narrows the candidate positions. Verify
+// each candidate against the whole needle, including overlapping matches.
+function findBufferSubstringRuntime(entry, invalid) {
+    const needleError = label();
+    const scan = label();
+    const one = label();
+    const vectorMatch = label();
+    const verify = label();
+    const compare = label();
+    const advance = label();
+    const mismatch = label();
+    const found = label();
+    const missing = label();
+    bind(entry);
+    utf8BufferSpan(true, invalid); // RSI is the requested start of the haystack
+    emitBytes(0xda894c, 3); // mov rdx, r11
+    emitBytes(0xf22948, 3); // sub rdx, rsi
+    emitBytes(0x04eac148, 4); // shr rdx, 4 (available bytes)
+    emitByte(0x56); // push rsi
+    emitByte(0x52); // push rdx
+    emitBytes(0xce894c, 3); // mov rsi, r9 (needle token)
+    emitBytes(0xff31, 2); // xor edi, edi
+    utf8BufferSpan(false, needleError); // rejects an empty needle
+    emitBytes(0xf78948, 3); // mov rdi, rsi (needle payload)
+    emitBytes(0xd18949, 3); // mov r9, rdx (needle length)
+    emitByte(0x5a); // pop rdx
+    emitByte(0x5e); // pop rsi
+    emitBytes(0xca394c, 3); // cmp rdx, r9
+    branch(0x82, missing);
+    emitBytes(0xca294c, 3); // sub rdx, r9
+    emitBytes(0x04e2c148, 4); // shl rdx, 4
+    emitBytes(0x16148d4c, 4); // lea r10, [rsi + rdx] (last candidate)
+    emitBytes(0x905a8d4d, 4); // lea r11, [r10 - 112] (last full filter group)
+    emitBytes(0xf18948, 3); // mov rcx, rsi (return offset origin)
+    emitBytes(0xca894c, 3); // mov rdx, r9 (needle length)
+    emitBytes(0x084f8b4c, 4); // mov r9, [rdi + 8] (first needle byte)
+    broadcastByteNeedle();
+    bind(scan);
+    emitBytes(0xde394c, 3); // cmp rsi, r11
+    branch(0x87, one);
+    byteMatchMask();
+    emitBytes(0xc085, 2); // test eax, eax
+    branch(0x85, vectorMatch);
+    emitBytes(0x80ee8348, 4); // sub rsi, -128 (advance eight candidates)
+    emitBytes(0xd6394c, 3); // cmp rsi, r10
+    branch(0x86, scan);
+    jump(missing);
+    bind(vectorMatch);
+    emitBytes(0xc0bc0f, 3); // bsf eax, eax
+    emitBytes(0xe8d1, 2); // shr eax, 1 (word index)
+    emitBytes(0x04e0c1, 3); // shl eax, 4
+    emitBytes(0xc60148, 3); // add rsi, rax
+    jump(verify);
+    bind(one);
+    emitBytes(0x084e394c, 4); // cmp [rsi + 8], r9
+    branch(0x85, advance);
+    bind(verify);
+    emitByte(0x51); // push rcx (origin)
+    emitBytes(0x5141, 2); // push r9 (first needle byte)
+    emitBytes(0x5341, 2); // push r11 (vector limit)
+    emitBytes(0xd08948, 3); // mov rax, rdx (remaining needle bytes)
+    emitBytes(0xf18949, 3); // mov r9, rsi (candidate)
+    emitBytes(0xfb8949, 3); // mov r11, rdi
+    bind(compare);
+    emitBytes(0x08498b49, 4); // mov rcx, [r9 + 8]
+    emitBytes(0x084b3b49, 4); // cmp rcx, [r11 + 8]
+    branch(0x85, mismatch);
+    emitBytes(0x10c18349, 4); // add r9, 16
+    emitBytes(0x10c38349, 4); // add r11, 16
+    emitBytes(0xc8ff48, 3); // dec rax
+    branch(0x85, compare);
+    emitBytes(0x10c48348, 4); // add rsp, 16 (discard saved r11 and r9)
+    emitByte(0x59); // pop rcx
+    jump(found);
+    bind(mismatch);
+    emitBytes(0x5b41, 2); // pop r11
+    emitBytes(0x5941, 2); // pop r9
+    emitByte(0x59); // pop rcx
+    bind(advance);
+    emitBytes(0x10c68348, 4); // add rsi, 16
+    emitBytes(0xd6394c, 3); // cmp rsi, r10
+    branch(0x86, scan);
+    bind(missing);
+    negativeResult(-1);
+    emitByte(0xc3);
+    bind(found);
+    emitBytes(0xf08948, 3); // mov rax, rsi
+    emitBytes(0xc82948, 3); // sub rax, rcx
+    emitBytes(0x04e8c148, 4); // shr rax, 4 (relative byte offset)
+    emitByte(0xc3);
+    bind(needleError);
+    emitBytes(0x10c48348, 4); // add rsp, 16
+    jump(invalid);
 }
 
 // RSI points to the current tag/value pair, R11 to the exclusive end.
@@ -2962,8 +3209,7 @@ function arenaRuntime(entry, done) {
     const readBytes = label();
     label(); // the entry for pread64 is readBytes + 1
     label(); // the entry for forward byte-pair copies is readBytes + 2
-    label(); // the entry for byte-pair equality is readBytes + 3
-    label(); // dispatch for services outside the private cell access range
+    label(); // readBytes + 3 dispatches services outside the private cell access range
     const readDirectoryBytes = label();
     const openBytes = label();
     const writeBytes = label();
@@ -3018,19 +3264,19 @@ function arenaRuntime(entry, done) {
 
     bind(recordIoLabel());
     emitBytes(0x38f88348, 4); // cmp rax, 56
-    branch(0x82, readBytes + 4);
+    branch(0x82, readBytes + 3);
     emitBytes(0x3af88348, 4); // cmp rax, 58
-    branch(0x87, readBytes + 4);
+    branch(0x87, readBytes + 3);
     movImmediate(7, 15);
     loadRegister(6, 1);
     loadRegister(2, 2);
     jump(select);
 
-    bind(readBytes + 4);
+    bind(readBytes + 3);
     ioDispatch(59, readBytes);
     ioDispatch(104, readBytes + 1);
     ioDispatch(105, readBytes + 2);
-    ioDispatch(106, readBytes + 3);
+    ioDispatch(106, compareBytesLabel());
     ioDispatch(107, findByteLabel());
     ioDispatch(60, openBytes);
     ioDispatch(61, acquire);
@@ -3149,7 +3395,8 @@ function arenaRuntime(entry, done) {
     emitByte(0xc3);
 
     copyPrivateBytePairs(readBytes + 2, invalid);
-    comparePrivateBytePairs(readBytes + 3, invalid);
+    comparePrivateBytePairs(invalid);
+    packPrivateBytes(invalid);
     findPrivateByte(findByteLabel(), invalid);
     ownedRequestRuntime(invalid);
     bufferCleanupRuntime(invalid);
@@ -6018,7 +6265,6 @@ function winValueRuntime() {
     const arena = label();
     const values = label();
     const copyBytePairs = label();
-    const compareBytePairs = label();
     const work = label();
     const offset = label();
     const invalid = label();
@@ -6035,7 +6281,7 @@ function winValueRuntime() {
     ioDispatch(58, values);
     ioDispatch(66, offset);
     ioDispatch(105, copyBytePairs);
-    ioDispatch(106, compareBytePairs);
+    ioDispatch(106, compareBytesLabel());
     ioDispatch(107, findByteLabel());
     if (ffiBytes) { ioDispatch(83, ffiBytes); }
     negativeResult(-38);
@@ -6066,7 +6312,8 @@ function winValueRuntime() {
     }
     if (ffiBytes) { ffiBytesRuntime(ffiBytes, invalid, true); }
     copyPrivateBytePairs(copyBytePairs, invalid);
-    comparePrivateBytePairs(compareBytePairs, invalid);
+    comparePrivateBytePairs(invalid);
+    packPrivateBytes(invalid);
     findPrivateByte(findByteLabel(), invalid);
     ownedRequestRuntime(invalid);
     bufferCleanupRuntime(invalid);

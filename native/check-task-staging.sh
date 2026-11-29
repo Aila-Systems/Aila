@@ -58,12 +58,17 @@ import { bufferArgsForTest, fileArgsForTest, mixedArgsForTest, receivedValueForT
     discardTaskStaging, signalStagedTask, awaitTaskResult, copyTaskValue } from "std/task-test";
 
 function never() { throw 97; }
-function returnValue() { return returnValueForTest(Bytes("returned")); }
+function longValue() -> Bytes {
+    const value = Buffer.bytes(65);
+    appendBytes(use value, Bytes("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefg"));
+    return freeze(give value);
+}
+function returnValue() { return returnValueForTest(longValue()); }
 function returnOtherValue() { return returnValueForTest(Bytes("second")); }
 
 function consume(buffer, file, data) {
     if (atomicAdd(0, 0) !== 1 || bufferForTest(buffer) !== Bytes("buffer")
-        || receivedValueForTest(data) !== Bytes("value")) { fail(); }
+        || receivedValueForTest(data) !== longValue()) { fail(); }
     atomicAdd(0, 1);
     throw 77; // the startup frame must release the inherited file and buffer
 }
@@ -107,7 +112,7 @@ const buffer = Buffer.bytes(4096);
 appendBytes(use buffer, Bytes("buffer"));
 const file = openRead(Bytes("file"));
 const fd = fileDescriptorForTest(use file);
-const args = mixedArgsForTest(use buffer, use file, Bytes("value"));
+const args = mixedArgsForTest(use buffer, use file, longValue());
 const staged = prepareTaskArguments(args, 209); // buffer, file, immutable record
 const task = spawn consume(recordGet(staged, 0), recordGet(staged, 1), recordGet(staged, 2));
 atomicAdd(0, 1);
@@ -132,7 +137,7 @@ join(other);
 if (awaitTaskResult(returning) !== 0) { fail(); }
 const result = copyTaskValue(returning);
 join(returning);
-if (receivedValueForTest(result) !== Bytes("returned") || receivedValueForTest(otherResult) !== Bytes("second")) { fail(); }
+if (receivedValueForTest(result) !== longValue() || receivedValueForTest(otherResult) !== Bytes("second")) { fail(); }
 try { copyTaskValue(returning); fail(); } catch (error) { if (error !== -22) { throw error; } }
 write("task staging ok\n");
 AILANG
