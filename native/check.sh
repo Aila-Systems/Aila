@@ -7,6 +7,7 @@ sh native/check-core.sh "$seed"
 sh native/check-capacity.sh "$seed"
 sh native/check-compiler-diagnostics.sh "$seed"
 sh native/check-files.sh "$seed"
+AILANGC="$seed" python3 native/check-file-ranges.py
 sh native/check-sockets.sh "$seed"
 sh native/check-owned-sockets.sh "$seed"
 sh native/check-ipv6.sh "$seed"
