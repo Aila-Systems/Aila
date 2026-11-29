@@ -1,5 +1,5 @@
 import { arenaRead, arenaWrite, coreCell, coreRecord } from "./core.ail";
-import { coreBlockBranch, coreBlockCatch, coreBlockEnd, coreBlockEntry, coreBlockFallthrough, coreBlockPredecessor,
+import { coreBlockBranch, coreBlockCatch, coreBlockEnd, coreBlockEntry, coreBlockException, coreBlockFallthrough, coreBlockPredecessor,
     coreBlockReachable, coreEdgeSource, coreLoopHeader, coreNextPredecessor } from "./core-flow.ail";
 import { coreBlockLiveIn, coreCallLiveSlots } from "./core-liveness.ail";
 import { loweredOperandRoles } from "./core-operands.ail";
@@ -32,6 +32,9 @@ export function rawLoopBaseSlot() { return score(82); }
 export function sequenceLoopReader() { return score(83) !== 0; }
 export function utf8LoopTotal() { return score(84); }
 export function rawLoopUpdateDelta() { return score(85); }
+export function rawLoopIndirect() { return score(86) !== 0; }
+export function rawLoopTargetBase() { return score(87); }
+export function rawLoopTargetBaseSlot() { return score(88); }
 
 export function loopInlineSaved(saved: u64) -> u64 {
     let result = saved;
@@ -373,6 +376,148 @@ function planRawUpdateSum(start, exit, body) {
     return total;
 }
 
+// A wrapped base plus an induction value. The base can be an immediate or
+// a slot that no iteration changes. The slot numbers select the plan fields.
+function planRawBase(row, induction, baseField) {
+    const op = coreCell(row);
+    const left = coreCell(row + 2);
+    const right = coreCell(row + 3);
+    if (op === 106 && left === induction) {
+        setScore(baseField, right);
+        setScore(baseField + 1, -1);
+        return true;
+    }
+    if (op !== 4 || (left !== induction && right !== induction)) { return false; }
+    let slot = right;
+    if (right === induction) { slot = left; }
+    if (slot === induction || score(slot) % 2) { return false; }
+    setScore(baseField, 0);
+    setScore(baseField + 1, slot);
+    return true;
+}
+
+function rawIndirectLiveSlots(start, exit, index, total) {
+    let live = u64Or(coreBlockLiveIn(start), coreBlockLiveIn(exit));
+    let block = start;
+    while (block < exit) {
+        const handler = u64And(coreBlockLiveIn(coreBlockException(block)), 0xfffffffffffffffeu64);
+        live = u64Or(live, handler); // catch produces its own error in slot zero
+        block = coreBlockEnd(block);
+    }
+    let slot = 0;
+    while (live !== 0u64) {
+        if (u64And(live, 1u64) !== 0u64 && slot !== index && slot !== total && score(slot) % 2) { return false; }
+        slot = slot + 1;
+        live = u64ShiftRight(live, 1);
+    }
+    return true;
+}
+
+// Match sum += memory[base + memory[table + index]], optionally followed
+// by writing old + delta to the same addressed cell. Only the outer range
+// is known before the loop. Each final access must still check its address.
+function planRawIndirect(start, exit, body) {
+    const index = boundedLoopIndex();
+    const limit = boundedLoopLimit();
+    const step = score(78);
+    const last = previousOperation(step - 1, body);
+    if (last < body) { return 0; }
+    const store = coreRecord(last);
+    const updates = coreCell(store) === 18;
+    let save = last;
+    let update = last;
+    if (updates) {
+        update = previousOperation(last - 1, body);
+        save = previousOperation(update - 1, body);
+    }
+    const sum = previousOperation(save - 1, body);
+    const load = previousOperation(sum - 1, body);
+    const targetAdd = previousOperation(load - 1, body);
+    const offsetLoad = previousOperation(targetAdd - 1, body);
+    const offsetAdd = previousOperation(offsetLoad - 1, body);
+    if (offsetAdd < body) { return 0; }
+
+    const saveRow = coreRecord(save);
+    const sumRow = coreRecord(sum);
+    const loadRow = coreRecord(load);
+    const target = coreRecord(targetAdd);
+    const offsets = coreRecord(offsetLoad);
+    const offset = coreRecord(offsetAdd);
+    const total = coreCell(saveRow + 1);
+    const sumInput = coreCell(sumRow + 2);
+    const old = coreCell(loadRow + 1);
+    const address = coreCell(loadRow + 2);
+    const loadedOffset = coreCell(offsets + 1);
+    const comparison = coreCell(coreRecord(previousOperation(body - 2, start)) + 1);
+    if (coreCell(saveRow) !== 3 || coreCell(sumRow) !== 4 || coreCell(sumRow + 1) !== coreCell(saveRow + 2)
+        || coreCell(sumRow + 3) !== old || coreCell(loadRow) !== 17 || coreCell(offsets) !== 17
+        || coreCell(target + 1) !== address || coreCell(offset + 1) !== coreCell(offsets + 2)
+        || total < 3 || total === index || total === limit || total === comparison
+        || total === coreCell(coreRecord(step) + 1) || (updates && old === address) || old === sumInput) { return 0; }
+
+    // The lowering may materialize a base and copy the prior sum
+    // before loading either address. Other prefix instructions have effects.
+    let prefix = previousOperation(offsetAdd - 1, body);
+    if (!planRawBase(target, loadedOffset, 87)) {
+        if (prefix < body || coreCell(target) !== 4) { return 0; }
+        const base = coreRecord(prefix);
+        const slot = coreCell(base + 1);
+        if (slot === loadedOffset || slot === coreCell(offset + 1)
+            || !((coreCell(target + 2) === slot && coreCell(target + 3) === loadedOffset)
+                || (coreCell(target + 3) === slot && coreCell(target + 2) === loadedOffset))) { return 0; }
+        if (slot === total || slot === index || slot === limit || slot === sumInput) { return 0; }
+        const source = coreCell(base + 2);
+        if (coreCell(base) === 2) {
+            setScore(87, source);
+            setScore(88, -1);
+        } else if (coreCell(base) === 3 && score(source) % 2 === 0) {
+            setScore(87, 0);
+            setScore(88, source);
+        } else { return 0; }
+        prefix = previousOperation(prefix - 1, body);
+    }
+    if (sumInput !== total) {
+        if (prefix < body) { return 0; }
+        const copy = coreRecord(prefix);
+        if (coreCell(copy) !== 3 || coreCell(copy + 1) !== sumInput || coreCell(copy + 2) !== total
+            || sumInput === rawLoopTargetBaseSlot()) { return 0; }
+        prefix = previousOperation(prefix - 1, body);
+    }
+    if (prefix >= body || !planRawBase(offset, index, 81)
+        || rawLoopBaseSlot() === sumInput || rawLoopBase() < 0 || rawLoopBase() > 1048576) { return 0; }
+
+    // Every address and value temporary is separate from the loop state.
+    // Address temporaries may reuse one another once their read completed.
+    let row = offsetAdd;
+    while (row < save) {
+        const at = coreRecord(row);
+        if (coreCell(at) !== 35) {
+            const slot = coreCell(at + 1);
+            if (slot === index || slot === limit || slot === total || (row < sum && slot === sumInput)) { return 0; }
+        }
+        row = row + 1;
+    }
+    if (sumInput === index || sumInput === limit) { return 0; }
+
+    let delta = 0;
+    if (updates) {
+        const change = coreRecord(update);
+        const nextValue = coreCell(change + 1);
+        const left = coreCell(change + 2);
+        const right = coreCell(change + 3);
+        if (coreCell(change) !== 4 || (left !== old && right !== old) || coreCell(store + 1) !== address
+            || coreCell(store + 2) !== nextValue || coreCell(sumRow + 1) === old || coreCell(sumRow + 1) === address
+            || nextValue === index || nextValue === limit || nextValue === total || nextValue === address) { return 0; }
+        delta = right;
+        if (right === old) { delta = left; }
+        if (delta < 3 || score(delta) % 2) { return 0; }
+    }
+    if (!rawIndirectLiveSlots(start, exit, index, total)) { return 0; }
+    setScore(85, delta);
+    setScore(86, 1);
+    return total;
+}
+
 // Recognize a wrapping sum of scalarAt(index) with index advanced by the
 // width of the same scalar. The body can contain no other effects.
 function planUtf8Sum(start, exit) {
@@ -460,11 +605,13 @@ export function planLoopRegisters(start, allowRawUpdates) {
     setScore(80, 0);
     setScore(83, 0);
     setScore(85, 0);
+    setScore(86, 0);
     if (body) {
         if (loopHasInlineCalls()) { byteCall = planByteLoop(start, exit, body); }
         else {
             setScore(80, planRawSum(start, exit, body));
             if (!rawLoopSum() && allowRawUpdates) { setScore(80, planRawUpdateSum(start, exit, body)); }
+            if (!rawLoopSum()) { setScore(80, planRawIndirect(start, exit, body)); }
         }
     }
     setScore(77, 0);
