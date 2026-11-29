@@ -1,6 +1,8 @@
 use std::env;
 use std::hint::black_box;
 use std::time::Instant;
+mod memory;
+use memory::{memory_digest, prepare_memory, run_memory};
 
 fn step(value: i64) -> i64 {
     (value * 17 + 11) & 65535
@@ -100,13 +102,43 @@ fn main() {
     } else {
         Vec::new()
     };
-    let input_digest = input.iter().fold(0i64, |digest, &byte| {
-        (digest * 257 + i64::from(byte)) % 2147483647
-    });
-    let warmup = run_kernel(mode, seed, work / 20 + 1, size, &input);
+    let use_memory = mode.starts_with("memory-");
+    let updates_memory = mode.starts_with("memory-update-");
+    let (initial_cells, offsets, input_digest) = if use_memory {
+        prepare_memory(size as usize, seed)
+    } else {
+        let digest = input.iter().fold(0, |digest, &byte| {
+            (digest * 257 + i64::from(byte)) % 2147483647
+        });
+        (Vec::new(), Vec::new(), digest)
+    };
+    let mut cells = initial_cells.clone();
+    let warmup_work = work / 20 + 1;
+    let mut warmup = if use_memory {
+        run_memory(mode, seed, warmup_work, &mut cells, &offsets)
+    } else {
+        run_kernel(mode, seed, warmup_work, size, &input)
+    };
+    if updates_memory {
+        warmup = warmup.wrapping_add(memory_digest(&cells));
+        cells.copy_from_slice(&initial_cells);
+    }
     let start = Instant::now();
-    let result = black_box(run_kernel(mode, seed, black_box(work), size, &input));
+    let mut result = if use_memory {
+        black_box(run_memory(
+            mode,
+            seed,
+            black_box(work),
+            &mut cells,
+            &offsets,
+        ))
+    } else {
+        black_box(run_kernel(mode, seed, black_box(work), size, &input))
+    };
     let elapsed = start.elapsed();
+    if updates_memory {
+        result = result.wrapping_add(memory_digest(&cells));
+    }
     println!("elapsed_ns={}", elapsed.as_nanos());
     println!("input_digest={input_digest}");
     println!("digest={result}");

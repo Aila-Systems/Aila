@@ -40,6 +40,10 @@ CASES = {
     "bytes-scan-short": Case("bytes-scan", 64, 500, 64),
     "bytes-scan-large": Case("bytes-scan", 4096, 20, 4096),
 }
+for operation in ("read-sequential", "read-random", "update-sequential", "update-random"):
+    kernel = f"memory-{operation}"
+    for scale, size, initial_passes in (("short", 64, 500), ("large", 4096, 20)):
+        CASES[f"{kernel}-{scale}"] = Case(kernel, size, initial_passes, size)
 
 
 def command_output(command, *, text=True, timeout=120):
@@ -84,7 +88,7 @@ def build(output, ailangc, rustc):
     rust_options = ["--edition=2021", "-C", "opt-level=3", "-C", "target-cpu=x86-64"]
     commands = {
         "ailang": ([ailangc, "--release", ailang_source, "-o", output / "ailang"], ailang_inputs),
-        "rust": ([rustc, *rust_options, rust_source, "-o", output / "rust"], [rust_source]),
+        "rust": ([rustc, *rust_options, rust_source, "-o", output / "rust"], [rust_source, HERE / "memory.rs"]),
     }
     records = {}
     for name, (command, inputs) in commands.items():
