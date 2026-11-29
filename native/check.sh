@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 seed=$(realpath "${AILANGC:-target/native/ailangc}")
 sh bootstrap/verify-native.sh "$seed"
 sh native/check-core.sh "$seed"
+sh native/check-core-flow.sh "$seed"
 sh native/check-capacity.sh "$seed"
 sh native/check-compiler-diagnostics.sh "$seed"
 sh native/check-files.sh "$seed"

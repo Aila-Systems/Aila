@@ -1,0 +1,179 @@
+import { arenaRead, arenaWrite, coreCell, coreRecord, frontStorageIndex } from "./core.ail";
+
+// The graph keeps lowered instruction indices stable. A block starts at
+// an instruction index and ends just before its next block. Each row holds
+// the signed endpoint, incoming try, work queue, predecessor head, and next
+// links for the block's two possible local edges.
+function flowCell(index, field) { return arenaRead(6, frontStorageIndex(22, index * 6 + field)); }
+function setFlowCell(index, field, value) { arenaWrite(6, frontStorageIndex(22, index * 6 + field), value); }
+
+export function coreBlockEnd(start) {
+    const bound = flowCell(start, 0);
+    if (bound < 0) { return 0 - bound; }
+    return bound;
+}
+
+export function coreBlockEntry(start) { return flowCell(start, 0) < 0; }
+export function coreBlockPredecessor(start) { return flowCell(start, 3); }
+export function coreEdgeSource(edge) { return (edge - 1) / 2; }
+export function coreNextPredecessor(edge) { return flowCell(coreEdgeSource(edge), 4 + (edge - 1) % 2); }
+
+function invalidFlow() {
+    writeError("invalid lowered Core control flow\n");
+    fail();
+}
+
+function markLeader(index, entry) {
+    if (index < 0 || index >= memory[3]) { invalidFlow(); }
+    if (entry) { setFlowCell(index, 0, -2); }
+    else if (flowCell(index, 0) === 0) { setFlowCell(index, 0, -1); }
+}
+
+function callTarget(at, op) {
+    if (op === 13 || op === 19 || op === 28 || op === 42) { return coreCell(at + 1); }
+    if (op === 34) { return coreCell(at + 3); }
+    return -1;
+}
+
+function branchTarget(at, op) {
+    if (op === 11) { return coreCell(at + 1); }
+    if (op === 12) { return coreCell(at + 2); }
+    return -1;
+}
+
+function followingBlock(end, op) {
+    if (end === memory[3] || op === 0 || op === 1 || op === 11 || op === 14 || op === 27) { return -1; }
+    return end;
+}
+
+function mayRaise(op) {
+    // Calls, I/O, checked memory and ownership operations are barriers.
+    // Keep the exceptional edge even when the particular runtime call
+    // reports an error as an ordinary return value.
+    return op === 1 || op === 7 || op === 8 || op === 13
+        || (op >= 15 && op <= 25) || (op >= 27 && op <= 34)
+        || (op >= 36 && op <= 39) || op === 42 || op === 43
+        || (op >= 67 && op <= 71) || (op >= 78 && op <= 103);
+}
+
+function endsBlock(op) {
+    return op === 0 || op === 11 || op === 12 || op === 14 || op === 26 || mayRaise(op);
+}
+
+export function coreBlockBranch(start) {
+    const tail = coreRecord(coreBlockEnd(start) - 1);
+    return branchTarget(tail, coreCell(tail));
+}
+
+export function coreBlockFallthrough(start) {
+    const end = coreBlockEnd(start);
+    return followingBlock(end, coreCell(coreRecord(end - 1)));
+}
+
+export function coreBlockCallee(start) {
+    const tail = coreRecord(coreBlockEnd(start) - 1);
+    return callTarget(tail, coreCell(tail));
+}
+
+// State zero means unseen, one means outside a local handler, and a larger
+// state points to the instruction that installed the innermost local try.
+function incomingTry(start) { return flowCell(start, 1); }
+
+function outerTry(state) { return incomingTry(state - 2); }
+function catchTarget(state) { return coreCell(coreRecord(state - 2) + 1); }
+
+export function coreBlockException(start) {
+    const state = incomingTry(start);
+    if (state <= 1 || !mayRaise(coreCell(coreRecord(coreBlockEnd(start) - 1)))) { return -1; }
+    return catchTarget(state);
+}
+
+function enqueue(start, state, queued) {
+    if (start < 0 || start >= memory[3] || coreBlockEnd(start) <= start || state < 1) { invalidFlow(); }
+    const known = incomingTry(start);
+    if (known === state) { return queued; }
+    if (known !== 0) { invalidFlow(); }
+    setFlowCell(start, 1, state);
+    setFlowCell(queued, 2, start);
+    return queued + 1;
+}
+
+function connect(source, slot, target, state, queued) {
+    const next = enqueue(target, state, queued);
+    setFlowCell(source, 4 + slot, coreBlockPredecessor(target));
+    setFlowCell(target, 3, source * 2 + slot + 1);
+    return next;
+}
+
+function markLeaders() {
+    markLeader(0, true);
+    let entry = 0;
+    while (entry < memory[36]) {
+        // Frontend function rows start at 1 and contain eight cells.
+        markLeader(arenaRead(6, frontStorageIndex(0, 2 + entry * 8)), true);
+        entry = entry + 1;
+    }
+
+    let index = 0;
+    while (index < memory[3]) {
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        const target = branchTarget(at, op);
+        if (op === 11 || op === 12) { markLeader(target, false); }
+        const callee = callTarget(at, op);
+        if (op === 13 || op === 19 || op === 28 || op === 34 || op === 42) { markLeader(callee, true); }
+        if (op === 25) {
+            markLeader(index, false);
+            markLeader(coreCell(at + 1), false);
+        }
+        if (endsBlock(op) && index + 1 < memory[3]) { markLeader(index + 1, false); }
+        index = index + 1;
+    }
+}
+
+function materializeBlocks() {
+    let start = 0;
+    let queued = 0;
+    while (start < memory[3]) {
+        const entry = flowCell(start, 0) === -2;
+        let end = start + 1;
+        while (end < memory[3] && flowCell(end, 0) === 0) { end = end + 1; }
+        if (entry) {
+            setFlowCell(start, 0, 0 - end);
+            queued = enqueue(start, 1, queued);
+        } else { setFlowCell(start, 0, end); }
+        start = end;
+    }
+    return queued;
+}
+
+function validateReachable(queued) {
+    let visited = 0;
+    while (visited < queued) {
+        const start = flowCell(visited, 2);
+        const tail = coreBlockEnd(start) - 1;
+        const op = coreCell(coreRecord(tail));
+        let state = incomingTry(start);
+        const handler = coreBlockException(start);
+        if (handler >= 0) { queued = connect(start, 1, handler, outerTry(state), queued); }
+        if (op === 25) {
+            if (start !== tail) { invalidFlow(); }
+            state = tail + 2;
+        } else if (op === 26) {
+            if (state === 1) { invalidFlow(); }
+            state = outerTry(state);
+        } else if (op === 14 && state !== 1) { invalidFlow(); }
+        const branch = coreBlockBranch(start);
+        if (branch >= 0) { queued = connect(start, 1, branch, state, queued); }
+        const next = coreBlockFallthrough(start);
+        if (next >= 0 && next !== branch) { queued = connect(start, 0, next, state, queued); }
+        visited = visited + 1;
+    }
+}
+
+// Called once after lowering. Native image relayout can emit the same graph
+// a second time without changing block identities or handler contexts.
+export function buildCoreFlow() {
+    markLeaders();
+    validateReachable(materializeBlocks());
+}
