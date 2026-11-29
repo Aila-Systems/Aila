@@ -90,7 +90,6 @@ function fullSnapshotLabel() { return 26; }
 function snapshot16Label() { return 27; }
 function snapshot24Label() { return 28; }
 function snapshot32Label() { return 29; }
-function snapshot8Label() { return 30; }
 function findByteLabel() { return 31; }
 function copyCellsLabel() { return 32; }
 function ownedRequestLabel() { return 33; }
@@ -459,8 +458,11 @@ function checkCallStackDepth(limit) {
 
 function checkCallStack() { checkCallStackDepth(65536); }
 
-// A positive layout encodes the first slot minus one and the count in base
-// 64. A negative layout packs up to five slot numbers, lowest digit first.
+function compactSnapshotTag() { return 4096; }
+
+// Negative layouts pack up to five slot numbers. Small positive layouts
+// describe a span in base 64. Tagged layouts describe an eight-slot window
+// in base 256, with a mask of the slots actually saved in order.
 function snapshotLayout(live: u64) -> i64 {
     if (live === 0u64) { return 63; }
     let packed = 0;
@@ -485,9 +487,12 @@ function snapshotLayout(live: u64) -> i64 {
     }
     if (count <= 5) { return 0 - packed; }
     const span = highest - lowest + 1;
+    if (span <= 8) {
+        const mask = u64And(u64ShiftRight(live, lowest), 255u64);
+        return compactSnapshotTag() + (lowest - 1) * 256 + i64(mask);
+    }
     let width = 63;
-    if (span <= 8) { width = 8; }
-    else if (span <= 16) { width = 16; }
+    if (span <= 16) { width = 16; }
     else if (span <= 24) { width = 24; }
     else if (span <= 32) { width = 32; }
     if (lowest + width > 64) { lowest = 64 - width; }
@@ -498,8 +503,7 @@ function copyCallRegisters(slots) {
     if (!memory[42]) {
         movImmediate(1, 63);
         emitBytes(0xa548f3, 3); // rep movsq
-    } else if (slots === 8) { call(snapshot8Label()); }
-    else if (slots === 16) { call(snapshot16Label()); }
+    } else if (slots === 16) { call(snapshot16Label()); }
     else if (slots === 24) { call(snapshot24Label()); }
     else if (slots === 32) { call(snapshot32Label()); }
     else { call(fullSnapshotLabel()); }
@@ -568,6 +572,49 @@ function smallSnapshotCall(target, layout) {
     if (slots % 2) { emitBytes(0x08c48348, 4); } // discard alignment padding
 }
 
+function compactSnapshotSlots(mask) {
+    let count = 0;
+    while (mask) {
+        count = count + mask % 2;
+        mask = mask / 2;
+    }
+    return count;
+}
+
+function copyCompactSnapshot(first, mask, saving) {
+    let offset = savedSlotsOffset();
+    let slot = first;
+    while (mask) {
+        if (mask % 4 === 3) {
+            if (saving) {
+                emitBytes(0x6f0f41f3, 4); // movdqu xmm0, [r12 + slot*8]
+                emitBytes(0x2484, 2); emitBytes(slot * 8, 4);
+                emitBytes(0x447f0ff3, 4); emitByte(0x24); emitByte(offset); // movdqu [rsp + offset], xmm0
+            } else {
+                emitBytes(0x446f0ff3, 4); emitByte(0x24); emitByte(offset); // movdqu xmm0, [rsp + offset]
+                emitBytes(0x7f0f41f3, 4); // movdqu [r12 + slot*8], xmm0
+                emitBytes(0x2484, 2); emitBytes(slot * 8, 4);
+            }
+            mask = mask / 4;
+            slot = slot + 2;
+            offset = offset + 16;
+        } else {
+            if (mask % 2) {
+                if (saving) {
+                    loadRegister(0, slot);
+                    emitBytes(0x24448948, 4); emitByte(offset); // mov [rsp + offset], rax
+                } else {
+                    emitBytes(0x24448b48, 4); emitByte(offset); // mov rax, [rsp + offset]
+                    storeRegister(slot);
+                }
+                offset = offset + 8;
+            }
+            mask = mask / 2;
+            slot = slot + 1;
+        }
+    }
+}
+
 function coreCall(target, save, live: u64) {
     const debug = debugEnabled();
     checkCallStack();
@@ -581,8 +628,14 @@ function coreCall(target, save, live: u64) {
             return;
         }
     }
-    const slots = layout % 64;
-    const first = (layout / 64 + 1) * 8;
+    const compact = layout >= compactSnapshotTag();
+    const mask = layout % 256;
+    let slots = layout % 64;
+    let first = layout / 64 + 1;
+    if (compact) {
+        slots = compactSnapshotSlots(mask);
+        first = (layout - compactSnapshotTag()) / 256 + 1;
+    }
     const offset = savedSlotsOffset();
     let frameSize = 512;
     if (save) {
@@ -595,9 +648,12 @@ function coreCall(target, save, live: u64) {
             emitBytes(0x2444c748, 4); emitByte(8); emitBytes(layout, 4); // mov qword [rsp + 8], layout
         }
         saveContext(4, activeApply());
-        contextAddress(6, first);
-        emitBytes(0x247c8d48, 4); emitByte(offset); // lea rdi, [rsp + saved slots]
-        copyCallRegisters(slots);
+        if (compact) { copyCompactSnapshot(first, mask, true); }
+        else {
+            contextAddress(6, first * 8);
+            emitBytes(0x247c8d48, 4); emitByte(offset); // lea rdi, [rsp + saved slots]
+            copyCallRegisters(slots);
+        }
     }
     if (debug) {
         emitByte(0x55); // push rbp
@@ -611,9 +667,12 @@ function coreCall(target, save, live: u64) {
     if (save) {
         emitBytes(0x240c8b48, 4); // mov rcx, [rsp]
         saveContext(1, activeApply());
-        emitBytes(0x24748d48, 4); emitByte(offset); // lea rsi, [rsp + saved slots]
-        contextAddress(7, first);
-        copyCallRegisters(slots);
+        if (compact) { copyCompactSnapshot(first, mask, false); }
+        else {
+            emitBytes(0x24748d48, 4); emitByte(offset); // lea rsi, [rsp + saved slots]
+            contextAddress(7, first * 8);
+            copyCallRegisters(slots);
+        }
         emitBytes(0xc48148, 3); // add rsp, snapshot size
         emitBytes(frameSize, 4);
     }
@@ -2668,6 +2727,8 @@ function ownedRequestRuntime(invalid) {
     branch(0x84, objectField);
     emitBytes(0xf98149, 3); emitBytes(257, 4); // cmp r9, 257 (buffer byte)
     branch(0x84, bufferByte);
+    emitBytes(0xf98149, 3); emitBytes(264, 4); // cmp r9, 264 (read buffer byte)
+    branch(0x84, bufferByte);
     emitBytes(0xf98149, 3); emitBytes(258, 4); // cmp r9, 258 (append byte)
     branch(0x84, appendByte);
     emitBytes(0xf98149, 3); emitBytes(259, 4); // cmp r9, 259 (reuse buffer)
@@ -2696,6 +2757,11 @@ function ownedRequestRuntime(invalid) {
     emitBytes(0xd7394c, 3); // cmp rdi, r10
     branch(0x83, invalid);
     emitBytes(0xf80148, 3); // add rax, rdi
+    const byteReady = label();
+    emitBytes(0xf98149, 3); emitBytes(257, 4); // cmp r9, 257 (cell address requested)
+    branch(0x84, byteReady);
+    emitBytes(0xc1048b48, 4); // mov rax, [rcx + rax*8] (checked byte value)
+    bind(byteReady);
     emitByte(0xc3);
 
     bind(objectField);
@@ -4741,14 +4807,34 @@ function restoreApplySlots(transfer) {
         return;
     }
     const sparse = label();
+    const compact = label();
     emitBytes(0xf84e8b48, 4); // mov rcx, [rsi - 8] (layout)
     emitBytes(0xc985, 2); // test ecx, ecx
     branch(0x88, sparse); // js sparse
+    emitBytes(0xf981, 2); emitBytes(compactSnapshotTag(), 4); // cmp ecx, compact tag
+    branch(0x83, compact);
     emitBytes(0xca89, 2); // mov edx, ecx
     emitBytes(0x06eac1, 3); // shr edx, 6 (start offset in slots)
     emitBytes(0xd47c8d49, 4); emitByte(8); // lea rdi, [r12 + rdx*8 + 8]
     emitBytes(0x3fe183, 3); // and ecx, 63 (count)
     emitBytes(0xa548f3, 3); // rep movsq
+    jump(transfer);
+
+    bind(compact);
+    const nextCompact = label();
+    emitBytes(0xe981, 2); emitBytes(compactSnapshotTag(), 4); // sub ecx, compact tag
+    emitBytes(0xca89, 2); // mov edx, ecx
+    emitBytes(0x08eac1, 3); // shr edx, 8 (window start minus one)
+    emitBytes(0xd47c8d49, 4); emitByte(8); // lea rdi, [r12 + rdx*8 + 8]
+    emitBytes(0xc9b60f, 3); // movzx ecx, cl (slot mask)
+    bind(nextCompact);
+    emitBytes(0xd1bc0f, 3); // bsf edx, ecx (index of lowest set bit)
+    emitBytes(0x1e8b4c, 3); // mov r11, [rsi]
+    emitBytes(0xd71c894c, 4); // mov [rdi + rdx*8], r11
+    emitBytes(0x08c68348, 4); // add rsi, 8
+    emitBytes(0xff518d, 3); // lea edx, [rcx - 1]
+    emitBytes(0xd121, 2); // and ecx, edx (clear the bit just restored)
+    branch(0x85, nextCompact);
     jump(transfer);
 
     bind(sparse);
@@ -6857,7 +6943,6 @@ function emitMachineCode(windows) {
     else { emitRuntime(); }
     if (memory[42]) {
         emitSnapshotCopy(fullSnapshotLabel(), 63);
-        emitSnapshotCopy(snapshot8Label(), 8);
         emitSnapshotCopy(snapshot16Label(), 16);
         emitSnapshotCopy(snapshot24Label(), 24);
         emitSnapshotCopy(snapshot32Label(), 32);
