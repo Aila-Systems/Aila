@@ -12,6 +12,9 @@ printf '007:042:120:055\n\000' > "$work/packet.bin"
 "$compiler" tests/native/ownership.ail -o "$work/ownership"
 [ "$(cd "$work" && ./ownership 2>ownership.err)" = 'ownership flow ok' ]
 [ ! -s "$work/ownership.err" ]
+"$compiler" --release tests/native/ownership.ail -o "$work/ownership-release"
+[ "$(cd "$work" && ./ownership-release 2>ownership-release.err)" = 'ownership flow ok' ]
+[ ! -s "$work/ownership-release.err" ]
 
 printf '%s\n' 'const buffer = Buffer.bytes(0); write("stdin ownership ok");' | "$compiler" - -o "$work/stdin"
 [ "$("$work/stdin")" = 'stdin ownership ok' ]
@@ -162,4 +165,6 @@ checkBufferInternals(Bytes("packet.bin"));
 AILANG
 "$work/ailangc" "$work/internals.ail" -o "$work/internals"
 [ "$(cd "$work" && ./internals)" = 'buffer internals ok' ]
+"$work/ailangc" --release "$work/internals.ail" -o "$work/internals-release"
+[ "$(cd "$work" && ./internals-release)" = 'buffer internals ok' ]
 printf '%s\n' 'Protected buffers, short file reads, owner lifetimes and slot generations verified.'
