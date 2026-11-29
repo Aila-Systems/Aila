@@ -1,16 +1,16 @@
 # Стартовый `ailangc-linux-x86_64`
 
-Стартовый ELF собран из пакета `compiler` ревизии `23a9f70f46e5a3523e3d20dc57648ce7c5df278b` с оптимизациями release-кодогенерации x86-64. SHA-256 списка фактических входов `sources.sha256` составляет `2ecadb5f6c7ff458ccc977c4d060411d28dbc6f10e67a425801bfb80e40d804f`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
+Стартовый ELF собран из пакета `compiler` ревизии `387a45c47f5d58a1491a6d8137ff7ae9f27cfedc` с release-кадрами вызовов переменного размера на x86-64. SHA-256 списка фактических входов `sources.sha256` составляет `1ebccacd0b0577dcc2df86ded6869a6cdd019af09f750fb69e2495628645a96a`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
 
-Предыдущий ELF из `4f7dda0` собирает эту ревизию на текущем SDK. Стадии 2 и 3 совпадают побайтно. Для воспроизведения перехода выполните команды из корня репозитория.
+Предыдущий ELF из `13ec573` собирает эту ревизию на текущем SDK. Стадии 2 и 3 совпадают побайтно. Для воспроизведения перехода выполните команды из корня репозитория.
 
 ```sh
 mkdir -p target
-x86_previous=$(mktemp -d target/x86-release-previous.XXXXXX)
-git show 4f7dda0:bootstrap/seed/ailangc-linux-x86_64 > "$x86_previous/ailangc"
+x86_previous=$(mktemp -d target/x86-frames-previous.XXXXXX)
+git show 13ec573:bootstrap/seed/ailangc-linux-x86_64 > "$x86_previous/ailangc"
 chmod 0755 "$x86_previous/ailangc"
-sh bootstrap/build.sh target/x86-release-transition "$x86_previous/ailangc"
-cmp target/x86-release-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
+sh bootstrap/build.sh target/x86-frames-transition "$x86_previous/ailangc"
+cmp target/x86-frames-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
 ```
 
 Обычная установка пробует уже установленный компилятор и при сбое самосборки повторяет её из стартового ELF. Рецепты перехода для более ранних поколений содержат совместимые исходники. [Переход SDK](../sdk-transition/README.md) · [Переход ООП](../transition/README.md)
