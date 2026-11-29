@@ -61,7 +61,7 @@ reject 'expected a relative .ail source path' --safe "$work/core.ail" -o "$work/
 reject 'SAFE004 safe compilation rejects the raw FFI bridge' --safe --ffi "$work/raw.ail" -o "$work/rejected"
 
 cat > "$work/values.ail" <<'AILANG'
-import { appendBytes, bufferByteAt, bufferLength, byteAt, clearBuffer, freeze, setBufferByte } from "std/bytes";
+import { appendBytes, bufferByteAt, bufferLength, byteAt, clearBuffer, findByte, freeze, setBufferByte } from "std/bytes";
 record Cell { value: i64 }
 state Cells[i64]: Cell;
 const buffer = Buffer.bytes(1);
@@ -76,7 +76,9 @@ try { setBufferByte(use buffer, 0, 256); fail(); }
 catch (error) { if (error !== -22) { throw error; } }
 if (bufferByteAt(use buffer, 0) !== 80) { fail(); }
 setBufferByte(use buffer, 0, 81);
-Cells.seed(0, Cell { value: byteAt(freeze(give buffer), 0) });
+const bytes = freeze(give buffer);
+if (findByte(bytes, 81, 0) !== 0 || findByte(bytes, 81, 1) !== -1) { fail(); }
+Cells.seed(0, Cell { value: byteAt(bytes, 0) });
 if (Cells[0].value !== 81) { fail(); }
 AILANG
 "$compiler" --safe "$work/values.ail" -o "$work/values"
