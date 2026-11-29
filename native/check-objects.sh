@@ -391,6 +391,8 @@ if (decode(view first, 12) !== 13 || decode(view second, 12) !== 14) { fail(); }
 AIL
 "$compiler" --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode"
 "$work/decode"
+"$compiler" --release --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode-release"
+"$work/decode-release"
 printf '%s\n' 'three = { path = "../decoder-3" }' >> "$work/decoding/ailang.toml"
 cat >> "$work/decoding/src/main.ail" <<'AIL'
 import { Format as Third } from "three";
@@ -399,6 +401,16 @@ if (decode(view third, 12) !== 15) { fail(); }
 AIL
 "$compiler" --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode"
 "$work/decode"
+"$compiler" --release --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode-release"
+"$work/decode-release"
+sed -i 's/return byte + 3;/if (byte < 0) { throw 73; } return byte + 3;/' "$work/decoder-3/src/lib.ail"
+cat >> "$work/decoding/src/main.ail" <<'AIL'
+try { decode(view third, -1); fail(); }
+catch (error) { if (error !== 73) { throw error; } }
+if (decode(view first, 15) !== 16 || decode(view third, 15) !== 18) { fail(); }
+AIL
+"$compiler" --release --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode-release"
+"$work/decode-release"
 sha256sum --check --status "$work/decoder-api.sha256"
 cat >> "$work/decoding/src/main.ail" <<'AIL'
 import { Decoder } from "api";
@@ -417,9 +429,11 @@ export class Format extends Parent {
     public override method decode(view self, byte: i64) -> i64 { return super.decode(byte) + 2; }
 }
 AIL
-sed -i '/^import { Decoder }/,$d' "$work/decoding/src/main.ail"
+sed -i '/^try { decode(view third/,$d' "$work/decoding/src/main.ail"
 "$compiler" --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode"
 "$work/decode"
+"$compiler" --release --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode-release"
+"$work/decode-release"
 
 cat > "$work/owned-protocol.ail" <<'AIL'
 import { openRead } from "std/bytes";

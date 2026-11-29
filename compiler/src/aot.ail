@@ -8,7 +8,7 @@ import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiv
     discardDeadCoreValues, markFlagBranches } from "./core-liveness.ail";
 import { forwardedArenaCall, inlineSlot, ownedRelayInput, planInlineCall, planLoopInlineCall } from "./core-inline.ail";
 import { isBytesEqualityHelper } from "./core-byte-reader.ail";
-import { boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum,
+import { afterLoopScratch, boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum,
     loopHasInlineCalls, loopInlineSaved, loopRegisterSlot, loopWritesRegister, planLoopRegisters,
     rawLoopBase, rawLoopBaseSlot, rawLoopIndirect, rawLoopSum, rawLoopTargetBase, rawLoopTargetBaseSlot,
     rawLoopUpdateDelta, sequenceLoopReader, utf8LoopTotal } from "./core-loop.ail";
@@ -17,6 +17,7 @@ import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
 import { emitPeHeaders, finishPeCode, peAddressSlot, peArgvImport, peCodeRva, peFfiImport, peSectionRound } from "./pe.ail";
 import { elfHeader, ffiBridgeOffset, ffiElfData, ffiElfImage, ffiElfPrefix, segment, zeros } from "./elf.ail";
 import { timingFinish, timingStart } from "std/build-timing";
+import { guardedDispatchBody, guardedDispatchCount, guardedDispatchTag } from "./objects.ail";
 
 // Linux x86-64 backend. Areas 1..3 hold labels, fixups and packed code.
 function page() { return 4096; }
@@ -958,7 +959,7 @@ function copyInlineInputs(entry) {
 
 function emitInlinedBlock(start, end, base, done, depth, windows) {
     bind(base + start);
-    const compareOnly = branchOnlyComparison(start, end - 1);
+    const compareOnly = branchOnlyComparison(start, end - 1, false);
     let index = start;
     let accumulator = -1;
     let comparison = 0;
@@ -1198,7 +1199,6 @@ function emitIndirectCellSum(total, delta) {
     const tail = label();
     const one = label();
     const done = label();
-    const finish = label();
     let width = 8;
     if (delta) { width = 4; }
     const invalid = memory[1];
@@ -1240,24 +1240,38 @@ function emitIndirectCellSum(total, delta) {
     bind(done);
     if (!delta) { emitBytes(0xc8014c, 3); } // add rax, r9
     storeRegister(total);
-    saveContext(2, boundedLoopIndex() * 8);
-    jump(finish);
+    const index = boundedLoopIndex();
+    saveContext(2, index * 8);
+    if (delta) {
+        const fault = afterLoopScratch() + memory[214] * 4;
+        arenaWrite(5, fault, invalid);
+        arenaWrite(5, fault + 1, width);
+        arenaWrite(5, fault + 2, total);
+        arenaWrite(5, fault + 3, index);
+        memory[214] = memory[214] + 1;
+    } else {
+        const finish = label();
+        jump(finish);
+        emitIndirectFault(invalid, width, total, index, false);
+        bind(finish);
+    }
+}
 
+function emitIndirectFault(invalid, width, total, index, updates) {
     // Publish the state at the failed access. Earlier stores have already
     // happened, including any aliases with later entries in the offset table.
-    lane = width - 1;
+    let lane = width - 1;
     while (lane > 0) {
         bind(invalid + lane);
         emitBytes(0xceff48, 3); // dec rsi
         lane = lane - 1;
     }
     bind(invalid);
-    if (!delta) { emitBytes(0xc8014c, 3); } // add rax, r9
+    if (!updates) { emitBytes(0xc8014c, 3); } // add rax, r9
     storeRegister(total);
     emitBytes(0xf22948, 3); // sub rdx, rsi (index at fault)
-    saveContext(2, boundedLoopIndex() * 8);
+    saveContext(2, index * 8);
     jump(addressErrorLabel());
-    bind(finish);
 }
 
 function inlineSmallCall(target, live: u64, windows) {
@@ -1285,6 +1299,45 @@ function inlineSmallCall(target, live: u64, windows) {
         if (coreBlockReachable(block)) { emitInlinedBlock(block, next, base, done, depth, windows); }
         block = next;
     }
+    bind(done);
+    return true;
+}
+
+function inlineGuardedDispatch(entry, live: u64, windows) {
+    const count = guardedDispatchCount(entry);
+    if (!count || live === 0u64 || ffiMode()) { return false; }
+    let arm = 0;
+    let mask = 0;
+    let bit = 1;
+    while (arm < count) {
+        if (planInlineCall(guardedDispatchBody(entry, arm), live)) { mask = mask + bit; }
+        arm = arm + 1;
+        bit = bit * 2;
+    }
+    if (!mask) { return false; }
+    const fallback = label();
+    const done = label();
+    // Keep the ordinary wrapper when a nested call might exhaust the stack.
+    guardResourceStack(fallback);
+    loadRegister(6, 1);
+    liveOwnedSlot(5, 10, fallback);
+    emitBytes(0x20468b48, 4); // mov rax, [rsi + 32] (class tag)
+    arm = 0;
+    while (arm < count) {
+        if (mask % 2) {
+            const next = label();
+            emitBytes(0x3d48, 2); // cmp rax, class tag
+            emitBytes(guardedDispatchTag(entry, arm), 4);
+            branch(0x85, next);
+            if (!inlineSmallCall(guardedDispatchBody(entry, arm), live, windows)) { fail(); }
+            jump(done);
+            bind(next);
+        }
+        arm = arm + 1;
+        mask = mask / 2;
+    }
+    bind(fallback);
+    coreCall(instructionLabel(entry), true, live);
     bind(done);
     return true;
 }
@@ -1337,6 +1390,7 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
         if (c !== 0) { loadRegister(0, c - 1); saveContext(0, passedTransaction()); }
         let live = 0u64;
         if (op === 19 && memory[42]) { live = coreCallLiveSlots(index); }
+        if (op === 19 && !b && !c && memory[207] && inlineGuardedDispatch(a, live, windows)) { return; }
         if (!b && !c && inlineSmallCall(a, live, windows)) { return; }
         coreCall(instructionLabel(a), op === 19, live);
     } else if (op === 14) { coreReturn(-1); }
@@ -6736,6 +6790,12 @@ function emitElf(layout: ElfLayout) {
 }
 
 function emitCoreRange(start, end, windows) {
+    let compareOnly = -1;
+    if (memory[196]) {
+        let tail = start;
+        while (coreBlockEnd(tail) < end) { tail = coreBlockEnd(tail); }
+        compareOnly = branchOnlyComparison(tail, end - 1, true);
+    }
     let index = start;
     let accumulator = -1;
     let comparison = 0;
@@ -6762,6 +6822,14 @@ function emitCoreRange(start, end, windows) {
             if (roles / 16 % 4 === 1) { c = loopOperand(c); }
         }
         if (debugEnabled()) { memory[186] = index; }
+        if (op === 72 && memory[42] && (index === compareOnly || coreFlagsOnly(index))) {
+            if (accumulator !== b) { loadRegister(0, b); }
+            registerOperand(0x3b, 0, c); // cmp rax, unsigned right operand
+            accumulator = a;
+            comparison = 0x83; // jae on the false edge of unsigned lt
+            index = index + 1;
+            continue;
+        }
         coreInstruction(op, a, b, c, windows, index, accumulator, comparison);
         if (op !== 35) {
             accumulator = -1;
@@ -7046,6 +7114,7 @@ function emitMachineCode(windows) {
     memory[195] = false;
     memory[196] = false;
     memory[210] = 0;
+    memory[214] = 0; // delayed indirect loop faults
     if (debugEnabled()) {
         resetDebugCalls();
         memory[186] = -1;
@@ -7076,6 +7145,12 @@ function emitMachineCode(windows) {
         }
     } else { emitCoreRange(0, memory[3], windows); }
     jump(fallthroughLabel());
+    let fault = 0;
+    while (fault < memory[214]) {
+        const at = afterLoopScratch() + fault * 4;
+        emitIndirectFault(arenaRead(5, at), arenaRead(5, at + 1), arenaRead(5, at + 2), arenaRead(5, at + 3), true);
+        fault = fault + 1;
+    }
     if (memory[195]) { copyCellsRuntime(); }
 }
 
