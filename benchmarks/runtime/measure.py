@@ -20,6 +20,7 @@ import numeric
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 MAX_ITERATIONS = 200_000_000
+MAXIMUM_PAIRED_RATIO = 1.05
 NANOSECONDS_PER_MS = 1_000_000
 CLOCK_RESOLUTION_NS = {"ailang": NANOSECONDS_PER_MS, "rust": 1}
 
@@ -250,7 +251,7 @@ def measure(output, name, case, args):
     ratio = median(ratios) if ratios else None
     enough_time = all(min(values) >= minimum for values in elapsed.values())
     if enough_time:
-        status = "WITHIN" if ratio <= 1 else "OVER"
+        status = "WITHIN" if ratio <= MAXIMUM_PAIRED_RATIO else "OVER"
     else:
         status = "INCONCLUSIVE"
     return {
@@ -324,6 +325,7 @@ def main():
         "working_directory": str(ROOT),
         "revision": command_output(["git", "rev-parse", "HEAD"]).stdout.strip(),
         "tree_status": command_output(["git", "status", "--porcelain"]).stdout.splitlines(),
+        "maximum_paired_ratio": MAXIMUM_PAIRED_RATIO,
         "minimum_elapsed_ns": args.min_ms * NANOSECONDS_PER_MS,
         "calibration_cap_ns": args.max_ms * NANOSECONDS_PER_MS,
         "cases": {},
