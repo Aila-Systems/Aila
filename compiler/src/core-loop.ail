@@ -1,0 +1,91 @@
+import { arenaRead, arenaWrite, coreCell, coreRecord } from "./core.ail";
+import { coreBlockBranch, coreBlockCatch, coreBlockEnd, coreBlockEntry, coreBlockFallthrough, coreBlockPredecessor,
+    coreBlockReachable, coreEdgeSource, coreLoopHeader, coreNextPredecessor } from "./core-flow.ail";
+import { coreBlockLiveIn } from "./core-liveness.ail";
+import { loweredOperandRoles } from "./core-operands.ail";
+
+// One scratch row after the liveness table and the inliner slot map. A score
+// counts references in its upper bits and records whether the slot is written.
+function scoreCell(slot) { return memory[3] * 8 + 64 + slot; }
+function score(slot) { return arenaRead(5, scoreCell(slot)); }
+function setScore(slot, value) { arenaWrite(5, scoreCell(slot), value); }
+function noteUse(slot, written) {
+    const old = score(slot);
+    setScore(slot, old + 2 + (written && old % 2 === 0));
+}
+
+export function loopRegisterSlot(index) { return score(64 + index); }
+export function loopWritesRegister(index) { return score(67 + index) !== 0; }
+
+function allowedOperation(op) {
+    // Keep the proven schedule for narrow checked division and remainder.
+    if (op >= 88 && op <= 102 && (op - 88) % 5 >= 3) { return false; }
+    // These instructions use only rax, rcx, rdx and xmm0/xmm1 on their
+    // ordinary path. Their exception paths publish the current slots first.
+    return (op >= 2 && op <= 12) || op === 17 || op === 18 || op === 35
+        || (op >= 45 && op <= 113);
+}
+
+function insideOrExit(target, start, exit) { return target < 0 || (target >= start && target <= exit); }
+
+function collectLoop(start, exit) {
+    let block = start;
+    while (block < exit) {
+        if (!coreBlockReachable(block) || coreBlockEntry(block) || coreBlockCatch(block)
+            || (block !== start && coreLoopHeader(block))) { return false; }
+        if (!insideOrExit(coreBlockBranch(block), start, exit)
+            || !insideOrExit(coreBlockFallthrough(block), start, exit)) { return false; }
+        if (block !== start) {
+            let incoming = coreBlockPredecessor(block);
+            while (incoming) {
+                const source = coreEdgeSource(incoming);
+                if (source < start || source >= exit) { return false; }
+                incoming = coreNextPredecessor(incoming);
+            }
+        }
+        const end = coreBlockEnd(block);
+        if (end > exit) { return false; }
+        let index = block;
+        while (index < end) {
+            const at = coreRecord(index);
+            const op = coreCell(at);
+            if (!allowedOperation(op)) { return false; }
+            const roles = loweredOperandRoles(op);
+            if (roles % 4 === 1) { noteUse(coreCell(at + 1), op !== 12 && op !== 18); }
+            if (roles / 4 % 4 === 1) { noteUse(coreCell(at + 2), false); }
+            if (roles / 16 % 4 === 1) { noteUse(coreCell(at + 3), false); }
+            index = index + 1;
+        }
+        block = end;
+    }
+    return true;
+}
+
+export function planLoopRegisters(start) {
+    if (!coreLoopHeader(start) || coreCell(coreRecord(coreBlockEnd(start) - 1)) !== 12) { return 0; }
+    const exit = coreBlockBranch(start);
+    if (exit <= start || exit - start > 128) { return 0; }
+    let slot = 0;
+    while (slot < 64) { setScore(slot, 0); slot = slot + 1; }
+    if (!collectLoop(start, exit)) { return 0; }
+    const incoming: u64 = coreBlockLiveIn(start);
+    let count = 0;
+    while (count < 3) {
+        let best = 0;
+        let maximum = 1;
+        slot = 1; // keep the result slot available to the ABI
+        while (slot < 64) {
+            const value = score(slot);
+            let weight = value / 2;
+            if (value % 2 && u64And(incoming, u64ShiftLeft(1u64, slot)) !== 0u64) { weight = weight + 3; }
+            if (weight > maximum) { best = slot; maximum = weight; }
+            slot = slot + 1;
+        }
+        setScore(64 + count, best);
+        setScore(67 + count, score(best) % 2);
+        if (best) { setScore(best, 0); }
+        count = count + 1;
+    }
+    if (loopRegisterSlot(0) === 0) { return 0; }
+    return exit;
+}

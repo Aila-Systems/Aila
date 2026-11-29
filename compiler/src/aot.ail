@@ -6,6 +6,7 @@ import { buildCoreFlow, cacheCoreLeaves, coreBlockEnd, coreBlockReachable, coreL
 import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiveSlots, coreFlagsOnly,
     discardDeadCoreValues, markFlagBranches } from "./core-liveness.ail";
 import { forwardedArenaCall, inlineSlot, planArenaInline } from "./core-inline.ail";
+import { loopRegisterSlot, loopWritesRegister, planLoopRegisters } from "./core-loop.ail";
 import { debugEnabled, rememberDebugCall, resetDebugCalls, writeDebugMap } from "./debug-map.ail";
 import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
 import { emitPeHeaders, finishPeCode, peAddressSlot, peArgvImport, peCodeRva, peFfiImport, peSectionRound } from "./pe.ail";
@@ -236,6 +237,50 @@ function registerOperand(op, cpu, slot) {
 function loadRegister(cpu, source) { registerOperand(0x8b, cpu, source); }
 function storeRegister(target) { registerOperand(0x89, 0, target); }
 
+// Loop emission uses workspace cell 196 as its active flag, 197..198 for
+// the Core interval, 199..200 for native entry and exit, 201..203 for trap
+// stubs, and 204..206 for the promoted slots. Cell 207 enables planning.
+// R8, R12..R15 and RBX keep their runtime roles.
+function loopCpu(index) {
+    if (index === 0) { return 9; }
+    return index + 5;
+}
+
+function loopOperand(slot) {
+    if (slot > 0) {
+        let index = 0;
+        while (index < 3) {
+            if (slot === memory[204 + index]) { return 0 - loopCpu(index); }
+            index = index + 1;
+        }
+    }
+    return slot;
+}
+
+function spillLoopRegisters() {
+    let index = 0;
+    while (index < 3) {
+        const slot = memory[204 + index];
+        if (slot && loopWritesRegister(index)) { saveContext(loopCpu(index), slot * 8); }
+        index = index + 1;
+    }
+}
+
+function loopTarget(target) {
+    if (memory[196]) {
+        if (target === memory[197]) { return memory[199]; } // entered by a backedge
+        if (target === memory[198]) { return memory[200]; } // publish slots on exit
+    }
+    return instructionLabel(target);
+}
+
+function loopTrap(error) {
+    if (!memory[196]) { return error; }
+    const target = 195 + error; // trap labels for address, division and remainder
+    if (!memory[target]) { memory[target] = label(); }
+    return memory[target];
+}
+
 function readValueCell(target, cell, cachedArena) {
     const mapped = label();
     const done = label();
@@ -263,6 +308,7 @@ function readValueCell(target, cell, cachedArena) {
 function division(op) {
     let error = divisionErrorLabel();
     if (op === 8) { error = remainderErrorLabel(); }
+    error = loopTrap(error);
     const divide = label();
     emitBytes(0xc98548, 3); // test rcx, rcx
     branch(0x84, error);
@@ -587,7 +633,7 @@ function memoryOperation(op, a, b) {
     if (load) { loadRegister(0, b); } else { loadRegister(0, a); }
     emitBytes(0x3d48, 2); // cmp rax, memory size
     emitBytes(1048576, 4);
-    branch(0x83, addressErrorLabel());
+    branch(0x83, loopTrap(addressErrorLabel()));
     if (load) {
         emitBytes(0xc3048b48, 4); // mov rax, [rbx + rax*8]
         storeRegister(a);
@@ -672,6 +718,7 @@ function floatInstruction(op, a, b, c) {
 function unsignedGuard(validWhen) {
     const valid = label();
     branch(validWhen, valid);
+    if (memory[196]) { spillLoopRegisters(); }
     negativeResult(-34);
     call(raiseLabel());
     jump(uncaughtLabel());
@@ -704,6 +751,7 @@ function unsignedInstruction(code, a, b, c) {
     else if (op === 70 || op === 71) {
         let error = divisionErrorLabel();
         if (op === 71) { error = remainderErrorLabel(); }
+        error = loopTrap(error);
         emitBytes(0xc98548, 3); // test rcx, rcx
         branch(0x84, error);
         emitBytes(0xd231, 2); // xor edx, edx
@@ -881,8 +929,8 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
     else if (immediateScalar(op)) {
         const flagsOnly = (op === 109 || op === 110) && coreFlagsOnly(index);
         scalarImmediate(op, a, b, c, accumulator, flagsOnly);
-    } else if (op === 11) { jump(instructionLabel(a)); }
-    else if (op === 12) { conditionalJump(a, instructionLabel(b), accumulator, comparison); }
+    } else if (op === 11) { jump(loopTarget(a)); }
+    else if (op === 12) { conditionalJump(a, loopTarget(b), accumulator, comparison); }
     else if (op === 13 || op === 19) {
         if (memory[42] && op === 19 && !b && !c && inlineValueCall(a)) { return; }
         if (b !== 0) { checkResourceStack(); }
@@ -5297,12 +5345,18 @@ function emitCoreRange(start, end, windows) {
     while (index < end) {
         const position = coreRecord(index);
         const op = coreCell(position);
-        const a = coreCell(position + 1);
-        const b = coreCell(position + 2);
-        const c = coreCell(position + 3);
+        let a = coreCell(position + 1);
+        let b = coreCell(position + 2);
+        let c = coreCell(position + 3);
         validateCoreInstruction(op, a, b, c);
         if (windows) { validateWindowsInstruction(op, c); }
-        bind(instructionLabel(index));
+        if (!memory[196] || index !== memory[197]) { bind(instructionLabel(index)); }
+        if (memory[196]) {
+            const roles = loweredOperandRoles(op);
+            if (roles % 4 === 1) { a = loopOperand(a); }
+            if (roles / 4 % 4 === 1) { b = loopOperand(b); }
+            if (roles / 16 % 4 === 1) { c = loopOperand(c); }
+        }
         if (debugEnabled()) { memory[186] = index; }
         coreInstruction(op, a, b, c, windows, index, accumulator, comparison);
         if (op !== 35) {
@@ -5316,6 +5370,43 @@ function emitCoreRange(start, end, windows) {
         }
         index = index + 1;
     }
+}
+
+function emitRegisterLoop(start, exit, windows) {
+    bind(instructionLabel(start));
+    let index = 0;
+    while (index < 3) {
+        const slot = loopRegisterSlot(index);
+        memory[204 + index] = slot;
+        if (slot) { loadContext(loopCpu(index), slot * 8); }
+        index = index + 1;
+    }
+    memory[196] = true;
+    memory[197] = start;
+    memory[198] = exit;
+    memory[199] = label();
+    memory[200] = label();
+    memory[201] = 0;
+    memory[202] = 0;
+    memory[203] = 0;
+    bind(memory[199]);
+    let block = start;
+    while (block < exit) {
+        let next = coreLinearEnd(block);
+        if (next > exit) { next = exit; }
+        emitCoreRange(block, next, windows);
+        block = next;
+    }
+    if (memory[201] || memory[202] || memory[203]) { jump(memory[200]); }
+    let error = addressErrorLabel();
+    while (error <= remainderErrorLabel()) {
+        const stub = memory[195 + error];
+        if (stub) { bind(stub); spillLoopRegisters(); jump(error); }
+        error = error + 1;
+    }
+    bind(memory[200]);
+    spillLoopRegisters();
+    memory[196] = false;
 }
 
 function prepareReleaseCore(windows) {
@@ -5335,6 +5426,7 @@ function prepareReleaseCore(windows) {
     }
     buildCoreFlow();
     simplifyCoreFlow();
+    memory[207] = !unframedCalls && !debugEnabled();
     // A raw unframed call can pass values back in arbitrary slots.
     if (!unframedCalls) {
         analyzeCoreLiveness();
@@ -5460,6 +5552,7 @@ function emitMachineCode(windows) {
     memory[1] = memory[3] + runtimeLabelCount();
     memory[2] = 0;
     memory[195] = false;
+    memory[196] = false;
     if (debugEnabled()) {
         resetDebugCalls();
         memory[186] = -1;
@@ -5476,9 +5569,16 @@ function emitMachineCode(windows) {
         let start = 0;
         while (start < memory[3]) {
             if (coreBlockReachable(start)) {
-                const end = coreLinearEnd(start);
-                emitCoreRange(start, end, windows);
-                start = end;
+                let loopEnd = 0;
+                if (memory[207]) { loopEnd = planLoopRegisters(start); }
+                if (loopEnd) {
+                    emitRegisterLoop(start, loopEnd, windows);
+                    start = loopEnd;
+                } else {
+                    const end = coreLinearEnd(start);
+                    emitCoreRange(start, end, windows);
+                    start = end;
+                }
             } else { start = coreBlockEnd(start); }
         }
     } else { emitCoreRange(0, memory[3], windows); }
