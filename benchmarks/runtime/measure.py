@@ -60,8 +60,13 @@ for kernel in ("utf8-validate-valid", "utf8-validate-invalid", "utf8-walk", "utf
     for scale, size, initial_passes in (("short", 64, 500), ("large", 4096, 20)):
         CASES[f"{kernel}-{scale}"] = Case(kernel, size, initial_passes, group="utf8")
 for kernel in ("call-method", "call-virtual-single", "call-interface-single", "call-interface-mixed",
-               "call-owned-ok", "call-owned-error"):
+               "call-owned-ok", "call-owned-error", "call-owned-result-ok", "call-owned-result-error"):
     CASES[kernel] = Case(kernel, 1, 50_000, group="methods")
+
+OWNED_RESULT_REFERENCES = {
+    "call-owned-result-ok": "call-owned-ok",
+    "call-owned-result-error": "call-owned-error",
+}
 
 
 def command_output(command, *, text=True, timeout=120):
@@ -145,11 +150,11 @@ def build(output, ailangc, rustc, group):
 
 
 def case_arguments(engine, case, iterations, seed):
-    # The Rust Vec workload is already the sequential raw-memory reference.
-    # Keep its binary unchanged for both pairs.
     kernel = case.kernel
-    if engine == "rust" and kernel == "memory-list-sum":
-        kernel = "memory-read-sequential"
+    if engine == "rust":
+        kernel = OWNED_RESULT_REFERENCES.get(kernel, kernel)
+        if kernel == "memory-list-sum":
+            kernel = "memory-read-sequential"
     return [kernel, str(iterations), str(case.size), str(seed)]
 
 
@@ -259,6 +264,7 @@ def expected_pair(case, iterations, seed):
 
 
 def methods_oracle(kernel, iterations, seed):
+    kernel = OWNED_RESULT_REFERENCES.get(kernel, kernel)
     # This generator visits each 16-bit input once and then repeats.
     period = 65536
     state = seed

@@ -1,0 +1,174 @@
+import { arenaRead, arenaWrite, coreCell, coreRecord } from "./core.ail";
+import { coreBlockBranch, coreBlockEnd, coreBlockException, coreBlockFallthrough, coreBlockReachable,
+    setInstruction } from "./core-flow.ail";
+import { coreBlockLiveIn, coreInstructionReads } from "./core-liveness.ail";
+import { genericFirst, genericKind, genericSecond } from "./generic-types.ail";
+
+// Odd cells in area 13 record typed constructor, return and match sites.
+// Trace lowering uses the even cells. Core indices stay stable in this pass.
+// Fields 0–5 describe the function end, constructor and return. Fields
+// 6–7 describe match reads and their extent. Fields 8–10 hold the proof
+// status at an entry, its caller's match start and the selected call flag.
+function siteCell(index, field) { return 2 * ((index + 1) * 11 + field) + 1; }
+function site(index, field) { return arenaRead(13, siteCell(index, field)); }
+function setSite(index, field, value) { arenaWrite(13, siteCell(index, field), value); }
+
+export function scalarResultType(type) {
+    return genericKind(type) === 2 && genericFirst(type) === 0 && genericSecond(type) === 0;
+}
+
+export function rememberScalarResultFunction(entry, end) {
+    setSite(entry, 0, end);
+    setSite(-1, 1, 1);
+}
+
+export function rememberScalarResultConstruction(start, end, tag, payload, target) {
+    setSite(end, 1, start + 1);
+    setSite(end, 2, tag);
+    setSite(end, 3, payload);
+    setSite(end, 4, target);
+}
+
+export function rememberScalarResultReturn(at, constructorEnd) { setSite(at, 5, constructorEnd); }
+export function rememberScalarResultField(at, matchStart) { setSite(at, 6, matchStart + 1); }
+
+export function rememberScalarResultMatch(start, end) {
+    setSite(start, 7, end);
+    setSite(-1, 0, 1);
+}
+
+export function mayScalarizeResults() { return site(-1, 0) !== 0 && site(-1, 1) !== 0; }
+export function scalarResultCall(at) { return site(at, 10) !== 0; }
+
+function slotBit(slot) -> u64 { return u64ShiftLeft(1u64, slot); }
+
+function knownMatch(call) {
+    if (call + 2 >= memory[3]) { return 0; }
+    const copy = coreRecord(call + 1);
+    const bound = coreCell(copy + 1);
+    if (coreCell(copy) !== 3 || coreCell(copy + 2) !== 0 || bound < 9) { return 0; }
+    let start = call + 2;
+    let value = bound;
+    if (!site(start, 7)) {
+        const move = coreRecord(start);
+        if (coreCell(move) !== 3 || coreCell(move + 2) !== bound) { return 0; }
+        value = coreCell(move + 1);
+        start = start + 1;
+    }
+    const end = site(start, 7);
+    if (!end || value < 9 || coreCell(coreRecord(start) + 2) !== value
+        || coreBlockEnd(call + 1) <= start + 2) { return 0; }
+    const handles = u64Or(slotBit(bound), slotBit(value));
+    let at = start;
+    while (at < end) {
+        if (site(at, 6) === start + 1) { at = at + 4; }
+        else {
+            if (u64And(coreInstructionReads(at), handles) !== 0u64) { return 0; }
+            at = at + 1;
+        }
+    }
+    let block = call + 1;
+    while (block < end) {
+        if (observableExit(coreBlockBranch(block), start, end, handles)
+            || observableExit(coreBlockFallthrough(block), start, end, handles)
+            || observableExit(coreBlockException(block), start, end, handles)) { return 0; }
+        block = coreBlockEnd(block);
+    }
+    return start;
+}
+
+function observableExit(target, start, end, handles: u64) {
+    return (target < start || target >= end) && u64And(coreBlockLiveIn(target), handles) !== 0u64;
+}
+
+function directReturns(entry, end) {
+    let block = entry;
+    let returns = false;
+    while (block < end) {
+        const next = coreBlockEnd(block);
+        const tail = next - 1;
+        if (coreBlockReachable(block) && coreCell(coreRecord(tail)) === 14) {
+            const constructorEnd = site(tail, 5);
+            if (!constructorEnd || !site(constructorEnd, 1)) { return false; }
+            returns = true;
+        }
+        block = next;
+    }
+    return returns;
+}
+
+function erase(start, end) {
+    while (start < end) {
+        setInstruction(coreRecord(start), 35, 0, 0, 0);
+        start = start + 1;
+    }
+}
+
+function rewriteReturns(entry, end) {
+    let block = entry;
+    while (block < end) {
+        const next = coreBlockEnd(block);
+        const tail = next - 1;
+        const constructorEnd = site(tail, 5);
+        if (coreBlockReachable(block) && constructorEnd) {
+            const start = site(constructorEnd, 1) - 1;
+            erase(start, constructorEnd);
+            setInstruction(coreRecord(start), 3, site(constructorEnd, 4), site(constructorEnd, 3), 0);
+            setInstruction(coreRecord(tail), 114, site(constructorEnd, 2), 0, 0);
+        }
+        block = next;
+    }
+}
+
+function rewriteMatch(start) {
+    const value = coreCell(coreRecord(start) + 2);
+    let at = start;
+    const end = site(start, 7);
+    while (at < end) {
+        if (site(at, 6) === start + 1) {
+            if (at === start) { setInstruction(coreRecord(at), 115, 0, 0, 0); }
+            else { setInstruction(coreRecord(at), 3, 0, value, 0); }
+            erase(at + 1, at + 3);
+            at = at + 4;
+        } else { at = at + 1; }
+    }
+}
+
+// Change the private convention only after proving all references to the
+// function have an immediate, nonescaping match. Default Core stays boxed.
+export function optimizeScalarResults() {
+    let at = 0;
+    while (at < memory[3]) {
+        const row = coreRecord(at);
+        const op = coreCell(row);
+        if (op === 19 || op === 13 || op === 28 || op === 34 || op === 42) {
+            let entry = coreCell(row + 1);
+            if (op === 34) { entry = coreCell(row + 3); }
+            const end = site(entry, 0);
+            if (end && site(entry, 8) >= 0) {
+                let start = 0;
+                if (op === 19 && !coreCell(row + 2) && !coreCell(row + 3)) { start = knownMatch(at); }
+                if (!start || (!site(entry, 8) && !directReturns(entry, end))) { setSite(entry, 8, -1); }
+                else {
+                    setSite(entry, 8, 1);
+                    setSite(at, 9, start);
+                }
+            }
+        }
+        at = at + 1;
+    }
+    let changed = false;
+    at = 0;
+    while (at < memory[3]) {
+        const end = site(at, 0);
+        if (end && site(at, 8) === 1) { rewriteReturns(at, end); }
+        const start = site(at, 9);
+        if (start && site(coreCell(coreRecord(at) + 1), 8) === 1) {
+            rewriteMatch(start);
+            setSite(at, 10, 1);
+            changed = true;
+        }
+        at = at + 1;
+    }
+    return changed;
+}

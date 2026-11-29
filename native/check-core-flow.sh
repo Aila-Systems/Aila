@@ -33,6 +33,11 @@ cmp "$work/expected" "$work/actual"
 printf 'ABC\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+"$compiler" --release tests/native/release-scalar-result.ail -o "$work/scalar-result"
+"$work/scalar-result" > "$work/actual"
+printf 'scalar results ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 "$compiler" --release tests/native/release-arena-loops.ail -o "$work/arena-loops"
 "$work/arena-loops" > "$work/actual"
 printf 'arena loops ok\n' > "$work/expected"
