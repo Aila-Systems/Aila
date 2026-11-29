@@ -1,7 +1,9 @@
 use std::env;
 use std::hint::black_box;
 use std::time::Instant;
+mod byte_kernels;
 mod memory;
+use byte_kernels::{byte_kernel_mode, prepare_byte_input, run_byte_kernel};
 use memory::{memory_digest, prepare_memory, run_memory};
 
 fn step(value: i64) -> i64 {
@@ -27,6 +29,12 @@ fn make_bytes(size: i64, seed: i64) -> Vec<u8> {
             (state / 256) as u8
         })
         .collect()
+}
+
+fn byte_digest(input: &[u8]) -> i64 {
+    input.iter().fold(0, |digest, &byte| {
+        (digest * 257 + i64::from(byte)) % 2147483647
+    })
 }
 
 fn run_kernel(mode: &str, seed: i64, work: i64, size: i64, input: &[u8]) -> i64 {
@@ -97,8 +105,16 @@ fn main() {
     assert!((1..=200_000_000).contains(&work));
     assert!((1..=65536).contains(&size));
     assert!((0..=65535).contains(&seed));
-    let input = if mode == "bytes-scan" {
+    let bytes = byte_kernel_mode(mode);
+    let input = if bytes != 0 {
+        prepare_byte_input(size, seed, bytes == 1)
+    } else if mode == "bytes-scan" {
         make_bytes(size, seed)
+    } else {
+        Vec::new()
+    };
+    let peer = if bytes >= 3 {
+        prepare_byte_input(size, seed, bytes == 4)
     } else {
         Vec::new()
     };
@@ -107,15 +123,18 @@ fn main() {
     let (initial_cells, offsets, input_digest) = if use_memory {
         prepare_memory(size as usize, seed)
     } else {
-        let digest = input.iter().fold(0, |digest, &byte| {
-            (digest * 257 + i64::from(byte)) % 2147483647
-        });
+        let mut digest = byte_digest(&input);
+        if bytes >= 3 {
+            digest = (digest * 257 + byte_digest(&peer)) % 2147483647;
+        }
         (Vec::new(), Vec::new(), digest)
     };
     let mut cells = initial_cells.clone();
     let warmup_work = work / 20 + 1;
     let mut warmup = if use_memory {
         run_memory(mode, seed, warmup_work, &mut cells, &offsets)
+    } else if bytes != 0 {
+        run_byte_kernel(bytes, &input, &peer, warmup_work, seed)
     } else {
         run_kernel(mode, seed, warmup_work, size, &input)
     };
@@ -132,6 +151,8 @@ fn main() {
             &mut cells,
             &offsets,
         ))
+    } else if bytes != 0 {
+        black_box(run_byte_kernel(bytes, &input, &peer, black_box(work), seed))
     } else {
         black_box(run_kernel(mode, seed, black_box(work), size, &input))
     };

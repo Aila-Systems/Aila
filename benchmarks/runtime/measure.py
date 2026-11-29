@@ -44,6 +44,9 @@ for operation in ("read-sequential", "read-random", "update-sequential", "update
     kernel = f"memory-{operation}"
     for scale, size, initial_passes in (("short", 64, 500), ("large", 4096, 20)):
         CASES[f"{kernel}-{scale}"] = Case(kernel, size, initial_passes, size)
+for kernel in ("byte-find-tail", "byte-find-miss", "byte-equal", "byte-different-tail"):
+    for scale, size, initial_passes in (("short", 64, 500), ("large", 4096, 20)):
+        CASES[f"{kernel}-{scale}"] = Case(kernel, size, initial_passes)
 
 
 def command_output(command, *, text=True, timeout=120):
@@ -85,10 +88,11 @@ def build(output, ailangc, rustc):
     paths = command_output(dependency_command, text=False).stdout.split(b"\0")
     ailang_inputs = sorted({Path(os.fsdecode(path)) for path in paths if path} | {ailang_source})
     rust_source = HERE / "reference.rs"
+    rust_inputs = [rust_source, HERE / "byte_kernels.rs", HERE / "memory.rs"]
     rust_options = ["--edition=2021", "-C", "opt-level=3", "-C", "target-cpu=x86-64"]
     commands = {
         "ailang": ([ailangc, "--release", ailang_source, "-o", output / "ailang"], ailang_inputs),
-        "rust": ([rustc, *rust_options, rust_source, "-o", output / "rust"], [rust_source, HERE / "memory.rs"]),
+        "rust": ([rustc, *rust_options, rust_source, "-o", output / "rust"], rust_inputs),
     }
     records = {}
     for name, (command, inputs) in commands.items():
