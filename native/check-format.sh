@@ -102,6 +102,9 @@ for dialect in script core packet probe; do
     format --dialect "$dialect" - < "$work/$dialect.actual" > "$work/$dialect.second"
     cmp "$work/$dialect.second" "$work/$dialect.actual"
 done
+printf 'export   enum  Choice{First,Second}\n' | format - > "$work/enum.actual"
+printf 'export enum Choice { First, Second }\n' > "$work/enum.expected"
+cmp "$work/enum.expected" "$work/enum.actual"
 printf 'write  ("ok") ;\r\n' | format - > "$work/crlf"
 printf 'write("ok");\n' > "$work/lf"
 cmp "$work/crlf" "$work/lf"

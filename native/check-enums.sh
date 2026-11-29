@@ -152,4 +152,46 @@ enum Answer { Yes, No, Maybe }
 write(Answer.Maybe < Answer.Yes);
 AILANG
 
+cat > "$work/types.ail" <<'AILANG'
+export enum Choice { First, Second }
+enum Hidden { Private }
+export function choice() -> Choice { return Choice.Second; }
+AILANG
+cat > "$work/exports.ail" <<'AILANG'
+export { Choice as PublicChoice, choice } from "./types.ail";
+AILANG
+cat > "$work/consumer.ail" <<'AILANG'
+import { PublicChoice as Selection, choice } from "./exports.ail";
+import { Choice as Original } from "./types.ail";
+
+class Reader {
+    init() {}
+
+    public method selected(view self) -> Selection { return choice(); }
+}
+
+const reader = new Reader();
+const selected: Original = reader.selected();
+match selected {
+    Selection.First { fail(); }
+    Original.Second { write("second\n"); }
+}
+if (selected !== Selection.Second) { fail(); }
+AILANG
+"$compiler" --safe "$work/consumer.ail" -o "$work/consumer"
+"$work/consumer" > "$work/actual"
+grep -Fxq second "$work/actual"
+reject "unit does not export 'Hidden'" <<'AILANG'
+import { Hidden } from "./types.ail";
+AILANG
+reject "ENUM003 missing match arm for variant 'Second'" <<'AILANG'
+import { Choice } from "./types.ail";
+match Choice.First { Choice.First {} }
+AILANG
+reject 'ENUM004 all match arms must use the same enum' <<'AILANG'
+import { Choice } from "./types.ail";
+enum Local { First, Second }
+match Choice.First { Choice.First {} Local.Second {} }
+AILANG
+
 printf '%s\n' 'native enums ok'
