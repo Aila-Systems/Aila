@@ -1,7 +1,7 @@
 import { signedArithmetic, signedArithmeticWidth, signedCoreOperation, signedLimit, unsignedArithmetic, unsignedArithmeticWidth, unsignedCoreOperation, unsignedMaximum } from "./unsigned-core.ail";
 import { floatCoreOperation } from "./core-operands.ail";
 import { arenaRead, arenaWrite, coreCallSlotBound, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
-import { buildCoreFlow, coreBlockEnd } from "./core-flow.ail";
+import { buildCoreFlow, coreBlockEnd, coreBlockReachable, coreLinearEnd, simplifyCoreFlow } from "./core-flow.ail";
 import { debugEnabled, rememberDebugCall, resetDebugCalls, writeDebugMap } from "./debug-map.ail";
 import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
 import { emitPeHeaders, finishPeCode, peAddressSlot, peArgvImport, peCodeRva, peFfiImport, peSectionRound } from "./pe.ail";
@@ -238,8 +238,8 @@ function division(op) {
     if (op === 8) { emitBytes(0xd08948, 3); } // mov rax, rdx
 }
 
-function binary(op, target, left, right) {
-    loadRegister(0, left);
+function binary(op, target, left, right, accumulator) {
+    if (accumulator !== left) { loadRegister(0, left); }
     if (memory[42] && (op === 4 || op === 5 || op === 9 || op === 10)) {
         let instruction = 0x3b; // cmp rax, memory
         if (op === 4) { instruction = 0x03; } // add rax, memory
@@ -560,7 +560,7 @@ function signedInstruction(code, a, b, c) {
     if (code === 103) { loadRegister(0, b); }
     else {
         width = signedArithmeticWidth(code);
-        binary(signedArithmetic(code), a, b, c);
+        binary(signedArithmetic(code), a, b, c, -1);
     }
     movImmediate(1, signedLimit(width));
     emitBytes(0xc83948, 3); // cmp rax, rcx
@@ -571,18 +571,24 @@ function signedInstruction(code, a, b, c) {
     storeRegister(a);
 }
 
-function coreInstruction(op, a, b, c, windows, index) {
+function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
     if (op === 0) { jump(haltLabel()); }
     else if (op === 1) { jump(failLabel()); }
     else if (op === 2) {
         if (memory[42] && b === 0) { emitBytes(0xc031, 2); } // xor eax, eax in release mode
         else { movImmediate(0, b); }
         storeRegister(a);
-    } else if (op === 3) { loadRegister(0, b); storeRegister(a); }
-    else if (op >= 4 && op <= 10) { binary(op, a, b, c); }
+    } else if (op === 3) {
+        if (accumulator !== b) { loadRegister(0, b); }
+        storeRegister(a);
+    } else if (op >= 4 && op <= 10) { binary(op, a, b, c, accumulator); }
     else if (op === 11) { jump(instructionLabel(a)); }
     else if (op === 12) {
-        if (memory[42]) {
+        if (accumulator === a && comparison) {
+            // setcc, movzx and the slot store preserve the original flags.
+            branch(comparison, instructionLabel(b));
+            return;
+        } else if (memory[42]) {
             registerOperand(0x83, 7, a); // cmp qword [r12+slot], 0
             emitByte(0);
         } else {
@@ -4763,6 +4769,8 @@ function emitElf(layout: ElfLayout) {
 
 function emitCoreRange(start, end, windows) {
     let index = start;
+    let accumulator = -1;
+    let comparison = 0;
     while (index < end) {
         const position = coreRecord(index);
         const op = coreCell(position);
@@ -4773,9 +4781,35 @@ function emitCoreRange(start, end, windows) {
         if (windows) { validateWindowsInstruction(op, c); }
         bind(instructionLabel(index));
         if (debugEnabled()) { memory[186] = index; }
-        coreInstruction(op, a, b, c, windows, index);
+        coreInstruction(op, a, b, c, windows, index, accumulator, comparison);
+        if (op !== 35) {
+            accumulator = -1;
+            comparison = 0;
+            if (memory[42] && op >= 2 && op <= 10) {
+                accumulator = a;
+                if (op === 9) { comparison = 0x85; } // jne after eq
+                if (op === 10) { comparison = 0x8d; } // jge after signed lt
+            }
+        }
         index = index + 1;
     }
+}
+
+function prepareReleaseCore(windows) {
+    if (!memory[42]) { return; }
+    // Verify the original stream, including unreachable instructions, before
+    // the simplifier can erase a target capability check from emission.
+    let index = 0;
+    while (index < memory[3]) {
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        const c = coreCell(at + 3);
+        validateCoreInstruction(op, coreCell(at + 1), coreCell(at + 2), c);
+        if (windows) { validateWindowsInstruction(op, c); }
+        index = index + 1;
+    }
+    buildCoreFlow();
+    simplifyCoreFlow();
 }
 
 function emitMachineCode(windows) {
@@ -4796,9 +4830,11 @@ function emitMachineCode(windows) {
         emitSnapshotCopy(snapshot32Label(), 32);
         let start = 0;
         while (start < memory[3]) {
-            const end = coreBlockEnd(start);
-            emitCoreRange(start, end, windows);
-            start = end;
+            if (coreBlockReachable(start)) {
+                const end = coreLinearEnd(start);
+                emitCoreRange(start, end, windows);
+                start = end;
+            } else { start = coreBlockEnd(start); }
         }
     } else { emitCoreRange(0, memory[3], windows); }
     jump(fallthroughLabel());
@@ -4807,7 +4843,7 @@ function emitMachineCode(windows) {
 export function emitLinuxX86_64() {
     const machine = timingStart(memory[170]);
     memory[5] = 0x7fffffff - imageBase() - workerMappingSize() - 2 * page();
-    if (memory[42]) { buildCoreFlow(); }
+    prepareReleaseCore(false);
     emitMachineCode(false);
     const minimumData = imageBase() + imageDataOffset();
     if (minimumData > dataBase()) {
@@ -4830,7 +4866,7 @@ export function emitWindowsExecutable() {
     const machine = timingStart(memory[170]);
     const dataSize = 15 * page() + 1048576 * 8;
     memory[5] = 0x7fffffff - imageBase() - dataSize - peCodeRva() - page();
-    if (memory[42]) { buildCoreFlow(); }
+    prepareReleaseCore(true);
     emitMachineCode(true);
     // The Windows loader requires adjacent page-aligned PE sections.
     const nextData = imageBase() + peSectionRound(peCodeRva() + memory[0]);

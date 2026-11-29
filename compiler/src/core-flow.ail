@@ -1,19 +1,15 @@
-import { arenaRead, arenaWrite, coreCell, coreRecord, frontStorageIndex } from "./core.ail";
+import { arenaRead, arenaWrite, coreCell, coreRecord, frontStorageIndex, setCoreCell } from "./core.ail";
 
 // The graph keeps lowered instruction indices stable. A block starts at
 // an instruction index and ends just before its next block. Each row holds
-// the signed endpoint, incoming try, work queue, predecessor head, and next
+// the endpoint with entry flags, incoming try, work queue, predecessor head, and next
 // links for the block's two possible local edges.
 function flowCell(index, field) { return arenaRead(6, frontStorageIndex(22, index * 6 + field)); }
 function setFlowCell(index, field, value) { arenaWrite(6, frontStorageIndex(22, index * 6 + field), value); }
 
-export function coreBlockEnd(start) {
-    const bound = flowCell(start, 0);
-    if (bound < 0) { return 0 - bound; }
-    return bound;
-}
-
-export function coreBlockEntry(start) { return flowCell(start, 0) < 0; }
+export function coreBlockEnd(start) { return flowCell(start, 0) / 4; }
+export function coreBlockEntry(start) { return flowCell(start, 0) % 2 === 1; }
+export function coreBlockCatch(start) { return flowCell(start, 0) % 4 >= 2; }
 export function coreBlockPredecessor(start) { return flowCell(start, 3); }
 export function coreEdgeSource(edge) { return (edge - 1) / 2; }
 export function coreNextPredecessor(edge) { return flowCell(coreEdgeSource(edge), 4 + (edge - 1) % 2); }
@@ -25,8 +21,16 @@ function invalidFlow() {
 
 function markLeader(index, entry) {
     if (index < 0 || index >= memory[3]) { invalidFlow(); }
-    if (entry) { setFlowCell(index, 0, -2); }
-    else if (flowCell(index, 0) === 0) { setFlowCell(index, 0, -1); }
+    const known = flowCell(index, 0);
+    if (entry && (known === 0 || known === -1)) { setFlowCell(index, 0, -2); }
+    else if (entry && known === -3) { setFlowCell(index, 0, -4); }
+    else if (known === 0) { setFlowCell(index, 0, -1); }
+}
+
+function markCatch(index) {
+    markLeader(index, false);
+    const known = flowCell(index, 0);
+    if (known === -1 || known === -2) { setFlowCell(index, 0, known - 2); }
 }
 
 function callTarget(at, op) {
@@ -79,6 +83,8 @@ export function coreBlockCallee(start) {
 // state points to the instruction that installed the innermost local try.
 function incomingTry(start) { return flowCell(start, 1); }
 
+export function coreBlockReachable(start) { return incomingTry(start) !== 0; }
+
 function outerTry(state) { return incomingTry(state - 2); }
 function catchTarget(state) { return coreCell(coreRecord(state - 2) + 1); }
 
@@ -124,7 +130,7 @@ function markLeaders() {
         if (op === 13 || op === 19 || op === 28 || op === 34 || op === 42) { markLeader(callee, true); }
         if (op === 25) {
             markLeader(index, false);
-            markLeader(coreCell(at + 1), false);
+            markCatch(coreCell(at + 1));
         }
         if (endsBlock(op) && index + 1 < memory[3]) { markLeader(index + 1, false); }
         index = index + 1;
@@ -135,13 +141,11 @@ function materializeBlocks() {
     let start = 0;
     let queued = 0;
     while (start < memory[3]) {
-        const entry = flowCell(start, 0) === -2;
+        const flags = 0 - flowCell(start, 0) - 1;
         let end = start + 1;
         while (end < memory[3] && flowCell(end, 0) === 0) { end = end + 1; }
-        if (entry) {
-            setFlowCell(start, 0, 0 - end);
-            queued = enqueue(start, 1, queued);
-        } else { setFlowCell(start, 0, end); }
+        setFlowCell(start, 0, end * 4 + flags);
+        if (coreBlockEntry(start)) { queued = enqueue(start, 1, queued); }
         start = end;
     }
     return queued;
@@ -158,6 +162,9 @@ function validateReachable(queued) {
         if (handler >= 0) { queued = connect(start, 1, handler, outerTry(state), queued); }
         if (op === 25) {
             if (start !== tail) { invalidFlow(); }
+            // The machine instruction takes the address even when the try
+            // body has no throwing instruction. Validate and retain it.
+            queued = enqueue(coreCell(coreRecord(tail) + 1), state, queued);
             state = tail + 2;
         } else if (op === 26) {
             if (state === 1) { invalidFlow(); }
@@ -169,6 +176,7 @@ function validateReachable(queued) {
         if (next >= 0 && next !== branch) { queued = connect(start, 0, next, state, queued); }
         visited = visited + 1;
     }
+    setFlowCell(memory[3], 2, queued);
 }
 
 // Called once after lowering. Native image relayout can emit the same graph
@@ -176,4 +184,151 @@ function validateReachable(queued) {
 export function buildCoreFlow() {
     markLeaders();
     validateReachable(materializeBlocks());
+}
+
+function revalidateCoreFlow() {
+    const visited = flowCell(memory[3], 2);
+    let index = 0;
+    while (index < visited) {
+        const start = flowCell(index, 2);
+        setFlowCell(start, 1, 0);
+        setFlowCell(start, 3, 0);
+        index = index + 1;
+    }
+    let queued = 0;
+    let start = 0;
+    while (start < memory[3]) {
+        if (coreBlockEntry(start)) { queued = enqueue(start, 1, queued); }
+        start = coreBlockEnd(start);
+    }
+    validateReachable(queued);
+}
+
+// Per-slot scratch beyond the block table. Each region uses a fresh stamp
+// so a value cannot cross a block boundary or an unsupported instruction.
+function constantRow(slot) { return memory[3] + 1 + slot; }
+function knownConstant(slot, stamp) { return flowCell(constantRow(slot), 0) === stamp; }
+function constantValue(slot) { return flowCell(constantRow(slot), 1); }
+function rememberConstant(slot, stamp, value) {
+    setFlowCell(constantRow(slot), 0, stamp);
+    setFlowCell(constantRow(slot), 1, value);
+}
+
+function setInstruction(at, op, a, b, c) {
+    setCoreCell(at, op);
+    setCoreCell(at + 1, a);
+    setCoreCell(at + 2, b);
+    setCoreCell(at + 3, c);
+}
+
+function writeConstant(at, slot, value) {
+    const word = 0xffffffff + 1;
+    if (value >= 0 && value < word) { setInstruction(at, 2, slot, value, 0); return; }
+    let low = value % word;
+    if (low < 0) { low = low + word; }
+    let high = (value - low) / word;
+    if (high < 0) { high = high + word; }
+    setInstruction(at, 66, slot, low, high);
+}
+
+function evaluateConstant(op, left, right) {
+    if (op === 4) { return left + right; }
+    if (op === 5) { return left - right; }
+    if (op === 6) { return left * right; }
+    if (op === 9) { return left === right; }
+    return left < right;
+}
+
+function foldBlock(start, end) {
+    let changed = false;
+    let stamp = start + 1;
+    let index = start;
+    while (index < end) {
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        const a = coreCell(at + 1);
+        const b = coreCell(at + 2);
+        const c = coreCell(at + 3);
+        if (op === 2) { rememberConstant(a, stamp, b); }
+        else if (op === 66) {
+            const word = 0xffffffff + 1;
+            let high = c;
+            if (high >= 2147483648) { high = high - word; }
+            rememberConstant(a, stamp, high * word + b);
+        } else if (op === 3 || (op >= 4 && op <= 6) || op === 9 || op === 10) {
+            if (knownConstant(b, stamp) && (op === 3 || knownConstant(c, stamp))) {
+                let value = constantValue(b);
+                if (op !== 3) { value = evaluateConstant(op, value, constantValue(c)); }
+                writeConstant(at, a, value);
+                rememberConstant(a, stamp, value);
+                changed = true;
+            } else { setFlowCell(constantRow(a), 0, 0); }
+        } else if (op === 12 && knownConstant(a, stamp)) {
+            if (constantValue(a) === 0) { setInstruction(at, 11, b, 0, 0); }
+            else { setInstruction(at, 35, 0, 0, 0); }
+            changed = true;
+        } else if (op !== 35) { stamp = index + 1; }
+        index = index + 1;
+    }
+    return changed;
+}
+
+function threadForwardBranches() {
+    let changed = false;
+    let index = memory[3];
+    while (index > 0) {
+        index = index - 1;
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        const target = branchTarget(at, op);
+        if (target > index && coreBlockEnd(target) === target + 1 && !coreBlockEntry(target) && !coreBlockCatch(target) && coreCell(coreRecord(target)) === 11) {
+            const next = coreCell(coreRecord(target) + 1);
+            if (next > target) {
+                let field = 1;
+                if (op === 12) { field = 2; }
+                setCoreCell(at + field, next);
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+// Like a basic CFG cleanup, keep all external entries and simplify the
+// edges between them. AILang retains original instruction identities and
+// restricts forwarding to increasing targets, so cycles need no rewriting.
+export function simplifyCoreFlow() {
+    let changed = false;
+    let start = 0;
+    while (start < memory[3]) {
+        const end = coreBlockEnd(start);
+        if (coreBlockReachable(start) && foldBlock(start, end)) { changed = true; }
+        start = end;
+    }
+    if (threadForwardBranches()) { changed = true; }
+    start = 0;
+    while (start < memory[3]) {
+        const end = coreBlockEnd(start);
+        if (end < memory[3] && coreBlockBranch(start) === end) {
+            setInstruction(coreRecord(end - 1), 35, 0, 0, 0);
+            changed = true;
+        }
+        start = end;
+    }
+    if (changed) { revalidateCoreFlow(); }
+}
+
+// Coalesce adjacent blocks only at a unique ordinary fallthrough. In
+// particular, native entry and catch labels never inherit register state.
+export function coreLinearEnd(start) {
+    let block = start;
+    let end = coreBlockEnd(block);
+    while (end < memory[3] && !coreBlockEntry(end) && !coreBlockCatch(end)) {
+        if (coreBlockFallthrough(block) !== end || coreBlockBranch(block) >= 0 || coreBlockException(block) >= 0) { break; }
+        const edge = coreBlockPredecessor(end);
+        if (!edge || coreEdgeSource(edge) !== block || coreNextPredecessor(edge)) { break; }
+        block = end;
+        end = coreBlockEnd(block);
+    }
+    return end;
 }
