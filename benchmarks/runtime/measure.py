@@ -56,6 +56,9 @@ for kernel in ("copy-disjoint", "copy-overlap-left", "copy-overlap-right"):
         CASES[f"{kernel}-{scale}"] = Case(kernel, size, initial_passes, group="copy")
 for kernel in numeric.KERNELS:
     CASES[kernel] = Case(kernel, 1, 100_000, group="numeric")
+for kernel in ("utf8-validate-valid", "utf8-validate-invalid", "utf8-walk", "utf8-find-tail", "utf8-find-miss"):
+    for scale, size, initial_passes in (("short", 64, 500), ("large", 4096, 20)):
+        CASES[f"{kernel}-{scale}"] = Case(kernel, size, initial_passes, group="utf8")
 
 
 def command_output(command, *, text=True, timeout=120):
@@ -101,6 +104,9 @@ def build(output, ailangc, rustc, group):
         ailang_source.write_text(numeric.ailang_source())
         generation_inputs = {HERE / "numbers.ail", HERE / "numeric.py"}
         rust_inputs = [HERE / "numbers.rs"]
+    elif group == "utf8":
+        ailang_source = HERE / "utf8.ail"
+        rust_inputs = [HERE / "utf8.rs"]
     else:
         ailang_source = HERE / "main.ail"
         rust_inputs = [HERE / "reference.rs", HERE / "byte_kernels.rs", HERE / "memory.rs"]
@@ -194,11 +200,44 @@ def copy_oracle(case, iterations, seed):
     return after_copies(iterations), after_copies(iterations // 20 + 1), digest(initial)
 
 
+def utf8_oracle(case, iterations, seed):
+    body_size = case.size - 7
+    blocks, extra = divmod(body_size, 10)
+    text = "".join(chr(65 + (seed + 10 * index) % 26) + "é€🙂" for index in range(blocks))
+    text += "".join(chr(65 + (seed + 10 * blocks + index) % 26) for index in range(extra))
+    data = (text + "終🚀").encode()
+    if case.kernel == "utf8-validate-invalid":
+        data = data[:-1] + b"\xff"
+
+    def digest(octets):
+        result = 0
+        for byte in octets:
+            result = (result * 257 + byte) % 2147483647
+        return result
+
+    input_digest = digest(data)
+    if case.kernel.startswith("utf8-validate-"):
+        try:
+            data.decode()
+            value = -1
+        except UnicodeDecodeError as error:
+            value = error.start
+    elif case.kernel == "utf8-walk":
+        value = sum(map(ord, data.decode()))
+    else:
+        pattern = ("終🚀" if case.kernel == "utf8-find-tail" else "終🎯").encode()
+        value = data.find(pattern)
+        input_digest = (input_digest * 257 + digest(pattern)) % 2147483647
+    return seed + iterations * value, seed + (iterations // 20 + 1) * value, input_digest
+
+
 def expected_pair(case, iterations, seed):
     if case.group == "copy":
         return copy_oracle(case, iterations, seed)
     if case.group == "numeric":
         return numeric.oracle(case.kernel, iterations, seed)
+    if case.group == "utf8":
+        return utf8_oracle(case, iterations, seed)
     return None
 
 
