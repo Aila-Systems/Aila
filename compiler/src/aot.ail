@@ -1,9 +1,10 @@
 import { signedArithmetic, signedArithmeticWidth, signedCoreOperation, signedLimit, unsignedArithmetic, unsignedArithmeticWidth, unsignedCoreOperation, unsignedMaximum } from "./unsigned-core.ail";
-import { floatCoreOperation, immediateScalar, powerOfTwoDivision } from "./core-operands.ail";
+import { floatCoreOperation, immediateScalar, loweredOperandRoles, powerOfTwoDivision } from "./core-operands.ail";
 import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
 import { buildCoreFlow, cacheCoreLeaves, coreBlockEnd, coreBlockReachable, coreLeafResult, coreLinearEnd,
     simplifyCoreFlow } from "./core-flow.ail";
-import { analyzeCoreLiveness, coreCallLiveSlots, coreFlagsOnly, discardDeadCoreValues, markFlagBranches } from "./core-liveness.ail";
+import { analyzeCoreLiveness, coreBlockLiveIn, coreCallLiveSlots, coreFlagsOnly, discardDeadCoreValues, markFlagBranches } from "./core-liveness.ail";
+import { forwardedArenaCall, inlineSlot, planArenaInline } from "./core-inline.ail";
 import { debugEnabled, rememberDebugCall, resetDebugCalls, writeDebugMap } from "./debug-map.ail";
 import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
 import { emitPeHeaders, finishPeCode, peAddressSlot, peArgvImport, peCodeRva, peFfiImport, peSectionRound } from "./pe.ail";
@@ -224,19 +225,26 @@ function registerOperand(op, cpu, slot) {
 function loadRegister(cpu, source) { registerOperand(0x8b, cpu, source); }
 function storeRegister(target) { registerOperand(0x89, 0, target); }
 
-function readValueCell(target) {
+function readValueCell(target, cell, cachedArena) {
     const mapped = label();
     const done = label();
-    loadRegister(0, 1);
-    loadContext(1, valueArenaOffset() + 8);
-    emitBytes(0x03e9c148, 4); // shr rcx, 3
-    emitBytes(0xc83948, 3); // cmp rax, rcx
+    loadRegister(0, cell);
+    if (cachedArena) {
+        emitBytes(0xd8394c, 3); // cmp rax, r11
+    } else {
+        loadContext(1, valueArenaOffset() + 8);
+        emitBytes(0x03e9c148, 4); // shr rcx, 3
+        emitBytes(0xc83948, 3); // cmp rax, rcx
+    }
     branch(0x82, mapped); // unsigned comparison also rejects negative indices
     negativeResult(-22);
     jump(done);
     bind(mapped);
-    loadContext(1, valueArenaOffset());
-    emitBytes(0xc1048b48, 4); // mov rax, [rcx + rax*8]
+    if (cachedArena) { emitBytes(0xc2048b49, 4); } // mov rax, [r10 + rax*8]
+    else {
+        loadContext(1, valueArenaOffset());
+        emitBytes(0xc1048b48, 4); // mov rax, [rcx + rax*8]
+    }
     bind(done);
     storeRegister(target);
 }
@@ -326,12 +334,14 @@ function binary(op, target, left, right, accumulator, flagsOnly) {
     storeRegister(target);
 }
 
-function checkCallStack() {
+function checkCallStackDepth(limit) {
     emitBytes(0xfd8141, 3); // cmp r13d, 65536
-    emitBytes(65536, 4);
+    emitBytes(limit, 4);
     branch(0x83, deepStackLabel());
     checkNativeStack();
 }
+
+function checkCallStack() { checkCallStackDepth(65536); }
 
 // A positive layout encodes the first slot minus one and the count in base
 // 64. A negative layout packs up to five slot numbers, lowest digit first.
@@ -705,19 +715,119 @@ function signedInstruction(code, a, b, c) {
     storeRegister(a);
 }
 
-function inlineValueCall(entry) {
-    const result = coreLeafResult(entry);
-    if (!result) { return false; }
-    checkCallStack();
+function emitLeafResult(result, remap) {
     if (result > 0) {
         const literal = result - 1;
         const low = coreCell(literal + 2);
         if (coreCell(literal) === 66) { floatInstruction(66, 0, low, coreCell(literal + 3)); }
         else { movImmediate(0, low); storeRegister(0); }
     } else if (result !== -1) {
-        loadRegister(0, 0 - result - 1);
+        let source = 0 - result - 1;
+        if (remap) { source = inlineSlot(source); }
+        loadRegister(0, source);
         storeRegister(0);
     }
+}
+
+function inlineValueCall(entry) {
+    const result = coreLeafResult(entry);
+    if (!result) { return false; }
+    checkCallStack();
+    emitLeafResult(result, false);
+    return true;
+}
+
+function conditionalJump(slot, target, accumulator, comparison) {
+    if (accumulator === slot && comparison) {
+        // setcc, movzx and the slot store preserve the original flags.
+        branch(comparison, target);
+        return;
+    }
+    if (memory[42]) {
+        registerOperand(0x83, 7, slot); // cmp qword [r12+slot], 0
+        emitByte(0);
+    } else {
+        loadRegister(0, slot);
+        emitBytes(0xc08548, 3); // test rax, rax
+    }
+    branch(0x84, target);
+}
+
+function copyInlineInputs(entry) {
+    let inputs = u64ShiftRight(coreBlockLiveIn(entry), 1);
+    let slot = 1;
+    while (inputs !== 0u64) {
+        if (u64And(inputs, 1u64) !== 0u64) {
+            const mapped = inlineSlot(slot);
+            if (mapped !== slot) { loadRegister(0, slot); storeRegister(mapped); }
+        }
+        inputs = u64ShiftRight(inputs, 1);
+        slot = slot + 1;
+    }
+}
+
+function emitArenaInlineBlock(start, end, base, done, depth, windows) {
+    bind(base + start);
+    let index = start;
+    let accumulator = -1;
+    let comparison = 0;
+    while (index < end) {
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        if (op !== 35) {
+            const roles = loweredOperandRoles(op);
+            let a = coreCell(at + 1);
+            let b = coreCell(at + 2);
+            let c = coreCell(at + 3);
+            if (roles % 4 === 1) { a = inlineSlot(a); }
+            if (roles / 4 % 4 === 1) { b = inlineSlot(b); }
+            if (roles / 16 % 4 === 1) { c = inlineSlot(c); }
+
+            if (op === 11) { jump(base + a); }
+            else if (op === 12) { conditionalJump(a, base + b, accumulator, comparison); }
+            else if (op === 14) { if (base + index + 1 !== done) { jump(done); } }
+            else if (op === 19) {
+                checkCallStackDepth(depth - 1);
+                emitLeafResult(coreLeafResult(a), true);
+            } else if (op === 33) { readValueCell(a, inlineSlot(1), true); }
+            else { coreInstruction(op, a, b, c, windows, index, accumulator, comparison); }
+
+            accumulator = -1;
+            comparison = 0;
+            if ((op >= 2 && op <= 10) || powerOfTwoDivision(op) || immediateScalar(op)) {
+                accumulator = a;
+                if (op === 9 || op === 109) { comparison = 0x85; }
+                if (op === 10 || op === 110) { comparison = 0x8d; }
+            }
+        }
+        index = index + 1;
+    }
+}
+
+function inlineArenaCall(target, live: u64, windows) {
+    if (live === 0u64 || debugEnabled()) { return false; }
+    let entry = target;
+    let depth = 65536;
+    const forwarded = forwardedArenaCall(entry);
+    if (forwarded >= 0) { entry = forwarded; depth = depth - 1; }
+    const end = planArenaInline(entry, live);
+    if (!end) { return false; }
+    const base = memory[1] - entry;
+    memory[1] = memory[1] + end - entry;
+    const done = label();
+    checkCallStackDepth(depth);
+    copyInlineInputs(entry);
+    // Only scalar operations and private reads execute in an inline body.
+    loadContext(10, valueArenaOffset());
+    loadContext(11, valueArenaOffset() + 8);
+    emitBytes(0x03ebc149, 4); // shr r11, 3 (mapped cells)
+    let block = entry;
+    while (block < end) {
+        const next = coreBlockEnd(block);
+        if (coreBlockReachable(block)) { emitArenaInlineBlock(block, next, base, done, depth, windows); }
+        block = next;
+    }
+    bind(done);
     return true;
 }
 
@@ -739,25 +849,14 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
         const flagsOnly = (op === 109 || op === 110) && coreFlagsOnly(index);
         scalarImmediate(op, a, b, c, accumulator, flagsOnly);
     } else if (op === 11) { jump(instructionLabel(a)); }
-    else if (op === 12) {
-        if (accumulator === a && comparison) {
-            // setcc, movzx and the slot store preserve the original flags.
-            branch(comparison, instructionLabel(b));
-            return;
-        } else if (memory[42]) {
-            registerOperand(0x83, 7, a); // cmp qword [r12+slot], 0
-            emitByte(0);
-        } else {
-            loadRegister(0, a);
-            emitBytes(0xc08548, 3); // test rax, rax
-        }
-        branch(0x84, instructionLabel(b));
-    } else if (op === 13 || op === 19) {
+    else if (op === 12) { conditionalJump(a, instructionLabel(b), accumulator, comparison); }
+    else if (op === 13 || op === 19) {
         if (memory[42] && op === 19 && !b && !c && inlineValueCall(a)) { return; }
         if (b !== 0) { checkResourceStack(); }
         if (c !== 0) { loadRegister(0, c - 1); saveContext(0, passedTransaction()); }
         let live = 0u64;
         if (op === 19 && memory[42]) { live = coreCallLiveSlots(index); }
+        if (!b && !c && inlineArenaCall(a, live, windows)) { return; }
         coreCall(instructionLabel(a), op === 19, live);
     } else if (op === 14) { coreReturn(); }
     else if (op === 15) { call(readLabel()); storeRegister(a); }
@@ -786,7 +885,7 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
     } else if (op === 30 || op === 31) { atomicMemory(op, a, b, c); }
     else if (op === 32) { loadRegister(0, b); call(ioArgsLabel()); storeRegister(a); }
     else if (op === 33) {
-        if (c === 57) { readValueCell(a); }
+        if (c === 57) { readValueCell(a, 1, false); }
         else if (c === 107) { call(findByteLabel()); storeRegister(a); }
         else { loadRegister(0, b); call(recordIoLabel()); storeRegister(a); }
     } else if (op === 34) {
