@@ -237,16 +237,18 @@ sed 's/init() { super.init(); }/init() {}/' "$work/inheritance.ail" > "$work/bas
 reject "OOP023 super.init must be the first action of the constructor" "$work/base-init.ail"
 
 cat > "$work/reborrow.ail" <<'AIL'
+protocol Setter { method set(use self, value: i64); }
 open class Base {
     count: i64;
     init(value: i64) { self.count = value; }
     public method size(view self) -> i64 { return self.count; }
-    public method set(use self, value: i64) {
+    public virtual method set(use self, value: i64) {
         if (value < 0) { throw 91; }
         self.count = value;
     }
     public method consume(take self) -> i64 { return self.count; }
 }
+impl Setter for Base;
 class Child extends Base {
     offset: i64;
     init(value: i64, offset: i64) { super.init(value); self.offset = offset; }
@@ -258,16 +260,25 @@ class Child extends Base {
     public method finish(take self) -> i64 { return super.consume(); }
 }
 
+function setProtocol(use owner: Setter, value: i64) { (use owner).set(value); }
+
 const child = new Child(11, 5);
 if (child.total() !== 16) { fail(); }
 (use child).reset(-1);
 if (child.total() !== 13) { fail(); }
 (use child).reset(18);
-if (child.total() !== 19 || (give child).finish() !== 18) { fail(); }
+if (child.total() !== 19) { fail(); }
+try { setProtocol(use child, -1); fail(); }
+catch (error) { if (error !== 91) { throw error; } }
+if (child.total() !== 19) { fail(); }
+setProtocol(use child, 20);
+if (child.total() !== 21 || (give child).finish() !== 20) { fail(); }
 write("super borrows and move ok\n");
 AIL
 "$compiler" --safe "$work/reborrow.ail" -o "$work/reborrow"
 [ "$("$work/reborrow")" = 'super borrows and move ok' ]
+"$compiler" --safe --release "$work/reborrow.ail" -o "$work/reborrow-release"
+[ "$("$work/reborrow-release")" = 'super borrows and move ok' ]
 sed 's/return super.consume();/super.consume(); return self.offset;/' "$work/reborrow.ail" > "$work/late-move.ail"
 reject 'OOP025 a consuming super call must be the returned expression' "$work/late-move.ail"
 printf '%s\n' 'Virtual calls, shared base layout, super dispatch and receiver restoration verified.'
@@ -310,6 +321,8 @@ printf '%s\n' 'Declaration order and inheritance diagnostics verified.'
 sed -n '/^```ail$/,/^```$/p' tech_doc/BACKLOG-OOP.md | sed '/^```/d' > "$work/protocol.ail"
 "$compiler" --safe "$work/protocol.ail" -o "$work/protocol"
 "$work/protocol"
+"$compiler" --safe --release "$work/protocol.ail" -o "$work/protocol-release"
+"$work/protocol-release"
 cp "$work/protocol.ail" "$work/repeated-impl.ail"
 printf '%s\n' 'impl Measure for Page;' >> "$work/repeated-impl.ail"
 reject "OOP034 duplicate protocol conformance 'Measure'" "$work/repeated-impl.ail"
@@ -434,6 +447,9 @@ AIL
 "$compiler" --manifest-path "$work/ailang.toml" "$work/owned-protocol.ail" -o "$work/owned-protocol" 2>"$work/compiler.err"
 (cd "$work" && ulimit -n 32 && ./owned-protocol 2> run.err)
 [ ! -s "$work/run.err" ]
+"$compiler" --release --manifest-path "$work/ailang.toml" "$work/owned-protocol.ail" -o "$work/owned-protocol-release"
+(cd "$work" && ulimit -n 32 && ./owned-protocol-release 2> release.err)
+[ ! -s "$work/release.err" ]
 printf '%s\n' 'Cross-package inheritance and cleanup through consuming protocol dispatch verified.'
 
 printf 'A' > "$work/payload"
