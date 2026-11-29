@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 MAX_ITERATIONS = 200_000_000
 NANOSECONDS_PER_MS = 1_000_000
+CLOCK_RESOLUTION_NS = {"ailang": NANOSECONDS_PER_MS, "rust": 1}
 
 
 class Case(NamedTuple):
@@ -147,7 +148,9 @@ def calibrate(output, case, seed, minimum, maximum):
         low, high = sorted(sample["elapsed_ns"] for sample in pair.values())
         if low >= minimum and high <= maximum:
             break
-        wanted = math.ceil(iterations * minimum * 1.2 / max(low, NANOSECONDS_PER_MS))
+        estimated_low = min(max(sample["elapsed_ns"], CLOCK_RESOLUTION_NS[engine])
+                            for engine, sample in pair.items())
+        wanted = math.ceil(iterations * minimum * 1.2 / estimated_low)
         allowed = int(iterations * maximum * 0.8 / max(high, NANOSECONDS_PER_MS))
         following = max(1, min(wanted, allowed, MAX_ITERATIONS))
         if following == iterations or (high <= maximum and following < iterations):
