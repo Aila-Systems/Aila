@@ -32,4 +32,18 @@ cmp "$work/expected" "$work/actual"
 "$work/release-flow" > "$work/actual"
 printf 'ABC\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
+
+cat > "$work/arena-output.ail" <<'AIL'
+import { byteAt } from "std/bytes";
+const bytes = Bytes("AB");
+let index = 0;
+while (index < 8194) {
+    write(byteAt(bytes, index % 2));
+    index = index + 1;
+}
+AIL
+"$compiler" --release "$work/arena-output.ail" -o "$work/arena-output"
+"$work/arena-output" > "$work/actual"
+LC_ALL=C awk 'BEGIN { for (i = 0; i < 4097; i++) printf "AB" }' > "$work/expected"
+cmp "$work/expected" "$work/actual"
 printf '%s\n' 'Core blocks, handler edges, constant folding, slot liveness and native release effects verified.'
