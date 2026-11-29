@@ -27,6 +27,7 @@ class Case(NamedTuple):
     size: int
     initial_iterations: int
     operations_per_iteration: int = 1
+    group: str = "runtime"
 
 
 CASES = {
@@ -47,6 +48,9 @@ for operation in ("read-sequential", "read-random", "update-sequential", "update
 for kernel in ("byte-find-tail", "byte-find-miss", "byte-equal", "byte-different-tail"):
     for scale, size, initial_passes in (("short", 64, 500), ("large", 4096, 20)):
         CASES[f"{kernel}-{scale}"] = Case(kernel, size, initial_passes)
+for kernel in ("copy-disjoint", "copy-overlap-left", "copy-overlap-right"):
+    for scale, size, initial_passes in (("short", 64, 500), ("large", 4096, 20)):
+        CASES[f"{kernel}-{scale}"] = Case(kernel, size, initial_passes, group="copy")
 
 
 def command_output(command, *, text=True, timeout=120):
@@ -82,17 +86,20 @@ def timed(command, output, name, *, timeout):
     }
 
 
-def build(output, ailangc, rustc):
-    ailang_source = HERE / "main.ail"
+def build(output, ailangc, rustc, group):
+    if group == "copy":
+        ailang_source = HERE / "copy.ail"
+        rust_inputs = [HERE / "copy.rs"]
+    else:
+        ailang_source = HERE / "main.ail"
+        rust_inputs = [HERE / "reference.rs", HERE / "byte_kernels.rs", HERE / "memory.rs"]
     dependency_command = [ailangc, "--dependencies", ailang_source]
     paths = command_output(dependency_command, text=False).stdout.split(b"\0")
     ailang_inputs = sorted({Path(os.fsdecode(path)) for path in paths if path} | {ailang_source})
-    rust_source = HERE / "reference.rs"
-    rust_inputs = [rust_source, HERE / "byte_kernels.rs", HERE / "memory.rs"]
     rust_options = ["--edition=2021", "-C", "opt-level=3", "-C", "target-cpu=x86-64"]
     commands = {
         "ailang": ([ailangc, "--release", ailang_source, "-o", output / "ailang"], ailang_inputs),
-        "rust": ([rustc, *rust_options, rust_source, "-o", output / "rust"], rust_inputs),
+        "rust": ([rustc, *rust_options, rust_inputs[0], "-o", output / "rust"], rust_inputs),
     }
     records = {}
     for name, (command, inputs) in commands.items():
@@ -145,13 +152,45 @@ def run_pair(output, case, iterations, seed, order):
     return {engine: run_case(output, engine, case, iterations, seed) for engine in order}
 
 
+def copy_oracle(case, iterations, seed):
+    size = case.size
+    disjoint = case.kernel == "copy-disjoint"
+    length = 2 * size + 3 if disjoint else size + 3
+    initial = []
+    state = seed
+    for index in range(length):
+        state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
+        initial.append((state << 16) + index)
+
+    def digest(cells):
+        result = 0
+        for cell in cells:
+            result = (result * 257 + cell) % 2147483647
+        return result
+
+    def after_copies(count):
+        cells = initial.copy()
+        if disjoint:
+            cells[size + 2:2 * size + 2] = initial[1:size + 1]
+        elif case.kernel == "copy-overlap-left":
+            for index in range(1, size + 1):
+                cells[index] = initial[min(index + count, size + 1)]
+        else:
+            for index in range(2, size + 2):
+                cells[index] = initial[max(index - count, 1)]
+        return digest(cells)
+
+    return after_copies(iterations), after_copies(iterations // 20 + 1), digest(initial)
+
+
 def calibrate(output, case, seed, minimum, maximum):
     iterations = case.initial_iterations
     attempts = []
     for round_number in range(8):
         order = ("rust", "ailang") if round_number % 2 else ("ailang", "rust")
         pair = run_pair(output, case, iterations, seed, order)
-        verify_pair(case, pair)
+        expected = copy_oracle(case, iterations, seed) if case.group == "copy" else None
+        verify_pair(case, pair, expected)
         attempts.append({"iterations": iterations, "samples": pair})
         low, high = sorted(sample["elapsed_ns"] for sample in pair.values())
         if low >= minimum and high <= maximum:
@@ -178,7 +217,7 @@ def measure(output, name, case, args):
     inputs = {"kernel": case.kernel, "iterations": iterations, "size": case.size, "seed": args.seed}
     input_sha256 = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     operations = iterations * case.operations_per_iteration
-    expected = None
+    expected = copy_oracle(case, iterations, args.seed) if case.group == "copy" else None
     samples = []
     for round_number in range(args.repeats):
         order = ("ailang", "rust") if round_number % 2 == 0 else ("rust", "ailang")
@@ -197,6 +236,7 @@ def measure(output, name, case, args):
     else:
         status = "INCONCLUSIVE"
     return {
+        "build_group": case.group,
         "input": inputs,
         "input_sha256": input_sha256,
         "operations": operations,
@@ -255,6 +295,10 @@ def main():
     print(f"Report {report}", flush=True)
     cpu_model = next(line.partition(":")[2].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                      if line.startswith("model name"))
+    selected = dict.fromkeys(args.case or CASES)
+    groups = {CASES[name].group for name in selected}
+    ailangc = executable(args.ailangc)
+    rustc = executable(args.rustc)
     result = {
         "platform": platform.platform(),
         "cpu": cpu,
@@ -264,11 +308,18 @@ def main():
         "tree_status": command_output(["git", "status", "--porcelain"]).stdout.splitlines(),
         "minimum_elapsed_ns": args.min_ms * NANOSECONDS_PER_MS,
         "calibration_cap_ns": args.max_ms * NANOSECONDS_PER_MS,
-        "builds": build(output, executable(args.ailangc), executable(args.rustc)),
         "cases": {},
     }
-    for name in dict.fromkeys(args.case or CASES):
-        row = measure(output, name, CASES[name], args)
+    if "runtime" in groups:
+        result["builds"] = build(output, ailangc, rustc, "runtime")
+    copy_output = output / "copy"
+    if "copy" in groups:
+        copy_output.mkdir(exist_ok=True)
+        result["copy_builds"] = build(copy_output, ailangc, rustc, "copy")
+    for name in selected:
+        case = CASES[name]
+        case_output = copy_output if case.group == "copy" else output
+        row = measure(case_output, name, case, args)
         result["cases"][name] = row
         report.write_text(json.dumps(result, indent=2) + "\n")
         ratio = row["median_paired_ratio"]
