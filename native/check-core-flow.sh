@@ -23,8 +23,13 @@ done
 printf 'Core simplification ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+"$compiler" --manifest-path compiler/ailang.toml compiler/tests/core-liveness.ail -o "$work/liveness"
+"$work/liveness" > "$work/actual"
+printf 'Core liveness ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 "$compiler" --release tests/native/release-flow.ail -o "$work/release-flow"
 "$work/release-flow" > "$work/actual"
 printf 'ABC\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
-printf '%s\n' 'Core blocks, handler edges, constant folding and native release effects verified.'
+printf '%s\n' 'Core blocks, handler edges, constant folding, slot liveness and native release effects verified.'

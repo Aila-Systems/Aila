@@ -1,8 +1,9 @@
 import { signedArithmetic, signedArithmeticWidth, signedCoreOperation, signedLimit, unsignedArithmetic, unsignedArithmeticWidth, unsignedCoreOperation, unsignedMaximum } from "./unsigned-core.ail";
 import { floatCoreOperation } from "./core-operands.ail";
-import { arenaRead, arenaWrite, coreCallSlotBound, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
+import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
 import { buildCoreFlow, cacheCoreLeaves, coreBlockEnd, coreBlockReachable, coreLeafResult, coreLinearEnd,
     simplifyCoreFlow } from "./core-flow.ail";
+import { analyzeCoreLiveness, coreCallLiveSlots } from "./core-liveness.ail";
 import { debugEnabled, rememberDebugCall, resetDebugCalls, writeDebugMap } from "./debug-map.ail";
 import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
 import { emitPeHeaders, finishPeCode, peAddressSlot, peArgvImport, peCodeRva, peFfiImport, peSectionRound } from "./pe.ail";
@@ -287,10 +288,32 @@ function checkCallStack() {
     checkNativeStack();
 }
 
-function snapshotSlots(bound) {
-    if (bound <= 0 || bound > 32) { return 63; }
-    if (bound <= 16) { return 16; }
-    if (bound <= 24) { return 24; }
+// A positive layout is a contiguous prefix. A negative layout packs up to
+// five slot numbers in base 64, with the lowest digit first on the stack.
+function snapshotLayout(live: u64) -> i64 {
+    if (live === 0u64) { return 63; }
+    let packed = 0;
+    let scale = 1;
+    let count = 0;
+    let highest = 0;
+    let slot = 1;
+    let remaining = u64ShiftRight(live, 1);
+    while (remaining !== 0u64) {
+        if (u64And(remaining, 1u64) !== 0u64) {
+            count = count + 1;
+            highest = slot;
+            if (count <= 5) {
+                packed = packed + scale * slot;
+                scale = scale * 64;
+            }
+        }
+        slot = slot + 1;
+        remaining = u64ShiftRight(remaining, 1);
+    }
+    if (count <= 5) { return 0 - packed; }
+    if (highest > 32) { return 63; }
+    if (highest <= 16) { return 16; }
+    if (highest <= 24) { return 24; }
     return 32;
 }
 
@@ -330,20 +353,58 @@ function emitSnapshotCopy(entry, slots) {
     emitByte(0xc3);
 }
 
-// Both layouts start with the previous apply frame. In release the next
-// word stores the saved slot count for exception unwinding.
+// Both modes start with the previous apply frame. In release the next word
+// describes the snapshot for exception unwinding.
 function savedSlotsOffset() {
     if (memory[42]) { return 16; }
     return 8;
 }
 
-function coreCall(target, save, slotBound) {
+function smallSnapshotCall(target, layout) {
+    let remaining = 0 - layout;
+    let reverse = 0;
+    let slots = 0;
+    while (remaining) {
+        reverse = reverse * 64 + remaining % 64;
+        slots = slots + 1;
+        remaining = remaining / 64;
+    }
+    if (slots % 2) { emitBytes(0x08ec8348, 4); } // align the frame with space above the slots
+    while (reverse) {
+        registerOperand(0xff, 6, reverse % 64); // push qword [r12 + slot]
+        reverse = reverse / 64;
+    }
+    emitByte(0x68); emitBytes(0xffffffff + 1 + layout, 4); // push signed layout
+    loadContext(1, activeApply());
+    emitByte(0x51); // push previous apply frame
+    saveContext(4, activeApply());
+    call(target);
+    emitByte(0x59); // pop previous apply frame
+    saveContext(1, activeApply());
+    emitBytes(0x08c48348, 4); // discard the layout
+    remaining = 0 - layout;
+    while (remaining) {
+        registerOperand(0x8f, 0, remaining % 64); // pop qword [r12 + slot]
+        remaining = remaining / 64;
+    }
+    if (slots % 2) { emitBytes(0x08c48348, 4); } // discard alignment padding
+}
+
+function coreCall(target, save, live: u64) {
     const debug = debugEnabled();
-    const slots = snapshotSlots(slotBound);
-    const offset = savedSlotsOffset();
-    let frameSize = 512;
     checkCallStack();
     emitBytes(0xc5ff41, 3); // inc r13d
+    let slots = 63;
+    if (memory[42] && save) {
+        slots = snapshotLayout(live);
+        if (slots <= 0) {
+            smallSnapshotCall(target, slots);
+            emitBytes(0xcdff41, 3); // dec r13d
+            return;
+        }
+    }
+    const offset = savedSlotsOffset();
+    let frameSize = 512;
     if (save) {
         if (memory[42]) { frameSize = (offset + slots * 8 + 15) / 16 * 16; }
         emitBytes(0xec8148, 3); // sub rsp, snapshot size
@@ -635,9 +696,9 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
         if (memory[42] && op === 19 && !b && !c && inlineValueCall(a)) { return; }
         if (b !== 0) { checkResourceStack(); }
         if (c !== 0) { loadRegister(0, c - 1); saveContext(0, passedTransaction()); }
-        let bound = 0;
-        if (op === 19 && memory[42]) { bound = coreCallSlotBound(index); }
-        coreCall(instructionLabel(a), op === 19, bound);
+        let live = 0u64;
+        if (op === 19 && memory[42]) { live = coreCallLiveSlots(index); }
+        coreCall(instructionLabel(a), op === 19, live);
     } else if (op === 14) { coreReturn(); }
     else if (op === 15) { call(readLabel()); storeRegister(a); }
     else if (op === 16) { loadRegister(0, a); call(writeLabel()); }
@@ -670,7 +731,7 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
     } else if (op === 34) {
         loadRegister(0, a); loadRegister(1, b);
         saveContext(0, 8); saveContext(1, 16);
-        coreCall(instructionLabel(c), true, 0);
+        coreCall(instructionLabel(c), true, 0u64);
         loadRegister(0, 0); storeRegister(a);
     } else if (op === 35) { return; } // a type-dependent instruction eliminated by the frontend
     else if (op >= 36 && op <= 38) { ownershipInstruction(op, a, b, c, windows); }
@@ -747,7 +808,7 @@ function resourceRuntimeCall(entry, windows) {
     storeU32(inResourceRuntime(), 1);
     movImmediate(0, 0); saveContext(0, activeHandler());
     emitBytes(0xed3145, 3); // xor r13d, r13d
-    coreCall(instructionLabel(entry - 1), true, 0);
+    coreCall(instructionLabel(entry - 1), true, 0u64);
     loadContext(0, stackFloor());
     emitBytes(0x0548, 2); emitBytes(resourceStackSize(), 4);
     saveContext(0, stackFloor());
@@ -3034,6 +3095,34 @@ function storeU32(address, value) {
     emitBytes(value, 4);
 }
 
+function restoreApplySlots(transfer) {
+    if (!memory[42]) {
+        contextAddress(7, 8);
+        movImmediate(1, 63);
+        emitBytes(0xa548f3, 3); // rep movsq
+        return;
+    }
+    const sparse = label();
+    emitBytes(0xf84e8b48, 4); // mov rcx, [rsi - 8] (layout)
+    emitBytes(0xc985, 2); // test ecx, ecx
+    branch(0x88, sparse); // js sparse
+    contextAddress(7, 8);
+    emitBytes(0xa548f3, 3); // rep movsq
+    jump(transfer);
+
+    bind(sparse);
+    emitBytes(0xd9f7, 2); // neg ecx
+    const next = label();
+    bind(next);
+    emitBytes(0xca89, 2); // mov edx, ecx
+    emitBytes(0x3fe283, 3); // and edx, 63
+    emitBytes(0x1e8b4c, 3); // mov r11, [rsi]
+    emitBytes(0xd41c894d, 4); // mov [r12 + rdx*8], r11
+    emitBytes(0x08c68348, 4); // add rsi, 8
+    emitBytes(0x06e9c1, 3); // shr ecx, 6
+    branch(0x85, next);
+}
+
 function raiseRuntime(windows) {
     const worker = label();
     const main = label();
@@ -3052,10 +3141,7 @@ function raiseRuntime(windows) {
     emitBytes(0x128b48, 3); // mov rdx, [rdx] (previous apply)
     emitBytes(0xd13949, 3);
     branch(0x85, next);
-    contextAddress(7, 8);
-    if (memory[42]) { emitBytes(0xf84e8b48, 4); } // mov rcx, [rsi - 8] (saved slot count)
-    else { movImmediate(1, 63); }
-    emitBytes(0xa548f3, 3); // rep movsq
+    restoreApplySlots(transfer);
     bind(transfer);
     saveContext(9, activeApply());
     storeRegister(0);
@@ -4838,9 +4924,11 @@ function prepareReleaseCore(windows) {
     // Verify the original stream, including unreachable instructions, before
     // the simplifier can erase a target capability check from emission.
     let index = 0;
+    let unframedCalls = false;
     while (index < memory[3]) {
         const at = coreRecord(index);
         const op = coreCell(at);
+        if (op === 13) { unframedCalls = true; }
         const c = coreCell(at + 3);
         validateCoreInstruction(op, coreCell(at + 1), coreCell(at + 2), c);
         if (windows) { validateWindowsInstruction(op, c); }
@@ -4849,6 +4937,8 @@ function prepareReleaseCore(windows) {
     buildCoreFlow();
     simplifyCoreFlow();
     cacheCoreLeaves();
+    // A raw unframed call can pass values back in arbitrary slots.
+    if (!unframedCalls) { analyzeCoreLiveness(); }
 }
 
 function emitMachineCode(windows) {
