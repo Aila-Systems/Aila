@@ -5,8 +5,9 @@ import { buildCoreFlow, cacheCoreLeaves, coreBlockEnd, coreBlockReachable, coreL
     simplifyCoreFlow } from "./core-flow.ail";
 import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiveSlots, coreFlagsOnly,
     discardDeadCoreValues, markFlagBranches } from "./core-liveness.ail";
-import { forwardedArenaCall, inlineSlot, planArenaInline } from "./core-inline.ail";
-import { loopRegisterSlot, loopWritesRegister, planLoopRegisters } from "./core-loop.ail";
+import { forwardedArenaCall, inlineSlot, planArenaInline, planLoopArenaInline } from "./core-inline.ail";
+import { byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndex, byteLoopIndexCopy, byteLoopLimit, byteLoopSum,
+    loopInlineSaved, loopRegisterSlot, loopUsesArena, loopWritesRegister, planLoopRegisters } from "./core-loop.ail";
 import { debugEnabled, rememberDebugCall, resetDebugCalls, writeDebugMap } from "./debug-map.ail";
 import { printDecimal, rejectBackendOperation } from "./diagnostics.ail";
 import { emitPeHeaders, finishPeCode, peAddressSlot, peArgvImport, peCodeRva, peFfiImport, peSectionRound } from "./pe.ail";
@@ -240,13 +241,18 @@ function storeRegister(target) { registerOperand(0x89, 0, target); }
 // Loop emission uses workspace cell 196 as its active flag, 197..198 for
 // the Core interval, 199..200 for native entry and exit, 201..203 for trap
 // stubs, and 204..206 for the promoted slots. Cell 207 enables planning.
+// Arena loops use 208 for optimized labels, 209 for the arena layout,
+// and 210 for the fallback header while emitting its original body.
+// Cells 211..213 identify a direct byte read and its unused argument copies.
 // R8, R12..R15 and RBX keep their runtime roles.
 function loopCpu(index) {
+    if (memory[209]) { return index + 6; }
     if (index === 0) { return 9; }
     return index + 5;
 }
 
 function loopOperand(slot) {
+    if (slot === 0 && memory[211]) { return -9; }
     if (slot > 0) {
         let index = 0;
         while (index < 3) {
@@ -258,6 +264,7 @@ function loopOperand(slot) {
 }
 
 function spillLoopRegisters() {
+    if (memory[211]) { saveContext(9, 0); }
     let index = 0;
     while (index < 3) {
         const slot = memory[204 + index];
@@ -270,7 +277,9 @@ function loopTarget(target) {
     if (memory[196]) {
         if (target === memory[197]) { return memory[199]; } // entered by a backedge
         if (target === memory[198]) { return memory[200]; } // publish slots on exit
+        if (memory[208]) { return memory[208] + target; }
     }
+    if (memory[210] && target === memory[197]) { return memory[210]; }
     return instructionLabel(target);
 }
 
@@ -407,11 +416,17 @@ function binary(op, target, left, right, accumulator, flagsOnly) {
     storeRegister(target);
 }
 
-function checkCallStackDepth(limit) {
+function testCallStack(limit, rejected) {
     emitBytes(0xfd8141, 3); // cmp r13d, 65536
     emitBytes(limit, 4);
-    branch(0x83, deepStackLabel());
-    checkNativeStack();
+    branch(0x83, rejected);
+    contextOperand(0x3b, 4, stackFloor(), true); // cmp rsp, [r12 + stackFloor]
+    branch(0x82, rejected);
+}
+
+function checkCallStackDepth(limit) {
+    if (memory[196] && memory[209]) { return; }
+    testCallStack(limit, deepStackLabel());
 }
 
 function checkCallStack() { checkCallStackDepth(65536); }
@@ -835,8 +850,10 @@ function copyInlineInputs(entry) {
     while (inputs !== 0u64) {
         if (u64And(inputs, 1u64) !== 0u64) {
             const mapped = inlineSlot(slot);
-            if (mapped < 0) { loadRegister(0 - mapped, slot); }
-            else if (mapped !== slot) { loadRegister(0, slot); storeRegister(mapped); }
+            let source = slot;
+            if (memory[196]) { source = loopOperand(slot); }
+            if (mapped < 0) { loadRegister(0 - mapped, source); }
+            else if (mapped !== source) { loadRegister(0, source); storeRegister(mapped); }
         }
         inputs = u64ShiftRight(inputs, 1);
         slot = slot + 1;
@@ -885,13 +902,105 @@ function emitArenaInlineBlock(start, end, base, done, depth, windows) {
     }
 }
 
+function loadArenaRegisters() {
+    loadContext(10, valueArenaOffset());
+    loadContext(11, valueArenaOffset() + 8);
+    emitBytes(0x03ebc149, 4); // shr r11, 3 (mapped cells)
+}
+
+function guardByteLoop(fallback) {
+    loadArenaRegisters();
+    loadRegister(0, byteLoopHandle());
+    emitBytes(0x13f88348, 4); // cmp rax, 19 (first record cell)
+    branch(0x82, fallback);
+    emitBytes(0xd8394c, 3); // cmp rax, r11 (mapped cells)
+    branch(0x83, fallback);
+    loadRegister(1, byteLoopIndex());
+    emitBytes(0xc98548, 3); // test rcx, rcx
+    branch(0x88, fallback);
+    loadRegister(2, byteLoopLimit());
+    emitBytes(0xd13948, 3); // cmp rcx, rdx (first index, exclusive limit)
+    branch(0x8f, fallback);
+    emitBytes(0xc2143b49, 4); // cmp rdx, [r10 + rax*8] (length)
+    branch(0x8f, fallback);
+
+    emitBytes(0xc32949, 3); // sub r11, rax
+    emitBytes(0xcbff49, 3); // dec r11
+    emitBytes(0xebd149, 3); // shr r11, 1 (mapped fields)
+    emitBytes(0xda394c, 3); // cmp rdx, r11
+    branch(0x87, fallback);
+    emitBytes(0x1a8b4d, 3); // mov r11, [r10] (allocated end)
+    emitBytes(0xd8394c, 3); // cmp rax, r11
+    branch(0x8d, fallback);
+    emitBytes(0xc32949, 3); // sub r11, rax
+    emitBytes(0xcbff49, 3); // dec r11
+    emitBytes(0xebd149, 3); // shr r11, 1 (allocated fields)
+    emitBytes(0xda394c, 3); // cmp rdx, r11
+    branch(0x87, fallback);
+
+    emitBytes(0x48448d48, 4); emitByte(2); // lea rax, [rax + rcx*2 + 2]
+    emitBytes(0xc2148d4d, 4); // lea r10, [r10 + rax*8] (first byte)
+}
+
+function loadByteSumLane(offset, high) {
+    if (high) { emitBytes(0x160f41, 3); } // movhps xmm1, qword ptr [r10 + offset]
+    else { emitBytes(0x7e0f41f3, 4); } // movq xmm1, qword ptr [r10 + offset]
+    if (!offset) { emitByte(0x0a); }
+    else if (offset < 128) { emitByte(0x4a); emitByte(offset); }
+    else { emitByte(0x8a); emitBytes(offset, 4); }
+}
+
+function emitByteSum(total) {
+    const vector = label();
+    const reduce = label();
+    const tail = label();
+    const done = label();
+    emitBytes(0xd68948, 3); // mov rsi, rdx (exclusive limit)
+    emitBytes(0xce2948, 3); // sub rsi, rcx (remaining cells)
+    emitBytes(0xc0570f, 3); // xorps xmm0, xmm0
+    emitBytes(0xd2570f, 3); // xorps xmm2, xmm2
+    emitBytes(0x10fe8348, 4); // cmp rsi, 16
+    branch(0x82, reduce);
+    bind(vector);
+    let pair = 0;
+    while (pair < 8) {
+        loadByteSumLane(pair * 32, false);
+        loadByteSumLane(pair * 32 + 16, true);
+        if (pair % 2) { emitBytes(0xd1d40f66, 4); } // paddq xmm2, xmm1
+        else { emitBytes(0xc1d40f66, 4); } // paddq xmm0, xmm1
+        pair = pair + 1;
+    }
+    emitBytes(0xc28149, 3); emitBytes(256, 4); // add r10, 16 tag/value pairs
+    emitBytes(0x10ee8348, 4); // sub rsi, 16
+    emitBytes(0x10fe8348, 4); // cmp rsi, 16
+    branch(0x83, vector);
+    bind(reduce);
+    emitBytes(0xc2d40f66, 4); // paddq xmm0, xmm2
+    emitBytes(0xc8120f, 3); // movhlps xmm1, xmm0
+    emitBytes(0xc1d40f66, 4); // paddq xmm0, xmm1
+    emitBytes(0x7e0f4866, 4); emitByte(0xc0); // movq rax, xmm0
+    registerOperand(0x03, 0, total);
+    emitBytes(0xf68548, 3); // test rsi, rsi
+    branch(0x84, done);
+    bind(tail);
+    emitBytes(0x020349, 3); // add rax, [r10]
+    emitBytes(0x10c28349, 4); // add r10, 16
+    emitBytes(0xceff48, 3); // dec rsi
+    branch(0x85, tail);
+    bind(done);
+    storeRegister(total);
+    saveContext(2, byteLoopIndex() * 8);
+}
+
 function inlineArenaCall(target, live: u64, windows) {
     if (live === 0u64 || debugEnabled()) { return false; }
     let entry = target;
     let depth = 65536;
     const forwarded = forwardedArenaCall(entry);
     if (forwarded >= 0) { entry = forwarded; depth = depth - 1; }
-    const end = planArenaInline(entry, live);
+    let end = 0;
+    if (memory[196]) { end = planLoopArenaInline(entry, loopInlineSaved(live)); }
+    else { end = planArenaInline(entry, live); }
     if (!end) { return false; }
     const base = memory[1] - entry;
     memory[1] = memory[1] + end - entry;
@@ -899,9 +1008,7 @@ function inlineArenaCall(target, live: u64, windows) {
     checkCallStackDepth(depth);
     copyInlineInputs(entry);
     // Only scalar operations and private reads execute in an inline body.
-    loadContext(10, valueArenaOffset());
-    loadContext(11, valueArenaOffset() + 8);
-    emitBytes(0x03ebc149, 4); // shr r11, 3 (mapped cells)
+    if (!memory[196]) { loadArenaRegisters(); }
     let block = entry;
     while (block < end) {
         const next = coreBlockEnd(block);
@@ -932,6 +1039,16 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
     } else if (op === 11) { jump(loopTarget(a)); }
     else if (op === 12) { conditionalJump(a, loopTarget(b), accumulator, comparison); }
     else if (op === 13 || op === 19) {
+        if (memory[196]) {
+            if (index === memory[211]) {
+                emitBytes(0x028b49, 3); // mov rax, [r10]
+                storeRegister(-9);
+                emitBytes(0x10c28349, 4); // add r10, 16 (next tag/value pair)
+                return;
+            }
+            if (!inlineArenaCall(a, coreCallLiveSlots(index), windows)) { fail(); }
+            return;
+        }
         if (memory[42] && op === 19 && !b && !c && inlineValueCall(a)) { return; }
         if (b !== 0) { checkResourceStack(); }
         if (c !== 0) { loadRegister(0, c - 1); saveContext(0, passedTransaction()); }
@@ -952,8 +1069,12 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
     else if (op === 23) { loadRegister(0, a); call(outputFileLabel()); }
     else if (op === 25) { beginTry(instructionLabel(a), b); }
     else if (op === 26) { endTry(); }
-    else if (op === 27) { loadRegister(0, a); call(raiseLabel()); jump(uncaughtLabel()); }
-    else if (op === 28) {
+    else if (op === 27) {
+        loadRegister(0, a);
+        if (memory[196]) { spillLoopRegisters(); }
+        call(raiseLabel());
+        jump(uncaughtLabel());
+    } else if (op === 28) {
         if (ffiMode()) { fail(); }
         emitBytes(0x058d48, 3); relative(instructionLabel(a));
         call(spawnLabel());
@@ -5350,7 +5471,14 @@ function emitCoreRange(start, end, windows) {
         let c = coreCell(position + 3);
         validateCoreInstruction(op, a, b, c);
         if (windows) { validateWindowsInstruction(op, c); }
-        if (!memory[196] || index !== memory[197]) { bind(instructionLabel(index)); }
+        if ((!memory[196] && !memory[210]) || index !== memory[197]) {
+            if (memory[196] && memory[208]) { bind(memory[208] + index); }
+            else { bind(instructionLabel(index)); }
+        }
+        if (memory[196] && memory[211] && (index === memory[212] || index === memory[213])) {
+            index = index + 1;
+            continue;
+        }
         if (memory[196]) {
             const roles = loweredOperandRoles(op);
             if (roles % 4 === 1) { a = loopOperand(a); }
@@ -5372,8 +5500,53 @@ function emitCoreRange(start, end, windows) {
     }
 }
 
+function emitLoopBlocks(start, exit, windows) {
+    let block = start;
+    while (block < exit) {
+        let next = coreLinearEnd(block);
+        if (next > exit) { next = exit; }
+        emitCoreRange(block, next, windows);
+        block = next;
+    }
+}
+
+function emitLoopFallback(start, exit, windows, fallback) {
+    jump(instructionLabel(exit));
+    bind(fallback);
+    memory[210] = fallback;
+    emitLoopBlocks(start, exit, windows);
+    memory[210] = 0;
+}
+
 function emitRegisterLoop(start, exit, windows) {
     bind(instructionLabel(start));
+    memory[197] = start;
+    memory[208] = 0;
+    memory[209] = loopUsesArena();
+    memory[211] = 0;
+    let fallback = 0;
+    if (memory[209]) {
+        // The inline plan can include both an argument-forwarding wrapper
+        // and a leaf inside the read. None of these paths moves the stack.
+        fallback = label();
+        testCallStack(65534, fallback);
+        memory[211] = byteLoopCall();
+        if (memory[211]) {
+            guardByteLoop(fallback);
+            const total = byteLoopSum();
+            if (total) {
+                emitByteSum(total);
+                memory[211] = 0;
+                emitLoopFallback(start, exit, windows, fallback);
+                return;
+            }
+            memory[212] = byteLoopHandleCopy();
+            memory[213] = byteLoopIndexCopy();
+            loadContext(9, 0);
+        }
+        memory[208] = memory[1] - start;
+        memory[1] = memory[1] + exit - start;
+    }
     let index = 0;
     while (index < 3) {
         const slot = loopRegisterSlot(index);
@@ -5382,21 +5555,15 @@ function emitRegisterLoop(start, exit, windows) {
         index = index + 1;
     }
     memory[196] = true;
-    memory[197] = start;
     memory[198] = exit;
     memory[199] = label();
     memory[200] = label();
     memory[201] = 0;
     memory[202] = 0;
     memory[203] = 0;
+    if (memory[209] && !memory[211]) { loadArenaRegisters(); }
     bind(memory[199]);
-    let block = start;
-    while (block < exit) {
-        let next = coreLinearEnd(block);
-        if (next > exit) { next = exit; }
-        emitCoreRange(block, next, windows);
-        block = next;
-    }
+    emitLoopBlocks(start, exit, windows);
     if (memory[201] || memory[202] || memory[203]) { jump(memory[200]); }
     let error = addressErrorLabel();
     while (error <= remainderErrorLabel()) {
@@ -5407,6 +5574,8 @@ function emitRegisterLoop(start, exit, windows) {
     bind(memory[200]);
     spillLoopRegisters();
     memory[196] = false;
+    memory[211] = 0;
+    if (fallback) { emitLoopFallback(start, exit, windows, fallback); }
 }
 
 function prepareReleaseCore(windows) {
@@ -5553,6 +5722,7 @@ function emitMachineCode(windows) {
     memory[2] = 0;
     memory[195] = false;
     memory[196] = false;
+    memory[210] = 0;
     if (debugEnabled()) {
         resetDebugCalls();
         memory[186] = -1;

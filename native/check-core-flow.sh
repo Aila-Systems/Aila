@@ -33,6 +33,16 @@ cmp "$work/expected" "$work/actual"
 printf 'ABC\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+"$compiler" --release tests/native/release-arena-loops.ail -o "$work/arena-loops"
+"$work/arena-loops" > "$work/actual"
+printf 'arena loops ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
+"$compiler" --release tests/native/release-arena-stack.ail -o "$work/arena-stack"
+"$work/arena-stack" > "$work/actual"
+printf 'SSSSSESESEEEEEEE\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 cat > "$work/arena-output.ail" <<'AIL'
 import { byteAt } from "std/bytes";
 const bytes = Bytes("AB");

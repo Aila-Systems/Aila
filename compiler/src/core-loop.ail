@@ -1,8 +1,10 @@
 import { arenaRead, arenaWrite, coreCell, coreRecord } from "./core.ail";
 import { coreBlockBranch, coreBlockCatch, coreBlockEnd, coreBlockEntry, coreBlockFallthrough, coreBlockPredecessor,
     coreBlockReachable, coreEdgeSource, coreLoopHeader, coreNextPredecessor } from "./core-flow.ail";
-import { coreBlockLiveIn } from "./core-liveness.ail";
+import { coreBlockLiveIn, coreCallLiveSlots } from "./core-liveness.ail";
 import { loweredOperandRoles } from "./core-operands.ail";
+import { forwardedArenaCall, planLoopArenaInline } from "./core-inline.ail";
+import { isCheckedByteReader } from "./core-byte-reader.ail";
 
 // One scratch row after the liveness table and the inliner slot map. A score
 // counts references in its upper bits and records whether the slot is written.
@@ -16,6 +18,25 @@ function noteUse(slot, written) {
 
 export function loopRegisterSlot(index) { return score(64 + index); }
 export function loopWritesRegister(index) { return score(67 + index) !== 0; }
+export function loopUsesArena() { return score(70) !== 0; }
+export function byteLoopHandle() { return score(71); }
+export function byteLoopIndex() { return score(72); }
+export function byteLoopLimit() { return score(73); }
+export function byteLoopHandleCopy() { return score(74); }
+export function byteLoopIndexCopy() { return score(75); }
+export function byteLoopCall() { return score(76); }
+export function byteLoopSum() { return score(77); }
+
+export function loopInlineSaved(saved: u64) -> u64 {
+    let result = saved;
+    let index = 0;
+    while (index < 2) {
+        const slot = loopRegisterSlot(index);
+        if (slot) { result = u64Or(result, u64ShiftLeft(1u64, slot)); }
+        index = index + 1;
+    }
+    return result;
+}
 
 function allowedOperation(op) {
     // Keep the proven schedule for narrow checked division and remainder.
@@ -49,7 +70,10 @@ function collectLoop(start, exit) {
         while (index < end) {
             const at = coreRecord(index);
             const op = coreCell(at);
-            if (!allowedOperation(op)) { return false; }
+            if (op === 19) {
+                if (coreCell(at + 2) || coreCell(at + 3) || coreCallLiveSlots(index) === 0u64) { return false; }
+                setScore(70, 1); // all calls must pass the inline planner after slot selection
+            } else if (!allowedOperation(op)) { return false; }
             const roles = loweredOperandRoles(op);
             if (roles % 4 === 1) { noteUse(coreCell(at + 1), op !== 12 && op !== 18); }
             if (roles / 4 % 4 === 1) { noteUse(coreCell(at + 2), false); }
@@ -61,16 +85,155 @@ function collectLoop(start, exit) {
     return true;
 }
 
+function canInlineLoopCalls(start, exit) {
+    let index = start;
+    while (index < exit) {
+        const at = coreRecord(index);
+        if (coreCell(at) === 19) {
+            let entry = coreCell(at + 1);
+            const forwarded = forwardedArenaCall(entry);
+            if (forwarded >= 0) { entry = forwarded; }
+            if (!planLoopArenaInline(entry, loopInlineSaved(coreCallLiveSlots(index)))) { return false; }
+        }
+        index = index + 1;
+    }
+    return true;
+}
+
+function previousOperation(index, first) {
+    while (index >= first && coreCell(coreRecord(index)) === 35) { index = index - 1; }
+    return index;
+}
+
+function planByteLoop(start, exit) {
+    const body = coreBlockEnd(start);
+    const test = previousOperation(body - 2, start);
+    if (test < start || previousOperation(test - 1, start) >= start) { return 0; }
+    const condition = coreRecord(test);
+    if (coreCell(condition) !== 10 || coreCell(condition + 1) !== coreCell(coreRecord(body - 1) + 1)) { return 0; }
+    const index = coreCell(condition + 2);
+    const limit = coreCell(condition + 3);
+    const tail = coreRecord(exit - 1);
+    if (!index || !limit || index === limit || coreCell(tail) !== 11 || coreCell(tail + 1) !== start) { return 0; }
+
+    const writeIndex = previousOperation(exit - 2, body);
+    if (writeIndex < body) { return 0; }
+    const writeRow = coreRecord(writeIndex);
+    if (coreCell(writeRow + 1) !== index) { return 0; }
+    let increment = writeIndex;
+    let destination = index;
+    if (coreCell(writeRow) === 3) {
+        increment = previousOperation(writeIndex - 1, body);
+        destination = coreCell(writeRow + 2);
+    }
+    if (increment < body) { return 0; }
+    const step = coreRecord(increment);
+    if (coreCell(step) !== 106 || coreCell(step + 1) !== destination
+        || coreCell(step + 2) !== index || coreCell(step + 3) !== 1) { return 0; }
+
+    let call = 0;
+    let row = body;
+    while (row < exit - 1) {
+        const at = coreRecord(row);
+        const op = coreCell(at);
+        if (op === 19) {
+            if (call || row >= increment || coreCell(at + 2) || coreCell(at + 3)) { return 0; }
+            call = row;
+        } else if (op !== 35 && !((op >= 2 && op <= 8) || (op >= 104 && op <= 108))) { return 0; }
+        row = row + 1;
+    }
+    if (!call || !isCheckedByteReader(coreCell(coreRecord(call) + 1))) { return 0; }
+
+    const offsetCopy = previousOperation(call - 1, body);
+    if (offsetCopy < body) { return 0; }
+    const offset = coreRecord(offsetCopy);
+    if (coreCell(offset) !== 3 || coreCell(offset + 1) !== 2 || coreCell(offset + 2) !== index) { return 0; }
+    const first = previousOperation(offsetCopy - 1, body);
+    if (first < body) { return 0; }
+    const input = coreRecord(first);
+    const handle = coreCell(input + 2);
+    if (coreCell(input) !== 3 || coreCell(input + 1) !== 1 || !handle
+        || handle === index || handle === limit) { return 0; }
+
+    const comparison = coreCell(condition + 1);
+    if (comparison === index || comparison === limit || comparison === handle) { return 0; }
+    row = body;
+    while (row < exit - 1) {
+        const at = coreRecord(row);
+        const op = coreCell(at);
+        if (op !== 19 && op !== 35) {
+            const slot = coreCell(at + 1);
+            if (slot === handle || slot === limit || (slot === index && row !== writeIndex)) { return 0; }
+        }
+        row = row + 1;
+    }
+    setScore(71, handle);
+    setScore(72, index);
+    setScore(73, limit);
+    const saved = coreCallLiveSlots(call);
+    setScore(74, -1);
+    setScore(75, -1);
+    if (u64And(saved, 2u64) === 0u64) { setScore(74, first); }
+    if (u64And(saved, 4u64) === 0u64) { setScore(75, offsetCopy); }
+    return call;
+}
+
+// A reduction can leave its temporaries unused because the guarded body
+// only reads cells and performs wrapping arithmetic.
+function planByteSum(start, exit, call) {
+    const body = coreBlockEnd(start);
+    const offsetCopy = previousOperation(call - 1, body);
+    const handleCopy = previousOperation(offsetCopy - 1, body);
+    const initial = previousOperation(handleCopy - 1, body);
+    if (initial < body || previousOperation(initial - 1, body) >= body) { return 0; }
+    const load = coreRecord(initial);
+    if (coreCell(load) !== 3) { return 0; }
+    const temporary = coreCell(load + 1);
+    const total = coreCell(load + 2);
+    if (temporary < 3 || total < 3 || temporary === total || total === byteLoopIndex()
+        || total === byteLoopHandle() || total === byteLoopLimit()) { return 0; }
+
+    const last = previousOperation(exit - 2, body);
+    let increment = last;
+    if (coreCell(coreRecord(last)) === 3) { increment = previousOperation(last - 1, body); }
+    const writeTotal = previousOperation(increment - 1, body);
+    const addIndex = previousOperation(writeTotal - 1, body);
+    if (addIndex <= call || previousOperation(addIndex - 1, body) !== call) { return 0; }
+    const save = coreRecord(writeTotal);
+    if (coreCell(save) !== 3 || coreCell(save + 1) !== total || coreCell(save + 2) !== temporary) { return 0; }
+    const add = coreRecord(addIndex);
+    if (coreCell(add) !== 4 || coreCell(add + 1) !== temporary
+        || coreCell(add + 2) !== temporary || coreCell(add + 3) !== 0) { return 0; }
+
+    const comparison = coreCell(coreRecord(previousOperation(body - 2, start)) + 1);
+    const step = coreCell(coreRecord(increment) + 1);
+    if (comparison === total || step === total) { return 0; }
+    let written = u64Or(7u64, u64ShiftLeft(1u64, temporary));
+    written = u64Or(written, u64ShiftLeft(1u64, comparison));
+    written = u64Or(written, u64ShiftLeft(1u64, step));
+    const scratch = u64And(written, u64Xor(u64ShiftLeft(1u64, byteLoopIndex()), 0xffffffffffffffffu64));
+    if (u64And(coreBlockLiveIn(exit), scratch) !== 0u64) { return 0; }
+    return total;
+}
+
 export function planLoopRegisters(start) {
     if (!coreLoopHeader(start) || coreCell(coreRecord(coreBlockEnd(start) - 1)) !== 12) { return 0; }
     const exit = coreBlockBranch(start);
     if (exit <= start || exit - start > 128) { return 0; }
     let slot = 0;
     while (slot < 64) { setScore(slot, 0); slot = slot + 1; }
+    setScore(70, 0);
     if (!collectLoop(start, exit)) { return 0; }
     const incoming: u64 = coreBlockLiveIn(start);
+    let byteCall = 0;
+    if (loopUsesArena()) { byteCall = planByteLoop(start, exit); }
+    setScore(76, byteCall);
+    setScore(77, 0);
+    if (byteCall) { setScore(77, planByteSum(start, exit, byteCall)); }
+    let limit = 3;
+    if (loopUsesArena()) { limit = 2; setScore(66, 0); }
     let count = 0;
-    while (count < 3) {
+    while (count < limit) {
         let best = 0;
         let maximum = 1;
         slot = 1; // keep the result slot available to the ABI
@@ -87,5 +250,6 @@ export function planLoopRegisters(start) {
         count = count + 1;
     }
     if (loopRegisterSlot(0) === 0) { return 0; }
+    if (loopUsesArena() && !canInlineLoopCalls(start, exit)) { return 0; }
     return exit;
 }
