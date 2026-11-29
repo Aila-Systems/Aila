@@ -167,4 +167,18 @@ AILANG
 [ "$(cd "$work" && ./internals)" = 'buffer internals ok' ]
 "$work/ailangc" --release "$work/internals.ail" -o "$work/internals-release"
 [ "$(cd "$work" && ./internals-release)" = 'buffer internals ok' ]
+
+# A compatible SDK override can add effects to the checked byte routines.
+sed -i '/^export function appendByte(use buffer: Buffer<Byte>, byte: i64) {/a\    write("A");' \
+    "$work/stdlib/src/internal/buffers.ail"
+sed -i '/^export function bufferReadByte(token: i64, index: i64) -> i64 {/a\    write("R");' \
+    "$work/stdlib/src/internal/buffers.ail"
+cat > "$work/byte-override.ail" <<'AILANG'
+import { appendByte, bufferByteAt } from "std/bytes";
+const buffer = Buffer.bytes(1);
+appendByte(use buffer, 42);
+if (bufferByteAt(use buffer, 0) !== 42) { fail(); }
+AILANG
+"$work/ailangc" --release "$work/byte-override.ail" -o "$work/byte-override"
+[ "$("$work/byte-override")" = 'AR' ]
 printf '%s\n' 'Protected buffers, short file reads, owner lifetimes and slot generations verified.'

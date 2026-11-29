@@ -10,7 +10,7 @@ import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiv
 import { bufferRelayInput, forwardedArenaCall, inlineSlot, ownedInlineLive, planInlineCall, planLoopInlineCall,
     planOwnedInlineCall } from "./core-inline.ail";
 import { consumingEntry } from "./ownership.ail";
-import { isBytesEqualityHelper } from "./core-byte-reader.ail";
+import { isBufferByteAppender, isBufferByteReader, isBytesEqualityHelper } from "./core-byte-reader.ail";
 import { afterLoopScratch, boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum,
     loopHasInlineCalls, loopInlineSaved, loopRegisterSlot, loopWritesRegister, planLoopRegisters,
     rawLoopBase, rawLoopBaseSlot, rawLoopIndirect, rawLoopSum, rawLoopTargetBase, rawLoopTargetBaseSlot,
@@ -107,7 +107,9 @@ function sequenceCellLabel() { return 36; }
 function utf8SumLabel() { return 37; }
 function packBytesLabel() { return 38; }
 function compareBytesLabel() { return 39; }
-function runtimeLabelCount() { return 40; }
+function bufferAppendLabel() { return 40; }
+function bufferReadLabel() { return 41; }
+function runtimeLabelCount() { return 42; }
 function instructionLabel(index) { return runtimeLabelCount() + index; }
 
 function byteScale(index) {
@@ -1022,8 +1024,9 @@ function emitInlinedBlock(start, end, base, done, depth, windows, ownerLive: u64
             else if (op === 19) {
                 if (ownerLive !== 0u64) {
                     if (b || !inlineValueCall(a)) {
+                        const live = ownedInlineLive(index, ownerLive);
                         if (b) { checkResourceStack(); }
-                        coreCall(instructionLabel(a), true, ownedInlineLive(index, ownerLive));
+                        if (b || !inlineBufferByteCall(a, live)) { coreCall(instructionLabel(a), true, live); }
                     }
                 } else {
                     checkCallStackDepth(depth - 1);
@@ -1407,6 +1410,43 @@ function inlineBufferRelay(entry, index, windows) {
     return true;
 }
 
+// The checked private helper uses CPU registers and never changes Core slots.
+// Its refusal leaves the original SDK call responsible for errors and effects.
+function inlineBufferByteCall(entry, live: u64) {
+    if (!memory[207] || ffiMode()) { return false; }
+    let target = bufferAppendLabel();
+    let forwarded = false;
+    if (!isBufferByteAppender(entry)) {
+        if (!isBufferByteReader(entry)) {
+            const body = forwardedArenaCall(entry);
+            if (body < 0 || !isBufferByteReader(body)) { return false; }
+            forwarded = true;
+        }
+        target = bufferReadLabel();
+    }
+    const fallback = label();
+    const done = label();
+    if (forwarded) {
+        testCallStack(65535, fallback);
+        // A full snapshot is at most 528 bytes plus the return address.
+        emitBytes(0x248c8d48, 4); emitBytes(4294967295 + 1 - 536, 4); // lea rcx, [rsp - 536]
+        contextOperand(0x3b, 1, stackFloor(), true);
+        branch(0x82, fallback);
+    } else { checkCallStack(); }
+    loadRegister(6, 1);
+    loadRegister(7, 2);
+    if (target === bufferReadLabel()) { movImmediate(9, 264); }
+    call(target);
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x88, fallback);
+    storeRegister(0);
+    jump(done);
+    bind(fallback);
+    coreCall(instructionLabel(entry), true, live);
+    bind(done);
+    return true;
+}
+
 function inlineGuardedDispatch(entry, live: u64, windows) {
     const count = guardedDispatchCount(entry);
     if (!count || live === 0u64 || ffiMode()) { return false; }
@@ -1488,6 +1528,7 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
         if (c !== 0) { loadRegister(0, c - 1); saveContext(0, passedTransaction()); }
         let live = 0u64;
         if (op === 19 && memory[42]) { live = coreCallLiveSlots(index); }
+        if (op === 19 && !b && !c && inlineBufferByteCall(a, live)) { return; }
         if (op === 19 && !b && !c && inlineOwnedCall(a, live, windows)) { return; }
         if (op === 19 && !b && !c && memory[207] && inlineGuardedDispatch(a, live, windows)) { return; }
         if (!b && !c && inlineSmallCall(a, live, windows)) { return; }
@@ -2973,8 +3014,6 @@ function sequenceCellRuntime(invalid) {
 // the SDK falls back to its portable implementation.
 function ownedRequestRuntime(invalid) {
     const objectField = label();
-    const bufferByte = label();
-    const appendByte = label();
     const reuse = label();
     const utf8Span = label();
     const utf8Scalar = label();
@@ -2986,11 +3025,11 @@ function ownedRequestRuntime(invalid) {
     emitBytes(0xf98149, 3); emitBytes(256, 4); // cmp r9, 256 (object field)
     branch(0x84, objectField);
     emitBytes(0xf98149, 3); emitBytes(257, 4); // cmp r9, 257 (buffer byte)
-    branch(0x84, bufferByte);
+    branch(0x84, bufferReadLabel());
     emitBytes(0xf98149, 3); emitBytes(264, 4); // cmp r9, 264 (read buffer byte)
-    branch(0x84, bufferByte);
+    branch(0x84, bufferReadLabel());
     emitBytes(0xf98149, 3); emitBytes(258, 4); // cmp r9, 258 (append byte)
-    branch(0x84, appendByte);
+    branch(0x84, bufferAppendLabel());
     emitBytes(0xf98149, 3); emitBytes(259, 4); // cmp r9, 259 (reuse buffer)
     branch(0x84, reuse);
     emitBytes(0xf98149, 3); emitBytes(260, 4); // cmp r9, 260 (collection word)
@@ -3009,7 +3048,7 @@ function ownedRequestRuntime(invalid) {
     bind(reuse);
     reusePrivateBufferHead(invalid);
 
-    bind(bufferByte);
+    bind(bufferReadLabel());
     ownedSlot(1, 10, invalid);
     emitBytes(0x207e3b48, 4); // cmp rdi, [rsi + 32] (buffer length)
     branch(0x8d, invalid);
@@ -3038,7 +3077,7 @@ function ownedRequestRuntime(invalid) {
     emitBytes(0x10428b48, 4); // mov rax, [rdx + 16] (field value)
     emitByte(0xc3);
 
-    bind(appendByte);
+    bind(bufferAppendLabel());
     ownedSlot(1, 10, invalid);
     appendPrivateBufferByte(invalid);
     sequenceCellRuntime(invalid);
