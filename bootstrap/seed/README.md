@@ -1,13 +1,13 @@
-# Стартовый `ailangc-linux-x86_64` собран из пакета `compiler` ревизии `408161a2bd2f1f117cfc519aa2351c0f7709a212` с адресным чтением файлов для Linux x86-64. SHA-256 списка фактических входов `sources.sha256` составляет `3ccedf65e38878fd1e8acc6087e49b6dd6c01332bda90e580ae11f06bb4023e3`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
+# Стартовый `ailangc-linux-x86_64` собран из пакета `compiler` ревизии `7b78e58346e54c95ad312fb0b2a0fb7eb4d50154` с поддержкой экспорта перечислений. SHA-256 списка фактических входов `sources.sha256` составляет `7c28d2e5299c6a94b7e7ef02511e5c47af86d38d70a8fab43484b288099149b6`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
 
-Предыдущий ELF из `b302ffa` собирает новые исходники компилятора. Стадии 2 и 3 совпадают побайтно. Для воспроизведения перехода выполните следующие команды из корня репозитория.
+Предыдущий ELF из `fd3a9f2` собирает новые исходники компилятора. Стадии 2 и 3 совпадают побайтно. Для воспроизведения перехода выполните следующие команды из корня репозитория.
 
 ```sh
 mkdir -p target/previous-seed
-git show b302ffa:bootstrap/seed/ailangc-linux-x86_64 > target/previous-seed/ailangc
+git show fd3a9f2:bootstrap/seed/ailangc-linux-x86_64 > target/previous-seed/ailangc
 chmod 0755 target/previous-seed/ailangc
-sh bootstrap/build.sh target/positioned-read-transition target/previous-seed/ailangc
-cmp target/positioned-read-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
+sh bootstrap/build.sh target/exported-enums-transition target/previous-seed/ailangc
+cmp target/exported-enums-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
 ```
 
 Обычная установка пробует уже установленный компилятор и при сбое самосборки повторяет её из стартового ELF. Рецепты перехода для более ранних поколений содержат совместимые исходники. [Переход SDK](../sdk-transition/README.md) · [Переход ООП](../transition/README.md)
