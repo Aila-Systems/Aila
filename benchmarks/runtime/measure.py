@@ -64,6 +64,8 @@ for kernel in ("call-method", "call-virtual-single", "call-interface-single", "c
     CASES[kernel] = Case(kernel, 1, 50_000, group="methods")
 for scale, size in (("short", 1), ("large", 4096)):
     CASES[f"buffer-reuse-{scale}"] = Case("buffer-reuse", size, 50_000, group="buffers")
+for scale, size in (("short", 64), ("large", 4096)):
+    CASES[f"buffer-grow-{scale}"] = Case("buffer-grow", size, 10_000, group="buffers")
 
 OWNED_RESULT_REFERENCES = {
     "call-owned-result-ok": "call-owned-ok",
@@ -265,6 +267,14 @@ def expected_pair(case, iterations, seed):
         return utf8_oracle(case, iterations, seed)
     if case.group == "methods":
         return methods_oracle(case.kernel, iterations, seed)
+    if case.kernel == "buffer-grow":
+        pattern = [case.size + ((seed + index * 17) & 255) for index in range(case.size)]
+
+        def grow_digest(work):
+            cycles, remainder = divmod(work, case.size)
+            return seed + cycles * sum(pattern) + sum(pattern[:remainder])
+
+        return grow_digest(iterations), grow_digest(iterations // 20 + 1), seed
     if case.group == "buffers":
         return seed + iterations, seed + (iterations // 20 + 1), seed
     return None
