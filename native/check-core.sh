@@ -52,6 +52,44 @@ core run "$work/calls.ail" > "$work/actual"
 printf 'BBC' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+{
+    cat <<'AILANG'
+function leaf(value: i64) -> i64 {
+    const result = value + 13;
+    if (value < 0) { throw result; }
+    return result;
+}
+function inner(value: i64) -> i64 {
+    const saved = value - 4;
+    const result = leaf(value);
+    return result - saved;
+}
+function outer(base: i64) -> i64 {
+AILANG
+    awk 'BEGIN { for (slot = 0; slot < 48; slot++) printf "    const keep%d = base + %d;\n", slot, slot }'
+    cat <<'AILANG'
+    try {
+        inner(-35);
+        fail();
+    } catch (error) {
+        if (error !== -22) { fail(); }
+    }
+    if (inner(3) !== 17) { fail(); }
+    let result = 0;
+AILANG
+    awk 'BEGIN { for (slot = 0; slot < 48; slot++) printf "    result = result + keep%d;\n", slot }'
+    cat <<'AILANG'
+    return result;
+}
+if (outer(7) !== 1464) { fail(); }
+write("call registers ok\n");
+AILANG
+} > "$work/release-calls.ail"
+"$seed" --release "$work/release-calls.ail" -o "$work/release-calls"
+"$work/release-calls" > "$work/actual"
+printf 'call registers ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 cat > "$work/floats.ail" <<'AILANG'
 lit64 1 0 1073217536
 lit64 2 0 1073741824
