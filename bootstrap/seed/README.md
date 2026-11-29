@@ -1,13 +1,18 @@
-# Стартовый `ailangc-linux-x86_64` собран из пакета `compiler` ревизии `247817653f26090214985ecc5a7d800eb48ca130` с безопасным интерфейсом `std/float`. SHA-256 списка фактических входов `sources.sha256` составляет `869ffa5a863c35f584016ebded22b5269eb7d45ce4ab8567c3d0c3db9ed392a0`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
+# Стартовый `ailangc-linux-x86_64` собран из пакета `compiler` ревизии `14b1052edb06ed7c7b47e4f8700abd45394f3675` с нативным копированием диапазонов байтов. SHA-256 списка фактических входов `sources.sha256` составляет `2a165a1d680d1f856d391f1ebb4aa0fece3ef56521e55e34260cfbbc7554e913`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
 
-Предыдущий ELF из `53b650f` собирает новые исходники компилятора. Стадии 2 и 3 совпадают побайтно. Для воспроизведения перехода выполните следующие команды из корня репозитория.
+Предыдущий ELF из `2c78536` собирает промежуточный компилятор на stdlib своей ревизии. Промежуточный компилятор распознаёт новый сервис арены и собирает текущий SDK. Стадии 2 и 3 совпадают побайтно. Для воспроизведения перехода выполните команды из корня репозитория.
 
 ```sh
-mkdir -p target/previous-seed
-git show 53b650f:bootstrap/seed/ailangc-linux-x86_64 > target/previous-seed/ailangc
-chmod 0755 target/previous-seed/ailangc
-sh bootstrap/build.sh target/float-runtime-transition target/previous-seed/ailangc
-cmp target/float-runtime-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
+mkdir -p target
+span_previous=$(mktemp -d target/byte-spans-previous.XXXXXX)
+span_bridge=$(mktemp -d target/byte-spans-bridge.XXXXXX)
+git show 2c78536:bootstrap/seed/ailangc-linux-x86_64 > "$span_previous/ailangc"
+git archive 2c78536 stdlib | tar -x -C "$span_previous"
+chmod 0755 "$span_previous/ailangc"
+"$span_previous/ailangc" --package --manifest-path compiler/ailang.toml -o "$span_bridge/ailangc"
+ln -s "$PWD/stdlib" "$span_bridge/stdlib"
+sh bootstrap/build.sh target/span-io-transition "$span_bridge/ailangc"
+cmp target/span-io-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
 ```
 
 Обычная установка пробует уже установленный компилятор и при сбое самосборки повторяет её из стартового ELF. Рецепты перехода для более ранних поколений содержат совместимые исходники. [Переход SDK](../sdk-transition/README.md) · [Переход ООП](../transition/README.md)
