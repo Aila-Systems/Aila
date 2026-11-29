@@ -2,6 +2,9 @@ use std::env;
 use std::hint::black_box;
 use std::time::Instant;
 
+const PAGE: usize = 4096;
+const CORE_BASE_CELL: usize = 300_000;
+
 fn initialize(length: usize, seed: i64) -> Vec<i64> {
     let mut state = seed;
     (0..length)
@@ -41,17 +44,23 @@ fn main() {
     };
     let initial = initialize(length, seed);
     let input = digest(&initial);
-    let mut cells = initial.clone();
-    transfer(&mut cells, destination, source, size, work / 20 + 1);
-    let warmup = digest(&cells);
+    let cell_bytes = std::mem::size_of::<i64>();
+    let mut storage = vec![0; length + PAGE / cell_bytes];
+    let core_offset = CORE_BASE_CELL * cell_bytes % PAGE;
+    let storage_offset = storage.as_ptr() as usize % PAGE;
+    let start_cell = (core_offset + PAGE - storage_offset) % PAGE / cell_bytes;
+    let cells = &mut storage[start_cell..start_cell + length];
+    cells.copy_from_slice(&initial);
+    transfer(cells, destination, source, size, work / 20 + 1);
+    let warmup = digest(cells);
     cells.copy_from_slice(&initial);
 
     let start = Instant::now();
-    transfer(&mut cells, destination, source, size, black_box(work));
+    transfer(cells, destination, source, size, black_box(work));
     let elapsed = start.elapsed();
 
     println!("elapsed_ns={}", elapsed.as_nanos());
     println!("input_digest={input}");
-    println!("digest={}", digest(&cells));
+    println!("digest={}", digest(cells));
     println!("warmup_digest={warmup}");
 }
