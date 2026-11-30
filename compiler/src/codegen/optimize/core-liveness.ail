@@ -1,0 +1,326 @@
+import { arenaRead, arenaWrite, coreCell, coreRecord, frontStorageIndex } from "../../core.ail";
+import { coreBlockBranch, coreBlockCallee, coreBlockEnd, coreBlockException, coreBlockFallthrough, coreBlockPredecessor,
+    coreBlockReachable, coreEdgeSource, coreNextPredecessor, coreUniqueFallthrough,
+    setInstruction } from "./core-flow.ail";
+import { bitwiseScalar, immediateScalar, loopScalarOperation, loweredOperandRoles, powerOfTwoDivision } from "../../core-operands.ail";
+import { scopeBufferSlot, scopeListSlot } from "../../ownership.ail";
+
+// After type checking, area 5 holds the use and definition sets, live-in
+// set, worklist link and ordinary call edges. Slots have bit numbers 0..63.
+function liveCell(index, field) { return arenaRead(5, index * 8 + field); }
+function setLiveCell(index, field, value) { arenaWrite(5, index * 8 + field, value); }
+function slotBit(slot) -> u64 { return u64ShiftLeft(1u64, slot); }
+function without(slots: u64, removed: u64) -> u64 {
+    return u64And(slots, u64Xor(removed, 0xffffffffffffffffu64));
+}
+
+export function coreBlockLiveIn(start) -> u64 {
+    if (start < 0) { return 0u64; }
+    return u64FromBits(liveCell(start, 3));
+}
+
+// A zero row leaves a call on the full snapshot ABI. An analysed row has
+// bit 0 set as a tag. Slot 0 is produced by either return or catch transfer.
+export function coreCallLiveSlots(index) -> u64 {
+    return u64FromBits(arenaRead(6, frontStorageIndex(21, index)));
+}
+
+function uses(index, op, a, b, c, roles) -> u64 {
+    const arguments = 0x1feu64;
+    if (op === 14 || op === 114) { return 1u64; } // return slot 0
+    if (op === 19) {
+        if (c) { return slotBit(c - 1); } // passed transaction
+        return 0u64;
+    }
+    if (op === 28) { return arguments; } // worker entry copies slots 1..8
+    if (op === 37) {
+        const buffer = scopeBufferSlot(index);
+        if (buffer >= 0) { return slotBit(buffer); }
+        const list = scopeListSlot(index);
+        if (list >= 0) { return slotBit(list); }
+        return 0u64;
+    }
+    if (op === 42) { return u64Or(arguments, 1u64); } // private helper restores slot 0
+    if (op === 12 || op === 16 || op === 20 || (op >= 22 && op <= 23) || op === 27
+        || op === 36 || op === 38) { return slotBit(a); }
+    if (op === 18 || op === 34 || op === 116) { return u64Or(slotBit(a), slotBit(b)); }
+    if (op === 33 && c === 57) { return slotBit(b); }
+    if (op === 33 && c === 58) { return u64Or(slotBit(b), 4u64); } // value in slot 2
+    if (op === 33 && c === 106) { return 6u64; } // two Bytes handles
+    if ((op === 33 && c === 107) || (op === 32 && c === 108)) { return 14u64; }
+
+    let result = 0u64;
+    // The legacy Windows I/O shim also saves slots 1..3 around its call.
+    if (op === 24 || op === 32 || op === 33) { result = 14u64; }
+    if (roles / 4 % 4 === 1) { result = u64Or(result, slotBit(b)); }
+    if (roles / 16 % 4 === 1) { result = u64Or(result, slotBit(c)); }
+    return result;
+}
+
+function defines(op, a, roles) -> u64 {
+    if (op === 19 || op === 28) { return 1u64; }
+    if (op === 34) { return u64Or(7u64, slotBit(a)); } // equality helper writes slots 0..2
+    if (op === 36) { return 30u64; }
+    if (op === 37) { return 14u64; }
+    if (op === 38) { return 6u64; }
+    if (op === 12 || op === 16 || op === 18 || op === 20 || (op >= 22 && op <= 23) || op === 27
+        || op === 116) { return 0u64; }
+    if (roles % 4 === 1) { return slotBit(a); }
+    return 0u64;
+}
+
+export function coreInstructionWrites(index) -> u64 {
+    const at = coreRecord(index);
+    const op = coreCell(at);
+    return defines(op, coreCell(at + 1), loweredOperandRoles(op));
+}
+
+export function coreInstructionReads(index) -> u64 {
+    const at = coreRecord(index);
+    const op = coreCell(at);
+    const left = coreCell(at + 1);
+    let reads = uses(index, op, left, coreCell(at + 2), coreCell(at + 3), loweredOperandRoles(op));
+    if (op === 19 || op === 42) { reads = u64Or(reads, coreBlockLiveIn(left)); }
+    return reads;
+}
+
+// Find the unmodified origin of a staged call argument within a loop.
+export function invariantArgument(header, at, slot, writes: u64) {
+    while (at >= header) {
+        if (u64And(coreInstructionWrites(at), slotBit(slot)) !== 0u64) {
+            const row = coreRecord(at);
+            if (coreCell(row) !== 3) { return -1; }
+            slot = coreCell(row + 2);
+        }
+        at = at - 1;
+    }
+    if (slot < 9 || u64And(writes, slotBit(slot)) !== 0u64) { return -1; }
+    return slot;
+}
+
+// Scalar leaves may raise, but cannot inspect or invalidate an arena span.
+export function coreScalarLeaf(entry) {
+    let block = entry;
+    let at = entry;
+    let end = coreBlockEnd(block);
+    while (at < memory[3] && at - entry < 48) {
+        if (at === end) {
+            if (coreUniqueFallthrough(block) !== at) { return false; }
+            block = at;
+            end = coreBlockEnd(block);
+        }
+        const op = coreCell(coreRecord(at));
+        if (op === 14 && at + 1 === end) { return true; }
+        if (!loopScalarOperation(op)) { return false; }
+        at = at + 1;
+    }
+    return false;
+}
+
+function summarizeBlock(start, end) {
+    let reads = 0u64;
+    let written = 0u64;
+    let index = start;
+    while (index < end) {
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        const a = coreCell(at + 1);
+        const roles = loweredOperandRoles(op);
+        const operands = uses(index, op, a, coreCell(at + 2), coreCell(at + 3), roles);
+        reads = u64Or(reads, without(operands, written));
+        if (index === end - 1) { setLiveCell(start, 2, u64Bits(written)); }
+        written = u64Or(written, defines(op, a, roles));
+        index = index + 1;
+    }
+    setLiveCell(start, 0, u64Bits(reads));
+    setLiveCell(start, 1, u64Bits(written));
+    setLiveCell(start, 3, 0);
+    setLiveCell(start, 5, 0);
+    setLiveCell(start, 7, 0);
+}
+
+function normalSlots(start) -> u64 {
+    return u64Or(coreBlockLiveIn(coreBlockFallthrough(start)), coreBlockLiveIn(coreBlockBranch(start)));
+}
+
+function handlerSlots(start) -> u64 {
+    return without(coreBlockLiveIn(coreBlockException(start)), 1u64);
+}
+
+// A throw consumes its operand, then replaces slot 0 on the catch edge.
+// An uninterrupted chain feeding that operand needs no slot stores if the
+// handler cannot read the slot. A binary instruction's right operand still
+// needs its own stored value.
+export function throwValueChain(start, end) {
+    const tail = coreRecord(end - 1);
+    if (coreCell(tail) !== 27) { return end; }
+    const slot = coreCell(tail + 1);
+    if (u64And(handlerSlots(start), slotBit(slot)) !== 0u64) { return end; }
+    let first = end - 1;
+    while (first > start) {
+        const at = coreRecord(first - 1);
+        const op = coreCell(at);
+        if (op === 35) { first = first - 1; continue; }
+        if (coreCell(at + 1) !== slot) { break; }
+        if (op === 2 || op === 3) { return first - 1; }
+        if (!((op >= 4 && op <= 6 && coreCell(at + 3) !== slot) || immediateScalar(op))) { break; }
+        first = first - 1;
+        if (coreCell(at + 2) !== slot) { break; }
+    }
+    return first;
+}
+
+export function branchOnlyComparison(start, tail, allowUnsigned) {
+    const test = coreRecord(tail);
+    if (coreCell(test) !== 12) { return -1; }
+    const slot = coreCell(test + 1);
+    if (u64And(normalSlots(start), slotBit(slot)) !== 0u64) { return -1; }
+    let index = tail;
+    while (index > start) {
+        index = index - 1;
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        if (op !== 35) {
+            // Only empty instructions separate the comparison from its
+            // branch. Both remain in the same basic block.
+            if ((op === 9 || op === 10 || op === 109 || op === 110 || (allowUnsigned && op === 72))
+                && coreCell(at + 1) === slot) {
+                return index;
+            }
+            return -1;
+        }
+    }
+    return -1;
+}
+
+export function markFlagBranches() {
+    let start = 0;
+    while (start < memory[3]) {
+        const end = coreBlockEnd(start);
+        if (coreBlockReachable(start) && coreCell(coreRecord(end - 1)) === 12) {
+            const compare = branchOnlyComparison(start, end - 1, true);
+            if (compare >= 0) { arenaWrite(6, frontStorageIndex(21, compare), 1); }
+        }
+        start = end;
+    }
+}
+
+export function coreFlagsOnly(index) { return arenaRead(6, frontStorageIndex(21, index)) !== 0; }
+
+function discardableResult(op) {
+    // Memory access, ownership effects and instructions that can raise
+    // still execute when their result is unused.
+    return (op >= 2 && op <= 6) || op === 9 || op === 10 || op === 66 || bitwiseScalar(op)
+        || powerOfTwoDivision(op) || immediateScalar(op);
+}
+
+function pruneBlock(start, end) {
+    let live = normalSlots(start);
+    // The callee and handler can consume values before the tail defines
+    // its result. Add their reads after accounting for that definition.
+    let requiredBefore = u64Or(handlerSlots(start), coreBlockLiveIn(liveCell(start, 7) - 1));
+    let changed = false;
+    let index = end;
+    while (index > start) {
+        index = index - 1;
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        const a = coreCell(at + 1);
+        if (discardableResult(op) && u64And(live, slotBit(a)) === 0u64) {
+            setInstruction(at, 35, 0, 0, 0);
+            changed = true;
+        } else {
+            const roles = loweredOperandRoles(op);
+            live = u64Or(without(live, defines(op, a, roles)), uses(index, op, a, coreCell(at + 2), coreCell(at + 3), roles));
+        }
+        live = u64Or(live, requiredBefore);
+        requiredBefore = 0u64;
+    }
+    return changed;
+}
+
+export function discardDeadCoreValues() {
+    let changed = false;
+    let start = 0;
+    while (start < memory[3]) {
+        const end = coreBlockEnd(start);
+        if (coreBlockReachable(start) && pruneBlock(start, end)) { changed = true; }
+        start = end;
+    }
+    return changed;
+}
+
+function addToWorklist(pending, start) {
+    if (liveCell(start, 4) !== 0) { return pending; }
+    setLiveCell(start, 4, pending + 2);
+    return start;
+}
+
+function propagate(pending) {
+    while (pending >= 0) {
+        const start = pending;
+        pending = liveCell(start, 4) - 2;
+        setLiveCell(start, 4, 0);
+        const normal = without(normalSlots(start), u64FromBits(liveCell(start, 1)));
+        // The throwing instruction's normal definitions may never happen.
+        // An apply reads the values used at the callee's entry. Its return
+        // kills slot 0 only on the caller's normal path.
+        const callee = coreBlockLiveIn(liveCell(start, 7) - 1);
+        const beforeTail = without(u64Or(handlerSlots(start), callee), u64FromBits(liveCell(start, 2)));
+        const input = u64Or(u64FromBits(liveCell(start, 0)), u64Or(normal, beforeTail));
+        if (input !== coreBlockLiveIn(start)) {
+            setLiveCell(start, 3, u64Bits(input));
+            let predecessor = coreBlockPredecessor(start);
+            while (predecessor) {
+                pending = addToWorklist(pending, coreEdgeSource(predecessor));
+                predecessor = coreNextPredecessor(predecessor);
+            }
+            let caller = liveCell(start, 5);
+            while (caller) {
+                pending = addToWorklist(pending, caller - 1);
+                caller = liveCell(caller - 1, 6);
+            }
+        }
+    }
+}
+
+export function analyzeCoreLiveSets() {
+    let start = 0;
+    let pending = -1;
+    while (start < memory[3]) {
+        const end = coreBlockEnd(start);
+        if (coreBlockReachable(start)) {
+            summarizeBlock(start, end);
+            setLiveCell(start, 4, pending + 2);
+            pending = start;
+        }
+        start = end;
+    }
+    start = 0;
+    while (start < memory[3]) {
+        const end = coreBlockEnd(start);
+        if (coreBlockReachable(start) && coreCell(coreRecord(end - 1)) === 19) {
+            const callee = coreBlockCallee(start);
+            setLiveCell(start, 7, callee + 1);
+            setLiveCell(start, 6, liveCell(callee, 5));
+            setLiveCell(callee, 5, start + 1);
+        }
+        start = end;
+    }
+    propagate(pending);
+}
+
+export function analyzeCoreLiveness() {
+    analyzeCoreLiveSets();
+    let start = 0;
+    while (start < memory[3]) {
+        const end = coreBlockEnd(start);
+        const tail = end - 1;
+        const op = coreCell(coreRecord(tail));
+        if (coreBlockReachable(start) && (op === 19 || op === 34 || (op >= 36 && op <= 38))) {
+            const saved = u64Or(u64Or(normalSlots(start), handlerSlots(start)), 1u64);
+            arenaWrite(6, frontStorageIndex(21, tail), u64Bits(saved));
+        }
+        start = end;
+    }
+}

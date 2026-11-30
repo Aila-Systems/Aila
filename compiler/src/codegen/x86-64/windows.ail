@@ -1,0 +1,1177 @@
+import { raiseRuntime, runtimeMessage, uncaughtRuntime } from "./calls.ail";
+import { ffiMode } from "../../core.ail";
+import { bind, branch, call, contextAddress, contextOperand, emitByte, emitBytes, ioDispatch, jump, label,
+    loadContext, loadRegister, movImmediate, negativeResult, saveContext, storeU32 } from "./encoding.ail";
+import { copyPathRuntime, ffiBytesRuntime, winApi, winCallPrepared, winExit, winPrepareCall, winStackImmediate } from "./host.ail";
+import { addressErrorLabel, argumentLabel, bufferCleanupLabel, byteScratch, compareBytesLabel, coreBase,
+    dataBase, deepStackLabel, diagnosticLabel, divisionErrorLabel, emptyStackLabel, failLabel,
+    fallthroughLabel, findByteLabel, haltLabel, inputFileLabel, instructionLabel, ioArgsLabel, ioLabel,
+    malformedTryLabel, outputFileLabel, page, readLabel, recordIoLabel, remainderErrorLabel, stackFloor,
+    traceInputOffset, valueArenaOffset, writeLabel } from "./layout.ail";
+import { peArgvImport, peFfiImport } from "../formats/pe.ail";
+import { attachResourceRuntime, bufferCleanupRuntime, comparePrivateBytePairs, copyPrivateBytePairs,
+    detectAvx2, findPrivateByte, ownedRequestRuntime, packPrivateBytes } from "./values.ail";
+
+// The Win32 runtime keeps the heap and stream handles after the shared
+// register context. Win64 imported functions preserve the Core base and depth.
+function winHeap() { return 960; }
+
+function winInput() { return 968; }
+
+function winOutput() { return 976; }
+
+function winDiagnostic() { return 984; }
+
+function winBuffer() { return 992; }
+
+function winLength() { return 1000; }
+
+function winCapacity() { return 1008; }
+
+function winTransfer() { return 1016; }
+
+function winArgIndex() { return 1056; }
+
+function winArgVector() { return 1064; }
+
+function winArgCount() { return 1072; }
+
+function winArgDestination() { return 1080; }
+
+function winArgWide() { return 1088; }
+
+function winArgBuffer() { return 1096; }
+
+function winOwnsInput() { return 1104; }
+
+function winNewInput() { return 1112; }
+
+function winPathDestination() { return 1120; }
+
+function winPathCapacity() { return 1128; }
+
+function winPathCount() { return 1136; }
+
+function winPathHandle() { return 1144; }
+
+function winOriginalInput() { return 1152; }
+
+function winUtf8Path() { return 3 * page(); }
+
+function winWidePath() { return 4 * page(); } // 4096 UTF-16 code units, two pages
+
+function winPendingOutput() { return 6 * page(); }
+
+function winNameBuffer() { return 8 * page(); } // two pages of UTF-16
+
+function winFileBuffer() { return 10 * page(); }
+
+// CreateProcessW limits the command line to 32767 UTF-16 code units.
+function winArgCapacity() { return 3 * 32768; }
+
+function winStream(number, slot) {
+    movImmediate(1, 0xffffffff + 1 - number);
+    winApi(0); // GetStdHandle
+    saveContext(0, slot);
+}
+
+function winInitialize(allocationError) {
+    emitBytes(0xbc41, 2); emitBytes(dataBase(), 4); // mov r12d, context
+    movImmediate(3, coreBase()); // ebx is Core memory
+    emitBytes(0xed3145, 3); // xor r13d, r13d
+    emitBytes(0x24848d48, 4); emitBytes(0xfd800000, 4); // 40 MiB below entry rsp
+    saveContext(0, stackFloor());
+    winStream(10, winInput());
+    saveContext(0, winOriginalInput());
+    winStream(11, winOutput());
+    winStream(12, winDiagnostic());
+    winApi(4); // GetProcessHeap
+    saveContext(0, winHeap());
+    loadContext(1, winHeap());
+    emitBytes(0xd231, 2);
+    emitBytes(0xb841, 2); emitBytes(65536, 4); // mov r8d, initial buffer size
+    saveContext(8, winCapacity());
+    winApi(5); // HeapAlloc
+    emitBytes(0xc08548, 3);
+    branch(0x84, allocationError);
+    saveContext(0, winBuffer());
+    detectAvx2();
+    jump(instructionLabel(0));
+}
+
+function winArguments(argumentError) {
+    const ready = label();
+    const convert = label();
+    const copy = label();
+    const missing = label();
+    bind(argumentLabel());
+    saveContext(0, winArgIndex());
+    saveContext(1, winArgDestination());
+    loadContext(2, winArgVector());
+    emitBytes(0xd28548, 3); // test rdx, rdx
+    branch(0x85, ready);
+    winApi(8); // GetCommandLineW
+    emitBytes(0xc18948, 3); // mov rcx, rax
+    contextAddress(2, winArgCount());
+    winApi(peArgvImport()); // CommandLineToArgvW, retained for the process lifetime
+    emitBytes(0xc08548, 3);
+    branch(0x84, argumentError);
+    saveContext(0, winArgVector());
+    emitBytes(0xc28948, 3); // mov rdx, rax
+    bind(ready);
+    loadContext(0, winArgIndex());
+    contextOperand(0x8b, 1, winArgCount(), false); // zero-extended argc
+    emitBytes(0xc83948, 3); // cmp rax, rcx
+    branch(0x83, missing);
+    emitBytes(0xc2048b4c, 4); // mov r8, [rdx + rax*8]
+    saveContext(8, winArgWide());
+    loadContext(0, winArgBuffer());
+    emitBytes(0xc08548, 3);
+    branch(0x85, convert);
+    loadContext(1, winHeap());
+    movImmediate(2, 0);
+    movImmediate(8, winArgCapacity());
+    winApi(5); // HeapAlloc
+    emitBytes(0xc08548, 3);
+    branch(0x84, argumentError);
+    saveContext(0, winArgBuffer());
+
+    bind(convert);
+    movImmediate(1, 65001); // CP_UTF8
+    movImmediate(2, 128); // WC_ERR_INVALID_CHARS
+    loadContext(8, winArgWide());
+    movImmediate(9, 0xffffffff); // NUL-terminated UTF-16
+    winPrepareCall(64);
+    emitBytes(0x24448948, 4); emitByte(32); // mov [rsp + 32], rax (UTF-8 output)
+    winStackImmediate(40, winArgCapacity());
+    winStackImmediate(48, 0);
+    winStackImmediate(56, 0);
+    winCallPrepared(9); // WideCharToMultiByte
+    emitBytes(0xc085, 2);
+    branch(0x84, argumentError);
+    emitBytes(0xc089, 2); // zero-extend the int result before checking Core bounds
+    movImmediate(1, 1048576);
+    emitBytes(0xc12948, 3); // sub rcx, rax
+    loadContext(2, winArgDestination());
+    emitBytes(0xca3948, 3); // cmp rdx, rcx
+    branch(0x87, addressErrorLabel());
+    emitBytes(0xd33c8d48, 4); // lea rdi, [rbx + rdx*8]
+    loadContext(6, winArgBuffer());
+    emitBytes(0xc18948, 3); // mov rcx, rax
+    bind(copy);
+    emitBytes(0x16b60f, 3); // movzx edx, byte [rsi]
+    emitBytes(0x178948, 3); // mov [rdi], rdx
+    emitBytes(0xc6ff48, 3); // inc rsi
+    emitBytes(0x8c78348, 4); // add rdi, 8
+    emitBytes(0xc9ff48, 3); // dec rcx
+    branch(0x85, copy);
+    emitBytes(0xc8ff48, 3); // exclude the terminating NUL
+    emitByte(0xc3);
+    bind(missing);
+    negativeResult(-1);
+    emitByte(0xc3);
+}
+
+function winCreateFile(access, creation, attributes, openError) {
+    movImmediate(2, access);
+    movImmediate(8, 7); // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    movImmediate(9, 0); // default security attributes, non-inheritable handle
+    winPrepareCall(64);
+    winStackImmediate(32, creation);
+    winStackImmediate(40, attributes);
+    winStackImmediate(48, 0);
+    winCallPrepared(11); // CreateFileW
+    emitBytes(0xfff88348, 4); // cmp rax, INVALID_HANDLE_VALUE
+    branch(0x84, openError);
+}
+
+function winPathEncoder(entry, invalidByte, badPath, encodingError, invalidAddress, fallible) {
+    const rawPath = label();
+    const convert = label();
+    copyPathRuntime(rawPath, invalidByte, badPath, invalidAddress);
+
+    bind(entry);
+    contextAddress(7, winUtf8Path());
+    call(rawPath);
+    if (fallible) {
+        emitBytes(0xc08548, 3);
+        branch(0x88, encodingError);
+    }
+    movImmediate(1, 65001); // CP_UTF8
+    movImmediate(2, 8); // MB_ERR_INVALID_CHARS
+    contextAddress(8, winUtf8Path());
+    emitBytes(0x2f388041, 4); // cmp byte [r8], '/'
+    branch(0x85, convert);
+    emitBytes(0x02788041, 4); emitByte(58); // cmp byte [r8 + 2], ':'
+    branch(0x85, convert);
+    emitBytes(0x03788041, 4); emitByte(47); // cmp byte [r8 + 3], '/'
+    branch(0x85, convert);
+    emitBytes(0xc0ff49, 3); // skip the internal drive marker, /C:/ becomes C:/
+    bind(convert);
+    movImmediate(9, 0xffffffff); // include the NUL
+    contextAddress(10, winWidePath());
+    winPrepareCall(48);
+    emitBytes(0x2454894c, 4); emitByte(32); // mov [rsp + 32], r10
+    winStackImmediate(40, page());
+    winCallPrepared(10); // MultiByteToWideChar
+    emitBytes(0xc085, 2);
+    branch(0x84, encodingError);
+    emitByte(0xc3);
+}
+
+function winScriptFiles(invalidByte, badPath, encodingError, openError) {
+    const widePath = label();
+    const installInput = label();
+    const done = label();
+    winPathEncoder(widePath, invalidByte, badPath, encodingError, addressErrorLabel(), false);
+
+    bind(inputFileLabel());
+    call(widePath);
+    contextAddress(1, winWidePath());
+    winCreateFile(0x80000000, 3, 128, openError); // GENERIC_READ, OPEN_EXISTING
+    saveContext(0, winNewInput());
+    loadContext(0, winOwnsInput());
+    emitBytes(0xc08548, 3);
+    branch(0x84, installInput);
+    loadContext(1, winInput());
+    winApi(12); // CloseHandle
+    bind(installInput);
+    loadContext(0, winNewInput());
+    saveContext(0, winInput());
+    storeU32(winOwnsInput(), 1);
+    emitBytes(0xc031, 2);
+    saveContext(0, traceInputOffset());
+    loadContext(7, 880); // record mapping holding trace state
+    emitBytes(0xff8548, 3);
+    branch(0x84, done);
+    let cell = 9;
+    while (cell <= 12) {
+        emitBytes(0x47c748, 3); emitByte(cell * 8); emitBytes(0, 4);
+        cell = cell + 1;
+    }
+    bind(done);
+    emitByte(0xc3);
+
+    bind(outputFileLabel());
+    call(widePath);
+    emitBytes(0xc189, 2); // mov ecx, eax (UTF-16 count including the NUL)
+    contextAddress(6, winWidePath());
+    contextAddress(7, winPendingOutput());
+    emitBytes(0xa566f3, 3); // rep movsw, publish the path after conversion succeeds
+    emitByte(0xc3);
+}
+
+function winReadByte(inputError) {
+    const eof = label();
+    const available = label();
+    bind(readLabel());
+    loadContext(1, winInput());
+    contextAddress(2, byteScratch());
+    emitBytes(0xb841, 2); emitBytes(1, 4); // mov r8d, 1
+    contextAddress(9, winTransfer());
+    winApi(1); // ReadFile
+    emitBytes(0xc085, 2);
+    branch(0x85, available);
+    winApi(7); // GetLastError
+    emitBytes(0x6df883, 3); // ERROR_BROKEN_PIPE
+    branch(0x84, eof);
+    emitBytes(0x26f883, 3); // ERROR_HANDLE_EOF
+    branch(0x85, inputError);
+    jump(eof);
+    bind(available);
+    contextOperand(0x8b, 0, winTransfer(), false);
+    emitBytes(0xc085, 2);
+    branch(0x84, eof);
+    contextOperand(0xff, 0, traceInputOffset(), true); // inc qword [r12 + input offset]
+    emitBytes(0x84b60f41, 4); emitByte(0x24); emitBytes(byteScratch(), 4);
+    emitByte(0xc3);
+    bind(eof);
+    negativeResult(-1);
+    emitByte(0xc3);
+}
+
+function winAppendByte(invalidByte, allocationError) {
+    const append = label();
+    bind(writeLabel());
+    emitByte(0x3d); emitBytes(255, 4);
+    branch(0x87, invalidByte);
+    saveContext(0, byteScratch());
+    loadContext(0, winLength());
+    contextOperand(0x3b, 0, winCapacity(), true);
+    branch(0x85, append);
+    loadContext(1, winHeap());
+    emitBytes(0xd231, 2);
+    loadContext(8, winBuffer());
+    loadContext(9, winCapacity());
+    emitBytes(0xc9014d, 3); // add r9, r9
+    saveContext(9, winCapacity());
+    winApi(6); // HeapReAlloc
+    emitBytes(0xc08548, 3);
+    branch(0x84, allocationError);
+    saveContext(0, winBuffer());
+    loadContext(0, winLength());
+    bind(append);
+    loadContext(1, winBuffer());
+    loadContext(2, byteScratch());
+    emitBytes(0x011488, 3); // mov [rcx + rax], dl
+    emitBytes(0xc0ff48, 3); // inc rax
+    saveContext(0, winLength());
+    emitByte(0xc3);
+}
+
+function winWriteAll(entry) {
+    const next = label();
+    const good = label();
+    const bad = label();
+    bind(entry);
+    emitBytes(0xce8949, 3); // mov r14, rcx (handle)
+    emitBytes(0xd78949, 3); // mov r15, rdx (next byte)
+    emitBytes(0xc6894c, 3); // mov rsi, r8 (remaining count)
+    bind(next);
+    emitBytes(0xf68548, 3);
+    branch(0x84, good);
+    emitBytes(0xf1894c, 3); // mov rcx, r14
+    emitBytes(0xfa894c, 3); // mov rdx, r15
+    emitBytes(0xb841, 2); emitBytes(65536, 4);
+    emitBytes(0xc6394c, 3); // cmp rsi, r8
+    emitBytes(0xc6420f4c, 4); // cmovb r8, rsi
+    contextAddress(9, winTransfer());
+    winApi(2); // WriteFile
+    emitBytes(0xc085, 2);
+    branch(0x84, bad);
+    contextOperand(0x8b, 0, winTransfer(), false);
+    emitBytes(0xc085, 2);
+    branch(0x84, bad);
+    emitBytes(0xc70149, 3); // add r15, rax
+    emitBytes(0xc62948, 3); // sub rsi, rax
+    jump(next);
+    bind(good);
+    emitBytes(0xc031, 2);
+    emitByte(0xc3);
+    bind(bad);
+    movImmediate(0, 1);
+    emitByte(0xc3);
+}
+
+// The legacy instruction passes an address in Core memory. Copy its three
+// arguments into the same registers used by the direct instruction.
+function winLegacyIo(invalid) {
+    bind(ioLabel());
+    emitBytes(0xf98148, 3); emitBytes(1048576 - 4, 4); // cmp rcx, largest argument frame
+    branch(0x87, invalid);
+    emitBytes(0xcb348d48, 4); // lea rsi, [rbx + rcx*8]
+    let cell = 1;
+    while (cell <= 3) {
+        loadRegister(2, cell);
+        emitByte(0x52); // push rdx
+        emitBytes(0x568b48, 3); emitByte((cell - 1) * 8); // mov rdx, [rsi + offset]
+        saveContext(2, cell * 8);
+        cell = cell + 1;
+    }
+    call(ioArgsLabel());
+    cell = 3;
+    while (cell > 0) {
+        emitByte(0x5a); // pop rdx
+        saveContext(2, cell * 8);
+        cell = cell - 1;
+    }
+    emitByte(0xc3);
+}
+
+function winPathOutput(entry, systemError, invalid, tooLong) {
+    const copy = label();
+    bind(entry);
+    emitBytes(0xc085, 2); // test eax, eax, returned UTF-16 length
+    branch(0x84, systemError);
+    emitByte(0x3d); emitBytes(page(), 4);
+    branch(0x83, tooLong);
+    movImmediate(1, 65001); // CP_UTF8
+    movImmediate(2, 128); // WC_ERR_INVALID_CHARS
+    contextAddress(8, winNameBuffer());
+    movImmediate(9, 0xffffffff); // include the NUL
+    contextAddress(10, winUtf8Path());
+    winPrepareCall(64);
+    emitBytes(0x2454894c, 4); emitByte(32); // mov [rsp + 32], r10
+    winStackImmediate(40, page());
+    winStackImmediate(48, 0);
+    winStackImmediate(56, 0);
+    winCallPrepared(9); // WideCharToMultiByte
+    emitBytes(0xc085, 2);
+    branch(0x84, systemError);
+    emitBytes(0xc089, 2); // zero-extend the count
+    contextOperand(0x3b, 0, winPathCapacity(), true); // cmp rax, [capacity]
+    branch(0x87, tooLong);
+    movImmediate(1, 1048576);
+    emitBytes(0xc12948, 3); // sub rcx, rax
+    loadContext(2, winPathDestination());
+    emitBytes(0xca3948, 3); // cmp rdx, rcx
+    branch(0x87, invalid);
+    emitBytes(0xd33c8d48, 4); // lea rdi, [rbx + rdx*8]
+    contextAddress(6, winUtf8Path());
+    emitBytes(0xc189, 2); // mov ecx, eax
+    bind(copy);
+    emitBytes(0x16b60f, 3); // movzx edx, byte [rsi]
+    emitBytes(0x178948, 3); // mov [rdi], rdx
+    emitBytes(0xc6ff48, 3); // inc rsi
+    emitBytes(0x8c78348, 4); // add rdi, 8
+    emitBytes(0xc9ff, 2); // dec ecx
+    branch(0x85, copy);
+    emitByte(0xc3);
+}
+
+function winPathError(entry, invalid, tooLong) {
+    const missing = label();
+    const denied = label();
+    const badHandle = label();
+    const exists = label();
+    const endOfPipe = label();
+    const locked = label();
+    const notDirectory = label();
+    const notEmpty = label();
+    bind(entry);
+    winApi(7); // GetLastError
+    ioDispatch(2, missing); // ERROR_FILE_NOT_FOUND
+    ioDispatch(3, missing); // ERROR_PATH_NOT_FOUND
+    ioDispatch(5, denied); // ERROR_ACCESS_DENIED
+    ioDispatch(6, badHandle); // ERROR_INVALID_HANDLE
+    ioDispatch(33, locked); // ERROR_LOCK_VIOLATION
+    ioDispatch(80, exists); // ERROR_FILE_EXISTS
+    ioDispatch(109, endOfPipe); // ERROR_BROKEN_PIPE
+    ioDispatch(122, tooLong); // ERROR_INSUFFICIENT_BUFFER
+    ioDispatch(123, invalid); // ERROR_INVALID_NAME
+    emitByte(0x3d); emitBytes(145, 4); // ERROR_DIR_NOT_EMPTY
+    branch(0x84, notEmpty);
+    emitByte(0x3d); emitBytes(206, 4); // ERROR_FILENAME_EXCED_RANGE
+    branch(0x84, tooLong);
+    emitByte(0x3d); emitBytes(183, 4); // ERROR_ALREADY_EXISTS
+    branch(0x84, exists);
+    emitByte(0x3d); emitBytes(267, 4); // ERROR_DIRECTORY
+    branch(0x84, notDirectory);
+    negativeResult(-5);
+    emitByte(0xc3);
+    bind(missing);
+    negativeResult(-2);
+    emitByte(0xc3);
+    bind(denied);
+    negativeResult(-13);
+    emitByte(0xc3);
+    bind(badHandle);
+    negativeResult(-9);
+    emitByte(0xc3);
+    bind(exists);
+    negativeResult(-17);
+    emitByte(0xc3);
+    bind(endOfPipe);
+    negativeResult(-32);
+    emitByte(0xc3);
+    bind(locked);
+    negativeResult(-11);
+    emitByte(0xc3);
+    bind(notDirectory);
+    negativeResult(-20);
+    emitByte(0xc3);
+    bind(notEmpty);
+    negativeResult(-39);
+    emitByte(0xc3);
+    bind(tooLong);
+    negativeResult(-36);
+    emitByte(0xc3);
+}
+
+function winPathRequest(destination, capacity, invalid) {
+    loadRegister(0, destination);
+    saveContext(0, winPathDestination());
+    loadRegister(0, capacity);
+    emitBytes(0x3d48, 2); emitBytes(page(), 4); // cmp rax, maximum path capacity
+    branch(0x87, invalid);
+    saveContext(0, winPathCapacity());
+}
+
+function winModeFromAttributes() {
+    const directory = label();
+    emitByte(0xa9); emitBytes(16, 4); // FILE_ATTRIBUTE_DIRECTORY
+    branch(0x85, directory);
+    movImmediate(0, 0x81a4); // regular file, 0644
+    emitByte(0xc3);
+    bind(directory);
+    movImmediate(0, 0x41ed); // directory, 0755
+    emitByte(0xc3);
+}
+
+function winPathServices(widePath, systemError, invalid) {
+    const next = label();
+    const current = label();
+    const executable = label();
+    const canonical = label();
+    const mode = label();
+    const output = label();
+    const tooLong = label();
+    const failedResolve = label();
+    const result = label();
+    ioDispatch(41, current);
+    ioDispatch(42, mode);
+    ioDispatch(102, canonical);
+    ioDispatch(103, executable);
+    jump(next);
+    winPathEncoder(widePath, invalid, invalid, invalid, invalid, true);
+    winPathError(systemError, invalid, tooLong);
+    winPathOutput(output, systemError, invalid, tooLong);
+
+    bind(current);
+    winPathRequest(1, 2, invalid);
+    movImmediate(1, page());
+    contextAddress(2, winNameBuffer());
+    winApi(13); // GetCurrentDirectoryW
+    jump(output);
+    bind(executable);
+    winPathRequest(1, 2, invalid);
+    movImmediate(1, 0);
+    contextAddress(2, winNameBuffer());
+    movImmediate(8, page());
+    winApi(14); // GetModuleFileNameW
+    jump(output);
+
+    bind(mode);
+    loadRegister(0, 1);
+    call(widePath);
+    emitBytes(0xc08548, 3);
+    branch(0x88, result);
+    contextAddress(1, winWidePath());
+    winApi(15); // GetFileAttributesW
+    emitBytes(0xfff883, 3); // cmp eax, INVALID_FILE_ATTRIBUTES
+    branch(0x84, systemError);
+    winModeFromAttributes();
+
+    bind(canonical);
+    winPathRequest(2, 3, invalid);
+    loadRegister(0, 1);
+    call(widePath);
+    emitBytes(0xc08548, 3);
+    branch(0x88, result);
+    contextAddress(1, winWidePath());
+    winCreateFile(0, 3, 0x02000000, systemError); // open existing file or directory
+    saveContext(0, winPathHandle());
+    emitBytes(0xc18948, 3); // mov rcx, rax
+    contextAddress(2, winNameBuffer());
+    movImmediate(8, page());
+    movImmediate(9, 0); // DOS volume, normalized name
+    winApi(16); // GetFinalPathNameByHandleW
+    emitBytes(0xc089, 2);
+    saveContext(0, winPathCount());
+    loadContext(1, winPathHandle());
+    winApi(12); // CloseHandle
+    loadContext(0, winPathCount());
+    emitBytes(0xc085, 2);
+    branch(0x84, failedResolve);
+    jump(output);
+    bind(failedResolve);
+    negativeResult(-5);
+    bind(result);
+    emitByte(0xc3);
+    bind(next);
+}
+
+function winFileHandle(entry) {
+    const done = label();
+    const invalid = label();
+    const input = label();
+    const output = label();
+    const diagnostic = label();
+    bind(entry);
+    loadRegister(1, 1);
+    emitBytes(0xc98548, 3); // test rcx, rcx
+    branch(0x88, invalid);
+    branch(0x84, input);
+    emitBytes(0x01f98348, 4); // cmp rcx, 1
+    branch(0x84, output);
+    emitBytes(0x02f98348, 4); // cmp rcx, 2
+    branch(0x84, diagnostic);
+    jump(done);
+    bind(input);
+    loadContext(1, winOriginalInput());
+    jump(done);
+    bind(output);
+    loadContext(1, winOutput());
+    jump(done);
+    bind(diagnostic);
+    loadContext(1, winDiagnostic());
+    jump(done);
+    bind(invalid);
+    emitBytes(0xc931, 2); // use NULL for invalid descriptors, never a Win32 pseudo-handle
+    bind(done);
+    emitByte(0xc3);
+}
+
+function winFileStatus(systemError) {
+    emitBytes(0xc085, 2);
+    branch(0x84, systemError);
+    emitBytes(0xc031, 2);
+    emitByte(0xc3);
+}
+
+record WinFilePaths { widePath: i64, systemError: i64, result: i64 }
+
+function winFilePath(path, labels: WinFilePaths) {
+    loadRegister(0, path);
+    call(labels.widePath);
+    emitBytes(0xc08548, 3);
+    branch(0x88, labels.result);
+    contextAddress(1, winWidePath());
+}
+
+function winFileOpen(entry, path, access, creation, attributes, check, labels: WinFilePaths) {
+    bind(entry);
+    winFilePath(path, labels);
+    winCreateFile(access, creation, attributes, labels.systemError);
+    if (check) { jump(check); }
+    else { emitByte(0xc3); }
+}
+
+function winDirectoryOperation(entry, api, start, paths: WinFilePaths) {
+    bind(entry);
+    winFilePath(start, paths);
+    movImmediate(2, 0); // inherit directory security when creating one
+    winApi(api);
+    winFileStatus(paths.systemError);
+}
+
+function winPathMutations(paths: WinFilePaths) {
+    const next = label();
+    const create = label();
+    const change = label();
+    const remove = label();
+    const delete = label();
+    const deletePath = label();
+    const rename = label();
+    ioDispatch(10, delete);
+    ioDispatch(43, create);
+    ioDispatch(48, rename);
+    ioDispatch(50, change);
+    ioDispatch(51, remove);
+    jump(next);
+    winDirectoryOperation(create, 21, 1, paths);
+    winDirectoryOperation(change, 22, 1, paths);
+    winDirectoryOperation(remove, 23, 1, paths);
+    bind(delete);
+    loadRegister(0, 1);
+    ioDispatch(-100, deletePath); // AT_FDCWD
+    negativeResult(-38);
+    emitByte(0xc3);
+    winDirectoryOperation(deletePath, 24, 2, paths);
+
+    bind(rename);
+    winFilePath(1, paths);
+    emitBytes(0xc189, 2); // mov ecx, eax (include the UTF-16 NUL)
+    contextAddress(6, winWidePath());
+    contextAddress(7, winNameBuffer());
+    emitBytes(0xa566f3, 3); // rep movsw, retain the source before converting the target
+    winFilePath(2, paths);
+    emitBytes(0xca8948, 3); // mov rdx, rcx (target path)
+    contextAddress(1, winNameBuffer());
+    movImmediate(8, 9); // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    winApi(25);
+    winFileStatus(paths.systemError);
+    bind(next);
+}
+
+function winLock(entry, wait, handle, systemError) {
+    bind(entry);
+    call(handle);
+    emitBytes(0xc031, 2);
+    let offset = 0;
+    while (offset < 32) {
+        saveContext(0, winFileBuffer() + offset); // zero the OVERLAPPED structure
+        offset = offset + 8;
+    }
+    if (wait) { movImmediate(2, 2); } // LOCKFILE_EXCLUSIVE_LOCK
+    else { movImmediate(2, 3); } // also LOCKFILE_FAIL_IMMEDIATELY
+    movImmediate(8, 0);
+    movImmediate(9, 0xffffffff);
+    contextAddress(10, winFileBuffer());
+    winPrepareCall(48);
+    winStackImmediate(32, 0x7fffffff);
+    emitBytes(0x2454894c, 4); emitByte(40); // mov [rsp + 40], r10
+    winCallPrepared(26);
+    winFileStatus(systemError);
+}
+
+function winFileTruncate(entry, handle, invalid, systemError) {
+    bind(entry);
+    loadRegister(0, 2);
+    emitBytes(0xc08548, 3);
+    branch(0x88, invalid);
+    saveContext(0, winFileBuffer()); // FILE_END_OF_FILE_INFO
+    call(handle);
+    movImmediate(2, 6); // FileEndOfFileInfo
+    contextAddress(8, winFileBuffer());
+    movImmediate(9, 8);
+    winApi(27);
+    winFileStatus(systemError);
+}
+
+function winValidateFile(entry, directory, systemError) {
+    const failed = label();
+    const reparse = label();
+    const wrongType = label();
+    const close = label();
+    bind(entry);
+    saveContext(0, winPathHandle());
+    emitBytes(0xc18948, 3); // mov rcx, rax
+    contextAddress(2, winFileBuffer());
+    winApi(17); // GetFileInformationByHandle
+    emitBytes(0xc085, 2);
+    branch(0x84, failed);
+    contextOperand(0x8b, 0, winFileBuffer(), false);
+    emitByte(0xa9); emitBytes(0x400, 4); // FILE_ATTRIBUTE_REPARSE_POINT
+    branch(0x85, reparse);
+    if (directory) {
+        emitByte(0xa9); emitBytes(16, 4);
+        branch(0x84, wrongType);
+    }
+    loadContext(0, winPathHandle());
+    emitByte(0xc3);
+    bind(failed);
+    call(systemError);
+    jump(close);
+    bind(reparse);
+    negativeResult(-40);
+    jump(close);
+    bind(wrongType);
+    negativeResult(-20);
+    bind(close);
+    emitByte(0x50); // preserve the original error across CloseHandle
+    loadContext(1, winPathHandle());
+    winApi(12);
+    emitByte(0x58);
+    emitByte(0xc3);
+}
+
+function winFileTransfer(entry, writing, handle, systemError, invalid) {
+    const transfer = label();
+    const loop = label();
+    const done = label();
+    bind(entry);
+    loadRegister(8, 3);
+    emitBytes(0xf88149, 3); emitBytes(page(), 4); // cmp r8, block limit
+    branch(0x87, invalid);
+    movImmediate(0, 1048576);
+    emitBytes(0xc0294c, 3); // sub rax, r8
+    loadRegister(2, 2);
+    emitBytes(0xc23948, 3); // cmp rdx, rax
+    branch(0x87, invalid);
+    emitBytes(0xd33c8d48, 4); // lea rdi, [rbx + rdx*8]
+    contextAddress(6, winFileBuffer());
+    if (writing) {
+        emitBytes(0xc1894c, 3); // mov rcx, r8
+        emitBytes(0xc98548, 3);
+        branch(0x84, transfer);
+        bind(loop);
+        emitBytes(0x078b48, 3); // mov rax, [rdi]
+        emitBytes(0x3d48, 2); emitBytes(255, 4);
+        branch(0x87, invalid);
+        emitBytes(0x0688, 2); // mov byte [rsi], al
+        emitBytes(0xc6ff48, 3); // inc rsi
+        emitBytes(0x08c78348, 4); // add rdi, 8
+        emitBytes(0xc9ff48, 3); // dec rcx
+        branch(0x85, loop);
+    }
+    bind(transfer);
+    call(handle);
+    contextAddress(2, winFileBuffer());
+    contextAddress(9, winTransfer());
+    if (writing) { winApi(2); } else { winApi(1); }
+    emitBytes(0xc085, 2);
+    if (writing) { branch(0x84, systemError); }
+    else {
+        const success = label();
+        branch(0x85, success);
+        call(systemError);
+        ioDispatch(-32, done); // EOF when a pipe's write handle closes
+        emitByte(0xc3);
+        bind(done);
+        emitBytes(0xc031, 2);
+        emitByte(0xc3);
+        bind(success);
+    }
+    contextOperand(0x8b, 0, winTransfer(), false);
+    if (!writing) {
+        const completed = label();
+        emitBytes(0xc085, 2);
+        branch(0x84, completed);
+        emitBytes(0xc189, 2); // mov ecx, eax
+        bind(loop);
+        emitBytes(0x16b60f, 3); // movzx edx, byte [rsi]
+        emitBytes(0x178948, 3); // mov [rdi], rdx
+        emitBytes(0xc6ff48, 3);
+        emitBytes(0x08c78348, 4);
+        emitBytes(0xc9ff, 2);
+        branch(0x85, loop);
+        bind(completed);
+    }
+    emitByte(0xc3);
+}
+
+function winFileServices(widePath, systemError, invalid) {
+    const next = label();
+    const openRead = label();
+    const openAppend = label();
+    const create = label();
+    const createPath = label();
+    const openDirectory = label();
+    const openFollowing = label();
+    const readBlock = label();
+    const writeBlock = label();
+    const close = label();
+    const sync = label();
+    const mode = label();
+    const size = label();
+    const truncate = label();
+    const lock = label();
+    const waitLock = label();
+    const process = label();
+    const handle = label();
+    const checked = label();
+    const checkedDirectory = label();
+    const unsupported = label();
+    const result = label();
+    const paths = WinFilePaths { widePath: widePath, systemError: systemError, result: result };
+    ioDispatch(1, openRead);
+    ioDispatch(2, openAppend);
+    ioDispatch(3, create);
+    ioDispatch(4, openDirectory);
+    ioDispatch(5, readBlock);
+    ioDispatch(6, writeBlock);
+    ioDispatch(7, close);
+    ioDispatch(8, sync);
+    ioDispatch(11, mode);
+    ioDispatch(12, lock);
+    ioDispatch(13, size);
+    ioDispatch(14, truncate);
+    ioDispatch(52, process);
+    ioDispatch(53, waitLock);
+    ioDispatch(54, openFollowing);
+    winPathMutations(paths);
+    jump(next);
+    winFileHandle(handle);
+    winValidateFile(checked, false, systemError);
+    winValidateFile(checkedDirectory, true, systemError);
+    winFileOpen(openRead, 1, 0x80000000, 3, 0x02200000, checked, paths);
+    winFileOpen(openAppend, 1, 0x80000004, 4, 0x02200000, checked, paths);
+    winFileOpen(openDirectory, 1, 0x81, 3, 0x02200000, checkedDirectory, paths);
+    winFileOpen(openFollowing, 1, 0x80000000, 3, 0x02000000, 0, paths);
+    bind(create);
+    loadRegister(0, 1);
+    ioDispatch(-100, createPath); // AT_FDCWD
+    jump(unsupported);
+    winFileOpen(createPath, 2, 0x40000000, 1, 128, 0, paths);
+    winFileTransfer(readBlock, false, handle, systemError, invalid);
+    winFileTransfer(writeBlock, true, handle, systemError, invalid);
+    winFileTruncate(truncate, handle, invalid, systemError);
+    winLock(lock, false, handle, systemError);
+    winLock(waitLock, true, handle, systemError);
+    bind(close);
+    if (ffiMode()) {
+        movImmediate(0, 106); // release the directory cursor, if any
+        winCallHostService();
+    }
+    call(handle);
+    winApi(12); // CloseHandle
+    winFileStatus(systemError);
+    bind(sync);
+    call(handle);
+    winApi(18); // FlushFileBuffers
+    winFileStatus(systemError);
+    bind(mode);
+    call(handle);
+    contextAddress(2, winFileBuffer());
+    winApi(17);
+    emitBytes(0xc085, 2);
+    branch(0x84, systemError);
+    contextOperand(0x8b, 0, winFileBuffer(), false);
+    winModeFromAttributes();
+    bind(size);
+    call(handle);
+    contextAddress(2, winFileBuffer());
+    winApi(19); // GetFileSizeEx
+    emitBytes(0xc085, 2);
+    branch(0x84, systemError);
+    loadContext(0, winFileBuffer());
+    emitByte(0xc3);
+    bind(process);
+    winApi(20); // GetCurrentProcessId
+    emitBytes(0xc089, 2);
+    jump(result);
+    bind(unsupported);
+    negativeResult(-38);
+    bind(result);
+    emitByte(0xc3);
+    bind(next);
+}
+
+function winClocks() {
+    const monotonic = label();
+    const realtime = label();
+    const next = label();
+    ioDispatch(32, monotonic);
+    ioDispatch(36, realtime);
+    jump(next);
+    bind(monotonic);
+    winApi(28); // GetTickCount64
+    emitByte(0xc3);
+    bind(realtime);
+    contextAddress(1, winFileBuffer());
+    winApi(29); // GetSystemTimeAsFileTime, 100 ns since 1601
+    loadContext(0, winFileBuffer());
+    emitBytes(0xba48, 2); emitBytes(0xd53e8000, 4); emitBytes(0x019db1de, 4); // Unix epoch in FILETIME
+    emitBytes(0xd02948, 3); // sub rax, rdx (Unix epoch)
+    emitBytes(0x9948, 2); // cqo
+    movImmediate(1, 10000);
+    emitBytes(0xf9f748, 3); // idiv rcx
+    emitByte(0xc3);
+    bind(next);
+}
+
+function winProcessExit(entry) {
+    bind(entry);
+    if (ffiMode()) {
+        movImmediate(1, 0);
+        loadRegister(2, 1);
+        movImmediate(8, 0);
+        emitBytes(0xd98949, 3); // mov r9, rbx
+        winApi(peFfiImport());
+    }
+    loadRegister(1, 1);
+    winApi(3); // ExitProcess
+    emitBytes(0x0b0f, 2);
+}
+
+function winCallHostService() {
+    emitBytes(0xc28948, 3); // mov rdx, rax (host service)
+    movImmediate(1, 15);
+    contextAddress(8, 8); // first three Core argument registers
+    emitBytes(0xd98949, 3); // mov r9, rbx
+    winApi(peFfiImport());
+}
+
+function winValueRuntime() {
+    const arena = label();
+    const values = label();
+    const copyBytePairs = label();
+    const work = label();
+    const offset = label();
+    const invalid = label();
+    const widePath = label();
+    const systemError = label();
+    const exitProcess = label();
+    let ffi = 0;
+    let ffiBytes = 0;
+    if (ffiMode()) { ffi = label(); }
+    if (memory[126]) { ffiBytes = label(); }
+    bind(recordIoLabel());
+    ioDispatch(56, values);
+    ioDispatch(57, values);
+    ioDispatch(58, values);
+    ioDispatch(66, offset);
+    ioDispatch(105, copyBytePairs);
+    ioDispatch(106, compareBytesLabel());
+    ioDispatch(107, findByteLabel());
+    if (ffiBytes) { ioDispatch(83, ffiBytes); }
+    negativeResult(-38);
+    emitByte(0xc3);
+    bind(ioArgsLabel());
+    if (ffiMode()) { ioDispatch(39, ffi); }
+    ioDispatch(56, work);
+    ioDispatch(57, work);
+    ioDispatch(58, work);
+    ioDispatch(16, exitProcess);
+    winPathServices(widePath, systemError, invalid);
+    winFileServices(widePath, systemError, invalid);
+    winClocks();
+    if (ffiMode()) { winCallHostService(); }
+    else { negativeResult(-38); }
+    emitByte(0xc3);
+    winLegacyIo(invalid);
+    winProcessExit(exitProcess);
+
+    if (ffiMode()) {
+        bind(ffi);
+        loadRegister(1, 1);
+        loadRegister(2, 2);
+        loadRegister(8, 3);
+        emitBytes(0xd98949, 3); // mov r9, rbx, Core memory
+        winApi(peFfiImport());
+        emitByte(0xc3);
+    }
+    if (ffiBytes) { ffiBytesRuntime(ffiBytes, invalid, true); }
+    copyPrivateBytePairs(copyBytePairs, invalid);
+    comparePrivateBytePairs(invalid);
+    packPrivateBytes(invalid);
+    findPrivateByte(findByteLabel(), invalid);
+    ownedRequestRuntime(invalid);
+    bufferCleanupRuntime(bufferCleanupLabel(), invalid, false);
+    attachResourceRuntime(invalid);
+    bind(values);
+    contextAddress(7, valueArenaOffset());
+    loadRegister(6, 1);
+    loadRegister(2, 2);
+    jump(arena);
+    bind(work);
+    loadRegister(1, 1);
+    emitBytes(0x0ef98348, 4); // cmp rcx, 14, the last public work area
+    branch(0x87, invalid);
+    contextAddress(7, 1280); // fifteen pairs of mapping and capacity
+    emitBytes(0x04e1c148, 4); // shl rcx, 4
+    emitBytes(0xcf0148, 3); // add rdi, rcx
+    loadRegister(6, 2);
+    loadRegister(2, 3);
+    jump(arena);
+    bind(offset);
+    loadContext(0, traceInputOffset());
+    emitByte(0xc3);
+    winArenaRuntime(arena, invalid);
+}
+
+// rdi addresses the mapping and byte capacity, rsi holds the cell index or
+// reserve count, and rdx holds the value for a store.
+function winArenaRuntime(entry, invalid) {
+    const reserve = label();
+    const load = label();
+    const success = label();
+    const allocate = label();
+    const update = label();
+    const allocationError = label();
+    const requested = 1024;
+    bind(entry);
+    ioDispatch(56, reserve);
+    emitBytes(0x084f8b4c, 4); // mov r9, [rdi + 8]
+    emitBytes(0x03e9c149, 4); // shr r9, 3
+    emitBytes(0xce394c, 3); // cmp rsi, r9
+    branch(0x83, invalid);
+    emitBytes(0x0f8b48, 3); // mov rcx, [rdi]
+    emitBytes(0x39f883, 3); // cmp eax, 57
+    branch(0x84, load);
+    emitBytes(0xf1148948, 4); // mov [rcx + rsi*8], rdx
+    jump(success);
+    bind(load);
+    emitBytes(0xf1048b48, 4); // mov rax, [rcx + rsi*8]
+    emitByte(0xc3);
+
+    bind(reserve);
+    emitBytes(0xf18948, 3); // mov rcx, rsi
+    emitBytes(0x3ce9c148, 4); // shr rcx, 60
+    branch(0x85, invalid);
+    emitBytes(0xf50c8d4c, 4); emitBytes(0, 4); // lea r9, [rsi*8]
+    emitBytes(0x08478b48, 4); // mov rax, [rdi + 8]
+    emitBytes(0xc13949, 3); // cmp r9, rax
+    branch(0x86, success);
+    saveContext(9, requested);
+    loadContext(1, winHeap());
+    movImmediate(2, 8); // HEAP_ZERO_MEMORY
+    emitBytes(0x078b4c, 3); // mov r8, [rdi]
+    emitBytes(0xc0854d, 3); // test r8, r8
+    branch(0x84, allocate);
+    winApi(6); // HeapReAlloc
+    jump(update);
+    bind(allocate);
+    emitBytes(0xc8894d, 3); // mov r8, r9
+    winApi(5); // HeapAlloc
+    bind(update);
+    emitBytes(0xc08548, 3);
+    branch(0x84, allocationError);
+    emitBytes(0x078948, 3); // mov [rdi], rax
+    loadContext(9, requested);
+    emitBytes(0x084f894c, 4); // mov [rdi + 8], r9
+    bind(success);
+    emitBytes(0xc031, 2);
+    emitByte(0xc3);
+    bind(invalid);
+    negativeResult(-22);
+    emitByte(0xc3);
+    bind(allocationError);
+    negativeResult(-12);
+    emitByte(0xc3);
+}
+
+export function emitWindowsRuntime() {
+    const writeAll = label();
+    const report = label();
+    const writeException = label();
+    const invalidByte = label();
+    const allocationError = label();
+    const argumentError = label();
+    const inputError = label();
+    const outputError = label();
+    const diagnosticError = label();
+    const badPath = label();
+    const encodingError = label();
+    const openError = label();
+    const stdout = label();
+    const flush = label();
+    winInitialize(allocationError);
+    winReadByte(inputError);
+    winArguments(argumentError);
+    winScriptFiles(invalidByte, badPath, encodingError, openError);
+    winAppendByte(invalidByte, allocationError);
+    winWriteAll(writeAll);
+    winValueRuntime();
+    raiseRuntime(true);
+    uncaughtRuntime(writeException, true);
+    bind(writeException);
+    loadContext(1, winDiagnostic());
+    emitBytes(0xd08949, 3); // mov r8, rdx (count)
+    emitBytes(0xf28948, 3); // mov rdx, rsi (message)
+    jump(writeAll);
+
+    bind(haltLabel());
+    contextAddress(1, winPendingOutput());
+    emitBytes(0x00398366, 4); // cmp word [rcx], 0
+    branch(0x84, stdout);
+    winCreateFile(0x40000000, 2, 128, openError); // GENERIC_WRITE, CREATE_ALWAYS
+    emitBytes(0xc18948, 3); // mov rcx, rax (output handle)
+    jump(flush);
+    bind(stdout);
+    loadContext(1, winOutput());
+    bind(flush);
+    loadContext(2, winBuffer());
+    loadContext(8, winLength());
+    call(writeAll);
+    emitBytes(0xc085, 2);
+    branch(0x85, outputError);
+    winExit(0);
+
+    bind(diagnosticLabel());
+    emitByte(0x3d); emitBytes(255, 4);
+    branch(0x87, invalidByte);
+    saveContext(0, byteScratch());
+    loadContext(1, winDiagnostic());
+    contextAddress(2, byteScratch());
+    emitBytes(0xb841, 2); emitBytes(1, 4);
+    call(writeAll);
+    emitBytes(0xc085, 2);
+    branch(0x85, diagnosticError);
+    emitByte(0xc3);
+
+    bind(report);
+    loadContext(1, winDiagnostic());
+    emitBytes(0xd08949, 3); // mov r8, rdx (count)
+    emitBytes(0xf28948, 3); // mov rdx, rsi (message)
+    call(writeAll);
+    bind(diagnosticError);
+    winExit(2);
+    runtimeMessage(failLabel(), report, copyBytes(980000, "program rejected its input (fail)\n"), -1001);
+    runtimeMessage(emptyStackLabel(), report, copyBytes(980000, "return with an empty call stack\n"), -1002);
+    runtimeMessage(deepStackLabel(), report, copyBytes(980000, "call stack overflow\n"), -1003);
+    runtimeMessage(addressErrorLabel(), report, copyBytes(980000, "memory address out of range\n"), -1004);
+    runtimeMessage(divisionErrorLabel(), report, copyBytes(980000, "division by zero or overflow\n"), -1005);
+    runtimeMessage(remainderErrorLabel(), report, copyBytes(980000, "remainder by zero or overflow\n"), -1006);
+    runtimeMessage(fallthroughLabel(), report, copyBytes(980000, "execution reached the end without halt\n"), -1007);
+    runtimeMessage(invalidByte, report, copyBytes(980000, "write expects a byte in 0..256\n"), -1008);
+    runtimeMessage(allocationError, report, copyBytes(980000, "cannot grow stdout buffer\n"), -1009);
+    runtimeMessage(argumentError, report, copyBytes(980000, "cannot read the Windows command line\n"), -1017);
+    runtimeMessage(inputError, report, copyBytes(980000, "cannot read stdin\n"), -1010);
+    runtimeMessage(outputError, report, copyBytes(980000, "cannot write stdout\n"), -1011);
+    runtimeMessage(badPath, report, copyBytes(980000, "empty file path or path too long\n"), -1012);
+    runtimeMessage(openError, report, copyBytes(980000, "cannot open file\n"), -1013);
+    runtimeMessage(malformedTryLabel(), report, copyBytes(980000, "invalid Core control flow across a try block\n"), -1015);
+    runtimeMessage(encodingError, report, copyBytes(980000, "invalid UTF-8 in Windows file path\n"), -1018);
+}

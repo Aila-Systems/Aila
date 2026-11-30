@@ -1,0 +1,1554 @@
+import { beginTry, checkCallStack, checkCallStackDepth, checkResourceStack, cleanupListScope,
+    compactSnapshotSlots, compactSnapshotTag, coreCall, coreReturn, endTry, guardResourceStack,
+    ownershipInstruction, resourceRuntimeCall, resourceStackAvailable, savedSlotsOffset, snapshotLayout,
+    testCallStack } from "./calls.ail";
+import { isBufferAllocator, isBufferByteAppender, isBufferByteReader, isBufferLengthReader,
+    isBytesEqualityHelper, isBytesSearch } from "./core-byte-reader.ail";
+import { buildCoreFlow, cacheCoreLeaves, coreBlockEnd, coreBlockReachable, coreLeafResult, coreLinearEnd,
+    coreLoopHeader, simplifyCoreFlow } from "../optimize/core-flow.ail";
+import { bufferRelayInput, forwardedArenaCall, inlineSlot, ownedInlineLive, planArenaLeafCall,
+    planInlineCall, planLoopInlineCall, planOwnedInlineCall } from "./core-inline.ail";
+import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiveSlots, coreFlagsOnly,
+    discardDeadCoreValues, markFlagBranches, throwValueChain } from "../optimize/core-liveness.ail";
+import { afterLoopScratch, boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle,
+    byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum, loopArgumentSources, loopArgumentStart,
+    loopDirectArena, loopHasInlineCalls, loopInlineSaved, loopRegisterSlot, loopUsesArena,
+    loopWritesRegister, rawLoopBase, rawLoopBaseSlot, rawLoopIndirect, rawLoopSum, rawLoopTargetBase,
+    rawLoopTargetBaseSlot, rawLoopUpdateDelta, sequenceLoopReader, utf8LoopTotal } from "./core-loop.ail";
+import { floatCoreOperation, immediateScalar, loweredOperandRoles, powerOfTwoDivision } from "../../core-operands.ail";
+import { analyzeUnsignedRanges, boundedUnsignedInputs } from "../optimize/core-unsigned-ranges.ail";
+import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "../../core.ail";
+import { debugEnabled } from "../../debug-map.ail";
+import { printDecimal, rejectBackendOperation } from "../../diagnostics.ail";
+import { accumulatorResult, beginNativeBlock, bind, branch, call, contextOperand, emitByte, emitBytes, jump,
+    label, loadContext, loadRegister, movImmediate, negativeResult, registerOperand, relative, saveContext,
+    storeRegister } from "./encoding.ail";
+import { addressErrorLabel, argumentLabel, bufferAppendLabel, bufferLengthLabel, bufferReadLabel,
+    bufferReuseLabel, compareBytesLabel, copyCellsLabel, diagnosticLabel, divisionErrorLabel, failLabel,
+    findByteLabel, haltLabel, inputFileLabel, instructionLabel, ioArgsLabel, ioLabel, joinLabel,
+    outputFileLabel, passedTransaction, raiseLabel, readLabel, recordIoLabel, remainderErrorLabel,
+    sequenceCellLabel, spawnLabel, stackFloor, uncaughtLabel, utf8SumLabel, valueArenaOffset, writeLabel } from "./layout.ail";
+import { mapEntryStore, rangedMapLookupEntry } from "../optimize/map-loops.ail";
+import { guardedDispatchBody, guardedDispatchCount, guardedDispatchTag } from "../../objects.ail";
+import { consumingEntry, scopeBufferSlot, scopeListSlot } from "../../ownership.ail";
+import { scalarResultCall } from "../optimize/scalar-results.ail";
+import { signedArithmetic, signedArithmeticWidth, signedCoreOperation, unsignedArithmetic,
+    unsignedArithmeticWidth, unsignedCoreOperation, unsignedMaximum } from "../../unsigned-core.ail";
+import { branchWithoutAvx2, liveOwnedSlot } from "./values.ail";
+
+// Loop emission uses workspace cell 196 as its active flag, 197..198 for
+// the Core interval, 199..200 for native entry and exit, 201..203 for trap
+// stubs, and 204..206 for the promoted slots. Cell 207 enables planning.
+// Loops with inlined calls use 208 for optimized labels and 210 for the
+// fallback header. Cell 209 distinguishes scalar calls (1) and arena reads (2).
+// Cells 211..213 identify a direct byte read and its unused argument copies.
+// R8, R12..R15 and RBX keep their runtime roles.
+function loopCpu(index) {
+    if (memory[209]) { return index + 6; }
+    if (index === 0) { return 9; }
+    return index + 5;
+}
+
+function loopOperand(slot) {
+    if (slot === 0 && memory[211]) { return -9; }
+    if (slot > 0) {
+        let index = 0;
+        while (index < 3) {
+            if (slot === memory[204 + index]) { return 0 - loopCpu(index); }
+            index = index + 1;
+        }
+    }
+    return slot;
+}
+
+function spillLoopRegisters() {
+    if (memory[211]) { saveContext(9, 0); }
+    let index = 0;
+    while (index < 3) {
+        const slot = memory[204 + index];
+        if (slot && loopWritesRegister(index)) { saveContext(loopCpu(index), slot * 8); }
+        index = index + 1;
+    }
+}
+
+function loopTarget(target) {
+    if (memory[196]) {
+        if (target === memory[197]) { return memory[199]; } // entered by a backedge
+        if (target === memory[198]) { return memory[200]; } // publish slots on exit
+        if (memory[208]) { return memory[208] + target; }
+    }
+    if (memory[210] && target === memory[197]) { return memory[210]; }
+    return instructionLabel(target);
+}
+
+function loopTrap(error) {
+    if (!memory[196]) { return error; }
+    const target = 195 + error; // trap labels for address, division and remainder
+    if (!memory[target]) { memory[target] = label(); }
+    return memory[target];
+}
+
+function readValueCell(target, cell, cachedArena, accumulator) {
+    const mapped = label();
+    const done = label();
+    if (cell !== accumulator) { loadRegister(0, cell); }
+    if (cachedArena) {
+        emitBytes(0xd8394c, 3); // cmp rax, r11
+    } else {
+        loadContext(1, valueArenaOffset() + 8);
+        emitBytes(0x03e9c148, 4); // shr rcx, 3
+        emitBytes(0xc83948, 3); // cmp rax, rcx
+    }
+    branch(0x82, mapped); // unsigned comparison also rejects negative indices
+    negativeResult(-22);
+    jump(done);
+    bind(mapped);
+    if (cachedArena) { emitBytes(0xc2048b49, 4); } // mov rax, [r10 + rax*8]
+    else {
+        loadContext(1, valueArenaOffset());
+        emitBytes(0xc1048b48, 4); // mov rax, [rcx + rax*8]
+    }
+    bind(done);
+    storeRegister(target);
+}
+
+function storeValueCell(target, cell, value, cachedArena) {
+    const mapped = label();
+    const done = label();
+    loadRegister(0, cell);
+    if (cachedArena) { emitBytes(0xd8394c, 3); } // cmp rax, r11
+    else {
+        loadContext(1, valueArenaOffset() + 8);
+        emitBytes(0x03e9c148, 4); // shr rcx, 3
+        emitBytes(0xc83948, 3); // cmp rax, rcx
+    }
+    branch(0x82, mapped);
+    negativeResult(-22);
+    jump(done);
+    bind(mapped);
+    if (!cachedArena) { loadContext(1, valueArenaOffset()); }
+    loadRegister(2, value);
+    if (cachedArena) { emitBytes(0xc2148949, 4); } // mov [r10 + rax*8], rdx
+    else { emitBytes(0xc1148948, 4); } // mov [rcx + rax*8], rdx
+    emitBytes(0xc031, 2); // xor eax, eax
+    bind(done);
+    storeRegister(target);
+}
+
+function storeCheckedValueCell(cell, value, accumulator) {
+    let index = 0;
+    let source = 2;
+    if (cell < 0) { index = 0 - cell; }
+    else if (cell !== accumulator) {
+        // Keep the most recent value in RAX when it is the source.
+        if (value === accumulator) { index = 2; }
+        loadRegister(index, cell);
+    }
+    if (value < 0) { source = 0 - value; }
+    else if (value === accumulator) { source = 0; }
+    else { loadRegister(2, value); }
+    loadContext(1, valueArenaOffset());
+    emitByte(0x48 + source / 8 * 4 + index / 8 * 2);
+    emitByte(0x89);
+    emitByte(0x04 + source % 8 * 8);
+    emitByte(0xc1 + index % 8 * 8); // mov [rcx + index*8], source
+}
+
+function division(op) {
+    let error = divisionErrorLabel();
+    if (op === 8) { error = remainderErrorLabel(); }
+    error = loopTrap(error);
+    const divide = label();
+    emitBytes(0xc98548, 3); // test rcx, rcx
+    branch(0x84, error);
+    emitBytes(0xfff98348, 4); // cmp rcx, -1
+    branch(0x85, divide);
+    emitBytes(0xba48, 2); // mov rdx, INT64_MIN
+    emitBytes(0, 4);
+    emitBytes(0x80000000, 4);
+    emitBytes(0xd03948, 3); // cmp rax, rdx
+    branch(0x84, error);
+    bind(divide);
+    emitBytes(0x9948, 2); // cqo
+    emitBytes(0xf9f748, 3); // idiv rcx
+    if (op === 8) { emitBytes(0xd08948, 3); } // mov rax, rdx
+}
+
+function divideByPowerOfTwo(op, target, source, shift, accumulator) {
+    if (accumulator !== source) { loadRegister(0, source); }
+    // Add the low-bit mask to negative dividends before shifting to round
+    // toward zero. Positive dividends use a bias of zero.
+    emitBytes(0xc18948, 3); // mov rcx, rax
+    if (shift !== 1) { emitBytes(0x3ff9c148, 4); } // sar rcx, 63
+    emitBytes(0xe9c148, 3); emitByte(64 - shift); // shr rcx, 64 - shift
+    emitBytes(0xc80148, 3); // add rax, rcx
+    if (op === 104) {
+        emitBytes(0xf8c148, 3); emitByte(shift); // sar rax, shift
+    } else {
+        emitBytes(0xe0c148, 3); emitByte(64 - shift); // shl rax, 64 - shift
+        emitBytes(0xe8c148, 3); emitByte(64 - shift); // shr rax, 64 - shift
+        emitBytes(0xc82948, 3); // sub rax, rcx
+    }
+    storeRegister(target);
+}
+
+function comparisonResult(equal) {
+    if (equal) { emitBytes(0xc0940f, 3); } // sete al
+    else { emitBytes(0xc09c0f, 3); } // setl al
+    emitBytes(0xc0b60f, 3); // movzx eax, al
+}
+
+function zeroExtendingMask(mask) {
+    if (mask === 0xff) { emitBytes(0xc0b60f, 3); } // movzx eax, al
+    else if (mask === 0xffff) { emitBytes(0xc0b70f, 3); } // movzx eax, ax
+    else if (mask === 0xffffffff) { emitBytes(0xc089, 2); } // mov eax, eax
+    else if (mask <= 127) { emitBytes(0xe083, 2); emitByte(mask); } // and eax, imm8
+    else { emitByte(0x25); emitBytes(mask, 4); } // and eax, imm32
+}
+
+function scalarImmediate(op, target, source, value, accumulator, flagsOnly) {
+    if (accumulator !== source) { loadRegister(0, source); }
+    if (op === 108 && (value === 2 || value === 4 || value === 8)) {
+        // A wrapping multiply by a small power of two needs only a shift.
+        if (value === 2) { emitBytes(0xe0d148, 3); } // shl rax, 1
+        else { emitBytes(0xe0c148, 3); emitByte(2 + (value === 8)); }
+        storeRegister(target);
+        return;
+    }
+    if (op === 111 && value >= 0) {
+        zeroExtendingMask(value);
+        storeRegister(target);
+        return;
+    }
+    let short = 0xf88348; // cmp rax, imm8
+    let wide = 0x3d48; // cmp rax, imm32
+    let wideBytes = 2;
+    if (op === 106) { short = 0xc08348; wide = 0x0548; } // add
+    else if (op === 107) { short = 0xe88348; wide = 0x2d48; } // sub
+    else if (op === 108) { short = 0xc06b48; wide = 0xc06948; wideBytes = 3; } // imul rax, rax
+    else if (op === 111) { short = 0xe08348; wide = 0x2548; } // and
+    else if (op === 112) { short = 0xc88348; wide = 0x0d48; } // or
+    else if (op === 113) { short = 0xf08348; wide = 0x3548; } // xor
+    if (value >= -128 && value <= 127) {
+        emitBytes(short, 3);
+        if (value < 0) { value = value + 256; }
+        emitByte(value);
+    } else {
+        emitBytes(wide, wideBytes);
+        if (value < 0) { value = value + (0xffffffff + 1); }
+        emitBytes(value, 4);
+    }
+    if (flagsOnly) { return; }
+    if (op === 109 || op === 110) { comparisonResult(op === 109); }
+    storeRegister(target);
+}
+
+function binary(op, target, left, right, accumulator, flagsOnly) {
+    if (accumulator !== left) { loadRegister(0, left); }
+    if (memory[42] && (op === 4 || op === 5 || op === 9 || op === 10)) {
+        let instruction = 0x3b; // cmp rax, memory
+        if (op === 4) { instruction = 0x03; } // add rax, memory
+        else if (op === 5) { instruction = 0x2b; } // sub rax, memory
+        registerOperand(instruction, 0, right);
+    } else {
+        loadRegister(1, right);
+        if (op === 4) { emitBytes(0xc80148, 3); } // add rax, rcx
+        else if (op === 5) { emitBytes(0xc82948, 3); } // sub rax, rcx
+        else if (op === 6) { emitBytes(0xc1af0f48, 4); } // imul rax, rcx
+        else if (op === 7 || op === 8) { division(op); }
+        else { emitBytes(0xc83948, 3); } // cmp rax, rcx
+    }
+    if (flagsOnly) { return; }
+    if (op === 9 || op === 10) { comparisonResult(op === 9); }
+    storeRegister(target);
+}
+
+function atomicMemory(op, target, address, value) {
+    loadRegister(0, address);
+    emitBytes(0x3d48, 2); emitBytes(1048576, 4);
+    branch(0x83, addressErrorLabel());
+    loadRegister(1, value);
+    if (op === 30) {
+        emitBytes(0xc10f48f0, 4); emitBytes(0xc30c, 2); // lock xadd [rbx + rax*8], rcx
+    } else { emitBytes(0xc30c8748, 4); } // xchg [rbx + rax*8], rcx (implicitly locked)
+    emitBytes(0xc88948, 3); // mov rax, rcx (previous value)
+    storeRegister(target);
+}
+
+function memoryOperation(op, a, b) {
+    const load = op === 17;
+    if (load) { loadRegister(0, b); } else { loadRegister(0, a); }
+    emitBytes(0x3d48, 2); // cmp rax, memory size
+    emitBytes(1048576, 4);
+    branch(0x83, loopTrap(addressErrorLabel()));
+    if (load) {
+        emitBytes(0xc3048b48, 4); // mov rax, [rbx + rax*8]
+        storeRegister(a);
+    } else {
+        loadRegister(1, b);
+        emitBytes(0xc30c8948, 4); // mov [rbx + rax*8], rcx
+    }
+}
+
+function floatMoveToVector(wide, right) {
+    emitByte(0x66);
+    if (wide) { emitByte(0x48); }
+    emitBytes(0x6e0f, 2);
+    emitByte(0xc0 + right * 9); // xmm0, eax/rax or xmm1, ecx/rcx
+}
+
+function floatMoveFromVector(wide) {
+    emitByte(0x66);
+    if (wide) { emitByte(0x48); }
+    emitBytes(0xc07e0f, 3); // eax/rax, xmm0
+}
+
+function floatArithmetic(op, wide) {
+    if (op < 4) {
+        let instruction = 0x58;
+        if (op === 1) { instruction = 0x5c; }
+        else if (op === 2) { instruction = 0x59; }
+        else if (op === 3) { instruction = 0x5e; }
+        emitByte(0xf3 - wide);
+        emitByte(0x0f);
+        emitByte(instruction);
+        emitByte(0xc1);
+        floatMoveFromVector(wide);
+    } else {
+        if (wide) { emitByte(0x66); }
+        emitBytes(0xc12e0f, 3); // ucomiss/ucomisd xmm0, xmm1
+        let test = 0x94; // sete
+        if (op === 6) { test = 0x92; } // setb
+        else if (op === 7) { test = 0x96; } // setbe
+        emitByte(0x0f); emitByte(test); emitByte(0xc0);
+        emitBytes(0xc19b0f, 3); // setnp cl, exclude unordered
+        emitBytes(0xc820, 2); // and al, cl
+        emitBytes(0xc0b60f, 3); // movzx eax, al
+    }
+}
+
+function floatInstruction(op, a, b, c) {
+    if (op === 66) {
+        emitBytes(0xb848, 2); // movabs rax
+        emitBytes(b, 4); emitBytes(c, 4);
+    } else {
+        loadRegister(0, b);
+        if (op === 65) { emitBytes(0xc089, 2); } // zero extend eax
+        else if (op === 61 || op === 62) {
+            const wide = op === 62;
+            emitByte(0xf3 - wide);
+            emitBytes(0xc02a0f48, 4); // cvtsi2ss/cvtsi2sd xmm0, rax
+            floatMoveFromVector(wide);
+        } else if (op === 63 || op === 64) {
+            floatMoveToVector(op === 64, false);
+            emitByte(0xf3 - (op === 64));
+            emitBytes(0xc05a0f, 3); // cvtss2sd/cvtsd2ss xmm0, xmm0
+            floatMoveFromVector(op === 63);
+        } else {
+            const wide = op >= 53;
+            const operation = (op - 45) % 8;
+            if (operation === 4) {
+                if (wide) { emitByte(0x48); }
+                emitBytes(0xf8ba0f, 3); // btc eax/rax, sign bit
+                emitByte(31 + wide * 32);
+            } else {
+                loadRegister(1, c);
+                floatMoveToVector(wide, false);
+                floatMoveToVector(wide, true);
+                floatArithmetic(operation, wide);
+            }
+        }
+    }
+    storeRegister(a);
+}
+
+function raiseIntegerRangeError() {
+    negativeResult(-34);
+    call(raiseLabel());
+    jump(uncaughtLabel());
+}
+
+function integerGuard(validWhen) {
+    if (memory[196]) {
+        if (!memory[224]) { memory[224] = label(); }
+        // Adjacent x86 conditional branch codes have opposite conditions.
+        const invalidWhen = validWhen + 1 - 2 * (validWhen % 2);
+        branch(invalidWhen, memory[224]);
+        return;
+    }
+    const valid = label();
+    branch(validWhen, valid);
+    raiseIntegerRangeError();
+    bind(valid);
+}
+
+// Keep the original operand in rax for the success path.
+function narrowIntegerGuard(width, signed) {
+    if (!signed && width < 32) {
+        emitBytes(0x3d48, 2); emitBytes(unsignedMaximum(width), 4); // cmp rax, maximum
+        integerGuard(0x86); // jbe (also rejects negative bit patterns)
+        return;
+    }
+    // The bound fits when truncation and extension preserve every bit.
+    if (signed) {
+        if (width === 8) { emitBytes(0xc8be0f48, 4); } // movsx rcx, al
+        else if (width === 16) { emitBytes(0xc8bf0f48, 4); } // movsx rcx, ax
+        else { emitBytes(0xc86348, 3); } // movsxd rcx, eax
+    } else { emitBytes(0xc189, 2); } // mov ecx, eax
+    emitBytes(0xc83948, 3); // cmp rax, rcx
+    integerGuard(0x84); // je
+}
+
+function unsignedBound(width) {
+    if (width === 64) {
+        emitBytes(0xc08548, 3); // test rax, rax
+        integerGuard(0x89); // jns
+    } else { narrowIntegerGuard(width, false); }
+}
+
+function narrowUnsignedArithmetic(op, width) {
+    if (op === 67) { emitBytes(0xc801, 2); } // add eax, ecx
+    else if (op === 68) { emitBytes(0xc829, 2); } // sub eax, ecx
+    else if (width === 32) { emitBytes(0xe1f7, 2); } // mul ecx
+    else { emitBytes(0xc1af0f, 3); } // imul eax, ecx
+    if (width === 32) { integerGuard(0x83); } // no carry, borrow or high product
+    else {
+        // A product of two <=16-bit operands fits in EAX. A borrow leaves
+        // a value above the limit even when the subtraction wraps in EAX.
+        emitByte(0x3d); emitBytes(unsignedMaximum(width), 4); // cmp eax, maximum
+        integerGuard(0x86); // jbe
+    }
+}
+
+function unsignedInstruction(code, a, b, c, accumulator, index) {
+    if (code === 78) {
+        if (b !== accumulator) { loadRegister(0, b); }
+        unsignedBound(c);
+        storeRegister(a);
+        return;
+    }
+    if (b !== accumulator) { loadRegister(0, b); }
+    loadRegister(1, c);
+    const op = unsignedArithmetic(code);
+    if (code >= 79 && memory[207] && boundedUnsignedInputs(index)) {
+        narrowUnsignedArithmetic(op, unsignedArithmeticWidth(code));
+        storeRegister(a);
+        return;
+    }
+    if (op === 67) { emitBytes(0xc80148, 3); integerGuard(0x83); } // add, jnc
+    else if (op === 68) { emitBytes(0xc82948, 3); integerGuard(0x83); } // sub, jnc
+    else if (op === 69) { emitBytes(0xe1f748, 3); integerGuard(0x83); } // mul rcx, jnc
+    else if (op === 70 || op === 71) {
+        let error = divisionErrorLabel();
+        if (op === 71) { error = remainderErrorLabel(); }
+        error = loopTrap(error);
+        emitBytes(0xc98548, 3); // test rcx, rcx
+        branch(0x84, error);
+        emitBytes(0xd231, 2); // xor edx, edx
+        emitBytes(0xf1f748, 3); // div rcx
+        if (op === 71) { emitBytes(0xd08948, 3); }
+    } else if (op === 72) {
+        emitBytes(0xc83948, 3); // cmp rax,rcx
+        emitBytes(0xc0920f, 3); // setb al
+        emitBytes(0xc0b60f, 3); // movzx eax,al
+    } else if (op === 73) { emitBytes(0xc82148, 3); } // and
+    else if (op === 74) { emitBytes(0xc80948, 3); } // or
+    else if (op === 75) { emitBytes(0xc83148, 3); } // xor
+    else {
+        emitBytes(0x40f98348, 4); // cmp rcx,64
+        integerGuard(0x82); // jb
+        if (op === 76) { emitBytes(0xe0d348, 3); } // shl rax,cl
+        else { emitBytes(0xe8d348, 3); } // shr rax,cl
+    }
+    if (code >= 79) { unsignedBound(unsignedArithmeticWidth(code)); }
+    storeRegister(a);
+}
+
+function signedInstruction(code, a, b, c, accumulator) {
+    let width = c;
+    if (code === 103) {
+        if (b !== accumulator) { loadRegister(0, b); }
+    }
+    else {
+        width = signedArithmeticWidth(code);
+        binary(signedArithmetic(code), a, b, c, -1, false);
+    }
+    narrowIntegerGuard(width, true);
+    // Arithmetic already wrote the result in binary. A cast loaded its operand.
+    if (code === 103 || !memory[42]) { storeRegister(a); }
+}
+
+function emitLeafResult(result, remap) {
+    if (result > 0) {
+        const literal = result - 1;
+        const low = coreCell(literal + 2);
+        if (coreCell(literal) === 66) { floatInstruction(66, 0, low, coreCell(literal + 3)); }
+        else { movImmediate(0, low); storeRegister(0); }
+    } else if (result !== -1) {
+        let source = 0 - result - 1;
+        if (remap) { source = inlineSlot(source); }
+        loadRegister(0, source);
+        storeRegister(0);
+    }
+}
+
+function inlineValueCall(entry) {
+    const result = coreLeafResult(entry);
+    if (!result) { return false; }
+    checkCallStack();
+    emitLeafResult(result, false);
+    return true;
+}
+
+function conditionalJump(slot, target, accumulator, comparison) {
+    if (accumulator === slot && comparison) {
+        // Arena loads need a new test. Materialized comparisons keep flags.
+        if (comparison === 1) {
+            emitBytes(0xc08548, 3); // test rax, rax
+            comparison = 0x84;
+        }
+        branch(comparison, target);
+        return;
+    }
+    if (memory[42]) {
+        registerOperand(0x83, 7, slot); // cmp qword [r12+slot], 0
+        emitByte(0);
+    } else {
+        loadRegister(0, slot);
+        emitBytes(0xc08548, 3); // test rax, rax
+    }
+    branch(0x84, target);
+}
+
+function inlineArgumentSource(slot, first, call) {
+    while (call > first) {
+        call = call - 1;
+        const row = coreRecord(call);
+        if (coreCell(row) === 3 && coreCell(row + 1) === slot) { return coreCell(row + 2); }
+    }
+    return slot;
+}
+
+function copyInlineInputs(entry, first, call) {
+    let inputs = u64ShiftRight(coreBlockLiveIn(entry), 1);
+    let slot = 1;
+    while (inputs !== 0u64) {
+        if (u64And(inputs, 1u64) !== 0u64) {
+            const mapped = inlineSlot(slot);
+            let source = inlineArgumentSource(slot, first, call);
+            if (memory[196]) { source = loopOperand(source); }
+            if (mapped < 0) { loadRegister(0 - mapped, source); }
+            else if (mapped !== source) { loadRegister(0, source); storeRegister(mapped); }
+        }
+        inputs = u64ShiftRight(inputs, 1);
+        slot = slot + 1;
+    }
+}
+
+function emitInlinedBlock(start, end, base, done, depth, windows, ownerLive: u64) {
+    bind(base + start);
+    const compareOnly = branchOnlyComparison(start, end - 1, false);
+    const throwChain = throwValueChain(start, end);
+    let index = start;
+    let accumulator = -1;
+    let comparison = 0;
+    while (index < end) {
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        if (op !== 35) {
+            const roles = loweredOperandRoles(op);
+            let a = coreCell(at + 1);
+            let b = coreCell(at + 2);
+            let c = coreCell(at + 3);
+            if (roles % 4 === 1) { a = inlineSlot(a); }
+            if (roles / 4 % 4 === 1) { b = inlineSlot(b); }
+            if (roles / 16 % 4 === 1) { c = inlineSlot(c); }
+
+            if (op === 11) { jump(base + a); }
+            else if (op === 12) { conditionalJump(a, base + b, accumulator, comparison); }
+            else if (op === 14 || op === 114) {
+                if (op === 114) {
+                    loadRegister(0, 0);
+                    movImmediate(2, a);
+                }
+                if (base + index + 1 !== done) { jump(done); }
+            }
+            else if (op === 19) {
+                if (ownerLive !== 0u64) {
+                    if (b || !inlineValueCall(a)) {
+                        const live = ownedInlineLive(index, ownerLive);
+                        if (b) { checkResourceStack(); }
+                        if (!inlineCheckedBufferCall(a, live, b)) { coreCall(instructionLabel(a), true, live); }
+                    }
+                } else {
+                    checkCallStackDepth(depth - 1);
+                    emitLeafResult(coreLeafResult(a), true);
+                }
+            } else if (op >= 36 && op <= 38) {
+                let buffer = -1;
+                if (op === 36) { c = c + memory[215]; }
+                else if (op === 37) {
+                    a = a + memory[215];
+                    buffer = scopeBufferSlot(index);
+                    if (buffer >= 0) { buffer = inlineSlot(buffer); }
+                }
+                ownershipInstruction(op, a, b, c, windows, ownedInlineLive(index, ownerLive), buffer);
+            } else if (op === 33 && c === 57) { readValueCell(a, b, true, accumulator); }
+            else if (op === 33) { storeValueCell(a, b, inlineSlot(2), true); }
+            else if (index === compareOnly) {
+                if (immediateScalar(op)) { scalarImmediate(op, a, b, c, accumulator, true); }
+                else { binary(op, a, b, c, accumulator, true); }
+            } else {
+                let target = a;
+                if (index >= throwChain && op !== 27) { target = accumulatorResult(); }
+                coreInstruction(op, target, b, c, windows, index, accumulator, comparison);
+            }
+
+            accumulator = -1;
+            comparison = 0;
+            if ((op >= 2 && op <= 10) || unsignedCoreOperation(op) || op === 103 || powerOfTwoDivision(op)
+                || immediateScalar(op) || (op === 33 && c === 57)) {
+                accumulator = a;
+                if (op === 33 && c === 57) { comparison = 1; }
+                if (op === 9 || op === 109) { comparison = 0x85; }
+                if (op === 10 || op === 110) { comparison = 0x8d; }
+            }
+        }
+        index = index + 1;
+    }
+}
+
+function loadArenaRegisters() {
+    loadContext(10, valueArenaOffset());
+    loadContext(11, valueArenaOffset() + 8);
+    emitBytes(0x03ebc149, 4); // shr r11, 3 (mapped cells)
+}
+
+function guardByteLoop(fallback) {
+    loadArenaRegisters();
+    loadRegister(0, byteLoopHandle());
+    emitBytes(0x13f88348, 4); // cmp rax, 19 (first record cell)
+    branch(0x82, fallback);
+    emitBytes(0xd8394c, 3); // cmp rax, r11 (mapped cells)
+    branch(0x83, fallback);
+    loadRegister(1, boundedLoopIndex());
+    emitBytes(0xc98548, 3); // test rcx, rcx
+    branch(0x88, fallback);
+    loadRegister(2, boundedLoopLimit());
+    emitBytes(0xd13948, 3); // cmp rcx, rdx (first index, exclusive limit)
+    branch(0x8f, fallback);
+    emitBytes(0xc2143b49, 4); // cmp rdx, [r10 + rax*8] (length)
+    branch(0x8f, fallback);
+
+    emitBytes(0xc32949, 3); // sub r11, rax
+    emitBytes(0xcbff49, 3); // dec r11
+    emitBytes(0xebd149, 3); // shr r11, 1 (mapped fields)
+    emitBytes(0xda394c, 3); // cmp rdx, r11
+    branch(0x87, fallback);
+    emitBytes(0x1a8b4d, 3); // mov r11, [r10] (allocated end)
+    emitBytes(0xd8394c, 3); // cmp rax, r11
+    branch(0x8d, fallback);
+    emitBytes(0xc32949, 3); // sub r11, rax
+    emitBytes(0xcbff49, 3); // dec r11
+    emitBytes(0xebd149, 3); // shr r11, 1 (allocated fields)
+    emitBytes(0xda394c, 3); // cmp rdx, r11
+    branch(0x87, fallback);
+
+    emitBytes(0x48448d48, 4); emitByte(2); // lea rax, [rax + rcx*2 + 2]
+    emitBytes(0xc2148d4d, 4); // lea r10, [r10 + rax*8] (first byte)
+}
+
+function guardRawSum(fallback) {
+    loadRegister(1, boundedLoopIndex());
+    loadRegister(2, boundedLoopLimit());
+    // An unsigned start < end <= the memory limit also proves that both are nonnegative.
+    emitBytes(0xd13948, 3); // cmp rcx, rdx
+    branch(0x83, fallback);
+    const baseSlot = rawLoopBaseSlot();
+    if (baseSlot < 0) {
+        const base = rawLoopBase();
+        emitBytes(0xfa8148, 3); emitBytes(1048576 - base, 4); // cmp rdx, available cells
+        branch(0x87, fallback);
+        emitBytes(0xcb948d4c, 4); emitBytes(base * 8, 4); // lea r10, [rbx + rcx*8 + base*8]
+        return;
+    }
+    emitBytes(0xfa8148, 3); emitBytes(1048576, 4); // cmp rdx, memory size
+    branch(0x87, fallback);
+    loadRegister(0, baseSlot);
+    emitBytes(0x3d48, 2); emitBytes(1048576, 4); // cmp rax, memory size
+    branch(0x87, fallback);
+    emitBytes(0x10148d4c, 4); // lea r10, [rax + rdx]
+    emitBytes(0xfa8149, 3); emitBytes(1048576, 4); // cmp r10, memory size
+    branch(0x87, fallback);
+    emitBytes(0xc80148, 3); // add rax, rcx
+    emitBytes(0xc3148d4c, 4); // lea r10, [rbx + rax*8]
+}
+
+function sequenceEndpoint(last) {
+    emitByte(0x51); // push rcx (index)
+    emitByte(0x52); // push rdx (exclusive end)
+    loadRegister(6, byteLoopHandle()); // rsi holds the collection token
+    if (last) { emitBytes(0xff7a8d48, 4); } // lea rdi, [rdx - 1]
+    else { emitBytes(0xcf8948, 3); } // mov rdi, rcx
+    call(sequenceCellLabel());
+    emitByte(0x5a); // pop rdx
+    emitByte(0x59); // pop rcx
+}
+
+function guardSequenceLoop(fallback) {
+    loadRegister(1, boundedLoopIndex());
+    loadRegister(2, boundedLoopLimit());
+    emitBytes(0xd13948, 3); // cmp rcx, rdx
+    branch(0x83, fallback);
+    sequenceEndpoint(false);
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x88, fallback);
+    emitBytes(0xc18949, 3); // mov r9, rax (first cell, preserved by the reader)
+    sequenceEndpoint(true);
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x88, fallback);
+    emitBytes(0xd68948, 3); // mov rsi, rdx
+    emitBytes(0xce2948, 3); // sub rsi, rcx
+    emitBytes(0xceff48, 3); // dec rsi
+    emitBytes(0xe6d148, 3); // shl rsi, 1
+    emitBytes(0xc8294c, 3); // sub rax, r9
+    emitBytes(0xf03948, 3); // cmp rax, rsi (span takes two cells per word)
+    branch(0x85, fallback);
+    loadContext(10, valueArenaOffset());
+    emitBytes(0xca148d4f, 4); // lea r10, [r10 + r9*8]
+}
+
+function loadSumLane(offset, packed, high) {
+    if (packed) { emitBytes(0x6f0f41f3, 4); } // movdqu xmm1, [r10 + offset]
+    else if (high) { emitBytes(0x160f41, 3); } // movhps xmm1, qword ptr [r10 + offset]
+    else { emitBytes(0x7e0f41f3, 4); } // movq xmm1, qword ptr [r10 + offset]
+    sumLaneAddress(offset);
+}
+
+function sumLaneAddress(offset) {
+    if (!offset) { emitByte(0x0a); }
+    else if (offset < 128) { emitByte(0x4a); emitByte(offset); }
+    else { emitByte(0x8a); emitBytes(offset, 4); }
+}
+
+// Only reached with a checked packed range and at least one complete group.
+// Merge the two YMM accumulators into XMM0 and XMM2 for the shared tail.
+function emitAvx2CellUpdate(sse2Vector, reduce) {
+    const vector = label();
+    emitBytes(0xc0effdc5, 4); // vpxor ymm0, ymm0, ymm0
+    emitBytes(0xd2efedc5, 4); // vpxor ymm2, ymm2, ymm2
+    emitBytes(0x6ef9c1c4, 4); emitByte(0xd9); // vmovq xmm3, r9
+    emitBytes(0x597de2c4, 4); emitByte(0xdb); // vpbroadcastq ymm3, xmm3
+    bind(vector);
+    let lane = 0;
+    while (lane < 8) {
+        const offset = lane * 32;
+        emitBytes(0x6f7ec1c4, 4); // vmovdqu ymm1, [r10 + offset]
+        sumLaneAddress(offset);
+        if (lane % 2) { emitBytes(0xd1d4edc5, 4); } // vpaddq ymm2, ymm2, ymm1
+        else { emitBytes(0xc1d4fdc5, 4); } // vpaddq ymm0, ymm0, ymm1
+        emitBytes(0xcbd4f5c5, 4); // vpaddq ymm1, ymm1, ymm3
+        emitBytes(0x7f7ec1c4, 4); // vmovdqu [r10 + offset], ymm1
+        sumLaneAddress(offset);
+        lane = lane + 1;
+    }
+    emitBytes(0xc28149, 3); emitBytes(256, 4); // add r10, 32 cells
+    emitBytes(0x20ee8348, 4); // sub rsi, 32
+    emitBytes(0x20fe8348, 4); // cmp rsi, 32
+    branch(0x83, vector);
+    emitBytes(0xc2d4fdc5, 4); // vpaddq ymm0, ymm0, ymm2
+    emitBytes(0x397de3c4, 4); emitBytes(0x01c2, 2); // vextracti128 xmm2, ymm0, 1
+    emitBytes(0x77f8c5, 3); // vzeroupper
+    // The low lanes of XMM3 still contain the delta for a final SSE2 group.
+    emitBytes(0x10fe8348, 4); // cmp rsi, 16
+    branch(0x83, sse2Vector);
+    jump(reduce);
+}
+
+function emitCellSum(total, cellSize, delta) {
+    const vector = label();
+    const reduce = label();
+    const tail = label();
+    const done = label();
+    emitBytes(0xd68948, 3); // mov rsi, rdx (exclusive limit)
+    emitBytes(0xce2948, 3); // sub rsi, rcx (remaining cells)
+    if (delta) {
+        loadRegister(9, delta);
+        const sse2 = label();
+        emitBytes(0x20fe8348, 4); // cmp rsi, 32
+        branch(0x82, sse2);
+        branchWithoutAvx2(sse2);
+        emitAvx2CellUpdate(vector, reduce);
+        bind(sse2);
+    }
+    emitBytes(0xc0570f, 3); // xorps xmm0, xmm0
+    emitBytes(0xd2570f, 3); // xorps xmm2, xmm2
+    if (delta) {
+        emitBytes(0x6e0f4966, 4); emitByte(0xd9); // movq xmm3, r9
+        emitBytes(0xdb6c0f66, 4); // punpcklqdq xmm3, xmm3
+    }
+    emitBytes(0x10fe8348, 4); // cmp rsi, 16
+    branch(0x82, reduce);
+    bind(vector);
+    let pair = 0;
+    while (pair < 8) {
+        const offset = pair * cellSize * 2;
+        loadSumLane(offset, cellSize === 8, false);
+        if (cellSize === 16) { loadSumLane(pair * 32 + 16, false, true); }
+        if (pair % 2) { emitBytes(0xd1d40f66, 4); } // paddq xmm2, xmm1
+        else { emitBytes(0xc1d40f66, 4); } // paddq xmm0, xmm1
+        if (delta) {
+            emitBytes(0xcbd40f66, 4); // paddq xmm1, xmm3
+            emitBytes(0x7f0f41f3, 4); // movdqu [r10 + offset], xmm1
+            sumLaneAddress(offset);
+        }
+        pair = pair + 1;
+    }
+    emitBytes(0xc28149, 3); emitBytes(16 * cellSize, 4); // add r10, 16 cells
+    emitBytes(0x10ee8348, 4); // sub rsi, 16
+    emitBytes(0x10fe8348, 4); // cmp rsi, 16
+    branch(0x83, vector);
+    bind(reduce);
+    emitBytes(0xc2d40f66, 4); // paddq xmm0, xmm2
+    emitBytes(0xc8120f, 3); // movhlps xmm1, xmm0
+    emitBytes(0xc1d40f66, 4); // paddq xmm0, xmm1
+    emitBytes(0x7e0f4866, 4); emitByte(0xc0); // movq rax, xmm0
+    registerOperand(0x03, 0, total);
+    emitBytes(0xf68548, 3); // test rsi, rsi
+    branch(0x84, done);
+    bind(tail);
+    if (delta) {
+        emitBytes(0x0a8b49, 3); // mov rcx, [r10]
+        emitBytes(0xc80148, 3); // add rax, rcx
+        emitBytes(0xc9014c, 3); // add rcx, r9
+        emitBytes(0x0a8949, 3); // mov [r10], rcx
+    } else { emitBytes(0x020349, 3); } // add rax, [r10]
+    emitBytes(0xc28349, 3); emitByte(cellSize); // add r10, cell size
+    emitBytes(0xceff48, 3); // dec rsi
+    branch(0x85, tail);
+    bind(done);
+    storeRegister(total);
+    saveContext(2, boundedLoopIndex() * 8);
+}
+
+function emitIndirectCell(offset, addBase, biased, base, update, secondSum, invalid) {
+    if (offset) { emitBytes(0x7a8b49, 3); emitByte(offset); } // mov rdi, [r10 + offset]
+    else { emitBytes(0x3a8b49, 3); } // mov rdi, [r10]
+    let address = 0x48;
+    if (biased) {
+        emitBytes(0x8f8d48, 3); emitBytes(base, 4); // lea rcx, [rdi + base]
+        emitBytes(0xf98148, 3); // cmp rcx, memory size
+        address = 0x49;
+    } else {
+        if (addBase) { emitBytes(0xdf014c, 3); } // add rdi, r11
+        emitBytes(0xff8148, 3); // cmp rdi, memory size
+    }
+    emitBytes(1048576, 4);
+    branch(0x83, invalid);
+    if (update) {
+        emitByte(address); emitBytes(0xfb0c8b, 3); // mov rcx, [base + rdi*8]
+        emitBytes(0xc80148, 3); // add rax, rcx
+        emitBytes(0xc9014c, 3); // add rcx, r9
+        emitByte(address); emitBytes(0xfb0c89, 3); // mov [base + rdi*8], rcx
+    } else if (secondSum) {
+        emitByte(address + 4); emitBytes(0xfb0c03, 3); // add r9, [base + rdi*8]
+    } else { emitByte(address); emitBytes(0xfb0403, 3); } // add rax, [base + rdi*8]
+}
+
+function emitIndirectCellSum(total, delta) {
+    const group = label();
+    const tail = label();
+    const one = label();
+    const done = label();
+    let width = 8;
+    if (delta) { width = 4; }
+    const invalid = memory[1];
+    memory[1] = memory[1] + width;
+    const baseSlot = rawLoopTargetBaseSlot();
+    const base = rawLoopTargetBase();
+    const addBase = baseSlot >= 0 || base !== 0;
+    // Use the offset in the memory operand independently of the checked sum.
+    const biased = baseSlot < 0 && base > 0 && base <= 0x7fffffff / 8;
+    if (biased) {
+        emitBytes(0x9b8d4c, 3); emitBytes(base * 8, 4); // lea r11, [rbx + base*8]
+    } else if (baseSlot >= 0) { loadRegister(11, baseSlot); }
+    else if (base) { movImmediate(11, base); }
+    if (delta) { loadRegister(9, delta); }
+    else { emitBytes(0xc93145, 3); } // xor r9d, r9d (second accumulator)
+    loadRegister(0, total);
+    emitBytes(0xd68948, 3); // mov rsi, rdx (exclusive limit)
+    emitBytes(0xce2948, 3); // sub rsi, rcx (remaining offsets)
+    emitBytes(0xfe8348, 3); emitByte(width); // cmp rsi, group size
+    branch(0x82, tail);
+    bind(group);
+    let lane = 0;
+    while (lane < width) {
+        emitIndirectCell(lane * 8, addBase, biased, base, delta, !delta && lane % 2, invalid + lane);
+        lane = lane + 1;
+    }
+    emitBytes(0xc28349, 3); emitByte(width * 8); // add r10, group bytes
+    emitBytes(0xee8348, 3); emitByte(width); // sub rsi, group size
+    emitBytes(0xfe8348, 3); emitByte(width); // cmp rsi, group size
+    branch(0x83, group);
+    bind(tail);
+    emitBytes(0xf68548, 3); // test rsi, rsi
+    branch(0x84, done);
+    bind(one);
+    emitIndirectCell(0, addBase, biased, base, delta, false, invalid);
+    emitBytes(0x08c28349, 4); // add r10, 8
+    emitBytes(0xceff48, 3); // dec rsi
+    branch(0x85, one);
+    bind(done);
+    if (!delta) { emitBytes(0xc8014c, 3); } // add rax, r9
+    storeRegister(total);
+    const index = boundedLoopIndex();
+    saveContext(2, index * 8);
+    if (delta) {
+        const fault = afterLoopScratch() + memory[214] * 4;
+        arenaWrite(5, fault, invalid);
+        arenaWrite(5, fault + 1, width);
+        arenaWrite(5, fault + 2, total);
+        arenaWrite(5, fault + 3, index);
+        memory[214] = memory[214] + 1;
+    } else {
+        const finish = label();
+        jump(finish);
+        emitIndirectFault(invalid, width, total, index, false);
+        bind(finish);
+    }
+}
+
+export function emitIndirectFault(invalid, width, total, index, updates) {
+    // Publish the state at the failed access. Earlier stores have already
+    // happened, including any aliases with later entries in the offset table.
+    let lane = width - 1;
+    while (lane > 0) {
+        bind(invalid + lane);
+        emitBytes(0xceff48, 3); // dec rsi
+        lane = lane - 1;
+    }
+    bind(invalid);
+    if (!updates) { emitBytes(0xc8014c, 3); } // add rax, r9
+    storeRegister(total);
+    emitBytes(0xf22948, 3); // sub rdx, rsi (index at fault)
+    saveContext(2, index * 8);
+    jump(addressErrorLabel());
+}
+
+function inlineSmallCall(target, live: u64, windows, firstArgument, index) {
+    if (live === 0u64 || debugEnabled()) { return false; }
+    let entry = target;
+    let depth = 65536;
+    const forwarded = forwardedArenaCall(entry);
+    if (forwarded >= 0) { entry = forwarded; depth = depth - 1; }
+    let end = 0;
+    if (memory[196]) {
+        const saved = u64Or(live, loopArgumentSources(firstArgument, index));
+        end = planLoopInlineCall(entry, loopInlineSaved(saved), memory[209] === 2);
+    } else if (target === entry && (entry === memory[225] || entry === memory[226])) {
+        end = planArenaLeafCall(entry, live, entry === memory[226]);
+    } else { end = planInlineCall(entry, live); }
+    if (!end) { return false; }
+    const usesArena = end > 0;
+    if (!usesArena) { end = 0 - end; }
+    const base = memory[1] - entry;
+    memory[1] = memory[1] + end - entry;
+    const done = label();
+    checkCallStackDepth(depth);
+    copyInlineInputs(entry, firstArgument, index);
+    // The inline body shares one checked arena mapping.
+    if (usesArena && !memory[196]) { loadArenaRegisters(); }
+    let block = entry;
+    while (block < end) {
+        const next = coreBlockEnd(block);
+        if (coreBlockReachable(block)) { emitInlinedBlock(block, next, base, done, depth, windows, 0u64); }
+        block = next;
+    }
+    bind(done);
+    return true;
+}
+
+function inlineOwnedCall(entry, live: u64, windows) {
+    if (!memory[207] || ffiMode() || !consumingEntry(entry)) { return false; }
+    const end = planOwnedInlineCall(entry, live);
+    if (!end) { return false; }
+    const base = memory[1] - entry;
+    memory[1] = memory[1] + end - entry;
+    const done = label();
+    checkCallStack();
+    emitBytes(0xc5ff41, 3); // retain the logical call depth for nested calls
+    const snapshot = snapshotLayout(live);
+    let slots = snapshot % 64;
+    if (snapshot >= compactSnapshotTag()) { slots = compactSnapshotSlots(snapshot % 256); }
+    else if (snapshot <= 0) {
+        slots = 0;
+        let packed = 0 - snapshot;
+        while (packed) { slots = slots + 1; packed = packed / 64; }
+    }
+    // Preserve the original stack budget for nested, potentially recursive calls.
+    // The reserved space holds no saved Core values or active apply frame.
+    const stackBytes = (savedSlotsOffset() + slots * 8 + 15) / 16 * 16 + 8;
+    emitBytes(0xec8148, 3); emitBytes(stackBytes, 4); // sub rsp, stackBytes
+    let block = entry;
+    while (block < end) {
+        const next = coreBlockEnd(block);
+        if (coreBlockReachable(block)) { emitInlinedBlock(block, next, base, done, 0, windows, live); }
+        block = next;
+    }
+    bind(done);
+    emitBytes(0xc48148, 3); emitBytes(stackBytes, 4); // add rsp, stackBytes
+    emitBytes(0xcdff41, 3); // dec r13d
+    return true;
+}
+
+function inlineBufferRelay(entry, index, windows) {
+    if (!memory[42] || !memory[207] || ffiMode() || !consumingEntry(entry)) { return false; }
+    const input = bufferRelayInput(entry, index);
+    if (!input) { return false; }
+    const fallback = label();
+    const done = label();
+    loadRegister(6, input);
+    liveOwnedSlot(1, 10, fallback);
+    checkCallStack();
+    loadRegister(0, input);
+    storeRegister(0);
+    jump(done);
+    bind(fallback);
+    const live = coreCallLiveSlots(index);
+    if (!inlineOwnedCall(entry, live, windows)) { coreCall(instructionLabel(entry), true, live); }
+    bind(done);
+    return true;
+}
+
+// The checked private helper uses CPU registers and never changes Core slots.
+// Its refusal leaves the original SDK call responsible for errors and effects.
+function inlineCheckedBufferCall(entry, live: u64, resourceCall) {
+    // Keep the framed layout in the sizing pass, which records loop offsets.
+    // The fast path writes only slot 0 and the fallback has the original writes.
+    if (!memory[207] || ffiMode() || memory[216] === 1) { return false; }
+    let target = bufferReuseLabel();
+    let forwarded = false;
+    if (!isBufferAllocator(entry)) {
+        if (resourceCall) { return false; }
+        target = bufferAppendLabel();
+        if (!isBufferByteAppender(entry)) {
+            if (isBufferLengthReader(entry)) { target = bufferLengthLabel(); }
+            else if (isBytesSearch(entry)) { target = findByteLabel(); }
+            else {
+                if (!isBufferByteReader(entry)) {
+                    const body = forwardedArenaCall(entry);
+                    if (body < 0 || !isBufferByteReader(body)) { return false; }
+                    forwarded = true;
+                }
+                target = bufferReadLabel();
+            }
+        }
+    }
+    const fallback = label();
+    const done = label();
+    if (forwarded) {
+        testCallStack(65535, fallback);
+        // A full snapshot is at most 528 bytes plus the return address.
+        emitBytes(0x248c8d48, 4); emitBytes(4294967295 + 1 - 536, 4); // lea rcx, [rsp - 536]
+        contextOperand(0x3b, 1, stackFloor(), true);
+        branch(0x82, fallback);
+    } else if (!resourceCall) { checkCallStack(); }
+    // A resource apply has already reserved more stack than the leaf needs.
+    const reuses = target === bufferReuseLabel();
+    const searches = target === findByteLabel();
+    if (searches) {
+        // Requests above the byte domain also encode owned buffer operations.
+        registerOperand(0x81, 7, 2); emitBytes(255, 4); // cmp qword [r12+16], 255
+        branch(0x87, fallback);
+    } else if (reuses) { loadRegister(7, 1); }
+    else {
+        loadRegister(6, 1);
+        if (target !== bufferLengthLabel()) { loadRegister(7, 2); }
+        if (target === bufferReadLabel()) { movImmediate(9, 264); }
+    }
+    call(target);
+    if (searches) {
+        emitBytes(0xfff88348, 4); // cmp rax, -1
+        branch(0x8c, fallback);
+    } else {
+        emitBytes(0xc08548, 3); // test rax, rax
+        if (reuses) { branch(0x8e, fallback); } // a reused token must be positive
+        else { branch(0x88, fallback); }
+    }
+    storeRegister(0);
+    jump(done);
+    bind(fallback);
+    coreCall(instructionLabel(entry), true, live);
+    bind(done);
+    return true;
+}
+
+function inlineGuardedDispatch(entry, live: u64, windows) {
+    const count = guardedDispatchCount(entry);
+    if (!count || live === 0u64 || ffiMode()) { return false; }
+    let arm = 0;
+    let mask = 0;
+    let bit = 1;
+    while (arm < count) {
+        if (planInlineCall(guardedDispatchBody(entry, arm), live)) { mask = mask + bit; }
+        arm = arm + 1;
+        bit = bit * 2;
+    }
+    if (!mask) { return false; }
+    const fallback = label();
+    const done = label();
+    // Keep the ordinary wrapper when a nested call might exhaust the stack.
+    guardResourceStack(fallback);
+    loadRegister(6, 1);
+    liveOwnedSlot(5, 10, fallback);
+    emitBytes(0x20468b48, 4); // mov rax, [rsi + 32] (class tag)
+    arm = 0;
+    while (arm < count) {
+        if (mask % 2) {
+            const next = label();
+            emitBytes(0x3d48, 2); // cmp rax, class tag
+            emitBytes(guardedDispatchTag(entry, arm), 4);
+            branch(0x85, next);
+            if (!inlineSmallCall(guardedDispatchBody(entry, arm), live, windows, 0, 0)) { fail(); }
+            jump(done);
+            bind(next);
+        }
+        arm = arm + 1;
+        mask = mask / 2;
+    }
+    bind(fallback);
+    coreCall(instructionLabel(entry), true, live);
+    bind(done);
+    return true;
+}
+
+function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
+    if (op === 0) { jump(haltLabel()); }
+    else if (op === 1) { jump(failLabel()); }
+    else if (op === 2) {
+        if (memory[42] && b === 0) { emitBytes(0xc031, 2); } // xor eax, eax in release mode
+        else { movImmediate(0, b); }
+        storeRegister(a);
+    } else if (op === 3) {
+        if (accumulator !== b) { loadRegister(0, b); }
+        storeRegister(a);
+    } else if (op >= 4 && op <= 10) {
+        const flagsOnly = (op === 9 || op === 10) && memory[42] && coreFlagsOnly(index);
+        binary(op, a, b, c, accumulator, flagsOnly);
+    } else if (powerOfTwoDivision(op)) { divideByPowerOfTwo(op, a, b, c, accumulator); }
+    else if (immediateScalar(op)) {
+        const flagsOnly = (op === 109 || op === 110) && coreFlagsOnly(index);
+        scalarImmediate(op, a, b, c, accumulator, flagsOnly);
+    } else if (op === 11) { jump(loopTarget(a)); }
+    else if (op === 12) { conditionalJump(a, loopTarget(b), accumulator, comparison); }
+    else if (op === 13 || op === 19) {
+        if (memory[42] && op === 19 && scalarResultCall(index)) {
+            const live = coreCallLiveSlots(index);
+            if (!b && !c && inlineOwnedCall(a, live, windows)) { return; }
+            coreCall(instructionLabel(a), true, live);
+            return;
+        }
+        if (memory[42] && op === 19 && !b && !c && inlineValueCall(a)) { return; }
+        if (op === 19 && !b && !c && inlineBufferRelay(a, index, windows)) { return; }
+        if (b !== 0) { checkResourceStack(); }
+        if (c !== 0) { loadRegister(0, c - 1); saveContext(0, passedTransaction()); }
+        let live = 0u64;
+        if (op === 19 && memory[42]) { live = coreCallLiveSlots(index); }
+        if (op === 19 && !c && inlineCheckedBufferCall(a, live, b)) { return; }
+        if (op === 19 && !b && !c && inlineOwnedCall(a, live, windows)) { return; }
+        if (op === 19 && !b && !c && memory[207] && inlineGuardedDispatch(a, live, windows)) { return; }
+        if (!b && !c && inlineSmallCall(a, live, windows, 0, 0)) { return; }
+        coreCall(instructionLabel(a), op === 19, live);
+    } else if (op === 14) { coreReturn(-1); }
+    else if (op === 114) { coreReturn(a); }
+    else if (op === 115) { saveContext(2, a * 8); }
+    else if (op === 116) { storeCheckedValueCell(a, b, accumulator); }
+    else if (op === 15) { call(readLabel()); storeRegister(a); }
+    else if (op === 16) { loadRegister(0, a); call(writeLabel()); }
+    else if (op === 20) { loadRegister(0, a); call(diagnosticLabel()); }
+    else if (op === 21 || op === 24) {
+        loadRegister(0, b); loadRegister(1, c);
+        if (op === 21) { call(argumentLabel()); }
+        else { call(ioLabel()); }
+        storeRegister(a);
+    } else if (op === 22) { loadRegister(0, a); call(inputFileLabel()); }
+    else if (op === 23) { loadRegister(0, a); call(outputFileLabel()); }
+    else if (op === 25) { beginTry(instructionLabel(a), b); }
+    else if (op === 26) { endTry(); }
+    else if (op === 27) {
+        if (accumulator !== a) { loadRegister(0, a); }
+        if (memory[196]) { spillLoopRegisters(); }
+        call(raiseLabel());
+        jump(uncaughtLabel());
+    } else if (op === 28) {
+        if (ffiMode()) { fail(); }
+        emitBytes(0x058d48, 3); relative(instructionLabel(a));
+        call(spawnLabel());
+        storeRegister(0);
+    } else if (op === 29) {
+        if (ffiMode()) { fail(); }
+        loadRegister(0, b);
+        call(joinLabel());
+        storeRegister(a);
+    } else if (op === 30 || op === 31) { atomicMemory(op, a, b, c); }
+    else if (op === 32) {
+        if (c === 108) {
+            memory[195] = true;
+            call(copyCellsLabel());
+        } else {
+            loadRegister(0, b);
+            call(ioArgsLabel());
+        }
+        storeRegister(a);
+    } else if (op === 33) {
+        if (c === 57 || c === 58) {
+            const cachedArena = memory[196] && loopDirectArena();
+            if (c === 57) { readValueCell(a, b, cachedArena, accumulator); }
+            else {
+                let value = 2;
+                if (cachedArena) { value = loopOperand(value); }
+                storeValueCell(a, b, value, cachedArena);
+            }
+        }
+        else if (c === 106) { call(compareBytesLabel()); storeRegister(a); }
+        else if (c === 107) { call(findByteLabel()); storeRegister(a); }
+        else { loadRegister(0, b); call(recordIoLabel()); storeRegister(a); }
+    } else if (op === 34) {
+        emitHeapEquality(a, b, c, index);
+    } else if (op === 35) { return; } // a type-dependent instruction eliminated by the frontend
+    else if (op >= 36 && op <= 38) {
+        let live = 0u64;
+        if (memory[42]) { live = coreCallLiveSlots(index); }
+        let buffer = -1;
+        if (op === 37) {
+            if (memory[207] && !ffiMode() && memory[216] !== 1) {
+                const list = scopeListSlot(index);
+                if (list >= 0) { cleanupListScope(a, list, windows, live); return; }
+            }
+            buffer = scopeBufferSlot(index);
+        }
+        ownershipInstruction(op, a, b, c, windows, live, buffer);
+    }
+    else if (op === 39) { checkCallStack(); }
+    else if (op === 40) { loadContext(0, passedTransaction()); storeRegister(a); }
+    else if (op === 42) { resourceRuntimeCall(a + 1, windows, 0u64); }
+    else if (op === 43) { checkResourceStack(); }
+    else if (op === 44) { resourceStackAvailable(a); }
+    else if (floatCoreOperation(op)) { floatInstruction(op, a, b, c); }
+    else if (unsignedCoreOperation(op)) { unsignedInstruction(op, a, b, c, accumulator, index); }
+    else if (signedCoreOperation(op)) { signedInstruction(op, a, b, c, accumulator); }
+    else { memoryOperation(op, a, b); }
+}
+
+function emitHeapEquality(left, right, helper, index) {
+    loadRegister(0, left); loadRegister(1, right);
+    saveContext(0, 8); saveContext(1, 16);
+    let live = 0u64;
+    if (memory[42]) { live = coreCallLiveSlots(index); }
+    if (memory[207] && isBytesEqualityHelper(helper)) {
+        const ready = label();
+        checkCallStack();
+        call(compareBytesLabel());
+        emitBytes(0xc08548, 3); // test rax, rax
+        branch(0x89, ready);
+        coreCall(instructionLabel(helper), true, live);
+        loadRegister(0, 0);
+        bind(ready);
+        storeRegister(0);
+    } else {
+        coreCall(instructionLabel(helper), true, live);
+        loadRegister(0, 0);
+    }
+    storeRegister(left);
+}
+
+function validateWindowsInstruction(op, c) {
+    // The common x86-64 validator covers instructions and operands. Only
+    // native tasks and reactive transactions require unavailable services.
+    if (op !== 28 && op !== 29 && op !== 40 && (op !== 19 || !c)) { return; }
+    if (!memory[137]) { writeError("Windows x86-64 Core opcode "); printDecimal(op); writeError("\n"); }
+    rejectBackendOperation(Bytes("TARGET006 instruction is unavailable in the Windows x86-64 backend"));
+}
+
+// Keep the original offset within a 64-byte block when shrinking calls.
+// The padding precedes the loop entry, so the back edge skips it.
+export function preserveLoopOffset(start) {
+    const marker = instructionLabel(start);
+    if (memory[216] === 1) {
+        if (coreLoopHeader(start)) { arenaWrite(1, marker, memory[0] + 1); }
+    } else if (memory[216] === 2 && coreLoopHeader(start)) {
+        const old = arenaRead(1, marker);
+        if (!old) { fail(); }
+        let padding = (old - 1 + 64 - memory[0] % 64) % 64;
+        while (padding) { emitByte(0x90); padding = padding - 1; }
+    }
+}
+
+function emitLoopCall(entry, index, firstArgument, windows) {
+    if (index === memory[211]) {
+        emitBytes(0x028b49, 3); // mov rax, [r10]
+        storeRegister(-9);
+        emitBytes(0x10c28349, 4); // add r10, 16 (next tag/value pair)
+        return;
+    }
+    if (!inlineSmallCall(entry, coreCallLiveSlots(index), windows, firstArgument, index)) { fail(); }
+}
+
+export function emitCoreRange(start, end, windows) {
+    let compareOnly = -1;
+    if (memory[196]) {
+        let tail = start;
+        while (coreBlockEnd(tail) < end) { tail = coreBlockEnd(tail); }
+        compareOnly = branchOnlyComparison(tail, end - 1, true);
+    }
+    let index = start;
+    let accumulator = -1;
+    let comparison = 0;
+    let nextBlock = start;
+    let throwChain = end;
+    let throwBlock = start;
+    let loopBlock = start;
+    let loopCall = -1;
+    let firstArgument = end;
+    while (index < end) {
+        if (memory[196] && memory[209] && index === loopBlock) {
+            loopBlock = coreBlockEnd(index);
+            loopCall = loopBlock - 1;
+            firstArgument = loopArgumentStart(index, loopCall);
+        }
+        if (memory[42] && !memory[196] && index === throwBlock) {
+            throwBlock = coreBlockEnd(index);
+            throwChain = throwValueChain(index, throwBlock);
+        }
+        if (memory[216] && !memory[221] && index === nextBlock) {
+            preserveLoopOffset(index);
+            if (memory[216] === 1) { beginNativeBlock(index); }
+            nextBlock = coreBlockEnd(index);
+        }
+        const position = coreRecord(index);
+        const op = coreCell(position);
+        let a = coreCell(position + 1);
+        let b = coreCell(position + 2);
+        let c = coreCell(position + 3);
+        validateCoreInstruction(op, a, b, c);
+        if (windows) { validateWindowsInstruction(op, c); }
+        if ((!memory[196] && !memory[210]) || index !== memory[197]) {
+            if (memory[196] && memory[208]) { bind(memory[208] + index); }
+            else { bind(instructionLabel(index)); }
+        }
+        if (memory[196] && memory[209] && index >= firstArgument && index < loopCall) {
+            index = index + 1;
+            continue;
+        }
+        if (memory[196] && memory[211] && (index === memory[212] || index === memory[213])) {
+            index = index + 1;
+            continue;
+        }
+        if (memory[196]) {
+            const roles = loweredOperandRoles(op);
+            if (roles % 4 === 1) { a = loopOperand(a); }
+            if (roles / 4 % 4 === 1) { b = loopOperand(b); }
+            if (roles / 16 % 4 === 1) { c = loopOperand(c); }
+        }
+        if (debugEnabled()) { memory[186] = index; }
+        if (op === 72 && memory[42] && (index === compareOnly || coreFlagsOnly(index))) {
+            if (accumulator !== b) { loadRegister(0, b); }
+            registerOperand(0x3b, 0, c); // cmp rax, unsigned right operand
+            accumulator = a;
+            comparison = 0x83; // jae on the false edge of unsigned lt
+            index = index + 1;
+            continue;
+        }
+        let target = a;
+        if (index >= throwChain && op !== 27 && op !== 35) { target = accumulatorResult(); }
+        if (memory[196] && op === 19) { emitLoopCall(a, index, firstArgument, windows); }
+        else { coreInstruction(op, target, b, c, windows, index, accumulator, comparison); }
+        if (op !== 35) {
+            accumulator = -1;
+            comparison = 0;
+            if (memory[42] && ((op >= 2 && op <= 10) || unsignedCoreOperation(op)
+                || powerOfTwoDivision(op) || immediateScalar(op) || (op === 33 && c === 57))) {
+                accumulator = a;
+                if (op === 33 && c === 57) { comparison = 1; }
+                if (op === 9 || op === 109) { comparison = 0x85; } // jne after eq
+                if (op === 10 || op === 110) { comparison = 0x8d; } // jge after signed lt
+            }
+        }
+        index = index + 1;
+    }
+}
+
+function emitLoopBlocks(start, exit, windows) {
+    let block = start;
+    while (block < exit) {
+        let next = coreLinearEnd(block);
+        if (next > exit) { next = exit; }
+        emitCoreRange(block, next, windows);
+        block = next;
+    }
+}
+
+function emitLoopFallback(start, exit, windows, fallback) {
+    jump(instructionLabel(exit));
+    bind(fallback);
+    memory[210] = fallback;
+    emitLoopBlocks(start, exit, windows);
+    memory[210] = 0;
+}
+
+function emitUtf8SumLoop(start, exit, windows, total) {
+    const fallback = label();
+    testCallStack(65534, fallback);
+    emitBytes(0x24848d48, 4); emitBytes(0xfffff800, 4); // lea rax, [rsp - 2048]
+    contextOperand(0x3b, 0, stackFloor(), true); // cmp rax, [r12 + stackFloor]
+    branch(0x82, fallback);
+    loadRegister(6, byteLoopHandle());
+    loadRegister(7, boundedLoopIndex());
+    loadRegister(2, boundedLoopLimit());
+    call(utf8SumLabel());
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x88, fallback);
+    registerOperand(0x03, 0, total); // add rax, previous total
+    storeRegister(total);
+    loadRegister(0, boundedLoopLimit());
+    storeRegister(boundedLoopIndex());
+    emitLoopFallback(start, exit, windows, fallback);
+}
+
+export function emitRegisterLoop(start, exit, windows) {
+    bind(instructionLabel(start));
+    memory[197] = start;
+    memory[208] = 0;
+    memory[209] = 0;
+    if (loopHasInlineCalls()) { memory[209] = 1 + loopUsesArena(); }
+    memory[211] = 0;
+    const utf8Total = utf8LoopTotal();
+    if (utf8Total) { emitUtf8SumLoop(start, exit, windows, utf8Total); return; }
+    const rawTotal = rawLoopSum();
+    if (rawTotal) {
+        const fallback = label();
+        guardRawSum(fallback);
+        if (rawLoopIndirect()) { emitIndirectCellSum(rawTotal, rawLoopUpdateDelta()); }
+        else { emitCellSum(rawTotal, 8, rawLoopUpdateDelta()); }
+        emitLoopFallback(start, exit, windows, fallback);
+        return;
+    }
+    let fallback = 0;
+    if (memory[209]) {
+        // The inline plan can include both an argument-forwarding wrapper
+        // and a leaf inside the read. None of these paths moves the stack.
+        fallback = label();
+        testCallStack(65534, fallback);
+        memory[211] = byteLoopCall();
+        if (memory[211]) {
+            if (sequenceLoopReader()) { guardSequenceLoop(fallback); }
+            else { guardByteLoop(fallback); }
+            const total = byteLoopSum();
+            if (total) {
+                emitCellSum(total, 16, 0);
+                memory[211] = 0;
+                emitLoopFallback(start, exit, windows, fallback);
+                return;
+            }
+            memory[212] = byteLoopHandleCopy();
+            memory[213] = byteLoopIndexCopy();
+            loadContext(9, 0);
+        }
+        memory[208] = memory[1] - start;
+        memory[1] = memory[1] + exit - start;
+    }
+    let index = 0;
+    while (index < 3) {
+        const slot = loopRegisterSlot(index);
+        memory[204 + index] = slot;
+        if (slot) { loadContext(loopCpu(index), slot * 8); }
+        index = index + 1;
+    }
+    memory[196] = true;
+    memory[198] = exit;
+    memory[199] = label();
+    memory[200] = label();
+    memory[201] = 0;
+    memory[202] = 0;
+    memory[203] = 0;
+    memory[224] = 0; // cold integer range failure
+    if (loopUsesArena() && !memory[211]) { loadArenaRegisters(); }
+    bind(memory[199]);
+    emitLoopBlocks(start, exit, windows);
+    if (memory[201] || memory[202] || memory[203] || memory[224]) { jump(memory[200]); }
+    if (memory[224]) {
+        bind(memory[224]);
+        spillLoopRegisters();
+        raiseIntegerRangeError();
+    }
+    let error = addressErrorLabel();
+    while (error <= remainderErrorLabel()) {
+        const stub = memory[195 + error];
+        if (stub) { bind(stub); spillLoopRegisters(); jump(error); }
+        error = error + 1;
+    }
+    bind(memory[200]);
+    spillLoopRegisters();
+    memory[196] = false;
+    memory[211] = 0;
+    if (fallback) { emitLoopFallback(start, exit, windows, fallback); }
+}
+
+export function prepareReleaseCore(windows) {
+    if (!memory[42]) { return; }
+    // Verify the original stream, including unreachable instructions, before
+    // the simplifier can erase a target capability check from emission.
+    let index = 0;
+    let unframedCalls = false;
+    let unsignedWidths = 0u64;
+    // Inlined owners share their caller's apply frame. They need a scope
+    // above every original lexical scope so an outer catch abandons them.
+    memory[215] = 0;
+    while (index < memory[3]) {
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        if (op === 13) { unframedCalls = true; }
+        if (op >= 79 && op <= 87) {
+            unsignedWidths = u64Or(unsignedWidths, u64ShiftLeft(1u64, unsignedArithmeticWidth(op) / 8));
+        }
+        const c = coreCell(at + 3);
+        const a = coreCell(at + 1);
+        let scope = 0;
+        if (op === 25) { scope = coreCell(at + 2); }
+        else if (op === 36) { scope = c; }
+        else if (op === 37) { scope = a; }
+        if (scope > memory[215]) { memory[215] = scope; }
+        validateCoreInstruction(op, a, coreCell(at + 2), c);
+        if (windows) { validateWindowsInstruction(op, c); }
+        index = index + 1;
+    }
+    if (!coreBlockEnd(0)) { buildCoreFlow(); }
+    simplifyCoreFlow();
+    memory[207] = !unframedCalls && !debugEnabled();
+    memory[225] = -1;
+    memory[226] = -1;
+    if (memory[207] && !ffiMode()) {
+        memory[225] = rangedMapLookupEntry();
+        memory[226] = mapEntryStore();
+    }
+    // A raw unframed call can pass values back in arbitrary slots.
+    if (!unframedCalls) {
+        analyzeCoreLiveness();
+        if (discardDeadCoreValues()) { analyzeCoreLiveness(); }
+        markFlagBranches();
+        if (memory[207]) { analyzeUnsignedRanges(unsignedWidths); }
+    }
+    cacheCoreLeaves();
+}
+
+export function allowsRawUpdateVectorization() {
+    if (ffiMode()) { return false; }
+    // Native tasks share raw memory. Keep their individual loads and stores.
+    let at = 0;
+    const end = coreRecord(memory[3]);
+    while (at < end) {
+        if (coreCell(at) === 28) { return false; }
+        at = at + 4;
+    }
+    return true;
+}

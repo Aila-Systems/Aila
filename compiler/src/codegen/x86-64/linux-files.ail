@@ -1,0 +1,331 @@
+import { bind, branch, call, contextAddress, contextOperand, emitByte, emitBytes, jump, label, loadContext,
+    loadRegister, movImmediate, retryInterrupted, storeU32 } from "./encoding.ail";
+import { syscall } from "./host.ail";
+import { inputFileLabel, page, valueArenaOffset } from "./layout.ail";
+import { privateSocketCopy } from "./linux-network.ail";
+
+export function inputFileRuntime(copyPath, openFile, openError) {
+    const ready = label();
+    const done = label();
+    bind(inputFileLabel());
+    contextAddress(7, page());
+    call(copyPath);
+    contextAddress(7, page());
+    emitBytes(0xd231f631, 4); // xor esi, esi; xor edx, edx
+    call(openFile);
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x88, openError);
+    emitBytes(0xc18949, 3); // mov r9, rax
+    emitBytes(0x24bc8b49, 4); emitBytes(528, 4);
+    emitBytes(0x02ff83, 3); // cmp edi, 2
+    branch(0x86, ready);
+    syscall(3);
+    bind(ready);
+    emitBytes(0x248c894d, 4); emitBytes(528, 4);
+    loadContext(7, 880);
+    emitBytes(0xff8548, 3); // test rdi, rdi
+    branch(0x84, done);
+    let cell = 9;
+    while (cell <= 12) {
+        emitBytes(0x47c748, 3); emitByte(cell * 8); emitBytes(0, 4); // mov qword [rdi+cell*8], 0
+        cell = cell + 1;
+    }
+    bind(done);
+    emitByte(0xc3);
+}
+
+export function hostPathOperation(start, operation, path, done, staging) {
+    bind(start);
+    emitBytes(0xf88948, 3); // mov rax, rdi (Core path)
+    contextAddress(7, staging);
+    call(path);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    contextAddress(7, staging);
+    syscall(operation);
+    emitByte(0xc3);
+}
+
+export function hostPathPair(operation, number, path, done) {
+    const first = 3 * page();
+    const second = 4 * page();
+    bind(operation);
+    emitBytes(0xf18949, 3); // mov r9, rsi (second Core path)
+    emitBytes(0xf88948, 3); // mov rax, rdi
+    contextAddress(7, first);
+    call(path);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    emitBytes(0xc8894c, 3); // mov rax, r9
+    contextAddress(7, second);
+    call(path);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    contextAddress(7, first);
+    contextAddress(6, second);
+    syscall(number);
+    emitByte(0xc3);
+}
+
+export function openPrivatePath(entry, path, flags, relative) {
+    bind(entry);
+    emitBytes(0xbb41, 2); emitBytes(flags, 4); // mov r11d, flags
+    if (relative) { loadRegister(10, 3); }
+    else { emitBytes(0xc2c749, 3); emitBytes(0xffffff9c, 4); } // mov r10, AT_FDCWD
+    jump(path);
+}
+
+// Private byte payloads share the record heap. Each byte is a pair of cells
+// containing a zero nested-value flag and the byte itself.
+function loadPrivatePathRecord(operand, staging, invalid) {
+    loadRegister(6, operand); // index of the Bytes record header
+    loadContext(1, valueArenaOffset() + 8); // mapping size in bytes
+    emitBytes(0x03e9c148, 4); // shr rcx, 3
+    emitBytes(0xce3948, 3); // cmp rsi, rcx
+    branch(0x83, invalid);
+    loadContext(9, valueArenaOffset()); // mapping base
+    emitBytes(0xf1148b49, 4); // mov rdx, [r9+rsi*8]
+    emitBytes(0xc6ff48, 3); // inc rsi (first payload cell)
+    contextAddress(7, staging);
+}
+
+function privateReadRuntime(readBytes, readDirectoryBytes, span) {
+    const done = label();
+    const readSpan = label();
+    const readRetry = label();
+    const readAtRetry = label();
+    const readResult = label();
+    const expand = label();
+
+    bind(readBytes);
+    emitBytes(0xd23145, 3); // xor r10d, r10d (read)
+    jump(readSpan);
+    bind(readDirectoryBytes);
+    movImmediate(10, 217); // getdents64
+    jump(readSpan);
+    bind(readBytes + 1);
+    loadRegister(7, 1); // descriptor
+    loadRegister(6, 2); // first unused flag cell
+    movImmediate(2, 1);
+    call(span);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    emitBytes(0x168b48, 3); // mov rdx, [rsi] (requested byte count)
+    loadRegister(6, 2);
+    call(span);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    bind(readAtRetry);
+    loadRegister(10, 3); // file offset
+    syscall(17); // pread64
+    retryInterrupted(readAtRetry);
+    jump(readResult);
+    bind(readSpan);
+    loadRegister(7, 1); // file descriptor
+    loadRegister(6, 2); // first payload cell
+    loadRegister(2, 3); // number of bytes
+    call(span);
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x85, done);
+    bind(readRetry);
+    emitBytes(0xd0894c, 3); // mov rax, r10
+    emitBytes(0x050f, 2); // syscall
+    retryInterrupted(readRetry);
+    bind(readResult);
+    emitBytes(0xc08548, 3);
+    branch(0x8e, done); // skip expansion on EOF or error
+    emitBytes(0xc18948, 3); // mov rcx, rax
+    // Move from the end so expanding one byte cannot overwrite unread input.
+    bind(expand);
+    emitBytes(0xc9ff48, 3); // dec rcx
+    emitBytes(0x1cb60f44, 4); emitByte(0x0e); // movzx r11d, byte [rsi+rcx]
+    emitBytes(0xc98949, 3); // mov r9, rcx
+    emitBytes(0x04e1c149, 4); // shl r9, 4
+    emitBytes(0x0e04c74a, 4); emitBytes(0, 4); // mov qword [rsi+r9], 0
+    emitBytes(0x0e5c894e, 4); emitByte(8); // mov [rsi+r9+8], r11
+    emitBytes(0xc98548, 3); // test rcx, rcx
+    branch(0x85, expand);
+    emitByte(0xc3);
+
+    bind(done);
+    emitByte(0xc3);
+}
+
+export function privateFileRuntime(readBytes, readDirectoryBytes, path, writeBytes, renameBytesAt, invalid, socketPack, socketUnpack) {
+    const done = label();
+    const span = label();
+    const pack = label();
+    const packPath = label();
+    const openRetry = label();
+    const statEntry = label();
+    const statRetry = label();
+    const directoryOperation = label();
+    const writePack = label();
+    const writeRetry = label();
+
+    privateReadRuntime(readBytes, readDirectoryBytes, span);
+    bind(writeBytes);
+    loadRegister(7, 1); // descriptor
+    loadRegister(6, 2); // first payload cell
+    loadRegister(2, 3); // number of bytes
+    emitBytes(0xfa8148, 3); emitBytes(page(), 4); // cmp rdx, 4096
+    branch(0x87, invalid);
+    call(span);
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x85, done);
+    emitBytes(0xd28548, 3); // test rdx, rdx
+    branch(0x84, done);
+    contextAddress(10, 5 * page());
+    emitBytes(0xc931, 2); // xor ecx, ecx
+    bind(writePack);
+    emitBytes(0x08468b48, 4); // mov rax, [rsi+8]
+    emitBytes(0x3d48, 2); emitBytes(255, 4); // cmp rax, 255
+    branch(0x87, invalid);
+    emitBytes(0x0a048841, 4); // mov [r10+rcx], al
+    emitBytes(0x10c68348, 4); // add rsi, 16
+    emitBytes(0xc1ff48, 3); // inc rcx
+    emitBytes(0xd13948, 3); // cmp rcx, rdx
+    branch(0x82, writePack);
+    emitBytes(0xd6894c, 3); // mov rsi, r10
+    bind(writeRetry);
+    syscall(1);
+    retryInterrupted(writeRetry);
+    emitByte(0xc3);
+
+    bind(path);
+    loadRegister(6, 1); // first payload cell
+    loadRegister(2, 2); // path length
+    contextAddress(7, 3 * page());
+    call(packPath);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    emitBytes(0xfe8948, 3); // mov rsi, rdi (packed path)
+    emitBytes(0xd7894c, 3); // mov rdi, r10 (parent descriptor or AT_FDCWD)
+    emitBytes(0xdb8545, 3); // test r11d, r11d
+    branch(0x84, statEntry);
+    branch(0x88, directoryOperation);
+    emitBytes(0xda8944, 3); // mov edx, r11d (flags)
+    emitBytes(0xba41, 2); emitBytes(384, 4); // mov r10d, 0600 if created
+    bind(openRetry);
+    syscall(257); // openat
+    retryInterrupted(openRetry);
+    emitByte(0xc3);
+
+    bind(packPath); // rsi: payload index, rdx: length, rdi: packed destination
+    emitBytes(0xd28548, 3); // test rdx, rdx
+    branch(0x84, invalid);
+    emitBytes(0xfa8148, 3); emitBytes(page() - 1, 4); // cmp rdx, 4095
+    branch(0x87, invalid);
+    call(span);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    emitBytes(0xc931, 2); // xor ecx, ecx
+    bind(pack);
+    emitBytes(0x084e8b4c, 4); // mov r9, [rsi+8]
+    emitBytes(0xc9854d, 3); // test r9, r9
+    branch(0x84, invalid); // the path contains an embedded NUL
+    emitBytes(0xf98149, 3); emitBytes(255, 4); // cmp r9, 255
+    branch(0x87, invalid);
+    emitBytes(0x0f0c8844, 4); // mov [rdi+rcx], r9b
+    emitBytes(0x10c68348, 4); // add rsi, 16
+    emitBytes(0xc1ff48, 3); // inc rcx
+    emitBytes(0xd13948, 3); // cmp rcx, rdx
+    branch(0x82, pack);
+    emitBytes(0x000f04c6, 4); // mov byte [rdi+rcx], 0
+    emitBytes(0xc031, 2); // xor eax, eax
+    emitByte(0xc3);
+
+    bind(statEntry);
+    contextAddress(2, 5 * page());
+    emitBytes(0xba41, 2); emitBytes(256, 4); // mov r10d, AT_SYMLINK_NOFOLLOW
+    bind(statRetry);
+    syscall(262); // newfstatat
+    retryInterrupted(statRetry);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    contextOperand(0x8b, 0, 5 * page() + 24, false); // st_mode
+    emitByte(0xc3);
+
+    privateDirectoryRuntime(directoryOperation);
+
+    bind(renameBytesAt);
+    loadPrivatePathRecord(1, 3 * page(), invalid);
+    call(packPath);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    loadPrivatePathRecord(2, 4 * page(), invalid);
+    call(packPath);
+    emitBytes(0xc08548, 3);
+    branch(0x85, done);
+    loadRegister(7, 3);
+    emitBytes(0xfa8948, 3); // mov rdx, rdi (same directory)
+    contextAddress(6, 3 * page());
+    contextAddress(10, 4 * page());
+    syscall(264); // renameat
+    emitByte(0xc3);
+
+    bind(span);
+    loadContext(1, 888); // current private mapping length in bytes
+    emitBytes(0x03e9c148, 4); // shr rcx, 3
+    emitBytes(0xce3948, 3); // cmp rsi, rcx
+    branch(0x87, invalid);
+    emitBytes(0xf12948, 3); // sub rcx, rsi
+    emitBytes(0xe9d148, 3); // shr rcx, 1
+    emitBytes(0xca3948, 3); // cmp rdx, rcx
+    branch(0x87, invalid);
+    loadContext(9, 880); // current private mapping base
+    emitBytes(0xf1348d49, 4); // lea rsi, [r9+rsi*8]
+    emitBytes(0xc031, 2); // xor eax, eax
+    emitByte(0xc3);
+    if (memory[124]) { privateSocketCopy(socketPack, socketUnpack, span, invalid, done); }
+    bind(done);
+    emitByte(0xc3);
+}
+
+function privateDirectoryRuntime(start) {
+    const unlink = label();
+    const make = label();
+    const open = label();
+    const how = 5 * page();
+    bind(start);
+    emitBytes(0xfffb8341, 4); // cmp r11d, -1 (unlink a file or link)
+    branch(0x84, unlink);
+    emitBytes(0xfefb8341, 4); // cmp r11d, -2 (create a directory)
+    branch(0x84, make);
+    emitBytes(0xfcfb8341, 4); // cmp r11d, -4 (open beneath the parent)
+    branch(0x84, open);
+    movImmediate(2, 512); // AT_REMOVEDIR
+    syscall(263); // unlinkat
+    emitByte(0xc3);
+    bind(unlink);
+    emitBytes(0xd231, 2); // xor edx, edx (flags)
+    syscall(263);
+    emitByte(0xc3);
+    bind(make);
+    movImmediate(2, 448); // 0700, restricted further by umask
+    syscall(258); // mkdirat
+    emitByte(0xc3);
+    bind(open);
+    storeU32(how, 0xb0000); // O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+    storeU32(how + 4, 0);
+    storeU32(how + 8, 0); // mode
+    storeU32(how + 12, 0);
+    storeU32(how + 16, 13); // RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH
+    storeU32(how + 20, 0);
+    contextAddress(2, how);
+    emitBytes(0xba41, 2); emitBytes(24, 4); // mov r10d, sizeof(open_how)
+    syscall(437); // openat2
+    emitByte(0xc3);
+}
+
+export function fileStatFieldRuntime(start, invalid) {
+    bind(start);
+    loadRegister(0, 1);
+    emitBytes(0x60f88348, 4); // cmp rax, 96 (last supported field)
+    branch(0x87, invalid);
+    emitByte(0xa9); emitBytes(7, 4); // test eax, 7 (native 64-bit stat field)
+    branch(0x85, invalid);
+    contextAddress(9, 5 * page());
+    emitBytes(0x01048b49, 4); // mov rax, [r9+rax]
+    emitByte(0xc3);
+}

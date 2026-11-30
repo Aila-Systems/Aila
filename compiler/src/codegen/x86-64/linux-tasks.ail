@@ -1,0 +1,381 @@
+import { bind, branch, call, contextAddress, contextOperand, emitByte, emitBytes, jump, label, loadContext,
+    loadRegister, movImmediate, negativeResult, retryInterrupted, saveContext, storeU32 } from "./encoding.ail";
+import { anonymousMapping, mappedOutputStart, syscall } from "./host.ail";
+import { abandonTaskLabel, inputFd, joinDiscard, joinLabel, mainOnlyLabel, nextTaskAddress, originalStack,
+    page, raiseLabel, resourceStackSize, spawnLabel, stackFloor, taskCountAddress, taskLimit, taskStaging,
+    taskTable, uncaughtLabel, workerExitLabel, workerFailed, workerMappingSize, workerOutput, workerResult,
+    workerSlot, workerStart } from "./layout.ail";
+
+export function requireMainThread() {
+    loadContext(1, workerSlot());
+    emitBytes(0xc98548, 3); // test rcx, rcx
+    branch(0x85, mainOnlyLabel());
+}
+
+function installTaskStaging() {
+    const direct = label();
+    loadContext(0, taskStaging());
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x84, direct);
+    emitBytes(0x828948, 3); emitBytes(880, 4); // mov [rdx+record mapping], rax
+    loadContext(0, taskStaging() + 8);
+    emitBytes(0x828948, 3); emitBytes(888, 4);
+    emitBytes(0x82c7, 2); emitBytes(workerStart(), 4); emitBytes(1, 4);
+    bind(direct);
+}
+
+function waitForWorkerRelease(cancelled) {
+    const retry = label();
+    const ready = label();
+    const direct = label();
+    bind(retry);
+    contextOperand(0x8b, 2, workerStart(), false); // mov edx, [r12+workerStart]
+    emitBytes(0xd285, 2); // test edx, edx
+    branch(0x84, direct);
+    emitBytes(0x01fa83, 3); // cmp edx, 1
+    branch(0x85, ready);
+    contextAddress(7, workerStart());
+    movImmediate(6, 128); // FUTEX_WAIT_PRIVATE
+    emitBytes(0xd23145, 3); // xor r10d, r10d (no timeout)
+    syscall(202);
+    jump(retry);
+    bind(ready);
+    emitBytes(0x02fa83, 3); // cmp edx, 2
+    branch(0x85, cancelled);
+    bind(direct);
+}
+
+function findWorkerSlot(invalid) {
+    const search = label();
+    const found = label();
+    loadContext(1, workerSlot());
+    emitBytes(0xc98548, 3);
+    branch(0x85, invalid);
+    loadRegister(0, 1); // task handle
+    emitBytes(0xc08548, 3);
+    branch(0x8e, invalid);
+    emitBytes(0xb941, 2); emitBytes(taskTable(), 4); // mov r9d, first slot
+    bind(search);
+    emitBytes(0x013b49, 3); // cmp rax, [r9]
+    branch(0x84, found);
+    emitBytes(0x18c18349, 4); // add r9, 24
+    emitBytes(0xf98149, 3); emitBytes(taskTable() + taskLimit() * 24, 4);
+    branch(0x82, search);
+    jump(invalid);
+    bind(found);
+}
+
+export function workerSignalRuntime(signal, invalid) {
+    const finish = label();
+    const wake = label();
+    bind(signal);
+    findWorkerSlot(invalid);
+    loadRegister(2, 2); // inspect, release or cancel
+    emitBytes(0x01fa8348, 4); // cmp rdx, 1
+    branch(0x82, invalid);
+    emitBytes(0x03fa8348, 4);
+    branch(0x87, invalid);
+    emitBytes(0x08798b49, 4); // mov rdi, [r9+8] (context)
+    emitBytes(0xbf8d48, 3); emitBytes(workerStart(), 4);
+    emitBytes(0x013f83, 3); // cmp dword [rdi], 1
+    branch(0x85, invalid);
+    emitBytes(0x01fa83, 3); // cmp edx, 1
+    branch(0x84, finish);
+    emitBytes(0x1789, 2); // mov [rdi], edx
+    movImmediate(6, 129); // FUTEX_WAKE_PRIVATE
+    movImmediate(2, 1);
+    bind(wake);
+    syscall(202);
+    retryInterrupted(wake);
+    bind(finish);
+    emitBytes(0xc031, 2); // xor eax, eax
+    emitByte(0xc3);
+}
+
+function waitForTaskFinish(wait, ready, rejected) {
+    bind(wait);
+    emitBytes(0x10518b41, 4); // mov edx, [r9 + 16] (kernel TID)
+    emitBytes(0xd285, 2);
+    branch(0x84, ready);
+    emitBytes(0x10798d49, 4); // lea rdi, [r9 + 16]
+    emitBytes(0xf631, 2); // xor esi, esi (FUTEX_WAIT)
+    emitBytes(0xd23145, 3); // xor r10d, r10d (no timeout)
+    syscall(202);
+    retryInterrupted(wait);
+    emitBytes(0xf5f883, 3); // cmp eax, -EAGAIN (TID changed before wait)
+    branch(0x84, wait);
+    emitBytes(0xc08548, 3);
+    branch(0x84, wait);
+    jump(rejected);
+}
+
+export function workerReturnRuntime(service, invalid) {
+    const wait = label();
+    const ready = label();
+    const rejected = label();
+    const result = label();
+    bind(service);
+    emitBytes(0xc28949, 3); // mov r10, rax (operation)
+    findWorkerSlot(invalid);
+    emitBytes(0x08518b49, 4); // mov rdx, [r9+8] (context)
+    emitBytes(0xba83, 2); emitBytes(workerStart(), 4); emitByte(2);
+    branch(0x85, invalid); // only released staged workers have a typed result
+    emitBytes(0x4bfa8341, 4); // cmp r10d, 75 (await)
+    branch(0x84, wait);
+    emitBytes(0x10798341, 4); emitByte(0); // cmp dword [r9+16], 0
+    branch(0x85, invalid);
+    emitBytes(0xba8348, 3); emitBytes(workerFailed(), 4); emitByte(0);
+    branch(0x85, invalid);
+    emitBytes(0x4dfa8341, 4); // cmp r10d, 77 (return value)
+    branch(0x84, result);
+    emitBytes(0x8a8b48, 3); emitBytes(880, 4); // mov rcx, [rdx+record mapping]
+    emitBytes(0xc98548, 3);
+    branch(0x84, invalid);
+    emitBytes(0x928b4c, 3); emitBytes(888, 4); // mov r10, [rdx+mapping length]
+    emitBytes(0x03eac149, 4); // shr r10, 3
+    loadRegister(6, 2);
+    emitBytes(0xd6394c, 3); // cmp rsi, r10
+    branch(0x83, invalid);
+    emitBytes(0x313b48, 3); // cmp rsi, [rcx] (allocation cursor)
+    branch(0x83, invalid);
+    emitBytes(0xf1048b48, 4); // mov rax, [rcx+rsi*8]
+    emitByte(0xc3);
+
+    bind(result);
+    emitBytes(0x828b48, 3); emitBytes(workerResult(), 4);
+    emitByte(0xc3);
+    waitForTaskFinish(wait, ready, rejected);
+    bind(ready);
+    emitBytes(0x08518b49, 4); // mov rdx, [r9+8]
+    emitBytes(0x828b48, 3); emitBytes(workerFailed(), 4);
+    bind(rejected);
+    emitByte(0xc3);
+}
+
+// Slots contain the unique handle, context pointer and kernel TID word.
+// Main owns the table. The kernel clears the TID when the worker exits.
+export function spawnRuntime(allocationError) {
+    const search = label();
+    const available = label();
+    const rejected = label();
+    const mapError = label();
+    const cloneError = label();
+    const child = label();
+    const cancelled = label();
+    const childAllocationError = label();
+    bind(spawnLabel()); // rax: worker entry address
+    requireMainThread();
+    emitBytes(0xb941, 2); emitBytes(taskTable(), 4); // mov r9d, first slot
+    bind(search);
+    emitBytes(0x00398349, 4); // cmp qword [r9], 0
+    branch(0x84, available);
+    emitBytes(0x18c18349, 4); // add r9, 24
+    emitBytes(0xf98149, 3); emitBytes(taskTable() + taskLimit() * 24, 4);
+    branch(0x82, search);
+    negativeResult(-11); // EAGAIN
+    jump(rejected);
+
+    bind(available);
+    emitByte(0x50); // push rax (entry)
+    emitBytes(0x5041, 2); // push r8 (output limit)
+    emitBytes(0x5141, 2); // push r9 (slot)
+    anonymousMapping(workerMappingSize());
+    emitBytes(0x5941, 2); // pop r9
+    emitBytes(0xc08548, 3);
+    branch(0x88, mapError);
+    emitBytes(0x08418949, 4); // mov [r9 + 8], rax
+    emitBytes(0xc28948, 3); // mov rdx, rax (worker context)
+    emitBytes(0x8a894c, 3); emitBytes(workerSlot(), 4); // mov [rdx + workerSlot], r9
+    loadContext(1, originalStack());
+    emitBytes(0x8a8948, 3); emitBytes(originalStack(), 4); // mov [rdx + originalStack], rcx
+    emitBytes(0x8a8d48, 3); emitBytes(16 * page() + resourceStackSize(), 4);
+    emitBytes(0x8a8948, 3); emitBytes(stackFloor(), 4);
+    installTaskStaging();
+    emitBytes(0x087a8d48, 4); // lea rdi, [rdx + 8]
+    contextAddress(6, 8);
+    movImmediate(1, 8);
+    emitBytes(0xa548f3, 3); // rep movsq (copy the eight argument registers)
+    emitBytes(0xb28d48, 3); emitBytes(workerMappingSize() - 16, 4); // child rsp
+    emitBytes(0x168948, 3); // mov [rsi], rdx (context)
+    emitBytes(0x24448b48, 4); emitByte(8); // mov rax, [rsp + 8] (entry)
+    emitBytes(0x08468948, 4); // mov [rsi + 8], rax
+    emitBytes(0x10518d49, 4); // lea rdx, [r9 + 16] (parent TID)
+    emitBytes(0xd28949, 3); // mov r10, rdx (child clear-TID)
+    movImmediate(7, 0x350f00); // VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | PARENT_SETTID | CHILD_CLEARTID
+    syscall(56); // clone
+    emitBytes(0xc08548, 3);
+    branch(0x84, child);
+    branch(0x88, cloneError);
+    emitBytes(0xc031, 2); // successful clone takes the staging mapping
+    saveContext(0, taskStaging());
+    saveContext(0, taskStaging() + 8);
+    emitBytes(0x2504ff48, 4); emitBytes(taskCountAddress(), 4); // inc qword [live tasks]
+    emitBytes(0x2504ff48, 4); emitBytes(nextTaskAddress(), 4); // inc qword [next handle]
+    emitBytes(0x25048b48, 4); emitBytes(nextTaskAddress(), 4); // mov rax, [next handle]
+    emitBytes(0x018949, 3); // mov [r9], rax
+    emitBytes(0x5841, 2); // pop r8
+    emitBytes(0x08c48348, 4); // discard entry
+    emitByte(0xc3);
+
+    bind(cloneError);
+    emitBytes(0xc28949, 3); // mov r10, rax (save errno)
+    emitBytes(0x08798b49, 4); // mov rdi, [r9 + 8]
+    movImmediate(6, workerMappingSize());
+    syscall(11); // munmap
+    emitBytes(0xd0894c, 3); // mov rax, r10
+    bind(mapError);
+    emitBytes(0x5841, 2);
+    emitBytes(0x08c48348, 4);
+    bind(rejected);
+    call(raiseLabel());
+    jump(uncaughtLabel());
+
+    bind(child);
+    emitBytes(0x5c41, 2); // pop r12 (context)
+    emitBytes(0xf63145, 3); // xor r14d, r14d
+    emitBytes(0xff3145, 3); // xor r15d, r15d
+    emitByte(0x58); // pop rax (entry)
+    emitByte(0x50); // preserve across the gate and mmap
+    waitForWorkerRelease(cancelled);
+    mappedOutputStart(childAllocationError);
+    emitByte(0x58);
+    emitBytes(0xbd41, 2); emitBytes(1, 4); // mov r13d, 1
+    emitBytes(0xd0ff, 2); // call rax
+    loadRegister(0, 0);
+    emitBytes(0xd231, 2); // xor edx, edx (success)
+    jump(workerExitLabel());
+    bind(cancelled);
+    emitByte(0x58); // discard entry without unwinding the staged resources
+    emitBytes(0xc03145, 3); // xor r8d, r8d
+    negativeResult(-125); // ECANCELED
+    movImmediate(2, 1);
+    jump(workerExitLabel());
+    bind(childAllocationError);
+    emitBytes(0xc03145, 3); // xor r8d, r8d (no output mapping)
+    jump(allocationError);
+}
+
+export function workerExitRuntime() {
+    const input = label();
+    const finish = label();
+    bind(workerExitLabel()); // rax: result or exception; rdx: exception flag
+    saveContext(0, workerResult());
+    saveContext(2, workerFailed());
+    saveContext(14, workerOutput());
+    emitBytes(0xf7294d, 3); // sub r15, r14 (byte count)
+    emitBytes(0xf0294d, 3); // sub r8, r14 (capacity)
+    saveContext(15, workerOutput() + 8);
+    saveContext(8, workerOutput() + 16);
+    const release = label();
+    emitBytes(0xd28548, 3); // test rdx, rdx (exception)
+    branch(0x85, release);
+    contextOperand(0x83, 7, workerStart(), false); emitByte(2);
+    branch(0x84, input); // keep the successful staged worker's heap until join
+    bind(release);
+    loadContext(7, 880); // the worker's record mapping
+    emitBytes(0xff8548, 3); // test rdi, rdi
+    branch(0x84, input);
+    loadContext(6, 888);
+    syscall(11); // munmap
+    emitBytes(0xc031, 2); // clear the mapping before the joining thread observes it
+    saveContext(0, 880);
+    saveContext(0, 888);
+    bind(input);
+    loadContext(7, inputFd());
+    emitBytes(0x02ff83, 3); // cmp edi, 2
+    branch(0x86, finish);
+    syscall(3);
+    bind(finish);
+    emitBytes(0xff31, 2);
+    syscall(60); // kernel clears the TID and wakes join
+    emitBytes(0x0b0f, 2);
+}
+
+export function joinRuntime(allocationError) {
+    const search = label();
+    const invalidHandle = label();
+    const rejected = label();
+    const wait = label();
+    const ready = label();
+    const copy = label();
+    const release = label();
+    const releaseOutput = label();
+    const stack = label();
+    const done = label();
+    const start = label();
+    bind(joinLabel()); // rax: unique task handle
+    storeU32(joinDiscard(), 0);
+    jump(start);
+    bind(abandonTaskLabel());
+    storeU32(joinDiscard(), 1);
+    bind(start);
+    requireMainThread();
+    emitBytes(0xc08548, 3);
+    branch(0x84, invalidHandle);
+    emitBytes(0xb941, 2); emitBytes(taskTable(), 4);
+    bind(search);
+    emitBytes(0x013b49, 3); // cmp rax, [r9]
+    branch(0x84, wait);
+    emitBytes(0x18c18349, 4); // add r9, 24
+    emitBytes(0xf98149, 3); emitBytes(taskTable() + taskLimit() * 24, 4);
+    branch(0x82, search);
+    bind(invalidHandle);
+    negativeResult(-22); // EINVAL
+    bind(rejected);
+    call(raiseLabel());
+    jump(uncaughtLabel());
+
+    waitForTaskFinish(wait, ready, rejected);
+
+    bind(ready);
+    emitBytes(0x08518b49, 4); // mov rdx, [r9 + 8] (worker context)
+    contextOperand(0x83, 7, joinDiscard(), false); emitByte(0);
+    branch(0x85, release);
+    emitBytes(0xba8348, 3); emitBytes(workerFailed(), 4); emitByte(0); // cmp qword [rdx + failure], 0
+    branch(0x85, release);
+    emitBytes(0x8a8b48, 3); emitBytes(workerOutput() + 8, 4); // mov rcx, length
+    emitBytes(0x0f3c8d49, 4); // lea rdi, [r15 + rcx] (new end)
+    emitBytes(0xc7394c, 3); // cmp rdi, r8
+    branch(0x86, copy);
+    emitBytes(0xc78148, 3); emitBytes(page() - 1, 4); // round up to a page
+    emitBytes(0xe78148, 3); emitBytes(0xffffffff + 1 - page(), 4);
+    syscall(12); // brk; a failed reserve leaves the task valid for retry
+    emitBytes(0xf83948, 3);
+    branch(0x85, allocationError);
+    emitBytes(0xc08949, 3); // mov r8, rax
+    emitBytes(0x8a8b48, 3); emitBytes(workerOutput() + 8, 4); // syscall clobbered rcx
+    bind(copy);
+    emitBytes(0xb28b48, 3); emitBytes(workerOutput(), 4); // mov rsi, buffer
+    emitBytes(0xff894c, 3); // mov rdi, r15
+    emitBytes(0xa4f3, 2); // rep movsb
+    emitBytes(0xff8949, 3); // mov r15, rdi
+
+    bind(release);
+    emitBytes(0xb2ff, 2); emitBytes(workerResult(), 4); // push qword [rdx + result]
+    emitBytes(0xb2ff, 2); emitBytes(workerFailed(), 4); // push qword [rdx + failure]
+    emitBytes(0xd28949, 3); // mov r10, rdx
+    emitBytes(0xba8b48, 3); emitBytes(880, 4); // mov rdi, [rdx+record mapping]
+    emitBytes(0xff8548, 3);
+    branch(0x84, releaseOutput);
+    emitBytes(0xb28b48, 3); emitBytes(888, 4); // mov rsi, [rdx+mapping length]
+    syscall(11);
+    bind(releaseOutput);
+    emitBytes(0xb28b48, 3); emitBytes(workerOutput() + 16, 4); // mov rsi, capacity
+    emitBytes(0xf68548, 3);
+    branch(0x84, stack);
+    emitBytes(0xba8b48, 3); emitBytes(workerOutput(), 4); // mov rdi, buffer
+    syscall(11);
+    bind(stack);
+    emitBytes(0xd7894c, 3); // mov rdi, r10
+    movImmediate(6, workerMappingSize());
+    syscall(11);
+    emitBytes(0x01c749, 3); emitBytes(0, 4); // mov qword [r9], 0 (free slot)
+    emitBytes(0x250cff48, 4); emitBytes(taskCountAddress(), 4); // dec qword [live tasks]
+    emitByte(0x5a); // pop rdx (failure)
+    emitByte(0x58); // pop rax (result)
+    emitBytes(0xd28548, 3);
+    branch(0x84, done);
+    jump(rejected);
+    bind(done);
+    emitByte(0xc3);
+}
