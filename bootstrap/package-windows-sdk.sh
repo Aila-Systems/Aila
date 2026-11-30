@@ -14,6 +14,7 @@ work=$(mktemp -d "$destination/.aila-windows-sdk.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 suite=$work/sdk
 mkdir "$suite"
+cp -p -- LICENSE "$suite/LICENSE"
 cp -a -- "$stdlib" "$suite/stdlib"
 target=x86_64-pc-windows-msvc
 

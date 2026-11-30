@@ -1,6 +1,6 @@
 # Aila
 
-[Русский](README.md) · **English**
+[Русский](README.ru.md) · **English**
 
 Aila is a compiled, general-purpose language for people and AI agents who write and revise code together. At each call site, you can see what access an operation gets to its inputs. A transition declares which parts of the program’s state it can change. If an edit changes how the program behaves, you can run both versions against the same events and see where they first diverge.
 
@@ -141,3 +141,7 @@ You can attach the trace to a bug report. An agent can replay it after each edit
 | Build for another platform | `native/aila targets` · [Linux, Windows, and macOS support](tech_doc/BACKLOG-MULTIPLATFORM-BUILD.md) |
 
 [Language syntax](tech_doc/SYNTAX.md) · [Standard library](stdlib/README.md) · [Files and sockets](tech_doc/IO.md) · [Calling C and C++](tech_doc/FFI.md)
+
+## License
+
+Aila is available under the [Apache License 2.0](LICENSE).

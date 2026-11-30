@@ -3,7 +3,7 @@
 Run these commands from the project root with the native Linux SDK. The
 scripts accept the exact compiler binary used to build each program. The
 separately built computation benchmark imports Navtelecom from the
-[Navigation checkout](../../../Navigation/README.md) next to `Compiller`.
+Navigation checkout (`../Navigation/README.md`) next to `Compiller`.
 
 ~~~sh
 AILA=aila

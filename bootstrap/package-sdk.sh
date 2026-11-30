@@ -25,6 +25,7 @@ work=$(mktemp -d "$destination/.aila-release.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 release=$work/sdk
 mkdir "$release"
+cp -p -- LICENSE "$release/LICENSE"
 "$compiler" --package --manifest-path tools/cli/aila.toml -o "$release/aila"
 cp -p -- "$compiler" "$release/ailac"
 cp -p -- "$installed/aila-build" "$installed/aila-fmt" "$release/"

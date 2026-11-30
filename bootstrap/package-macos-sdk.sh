@@ -16,6 +16,7 @@ work=$(mktemp -d "$destination/.aila-macos-sdk.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 sdk=$work/sdk
 mkdir "$sdk"
+cp -p LICENSE "$sdk/LICENSE"
 cp -R "$stdlib" "$sdk/stdlib"
 target=aarch64-apple-darwin
 
