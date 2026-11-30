@@ -67,7 +67,7 @@ function returnValue() { return returnValueForTest(longValue()); }
 function returnOtherValue() { return returnValueForTest(Bytes("second")); }
 
 function consume(buffer, file, data) {
-    if (atomicAdd(0, 0) !== 1 || bufferForTest(buffer) !== Bytes("buffer")
+    if (atomicAdd(0, 0) !== 1 || bufferForTest(buffer) !== longValue()
         || receivedValueForTest(data) !== longValue()) { fail(); }
     atomicAdd(0, 1);
     throw 77; // the startup frame must release the inherited file and buffer
@@ -109,7 +109,7 @@ if (readInto(use original, use prefix, 4) !== 4 || freeze(give prefix) !== Bytes
 if (close(give original) !== 0) { fail(); }
 
 const buffer = Buffer.bytes(4096);
-appendBytes(use buffer, Bytes("buffer"));
+appendBytes(use buffer, longValue());
 const file = openRead(Bytes("file"));
 const fd = fileDescriptorForTest(use file);
 const args = mixedArgsForTest(use buffer, use file, longValue());

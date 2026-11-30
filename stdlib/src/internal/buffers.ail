@@ -7,7 +7,26 @@ import { textSpan } from "../text.ail";
 
 // The slot stores the free link, generation, payload size or descriptor,
 // capacity, length (or socket protocol), kind, owner frame, scope and links.
+// A live byte buffer may use a negative free-link cell to refer to immutable
+// byte pairs in the same arena. Its reserved mutable storage stays available.
 function bufferData(slot) { return slot + 10; }
+
+function bufferPayload(slot) {
+    const backing = readCell(slot);
+    if (backing < 0) { return 0 - backing; }
+    return bufferData(slot);
+}
+
+function writableBufferPayload(slot) {
+    const backing = readCell(slot);
+    const payload = bufferData(slot);
+    if (backing < 0) {
+        copyBytePairs(0 - backing, payload, readCell(slot + 4));
+        storeCell(slot, 0);
+    }
+    return payload;
+}
+
 function bufferKind() { return 1; }
 function fileKind() { return 2; }
 function socketKind() { return 4; }
@@ -288,10 +307,13 @@ function stageTaskResource(token, kind) {
     if (previous) { storeStagedCell(previous + 8, staged); }
     storeStagedCell(7, staged);
     let index = 0;
-    while (kind === bufferKind() && index < length) {
-        const value = readCell(bufferData(slot) + 2 * index + 1);
-        storeStagedCell(bufferData(staged) + 2 * index + 1, value);
-        index = index + 1;
+    if (kind === bufferKind() && length) {
+        const payload = bufferPayload(slot);
+        while (index < length) {
+            const value = readCell(payload + 2 * index + 1);
+            storeStagedCell(bufferData(staged) + 2 * index + 1, value);
+            index = index + 1;
+        }
     }
     return bufferTokenBase() + staged;
 }
@@ -371,8 +393,15 @@ function copyTaskResource(task, kind) {
     const source = returnedResourceSlot(task, kind);
     const capacity = returnedCell(task, source + 3);
     const length = returnedCell(task, source + 4);
+    const end = returnedCell(task, 0);
     if (capacity < 0 || length < 0 || (kind === bufferKind() && length > capacity)
-        || capacity > (returnedCell(task, 0) - bufferData(source)) / 2) { throw -2102; }
+        || capacity > (end - bufferData(source)) / 2) { throw -2102; }
+    let payload = bufferData(source);
+    if (kind === bufferKind()) {
+        const backing = returnedCell(task, source);
+        if (backing < 0) { payload = 0 - backing; }
+        if (payload < firstValueCell() || payload > end || length > (end - payload) / 2) { throw -2102; }
+    }
     const token = allocateResource(kind, capacity);
     const local = liveResource(token, kind);
     if (descriptorKind(kind)) { storeCell(local + 2, returnedCell(task, source + 2)); }
@@ -380,7 +409,7 @@ function copyTaskResource(task, kind) {
     let index = 0;
     while (kind === bufferKind() && index < length) {
         const offset = 2 * index + 1;
-        storeCell(bufferData(local) + offset, returnedCell(task, bufferData(source) + offset));
+        storeCell(bufferData(local) + offset, returnedCell(task, payload + offset));
         index = index + 1;
     }
     return token;
@@ -561,7 +590,7 @@ export function receiveSocketBytes(fd, token, count, datagram) {
     if (actual < 0) { throw actual; }
     let copied = actual;
     if (copied > block) { copied = block; }
-    const status = valueIo(81, 0, bufferData(slot) + length * 2, copied);
+    const status = valueIo(81, 0, writableBufferPayload(slot) + length * 2, copied);
     if (status < 0) { throw status; }
     storeCell(slot + 4, length + copied);
     return actual;
@@ -597,7 +626,7 @@ function readBufferOperation(fd, token, count, operation) {
     const length = readCell(slot + 4);
     if (count < 0 || count > readCell(slot + 3) - length) { boundsError(); }
     if (count === 0) { return 0; }
-    const actual = valueIo(operation, fd, bufferData(slot) + length * 2, count);
+    const actual = valueIo(operation, fd, writableBufferPayload(slot) + length * 2, count);
     if (actual < 0) { throw actual; }
     storeCell(slot + 4, length + actual);
     return actual;
@@ -640,7 +669,7 @@ function copyBufferBytes(payload, count) {
 
 function snapshotBuffer(token) {
     const slot = liveBuffer(token);
-    return copyBufferBytes(bufferData(slot), readCell(slot + 4));
+    return copyBufferBytes(bufferPayload(slot), readCell(slot + 4));
 }
 
 export function byteLength(value: Bytes) { return readCell(valueHandle(value)); }
@@ -778,7 +807,7 @@ export function readIntoAt(use file: File, use buffer: Buffer<Byte>, offset: u64
     const start = i64(offset);
     const limit = i64(offset + u64(count));
     if (count === 0) { return 0; }
-    const payload = bufferData(slot) + length * 2;
+    const payload = writableBufferPayload(slot) + length * 2;
     // The host reads the request size from the first unused flag cell.
     // A successful read replaces it while expanding the returned bytes.
     storeCell(payload, limit - start);
@@ -910,7 +939,7 @@ function callBytePayload(adapter: Bytes, input: i64, count: i64, use output: Buf
     }
     recordInitialize(frame, 0, input, false);
     recordInitialize(frame, 1, count, false);
-    recordInitialize(frame, 2, bufferData(slot) + used * 2, false);
+    recordInitialize(frame, 2, writableBufferPayload(slot) + used * 2, false);
     recordInitialize(frame, 3, capacity, false);
     const produced = valueIo(83, valueHandle(adapter), frame);
     if (produced < 0) { throw produced; }
@@ -930,11 +959,19 @@ export function bufferRemaining(use buffer: Buffer<Byte>) -> i64 {
     return readCell(slot + 3) - readCell(slot + 4);
 }
 
-export function bufferSlice(token, start, count) {
+function checkedBufferSliceSlot(token, start, count) {
     const slot = liveBuffer(token);
     const length = readCell(slot + 4);
     if (start < 0 || start > length || count < 0 || count > length - start) { boundsError(); }
-    return bufferData(slot) + start * 2;
+    return slot;
+}
+
+export function bufferSlice(token, start, count) {
+    return bufferPayload(checkedBufferSliceSlot(token, start, count)) + start * 2;
+}
+
+function writableBufferSlice(token, start, count) {
+    return writableBufferPayload(checkedBufferSliceSlot(token, start, count)) + start * 2;
 }
 
 // Private SDK access for immutable owners. The typed owner must live for the
@@ -960,7 +997,7 @@ export function bufferByteValueCell(token: i64, index: i64) -> i64 {
     if (cell >= 0) { return cell; }
     const slot = liveBuffer(token);
     if (index < 0 || index >= readCell(slot + 4)) { boundsError(); }
-    return bufferData(slot) + index * 2 + 1;
+    return bufferPayload(slot) + index * 2 + 1;
 }
 
 export function bufferReadByte(token: i64, index: i64) -> i64 {
@@ -994,7 +1031,7 @@ export function bufferReadI64(token: i64, offset: i64) -> i64 {
 }
 
 export function setBufferI64(use buffer: Buffer<Byte>, offset: i64, value: i64) {
-    const payload = bufferSlice(resourceHandle(use buffer), offset, 8);
+    const payload = writableBufferSlice(resourceHandle(use buffer), offset, 8);
     storeI64(payload, value);
 }
 
@@ -1013,7 +1050,7 @@ export function appendBufferI64(use buffer: Buffer<Byte>, value: i64) {
     const slot = liveBuffer(resourceHandle(use buffer));
     const length = readCell(slot + 4);
     if (readCell(slot + 3) - length < 8) { boundsError(); }
-    storeI64(bufferData(slot) + length * 2, value);
+    storeI64(writableBufferPayload(slot) + length * 2, value);
     storeCell(slot + 4, length + 8);
 }
 
@@ -1028,7 +1065,7 @@ export function appendByte(use buffer: Buffer<Byte>, byte: i64) {
     const slot = liveBuffer(token);
     const length = readCell(slot + 4);
     if (length === readCell(slot + 3)) { boundsError(); }
-    const pair = bufferData(slot) + length * 2;
+    const pair = writableBufferPayload(slot) + length * 2;
     storeCell(pair, 0);
     storeCell(pair + 1, byte);
     storeCell(slot + 4, length + 1);
@@ -1041,18 +1078,22 @@ export function growBuffer(take buffer: Buffer<Byte>, capacity: i64) -> Buffer<B
     const enlarged = Buffer.bytes(capacity);
     const slot = liveBuffer(resourceHandle(use enlarged));
     const length = readCell(old + 4);
-    copyBytePairs(bufferData(old), bufferData(slot), length);
+    const backing = readCell(old);
+    if (backing < 0) { storeCell(slot, backing); }
+    else { copyBytePairs(bufferData(old), bufferData(slot), length); }
     storeCell(slot + 4, length);
     return give enlarged;
 }
 
 export function setBufferByte(use buffer: Buffer<Byte>, index: i64, byte: i64) {
     if (byte < 0 || byte > 255) { throw -22; }
-    storeCell(bufferSlice(resourceHandle(use buffer), index, 1) + 1, byte);
+    storeCell(writableBufferSlice(resourceHandle(use buffer), index, 1) + 1, byte);
 }
 
 export function clearBuffer(use buffer: Buffer<Byte>) {
-    storeCell(liveBuffer(resourceHandle(use buffer)) + 4, 0);
+    const slot = liveBuffer(resourceHandle(use buffer));
+    storeCell(slot, 0);
+    storeCell(slot + 4, 0);
 }
 
 export function truncateBuffer(use buffer: Buffer<Byte>, length: i64) {
@@ -1068,19 +1109,29 @@ export function appendBytesRange(use buffer: Buffer<Byte>, value: Bytes, start: 
     const slot = liveBuffer(resourceHandle(use buffer));
     const length = readCell(slot + 4);
     if (count > readCell(slot + 3) - length) { boundsError(); }
-    copyBytePairs(bytes + 1 + start * 2, bufferData(slot) + length * 2, count);
+    if (count === 0) { return; }
+    const payload = bytes + 1 + start * 2;
+    // Older hosts have native readers that only recognize local payloads.
+    if (length === 0 && count >= 64 && valueIo(107, -1, 267, 0) === 0) {
+        checkedBytesHandle(value);
+        storeCell(slot, 0 - payload);
+    }
+    else { copyBytePairs(payload, writableBufferPayload(slot) + length * 2, count); }
     storeCell(slot + 4, length + count);
 }
 
 export function appendBytes(use buffer: Buffer<Byte>, value: Bytes) {
-    appendBytesRange(use buffer, value, 0, byteLength(value));
+    const count = byteLength(value);
+    if (count >= 64 && valueIo(107, 0 - resourceHandle(use buffer), 268, valueHandle(value)) === 0) { return; }
+    appendBytesRange(use buffer, value, 0, count);
 }
 
 export function appendBufferHistory(use buffer: Buffer<Byte>, distance: i64, count: i64) {
     const slot = liveBuffer(resourceHandle(use buffer));
     const length = readCell(slot + 4);
     if (distance < 1 || distance > length || count < 0 || count > readCell(slot + 3) - length) { boundsError(); }
-    const start = bufferData(slot) + length * 2;
+    if (count === 0) { return; }
+    const start = writableBufferPayload(slot) + length * 2;
     copyBytePairs(start - distance * 2, start, count);
     storeCell(slot + 4, length + count);
 }

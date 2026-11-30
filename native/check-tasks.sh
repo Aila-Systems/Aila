@@ -22,10 +22,16 @@ export function expand(take buffer: Buffer<Byte>, suffix: Bytes) -> Buffer<Byte>
     appendBytes(use buffer, suffix);
     return give buffer;
 }
+
+export function fill(value: Bytes) -> Buffer<Byte> {
+    const buffer = Buffer.bytes(64);
+    appendBytes(use buffer, value);
+    return give buffer;
+}
 AILANG
 cat > "$work/safe/src/main.ail" <<'AILANG'
 import { appendBytes, close, freeze, openRead, readInto } from "std/bytes";
-import { expand } from "./worker.ail";
+import { expand, fill } from "./worker.ail";
 
 record Count { value: i64 }
 record Request { count: Count, name: Bytes }
@@ -65,6 +71,15 @@ match spawn relay(give initial) {
         if (freeze(give output) !== Bytes("worker restored")) { fail(); }
     }
     NotStarted(code, restored) { throw code; }
+}
+
+const backing = Bytes("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+match spawn fill(backing) {
+    Started(task) {
+        const output = join(give task);
+        if (freeze(give output) !== backing) { fail(); }
+    }
+    NotStarted(code) { throw code; }
 }
 
 const file = openRead(Bytes("file"));
