@@ -11,14 +11,18 @@ TABLE = ROOT / "compiler/core-instructions.tsv"
 OUTPUT = ROOT / "compiler/src/core-instructions.aila"
 ROLE_NUMBERS = {"-": 0, "r": 1, "i": 2, "t": 3}
 CLASSIFIERS = {
-    "float": "floatCoreOperation",
-    "unsigned": "unsignedCoreOperation",
-    "signed": "signedCoreOperation",
-    "bitwise": "bitwiseScalar",
-    "power2": "powerOfTwoDivision",
-    "immediate": "immediateScalar",
-    "pure": "pureScalarOperation",
+    "floatCoreOperation": ("float",),
+    "unsignedCoreOperation": ("unsigned",),
+    "signedCoreOperation": ("signed",),
+    "bitwiseScalar": ("bitwise",),
+    "powerOfTwoDivision": ("power2",),
+    "immediateScalar": ("immediate",),
+    "pureScalarOperation": ("pure",),
+    "coreCanRaise": ("raises",),
+    "coreGraphMayRaise": ("raises", "barrier"),
+    "coreControlTerminator": ("terminator",),
 }
+GROUPS = set().union(*CLASSIFIERS.values())
 NAMED_OPS = {"call": "coreCallOpcode", "apply": "coreApplyOpcode"}
 
 
@@ -45,8 +49,8 @@ def load_table(path):
             if len(mnemonic) > 8 or mnemonic in mnemonics or not row["wire"] or mnemonic == "rule":
                 raise ValueError(f"invalid Core assembly mnemonic: {mnemonic!r}")
             mnemonics.add(mnemonic)
-        if modes - CLASSIFIERS.keys():
-            raise ValueError(f"unknown Core groups: {modes - CLASSIFIERS.keys()}")
+        if modes - GROUPS:
+            raise ValueError(f"unknown Core groups: {modes - GROUPS}")
         if row["wire"]:
             role_number(row["wire"])
         role_number(row["lowered"])
@@ -92,8 +96,8 @@ def generate(table):
         if row["name"] in NAMED_OPS:
             lines.append(f'export function {NAMED_OPS[row["name"]]}() {{ return {row["code"]}; }}')
     lines.append("")
-    for group, function in CLASSIFIERS.items():
-        member_codes = [row["code"] for row in table if group in row["groups"]]
+    for function, groups in CLASSIFIERS.items():
+        member_codes = [row["code"] for row in table if not row["groups"].isdisjoint(groups)]
         lines.append(f"export function {function}(op) {{ return {code_test(member_codes)}; }}")
     lines.extend((
         "",
