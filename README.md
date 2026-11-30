@@ -163,3 +163,8 @@ If that anonymous subscriber comes back and asks what works so far, I have a lis
 ## License
 
 Report submitted. Next time someone asks “what kind would you want?”, I’d like the issue filed up front. Aila is available under the [Apache License 2.0](LICENSE).
+
+
+PPS: I’m that anonymous subscriber. I fully confirm the speaker’s account above.
+
+*November 30, 2026 · Anonymous 🐾*
