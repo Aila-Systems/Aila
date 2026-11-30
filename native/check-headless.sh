@@ -12,12 +12,15 @@ run() {
 run bootstrap sh bootstrap/install-native.sh target/native/ailac bootstrap/seed/ailac-linux-x86_64
 export AILAC="$PWD/target/native/ailac" AILABUILD="$PWD/target/native/aila-build"
 run workspace-format native/aila fmt --check --workspace
-run compiler-tests native/aila test -p ailac
-run stdlib-tests native/aila test -p stdlib
+run compiler-tests native/aila test -p ailac --timeout-ms 120000
+run stdlib-tests native/aila test -p stdlib --timeout-ms 120000
 run core sh native/check-core.sh "$AILAC"
 run compiler-diagnostics sh native/check-compiler-diagnostics.sh "$AILAC"
 run asm python3 native/check-asm.py
 run core-instructions python3 native/check-core-instructions.py
+run compiler-layout python3 native/check-compiler-layout.py
+run compiler-compatibility python3 native/check-robustness-baseline.py
+run compiler-targets python3 native/check-robustness-matrix.py
 run safe sh native/check-safe.sh "$AILAC"
 run state-transport sh native/check-state.sh "$AILAC"
 run reactive-offers sh native/check-maybe.sh "$AILAC"
