@@ -122,7 +122,7 @@ export function bufferRelayInput(entry, call) {
     return 0;
 }
 
-function saveInlineMap(written: u64, saved: u64, incoming: u64, preferRegisters, inLoop, fixed: u64, divides) {
+function saveInlineMap(written: u64, saved: u64, incoming: u64, preferRegisters, inLoop, fixed: u64, clobbersRdx) {
     // Keep all original inputs available while copying them into fresh slots.
     const reserved = u64Or(u64Or(written, saved), u64Or(incoming, fixed));
     const conflicts = u64And(written, saved);
@@ -135,8 +135,8 @@ function saveInlineMap(written: u64, saved: u64, incoming: u64, preferRegisters,
     while (slot < 64) {
         let mapped = slot;
         const register = scratchRegister(allocated, inLoop);
-        // x86-64 division overwrites RDX along with the result in RAX.
-        if (preferRegisters && register && (!divides || register !== 2) && touches(used, slot)) {
+        // Native division and arena stores use RDX as scratch.
+        if (preferRegisters && register && (!clobbersRdx || register !== 2) && touches(used, slot)) {
             mapped = 0 - register;
             allocated = allocated + 1;
         } else if (touches(conflicts, slot)) {
@@ -151,15 +151,15 @@ function saveInlineMap(written: u64, saved: u64, incoming: u64, preferRegisters,
     return true;
 }
 
-// Clone a local graph of scalar instructions and private reads. A negative
-// end denotes a straight-line body that needs no arena registers.
-function planInlineWithRegisters(entry, saved: u64, loopMode, owned, arenaLeaf) {
+// Clone a local graph of scalar instructions and private arena access. A
+// negative end denotes a straight-line body with no arena access.
+function planInlineWithRegisters(entry, saved: u64, loopMode, owned, arenaMode) {
     if (saved === 0u64) { return 0; }
-    const limit = entry + 96 + 32 * arenaLeaf;
+    const limit = entry + 96 + 32 * arenaMode;
     let written = 0u64;
-    let readsArena = false;
+    let usesArena = false;
     let straightLine = true;
-    let divides = false;
+    let clobbersRdx = false;
     let instructions = 0;
     let block = entry;
     let needed = entry;
@@ -170,7 +170,7 @@ function planInlineWithRegisters(entry, saved: u64, loopMode, owned, arenaLeaf) 
         if (end <= block || end > limit) { return 0; }
         if (coreBlockReachable(block)) {
             const branch = coreBlockBranch(block);
-            if (branch >= 0 && branch <= block && (!arenaLeaf || branch < entry)) { return 0; }
+            if (branch >= 0 && branch <= block && (!arenaMode || branch < entry)) { return 0; }
             if (branch >= 0) { straightLine = false; }
             const next = coreBlockFallthrough(block);
             if (next < 0) {
@@ -188,17 +188,18 @@ function planInlineWithRegisters(entry, saved: u64, loopMode, owned, arenaLeaf) 
                 const division = op === 7 || op === 8;
                 if ((op >= 2 && op <= 6) || op === 9 || op === 10 || op === 66 || op === 78 || op === 103
                     || powerOfTwoDivision(op) || immediateScalar(op)
-                    || (arenaLeaf && (bitwiseScalar(op) || division || op === 76 || op === 77))) {
-                    divides = divides || division;
+                    || (arenaMode && (bitwiseScalar(op) || division || op === 76 || op === 77))) {
+                    clobbersRdx = clobbersRdx || division;
                     written = u64Or(written, slotBit(a));
                 } else if (owned && ((op === 36 && coreCell(at + 3) > 0) || (op === 37 && a > 0)
                     || op === 38 || op === 39 || op === 114 || division || (op === 19 && !coreCell(at + 3)))) {
                     written = u64Or(written, coreInstructionWrites(index));
-                } else if (op === 33 && coreCell(at + 3) === 57) {
+                } else if (op === 33 && (coreCell(at + 3) === 57 || (arenaMode === 2 && coreCell(at + 3) === 58))) {
                     if (owned) { return 0; }
-                    readsArena = true;
+                    usesArena = true;
+                    if (coreCell(at + 3) === 58) { clobbersRdx = true; }
                     written = u64Or(written, slotBit(a));
-                } else if (!arenaLeaf && op === 19 && !coreCell(at + 2) && !coreCell(at + 3) && coreLeafResult(a)) {
+                } else if (!arenaMode && op === 19 && !coreCell(at + 2) && !coreCell(at + 3) && coreLeafResult(a)) {
                     written = u64Or(written, 1u64);
                 } else if (op !== 11 && op !== 12 && op !== 14 && op !== 27 && op !== 35) { return 0; }
                 index = index + 1;
@@ -216,17 +217,19 @@ function planInlineWithRegisters(entry, saved: u64, loopMode, owned, arenaLeaf) 
         }
         return block;
     }
-    if (!readsArena && (!straightLine || instructions > 8
+    if (!usesArena && (!straightLine || instructions > 8
         || coreCell(coreRecord(block - 1)) !== 14)) { return 0; }
-    if (!saveInlineMap(written, saved, incoming, !readsArena || block - entry >= 16, loopMode, 0u64, divides)) { return 0; }
-    if (!readsArena) { return 0 - block; }
+    if (!saveInlineMap(written, saved, incoming, !usesArena || block - entry >= 16, loopMode, 0u64, clobbersRdx)) { return 0; }
+    if (!usesArena) { return 0 - block; }
     return block;
 }
 
 export function planInlineCall(entry, saved: u64) { return planInlineWithRegisters(entry, saved, false, false, false); }
-// The private lookup has a backedge and division, with no nested calls
-// or arena mutations. Keep the ordinary planner for other call sites.
-export function planArenaLeafCall(entry, saved: u64) { return planInlineWithRegisters(entry, saved, false, false, true); }
+// The private lookup and writer may have local branches and no nested calls.
+// Only the writer can use the checked arena store.
+export function planArenaLeafCall(entry, saved: u64, writes) {
+    return planInlineWithRegisters(entry, saved, false, false, 1 + writes);
+}
 export function planLoopInlineCall(entry, saved: u64, arena) {
     // The wider scratch set is available only when the whole loop leaves
     // R10 and R11 free of arena bounds.
