@@ -18,6 +18,30 @@ cp -p -- LICENSE "$suite/LICENSE"
 cp -a -- "$stdlib" "$suite/stdlib"
 target=x86_64-pc-windows-msvc
 
+mingw=${MINGW_CC:-x86_64-w64-mingw32-gcc}
+sysroot=${AILA_MINGW_SYSROOT:-/usr/x86_64-w64-mingw32/sys-root/mingw}
+libffi_version=
+if [ -r "$sysroot/lib/pkgconfig/libffi.pc" ]; then
+    libffi_version=$(sed -n 's/^Version: *//p' "$sysroot/lib/pkgconfig/libffi.pc")
+fi
+libffi_license=${AILA_MINGW_LIBFFI_LICENSE:-}
+if [ -z "$libffi_license" ]; then
+    packaged_license=$sysroot/../../../share/licenses/mingw64-libffi/LICENSE
+    if [ -s "$packaged_license" ]; then
+        libffi_license=$packaged_license
+    elif [ "$libffi_version" = 3.5.2 ]; then
+        libffi_license=bootstrap/licenses/libffi-3.5.2.txt
+    fi
+fi
+if [ ! -f "$libffi_license" ] || [ ! -r "$libffi_license" ] || [ ! -s "$libffi_license" ]; then
+    printf '%s\n' 'Set AILA_MINGW_LIBFFI_LICENSE to the LICENSE file for the libffi being packaged.' >&2
+    exit 2
+fi
+mkdir "$suite/licenses"
+cp -- "$libffi_license" "$suite/licenses/libffi.txt"
+cp -- "${AILA_MINGW_RUNTIME_NOTICE:-bootstrap/licenses/mingw-w64-runtime-13.0.0.txt}" "$suite/licenses/mingw-w64-runtime.txt"
+cp -- bootstrap/licenses/GPL-3.0.txt bootstrap/licenses/GCC-Runtime-Exception-3.1.txt "$suite/licenses/"
+
 compile() {
     manifest=$1
     tool=$2
@@ -30,8 +54,6 @@ compile tools/build/aila.toml aila-build --ffi
 compile tools/format/aila.toml aila-fmt
 sh "$stdlib/native/build-ffi.sh" --windows "$stdlib/native/ffi.c" "$suite/libaila-ffi.dll"
 
-mingw=${MINGW_CC:-x86_64-w64-mingw32-gcc}
-sysroot=${AILA_MINGW_SYSROOT:-/usr/x86_64-w64-mingw32/sys-root/mingw}
 "$mingw" -std=c11 -O2 -Wall -Wextra -Werror -static -Wl,--no-insert-timestamp \
     "$stdlib/native/ffi-launch-win64.c" "$stdlib/native/process-win64.c" -o "$suite/aila-ffi-launch.exe"
 bridge_version=$("$mingw" --version | sed -n '1p')
@@ -48,9 +70,8 @@ sdk_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$suite/stdlib/aila.toml")
     printf 'bridge-compiler\t%s\n' "$bridge_version"
     printf 'bridge-linker\t%s\n' "$linker_version"
     printf 'libffi-static-sha256\t%s\n' "${libffi%% *}"
-    if [ -r "$sysroot/lib/pkgconfig/libffi.pc" ]; then
-        ffi_version=$(sed -n 's/^Version: *//p' "$sysroot/lib/pkgconfig/libffi.pc")
-        printf 'libffi-version\t%s\n' "$ffi_version"
+    if [ -n "$libffi_version" ]; then
+        printf 'libffi-version\t%s\n' "$libffi_version"
     fi
 } > "$suite/build-info.tsv"
 (cd "$suite" && sha256sum aila.exe ailac.exe aila-build.exe aila-fmt.exe aila-ffi-launch.exe libaila-ffi.dll > SHA256SUMS)
