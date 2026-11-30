@@ -52,7 +52,7 @@ grep -Fxq 'call stack overflow' "$work/error"
 awk 'BEGIN {
     for (i = 0; i < 520; i++) printf "id Number%d;\n", i;
     print "write(late(Number519(65)) as i64);";
-    for (i = 0; i < 5440; i++) printf "function f%d() { return 0; }\n", i;
+    for (i = 0; i < 5440; i++) printf "function capacityFunction%d() { return 0; }\n", i;
     for (i = 0; i < 260; i++)
         printf "function t%d(x: Number%d) -> Number%d { return x; }\n", i, i, i;
     print "function late(x: Number519) -> Number519 { return x; }";
