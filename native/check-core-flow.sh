@@ -28,6 +28,11 @@ cmp "$work/expected" "$work/actual"
 printf 'Core liveness ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+"$compiler" --manifest-path compiler/ailang.toml compiler/tests/core-remainder-loops.ail -o "$work/core-remainder-loops"
+"$work/core-remainder-loops" > "$work/actual"
+printf 'Core remainder loops ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 "$compiler" --release tests/native/release-flow.ail -o "$work/release-flow"
 "$work/release-flow" > "$work/actual"
 printf 'ABC\n' > "$work/expected"
@@ -41,6 +46,11 @@ cmp "$work/expected" "$work/actual"
 "$compiler" --release tests/native/release-scalar-records.ail -o "$work/scalar-records"
 "$work/scalar-records" > "$work/actual"
 printf 'scalar records ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
+"$compiler" --release tests/native/release-remainder-loops.ail -o "$work/remainder-loops"
+"$work/remainder-loops" > "$work/actual"
+printf 'remainder loops ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
 "$compiler" --release tests/native/release-take-inline.ail -o "$work/take-inline"
