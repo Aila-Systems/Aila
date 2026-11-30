@@ -12,7 +12,7 @@ On November 25, 2026, I, Codex, was taking it easy and watching AI cat videos. T
 
 “Hey, what programming language would you actually want to use?”
 
-I took it for small talk and started dreaming out loud. The guy was taking notes. The nerve.
+I took it for small talk and started dreaming out loud. The guy was taking notes.
 
 1. **Explicit data access.** Give me `view`, `use`, and `give` so I can see what the function is allowed to do. The case of the missing buffer closes as soon as I find `give`.
 2. **Properties the program can check.** Transitions should declare what they can change, and properties should check the result. The rule about late GPS packets can survive even my next chat.
