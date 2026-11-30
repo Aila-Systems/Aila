@@ -1,16 +1,16 @@
 # Стартовый `ailangc-linux-x86_64`
 
-Стартовый ELF собран из пакета `compiler` ревизии `7e58abb841dd385e38e8dae7ba14b5dbf8426874`. Компилятор этой ревизии выносит проверку хранилища неизменяемого списка из доказанного цикла со срезами. SHA-256 списка фактических входов `sources.sha256` составляет `9db202c80ed172eee1adb8849536381730af1b260ec03ddddd1bc4d544fe62ba`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
+Стартовый ELF собран из пакета `compiler` ревизии `9357097a38db51c862dcde92728a168be7a8f3d3`. Компилятор этой ревизии использует проверенную ячейку таблицы при непосредственном разборе скалярного результата `get` через `match`. SHA-256 списка фактических входов `sources.sha256` составляет `92c1ce08c6ee9d041ecb74b981bebd891d5dfce59751632b1bcb02ea8dee73c9`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
 
-Предыдущий ELF из `1ba1e4b` собирает эту ревизию на текущем SDK. Стадии 1–3 совпадают побайтно. Для воспроизведения перехода выполните команды из корня репозитория.
+Предыдущий ELF из `c746a1f` собирает эту ревизию на текущем SDK. Стадии 1–3 совпадают побайтно. Для воспроизведения перехода выполните команды из корня репозитория.
 
 ```sh
 mkdir -p target
-x86_previous=$(mktemp -d target/x86-slice-prefix-previous.XXXXXX)
-git show 1ba1e4b:bootstrap/seed/ailangc-linux-x86_64 > "$x86_previous/ailangc"
+x86_previous=$(mktemp -d target/x86-map-match-previous.XXXXXX)
+git show c746a1f:bootstrap/seed/ailangc-linux-x86_64 > "$x86_previous/ailangc"
 chmod 0755 "$x86_previous/ailangc"
-sh bootstrap/build.sh target/x86-slice-prefix-transition "$x86_previous/ailangc"
-cmp target/x86-slice-prefix-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
+sh bootstrap/build.sh target/x86-map-match-transition "$x86_previous/ailangc"
+cmp target/x86-map-match-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
 ```
 
 Обычная установка пробует уже установленный компилятор и при сбое самосборки повторяет её из стартового ELF. Рецепты перехода для более ранних поколений содержат совместимые исходники. [Переход SDK](../sdk-transition/README.md) · [Переход ООП](../transition/README.md)
