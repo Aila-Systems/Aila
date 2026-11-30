@@ -24,12 +24,16 @@ fn check_growth(input: &[u8]) {
     assert_eq!(grown.as_slice(), input);
 }
 
-fn grow(work: i64, seed: i64, input: &[u8]) -> i64 {
+fn grow<const WRITTEN: bool>(work: i64, seed: i64, input: &[u8]) -> i64 {
     let mut digest = seed;
     let mut index = 0;
     let size = input.len();
+    let replacement = input[0].wrapping_add(1);
     for _ in 0..work {
-        let source = black_box(input.to_vec());
+        let mut source = black_box(input.to_vec());
+        if WRITTEN {
+            source[0] = replacement;
+        }
         let grown = black_box(grow_buffer(source, size * 2));
         digest += grown.len() as i64 + grown[index] as i64;
         index += 1;
@@ -57,15 +61,22 @@ fn main() {
             let digest = reuse(work, capacity, seed);
             (warmup, start.elapsed(), digest)
         }
-        "buffer-grow" => {
+        "buffer-grow" | "buffer-grow-written" => {
             let input: Vec<u8> = (0..capacity)
                 .map(|index| (seed + index as i64 * 17) as u8)
                 .collect();
             check_growth(&input);
-            let warmup = grow(work / 20 + 1, seed, &input);
-            let start = Instant::now();
-            let digest = grow(work, seed, &input);
-            let elapsed = start.elapsed();
+            let (warmup, elapsed, digest) = if args[1] == "buffer-grow-written" {
+                let warmup = grow::<true>(work / 20 + 1, seed, &input);
+                let start = Instant::now();
+                let digest = grow::<true>(work, seed, &input);
+                (warmup, start.elapsed(), digest)
+            } else {
+                let warmup = grow::<false>(work / 20 + 1, seed, &input);
+                let start = Instant::now();
+                let digest = grow::<false>(work, seed, &input);
+                (warmup, start.elapsed(), digest)
+            };
             check_growth(&input);
             (warmup, elapsed, digest)
         }

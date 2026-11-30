@@ -66,6 +66,7 @@ for scale, size in (("short", 1), ("large", 4096)):
     CASES[f"buffer-reuse-{scale}"] = Case("buffer-reuse", size, 50_000, group="buffers")
 for scale, size in (("short", 64), ("large", 4096)):
     CASES[f"buffer-grow-{scale}"] = Case("buffer-grow", size, 10_000, group="buffers")
+    CASES[f"buffer-grow-written-{scale}"] = Case("buffer-grow-written", size, 10_000, group="buffers")
 
 OWNED_RESULT_REFERENCES = {
     "call-owned-result-ok": "call-owned-ok",
@@ -267,8 +268,10 @@ def expected_pair(case, iterations, seed):
         return utf8_oracle(case, iterations, seed)
     if case.group == "methods":
         return methods_oracle(case.kernel, iterations, seed)
-    if case.kernel == "buffer-grow":
+    if case.kernel in ("buffer-grow", "buffer-grow-written"):
         pattern = [case.size + ((seed + index * 17) & 255) for index in range(case.size)]
+        if case.kernel == "buffer-grow-written":
+            pattern[0] = case.size + ((seed + 1) & 255)
 
         def grow_digest(work):
             cycles, remainder = divmod(work, case.size)
