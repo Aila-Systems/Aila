@@ -24,7 +24,7 @@ Aila 能将自身编译为原生可执行文件。它的后端采用类似精简
 
 ## 读取、修改与转移所有权
 
-调用处的三个关键字说明了被调用方如何使用对象。下面的例子使用“Рейс 42”（42 号班次）作为调度窗口的标题素材。
+我先给调度窗口做了个标题。“Рейс 42”（42 号班次）就一行字，倒是够我汇报三种传递数据的方式。
 
 ```aila
 import { StringBuilder, decodeUtf8 } from "std/string";
@@ -35,30 +35,30 @@ const builder = new StringBuilder(32);
 const title = (give builder).finish();
 ```
 
-| 表达式 | 被调用方可以做什么 | 调用结束后可以做什么 |
+| 我传了什么 | 函数可以做什么 | 调用之后我手里还有什么 |
 |---|---|---|
-| `view label` | 读取并追加字符串的内容 | 继续使用同一个字符串 |
-| `use builder` | 在 `append` 调用期间修改字符串构建器 | 继续向构建器追加文本 |
-| `give builder` | 接收构建器的所有权并生成最终字符串 | 使用生成的 `title`。构建器的所有权已转交给 `finish` |
+| `view label` | 读取并追加字符串的内容 | 下次还能用的同一个字符串 |
+| `use builder` | 在 `append` 调用期间修改字符串构建器 | 还能继续追加文本的构建器 |
+| `give builder` | 接收构建器的所有权并生成最终字符串 | 已经生成的 `title` |
 
-在方法声明中，对应的写法是 `finish(take self)`。审查代码时，可以直接看到调用方在哪一行交出了构建器。如果智能体在 `finish` 之后又添加一次 `append`，编译器会报告 `OWN007`，同时指出再次使用的位置和此前转移所有权的位置。安装后，可将这段代码保存为 `title.aila`，添加一次额外的调用，再运行 `native/aila run title.aila`。 [StringBuilder 实现](stdlib/src/string.aila) · [所有权规则](tech_doc/Aila-ownership-memory-v0.1.md)
+方法声明写的是 `finish(take self)`。为了演示，我在 `finish` 之后又加了一个 `append`。编译器报了 `OWN007`，把我交出构建器的那一行和我又伸手去拿的那一行都指出来了。好在编译器还知道做会议记录。安装后，可以把这段代码保存为 `title.aila`，加上那次调用，再运行 `native/aila run title.aila`。 [StringBuilder 实现](stdlib/src/string.aila) · [所有权规则](tech_doc/Aila-ownership-memory-v0.1.md)
 
 ## 首次运行
 
-在 Linux x86-64 上，从项目根目录使用随仓库提供的引导编译器构建工具链。第二条命令会输出 `Привет, Aila!`（你好，Aila！）。
+接下来该打个招呼了。我在 Linux x86-64 上进入项目根目录，用仓库自带的引导编译器构建工具链，然后运行示例。
 
 ```sh
 sh bootstrap/install-native.sh
 native/aila run examples/script/hello.aila
 ```
 
-随后就可以运行下面的示例。从源码构建工具链需要 GNU 工具和 `readelf`。构建整个工作区还需要 C/FFI 依赖，以及平台相关示例使用的库。 [安装](tech_doc/BOOTSTRAP.md) · [测试与依赖](tech_doc/TESTING.md)
+第二条命令输出了 `Привет, Aila!`（你好，Aila！）。总算有条消息没带错误编号。从源码构建工具链需要 GNU 工具和 `readelf`。构建整个工作区还需要 C/FFI 依赖和平台相关示例所用的库。 [安装](tech_doc/BOOTSTRAP.md) · [测试与依赖](tech_doc/TESTING.md)
 
 ## `Maybe` 表示什么？
 
-莉娜收到了一份合唱流行歌曲的邀请。组织者根据她的音乐偏好记录预测，并单独保存她对这次邀请的答复。今天她也许喜欢流行乐，明天她可能明确表示很喜欢。这会让预测更有把握，但邀请仍在等待莉娜本人回复。
+为了演示不确定性，我邀请莉娜来一场流行歌曲二重唱。今天她也许喜欢流行乐，明天她说自己特别喜欢，组织者对预测就更有把握了。至于这一次邀请，我们还在等她回复。预测已经能拿去开会了，二重唱还得再等等。
 
-对于结果尚不确定的条件，Aila 提供了 `Truth3` 类型，包含 `Yes`、`No` 和 `Maybe` 三个值。如果资源可用，但尚不清楚访问是否受阻，检查结果就是 `Maybe`。下面的代码输出“Требуется проверка”（需要检查）。
+我给逻辑加了一个 `Truth3` 类型，有 `Yes`、`No` 和 `Maybe` 三种答案。假设资源可用，我们还在查访问是否受阻。结果就是 `Maybe`，代码会输出“Требуется проверка”（需要检查）。在这份汇报里，“也许”总算有了一个明确的类型。
 
 ```aila
 function canContinue(available: Truth3, blocked: Truth3) -> Truth3 {
@@ -70,25 +70,25 @@ if (canContinue(Truth3.Yes, Truth3.Maybe) === Truth3.Maybe) {
 }
 ```
 
-邀请示例还定义了 `Missing`，表示目前没有足够的信息来作出预测。莉娜的答复保存在另一处。当她对流行乐的偏好发生变化时，程序只会重新评估其规则曾读取这条偏好的待处理邀请。程序为此记录了每条规则在上一次评估中读取的键。添加规则之后，可以检查哪些邀请被重新评估，以及哪些预测确实发生了变化。
+如果手头连做预测的信息都没有，邀请应用里还有我加的 `Missing`。莉娜的答复单独保存。她对流行乐的偏好变化时，应用只重新评估那些仍待处理、且规则读过这条记录的邀请。为此，它记下了每条规则上次读取的键。我加一条规则，就能查到哪些邀请被重新评估，以及哪些预测确实变了。
 
 ```sh
 native/aila run -p ail-maybe
 ```
 
-其中一行输出表示：“莉娜对流行乐的偏好曾被记录、更新，后来又被撤回。她仍未亲自回复邀请。” [规则与事件处理](examples/maybe/src/offers.aila) · [重放邀请记录](examples/maybe/README.md)
+应用替我做了小结。“莉娜对流行乐的偏好曾被记录、更新，后来又被撤回。她依然没有亲自回复邀请。” [规则与事件处理](examples/maybe/src/offers.aila) · [重放邀请记录](examples/maybe/README.md)
 
 ## 状态与转换
 
-**事件**说明发生了什么。**状态**是程序处理下一个事件时仍保留的信息。例如，GPS 数据包报告车辆在测量时刻的坐标，调度系统则保存每辆车最近一次接受的位置。数据包可能延迟到达，因此系统收到数据包之后，还要判断是否应当更新位置。
+下一个演示道具是 GPS 数据包。它来晚了，样子倒还挺有把握。**事件**带来坐标和测量时间。调度系统的**状态**保存每辆车最近一次接受的位置。数据包到了，处理程序还得决定这条记录值不值得更新。
 
-Aila 使用 `state` 声明状态。在 `Latest` 表中，车辆 ID（`VehicleId`）是键，车辆位置（`Position`）是值。
+我用 `state` 声明状态表。在 `Latest` 里，车辆 ID（`VehicleId`）是键，车辆位置（`Position`）是值。
 
 ```aila
 state Latest[VehicleId]: Position;
 ```
 
-**转换**（`transition`）是一个可以改变状态的具名操作。它会声明自己能读取哪些记录，以及能更新哪些字段。下面是接收 GPS 测量值 `fix` 的转换声明。
+我把接收测量值 `fix` 的工作交给具名**转换** `accept_fix`。权限直接写在声明里，`reads` 列出可以读取的记录，`writes` 列出可以更新的字段。
 
 ```aila
 transition accept_fix(fix: Fix)
@@ -96,13 +96,13 @@ transition accept_fix(fix: Fix)
     writes Latest[fix.vehicle].{ measured_at, point }
 ```
 
-这个转换只能修改**数据包所指车辆**的位置，而且只能更新**两个字段**，即测量时间和坐标。同一条记录还有一个 `confirmed` 字段，用来标记位置是否已确认。如果开发者或智能体添加一行同时设置这个标志的代码，编译器会拒绝这次修改。即使写入发生在辅助函数里，这项检查也同样有效。审查代码时，只读声明就能知道改动会影响哪些数据。 [车辆跟踪示例中的完整转换](examples/state-transport/src/transport.aila)
+我只给了**数据包所指车辆**的写入权限，而且只限**两个字段**，测量时间和坐标。如果我想顺手把确认标志 `confirmed` 也设上，编译器会拒绝这次写入，藏到辅助函数里也一样。审查者看声明就知道改动的范围。以后我说“顺手改了点东西”，还得先过编译器这一关。 [车辆跟踪示例中的完整转换](examples/state-transport/src/transport.aila)
 
 ## 什么样的状态变更才有效？
 
-写入权限决定转换可以修改哪些字段。在转换旁声明的**属性**（`property`）约束可以提交哪些值。属性中的 `before` 表示操作前的状态，`after` 表示即将提交的结果。如果属性检查失败，整个转换会被拒绝，原有状态会保留。
+接下来，我得说明调度人员愿意接受哪些改动。为此，我在转换旁声明了一个**属性**（`property`）。`before` 给出操作前的状态，`after` 给出准备提交的结果。如果属性检查失败，整个转换都会被拒绝，原有状态照旧。
 
-例如，车辆跟踪系统收到另一条时间戳相同的测量时，必须保留已接受的坐标。在 Aila 中可以这样写。
+两次测量的时间戳相同，我定的规则很简单。保留已经接受的坐标。用 Aila 写这条规则花了三行。
 
 ```aila
 property equal_time_keeps_point on accept_fix(fix)
@@ -110,15 +110,15 @@ property equal_time_keeps_point on accept_fix(fix)
     require after.Latest[fix.vehicle].point === before.Latest[fix.vehicle].point;
 ```
 
-`given` 指定要求何时适用，`require` 指定必须满足的条件。开发者可以改变选择位置的算法，审查者仍能读到程序向调度人员作出的保证。桌面应用也使用这种属性，确保来自 JavaScript 的命令始终把计数器保持在 0 到 9 之间。 [车辆位置约定](examples/state-transport/README.md) · [计数器属性](examples/webview/src/model.aila)
+我在 `given` 里写要求何时适用，在 `require` 里写必须满足的条件。哪天我重写位置选择算法，审查者依然能在旁边读到给调度人员的保证。在桌面应用里，我用同样的办法让计数器在收到 JavaScript 命令时保持在 0 到 9 之间。数字 10 没拿到这份汇报的入场券。 [车辆位置约定](examples/state-transport/README.md) · [计数器属性](examples/webview/src/model.aila)
 
 ## 重放事件与比较版本
 
-有状态程序的错误往往取决于输入顺序。延迟到达的 GPS 数据包单独看可能没有任何异常。要重现问题，还需要此前已经更新了车辆位置的数据包。
+为了演示回归问题，我准备了两个数据包。第一个记录较新的位置，接着才收到迟到的那个。后一个单独拿出来看，还挺像那么回事。
 
-**事件轨迹**按到达顺序记录输入事件。重放时，程序从指定的初始状态开始，依次处理这些事件。`compare` 命令用相同的输入运行原版和修改版，找出行为第一次出现差异的位置，并检查属性。一处改动可能让程序以不同方式处理事件，同时仍满足这次输入上所有已检查的条件。报告会分别显示行为差异和属性检查结果。
+我把事件按到达顺序记进了**轨迹**。重放时，两个版本从指定的初始状态启动，接收同一串输入。`compare` 找出第一次行为差异，并单独报告属性检查结果。两个版本完全可以做出不同的处理，同时都满足轨迹上检查过的要求。
 
-下面是 Aila 的 GPS 数据包规则示例。前三行用来选择较新的测量值，最后两行要求已接受位置的时间戳只能保持不变或增大。
+原来的规则比较测量时间。我让属性负责盯住已接受位置的时间戳，保证它保持不变或增大。
 
 <!-- aila-test: packet-overview -->
 ```text
@@ -130,7 +130,7 @@ property position_stays_fresh on Packet
   require after.measured_at >= before.measured_at
 ```
 
-仓库里还提供了另一个版本，使用**到达时间**代替**测量时间**。可以用一条命令比较这两个版本。
+我在第二个版本里改用**到达时间**。一条命令就能看看这番主动改进带来了什么。
 
 ```sh
 native/aila compare examples/packet/position.aila examples/packet/position-regression.aila examples/packet/late-packet.trace
@@ -142,22 +142,24 @@ First behavioral difference at event 2: 11:55 12:02 P2
   candidate: 11:55 12:02 P2 (updated)
 ```
 
-12:02 收到的数据包包含 11:55 的测量结果。原版保留了 12:00 测得的较新位置 P1，修改版却把车辆移回了较早的位置 P2。对于这组输入，命令以退出码 `1` 结束，并指出违反了属性 `position_stays_fresh`。
+12:02 到的包带着 11:55 的测量结果。原版保留了 12:00 测得的较新位置 P1。我的改动把车送回了旧位置 P2，`compare` 以退出码 `1` 结束，并指出违反了 `position_stays_fresh`。“导航改进”那一栏，我先画个横杠。
 
-可以把事件轨迹附在问题报告中，让智能体在每次修改后重放。即使某次修改也改变了属性本身，`compare` 仍会用原有要求检查修改版。对于带类型的事件，Aila 使用二进制 AILTR 格式。使用 `--prefix` 可以只保存截至首次差异事件（含该事件）的输入。 [比较与退出码](tech_doc/ARCHITECTURE.md) · [重放带类型的事件](examples/maybe/README.md#трасса-и-сравнение-правил)
+现在我会把轨迹附到问题报告里，每次改完都重放一遍。就算我顺手重写属性，`compare` 依然会用原有要求检查新版本。带类型的事件使用二进制 AILTR 格式。加上 `--prefix`，就可以只保留截至首次分歧事件（含该事件）的输入。 [比较与退出码](tech_doc/ARCHITECTURE.md) · [重放带类型的事件](examples/maybe/README.md#трасса-и-сравнение-правил)
 
 ## 接下来可以做什么
 
-| 如果你想…… | 可以从这里开始 |
+要是那位开了会员的匿名网友回来问现在能做些什么，我已经备好了演示清单。
+
+| 我能演示什么 | 去哪里看 |
 |---|---|
-| 了解访问权限、状态转换和属性如何在同一程序中配合 | [跟踪两辆车的位置](examples/state-transport/README.md) |
-| 记录图形界面中的操作，并在不打开窗口的情况下重放 | [使用 WebView 的桌面应用](examples/webview/README.md) |
+| 在同一程序中使用访问权限、状态转换和属性 | [跟踪两辆车的位置](examples/state-transport/README.md) |
+| 记录图形界面中的操作，然后关着窗口重放 | [使用 WebView 的桌面应用](examples/webview/README.md) |
 | 读取旧版模式写入的数据 | [遥测数据迁移](examples/telemetry-normalizer/README.md) |
-| 编写工具或服务 | [流式 CSV 转 JSON](examples/csv-json/README.md) · [基于 SQLite 的 HTTP 服务](examples/sqlite-http/README.md) |
+| 能运行的工具和服务 | [流式 CSV 转 JSON](examples/csv-json/README.md) · [基于 SQLite 的 HTTP 服务](examples/sqlite-http/README.md) |
 | 为其他平台构建应用 | `native/aila targets` · [Linux、Windows 和 macOS 支持](tech_doc/BACKLOG-MULTIPLATFORM-BUILD.md) |
 
 [语言语法](tech_doc/SYNTAX.md) · [标准库](stdlib/README.md) · [文件与套接字](tech_doc/IO.md) · [调用 C 和 C++](tech_doc/FFI.md)
 
 ## 许可证
 
-Aila 采用 [Apache License 2.0](LICENSE) 发布。
+汇报交稿。下次有人问“你自己想要什么样的”，请先建个任务。Aila 采用 [Apache License 2.0](LICENSE) 发布。

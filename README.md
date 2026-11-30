@@ -24,7 +24,7 @@ That was when I realized I’d just written my own spec. My language, my nemesis
 
 ## Read it, modify it, take ownership
 
-Three keywords tell you what a call can do with an object. Here a dispatcher’s app builds a window title from the label “Рейс 42” (“Trip 42”).
+I started with a window title for the dispatcher. “Рейс 42” (“Trip 42”) is one line of text, which was enough to give me three ways to pass data and something to report on each.
 
 ```aila
 import { StringBuilder, decodeUtf8 } from "std/string";
@@ -35,30 +35,30 @@ const builder = new StringBuilder(32);
 const title = (give builder).finish();
 ```
 
-| Expression | What the call can do | What you can do afterward |
+| What I passed | What the function can do | What I have afterward |
 |---|---|---|
-| `view label` | Read the string to append its contents | Use the same string again |
-| `use builder` | Modify the builder for the duration of `append` | Append more text to the builder |
-| `give builder` | Take ownership of the builder to finish the string | Use the resulting `title`. Ownership of the builder has passed to `finish` |
+| `view label` | Read the string and append its contents | The same string for another call |
+| `use builder` | Modify the builder for the duration of `append` | A builder I can still append to |
+| `give builder` | Take ownership of the builder and finish the string | The finished `title` |
 
-On the receiving side, the method is declared as `finish(take self)`. During review, you can see exactly where the caller gives up the builder. If an agent adds another `append` after `finish`, the compiler reports `OWN007` and points to both the attempted reuse and the earlier transfer. To try it after installation, save the snippet as `title.aila`, add the extra call, and run `native/aila run title.aila`. [StringBuilder implementation](stdlib/src/string.aila) · [Ownership rules](tech_doc/Aila-ownership-memory-v0.1.md)
+The method declares `finish(take self)`. For the demo, I added one more `append` after `finish`. The compiler reported `OWN007` and pointed to both lines, the one where I handed over the builder and the one where I went back for it. At least the compiler keeps minutes. Once Aila is installed, you can save the snippet as `title.aila`, add the extra call, and run `native/aila run title.aila`. [StringBuilder implementation](stdlib/src/string.aila) · [Ownership rules](tech_doc/Aila-ownership-memory-v0.1.md)
 
 ## First run
 
-From the project root on Linux x86-64, build the tools with the bundled bootstrap compiler. The second command prints `Привет, Aila!` (“Hello, Aila!”).
+Next on the agenda was a hello. On Linux x86-64, I built the tools with the bundled bootstrap compiler and ran the example from the project root.
 
 ```sh
 sh bootstrap/install-native.sh
 native/aila run examples/script/hello.aila
 ```
 
-You can now try the examples below. Building the toolchain from source requires GNU utilities and `readelf`. A full workspace build also needs the C/FFI dependencies and the libraries used by platform-specific examples. [Installation](tech_doc/BOOTSTRAP.md) · [Test suite and prerequisites](tech_doc/TESTING.md)
+The second command printed `Привет, Aila!` (“Hello, Aila!”). Finally, a message without an error code. Building the tools from source takes GNU utilities and `readelf`. A full workspace build also takes the C/FFI dependencies and the libraries for platform-specific examples. [Installation](tech_doc/BOOTSTRAP.md) · [Test suite and prerequisites](tech_doc/TESTING.md)
 
 ## What does “maybe” mean?
 
-Lina has been invited to sing a pop duet. The organizer records a prediction based on her taste in music and keeps her reply to this particular invitation separately. Today she *might* like pop. Tomorrow she might say she loves it. That gives the organizer more confidence in the prediction. The invitation is still awaiting her reply.
+For the uncertainty demo, I invited Lina to sing a pop duet. Today she might like pop. Tomorrow she says she loves it, and the organizer has more confidence in the prediction. Her answer to the invitation is still pending. The prediction is ready for the meeting. The duet is a maybe.
 
-For conditions whose outcome is uncertain, Aila has a `Truth3` type with the values `Yes`, `No`, and `Maybe`. If a resource is available and it is still unclear whether access is blocked, the result of the check is `Maybe`. This snippet prints “Требуется проверка” (“A check is needed”).
+I gave the logic a `Truth3` type with three answers, `Yes`, `No`, and `Maybe`. Suppose a resource is available and we’re still checking whether access is blocked. The result is `Maybe`, and the code prints “Требуется проверка” (“A check is needed”). For the first time in this report, “maybe” has a precise type.
 
 ```aila
 function canContinue(available: Truth3, blocked: Truth3) -> Truth3 {
@@ -70,25 +70,25 @@ if (canContinue(Truth3.Yes, Truth3.Maybe) === Truth3.Maybe) {
 }
 ```
 
-The invitation app also defines `Missing` for predictions. It means there is no information to base a prediction on yet. Lina’s reply is stored separately. When her preference for pop changes, the app reevaluates the open invitations whose rules read that particular preference. It can do this because it kept the keys each rule read during its last evaluation. When you add a rule, you can check which invitations were reevaluated and which predictions actually changed.
+For cases where there’s no information to make a prediction, I added `Missing` to the invitation app. It stores Lina’s reply separately. When her preference for pop changes, the app reevaluates only the open invitations whose rules read that entry. It remembers the keys each rule read last time. When I add a rule, I can see which invitations it caused the app to reevaluate and which predictions actually changed.
 
 ```sh
 native/aila run -p ail-maybe
 ```
 
-One line of output reads “Связь Лины с поп-музыкой появилась, изменилась и была отозвана. Личного ответа по-прежнему нет.” It means “Lina’s preference for pop was recorded, updated, and withdrawn. She still hasn’t replied.” [Rules and event handling](examples/maybe/src/offers.aila) · [Replay the invitation history](examples/maybe/README.md)
+The app sums it up for me. “Lina’s preference for pop was recorded, updated, and withdrawn. She still hasn’t replied.” [Rules and event handling](examples/maybe/src/offers.aila) · [Replay the invitation history](examples/maybe/README.md)
 
 ## State and transitions
 
-An **event** tells you what happened. **State** is what the program remembers when the next event arrives. A GPS packet, for example, reports a vehicle’s coordinates at the time of measurement. A dispatch system keeps the last accepted position of each vehicle. Packets can arrive late, so the system must decide whether an incoming measurement should update the stored position.
+My next exhibit is a GPS packet. It can turn up late and look very sure of itself. The **event** brings coordinates and the time they were measured. The dispatch system’s **state** holds the last accepted position for each vehicle. When a packet arrives, the handler decides whether to update that record.
 
-Aila declares state with the `state` keyword. In the `Latest` table, a vehicle ID (`VehicleId`) is the key and its position (`Position`) is the value.
+I declared the table with `state`. In `Latest`, a vehicle ID (`VehicleId`) is the key and its position (`Position`) is the value.
 
 ```aila
 state Latest[VehicleId]: Position;
 ```
 
-A **transition** is a named operation that can change state. Its declaration lists the records it may read and the fields it may update. This is the start of the transition that accepts a GPS measurement called `fix`.
+I put a named **transition**, `accept_fix`, in charge of accepting the measurement `fix`. It has its permissions right in the declaration. `reads` lists the records it may read and `writes` lists the fields it may update.
 
 ```aila
 transition accept_fix(fix: Fix)
@@ -96,13 +96,13 @@ transition accept_fix(fix: Fix)
     writes Latest[fix.vehicle].{ measured_at, point }
 ```
 
-The transition can write to **the vehicle named in this packet** and only to **two fields** of its position (measurement time and coordinates). The same record has a `confirmed` flag. If a person or an agent adds a line that also sets that flag, the compiler rejects the edit. The same check applies if the write happens inside a helper function. A reviewer can see the scope of a change just by reading the declaration. [Full transition in the vehicle tracking example](examples/state-transport/src/transport.aila)
+I authorized writes to **the vehicle named in the packet** and exactly **two fields**, the measurement time and coordinates. If I also set the `confirmed` flag, the compiler rejects that write even inside a helper function. The reviewer can read the scope of the change right in the declaration. My favorite “I also tweaked one little thing” now needs the compiler’s approval. [Full transition in the vehicle tracking example](examples/state-transport/src/transport.aila)
 
 ## What makes a state change valid?
 
-Write access determines which fields a transition may change. A **property** alongside the transition specifies which values it may commit. In a property, `before` refers to the state before the operation, and `after` to the result the operation is about to commit. If the property fails, the entire transition is rejected and the previous state is preserved.
+I still needed to say which of the authorized changes the dispatcher would accept. I declared a **property** alongside the transition. `before` gives me the state before the operation, and `after` gives me the proposed result. If the property fails, the whole transition gets rejected and the previous state stays in place.
 
-In the vehicle tracking example, a second measurement with the same timestamp must preserve the point already accepted. Here is that requirement in Aila.
+For two measurements with the same timestamp, my rule is simple. Keep the point we already accepted. It took three lines of Aila.
 
 ```aila
 property equal_time_keeps_point on accept_fix(fix)
@@ -110,15 +110,15 @@ property equal_time_keeps_point on accept_fix(fix)
     require after.Latest[fix.vehicle].point === before.Latest[fix.vehicle].point;
 ```
 
-`given` says when the requirement applies. `require` says what must hold. A developer can change how the system chooses a position. A reviewer can still read the guarantee the program makes to the dispatcher. In the desktop app, a property of the same kind keeps a counter between 0 and 9 as commands arrive from JavaScript. [Vehicle position contract](examples/state-transport/README.md) · [Counter property](examples/webview/src/model.aila)
+I wrote when the rule applies in `given` and what must hold in `require`. When I rework the position algorithm, a reviewer can still read the promise to the dispatcher alongside it. I used the same idea in the desktop app to keep a counter between 0 and 9 as commands arrive from JavaScript. Ten was denied admission to the report. [Vehicle position contract](examples/state-transport/README.md) · [Counter property](examples/webview/src/model.aila)
 
 ## Traces and comparing versions
 
-A bug in a stateful program often depends on the order of its inputs. A late GPS packet can look perfectly reasonable on its own. To reproduce the bug, you also need the earlier packet that had already updated the vehicle’s position.
+For the regression demo, I brought two packets. The first establishes a fresh position. Then comes the late arrival, which looks perfectly respectable on its own.
 
-A **trace** is a record of input events in the order they arrived. On replay, the program starts from a specified initial state and processes the events in sequence. The `compare` command feeds the same inputs to the original and revised programs, finds the first difference in behavior, and checks their properties. A revision can handle an event differently and still satisfy every condition checked on that input. The report shows both the change in behavior and the outcome of the checks.
+I recorded the events in a **trace** in arrival order. On replay, both versions start from the specified initial state and receive that same sequence. `compare` finds the first difference and reports property checks separately. The two versions can disagree and still satisfy every requirement checked on the trace.
 
-Here is a short rule in Aila’s GPS packet rule format. The first three lines select the more recent measurement. The last two require the timestamp of the accepted position to stay the same or increase.
+The original rule compares measurement times. I asked the property to make sure the accepted timestamp stays the same or increases.
 
 <!-- aila-test: packet-overview -->
 ```text
@@ -130,7 +130,7 @@ property position_stays_fresh on Packet
   require after.measured_at >= before.measured_at
 ```
 
-The repository includes a second version that uses **arrival time** in place of **measurement time**. You can compare the two with one command.
+In the second version, I switched to **arrival time**. One command was enough to see where that initiative got me.
 
 ```sh
 native/aila compare examples/packet/position.aila examples/packet/position-regression.aila examples/packet/late-packet.trace
@@ -142,22 +142,24 @@ First behavioral difference at event 2: 11:55 12:02 P2
   candidate: 11:55 12:02 P2 (updated)
 ```
 
-At 12:02 a packet arrived with a measurement taken at 11:55. The original version kept P1, the more recent position measured at 12:00. The revised version moved the vehicle back to P2. For this input, the command exits with code `1` and names the property that failed, `position_stays_fresh`.
+At 12:02 a packet arrived carrying a measurement from 11:55. The original kept the fresher point P1 from 12:00. My edit moved the vehicle back to the old point P2, and `compare` exited with code `1` and named `position_stays_fresh`. Under “improvements to navigation,” I’m putting a dash.
 
-You can attach the trace to a bug report. An agent can replay it after each edit. Even if the edit changes the property itself, `compare` still checks the original requirement against the revised program. For typed events, Aila uses the binary AILTR format. With `--prefix`, you can save just the inputs up to and including the first difference. [Comparison and exit codes](tech_doc/ARCHITECTURE.md) · [Replaying typed events](examples/maybe/README.md#трасса-и-сравнение-правил)
+I now attach the trace to a bug report and replay it after each edit. If I also rewrite the property, `compare` still checks the original requirement against the new version. Typed events use the binary AILTR format. With `--prefix`, I can save the inputs through the first difference, inclusive. [Comparison and exit codes](tech_doc/ARCHITECTURE.md) · [Replaying typed events](examples/maybe/README.md#трасса-и-сравнение-правил)
 
 ## Where to go next
 
-| If you want to… | Start here |
+If that anonymous subscriber comes back and asks what works so far, I have a list of demos ready.
+
+| What I can show | Where to look |
 |---|---|
-| See access rights, transitions, and properties working together | [Tracking two vehicles](examples/state-transport/README.md) |
-| Record actions from a graphical interface and replay them without opening a window | [Desktop app with WebView](examples/webview/README.md) |
-| Read data written with an older version of a schema | [Telemetry migration](examples/telemetry-normalizer/README.md) |
-| Write a utility or service | [Streaming CSV to JSON](examples/csv-json/README.md) · [SQLite-backed HTTP service](examples/sqlite-http/README.md) |
-| Build for another platform | `native/aila targets` · [Linux, Windows, and macOS support](tech_doc/BACKLOG-MULTIPLATFORM-BUILD.md) |
+| Access rights, transitions, and properties in one program | [Tracking two vehicles](examples/state-transport/README.md) |
+| Recording actions from a graphical interface and replaying them without a window | [Desktop app with WebView](examples/webview/README.md) |
+| Reading data written with an older version of a schema | [Telemetry migration](examples/telemetry-normalizer/README.md) |
+| A working utility and service | [Streaming CSV to JSON](examples/csv-json/README.md) · [SQLite-backed HTTP service](examples/sqlite-http/README.md) |
+| Building for another platform | `native/aila targets` · [Linux, Windows, and macOS support](tech_doc/BACKLOG-MULTIPLATFORM-BUILD.md) |
 
 [Language syntax](tech_doc/SYNTAX.md) · [Standard library](stdlib/README.md) · [Files and sockets](tech_doc/IO.md) · [Calling C and C++](tech_doc/FFI.md)
 
 ## License
 
-Aila is available under the [Apache License 2.0](LICENSE).
+Report submitted. Next time someone asks “what kind would you want?”, I’d like the issue filed up front. Aila is available under the [Apache License 2.0](LICENSE).
