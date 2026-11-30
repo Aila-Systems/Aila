@@ -48,6 +48,33 @@ function wait_for_workers() {
     join all(give first, give second);
 }
 AILA
+cat > "$work/asm.rough" <<'AILA'
+function emit(){
+!#asm x86_64
+    /* The next line is part of this comment.
+    !#asm
+    */
+      mov r10d, ${value(  2 )}
+      xor r9d, r9d
+    !#asm
+return  1;
+}
+AILA
+cat > "$work/asm.expected" <<'AILA'
+function emit() {
+    !#asm x86_64
+    /* The next line is part of this comment.
+    !#asm
+    */
+      mov r10d, ${value(  2 )}
+      xor r9d, r9d
+    !#asm
+    return 1;
+}
+AILA
+format - < "$work/asm.rough" > "$work/asm.actual"
+cmp "$work/asm.expected" "$work/asm.actual"
+format --dialect script --check - < "$work/asm.actual"
 cat > "$work/core.rough" <<'CORE'
    # The comment keeps  its spacing.
  rule start lit 0 65
