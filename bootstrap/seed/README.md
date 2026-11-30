@@ -1,16 +1,16 @@
 # Стартовый `ailangc-linux-x86_64`
 
-Стартовый ELF собран из пакета `compiler` ревизии `7d447a4dd7d6bf71119c6fc18d4e2e2e5401e282`. Компилятор этой ревизии раскладывает локальные срезы неизменяемого списка на адрес ячейки и длину. SHA-256 списка фактических входов `sources.sha256` составляет `72a06ec5b5759123f224d9fc3377656c06e24183fa9c32ee4d9d3b0f8eb0da14`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
+Стартовый ELF собран из пакета `compiler` ревизии `7e58abb841dd385e38e8dae7ba14b5dbf8426874`. Компилятор этой ревизии выносит проверку хранилища неизменяемого списка из доказанного цикла со срезами. SHA-256 списка фактических входов `sources.sha256` составляет `9db202c80ed172eee1adb8849536381730af1b260ec03ddddd1bc4d544fe62ba`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
 
-Предыдущий ELF из `059367f` собирает эту ревизию на текущем SDK. Стадии 2 и 3 совпадают побайтно. Для воспроизведения перехода выполните команды из корня репозитория.
+Предыдущий ELF из `1ba1e4b` собирает эту ревизию на текущем SDK. Стадии 1–3 совпадают побайтно. Для воспроизведения перехода выполните команды из корня репозитория.
 
 ```sh
 mkdir -p target
-x86_previous=$(mktemp -d target/x86-borrowed-slices-previous.XXXXXX)
-git show 059367f:bootstrap/seed/ailangc-linux-x86_64 > "$x86_previous/ailangc"
+x86_previous=$(mktemp -d target/x86-slice-prefix-previous.XXXXXX)
+git show 1ba1e4b:bootstrap/seed/ailangc-linux-x86_64 > "$x86_previous/ailangc"
 chmod 0755 "$x86_previous/ailangc"
-sh bootstrap/build.sh target/x86-borrowed-slices-transition "$x86_previous/ailangc"
-cmp target/x86-borrowed-slices-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
+sh bootstrap/build.sh target/x86-slice-prefix-transition "$x86_previous/ailangc"
+cmp target/x86-slice-prefix-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
 ```
 
 Обычная установка пробует уже установленный компилятор и при сбое самосборки повторяет её из стартового ELF. Рецепты перехода для более ранних поколений содержат совместимые исходники. [Переход SDK](../sdk-transition/README.md) · [Переход ООП](../transition/README.md)
