@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-export AILANGC=$(realpath "${1:-target/native/ailangc}")
+export AILAC=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-python3 - "$PWD/native/ailang" "$work" <<'PY'
+python3 - "$PWD/native/aila" "$work" <<'PY'
 import json
 import os
 import re
@@ -15,15 +15,15 @@ from pathlib import Path
 from shutil import copy2, copytree
 
 cli, work = map(Path, sys.argv[1:])
-compiler = Path(os.environ["AILANGC"])
+compiler = Path(os.environ["AILAC"])
 catalog = work / "release catalog"
 app = work / "app"
 
 def package(path, name, version, source, extra="", unit="lib"):
     (path / "src").mkdir(parents=True)
-    manifest = path / "ailang.toml"
+    manifest = path / "aila.toml"
     manifest.write_text(f'[package]\nname = "{name}"\nversion = "{version}"\n{extra}')
-    (path / f"src/{unit}.ail").write_text(source + "\n")
+    (path / f"src/{unit}.aila").write_text(source + "\n")
     return manifest
 
 def release(name, version, value):
@@ -50,7 +50,7 @@ def compile(*args, status=0):
 def lock_plan(*args):
     data = compile("--lock-plan", *args).stdout
     fields = data.split(b"\0")
-    assert fields[0] == b"AILANG-LOCK-PLAN-1" and fields[-1] == b""
+    assert fields[0] == b"AILA-LOCK-PLAN-1" and fields[-1] == b""
     roots, bindings = [], []
     index = 3
     while index < len(fields) - 1:
@@ -66,7 +66,7 @@ def lock_plan(*args):
     return data, fields[1:3], roots, bindings
 
 def write_pins(path, bindings):
-    records = [b"AILANG-PINS-1"]
+    records = [b"AILA-PINS-1"]
     for binding in bindings:
         if binding["kind"] == b"catalog":
             records.extend(binding[key] for key in ("owner", "alias", "directory", "name", "version"))
@@ -104,18 +104,18 @@ import { value as longVersion } from "long";
 ''' + f'if (!({checks}) || result() !== 1103 || marker() !== 7 || longVersion() !== 92) {{ fail(); }}\n'
         + 'write("versions ok\\n");', dependencies, "main")
 
-lock = app / "ailang.lock"
+lock = app / "aila.lock"
 lock_failure("LOCK003", "build", "--locked")
 assert not lock.exists() and not (app / "target").exists()
 run("tree", "--offline")
 assert not lock.exists()
 assert run("run").stdout == "versions ok\n"
 locked_bytes = lock.read_bytes()
-assert locked_bytes.startswith(b"AILANG-LOCK-1\nscope\tpackage\tailang.toml\n")
-assert b"root\tailang.toml\tversion-app\t0.1.0\n" in locked_bytes
-assert re.search(rb"^binding\tailang.toml\tstable\tcatalog\t\.\./release catalog\t"
+assert locked_bytes.startswith(b"AILA-LOCK-1\nscope\tpackage\taila.toml\n")
+assert b"root\taila.toml\tversion-app\t0.1.0\n" in locked_bytes
+assert re.search(rb"^binding\taila.toml\tstable\tcatalog\t\.\./release catalog\t"
                  rb"\.\./release catalog\t1\.2\tseries\t1\.10\.0\t"
-                 rb"\.\./release catalog/series/1\.10\.0/ailang\.toml\t[0-9a-f]{64}$", locked_bytes, re.M)
+                 rb"\.\./release catalog/series/1\.10\.0/aila\.toml\t[0-9a-f]{64}$", locked_bytes, re.M)
 assert os.fsencode(work) not in locked_bytes
 graph = json.loads(run("tree", "--json").stdout)
 packages = {package["id"]: package for package in graph["packages"]}
@@ -126,13 +126,13 @@ assert edges["stable"]["source"] == {"kind": "catalog", "directory": str(catalog
                                     "declared": "../release catalog"}
 assert edges["stable"]["requirement"] == "1.2"
 assert "source" not in edges["local"]
-(work / "ailang.toml").write_text('[workspace]\nmembers = ["app", "local"]\n')
+(work / "aila.toml").write_text('[workspace]\nmembers = ["app", "local"]\n')
 assert run("run", "-p", "version-app", cwd=work).stdout == "versions ok\n"
-workspace_lock = work / "ailang.lock"
+workspace_lock = work / "aila.lock"
 workspace_bytes = workspace_lock.read_bytes()
-assert workspace_bytes.startswith(b"AILANG-LOCK-1\nscope\tworkspace\tailang.toml\n")
-assert b"root\tapp/ailang.toml\tversion-app\t0.1.0\n" in workspace_bytes
-assert b"root\tlocal/ailang.toml\tlocal\twork\n" in workspace_bytes
+assert workspace_bytes.startswith(b"AILA-LOCK-1\nscope\tworkspace\taila.toml\n")
+assert b"root\tapp/aila.toml\tversion-app\t0.1.0\n" in workspace_bytes
+assert b"root\tlocal/aila.toml\tlocal\twork\n" in workspace_bytes
 
 plan, scope, roots, bindings = lock_plan("--manifest-path", manifest)
 assert scope == [b"package", os.fsencode(manifest)] and len(roots) == 1
@@ -142,8 +142,8 @@ assert local_binding["source"] == b"../local" and local_binding["requirement"] =
 pins = work / "pins"
 write_pins(pins, bindings)
 pin_options = ("--pin-file", pins, "--require-pins")
-workspace_plan, scope, roots, _ = lock_plan("--workspace", "--manifest-path", work / "ailang.toml", *pin_options)
-assert scope == [b"workspace", os.fsencode(work / "ailang.toml")] and len(roots) == 2
+workspace_plan, scope, roots, _ = lock_plan("--workspace", "--manifest-path", work / "aila.toml", *pin_options)
+assert scope == [b"workspace", os.fsencode(work / "aila.toml")] and len(roots) == 2
 release("series", "1.11.0", 1110)
 assert run("run", "--locked", "--offline", "--target-dir", "strict target").stdout == "versions ok\n"
 assert run("run", "--offline").stdout == "versions ok\n"
@@ -154,22 +154,22 @@ assert lock.read_bytes() == locked_bytes and workspace_lock.read_bytes() == work
 relocated = work / "relocated"
 for path in ("app", "local", "release catalog"):
     copytree(work / path, relocated / path, symlinks=True, ignore=lambda _path, names: {"target"} & set(names))
-os.utime(relocated / "release catalog/series/1.10.0/src/lib.ail", (0, 0))
+os.utime(relocated / "release catalog/series/1.10.0/src/lib.aila", (0, 0))
 assert run("run", "--locked", "--offline", cwd=relocated / "app").stdout == "versions ok\n"
-assert (relocated / "app/ailang.lock").read_bytes() == locked_bytes
+assert (relocated / "app/aila.lock").read_bytes() == locked_bytes
 
 artifact = app / "strict target/debug/version-app"
 image = artifact.read_bytes()
 assert (relocated / "app/target/debug/version-app").read_bytes() == image
-selected_source = catalog / "series/1.10.0/src/lib.ail"
+selected_source = catalog / "series/1.10.0/src/lib.aila"
 original_source = selected_source.read_text()
 selected_source.write_text(original_source + "// changed published source\n")
 diagnostic = lock_failure("LOCK005", "build", "--locked", "--target-dir", "strict target")
-assert diagnostic["path"] == str(catalog / "series/1.10.0/ailang.toml"), diagnostic
+assert diagnostic["path"] == str(catalog / "series/1.10.0/aila.toml"), diagnostic
 lock_failure("LOCK005", "build", "--target-dir", "strict target")
 assert artifact.read_bytes() == image and lock.read_bytes() == locked_bytes
 selected_source.write_text(original_source)
-local_manifest = work / "local/ailang.toml"
+local_manifest = work / "local/aila.toml"
 original_local = local_manifest.read_text()
 local_manifest.write_text(original_local.replace('"work"', '"revised"'))
 lock_failure("LOCK004", "check", "--locked")
@@ -195,13 +195,13 @@ for child in children:
     output, error = child.communicate()
     assert child.returncode == 0 and not output, (output, error)
 run("check", "--offline", "--locked", cwd=parallel)
-assert not list(parallel.glob(".ailang-lock-*"))
+assert not list(parallel.glob(".aila-lock-*"))
 
 fresh_plan, _, _, selected = lock_plan("--manifest-path", manifest)
 assert fresh_plan != plan
 assert next(binding for binding in selected if binding["alias"] == b"stable")["version"] == b"1.11.0"
 assert lock_plan("--manifest-path", manifest, *pin_options)[0] == plan
-assert lock_plan("--workspace", "--manifest-path", work / "ailang.toml", *pin_options)[0] == workspace_plan
+assert lock_plan("--workspace", "--manifest-path", work / "aila.toml", *pin_options)[0] == workspace_plan
 program = work / "pinned"
 compile("--package", "--manifest-path", manifest, "-o", program, *pin_options)
 assert subprocess.check_output([program]) == b"versions ok\n"
@@ -214,7 +214,7 @@ def reject_pins(code):
     assert json.loads(report.stderr)["code"] == code, report.stderr
 
 saved = pins.read_bytes()
-pins.write_bytes(b"AILANG-PINS-1\0")
+pins.write_bytes(b"AILA-PINS-1\0")
 reject_pins("PKG040")
 pins.write_bytes(saved[:-1])
 reject_pins("PKG039")
@@ -251,42 +251,42 @@ for tool, name in (("rule-text", "rule-text"), ("packet", "packet-compile")):
     source = repo / "tools" / tool
     release_path = real_catalog / name / "0.1.0"
     copytree(source / "src", release_path / "src")
-    contents = (source / "ailang.toml").read_text().replace(
+    contents = (source / "aila.toml").read_text().replace(
         '{ path = "../rule-text" }', '{ version = "=0.1.0", source = "../..", package = "rule-text" }')
-    (release_path / "ailang.toml").write_text(contents)
+    (release_path / "aila.toml").write_text(contents)
 
 source = repo / "examples/packet"
 packet = work / "actual" / "packet"
 copytree(source / "src", packet / "src")
 copytree(source / "tests", packet / "tests")
-for name in ("position.ail", "position-regression.ail", "late-packet.trace"):
+for name in ("position.aila", "position-regression.aila", "late-packet.trace"):
     copy2(source / name, packet)
-contents = (source / "ailang.toml").read_text()
+contents = (source / "aila.toml").read_text()
 for tool, name in (("rule-text", "rule-text"), ("packet", "packet-compile")):
     contents = contents.replace(f'{{ path = "../../tools/{tool}" }}',
                                 f'{{ version = "0.1", source = "../catalog", package = "{name}" }}')
-(packet / "ailang.toml").write_text(contents)
-assert "PASS predicates.ail" in run("test", cwd=packet).stderr
+(packet / "aila.toml").write_text(contents)
+assert "PASS predicates.aila" in run("test", cwd=packet).stderr
 graph = json.loads(run("tree", "--json", cwd=packet).stdout)
 assert sorted(package["name"] for package in graph["packages"]) == ["packet-compile", "packet-replay", "rule-text"]
-report = run("run", "--", "late-packet.trace", "position.ail", "position-regression.ail", cwd=packet)
+report = run("run", "--", "late-packet.trace", "position.aila", "position-regression.aila", cwd=packet)
 assert "First behavioral difference at event 2" in report.stdout, report.stdout
-packet_lock = (packet / "ailang.lock").read_bytes()
+packet_lock = (packet / "aila.lock").read_bytes()
 
-_, _, _, packet_bindings = lock_plan("--manifest-path", packet / "ailang.toml")
+_, _, _, packet_bindings = lock_plan("--manifest-path", packet / "aila.toml")
 packet_pins = work / "actual" / "pins"
 write_pins(packet_pins, packet_bindings)
 for name in ("rule-text", "packet-compile"):
     package(real_catalog / name / "0.1.1", name, "0.1.1", "export function newerRelease() {}")
 packet_options = ("--pin-file", "../pins", "--require-pins", "--target-dir", "fresh pinned target")
-assert "PASS predicates.ail" in run("test", *packet_options, cwd=packet).stderr
-replay = run("run", *packet_options, "--", "late-packet.trace", "position.ail", "position-regression.ail", cwd=packet)
+assert "PASS predicates.aila" in run("test", *packet_options, cwd=packet).stderr
+replay = run("run", *packet_options, "--", "late-packet.trace", "position.aila", "position-regression.aila", cwd=packet)
 assert replay.stdout == report.stdout
 offline = subprocess.run(["unshare", "--user", "--map-root-user", "--net", cli, "run", "--offline", "--locked",
-                          "--target-dir", "offline target", "--", "late-packet.trace", "position.ail",
-                          "position-regression.ail"], cwd=packet, capture_output=True, text=True)
+                          "--target-dir", "offline target", "--", "late-packet.trace", "position.aila",
+                          "position-regression.aila"], cwd=packet, capture_output=True, text=True)
 assert offline.returncode == 0 and offline.stdout == report.stdout, offline
-assert (packet / "ailang.lock").read_bytes() == packet_lock
+assert (packet / "aila.lock").read_bytes() == packet_lock
 
 print("Catalog versions, lock portability, SHA-256 validation and offline Packet replay verified.")
 PY

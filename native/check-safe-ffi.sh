@@ -2,19 +2,19 @@
 set -eu
 cd "$(dirname "$0")/.."
 project=$PWD
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/package/src" "$work/package/native"
 pkg=$work/package
-manifest=$pkg/ailang.toml
+manifest=$pkg/aila.toml
 
 cat > "$work/upper.c" <<'C'
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 
-int64_t ailang_bytes_v1(const uint8_t *input, size_t count, uint8_t *output, size_t capacity)
+int64_t aila_bytes_v1(const uint8_t *input, size_t count, uint8_t *output, size_t capacity)
 {
     FILE *calls = fopen("calls.log", "a");
     if (calls == NULL) return -errno;
@@ -39,7 +39,7 @@ cat > "$work/reverse.cpp" <<'CXX'
 #include <cstddef>
 #include <cstdint>
 
-extern "C" std::int64_t ailang_bytes_v1(const std::uint8_t *input, std::size_t count,
+extern "C" std::int64_t aila_bytes_v1(const std::uint8_t *input, std::size_t count,
                                         std::uint8_t *output, std::size_t capacity)
 {
     static unsigned calls = 0;
@@ -53,10 +53,10 @@ cat > "$work/missing.c" <<'C'
 #include <stdint.h>
 #include <stddef.h>
 
-extern int64_t ailang_bytes_v1(const uint8_t *, size_t, uint8_t *, size_t);
+extern int64_t aila_bytes_v1(const uint8_t *, size_t, uint8_t *, size_t);
 int64_t indirect(const uint8_t *in, size_t size, uint8_t *out, size_t cap)
 {
-    return ailang_bytes_v1(in, size, out, cap); // this DSO does not define the contract
+    return aila_bytes_v1(in, size, out, cap); // this DSO does not define the contract
 }
 C
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -shared -fPIC "$work/upper.c" -o "$pkg/native/libupper.so"
@@ -66,12 +66,12 @@ C
 
 doc=$work/documented
 mkdir -p "$doc/src" "$doc/native"
-sed -n '/^```toml$/,/^```$/p' tech_doc/FFI.md | sed -n '2,/^```$/{ /^```$/!p; }' > "$doc/ailang.toml"
+sed -n '/^```toml$/,/^```$/p' tech_doc/FFI.md | sed -n '2,/^```$/{ /^```$/!p; }' > "$doc/aila.toml"
 cp "$pkg/native/libupper.so" "$doc/native/libtransform.so"
-sed -n '/^<!-- ailang-test: ffi-safe -->$/,/^```$/p' tech_doc/FFI.md | sed '1,2d;$d' > "$doc/src/main.ail"
-grep -Fq 'const result = freeze' "$doc/src/main.ail"
-printf '%s\n' 'if (result !== Bytes("ABC")) { fail(); }' >> "$doc/src/main.ail"
-AILANGC="$compiler" native/ailang build --manifest-path "$doc/ailang.toml"
+sed -n '/^<!-- aila-test: ffi-safe -->$/,/^```$/p' tech_doc/FFI.md | sed '1,2d;$d' > "$doc/src/main.aila"
+grep -Fq 'const result = freeze' "$doc/src/main.aila"
+printf '%s\n' 'if (result !== Bytes("ABC")) { fail(); }' >> "$doc/src/main.aila"
+AILAC="$compiler" native/aila build --manifest-path "$doc/aila.toml"
 (cd "$doc" && ./target/debug/byte-example)
 
 cat > "$manifest" <<'TOML'
@@ -89,7 +89,7 @@ reverse = "native/libreverse.so"
 missing = "native/libmissing.so"
 TOML
 
-cat > "$pkg/src/main.ail" <<'AILANG'
+cat > "$pkg/src/main.aila" <<'AILA'
 import { appendBytes, bufferLength, freeze } from "std/bytes";
 import { callBytes } from "std/ffi-bytes";
 
@@ -114,14 +114,14 @@ if (callBytes(Bytes("reverse"), Bytes("ab"), 0, 2, use output, 3) !== 3) { fail(
 if (callBytes(Bytes("reverse"), Bytes(""), 0, 0, use output, 1) !== 1) { fail(); }
 if (freeze(give output) !== Bytes("start:ABC1ba2")) { fail(); }
 write("safe ffi ok\n");
-AILANG
+AILA
 
 status=0
 "$compiler" --check --manifest-path "$manifest" 2> "$work/error" || status=$?
 [ "$status" = 2 ]
 grep -Fq "SAFE003 adapter must be named in [package].trusted-adapters 'std/ffi-bytes'" "$work/error"
 sed -i '/mode = "safe"/a trusted-adapters = ["std/ffi-bytes"]' "$manifest"
-AILANGC="$compiler" "$project/native/ailang" build --manifest-path "$manifest" 2> "$work/build"
+AILAC="$compiler" "$project/native/aila" build --manifest-path "$manifest" 2> "$work/build"
 grep -Fxq 'Trusted adapter: std/ffi-bytes' "$work/build"
 grep -Fxq 'Trusted native adapter: upper native/libupper.so' "$work/build"
 "$compiler" --adapters --manifest-path "$manifest" > "$work/adapters"
@@ -137,7 +137,7 @@ printf '%s\n' upper upper upper > "$work/expected-calls"
 cmp "$work/expected-calls" "$pkg/calls.log"
 
 cp "$manifest" "$work/manifest"
-cp "$pkg/src/main.ail" "$work/main.ail"
+cp "$pkg/src/main.aila" "$work/main.aila"
 reject() {
     message=$1
     status=0
@@ -145,9 +145,9 @@ reject() {
     [ "$status" = 2 ]
     grep -Fq "$message" "$work/error"
 }
-printf '%s\n' 'import { ffiPointer } from "std/ffi"; ffiPointer();' > "$pkg/src/main.ail"
+printf '%s\n' 'import { ffiPointer } from "std/ffi"; ffiPointer();' > "$pkg/src/main.aila"
 reject "SAFE002 standard library export has no safe interface 'ffiPointer'"
-cp "$work/main.ail" "$pkg/src/main.ail"
+cp "$work/main.aila" "$pkg/src/main.aila"
 sed -i '/bridge =/a libraries = ["native/libupper.so"]' "$manifest"
 reject "duplicate manifest section or key 'libupper.so'"
 sed -i 's@libraries = .*@libraries = ["native/libextra.so"]@' "$manifest"
@@ -159,7 +159,7 @@ reject "FFI library must be a regular file inside the package '../liboutside.so'
 
 source_pkg=$work/source-package
 mkdir -p "$source_pkg/src" "$source_pkg/native"
-cat > "$source_pkg/ailang.toml" <<'TOML'
+cat > "$source_pkg/aila.toml" <<'TOML'
 [package]
 name = "source-adapter"
 version = "0.1.0"
@@ -176,7 +176,7 @@ cat > "$source_pkg/native/compiled.cpp" <<'CXX'
 #include <cstdint>
 #include "result.hpp"
 
-extern "C" std::int64_t ailang_bytes_v1(const std::uint8_t *, std::size_t,
+extern "C" std::int64_t aila_bytes_v1(const std::uint8_t *, std::size_t,
                                         std::uint8_t *out, std::size_t capacity)
 {
     if (capacity == 0) return -ENOSPC;
@@ -184,15 +184,15 @@ extern "C" std::int64_t ailang_bytes_v1(const std::uint8_t *, std::size_t,
     return 1;
 }
 CXX
-cat > "$source_pkg/src/main.ail" <<'AILANG'
+cat > "$source_pkg/src/main.aila" <<'AILA'
 import { bufferByteAt } from "std/bytes";
 import { callBytes } from "std/ffi-bytes";
 const output = Buffer.bytes(1);
 if (callBytes(Bytes("compiled"), Bytes(""), 0, 0, use output, 1) !== 1) { fail(); }
 write(bufferByteAt(use output, 0));
-AILANG
+AILA
 source_build() {
-    AILANGC="$compiler" "$project/native/ailang" build --manifest-path "$source_pkg/ailang.toml"
+    AILAC="$compiler" "$project/native/aila" build --manifest-path "$source_pkg/aila.toml"
 }
 printf '%s\n' '#define RESULT 65' > "$source_pkg/native/result.hpp"
 source_build 2> "$work/source-build"

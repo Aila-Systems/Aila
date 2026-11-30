@@ -3,7 +3,7 @@
 `tree-search` обходит дерево каталогов и печатает относительные пути регулярных файлов, чьи имена совпали с шаблоном. `*` означает любое число байтов, `?` — один байт. Порядок исходных байтов сохраняется до сортировки, а непечатный байт в выводе записывается в виде `\xNN`.
 
 ```sh
-native/ailang run -p tree-search -- /path/to/tree '*.log'
+native/aila run -p tree-search -- /path/to/tree '*.log'
 sh examples/tree-search/check.sh
 ```
 

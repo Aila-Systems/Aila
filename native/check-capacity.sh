@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -18,8 +18,8 @@ awk 'BEGIN {
     name = "long";
     for (i = 0; i < 20000; i++) name = name "abcdefgh";
     print "const " name " = 65; write(" name ");";
-}' > "$work/text.ail"
-run_case "$work/text.ail"
+}' > "$work/text.aila"
+run_case "$work/text.aila"
 
 # One expression exceeds the old scratch area and a separate one nests deeply.
 awk 'BEGIN {
@@ -31,8 +31,8 @@ awk 'BEGIN {
     printf "sum";
     for (i = 0; i < 300; i++) printf ")";
     print ");";
-}' > "$work/syntax.ail"
-run_case "$work/syntax.ail"
+}' > "$work/syntax.aila"
+run_case "$work/syntax.aila"
 
 # The native stack guard still bounds actual compiler recursion.
 awk 'BEGIN {
@@ -41,9 +41,9 @@ awk 'BEGIN {
     printf "65";
     for (i = 0; i < 100000; i++) printf ")";
     print ");";
-}' > "$work/stack.ail"
+}' > "$work/stack.aila"
 status=0
-"$compiler" "$work/stack.ail" -o "$work/bad-stack" 2> "$work/error" || status=$?
+"$compiler" "$work/stack.aila" -o "$work/bad-stack" 2> "$work/error" || status=$?
 [ "$status" = 2 ]
 [ ! -e "$work/bad-stack" ]
 grep -Fxq 'call stack overflow' "$work/error"
@@ -56,24 +56,24 @@ awk 'BEGIN {
     for (i = 0; i < 260; i++)
         printf "function t%d(x: Number%d) -> Number%d { return x; }\n", i, i, i;
     print "function late(x: Number519) -> Number519 { return x; }";
-}' > "$work/declarations.ail"
-run_case "$work/declarations.ail"
+}' > "$work/declarations.aila"
+run_case "$work/declarations.aila"
 
 {
     i=0
     while [ "$i" -lt 520 ]; do
-        printf 'export function value() { return 65; }\n' > "$work/u$i.ail"
-        printf 'import { value as unit%s } from "./u%s.ail";\n' "$i" "$i"
+        printf 'export function value() { return 65; }\n' > "$work/u$i.aila"
+        printf 'import { value as unit%s } from "./u%s.aila";\n' "$i" "$i"
         i=$((i + 1))
     done
     awk 'BEGIN {
         printf "import { value as alias0";
         for (i = 1; i < 1000; i++) printf ", value as alias%d", i;
-        print " } from \"./u519.ail\";";
+        print " } from \"./u519.aila\";";
         print "if (unit519() !== alias999()) { fail(); } write(alias999());";
     }'
-} > "$work/units.ail"
-run_case "$work/units.ail"
+} > "$work/units.aila"
+run_case "$work/units.aila"
 
 mkdir -p "$work/packages/src"
 {
@@ -81,26 +81,26 @@ mkdir -p "$work/packages/src"
     i=1
     while [ "$i" -le 130 ]; do
         mkdir "$work/packages/p$i"
-        printf '[package]\nname = "p%s"\nversion = "1"\n' "$i" > "$work/packages/p$i/ailang.toml"
+        printf '[package]\nname = "p%s"\nversion = "1"\n' "$i" > "$work/packages/p$i/aila.toml"
         printf 'p%s = { path = "p%s" }\n' "$i" "$i"
         i=$((i + 1))
     done
     awk 'BEGIN {
         for (i = 1; i <= 930; i++) printf "alias%d = { path = \"p130\" }\n", i;
         for (i = 1; i <= 65; i++)
-            printf "[generate.g%d]\ntool = \"src/main.ail\"\noutput = \"g%d.ail\"\n", i, i;
+            printf "[generate.g%d]\ntool = \"src/main.aila\"\noutput = \"g%d.aila\"\n", i, i;
         printf "args = [";
         for (i = 1; i <= 20; i++) printf "%s\"arg%d\"", (i > 1 ? ", " : ""), i;
         print "]";
     }'
-} > "$work/packages/ailang.toml"
+} > "$work/packages/aila.toml"
 mkdir "$work/packages/p130/src"
-printf 'export function value() { return 65; }\n' > "$work/packages/p130/src/lib.ail"
-printf 'import { value } from "alias930"; write(value());\n' > "$work/packages/src/main.ail"
-run_case --package --manifest-path "$work/packages/ailang.toml"
-"$compiler" --package-info --manifest-path "$work/packages/ailang.toml" > "$work/package-info"
+printf 'export function value() { return 65; }\n' > "$work/packages/p130/src/lib.aila"
+printf 'import { value } from "alias930"; write(value());\n' > "$work/packages/src/main.aila"
+run_case --package --manifest-path "$work/packages/aila.toml"
+"$compiler" --package-info --manifest-path "$work/packages/aila.toml" > "$work/package-info"
 tr '\000' '\n' < "$work/package-info" > "$work/fields"
-grep -Fxq 'g65.ail' "$work/fields"
+grep -Fxq 'g65.aila' "$work/fields"
 grep -Fxq 'arg20' "$work/fields"
 
 # Allocation failure must diagnose storage growth and leave no partial ELF.
@@ -108,9 +108,9 @@ awk 'BEGIN {
     printf "const long";
     for (i = 0; i < 140000; i++) printf "abcdefgh";
     print " = 65;";
-}' > "$work/allocation.ail"
+}' > "$work/allocation.aila"
 status=0
-(ulimit -v 50000; "$compiler" "$work/allocation.ail" -o "$work/limited") 2> "$work/error" || status=$?
+(ulimit -v 50000; "$compiler" "$work/allocation.aila" -o "$work/limited") 2> "$work/error" || status=$?
 [ "$status" = 2 ]
 [ ! -e "$work/limited" ]
 grep -Fxq 'cannot grow compiler text storage' "$work/error"

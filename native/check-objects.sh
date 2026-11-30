@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -19,7 +19,7 @@ reject() {
     fi
 }
 
-cat > "$work/ownership.ail" <<'AIL'
+cat > "$work/ownership.aila" <<'AIL'
 class Counter { init() {} }
 function visit(use object: Counter) -> i64 { return 5; }
 function consume(take object: Counter) -> i64 { return 7; }
@@ -29,12 +29,12 @@ const object = new Counter();
 if (visit(use object) !== 5 || consume(give object) !== 7 || new + class !== 13) { fail(); }
 write("class ownership ok\n");
 AIL
-"$compiler" --safe "$work/ownership.ail" -o "$work/ownership"
+"$compiler" --safe "$work/ownership.aila" -o "$work/ownership"
 [ "$("$work/ownership")" = 'class ownership ok' ]
-printf '%s\n' 'consume(give object);' >> "$work/ownership.ail"
-reject 'OWN007 resource is not live on every path to this operation' "$work/ownership.ail"
+printf '%s\n' 'consume(give object);' >> "$work/ownership.aila"
+reject 'OWN007 resource is not live on every path to this operation' "$work/ownership.aila"
 
-cat > "$work/task.ail" <<'AIL'
+cat > "$work/task.aila" <<'AIL'
 class Counter { init() {} }
 function worker(take object: Counter) { return 0; }
 const object = new Counter();
@@ -43,13 +43,13 @@ match spawn worker(give object) {
     NotStarted(error, returned) { fail(); }
 }
 AIL
-reject "OOP002 task transfer needs a field transport for 'Counter'" "$work/task.ail"
+reject "OOP002 task transfer needs a field transport for 'Counter'" "$work/task.aila"
 
-printf '%s\n' 'record Counter { value: i64 }' 'const object = new Counter();' > "$work/wrong.ail"
-reject "OOP001 expected a class 'Counter'" "$work/wrong.ail"
+printf '%s\n' 'record Counter { value: i64 }' 'const object = new Counter();' > "$work/wrong.aila"
+reject "OOP001 expected a class 'Counter'" "$work/wrong.aila"
 printf '%s\n' 'Contextual class and new syntax, class ownership and task boundary verified.'
 
-cat > "$work/fields.ail" <<'AIL'
+cat > "$work/fields.aila" <<'AIL'
 class Counter {
     value: i64;
     init(initial: i64) {
@@ -64,19 +64,19 @@ const first = new Counter(8);
 const second = new Counter(-1);
 write("private fields initialized\n");
 AIL
-"$compiler" --safe "$work/fields.ail" -o "$work/fields"
+"$compiler" --safe "$work/fields.aila" -o "$work/fields"
 [ "$("$work/fields")" = 'private fields initialized' ]
-printf '%s\n' 'first.value;' >> "$work/fields.ail"
-reject "OOP004 private object field 'value'" "$work/fields.ail"
+printf '%s\n' 'first.value;' >> "$work/fields.aila"
+reject "OOP004 private object field 'value'" "$work/fields.aila"
 
-cat > "$work/missing.ail" <<'AIL'
+cat > "$work/missing.aila" <<'AIL'
 class Counter {
     value: i64;
     init(flag) { if (flag) { self.value = 1; } }
 }
 AIL
-reject "OOP008 field is not initialized on every path 'value'" "$work/missing.ail"
-cat > "$work/repeated.ail" <<'AIL'
+reject "OOP008 field is not initialized on every path 'value'" "$work/missing.aila"
+cat > "$work/repeated.aila" <<'AIL'
 class Counter {
     value: i64;
     init(flag) {
@@ -85,16 +85,16 @@ class Counter {
     }
 }
 AIL
-reject "OOP009 initialization may repeat for field 'value'" "$work/repeated.ail"
-cat > "$work/escape.ail" <<'AIL'
+reject "OOP009 initialization may repeat for field 'value'" "$work/repeated.aila"
+cat > "$work/escape.aila" <<'AIL'
 class Counter {
     init() { viaHelper(use self); }
 }
 function viaHelper(use object: Counter) {}
 AIL
-reject "OOP010 cannot lend or move the object during initialization" "$work/escape.ail"
+reject "OOP010 cannot lend or move the object during initialization" "$work/escape.aila"
 
-cat > "$work/ailang.toml" <<'TOML'
+cat > "$work/aila.toml" <<'TOML'
 [package]
 name = "object-cleanup-check"
 version = "0.1.0"
@@ -102,7 +102,7 @@ mode = "safe"
 trusted-adapters = ["std/bytes"]
 TOML
 touch "$work/payload"
-cat > "$work/cleanup.ail" <<'AIL'
+cat > "$work/cleanup.aila" <<'AIL'
 import { openRead } from "std/bytes";
 
 class Input {
@@ -132,12 +132,12 @@ while (trial < 5000) {
 }
 write("nested object cleanup ok\n");
 AIL
-"$compiler" --manifest-path "$work/ailang.toml" "$work/cleanup.ail" -o "$work/cleanup" 2> "$work/compiler.err"
+"$compiler" --manifest-path "$work/aila.toml" "$work/cleanup.aila" -o "$work/cleanup" 2> "$work/compiler.err"
 [ "$(cd "$work" && ulimit -n 32 && ./cleanup 2>run.err)" = 'nested object cleanup ok' ]
 [ ! -s "$work/run.err" ]
 printf '%s\n' 'Private fields, constructor flow and nested resource cleanup verified.'
 
-cat > "$work/methods.ail" <<'AIL'
+cat > "$work/methods.aila" <<'AIL'
 class Counter {
     value: i64;
     init(initial: i64) { self.value = initial; }
@@ -154,34 +154,34 @@ if (counter.size() !== 14) { fail(); }
 if (total(view counter, view counter) !== 32 || (give counter).finish() !== 8) { fail(); }
 write("receiver modes ok\n");
 AIL
-"$compiler" --safe "$work/methods.ail" -o "$work/methods"
+"$compiler" --safe "$work/methods.aila" -o "$work/methods"
 [ "$("$work/methods")" = 'receiver modes ok' ]
-cp "$work/methods.ail" "$work/private-method.ail"
-printf '%s\n' 'const other = new Counter(1);' 'other.doubled();' >> "$work/private-method.ail"
-reject "OOP015 private object method 'doubled'" "$work/private-method.ail"
-sed 's/reset(use self/reset(view self/' "$work/methods.ail" > "$work/view-write.ail"
-reject 'OOP013 a view cannot mutate or transfer the object' "$work/view-write.ail"
-sed 's/(use counter).reset(8)/counter.reset(8)/' "$work/methods.ail" > "$work/use-marker.ail"
-reject 'OOP019 argument mode must match view, use or take' "$work/use-marker.ail"
-cat > "$work/mixed-borrows.ail" <<'AIL'
+cp "$work/methods.aila" "$work/private-method.aila"
+printf '%s\n' 'const other = new Counter(1);' 'other.doubled();' >> "$work/private-method.aila"
+reject "OOP015 private object method 'doubled'" "$work/private-method.aila"
+sed 's/reset(use self/reset(view self/' "$work/methods.aila" > "$work/view-write.aila"
+reject 'OOP013 a view cannot mutate or transfer the object' "$work/view-write.aila"
+sed 's/(use counter).reset(8)/counter.reset(8)/' "$work/methods.aila" > "$work/use-marker.aila"
+reject 'OOP019 argument mode must match view, use or take' "$work/use-marker.aila"
+cat > "$work/mixed-borrows.aila" <<'AIL'
 class Counter {}
 function mix(view left: Counter, use right: Counter) {}
 const counter = new Counter();
 mix(view counter, use counter);
 AIL
-reject 'OWN005 resource appears twice in this call' "$work/mixed-borrows.ail"
+reject 'OWN005 resource appears twice in this call' "$work/mixed-borrows.aila"
 printf '%s\n' 'Public and private methods, read-only views and exclusive receivers verified.'
 
 for unit in road rail; do
     mkdir -p "$work/$unit/src"
-    cat > "$work/$unit/ailang.toml" <<EOF
+    cat > "$work/$unit/aila.toml" <<EOF
 [package]
 name = "$unit"
 version = "0.1.0"
 mode = "safe"
 EOF
-    printf '%s\n' 'export { Meter } from "./units.ail";' > "$work/$unit/src/lib.ail"
-    cat > "$work/$unit/src/units.ail" <<'AIL'
+    printf '%s\n' 'export { Meter } from "./units.aila";' > "$work/$unit/src/lib.aila"
+    cat > "$work/$unit/src/units.aila" <<'AIL'
 export class Meter {
     value: i64;
     init(value: i64) { self.value = value; }
@@ -190,7 +190,7 @@ export class Meter {
 AIL
 done
 mkdir -p "$work/app/src"
-cat > "$work/app/ailang.toml" <<'TOML'
+cat > "$work/app/aila.toml" <<'TOML'
 [package]
 name = "object-client"
 version = "0.1.0"
@@ -200,7 +200,7 @@ mode = "safe"
 road = { path = "../road" }
 rail = { path = "../rail" }
 TOML
-cat > "$work/app/src/main.ail" <<'AIL'
+cat > "$work/app/src/main.aila" <<'AIL'
 import { Meter as Road } from "road";
 import { Meter as Rail } from "rail";
 
@@ -210,33 +210,33 @@ const rail = new Rail(29);
 if (size(view road) !== 17 || rail.size() !== 29) { fail(); }
 write("package object types ok\n");
 AIL
-"$compiler" --package --manifest-path "$work/app/ailang.toml" -o "$work/client"
+"$compiler" --package --manifest-path "$work/app/aila.toml" -o "$work/client"
 [ "$("$work/client")" = 'package object types ok' ]
-printf '%s\n' 'road.value;' >> "$work/app/src/main.ail"
-reject "OOP004 private object field 'value'" "$work/app/src/main.ail" --manifest-path "$work/app/ailang.toml"
-sed -i '$d' "$work/app/src/main.ail"
-printf '%s\n' 'size(view rail);' >> "$work/app/src/main.ail"
-reject "TYPE001 expected 'road::src/units.ail::Meter', found 'rail::src/units.ail::Meter'" \
-    "$work/app/src/main.ail" --manifest-path "$work/app/ailang.toml"
+printf '%s\n' 'road.value;' >> "$work/app/src/main.aila"
+reject "OOP004 private object field 'value'" "$work/app/src/main.aila" --manifest-path "$work/app/aila.toml"
+sed -i '$d' "$work/app/src/main.aila"
+printf '%s\n' 'size(view rail);' >> "$work/app/src/main.aila"
+reject "TYPE001 expected 'road::src/units.aila::Meter', found 'rail::src/units.aila::Meter'" \
+    "$work/app/src/main.aila" --manifest-path "$work/app/aila.toml"
 printf '%s\n' 'Package classes, re-exports and qualified type diagnostics verified.'
 
-sed -n '/^```ail$/,/^```$/p' tech_doc/BACKLOG-OOP.md |
-    sed -e '/^```/d' -e '/^protocol Measure {/,/^}/d' -e '/Measure/d' -e '/throughProtocol/d' > "$work/inheritance.ail"
-"$compiler" --safe "$work/inheritance.ail" -o "$work/inheritance"
+sed -n '/^```aila$/,/^```$/p' tech_doc/BACKLOG-OOP.md |
+    sed -e '/^```/d' -e '/^protocol Measure {/,/^}/d' -e '/Measure/d' -e '/throughProtocol/d' > "$work/inheritance.aila"
+"$compiler" --safe "$work/inheritance.aila" -o "$work/inheritance"
 "$work/inheritance"
 sed -e 's/public override method size(view self) -> i64 { return super.size() \* 2; }/public override method size(view self) -> Bytes { return Bytes("x"); }/' \
-    "$work/inheritance.ail" > "$work/wrong-override.ail"
-reject "OOP028 override does not preserve its public signature 'size'" "$work/wrong-override.ail"
-sed 's/public override method size/public method size/' "$work/inheritance.ail" > "$work/shadowed.ail"
-reject "OOP026 method must explicitly override its public ancestor 'size'" "$work/shadowed.ail"
-sed 's/^open class Page/class Page/' "$work/inheritance.ail" > "$work/closed-base.ail"
-reject "OOP021 base class must be open 'Page'" "$work/closed-base.ail"
-printf '%s\n' 'open class Page extends Page {}' > "$work/cycle.ail"
-reject "OOP022 inheritance cycle for 'Page'" "$work/cycle.ail"
-sed 's/init() { super.init(); }/init() {}/' "$work/inheritance.ail" > "$work/base-init.ail"
-reject "OOP023 super.init must be the first action of the constructor" "$work/base-init.ail"
+    "$work/inheritance.aila" > "$work/wrong-override.aila"
+reject "OOP028 override does not preserve its public signature 'size'" "$work/wrong-override.aila"
+sed 's/public override method size/public method size/' "$work/inheritance.aila" > "$work/shadowed.aila"
+reject "OOP026 method must explicitly override its public ancestor 'size'" "$work/shadowed.aila"
+sed 's/^open class Page/class Page/' "$work/inheritance.aila" > "$work/closed-base.aila"
+reject "OOP021 base class must be open 'Page'" "$work/closed-base.aila"
+printf '%s\n' 'open class Page extends Page {}' > "$work/cycle.aila"
+reject "OOP022 inheritance cycle for 'Page'" "$work/cycle.aila"
+sed 's/init() { super.init(); }/init() {}/' "$work/inheritance.aila" > "$work/base-init.aila"
+reject "OOP023 super.init must be the first action of the constructor" "$work/base-init.aila"
 
-cat > "$work/reborrow.ail" <<'AIL'
+cat > "$work/reborrow.aila" <<'AIL'
 protocol Setter { method set(use self, value: i64); }
 open class Base {
     count: i64;
@@ -275,15 +275,15 @@ setProtocol(use child, 20);
 if (child.total() !== 21 || (give child).finish() !== 20) { fail(); }
 write("super borrows and move ok\n");
 AIL
-"$compiler" --safe "$work/reborrow.ail" -o "$work/reborrow"
+"$compiler" --safe "$work/reborrow.aila" -o "$work/reborrow"
 [ "$("$work/reborrow")" = 'super borrows and move ok' ]
-"$compiler" --safe --release "$work/reborrow.ail" -o "$work/reborrow-release"
+"$compiler" --safe --release "$work/reborrow.aila" -o "$work/reborrow-release"
 [ "$("$work/reborrow-release")" = 'super borrows and move ok' ]
-sed 's/return super.consume();/super.consume(); return self.offset;/' "$work/reborrow.ail" > "$work/late-move.ail"
-reject 'OOP025 a consuming super call must be the returned expression' "$work/late-move.ail"
+sed 's/return super.consume();/super.consume(); return self.offset;/' "$work/reborrow.aila" > "$work/late-move.aila"
+reject 'OOP025 a consuming super call must be the returned expression' "$work/late-move.aila"
 printf '%s\n' 'Virtual calls, shared base layout, super dispatch and receiver restoration verified.'
 
-python3 - "$work/inheritance.ail" "$work/reordered.ail" <<'PY'
+python3 - "$work/inheritance.aila" "$work/reordered.aila" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -295,17 +295,17 @@ assert len(classes) == 3
 remainder = program[program.index(classes[-1]) + len(classes[-1]):]
 output.write_text("\n\n".join(reversed(classes)) + remainder)
 PY
-"$compiler" --safe "$work/reordered.ail" -o "$work/reordered"
+"$compiler" --safe "$work/reordered.aila" -o "$work/reordered"
 "$work/reordered"
-printf '%s\n' 'open class First extends Second {}' 'open class Second extends First {}' > "$work/cyclic-bases.ail"
-reject "OOP022 inheritance cycle for 'First'" "$work/cyclic-bases.ail"
-sed 's/extends DoublePage/extends DoublePage, Page/' "$work/inheritance.ail" > "$work/multiple-bases.ail"
-reject 'OOP029 a class has one immediate base' "$work/multiple-bases.ail"
-sed 's/super.size()/super.absent()/' "$work/inheritance.ail" > "$work/no-super.ail"
-reject "OOP024 super has no accessible parent implementation 'absent'" "$work/no-super.ail"
-printf '%s\n' 'super.size();' > "$work/outside-super.ail"
-reject "OOP024 super has no accessible parent implementation 'size'" "$work/outside-super.ail"
-cat > "$work/partial-self.ail" <<'AIL'
+printf '%s\n' 'open class First extends Second {}' 'open class Second extends First {}' > "$work/cyclic-bases.aila"
+reject "OOP022 inheritance cycle for 'First'" "$work/cyclic-bases.aila"
+sed 's/extends DoublePage/extends DoublePage, Page/' "$work/inheritance.aila" > "$work/multiple-bases.aila"
+reject 'OOP029 a class has one immediate base' "$work/multiple-bases.aila"
+sed 's/super.size()/super.absent()/' "$work/inheritance.aila" > "$work/no-super.aila"
+reject "OOP024 super has no accessible parent implementation 'absent'" "$work/no-super.aila"
+printf '%s\n' 'super.size();' > "$work/outside-super.aila"
+reject "OOP024 super has no accessible parent implementation 'size'" "$work/outside-super.aila"
+cat > "$work/partial-self.aila" <<'AIL'
 open class Page {
     public virtual method size(view self) -> i64 { return 2; }
     init() { self.size(); }
@@ -315,42 +315,42 @@ class Child extends Page {
     public override method size(view self) -> i64 { return 17; }
 }
 AIL
-reject 'OOP010 cannot lend or move the object during initialization' "$work/partial-self.ail"
+reject 'OOP010 cannot lend or move the object during initialization' "$work/partial-self.aila"
 printf '%s\n' 'Declaration order and inheritance diagnostics verified.'
 
-sed -n '/^```ail$/,/^```$/p' tech_doc/BACKLOG-OOP.md | sed '/^```/d' > "$work/protocol.ail"
-"$compiler" --safe "$work/protocol.ail" -o "$work/protocol"
+sed -n '/^```aila$/,/^```$/p' tech_doc/BACKLOG-OOP.md | sed '/^```/d' > "$work/protocol.aila"
+"$compiler" --safe "$work/protocol.aila" -o "$work/protocol"
 "$work/protocol"
-"$compiler" --safe --release "$work/protocol.ail" -o "$work/protocol-release"
+"$compiler" --safe --release "$work/protocol.aila" -o "$work/protocol-release"
 "$work/protocol-release"
-cp "$work/protocol.ail" "$work/repeated-impl.ail"
-printf '%s\n' 'impl Measure for Page;' >> "$work/repeated-impl.ail"
-reject "OOP034 duplicate protocol conformance 'Measure'" "$work/repeated-impl.ail"
+cp "$work/protocol.aila" "$work/repeated-impl.aila"
+printf '%s\n' 'impl Measure for Page;' >> "$work/repeated-impl.aila"
+reject "OOP034 duplicate protocol conformance 'Measure'" "$work/repeated-impl.aila"
 sed 's/method size(view self) -> i64;/method size(use self) -> i64;/' \
-    "$work/protocol.ail" > "$work/wrong-protocol.ail"
-reject "OOP033 protocol method has an incompatible signature 'size'" "$work/wrong-protocol.ail"
+    "$work/protocol.aila" > "$work/wrong-protocol.aila"
+reject "OOP033 protocol method has an incompatible signature 'size'" "$work/wrong-protocol.aila"
 sed 's/method size(view self) -> i64;/method unavailable(view self) -> i64;/' \
-    "$work/protocol.ail" > "$work/missing-protocol.ail"
-reject "OOP032 conformance needs a public method 'unavailable'" "$work/missing-protocol.ail"
-printf '%s\n' 'protocol Measure {}' 'const value = new Measure();' > "$work/new-protocol.ail"
-reject "OOP001 expected a class 'Measure'" "$work/new-protocol.ail"
+    "$work/protocol.aila" > "$work/missing-protocol.aila"
+reject "OOP032 conformance needs a public method 'unavailable'" "$work/missing-protocol.aila"
+printf '%s\n' 'protocol Measure {}' 'const value = new Measure();' > "$work/new-protocol.aila"
+reject "OOP001 expected a class 'Measure'" "$work/new-protocol.aila"
 
 mkdir -p "$work/decoder-api/src"
-cat > "$work/decoder-api/ailang.toml" <<'TOML'
+cat > "$work/decoder-api/aila.toml" <<'TOML'
 [package]
 name = "decoder-api"
 version = "0.1.0"
 mode = "safe"
 TOML
-cat > "$work/decoder-api/src/lib.ail" <<'AIL'
+cat > "$work/decoder-api/src/lib.aila" <<'AIL'
 export protocol Decoder { method decode(view self, byte: i64) -> i64; }
 export function decode(view reader: Decoder, byte: i64) -> i64 { return reader.decode(byte); }
 AIL
-sha256sum "$work/decoder-api/src/lib.ail" > "$work/decoder-api.sha256"
+sha256sum "$work/decoder-api/src/lib.aila" > "$work/decoder-api.sha256"
 
 for number in 1 2 3; do
     mkdir -p "$work/decoder-$number/src"
-    cat > "$work/decoder-$number/ailang.toml" <<EOF
+    cat > "$work/decoder-$number/aila.toml" <<EOF
 [package]
 name = "decoder-$number"
 version = "0.1.0"
@@ -359,7 +359,7 @@ mode = "safe"
 [dependencies]
 api = { path = "../decoder-api" }
 EOF
-    cat > "$work/decoder-$number/src/lib.ail" <<EOF
+    cat > "$work/decoder-$number/src/lib.aila" <<EOF
 import { Decoder } from "api";
 export class Format {
     public method decode(view self, byte: i64) -> i64 { return byte + $number; }
@@ -369,7 +369,7 @@ EOF
 done
 
 mkdir -p "$work/decoding/src"
-cat > "$work/decoding/ailang.toml" <<'TOML'
+cat > "$work/decoding/aila.toml" <<'TOML'
 [package]
 name = "decoding"
 version = "0.1.0"
@@ -380,7 +380,7 @@ api = { path = "../decoder-api" }
 one = { path = "../decoder-1" }
 two = { path = "../decoder-2" }
 TOML
-cat > "$work/decoding/src/main.ail" <<'AIL'
+cat > "$work/decoding/src/main.aila" <<'AIL'
 import { decode } from "api";
 import { Format as First } from "one";
 import { Format as Second } from "two";
@@ -389,53 +389,53 @@ const first = new First();
 const second = new Second();
 if (decode(view first, 12) !== 13 || decode(view second, 12) !== 14) { fail(); }
 AIL
-"$compiler" --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode"
+"$compiler" --package --manifest-path "$work/decoding/aila.toml" -o "$work/decode"
 "$work/decode"
-"$compiler" --release --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode-release"
+"$compiler" --release --package --manifest-path "$work/decoding/aila.toml" -o "$work/decode-release"
 "$work/decode-release"
-printf '%s\n' 'three = { path = "../decoder-3" }' >> "$work/decoding/ailang.toml"
-cat >> "$work/decoding/src/main.ail" <<'AIL'
+printf '%s\n' 'three = { path = "../decoder-3" }' >> "$work/decoding/aila.toml"
+cat >> "$work/decoding/src/main.aila" <<'AIL'
 import { Format as Third } from "three";
 const third = new Third();
 if (decode(view third, 12) !== 15) { fail(); }
 AIL
-"$compiler" --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode"
+"$compiler" --package --manifest-path "$work/decoding/aila.toml" -o "$work/decode"
 "$work/decode"
-"$compiler" --release --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode-release"
+"$compiler" --release --package --manifest-path "$work/decoding/aila.toml" -o "$work/decode-release"
 "$work/decode-release"
-sed -i 's/return byte + 3;/if (byte < 0) { throw 73; } return byte + 3;/' "$work/decoder-3/src/lib.ail"
-cat >> "$work/decoding/src/main.ail" <<'AIL'
+sed -i 's/return byte + 3;/if (byte < 0) { throw 73; } return byte + 3;/' "$work/decoder-3/src/lib.aila"
+cat >> "$work/decoding/src/main.aila" <<'AIL'
 try { decode(view third, -1); fail(); }
 catch (error) { if (error !== 73) { throw error; } }
 if (decode(view first, 15) !== 16 || decode(view third, 15) !== 18) { fail(); }
 AIL
-"$compiler" --release --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode-release"
+"$compiler" --release --package --manifest-path "$work/decoding/aila.toml" -o "$work/decode-release"
 "$work/decode-release"
 sha256sum --check --status "$work/decoder-api.sha256"
-cat >> "$work/decoding/src/main.ail" <<'AIL'
+cat >> "$work/decoding/src/main.aila" <<'AIL'
 import { Decoder } from "api";
 impl Decoder for Third;
 AIL
-reject 'OOP031 conformance belongs in the class package' "$work/decoding/src/main.ail" --manifest-path "$work/decoding/ailang.toml"
+reject 'OOP031 conformance belongs in the class package' "$work/decoding/src/main.aila" --manifest-path "$work/decoding/aila.toml"
 printf '%s\n' 'Protocol dispatch, inherited conformance and independent third implementation verified.'
 
 sed -i 's/export class Format/export open class Format/; s/public method decode/public virtual method decode/' \
-    "$work/decoder-1/src/lib.ail"
-printf '%s\n' 'parent = { path = "../decoder-1" }' >> "$work/decoder-3/ailang.toml"
-cat > "$work/decoder-3/src/lib.ail" <<'AIL'
+    "$work/decoder-1/src/lib.aila"
+printf '%s\n' 'parent = { path = "../decoder-1" }' >> "$work/decoder-3/aila.toml"
+cat > "$work/decoder-3/src/lib.aila" <<'AIL'
 import { Format as Parent } from "parent";
 export class Format extends Parent {
     init() { super.init(); }
     public override method decode(view self, byte: i64) -> i64 { return super.decode(byte) + 2; }
 }
 AIL
-sed -i '/^try { decode(view third/,$d' "$work/decoding/src/main.ail"
-"$compiler" --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode"
+sed -i '/^try { decode(view third/,$d' "$work/decoding/src/main.aila"
+"$compiler" --package --manifest-path "$work/decoding/aila.toml" -o "$work/decode"
 "$work/decode"
-"$compiler" --release --package --manifest-path "$work/decoding/ailang.toml" -o "$work/decode-release"
+"$compiler" --release --package --manifest-path "$work/decoding/aila.toml" -o "$work/decode-release"
 "$work/decode-release"
 
-cat > "$work/owned-protocol.ail" <<'AIL'
+cat > "$work/owned-protocol.aila" <<'AIL'
 import { openRead } from "std/bytes";
 protocol Closer { method finish(take self) -> i64; }
 open class Base {
@@ -458,16 +458,16 @@ while (trial < 300) {
     trial = trial + 1;
 }
 AIL
-"$compiler" --manifest-path "$work/ailang.toml" "$work/owned-protocol.ail" -o "$work/owned-protocol" 2>"$work/compiler.err"
+"$compiler" --manifest-path "$work/aila.toml" "$work/owned-protocol.aila" -o "$work/owned-protocol" 2>"$work/compiler.err"
 (cd "$work" && ulimit -n 32 && ./owned-protocol 2> run.err)
 [ ! -s "$work/run.err" ]
-"$compiler" --release --manifest-path "$work/ailang.toml" "$work/owned-protocol.ail" -o "$work/owned-protocol-release"
+"$compiler" --release --manifest-path "$work/aila.toml" "$work/owned-protocol.aila" -o "$work/owned-protocol-release"
 (cd "$work" && ulimit -n 32 && ./owned-protocol-release 2> release.err)
 [ ! -s "$work/release.err" ]
 printf '%s\n' 'Cross-package inheritance and cleanup through consuming protocol dispatch verified.'
 
 printf 'A' > "$work/payload"
-cat > "$work/owned-fields.ail" <<'AIL'
+cat > "$work/owned-fields.aila" <<'AIL'
 import { openRead, readInto, bufferByteAt } from "std/bytes";
 
 class Input {
@@ -494,16 +494,16 @@ const file = openRead(Bytes("payload"));
 const owner = new Box(give file);
 if (owner.capacity() !== 1 || (use owner).next() !== 65) { fail(); }
 AIL
-"$compiler" --manifest-path "$work/ailang.toml" "$work/owned-fields.ail" -o "$work/owned-fields" 2>"$work/compiler.err"
+"$compiler" --manifest-path "$work/aila.toml" "$work/owned-fields.aila" -o "$work/owned-fields" 2>"$work/compiler.err"
 (cd "$work" && ./owned-fields)
-sed 's/public method next(use self)/public method next(view self)/' "$work/owned-fields.ail" > "$work/view-fields.ail"
-reject 'OOP013 a view cannot mutate or transfer the object' "$work/view-fields.ail" --manifest-path "$work/ailang.toml"
+sed 's/public method next(use self)/public method next(view self)/' "$work/owned-fields.aila" > "$work/view-fields.aila"
+reject 'OOP013 a view cannot mutate or transfer the object' "$work/view-fields.aila" --manifest-path "$work/aila.toml"
 sed 's/readInto(use self.file, use self.buffer, 1)/readInto(give self.file, use self.buffer, 1)/' \
-    "$work/owned-fields.ail" > "$work/move-field.ail"
-reject 'OOP038 an owned field can be borrowed through its instance' "$work/move-field.ail" --manifest-path "$work/ailang.toml"
+    "$work/owned-fields.aila" > "$work/move-field.aila"
+reject 'OOP038 an owned field can be borrowed through its instance' "$work/move-field.aila" --manifest-path "$work/aila.toml"
 printf '%s\n' 'Scoped borrowing through composed File, Buffer and class fields verified.'
 
-cat > "$work/constructor-failures.ail" <<'AIL'
+cat > "$work/constructor-failures.aila" <<'AIL'
 import { close, openRead } from "std/bytes";
 
 open class Base {
@@ -541,7 +541,7 @@ while (trial < 1000) {
     trial = trial + 1;
 }
 AIL
-"$compiler" --manifest-path "$work/ailang.toml" "$work/constructor-failures.ail" -o "$work/constructor-failures" 2>"$work/compiler.err"
+"$compiler" --manifest-path "$work/aila.toml" "$work/constructor-failures.aila" -o "$work/constructor-failures" 2>"$work/compiler.err"
 (cd "$work" && ulimit -n 32 && ./constructor-failures 2>run.err)
 [ ! -s "$work/run.err" ]
 printf '%s\n' 'Argument evaluation, base failure and derived failure preserve resource ownership.'

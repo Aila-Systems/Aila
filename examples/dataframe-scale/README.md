@@ -4,28 +4,28 @@ Run these commands from the project root with the native Linux SDK. The
 scripts accept the exact compiler binary used to build each program.
 
 ~~~sh
-AILANG=ailang
-AILANGC=ailangc
-"$AILANG" build --release --manifest-path examples/dataframe-scale/ailang.toml \
+AILA=aila
+AILAC=ailac
+"$AILA" build --release --manifest-path examples/dataframe-scale/aila.toml \
     --target-dir target/dataframe-scale
-"$AILANG" build --release --manifest-path examples/dataframe-scale/benchmark/ailang.toml \
+"$AILA" build --release --manifest-path examples/dataframe-scale/benchmark/aila.toml \
     --target-dir target/dataframe-benchmark
 
 python3 -B examples/dataframe-scale/measure.py \
-    target/dataframe-scale/release/dataframe-scale "$(command -v "$AILANGC")" \
+    target/dataframe-scale/release/dataframe-scale "$(command -v "$AILAC")" \
     --rows 1000000 --workers 6 --seed 17
 python3 -B examples/dataframe-scale/measure.py \
-    target/dataframe-scale/release/dataframe-scale "$(command -v "$AILANGC")" \
+    target/dataframe-scale/release/dataframe-scale "$(command -v "$AILAC")" \
     --rows 10000000 --workers 12 --seed 17
 
 python3 -B examples/dataframe-scale/measure-computation.py \
-    target/dataframe-benchmark/release/dataframe-benchmark "$(command -v "$AILANGC")" \
+    target/dataframe-benchmark/release/dataframe-benchmark "$(command -v "$AILAC")" \
     references 1000000 --workers 4 --seed 17
 python3 -B examples/dataframe-scale/measure-computation.py \
-    target/dataframe-benchmark/release/dataframe-benchmark "$(command -v "$AILANGC")" \
+    target/dataframe-benchmark/release/dataframe-benchmark "$(command -v "$AILAC")" \
     references 10000000 --workers 12 --seed 17
 python3 -B examples/dataframe-scale/measure-computation.py \
-    target/dataframe-benchmark/release/dataframe-benchmark "$(command -v "$AILANGC")" \
+    target/dataframe-benchmark/release/dataframe-benchmark "$(command -v "$AILAC")" \
     frames 100000
 ~~~
 

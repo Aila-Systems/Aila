@@ -1,4 +1,4 @@
-"""Specialize the AILang numeric kernels and calculate their expected digests."""
+"""Specialize the Aila numeric kernels and calculate their expected digests."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -184,8 +184,8 @@ def float_check(kind):
 }}"""
 
 
-def ailang_source():
-    harness = Path(__file__).with_name("numbers.ail").read_text()
+def aila_source():
+    harness = Path(__file__).with_name("numbers.aila").read_text()
     functions = []
     select = []
     run = []
@@ -290,4 +290,4 @@ def oracle(kernel, work, seed):
 
 
 if __name__ == "__main__":
-    print(ailang_source(), end="")
+    print(aila_source(), end="")

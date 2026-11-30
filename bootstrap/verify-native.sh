@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-seed=${1:-target/native/ailangc}
+seed=${1:-target/native/ailac}
 installed=1
 if [ "$#" -eq 0 ] && [ ! -x "$seed" ]; then
     sha256sum --check bootstrap/seed/SHA256SUMS
-    seed=bootstrap/seed/ailangc-linux-x86_64
+    seed=bootstrap/seed/ailac-linux-x86_64
     installed=0
 fi
 root=$(mktemp -d)
@@ -18,14 +18,14 @@ fi
 cp "$selected" "$root/seed"
 mkdir -p "$root/compiler" "$root/tools/build/src" "$root/tools/rule-text/src" \
     "$root/toolchain-probe/src" "$root/toolchain-probe/tests"
-cp -R compiler/ailang.toml compiler/src "$root/compiler/"
-cp tools/build/ailang.toml tools/build/*.ail "$root/tools/build/"
-cp tools/build/src/main.ail "$root/tools/build/src/"
-cp tools/rule-text/ailang.toml "$root/tools/rule-text/"
-cp tools/rule-text/src/*.ail "$root/tools/rule-text/src/"
+cp -R compiler/aila.toml compiler/src "$root/compiler/"
+cp tools/build/aila.toml tools/build/*.aila "$root/tools/build/"
+cp tools/build/src/main.aila "$root/tools/build/src/"
+cp tools/rule-text/aila.toml "$root/tools/rule-text/"
+cp tools/rule-text/src/*.aila "$root/tools/rule-text/src/"
 cp -R stdlib "$root/stdlib"
-cp examples/script/hello.ail examples/script/echo.ail "$root/"
-printf 'AILang\000\377\n' > "$root/input"
+cp examples/script/hello.aila examples/script/echo.aila "$root/"
+printf 'Aila\000\377\n' > "$root/input"
 
 isolated() {
     bwrap --unshare-all --die-with-parent --clearenv --bind "$root" / --chdir / "$@"
@@ -41,54 +41,54 @@ check_image() {
 }
 
 check_image "$root/seed"
-isolated /seed --package --manifest-path /compiler/ailang.toml -o /stage1
-isolated /stage1 --package --manifest-path /compiler/ailang.toml -o /stage2
-isolated /stage2 --package --manifest-path /compiler/ailang.toml -o /stage3
+isolated /seed --package --manifest-path /compiler/aila.toml -o /stage1
+isolated /stage1 --package --manifest-path /compiler/aila.toml -o /stage2
+isolated /stage2 --package --manifest-path /compiler/aila.toml -o /stage3
 cmp "$root/stage2" "$root/stage3"
 if [ "$installed" = 1 ]; then cmp "$root/stage3" "$root/seed"; fi
-isolated /stage3 --safe --check /compiler/src/core-operands.ail
-cat > "$root/compiler/src/core-operands-probe.ail" <<'AIL'
-import { operandRoles, loweredOperandRoles } from "./core-operands.ail";
+isolated /stage3 --safe --check /compiler/src/core-operands.aila
+cat > "$root/compiler/src/core-operands-probe.aila" <<'AIL'
+import { operandRoles, loweredOperandRoles } from "./core-operands.aila";
 if (operandRoles(2) !== 9 || operandRoles(34) !== 53 || loweredOperandRoles(19) !== 43) { fail(); }
 AIL
-isolated /stage3 --safe /compiler/src/core-operands-probe.ail -o /core-operands-probe
+isolated /stage3 --safe /compiler/src/core-operands-probe.aila -o /core-operands-probe
 isolated /core-operands-probe
-unsafe=/compiler/src/unsafe-core-operands.ail
-cp "$root/compiler/src/core-operands.ail" "$root$unsafe"
+unsafe=/compiler/src/unsafe-core-operands.aila
+cp "$root/compiler/src/core-operands.aila" "$root$unsafe"
 printf '%s\n' 'export function badOperand() { return memory[0]; }' >> "$root$unsafe"
 status=0
 isolated /stage3 --safe --check "$unsafe" > "$root/unsafe.out" 2> "$root/unsafe.err" || status=$?
 [ "$status" = 2 ]
 grep -Fq "SAFE001 raw operation is unavailable in safe mode 'memory'" "$root/unsafe.err"
-isolated /stage3 /tools/build/src/main.ail -o /bootstrap-build
-isolated /bootstrap-build /stage3 build --manifest-path /tools/build/ailang.toml
-builder=/tools/build/target/debug/ailang-build
+isolated /stage3 /tools/build/src/main.aila -o /bootstrap-build
+isolated /bootstrap-build /stage3 build --manifest-path /tools/build/aila.toml
+builder=/tools/build/target/debug/aila-build
 check_image "$root$builder"
-printf '%s\n' '[package]' 'name = "probe"' 'version = "0.1.0"' > "$root/toolchain-probe/ailang.toml"
-cp examples/script/hello.ail "$root/toolchain-probe/src/main.ail"
-printf '%s\n' 'write("native test ok\n");' > "$root/toolchain-probe/tests/case.ail"
-isolated "$builder" /stage3 build --manifest-path /toolchain-probe/ailang.toml 2> "$root/builder.log"
+printf '%s\n' '[package]' 'name = "probe"' 'version = "0.1.0"' > "$root/toolchain-probe/aila.toml"
+cp examples/script/hello.aila "$root/toolchain-probe/src/main.aila"
+printf '%s\n' 'write("native test ok\n");' > "$root/toolchain-probe/tests/case.aila"
+isolated "$builder" /stage3 build --manifest-path /toolchain-probe/aila.toml 2> "$root/builder.log"
 check_image "$root/toolchain-probe/target/debug/probe"
 isolated /toolchain-probe/target/debug/probe > "$root/built.actual"
-printf 'Привет, AILang!\n' > "$root/built.expected"
+printf 'Привет, Aila!\n' > "$root/built.expected"
 cmp "$root/built.expected" "$root/built.actual"
-isolated "$builder" /stage3 test --manifest-path /toolchain-probe/ailang.toml \
+isolated "$builder" /stage3 test --manifest-path /toolchain-probe/aila.toml \
     > "$root/builder.test" 2>> "$root/builder.log"
 grep -Fxq 'native test ok' "$root/builder.test"
-grep -Fxq 'PASS case.ail' "$root/builder.log"
+grep -Fxq 'PASS case.aila' "$root/builder.log"
 
 for example in hello echo; do
-    isolated /stage3 "/$example.ail" -o "/$example"
+    isolated /stage3 "/$example.aila" -o "/$example"
     check_image "$root/$example"
 done
 isolated /hello > "$root/result"
-printf 'Привет, AILang!\n' > "$root/expected"
+printf 'Привет, Aila!\n' > "$root/expected"
 cmp "$root/result" "$root/expected"
 isolated /echo < "$root/input" > "$root/result"
 cmp "$root/result" "$root/input"
-printf '%s\n' 'const value = 1;' 'value = 2;' > "$root/invalid.ail"
+printf '%s\n' 'const value = 1;' 'value = 2;' > "$root/invalid.aila"
 status=0
-isolated /stage3 /invalid.ail -o /invalid > "$root/invalid.out" 2> "$root/invalid.err" || status=$?
+isolated /stage3 /invalid.aila -o /invalid > "$root/invalid.out" 2> "$root/invalid.err" || status=$?
 [ "$status" = 2 ]
 [ ! -e "$root/invalid" ]
 grep -Fxq "2:1: cannot assign to const 'value'" "$root/invalid.err"
@@ -96,26 +96,26 @@ check_image "$root/stage3"
 
 for package in tools/packet examples/packet; do
     mkdir -p "$root/$package"
-    cp -R "$package/ailang.toml" "$package/src" "$root/$package/"
+    cp -R "$package/aila.toml" "$package/src" "$root/$package/"
 done
 for tool in core-assembler probe format; do
     mkdir -p "$root/tools/$tool"
-    cp -R "tools/$tool/ailang.toml" "tools/$tool/src" "$root/tools/$tool/"
+    cp -R "tools/$tool/aila.toml" "tools/$tool/src" "$root/tools/$tool/"
 done
-isolated "$builder" /stage3 build --manifest-path /tools/format/ailang.toml
-formatter=/tools/format/target/debug/ailang-fmt
+isolated "$builder" /stage3 build --manifest-path /tools/format/aila.toml
+formatter=/tools/format/target/debug/aila-fmt
 check_image "$root$formatter"
-printf 'write  ("native fmt ok\\n") ;\n' > "$root/unformatted.ail"
-isolated "$formatter" auto /unformatted.ail /unformatted.ail > "$root/formatted.ail"
+printf 'write  ("native fmt ok\\n") ;\n' > "$root/unformatted.aila"
+isolated "$formatter" auto /unformatted.aila /unformatted.aila > "$root/formatted.aila"
 printf 'write("native fmt ok\\n");\n' > "$root/formatted.expected"
-cmp "$root/formatted.expected" "$root/formatted.ail"
-cp examples/packet/position.ail examples/packet/position-regression.ail \
+cmp "$root/formatted.expected" "$root/formatted.aila"
+cp examples/packet/position.aila examples/packet/position-regression.aila \
     examples/packet/late-packet.trace "$root/examples/packet/"
-isolated "$builder" /stage3 build --manifest-path /tools/packet/ailang.toml
-isolated "$builder" /stage3 build --manifest-path /examples/packet/ailang.toml
+isolated "$builder" /stage3 build --manifest-path /tools/packet/aila.toml
+isolated "$builder" /stage3 build --manifest-path /examples/packet/aila.toml
 packet=/examples/packet
 replay=$packet/target/debug/packet-replay
-isolated "$replay" "$packet/late-packet.trace" "$packet/position.ail" "$packet/position-regression.ail" \
+isolated "$replay" "$packet/late-packet.trace" "$packet/position.aila" "$packet/position-regression.aila" \
     > "$root/packet.actual"
 IFS= read -r status < "$root/packet.actual"
 [ "$status" = 1 ]

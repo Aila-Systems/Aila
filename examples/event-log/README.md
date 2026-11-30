@@ -3,10 +3,10 @@
 Пример дописывает события в файл AILTR v1 и читает их после перезапуска. Событие хранит позицию, идентификатор корреляции и значение `i64`. Идентификатор может повторяться. Позиции идут подряд начиная с 1.
 
 ```sh
-native/ailang run --manifest-path examples/event-log/ailang.toml -- append events.ailtr 305 11
+native/aila run --manifest-path examples/event-log/aila.toml -- append events.ailtr 305 11
 printf '305\t-1\n42\t13\n' |
-  native/ailang run --manifest-path examples/event-log/ailang.toml -- append-batch events.ailtr
-native/ailang run --manifest-path examples/event-log/ailang.toml -- replay events.ailtr
+  native/aila run --manifest-path examples/event-log/aila.toml -- append-batch events.ailtr
+native/aila run --manifest-path examples/event-log/aila.toml -- replay events.ailtr
 sh examples/event-log/check.sh
 ```
 

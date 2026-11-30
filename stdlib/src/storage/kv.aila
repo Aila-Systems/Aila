@@ -1,0 +1,178 @@
+import { I64List } from "../collections.aila";
+import { checkedAddI64 } from "../int.aila";
+import { appendBufferI64, bufferLength, bufferReadI64, bufferReadToken, setBufferI64 } from "../internal/buffers.aila";
+import { I64Lookup, StringI64Map, StringI64Snapshot } from "../string-map.aila";
+import { String } from "../string.aila";
+
+export class KeyValueRead {
+    available: i64;
+    stored: i64;
+    instance: i64;
+    stamp: i64;
+
+    init(present: i64, value: i64, instance: i64, stamp: i64) {
+        self.available = present !== 0;
+        self.stored = value;
+        self.instance = instance;
+        self.stamp = stamp;
+    }
+
+    public method present(view self) -> i64 { return self.available; }
+
+    public method value(view self) -> i64 {
+        if (!self.available) { throw -2; }
+        return self.stored;
+    }
+
+    method belongs(view self, instance: i64, stamp: i64) -> i64 {
+        return self.available && self.instance === instance && self.stamp === stamp;
+    }
+
+    // A version identifies one published value in the originating store.
+    public method sameVersion(view self, view other: KeyValueRead) -> i64 {
+        return self.available && other.belongs(self.instance, self.stamp);
+    }
+}
+
+export protocol KeyValueStore {
+    method read(view self, view key: String) -> KeyValueRead io;
+    method insert(use self, view key: String, value: i64) -> i64 io;
+    method replace(use self, view key: String, view expected: KeyValueRead, value: i64) -> i64 io;
+    method remove(use self, view key: String, view expected: KeyValueRead) -> i64 io;
+}
+
+export class KeyValueSnapshot {
+    keys: StringI64Snapshot;
+    entries: I64List;
+    identity: i64;
+
+    init(take keys: StringI64Snapshot, take entries: I64List, identity: i64) {
+        if (keys.length() * 2 !== entries.length()) { throw -2101; }
+        self.keys = give keys;
+        self.entries = give entries;
+        self.identity = identity;
+    }
+
+    public method length(view self) -> i64 { return self.keys.length(); }
+
+    public method keyAt(view self, index: i64) -> String {
+        const key = self.keys.keyAt(index);
+        return give key;
+    }
+
+    public method entryAt(view self, index: i64) -> KeyValueRead {
+        if (index < 0 || index >= self.length()) { throw -2101; }
+        const row = index * 2;
+        const value = new KeyValueRead(true, self.entries.at(row), self.identity, self.entries.at(row + 1));
+        return give value;
+    }
+}
+
+// The map holds byte offsets into fixed-width value/version rows. An erased
+// row holds the next free offset in its value cell, with version zero.
+export class MemoryKeyValueStore {
+    keys: StringI64Map;
+    entries: Buffer<Byte>;
+    identity: i64;
+    stamp: i64;
+    free: i64;
+
+    init(maxKeys: i64, keyByteLimit: i64) {
+        if (maxKeys < 0 || maxKeys > 67108864) { throw -2101; }
+        const entries = Buffer.bytes(maxKeys * 16);
+        self.identity = bufferReadToken(use entries);
+        self.entries = give entries;
+        self.keys = new StringI64Map(maxKeys, keyByteLimit);
+        self.stamp = 0;
+        self.free = -1;
+    }
+
+    public method length(view self) -> i64 { return self.keys.length(); }
+
+    method offset(view self, view key: String) -> i64 {
+        const slot: I64Lookup = self.keys.get(view key);
+        if (!slot.found()) { return -1; }
+        return slot.value();
+    }
+
+    method readOffset(view self, offset: i64) -> KeyValueRead {
+        if (offset < 0) {
+            const missing = new KeyValueRead(false, 0, self.identity, 0);
+            return give missing;
+        }
+        const value = bufferReadI64(self.identity, offset);
+        const version = bufferReadI64(self.identity, offset + 8);
+        const result = new KeyValueRead(true, value, self.identity, version);
+        return give result;
+    }
+
+    public method read(view self, view key: String) -> KeyValueRead {
+        const result = self.readOffset(self.offset(view key));
+        return give result;
+    }
+
+    public method insert(use self, view key: String, value: i64) -> i64 {
+        if (self.offset(view key) >= 0) { return false; }
+        const version = checkedAddI64(self.stamp, 1);
+        let offset = self.free;
+        let nextFree = -1;
+        if (offset < 0) { offset = bufferLength(use self.entries); }
+        else { nextFree = bufferReadI64(self.identity, offset); }
+        const previous: I64Lookup = (use self.keys).put(view key, offset);
+        // Map insertion checked the capacity before making the key visible.
+        if (self.free < 0) {
+            appendBufferI64(use self.entries, value);
+            appendBufferI64(use self.entries, version);
+        } else {
+            setBufferI64(use self.entries, offset, value);
+            setBufferI64(use self.entries, offset + 8, version);
+            self.free = nextFree;
+        }
+        self.stamp = version;
+        return true;
+    }
+
+    method matchingOffset(view self, view key: String, view expected: KeyValueRead) -> i64 {
+        const offset = self.offset(view key);
+        if (offset < 0) { return -1; }
+        const current = self.readOffset(offset);
+        if (!current.sameVersion(view expected)) { return -1; }
+        return offset;
+    }
+
+    public method replace(use self, view key: String, view expected: KeyValueRead, value: i64) -> i64 {
+        const offset = self.matchingOffset(view key, view expected);
+        if (offset < 0) { return false; }
+        const version = checkedAddI64(self.stamp, 1);
+        setBufferI64(use self.entries, offset, value);
+        setBufferI64(use self.entries, offset + 8, version);
+        self.stamp = version;
+        return true;
+    }
+
+    public method remove(use self, view key: String, view expected: KeyValueRead) -> i64 {
+        const offset = self.matchingOffset(view key, view expected);
+        if (offset < 0) { return false; }
+        (use self.keys).erase(view key);
+        setBufferI64(use self.entries, offset, self.free);
+        setBufferI64(use self.entries, offset + 8, 0);
+        self.free = offset;
+        return true;
+    }
+
+    public method snapshot(view self) -> KeyValueSnapshot {
+        const keys = self.keys.snapshot();
+        const length = keys.length() * 2;
+        const values = new I64List(length, length);
+        let index = 0;
+        while (index < keys.length()) {
+            const offset = keys.valueAt(index);
+            (use values).append(bufferReadI64(self.identity, offset));
+            (use values).append(bufferReadI64(self.identity, offset + 8));
+            index = index + 1;
+        }
+        const result = new KeyValueSnapshot(give keys, give values, self.identity);
+        return give result;
+    }
+}
+impl KeyValueStore for MemoryKeyValueStore;

@@ -1,0 +1,246 @@
+import { appendByte, bufferByteAt, bufferBytes, bufferLength, clearBuffer, setBufferByte } from "../bytes.aila";
+import { AtomicWrite, DirectoryContents } from "../directory.aila";
+import { callBufferBytes } from "../internal/buffers.aila";
+import { EntryName } from "../path.aila";
+import { Reader, Transfer, Writer, readSome, writeAll } from "../stream.aila";
+
+function appendNumber(use buffer: Buffer<Byte>, value: i64, size: i64) {
+    let remaining = value;
+    let index = 0;
+    while (index < size) {
+        appendByte(use buffer, remaining % 256);
+        remaining = remaining / 256;
+        index = index + 1;
+    }
+}
+
+function readNumber(use buffer: Buffer<Byte>, offset: i64, size: i64) -> i64 {
+    let result = 0;
+    let index = size;
+    while (index > 0) {
+        index = index - 1;
+        result = result * 256 + bufferByteAt(use buffer, offset + index);
+    }
+    return result;
+}
+
+function command(operation: i64, identity: i64, size: i64) -> Buffer<Byte> {
+    const input = Buffer.bytes(size);
+    appendByte(use input, operation);
+    appendNumber(use input, identity, 4);
+    return give input;
+}
+
+export protocol ZipReport {
+    method archiveBytes(view self) -> i64;
+    method expandedBytes(view self) -> i64;
+    method entries(view self) -> i64;
+}
+
+class OpenArchive {
+    bytes: i64;
+    total: i64;
+    count: i64;
+    token: i64;
+
+    init(size: i64) {
+        self.bytes = size;
+        self.total = 0;
+        self.count = 0;
+        self.token = 0;
+    }
+
+    public method opened(use self, identity: i64, count: i64, expanded: i64) {
+        self.token = identity;
+        self.count = count;
+        self.total = expanded;
+    }
+
+    public method archiveBytes(view self) -> i64 { return self.bytes; }
+    public method expandedBytes(view self) -> i64 { return self.total; }
+    public method entries(view self) -> i64 { return self.count; }
+    public method identity(view self) -> i64 { return self.token; }
+}
+impl ZipReport for OpenArchive;
+
+class ZipMember {
+    target: EntryName;
+    length: i64;
+
+    init(take target: EntryName, size: i64) {
+        self.target = give target;
+        self.length = size;
+    }
+
+    public method name(view self) -> EntryName {
+        const target = new EntryName(self.target.bytes());
+        return give target;
+    }
+
+    public method size(view self) -> i64 { return self.length; }
+}
+
+class ZipWriter {
+    adapter: Bytes;
+    identity: i64;
+    entry: i64;
+    bytes: i64;
+    block: i64;
+
+    init(adapter: Bytes, identity: i64, index: i64, size: i64, blockSize: i64) {
+        self.adapter = adapter;
+        self.identity = identity;
+        self.entry = index;
+        self.bytes = size;
+        self.block = blockSize;
+    }
+
+    public method run(use self, take destination: Writer) io {
+        const request = command(4, self.identity, 11);
+        appendNumber(use request, self.entry, 2);
+        appendNumber(use request, 0, 4);
+        const output = Buffer.bytes(self.block);
+        let offset = 0;
+        while (offset < self.bytes) {
+            let index = 0;
+            let position = offset;
+            while (index < 4) {
+                setBufferByte(use request, 7 + index, position % 256);
+                position = position / 256;
+                index = index + 1;
+            }
+            clearBuffer(use output);
+            let count = self.bytes - offset;
+            if (count > self.block) { count = self.block; }
+            const received = callBufferBytes(self.adapter, use request, 0, 11, use output, count);
+            if (received < 1 || received > count) { throw -74; }
+            const written: Transfer = writeAll(use destination, use output, 0, received);
+            if (written.error()) { throw written.error(); }
+            offset = offset + received;
+        }
+    }
+}
+impl AtomicWrite for ZipWriter;
+
+function checkNewTarget(use destination: DirectoryContents, view name: EntryName) {
+    try {
+        const existing = (use destination).metadataAt(view name);
+        if (existing.symbolicLink()) { throw -40; }
+        throw -17;
+    } catch (error) {
+        if (error !== -2) { throw error; }
+    }
+}
+
+export class Zip {
+    adapter: Bytes;
+    archiveLimit: i64;
+    expandedLimit: i64;
+    entryLimit: i64;
+    block: i64;
+
+    init(adapter: Bytes, maxArchiveBytes: i64, maxExpandedBytes: i64, maxEntries: i64, blockSize: i64) {
+        if (maxArchiveBytes < 0 || maxArchiveBytes > 4194304 || maxExpandedBytes < 0
+            || maxExpandedBytes > 67108864 || maxEntries < 1 || maxEntries > 128
+            || blockSize < 1 || blockSize > 16384) { throw -2101; }
+        self.adapter = adapter;
+        self.archiveLimit = maxArchiveBytes;
+        self.expandedLimit = maxExpandedBytes;
+        self.entryLimit = maxEntries;
+        self.block = blockSize;
+    }
+
+    method close(view self, identity: i64) io {
+        const request = command(2, identity, 5);
+        const reply = Buffer.bytes(0);
+        callBufferBytes(self.adapter, use request, 0, 5, use reply, 0);
+    }
+
+    method open(view self, use source: Reader) -> OpenArchive io {
+        const request = Buffer.bytes(self.archiveLimit + 8);
+        appendByte(use request, 1);
+        appendNumber(use request, self.entryLimit, 2);
+        appendNumber(use request, self.expandedLimit, 4);
+        let total = 0;
+        while (true) {
+            let count = self.archiveLimit - total + 1;
+            if (count > self.block) { count = self.block; }
+            const received = readSome(use source, use request, count);
+            if (received === 0) { break; }
+            if (received > self.archiveLimit - total) { throw -7; }
+            total = total + received;
+        }
+        const report = new OpenArchive(total);
+        const output = Buffer.bytes(10);
+        const written = callBufferBytes(self.adapter, use request, 0, total + 7, use output, 10);
+        if (written !== 10) { throw -74; }
+        const identity = readNumber(use output, 0, 4);
+        const files = readNumber(use output, 4, 2);
+        const expanded = readNumber(use output, 6, 4);
+        if (identity === 0) { throw -74; }
+        if (files > self.entryLimit || expanded > self.expandedLimit) {
+            self.close(identity);
+            throw -74;
+        }
+        (use report).opened(identity, files, expanded);
+        return give report;
+    }
+
+    method member(view self, identity: i64, index: i64) -> ZipMember io {
+        const request = command(3, identity, 7);
+        appendNumber(use request, index, 2);
+        const reply = Buffer.bytes(259);
+        const length = callBufferBytes(self.adapter, use request, 0, 7, use reply, 259);
+        if (length < 5) { throw -74; }
+        let offset = 4;
+        while (offset < length) {
+            const byte = bufferByteAt(use reply, offset);
+            if (byte < 32 || byte === 127 || byte === 58 || byte === 92) { throw -22; }
+            offset = offset + 1;
+        }
+        const name = new EntryName(bufferBytes(use reply, 4, length - 4));
+        const member = new ZipMember(give name, readNumber(use reply, 0, 4));
+        return give member;
+    }
+
+    public method verify(view self, use source: Reader) -> ZipReport io {
+        const archive = self.open(use source);
+        self.close(archive.identity());
+        const result: ZipReport = give archive;
+        return give result;
+    }
+
+    public method extract(view self, use source: Reader, use destination: DirectoryContents) -> ZipReport io {
+        const archive = self.open(use source);
+        const identity = archive.identity();
+        try {
+            let index = 0;
+            let remaining = archive.expandedBytes();
+            while (index < archive.entries()) {
+                const member = self.member(identity, index);
+                if (member.size() > remaining) { throw -74; }
+                remaining = remaining - member.size();
+                const name = member.name();
+                checkNewTarget(use destination, view name);
+                index = index + 1;
+            }
+            if (remaining !== 0) { throw -74; }
+            index = 0;
+            while (index < archive.entries()) {
+                const member = self.member(identity, index);
+                const name = member.name();
+                checkNewTarget(use destination, view name);
+                const writer = new ZipWriter(self.adapter, identity, index, member.size(), self.block);
+                const status = (use destination).atomicWrite(view name, use writer);
+                if (status !== 0) { throw 0 - status; }
+                index = index + 1;
+            }
+        } catch (error) {
+            try { self.close(identity); } catch (ignored) {}
+            throw error;
+        }
+        self.close(identity);
+        const result: ZipReport = give archive;
+        return give result;
+    }
+}

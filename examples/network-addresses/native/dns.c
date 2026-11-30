@@ -215,7 +215,7 @@ static int64_t lookup_name(const uint8_t *host, size_t length, int family, struc
     return result;
 }
 
-int64_t ailang_bytes_v1(const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
+int64_t aila_bytes_v1(const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
 {
     if (size == 1 && input[0] == 0) {
         char report[64];

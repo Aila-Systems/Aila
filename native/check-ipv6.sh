@@ -2,13 +2,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 project=$PWD
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 mkdir -p "$work/package/src"
-cp tests/native/owned-ipv6.ail "$work/package/src/main.ail"
-manifest=$work/package/ailang.toml
+cp tests/native/owned-ipv6.aila "$work/package/src/main.aila"
+manifest=$work/package/aila.toml
 cat > "$manifest" <<'TOML'
 [package]
 name = "owned-ipv6"
@@ -25,7 +25,7 @@ printf '%s\n' 'trusted-adapters = ["std/socket"]' >> "$manifest"
 for profile in debug release; do
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
-    AILANGC="$compiler" "$project/native/ailang" build ${flag:+"$flag"} --manifest-path "$manifest" 2> "$work/build"
+    AILAC="$compiler" "$project/native/aila" build ${flag:+"$flag"} --manifest-path "$manifest" 2> "$work/build"
     grep -Fxq 'Trusted adapter: std/socket' "$work/build"
     unshare --user --map-root-user --net sh -eu -c '
         ip link set lo up

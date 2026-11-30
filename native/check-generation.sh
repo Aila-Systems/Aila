@@ -2,27 +2,27 @@
 set -eu
 cd "$(dirname "$0")/.."
 project=$PWD
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-export AILANGC="$compiler"
-native/ailang build --manifest-path tools/build/ailang.toml --target-dir "$work/builder"
-export AILANGBUILD="$work/builder/debug/ailang-build"
+export AILAC="$compiler"
+native/aila build --manifest-path tools/build/aila.toml --target-dir "$work/builder"
+export AILABUILD="$work/builder/debug/aila-build"
 mkdir -p "$work/monitor/src" "$work/rules/src"
 
-cat > "$work/monitor/ailang.toml" <<'TOML'
+cat > "$work/monitor/aila.toml" <<'TOML'
 [package]
 name = "monitor"
 version = "0.1.0"
 [dependencies]
 rules = { path = "../rules" }
 [generate.prefix]
-tool = "src/generator.ail"
+tool = "src/generator.aila"
 args = ["two words", "", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17"]
 inputs = ["prefix.txt", "input1", "input2", "input3", "input4", "input5", "input6", "input7", "input8", "input9", "input10", "input11", "input12", "input13", "input14", "input15", "last.txt"]
-output = "prefix.ail"
+output = "prefix.aila"
 TOML
-cat > "$work/monitor/src/generator.ail" <<'AILANG'
+cat > "$work/monitor/src/generator.aila" <<'AILA'
 import { fileAppend, fileClose } from "std/fs";
 import { fileWriteAll } from "std/io";
 
@@ -40,7 +40,7 @@ copyBytes(8000, "prefix-runs\0");
 const count = fileAppend(8000);
 if (count < 0 || fileWriteAll(count, 8100, copyBytes(8100, "x")) < 0 || fileClose(count) < 0) { fail(); }
 write("export function prefix() { return 88; }\n");
-AILANG
+AILA
 printf X > "$work/monitor/prefix.txt"
 printf Z > "$work/monitor/last.txt"
 i=1
@@ -48,42 +48,42 @@ while [ "$i" -le 15 ]; do
     : > "$work/monitor/input$i"
     i=$((i + 1))
 done
-cat > "$work/monitor/src/main.ail" <<'AILANG'
-import { prefix } from "generated/prefix.ail";
+cat > "$work/monitor/src/main.aila" <<'AILA'
+import { prefix } from "generated/prefix.aila";
 import { checkOpen } from "rules";
 write(prefix()); write(checkOpen());
-AILANG
-cat > "$work/rules/ailang.toml" <<'TOML'
+AILA
+cat > "$work/rules/aila.toml" <<'TOML'
 [package]
 name = "rules"
 version = "0.1.0"
 [dependencies]
 probe = { path = "../probe" }
 [generate.probe]
-tool = "src/policy-compile.ail"
-inputs = ["policy.ail"]
-output = "policy.ail"
+tool = "src/policy-compile.aila"
+inputs = ["policy.aila"]
+output = "policy.aila"
 TOML
 for tool in probe rule-text; do
     mkdir -p "$work/$tool"
-    cp -R "tools/$tool/ailang.toml" "tools/$tool/src" "$work/$tool/"
+    cp -R "tools/$tool/aila.toml" "tools/$tool/src" "$work/$tool/"
 done
-cp examples/probe-policy/src/policy-compile.ail "$work/rules/src/"
-cp examples/monitor/policy.ail "$work/rules/policy.ail"
-cat > "$work/rules/src/lib.ail" <<'AILANG'
-import { monitorGiven } from "generated/policy.ail";
+cp examples/probe-policy/src/policy-compile.aila "$work/rules/src/"
+cp examples/monitor/policy.aila "$work/rules/policy.aila"
+cat > "$work/rules/src/lib.aila" <<'AILA'
+import { monitorGiven } from "generated/policy.aila";
 export function checkOpen() {
     if (monitorGiven(1, true, 2, 0, false, true, 0)) { return 89; }
     return 78;
 }
-AILANG
+AILA
 
-cli() { (cd "$work/monitor/src" && "$project/native/ailang" "$@"); }
+cli() { (cd "$work/monitor/src" && "$project/native/aila" "$@"); }
 artifact=$work/monitor/target/debug/monitor
 cli check
 [ ! -e "$artifact" ]
 [ "$(cat "$work/monitor/prefix-runs")" = x ]
-cached_generator=$(find "$work/monitor/target/.ailang-cache/debug" -name prefix.ail -type f)
+cached_generator=$(find "$work/monitor/target/.aila-cache/debug" -name prefix.aila -type f)
 generator_executable=$(dirname "$cached_generator")/.host/program
 generator_inode=$(stat -c %i "$generator_executable")
 sha256sum "$generator_executable" > "$work/generator.sha256"
@@ -103,7 +103,7 @@ sha256sum --status -c "$work/generator.sha256"
 "$artifact" > "$work/actual"
 printf XN > "$work/expected"
 cmp "$work/expected" "$work/actual"
-test -n "$(find "$work/monitor/target/generated" -name policy.ail -print -quit)"
+test -n "$(find "$work/monitor/target/generated" -name policy.aila -print -quit)"
 
 cached_inode=$(stat -c %i "$artifact")
 cli build 2> "$work/cache.err"
@@ -123,14 +123,14 @@ sha256sum --status -c "$work/generator.sha256"
 [ "$(cat "$work/monitor/prefix-runs")" = xxx ]
 [ "$(stat -c %i "$artifact")" = "$cached_inode" ]
 
-sed -i 's/probe.failures >= 3/probe.failures >= 2/' "$work/rules/policy.ail"
+sed -i 's/probe.failures >= 3/probe.failures >= 2/' "$work/rules/policy.aila"
 cli run > "$work/actual"
 printf XY > "$work/expected"
 cmp "$work/expected" "$work/actual"
 cp "$artifact" "$work/previous"
 find "$work/monitor/target/generated" -maxdepth 1 -type d | sort > "$work/snapshots"
 
-sed -i 's/probe.failures >= 2/probe.failures >= Down/' "$work/rules/policy.ail"
+sed -i 's/probe.failures >= 2/probe.failures >= Down/' "$work/rules/policy.aila"
 status=0
 cli build > "$work/stdout" 2> "$work/stderr" || status=$?
 [ "$status" = 2 ]
@@ -139,11 +139,11 @@ cmp "$artifact" "$work/previous"
 find "$work/monitor/target/generated" -maxdepth 1 -type d | sort > "$work/after"
 cmp "$work/snapshots" "$work/after"
 
-sed -i 's/probe.failures >= Down/probe.failures >= 2/' "$work/rules/policy.ail"
-sed -i 's|generated/prefix.ail|generated/missing.ail|' "$work/monitor/src/main.ail"
+sed -i 's/probe.failures >= Down/probe.failures >= 2/' "$work/rules/policy.aila"
+sed -i 's|generated/prefix.aila|generated/missing.aila|' "$work/monitor/src/main.aila"
 status=0
 cli build > "$work/stdout" 2> "$work/stderr" || status=$?
 [ "$status" = 2 ]
-grep -Fq "undeclared generated unit 'generated/missing.ail'" "$work/stderr"
+grep -Fq "undeclared generated unit 'generated/missing.aila'" "$work/stderr"
 cmp "$artifact" "$work/previous"
 printf '%s\n' 'Manifest generators, concurrent cache reuse, cache repair and transactional failure verified.'

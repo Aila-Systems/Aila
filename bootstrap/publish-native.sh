@@ -6,14 +6,14 @@ work=$2
 candidate=$3
 directory=$(dirname -- "$destination")
 name=$(basename -- "$destination")
-versions=$directory/.ailang-versions
-current=$directory/.ailang-current
+versions=$directory/.aila-versions
+current=$directory/.aila-current
 
 complete_bundle() {
-    [ -f "$1/ailangc" ] && [ -x "$1/ailangc" ] &&
-        [ -f "$1/ailang-build" ] && [ -x "$1/ailang-build" ] &&
-        [ -f "$1/ailang-fmt" ] && [ -x "$1/ailang-fmt" ] &&
-        [ -f "$1/stdlib/ailang.toml" ]
+    [ -f "$1/ailac" ] && [ -x "$1/ailac" ] &&
+        [ -f "$1/aila-build" ] && [ -x "$1/aila-build" ] &&
+        [ -f "$1/aila-fmt" ] && [ -x "$1/aila-fmt" ] &&
+        [ -f "$1/stdlib/aila.toml" ]
 }
 
 bundle_hash() {
@@ -35,7 +35,7 @@ store_bundle() {
     else
         mv -T -- "$bundle" "$path" || return
     fi
-    printf '.ailang-versions/%s\n' "$version"
+    printf '.aila-versions/%s\n' "$version"
 }
 
 point_current() {
@@ -45,14 +45,14 @@ point_current() {
 
 ensure_alias() {
     alias_path=$directory/$1
-    alias_target=.ailang-current/$2
+    alias_target=.aila-current/$2
     if [ -L "$alias_path" ] && [ "$(readlink -- "$alias_path")" = "$alias_target" ]; then return; fi
     ln -s -- "$alias_target" "$work/public-link"
     mv -fT -- "$work/public-link" "$alias_path"
 }
 
 case "$name" in
-    ailang-build|ailang-fmt|stdlib|.ailang-*)
+    aila-build|aila-fmt|stdlib|.aila-*)
         printf 'Invalid compiler installation name: %s\n' "$name" >&2
         exit 2 ;;
 esac
@@ -63,7 +63,7 @@ fi
 
 (
     flock -x 9
-    for public in "$destination" "$directory/ailang-build" "$directory/ailang-fmt" "$directory/stdlib"; do
+    for public in "$destination" "$directory/aila-build" "$directory/aila-fmt" "$directory/stdlib"; do
         if [ -d "$public" ] && [ ! -L "$public" ]; then
             printf 'Installation path is an existing directory: %s\n' "$public" >&2
             exit 2
@@ -80,14 +80,14 @@ fi
     elif [ -e "$current" ]; then
         printf 'Toolchain pointer is not a symbolic link: %s\n' "$current" >&2
         exit 2
-    elif [ -x "$destination" ] && [ -x "$directory/ailang-build" ] &&
-         [ -x "$directory/ailang-fmt" ] && [ -f "$directory/stdlib/ailang.toml" ]; then
+    elif [ -x "$destination" ] && [ -x "$directory/aila-build" ] &&
+         [ -x "$directory/aila-fmt" ] && [ -f "$directory/stdlib/aila.toml" ]; then
         # Readers of the old individual paths keep the same bytes while the
         # public names are converted to aliases of a complete legacy bundle.
         legacy=$work/legacy
         mkdir -- "$legacy"
-        cp -pL -- "$destination" "$legacy/ailangc"
-        cp -pL -- "$directory/ailang-build" "$directory/ailang-fmt" "$legacy/"
+        cp -pL -- "$destination" "$legacy/ailac"
+        cp -pL -- "$directory/aila-build" "$directory/aila-fmt" "$legacy/"
         cp -a -- "$(realpath -e -- "$directory/stdlib")" "$legacy/stdlib"
         previous=$(store_bundle "$legacy")
         point_current "$previous"
@@ -95,10 +95,10 @@ fi
         point_current "$next"
     fi
 
-    ensure_alias "$name" ailangc
-    ensure_alias ailang-build ailang-build
-    ensure_alias ailang-fmt ailang-fmt
+    ensure_alias "$name" ailac
+    ensure_alias aila-build aila-build
+    ensure_alias aila-fmt aila-fmt
     ensure_alias stdlib stdlib
     if [ "$(readlink -- "$current")" != "$next" ]; then point_current "$next"; fi
-    sha256sum -- "$current/ailangc"
-) 9>"$directory/.ailang-install.lock"
+    sha256sum -- "$current/ailac"
+) 9>"$directory/.aila-install.lock"

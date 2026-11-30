@@ -4,8 +4,8 @@
 
 ```sh
 sh examples/observable-map/check.sh
-native/ailang run examples/observable-map/emit-trace.ail > participants.ailtr
-native/ailang run examples/observable-map/src/main.ail participants.ailtr --explain
+native/aila run examples/observable-map/emit-trace.aila > participants.ailtr
+native/aila run examples/observable-map/src/main.aila participants.ailtr --explain
 ```
 
 Записи `AILOBS` сохраняют номер события, участника, результат и отдельные счётчики пересчётов и изменений. Тест воспроизводит ту же трассу дважды и сверяет записи, включая исходный кадр и причинное событие.

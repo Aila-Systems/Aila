@@ -1,0 +1,307 @@
+import { I64List } from "./collections.aila";
+import { String } from "./string.aila";
+
+// Binary limbs keep products by small decimal powers below the i64 limit.
+function limbBase() -> i64 { return 16777216; }
+function hiddenBit() -> i64 { return 4503599627370496i64; }
+function infinityBits() -> i64 { return 9218868437227405312i64; }
+
+function smallPowerOfTen(exponent: i64) -> i64 {
+    let result = 1;
+    while (exponent > 0) {
+        result = result * 10;
+        exponent = exponent - 1;
+    }
+    return result;
+}
+
+class DecimalMagnitude {
+    limbs: I64List;
+
+    init(initial: i64) {
+        // With 800 retained digits, even the denominator at decimal order -324
+        // fits in 160 limbs after binary alignment and the final rounding step.
+        self.limbs = new I64List(1, 160);
+        (use self.limbs).append(initial);
+    }
+
+    public method scale(use self, multiplier: i64, extra: i64) {
+        let carry = extra;
+        let index = 0;
+        while (index < self.limbs.length()) {
+            const product = self.limbs.at(index) * multiplier + carry;
+            (use self.limbs).set(index, product % limbBase());
+            carry = product / limbBase();
+            index = index + 1;
+        }
+        while (carry > 0) {
+            (use self.limbs).append(carry % limbBase());
+            carry = carry / limbBase();
+        }
+    }
+
+    public method scaleByTen(use self, exponent: i64) {
+        while (exponent >= 9) {
+            (use self).scale(1000000000, 0);
+            exponent = exponent - 9;
+        }
+        if (exponent !== 0) { (use self).scale(smallPowerOfTen(exponent), 0); }
+    }
+
+    public method shift(use self, bits: i64) {
+        while (bits >= 23) {
+            (use self).scale(8388608, 0);
+            bits = bits - 23;
+        }
+        let factor = 1;
+        while (bits > 0) {
+            factor = factor * 2;
+            bits = bits - 1;
+        }
+        if (factor !== 1) { (use self).scale(factor, 0); }
+    }
+
+    public method bits(view self) -> i64 {
+        const high = self.limbs.length() - 1;
+        let value = self.limbs.at(high);
+        let bits = high * 24;
+        while (value !== 0) {
+            bits = bits + 1;
+            value = value / 2;
+        }
+        return bits;
+    }
+
+    public method compare(view self, view other: DecimalMagnitude) -> i64 {
+        let index = self.limbs.length();
+        const otherLength = other.limbs.length();
+        if (index !== otherLength) { return (index > otherLength) - (index < otherLength); }
+        while (index > 0) {
+            index = index - 1;
+            const left = self.limbs.at(index);
+            const right = other.limbs.at(index);
+            if (left !== right) { return (left > right) - (left < right); }
+        }
+        return 0;
+    }
+
+    public method subtract(use self, view other: DecimalMagnitude) {
+        let borrow = 0;
+        let index = 0;
+        while (index < self.limbs.length()) {
+            let digit = self.limbs.at(index) - borrow;
+            if (index < other.limbs.length()) { digit = digit - other.limbs.at(index); }
+            borrow = digit < 0;
+            (use self.limbs).set(index, digit + borrow * limbBase());
+            index = index + 1;
+        }
+        while (self.limbs.length() > 1 && self.limbs.at(self.limbs.length() - 1) === 0) {
+            (use self.limbs).pop();
+        }
+    }
+}
+
+function roundMagnitude(use numerator: DecimalMagnitude, use denominator: DecimalMagnitude, sticky: bool) -> i64 {
+    let exponent = numerator.bits() - denominator.bits();
+    if (exponent < 0) { (use numerator).shift(0 - exponent); }
+    else { (use denominator).shift(exponent); }
+    if (numerator.compare(view denominator) < 0) {
+        exponent = exponent - 1;
+        (use numerator).scale(2, 0);
+    }
+    if (exponent > 1023) { throw -34; }
+    if (exponent < -1075) { return 0; }
+    if (exponent === -1075) {
+        return (numerator.compare(view denominator) > 0 || sticky);
+    }
+
+    let count = 53;
+    if (exponent < -1022) { count = 1075 + exponent; }
+    let significand = 0;
+    while (count > 0) {
+        const bit = numerator.compare(view denominator) >= 0;
+        significand = significand * 2 + bit;
+        if (bit) { (use numerator).subtract(view denominator); }
+        (use numerator).scale(2, 0);
+        count = count - 1;
+    }
+    const midpoint = numerator.compare(view denominator);
+    if (midpoint > 0 || (midpoint === 0 && (sticky || significand % 2 !== 0))) {
+        significand = significand + 1;
+    }
+    if (exponent < -1022) { return significand; }
+    const bits = (exponent + 1022) * hiddenBit() + significand;
+    if (bits >= infinityBits()) { throw -34; }
+    return bits;
+}
+
+function digit(byte: i64) -> bool { return byte >= 48 && byte <= 57; }
+
+function digitEnd(view text: String, from: i64, end: i64) -> i64 {
+    while (from < end && digit(text.byteAt(from))) { from = from + 1; }
+    return from;
+}
+
+function fitsU64Digit(prefix: u64, next: u64) -> bool {
+    return prefix < 1844674407370955161u64 || (prefix === 1844674407370955161u64 && next <= 5u64);
+}
+
+function u64ToF64(value: u64) -> f64 {
+    if (value <= 9223372036854775807u64) { return f64(i64(value)); }
+    // Halve with the lowest bit retained so the signed conversion rounds once.
+    const half = u64Or(u64ShiftRight(value, 1), u64And(value, 1u64));
+    return f64(i64(half)) * 2.0;
+}
+
+class DecimalNumberToken {
+    negative: bool;
+    integerStart: i64;
+    integerEnd: i64;
+    fractionStart: i64;
+    fractionEnd: i64;
+    exponent: i64;
+
+    init(view text: String) {
+        const end = text.byteLength();
+        const negative = end > 0 && text.byteAt(0) === 45;
+        let integerStart = 0;
+        if (negative) { integerStart = 1; }
+        const integerEnd = digitEnd(view text, integerStart, end);
+        if (integerEnd === integerStart || (integerEnd > integerStart + 1 && text.byteAt(integerStart) === 48)) {
+            throw -22;
+        }
+
+        let fractionStart = integerEnd;
+        let fractionEnd = integerEnd;
+        if (integerEnd < end && text.byteAt(integerEnd) === 46) {
+            fractionStart = integerEnd + 1;
+            fractionEnd = digitEnd(view text, fractionStart, end);
+            if (fractionEnd === fractionStart) { throw -22; }
+        }
+
+        let exponent = 0;
+        if (fractionEnd < end) {
+            const marker = text.byteAt(fractionEnd);
+            if (marker !== 101 && marker !== 69) { throw -22; }
+            let index = fractionEnd + 1;
+            let exponentNegative = false;
+            if (index < end) {
+                const sign = text.byteAt(index);
+                if (sign === 43 || sign === 45) {
+                    exponentNegative = sign === 45;
+                    index = index + 1;
+                }
+            }
+            if (index === end) { throw -22; }
+            // More than one input length cannot cancel the exponent. Also keep
+            // enough range to distinguish the legacy i32 exponent boundary.
+            let limit = end + 4096;
+            if (limit < 2147483648) { limit = 2147483648; }
+            while (index < end) {
+                const byte = text.byteAt(index);
+                if (!digit(byte)) { throw -22; }
+                const next = byte - 48;
+                if (exponent <= (limit - next) / 10) { exponent = exponent * 10 + next; }
+                else { exponent = limit; }
+                index = index + 1;
+            }
+            if (exponentNegative) { exponent = 0 - exponent; }
+        }
+
+        self.negative = negative;
+        self.integerStart = integerStart;
+        self.integerEnd = integerEnd;
+        self.fractionStart = fractionStart;
+        self.fractionEnd = fractionEnd;
+        self.exponent = exponent;
+    }
+
+    public method exactFloat(view self, view text: String) -> f64 {
+        const numerator = new DecimalMagnitude(0);
+        let digits = 0;
+        let retained = 0;
+        let chunk = 0;
+        let chunkDigits = 0;
+        let sticky: bool = false;
+        let index = self.integerStart;
+        while (index < self.fractionEnd) {
+            if (index === self.integerEnd) { index = self.fractionStart; }
+            const value = text.byteAt(index) - 48;
+            if (digits !== 0 || value !== 0) {
+                digits = digits + 1;
+                if (retained < 800) {
+                    chunk = chunk * 10 + value;
+                    chunkDigits = chunkDigits + 1;
+                    retained = retained + 1;
+                    if (chunkDigits === 9) {
+                        (use numerator).scale(1000000000, chunk);
+                        chunk = 0;
+                        chunkDigits = 0;
+                    }
+                } else if (value !== 0) { sticky = true; }
+            }
+            index = index + 1;
+        }
+        let sign = 0i64;
+        if (self.negative) { sign = -9223372036854775808i64; }
+        if (digits === 0) { return f64FromBits(sign); }
+
+        const order = self.exponent - (self.fractionEnd - self.fractionStart) + digits - 1;
+        if (order > 308) { throw -34; }
+        if (order < -324) { return f64FromBits(sign); }
+        if (chunkDigits !== 0) { (use numerator).scale(smallPowerOfTen(chunkDigits), chunk); }
+        const denominator = new DecimalMagnitude(1);
+        const scale = order - retained + 1;
+        if (scale < 0) { (use denominator).scaleByTen(0 - scale); }
+        else { (use numerator).scaleByTen(scale); }
+
+        // Binary64 midpoints are dyadic fractions with at most 769 significant
+        // decimal digits. A tail beyond 800 can change only an exact tie.
+        return f64FromBits(sign + roundMagnitude(use numerator, use denominator, sticky));
+    }
+
+    public method validateCompatibility(view self, view text: String) {
+        let significand = 0u64;
+        let index = self.integerStart;
+        while (index < self.integerEnd) {
+            const next = u64(text.byteAt(index) - 48);
+            if (!fitsU64Digit(significand, next)) { break; }
+            significand = significand * 10u64 + next;
+            index = index + 1;
+        }
+        let adjustment = self.integerEnd - index;
+        index = self.fractionStart;
+        while (index < self.fractionEnd) {
+            const next = u64(text.byteAt(index) - 48);
+            if (!fitsU64Digit(significand, next)) { break; }
+            significand = significand * 10u64 + next;
+            adjustment = adjustment - 1;
+            index = index + 1;
+        }
+        if (significand === 0u64 || self.exponent < -2147483647) { return; }
+        if (self.exponent > 2147483647) { throw -34; }
+        const exponent = self.exponent + adjustment;
+        if (exponent < 289) { return; }
+        if (exponent > 308) { throw -34; }
+
+        const numerator = new DecimalMagnitude(1);
+        const denominator = new DecimalMagnitude(1);
+        (use numerator).scaleByTen(exponent);
+        const power = f64FromBits(roundMagnitude(use numerator, use denominator, false));
+        if (f64Bits(u64ToF64(significand) * power) >= infinityBits()) { throw -34; }
+    }
+}
+
+// Parses a complete decimal number in JSON grammar with round-to-nearest-even.
+// Invalid syntax throws -22. A result outside finite binary64 throws -34.
+export function parseDecimalF64(view text: String) -> f64 {
+    const token = new DecimalNumberToken(view text);
+    return token.exactFloat(view text);
+}
+
+// Validates admission by the legacy JSON algorithm that retains a u64
+// significand, then scales it using binary64 arithmetic (serde_json default).
+export function validateJsonF64Compatibility(view text: String) {
+    const token = new DecimalNumberToken(view text);
+    token.validateCompatibility(view text);
+}

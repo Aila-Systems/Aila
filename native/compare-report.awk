@@ -44,21 +44,21 @@ function properties(    source, line, fields, comma, name) {
 
 BEGIN {
     for (i = 1; i < 32; i++) control[sprintf("%c", i)] = sprintf("\\u%04x", i)
-    directory = ENVIRON["AILANG_REPORT_DIRECTORY"]
+    directory = ENVIRON["AILA_REPORT_DIRECTORY"]
     if (mode == "error") {
         error = ""
         while ((getline line < (directory "/compare.stderr")) > 0) {
             if (length(error) >= 16384) break
             error = error (error == "" ? "" : "\n") line
         }
-        if (error == "") error = "AILang compare could not complete"
+        if (error == "") error = "Aila compare could not complete"
         printf "{\"schemaVersion\":1,\"outcome\":\"error\",\"firstDifference\":null,\"properties\":[],\"error\":{\"message\":%s}}\n", quote(error)
         exit
     }
-    event = ENVIRON["AILANG_REPORT_EVENT"] + 0
-    boundary = ENVIRON["AILANG_REPORT_BOUNDARY"] + 0
-    outputChanged = ENVIRON["AILANG_REPORT_OUTPUT"] == "1"
-    contractsChanged = ENVIRON["AILANG_REPORT_CONTRACTS"] == "1"
+    event = ENVIRON["AILA_REPORT_EVENT"] + 0
+    boundary = ENVIRON["AILA_REPORT_BOUNDARY"] + 0
+    outputChanged = ENVIRON["AILA_REPORT_OUTPUT"] == "1"
+    contractsChanged = ENVIRON["AILA_REPORT_CONTRACTS"] == "1"
     printf "{\"schemaVersion\":1,\"traceFormat\":\"ailtr\",\"outcome\":\"%s\",", (event > 0 || outputChanged ? "different" : "same")
     printf "\"contractsChanged\":%s,\"stdoutChanged\":%s,\"firstDifference\":", (contractsChanged ? "true" : "false"), (outputChanged ? "true" : "false")
     if (event <= 0) printf "null"

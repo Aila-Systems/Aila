@@ -1,0 +1,490 @@
+import { ByteStorage } from "std/byte-storage";
+import { I64List } from "std/collections";
+import { String } from "std/string";
+import { u64FromWords, u64High, u64Low } from "std/u64";
+import { appendUnsigned, crc8, readUnsigned, xorBytes } from "./binary-values.aila";
+import { CodecDiagnostic } from "./codec.aila";
+import { DataRecord } from "./record.aila";
+import { DataSchema } from "./schema.aila";
+import { DataTree, TreeReader } from "./tree.aila";
+
+function wordsPerOperation() -> i64 { return 8; }
+
+function powerOfTwo(exponent: i64) -> i64 {
+    let power = 1;
+    while (exponent > 0) { power = power * 2; exponent = exponent - 1; }
+    return power;
+}
+
+function appendNumber(use output: ByteStorage, value: i64, width: i64, signed: i64, little: i64) {
+    if (width === 8) {
+        appendWide(use output, u64FromBits(value), little);
+        return;
+    }
+    let encoded = value;
+    if (signed) {
+        const bound = powerOfTwo(width * 8 - 1);
+        if (value < 0 - bound || value >= bound) { throw -34; }
+        if (value < 0) { encoded = value + bound * 2; }
+    }
+    appendUnsigned(use output, encoded, width, little);
+}
+
+function readSigned(view input: ByteStorage, start: i64, width: i64, little: i64) -> i64 {
+    if (width === 8) { return u64Bits(readWide(view input, start, little)); }
+    const value = readUnsigned(view input, start, width, input.length(), little);
+    const bound = powerOfTwo(width * 8 - 1);
+    if (value >= bound) { return value - bound * 2; }
+    return value;
+}
+
+function appendWide(use output: ByteStorage, value: u64, little: i64) {
+    if (little) {
+        appendUnsigned(use output, u64Low(value), 4, true);
+        appendUnsigned(use output, u64High(value), 4, true);
+    } else {
+        appendUnsigned(use output, u64High(value), 4, false);
+        appendUnsigned(use output, u64Low(value), 4, false);
+    }
+}
+
+function readWide(view input: ByteStorage, cursor: i64, little: i64) -> u64 {
+    const first = readUnsigned(view input, cursor, 4, input.length(), little);
+    const second = readUnsigned(view input, cursor + 4, 4, input.length(), little);
+    if (little) { return u64FromWords(second, first); }
+    return u64FromWords(first, second);
+}
+
+// A layout validates the schema before reading or writing any record.
+export class BinaryLayout {
+    entries: I64List;
+    operationLimit: i64;
+    frameLimit: i64;
+    verified: i64;
+    boundSchema: Bytes;
+    boundRevision: i64;
+    revision: i64;
+
+    init(version: i64, maxOperations: i64, maxFrameBytes: i64) {
+        if (version < 1 || maxOperations < 1 || maxOperations > 4294967295 / 64
+            || maxFrameBytes < 1 || maxFrameBytes > 4294967295) { throw -34; }
+        self.entries = new I64List(0, maxOperations * wordsPerOperation());
+        self.operationLimit = maxOperations;
+        self.frameLimit = maxFrameBytes;
+        self.verified = false;
+        self.boundSchema = Bytes("");
+        self.boundRevision = 0;
+        self.revision = version;
+    }
+
+    public method version(view self) -> i64 { return self.revision; }
+    public method ready(view self) -> i64 { return self.verified; }
+    public method maxFrame(view self) -> i64 { return self.frameLimit; }
+    public method count(view self) -> i64 { return self.entries.length() / wordsPerOperation(); }
+
+    method word(view self, operation: i64, word: i64) -> i64 {
+        if (operation < 0 || operation >= self.count()) { throw -34; }
+        return self.entries.at(operation * wordsPerOperation() + word);
+    }
+
+    method add(use self, kind: i64, id: i64, width: i64, little: i64, first: i64, last: i64) -> i64 {
+        if (self.verified) { throw -22; }
+        if (self.count() === self.operationLimit) { throw -28; }
+        const operation = self.count();
+        (use self.entries).append(kind);
+        (use self.entries).append(id);
+        (use self.entries).append(width);
+        (use self.entries).append(little !== 0);
+        (use self.entries).append(first);
+        (use self.entries).append(last);
+        (use self.entries).append(-1);
+        (use self.entries).append(0);
+        return operation;
+    }
+
+    public method integer(use self, fieldId: i64, width: i64, signed: i64, littleEndian: i64) -> i64 {
+        if (fieldId < 1 || width < 1 || width > 8) { throw -34; }
+        return (use self).add(2 - (signed !== 0), fieldId, width, littleEndian, -1, -1);
+    }
+    public method floating(use self, fieldId: i64, width: i64, littleEndian: i64) -> i64 {
+        if (fieldId < 1 || (width !== 4 && width !== 8)) { throw -34; }
+        return (use self).add(9, fieldId, width, littleEndian, -1, -1);
+    }
+    public method payload(use self, fieldId: i64, fixedSize: i64, lengthOperation: i64) -> i64 {
+        if (fieldId < 1 || fixedSize < -1 || (fixedSize === -1) !== (lengthOperation >= 0)) { throw -22; }
+        return (use self).add(3, fieldId, fixedSize, false, lengthOperation, -1);
+    }
+    public method length(use self, width: i64, littleEndian: i64, dependent: i64) -> i64 {
+        if (width < 1 || width > 4 || dependent < 0) { throw -34; }
+        return (use self).add(4, 0, width, littleEndian, dependent, -1);
+    }
+    public method checksum(use self, algorithm: Bytes, firstOperation: i64, lastOperation: i64) -> i64 {
+        if (algorithm !== Bytes("xor8") && algorithm !== Bytes("crc8-poly31")) { throw -95; }
+        return (use self).add(5 + (algorithm === Bytes("crc8-poly31")), 0, 1, false, firstOperation, lastOperation);
+    }
+    public method array(use self, fieldId: i64, itemWidth: i64, littleEndian: i64, countOperation: i64) -> i64 {
+        if (fieldId < 1 || itemWidth < 1 || itemWidth > 7 || countOperation < 0) { throw -34; }
+        return (use self).add(7, fieldId, itemWidth, littleEndian, countOperation, -1);
+    }
+    public method bits(use self, fieldId: i64, width: i64, leastSignificantFirst: i64) -> i64 {
+        if (fieldId < 1 || width < 1 || width > 56) { throw -34; }
+        return (use self).add(8, fieldId, width, leastSignificantFirst, -1, -1);
+    }
+    public method when(use self, operation: i64, tagOperation: i64, equals: i64) {
+        if (self.verified || operation < 0 || operation >= self.count() || tagOperation < 0) { throw -22; }
+        (use self.entries).set(operation * wordsPerOperation() + 6, tagOperation);
+        (use self.entries).set(operation * wordsPerOperation() + 7, equals);
+    }
+
+    method verifyField(view self, view schema: DataSchema, op: i64) {
+        const id = self.word(op, 1);
+        const tag = self.word(op, 0);
+        if (id === 0) { return; }
+        const field = schema.indexOfId(id);
+        if (field < 0) { throw -2; }
+        const kind = schema.fieldKind(field);
+        if ((tag === 1 && kind !== Bytes("signed") && kind !== Bytes("timestamp"))
+            || (tag === 2 && kind !== Bytes("unsigned") && kind !== Bytes("signed") && kind !== Bytes("timestamp"))
+            || (tag === 2 && self.word(op, 2) === 8 && kind !== Bytes("unsigned"))
+            || (tag === 3 && kind !== Bytes("text") && kind !== Bytes("bytes"))
+            || (tag === 7 && kind !== Bytes("list"))
+            || (tag === 9 && ((self.word(op, 2) === 4 && kind !== Bytes("float32"))
+                || (self.word(op, 2) === 8 && kind !== Bytes("float64"))))
+            || (tag === 8 && kind !== Bytes("bool") && kind !== Bytes("unsigned") && kind !== Bytes("signed"))) {
+            throw -95;
+        }
+        const guard = self.word(op, 6);
+        let previous = 0;
+        while (previous < op) {
+            if (self.word(previous, 1) === id && (guard < 0 || guard !== self.word(previous, 6)
+                || self.word(op, 7) === self.word(previous, 7))) {
+                throw -17;
+            }
+            previous = previous + 1;
+        }
+    }
+
+    method verifyLink(view self, operation: i64, dependency: i64) {
+        if (dependency < 0 || dependency >= operation || self.word(dependency, 0) !== 4
+            || self.word(dependency, 4) !== operation || self.word(operation, 4) !== dependency
+            || self.word(dependency, 6) !== self.word(operation, 6)
+            || self.word(dependency, 7) !== self.word(operation, 7)) {
+            throw -22;
+        }
+    }
+
+    public method compile(use self, view schema: DataSchema, use diagnostic: CodecDiagnostic) {
+        (use diagnostic).clear(Bytes("compile-layout"));
+        let index = 0;
+        let bitOffset = 0;
+        let bitOrder = 0;
+        let minimum = 0;
+        try {
+            if (self.count() === 0) { throw -22; }
+            while (index < self.count()) {
+                const tag = self.word(index, 0);
+                const width = self.word(index, 2);
+                const first = self.word(index, 4);
+                const last = self.word(index, 5);
+                const guard = self.word(index, 6);
+                if (guard >= 0) {
+                    if (guard >= index || self.word(guard, 6) >= 0 || (self.word(guard, 0) !== 1
+                        && self.word(guard, 0) !== 2) || self.word(guard, 2) === 8 || tag === 8) { throw -22; }
+                }
+                self.verifyField(view schema, index);
+                if (tag === 8) {
+                    if (bitOffset === 0) { bitOrder = self.word(index, 3); }
+                    if (bitOrder !== self.word(index, 3)) { throw -22; }
+                    minimum = minimum + (bitOffset + width) / 8;
+                    bitOffset = (bitOffset + width) % 8;
+                } else {
+                    if (bitOffset !== 0) { throw -22; }
+                    if (tag === 4) {
+                        if (first <= index || first >= self.count()
+                            || (self.word(first, 0) !== 3 && self.word(first, 0) !== 7)) { throw -22; }
+                        self.verifyLink(first, index);
+                        if (guard < 0) { minimum = minimum + width; }
+                    } else if (tag === 7 || (tag === 3 && width < 0)) {
+                        self.verifyLink(index, first);
+                    } else if (tag === 5 || tag === 6) {
+                        if (first < 0 || last < first || last >= index || self.word(first, 0) === 8
+                            || self.word(last, 0) === 8 || guard >= 0) { throw -22; }
+                        minimum = minimum + 1;
+                    } else if (guard < 0) { minimum = minimum + width; }
+                }
+                if (minimum > self.frameLimit) { throw -28; }
+                index = index + 1;
+            }
+            if (bitOffset !== 0) { throw -22; }
+            let field = 0;
+            while (field < schema.fieldCount()) {
+                if (schema.required(field)) {
+                    let wire = 0;
+                    while (wire < self.count() && self.word(wire, 1) !== schema.fieldId(field)) { wire = wire + 1; }
+                    if (wire === self.count()) { throw -2; }
+                }
+                field = field + 1;
+            }
+        } catch (code) {
+            let category = Bytes("InvalidLayout");
+            if (code === -95) { category = Bytes("UnsupportedField"); }
+            else if (code === -28) { category = Bytes("LimitExceeded"); }
+            (use diagnostic).failure(code, category, -1, index, -1, -1);
+            throw code;
+        }
+        self.boundSchema = schema.name();
+        self.boundRevision = schema.version();
+        self.verified = true;
+    }
+
+    method requireLayout(view self, view schema: DataSchema) {
+        if (!self.verified || self.boundSchema !== schema.name() || self.boundRevision !== schema.version()) { throw -22; }
+    }
+
+    method rowBytes(view self, view schema: DataSchema, view row: DataRecord, op: i64) -> i64 {
+        const field = schema.indexOfId(self.word(op, 1));
+        if (self.word(op, 0) === 7) { return row.treeCount(view schema, field); }
+        return row.byteSize(view schema, field);
+    }
+
+    method writeSimple(view self, view schema: DataSchema, view row: DataRecord,
+        op: i64, use output: ByteStorage) -> i64 {
+        const tag = self.word(op, 0);
+        const field = schema.indexOfId(self.word(op, 1));
+        const width = self.word(op, 2);
+        const little = self.word(op, 3);
+        if (tag === 2 && width === 8) {
+            appendWide(use output, row.unsigned64(view schema, field), little);
+            return 0;
+        }
+        if (tag === 9) {
+            if (width === 4) {
+                appendUnsigned(use output, f32Bits(row.float32(view schema, field)), 4, little);
+            } else {
+                const bits = u64FromBits(f64Bits(row.float64(view schema, field)));
+                appendWide(use output, bits, little);
+            }
+            return 0;
+        }
+        if (tag === 1 || tag === 2) {
+            const value = row.integer(view schema, field);
+            appendNumber(use output, value, width, tag === 1, little);
+            return value;
+        }
+        if (tag === 4) {
+            const size = self.rowBytes(view schema, view row, self.word(op, 4));
+            appendUnsigned(use output, size, width, little);
+            return size;
+        }
+        if (tag === 3) {
+            if (width >= 0 && self.rowBytes(view schema, view row, op) !== width) { throw -34; }
+            row.appendPayload(view schema, field, use output);
+        } else if (tag === 7) {
+            const tree: TreeReader = row.tree(view schema, field);
+            if (!(use tree).next() || tree.kind() !== Bytes("list")) { throw -22; }
+            while ((use tree).next() && tree.kind() !== Bytes("end-list")) {
+                if (tree.kind() !== Bytes("number")) { throw -22; }
+                const number: String = tree.text();
+                appendUnsigned(use output, number.parseI64(), width, little);
+            }
+            if (tree.kind() !== Bytes("end-list") || (use tree).next()) { throw -22; }
+        }
+        return 0;
+    }
+
+    public method encode(view self, view schema: DataSchema, view row: DataRecord,
+        use diagnostic: CodecDiagnostic) -> ByteStorage {
+        (use diagnostic).clear(Bytes("encode"));
+        self.requireLayout(view schema);
+        const invalid = row.firstUnwritable(view schema);
+        if (invalid >= 0) {
+            (use diagnostic).failure(-22, Bytes("Unrepresentable"), row.rowId(), invalid, row.byteStart(), row.byteEnd());
+            throw -22;
+        }
+        const output = new ByteStorage(self.frameLimit);
+        const values = new I64List(0, self.count());
+        const ranges = new I64List(0, self.count() * 2);
+        const emitted = new I64List(schema.fieldCount(), schema.fieldCount());
+        let field = 0;
+        while (field < schema.fieldCount()) { (use emitted).append(false); field = field + 1; }
+        let index = 0;
+        let bit = 0;
+        try {
+            while (index < self.count()) {
+                const tag = self.word(index, 0);
+                const guard = self.word(index, 6);
+                field = schema.indexOfId(self.word(index, 1));
+                (use ranges).append(output.length());
+                let value = 0;
+                if (guard < 0 || values.at(guard) === self.word(index, 7)) {
+                    if (field >= 0) { (use emitted).set(field, true); }
+                    if (tag === 5 || tag === 6) {
+                        const first = ranges.at(self.word(index, 4) * 2);
+                        const last = ranges.at(self.word(index, 5) * 2 + 1);
+                        if (tag === 5) { value = xorBytes(view output, first, last); }
+                        else { value = crc8(view output, first, last, 255, 0x31); }
+                        (use output).append(value);
+                    } else if (tag === 8) {
+                        value = row.integer(view schema, field);
+                        const width = self.word(index, 2);
+                        const least = self.word(index, 3);
+                        if (value < 0 || value >= powerOfTwo(width)) { throw -34; }
+                        let digit = 0;
+                        while (digit < width) {
+                            if (bit === 0) { (use output).append(0); }
+                            let weight = powerOfTwo(7 - bit);
+                            let source = powerOfTwo(width - 1 - digit);
+                            if (least) { weight = powerOfTwo(bit); source = powerOfTwo(digit); }
+                            const position = output.length() - 1;
+                            (use output).set(position, output.byteAt(position) + weight * (value / source % 2));
+                            bit = (bit + 1) % 8;
+                            digit = digit + 1;
+                        }
+                    } else { value = self.writeSimple(view schema, view row, index, use output); }
+                }
+                (use ranges).append(output.length());
+                (use values).append(value);
+                index = index + 1;
+            }
+            field = 0;
+            while (field < schema.fieldCount()) {
+                if (!emitted.at(field) && row.status(field) !== Bytes("absent")) { throw -22; }
+                field = field + 1;
+            }
+        } catch (code) {
+            let reason = Bytes("Unrepresentable");
+            if (code === -28) { reason = Bytes("LimitExceeded"); }
+            (use diagnostic).failure(code, reason, row.rowId(), field, row.byteStart(), row.byteEnd());
+            throw code;
+        }
+        return give output;
+    }
+
+    method readPayload(view self, view schema: DataSchema, use row: DataRecord, field: i64,
+        view frame: ByteStorage, offset: i64, size: i64) {
+        if (size > schema.fieldSize(field)) { throw -34; }
+        if (size > row.payloadLimit() - row.payloadBytes()) { throw -28; }
+        if (size > frame.length() - offset) { throw -61; }
+        const bytes = frame.copy(offset, size);
+        if (schema.fieldKind(field) === Bytes("text")) {
+            const text = new String(give bytes);
+            (use row).setText(view schema, field, view text);
+        } else { (use row).setBuffer(view schema, field, use bytes); }
+    }
+
+    method readArray(view self, view schema: DataSchema, use row: DataRecord, field: i64,
+        view frame: ByteStorage, offset: i64, size: i64, op: i64) {
+        const width = self.word(op, 2);
+        if (size > schema.fieldSize(field)) { throw -34; }
+        if (size > (frame.length() - offset) / width) { throw -61; }
+        const available = row.payloadLimit() - row.payloadBytes();
+        if (available < 2) { throw -28; }
+        const tree = new DataTree(available, 1);
+        (use tree).beginList();
+        let index = 0;
+        while (index < size) {
+            (use tree).integer(readUnsigned(view frame, offset + index * width, width, frame.length(), self.word(op, 3)));
+            index = index + 1;
+        }
+        (use tree).endList();
+        (use row).setTree(view schema, field, view tree);
+    }
+
+    method readFloat(view self, view schema: DataSchema, use row: DataRecord,
+        field: i64, view input: ByteStorage, cursor: i64, op: i64) {
+        const width = self.word(op, 2);
+        const little = self.word(op, 3);
+        if (width === 4) {
+            const word = readUnsigned(view input, cursor, 4, input.length(), little);
+            (use row).setFloat32(view schema, field, f32FromBits(word));
+        } else {
+            const bits = readWide(view input, cursor, little);
+            (use row).setFloat64(view schema, field, f64FromBits(u64Bits(bits)));
+        }
+    }
+
+    public method decode(view self, view schema: DataSchema, view input: ByteStorage,
+        use row: DataRecord, use diagnostic: CodecDiagnostic) {
+        (use diagnostic).clear(Bytes("decode"));
+        self.requireLayout(view schema);
+        row.requireSchema(view schema);
+        const staged = new DataRecord(view schema, row.payloadLimit());
+        const values = new I64List(0, self.count());
+        const ranges = new I64List(0, self.count() * 2);
+        let index = 0;
+        let cursor = 0;
+        let bit = 0;
+        let field = -1;
+        try {
+            if (input.length() > self.frameLimit) { throw -28; }
+            while (index < self.count()) {
+                const tag = self.word(index, 0);
+                const guard = self.word(index, 6);
+                const width = self.word(index, 2);
+                const little = self.word(index, 3);
+                const reference = self.word(index, 4);
+                field = schema.indexOfId(self.word(index, 1));
+                (use ranges).append(cursor);
+                let value = 0;
+                if (guard < 0 || values.at(guard) === self.word(index, 7)) {
+                    if (tag === 5 || tag === 6) {
+                        const first = ranges.at(reference * 2);
+                        const last = ranges.at(self.word(index, 5) * 2 + 1);
+                        if (tag === 5) { value = xorBytes(view input, first, last); }
+                        else { value = crc8(view input, first, last, 255, 0x31); }
+                        if (readUnsigned(view input, cursor, 1, input.length(), true) !== value) { throw -74; }
+                        cursor = cursor + 1;
+                    } else if (tag === 8) {
+                        let digit = 0;
+                        while (digit < width) {
+                            if (cursor === input.length()) { throw -61; }
+                            let weight = powerOfTwo(7 - bit);
+                            let place = powerOfTwo(width - 1 - digit);
+                            if (little) { weight = powerOfTwo(bit); place = powerOfTwo(digit); }
+                            value = value + place * (input.byteAt(cursor) / weight % 2);
+                            bit = bit + 1;
+                            if (bit === 8) { bit = 0; cursor = cursor + 1; }
+                            digit = digit + 1;
+                        }
+                        (use staged).setInteger(view schema, field, value);
+                    } else if (tag === 3) {
+                        let size = width;
+                        if (width < 0) { size = values.at(reference); }
+                        self.readPayload(view schema, use staged, field, view input, cursor, size);
+                        cursor = cursor + size;
+                    } else if (tag === 7) {
+                        const size = values.at(reference);
+                        self.readArray(view schema, use staged, field, view input, cursor, size, index);
+                        cursor = cursor + size * width;
+                    } else if (tag === 9) {
+                        self.readFloat(view schema, use staged, field, view input, cursor, index);
+                        cursor = cursor + width;
+                    } else if (tag === 2 && width === 8) {
+                        (use staged).setU64(view schema, field, readWide(view input, cursor, little));
+                        cursor = cursor + width;
+                    } else {
+                        if (tag === 1) { value = readSigned(view input, cursor, width, little); }
+                        else { value = readUnsigned(view input, cursor, width, input.length(), little); }
+                        if (tag !== 4) { (use staged).setInteger(view schema, field, value); }
+                        cursor = cursor + width;
+                    }
+                }
+                (use ranges).append(cursor);
+                (use values).append(value);
+                index = index + 1;
+            }
+            if (cursor !== input.length()) { throw -22; }
+            field = staged.firstUnwritable(view schema);
+            if (field >= 0) { throw -2; }
+            (use staged).locate(1, 0, cursor);
+            (use row).copyFrom(view staged);
+        } catch (code) {
+            let reason = Bytes("InvalidFrame");
+            if (code === -28) { reason = Bytes("LimitExceeded"); }
+            else if (code === -61) { reason = Bytes("Truncated"); }
+            else if (code === -74) { reason = Bytes("ChecksumMismatch"); }
+            (use diagnostic).failure(code, reason, -1, field, cursor, input.length());
+            throw code;
+        }
+    }
+}

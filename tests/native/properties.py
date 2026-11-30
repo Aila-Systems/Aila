@@ -9,12 +9,12 @@ import sys
 from tempfile import TemporaryDirectory, mkdtemp
 
 
-SEED = int(os.environ.get("AILANG_TEST_SEED", "20261126"), 0)
-CASES = int(os.environ.get("AILANG_FUZZ_CASES", "64"))
+SEED = int(os.environ.get("AILA_TEST_SEED", "20261126"), 0)
+CASES = int(os.environ.get("AILA_FUZZ_CASES", "64"))
 if CASES < 1:
-    sys.exit("AILANG_FUZZ_CASES must be positive")
+    sys.exit("AILA_FUZZ_CASES must be positive")
 RNG = random.Random(SEED)
-CLI = Path("native/ailang").resolve()
+CLI = Path("native/aila").resolve()
 ARTIFACTS = Path("target/property-failures").resolve()
 TRACE_SCHEMA = '''
 record Coordinates schema "property.coordinates" version 1 { x @1: i64, y @2: i64 }
@@ -55,7 +55,7 @@ def json_value(depth=0):
 
 
 def check_json(root):
-    image = compile_image("tests/native/json-roundtrip.ail", root / "json-roundtrip")
+    image = compile_image("tests/native/json-roundtrip.aila", root / "json-roundtrip")
     for index in range(CASES):
         value = {"payload": json_value(), "unicode🙂": json_value()}
         original = json.dumps(value, ensure_ascii=index % 2 == 0).encode()
@@ -79,7 +79,7 @@ def check_json(root):
 def compiler_result(source, data):
     source.write_bytes(data)
     try:
-        result = command(os.environ["AILANGC"], "--check", "--diagnostics=json", source)
+        result = command(os.environ["AILAC"], "--check", "--diagnostics=json", source)
         if result.returncode == 0:
             return None
         if result.returncode != 2:
@@ -110,7 +110,7 @@ def reduce_bytes(data, fails):
 
 
 def check_compiler(root):
-    source = root / "mutated.ail"
+    source = root / "mutated.aila"
     basis = b'function choose(a, b) { if (a > b) { return a; } return b; }\nwrite(choose(4, 9) + 48);\n'
     alphabet = b'(){}[]+-/*"\r\n\t@,;!012AZ_\x00\x80\xff'
     for index in range(CASES):
@@ -126,10 +126,10 @@ def check_compiler(root):
 
 
 def check_trace(root):
-    reader = root / "read-trace.ail"
+    reader = root / "read-trace.aila"
     reader.write_text(TRACE_SCHEMA + 'while (trace.more()) { trace.write(trace.read(Fix)); }\n')
     receiver = compile_image(reader, root / "read-trace")
-    writer = root / "write-trace.ail"
+    writer = root / "write-trace.aila"
     frames = []
     for i in range(CASES):
         x, y = RNG.randint(-10000, 10000), RNG.randint(-10000, 10000)
@@ -178,7 +178,7 @@ def check_packet(root):
     data = ('\n'.join(rows) + '\n').encode()
     trace.write_bytes(data)
     try:
-        report = command(CLI, "run", "examples/packet/position.ail", trace)
+        report = command(CLI, "run", "examples/packet/position.aila", trace)
         assert report.returncode == 0, report.stderr
         actual = report.stdout.decode().splitlines()[1:]
         assert actual == expected, next(((a, b) for a, b in zip(actual, expected) if a != b), len(actual))
@@ -186,7 +186,7 @@ def check_packet(root):
         save_failure("position-stays-fresh", 0, data, problem)
 
 
-with TemporaryDirectory(prefix="ailang properties ") as temporary:
+with TemporaryDirectory(prefix="aila properties ") as temporary:
     root = Path(temporary)
     check_json(root)
     check_compiler(root)

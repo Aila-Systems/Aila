@@ -1,0 +1,418 @@
+import { readCell, storeCell, recordNew, recordGet, recordInitialize } from "./records.aila";
+import { appendByte, bufferReadByte, bufferReadToken, createSocketResource, socketDescriptor,
+    closeSocketResource, receiveSocketBytes, socketPayloadLimit, bufferSlice, ownedFileDescriptor } from "./buffers.aila";
+import { IpAddress, IpEndpoint } from "../net/address.aila";
+
+record Datagram { address: i64, port: i64, size: i64, copied: i64 }
+
+export protocol Ipv6Datagram {
+    method endpoint(view self) -> IpEndpoint;
+    method scopeId(view self) -> i64;
+    method size(view self) -> i64;
+    method copied(view self) -> i64;
+}
+
+class CapturedIpv6 {
+    address: Buffer<Byte>;
+    token: i64;
+    portNumber: i64;
+    scope: i64;
+    wireBytes: i64;
+    copiedBytes: i64;
+
+    init() {
+        const address = Buffer.bytes(16);
+        self.token = bufferReadToken(use address);
+        self.address = give address;
+        self.portNumber = 0;
+        self.scope = 0;
+        self.wireBytes = 0;
+        self.copiedBytes = 0;
+    }
+
+    public method capture(use self, frame: i64, wireBytes: i64, copiedBytes: i64) {
+        copyIpv6Bytes(use self.address, frame);
+        self.portNumber = addressPort(frame);
+        let scope = 0;
+        let index = 27;
+        while (index >= 24) {
+            scope = scope * 256 + recordGet(frame, index);
+            index = index - 1;
+        }
+        self.scope = scope;
+        self.wireBytes = wireBytes;
+        self.copiedBytes = copiedBytes;
+    }
+
+    public method endpoint(view self) -> IpEndpoint {
+        const bytes = Buffer.bytes(16);
+        let index = 0;
+        while (index < 16) {
+            appendByte(use bytes, bufferReadByte(self.token, index));
+            index = index + 1;
+        }
+        const address = new IpAddress(give bytes);
+        const endpoint = new IpEndpoint(give address, self.portNumber);
+        return give endpoint;
+    }
+
+    public method scopeId(view self) -> i64 { return self.scope; }
+    public method size(view self) -> i64 { return self.wireBytes; }
+    public method copied(view self) -> i64 { return self.copiedBytes; }
+}
+impl Ipv6Datagram for CapturedIpv6;
+
+function checked(status) { if (status < 0) { throw status; } return status; }
+function controlOffset() { return socketPayloadLimit(); }
+
+// sockaddr and pollfd bytes are staged in the protected heap and copied to
+// the kernel scratch area of the current thread. No Core addresses escape.
+function socketFrame() {
+    let frame = readCell(15);
+    if (frame <= 0) {
+        frame = recordNew(110);
+        storeCell(15, frame);
+    }
+    return frame;
+}
+
+function put(frame, index, byte) { recordInitialize(frame, index, byte, false); }
+
+function stageIpv4(ip, port) {
+    if (ip < 0 || ip > 0xffffffff || port < 0 || port > 65535) { throw -22; }
+    const frame = socketFrame();
+    put(frame, 0, 2); // AF_INET
+    put(frame, 1, 0);
+    put(frame, 2, port / 256);
+    put(frame, 3, port % 256);
+    let index = 7;
+    while (index >= 4) {
+        put(frame, index, ip % 256);
+        ip = ip / 256;
+        index = index - 1;
+    }
+    index = 8;
+    while (index < 16) { put(frame, index, 0); index = index + 1; }
+    checked(valueIo(80, controlOffset(), frame + 1, 16));
+    return 16;
+}
+
+function stageIpv6(view endpoint: IpEndpoint) -> i64 {
+    if (endpoint.family() !== 6) { throw -97; }
+    const address = endpoint.address();
+    const port = endpoint.port();
+    const frame = socketFrame();
+    put(frame, 0, 10); // AF_INET6
+    put(frame, 1, 0);
+    put(frame, 2, port / 256);
+    put(frame, 3, port % 256);
+    let index = 4;
+    while (index < 28) {
+        let byte = 0;
+        if (index >= 8 && index < 24) { byte = address.byteAt(index - 8); }
+        put(frame, index, byte); // zero flowinfo and outgoing scope ID
+        index = index + 1;
+    }
+    checked(valueIo(80, controlOffset(), frame + 1, 28));
+    return 28;
+}
+
+function stageUnix(path) {
+    const count = readCell(path);
+    if (count < 1 || count > 107) { throw -22; }
+    const frame = socketFrame();
+    put(frame, 0, 1); // AF_UNIX
+    put(frame, 1, 0);
+    let index = 0;
+    while (index < count) {
+        const byte = recordGet(path, index);
+        if (byte === 0) { throw -22; }
+        put(frame, index + 2, byte);
+        index = index + 1;
+    }
+    put(frame, index + 2, 0);
+    checked(valueIo(80, controlOffset(), frame + 1, count + 3));
+    return count + 3;
+}
+
+function addressReply(family, length) {
+    if (valueIo(82, 0, 0) !== length) { throw -97; }
+    const frame = socketFrame();
+    checked(valueIo(81, controlOffset(), frame + 1, length));
+    if (recordGet(frame, 0) !== family || recordGet(frame, 1) !== 0) { throw -97; }
+    return frame;
+}
+
+function addressPort(frame) { return recordGet(frame, 2) * 256 + recordGet(frame, 3); }
+
+function copyIpv6Bytes(use target: Buffer<Byte>, frame: i64) {
+    let index = 0;
+    while (index < 16) {
+        appendByte(use target, recordGet(frame, index + 8));
+        index = index + 1;
+    }
+}
+
+export function parseIpv4(text: Bytes) {
+    const bytes = valueHandle(text);
+    const count = readCell(bytes);
+    if (count < 7 || count > 15) { throw -22; }
+    let ip = 0;
+    let part = 0;
+    let digits = 0;
+    let separators = 0;
+    let index = 0;
+    while (index < count) {
+        const byte = recordGet(bytes, index);
+        if (byte === 46) {
+            if (digits === 0 || separators === 3) { throw -22; }
+            ip = ip * 256 + part;
+            part = 0;
+            digits = 0;
+            separators = separators + 1;
+        } else {
+            if (byte < 48 || byte > 57 || digits === 3) { throw -22; }
+            part = part * 10 + byte - 48;
+            if (part > 255) { throw -22; }
+            digits = digits + 1;
+        }
+        index = index + 1;
+    }
+    if (digits === 0 || separators !== 3) { throw -22; }
+    return ip * 256 + part;
+}
+
+export function tcp4() -> Socket { return socketHandle(createSocketResource(22, 2)); }
+export function udp4() -> Socket { return socketHandle(createSocketResource(22, 3)); }
+export function tcp6() -> Socket { return socketHandle(createSocketResource(22, 6)); }
+export function udp6() -> Socket { return socketHandle(createSocketResource(22, 7)); }
+export function unixStream() -> Socket { return socketHandle(createSocketResource(22, 1)); }
+
+export function socketIdentity(use socket: Socket) { return resourceHandle(use socket); }
+
+export function bindIpv4(use socket: Socket, ip, port) {
+    const fd = socketDescriptor(resourceHandle(use socket), 2, 0);
+    return checked(linuxIo(23, fd, stageIpv4(ip, port), 0));
+}
+
+export function bindIpv6(use socket: Socket, view endpoint: IpEndpoint) -> i64 {
+    const fd = socketDescriptor(resourceHandle(use socket), 10, 0);
+    return checked(linuxIo(23, fd, stageIpv6(view endpoint), 0));
+}
+
+export function bindDevice(use socket: Socket, name: Bytes) {
+    const fd = socketDescriptor(resourceHandle(use socket), 2, 0);
+    const bytes = valueHandle(name);
+    const length = readCell(bytes);
+    if (length < 1 || length > 15) { throw -22; }
+    const frame = socketFrame();
+    let index = 0;
+    while (index < length) {
+        const byte = recordGet(bytes, index);
+        if (byte === 0) { throw -22; }
+        put(frame, index, byte);
+        index = index + 1;
+    }
+    put(frame, length, 0);
+    checked(valueIo(80, controlOffset(), frame + 1, length + 1));
+    return checked(linuxIo(34, fd, length + 1, 0));
+}
+
+export function bindUnix(use socket: Socket, path: Bytes) {
+    const fd = socketDescriptor(resourceHandle(use socket), 1, 1);
+    return checked(linuxIo(23, fd, stageUnix(valueHandle(path)), 0));
+}
+
+export function listen(use socket: Socket, backlog) {
+    return checked(linuxIo(24, socketDescriptor(resourceHandle(use socket), 0, 1), backlog, 0));
+}
+
+export function accept(use socket: Socket) -> Socket {
+    return socketHandle(createSocketResource(25, resourceHandle(use socket)));
+}
+
+function connectStatus(status) {
+    if (status === -115 || status === -114) { return false; } // connection in progress
+    if (status === -106) { return true; } // already connected
+    checked(status);
+    return true;
+}
+
+export function connectIpv4(use socket: Socket, ip, port) {
+    const fd = socketDescriptor(resourceHandle(use socket), 2, 0);
+    return connectStatus(linuxIo(26, fd, stageIpv4(ip, port), 0));
+}
+
+export function connectIpv6(use socket: Socket, view endpoint: IpEndpoint) -> i64 {
+    const fd = socketDescriptor(resourceHandle(use socket), 10, 0);
+    return connectStatus(linuxIo(26, fd, stageIpv6(view endpoint), 0));
+}
+
+export function connectUnix(use socket: Socket, path: Bytes) {
+    const fd = socketDescriptor(resourceHandle(use socket), 1, 1);
+    return connectStatus(linuxIo(26, fd, stageUnix(valueHandle(path)), 0));
+}
+
+export function finishConnect(use socket: Socket) {
+    return checked(linuxIo(29, socketDescriptor(resourceHandle(use socket), 0, 0), 0, 0));
+}
+
+export function localPort(use socket: Socket) {
+    checked(linuxIo(30, socketDescriptor(resourceHandle(use socket), 0, 0), 0, 0));
+    if (valueIo(82, 0, 0) === 16) { return addressPort(addressReply(2, 16)); }
+    return addressPort(addressReply(10, 28));
+}
+
+export function localIpv6(use socket: Socket) -> IpEndpoint {
+    checked(linuxIo(30, socketDescriptor(resourceHandle(use socket), 10, 0), 0, 0));
+    const frame = addressReply(10, 28);
+    const bytes = Buffer.bytes(16);
+    copyIpv6Bytes(use bytes, frame);
+    const address = new IpAddress(give bytes);
+    const endpoint = new IpEndpoint(give address, addressPort(frame));
+    return give endpoint;
+}
+
+function setPollEntry(frame, offset, fd, events) {
+    let descriptor = fd;
+    let index = 0;
+    while (index < 4) {
+        put(frame, offset + index, descriptor % 256);
+        descriptor = descriptor / 256;
+        index = index + 1;
+    }
+    put(frame, offset + 4, events);
+    put(frame, offset + 5, 0);
+    put(frame, offset + 6, 0);
+    put(frame, offset + 7, 0);
+}
+
+function pollEvents(frame, offset) {
+    return recordGet(frame, offset + 6) + recordGet(frame, offset + 7) * 256;
+}
+
+function checkPollTimeout(timeoutMillis) {
+    if (timeoutMillis < 0 || timeoutMillis > 0x7fffffff) { throw -22; }
+}
+
+function pollFrame(frame, count, timeoutMillis) {
+    checked(valueIo(80, controlOffset(), frame + 1, count * 8));
+    const deadline = checked(linuxIo(32, 0, 0, 0)) + timeoutMillis;
+    let remaining = timeoutMillis;
+    while (true) {
+        const ready = linuxIo(31, count, remaining, 0);
+        if (ready > 0) {
+            checked(valueIo(81, controlOffset(), frame + 1, count * 8));
+            return true;
+        }
+        if (ready !== -4) { return checked(ready); }
+        remaining = deadline - checked(linuxIo(32, 0, 0, 0));
+        if (remaining <= 0) { return 0; }
+    }
+}
+
+export function waitSocket(use socket: Socket, events, timeoutMillis) {
+    if (events !== 1 && events !== 4 && events !== 5) { throw -22; }
+    checkPollTimeout(timeoutMillis);
+    const fd = socketDescriptor(resourceHandle(use socket), 0, 0);
+    const frame = socketFrame();
+    setPollEntry(frame, 0, fd, events);
+    if (!pollFrame(frame, 1, timeoutMillis)) { return 0; }
+    return pollEvents(frame, 0);
+}
+
+export function waitFileAndSocket(use file: File, use socket: Socket, fileEvents, socketEvents, timeoutMillis) {
+    if ((fileEvents !== 0 && fileEvents !== 1 && fileEvents !== 4 && fileEvents !== 5)
+        || (socketEvents !== 0 && socketEvents !== 1 && socketEvents !== 4 && socketEvents !== 5)) { throw -22; }
+    checkPollTimeout(timeoutMillis);
+    const frame = socketFrame();
+    setPollEntry(frame, 0, ownedFileDescriptor(use file), fileEvents);
+    setPollEntry(frame, 8, socketDescriptor(resourceHandle(use socket), 0, 0), socketEvents);
+    if (!pollFrame(frame, 2, timeoutMillis)) { return 0; }
+    return pollEvents(frame, 0) + 65536 * pollEvents(frame, 8);
+}
+
+export function shutdownWrite(use socket: Socket) {
+    return checked(linuxIo(33, socketDescriptor(resourceHandle(use socket), 0, 1), 1, 0));
+}
+
+function sendSlice(fd, bytes, start, count, addressSize, datagram) {
+    const length = readCell(bytes);
+    if (start < 0 || start > length || count < 0 || count > length - start || (datagram && count > socketPayloadLimit())) {
+        throw -2101;
+    }
+    if (count === 0 && !datagram) { return 0; }
+    let block = count;
+    if (block > socketPayloadLimit()) { block = socketPayloadLimit(); }
+    return sendPayload(fd, bytes + 1 + start * 2, block, addressSize);
+}
+
+function sendPayload(fd, payload, count, addressSize) {
+    checked(valueIo(80, 0, payload, count));
+    return checked(linuxIo(27, fd, count, addressSize));
+}
+
+export function sendBytes(use socket: Socket, value: Bytes, start, count) {
+    return sendSlice(socketDescriptor(resourceHandle(use socket), 0, 1), valueHandle(value), start, count, 0, false);
+}
+
+export function sendStreamBuffer(use socket: Socket, use buffer: Buffer<Byte>, start, count) {
+    const fd = socketDescriptor(resourceHandle(use socket), 0, 1);
+    const payload = bufferSlice(resourceHandle(use buffer), start, count);
+    if (count === 0) { return 0; }
+    let block = count;
+    if (block > socketPayloadLimit()) { block = socketPayloadLimit(); }
+    return sendPayload(fd, payload, block, 0);
+}
+
+export function sendToIpv4(use socket: Socket, value: Bytes, start, count, ip, port) {
+    const fd = socketDescriptor(resourceHandle(use socket), 2, 2);
+    return sendSlice(fd, valueHandle(value), start, count, stageIpv4(ip, port), true);
+}
+
+export function sendToIpv6(use socket: Socket, value: Bytes, start: i64, count: i64, view endpoint: IpEndpoint) -> i64 {
+    const fd = socketDescriptor(resourceHandle(use socket), 10, 2);
+    return sendSlice(fd, valueHandle(value), start, count, stageIpv6(view endpoint), true);
+}
+
+export function sendDatagram(use socket: Socket, use buffer: Buffer<Byte>, start, count) {
+    const fd = socketDescriptor(resourceHandle(use socket), 0, 2);
+    if (count > socketPayloadLimit()) { throw -2101; }
+    const payload = bufferSlice(resourceHandle(use buffer), start, count);
+    return sendPayload(fd, payload, count, 0);
+}
+
+export function receiveDatagram(use socket: Socket, use buffer: Buffer<Byte>, count) {
+    const fd = socketDescriptor(resourceHandle(use socket), 0, 2);
+    return receiveSocketBytes(fd, resourceHandle(use buffer), count, 1);
+}
+
+export function receiveInto(use socket: Socket, use buffer: Buffer<Byte>, count) {
+    return receiveSocketBytes(socketDescriptor(resourceHandle(use socket), 0, 1), resourceHandle(use buffer), count, 0);
+}
+
+export function receiveFromIpv4(use socket: Socket, use buffer: Buffer<Byte>, count) -> Datagram {
+    const fd = socketDescriptor(resourceHandle(use socket), 2, 2);
+    const size = receiveSocketBytes(fd, resourceHandle(use buffer), count, 1);
+    const frame = addressReply(2, 16);
+    const address = recordGet(frame, 4) * 16777216 + recordGet(frame, 5) * 65536
+        + recordGet(frame, 6) * 256 + recordGet(frame, 7);
+    let copied = size;
+    if (copied > count) { copied = count; }
+    if (copied > socketPayloadLimit()) { copied = socketPayloadLimit(); }
+    return Datagram { address: address, port: addressPort(frame), size: size, copied: copied };
+}
+
+export function receiveFromIpv6(use socket: Socket, use buffer: Buffer<Byte>, count: i64) -> Ipv6Datagram {
+    const fd = socketDescriptor(resourceHandle(use socket), 10, 2);
+    const result = new CapturedIpv6();
+    const size = receiveSocketBytes(fd, resourceHandle(use buffer), count, 1);
+    let copied = size;
+    if (copied > count) { copied = count; }
+    if (copied > socketPayloadLimit()) { copied = socketPayloadLimit(); }
+    (use result).capture(addressReply(10, 28), size, copied);
+    const datagram: Ipv6Datagram = give result;
+    return give datagram;
+}
+
+export function close(take socket: Socket) { return closeSocketResource(resourceHandle(use socket)); }

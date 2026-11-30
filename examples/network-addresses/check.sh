@@ -10,7 +10,7 @@ sh stdlib/native/build-ffi.sh examples/network-addresses/tests/slow-resolver.c "
 for profile in debug release; do
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
-    native/ailang build ${flag:+"$flag"} --manifest-path examples/network-addresses/ailang.toml --target-dir "$work/build"
+    native/aila build ${flag:+"$flag"} --manifest-path examples/network-addresses/aila.toml --target-dir "$work/build"
     "$work/build/$profile/network-addresses" > "$work/actual"
     grep -Eq '^glibc NSS [0-9]+\.[0-9]+' "$work/actual"
     grep -Fxq '127.0.0.1:8443' "$work/actual"

@@ -30,7 +30,7 @@ architecture = sys.argv[3]
 machine = {"aarch64": b"\xb7\x00", "riscv64": b"\xf3\x00"}[architecture]
 magic = b"\x7fELF\x02\x01\x01" + b"\0" * 11 + machine
 mask = b"\xff" * 7 + b"\0" * 11 + b"\xff" * 2
-entry = f":ailang-{architecture}:M::{escapes(magic)}:{escapes(mask)}:{sys.argv[2]}:F"
+entry = f":aila-{architecture}:M::{escapes(magic)}:{escapes(mask)}:{sys.argv[2]}:F"
 (mountpoint / "register").write_text(entry)
 PY
     shift 3

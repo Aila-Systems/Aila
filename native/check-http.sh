@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-seed=${1:-target/native/ailangc}
+seed=${1:-target/native/ailac}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-cp "$seed" "$work/ailangc"
+cp "$seed" "$work/ailac"
 cp -R stdlib "$work/stdlib"
-"$work/ailangc" tests/native/http-contexts.ail -o "$work/http-contexts"
+"$work/ailac" tests/native/http-contexts.aila -o "$work/http-contexts"
 timeout 10 unshare --user --map-root-user --net sh -c '
     set -eu
     ip link set lo up
@@ -14,4 +14,4 @@ timeout 10 unshare --user --map-root-user --net sh -c '
 ' sh "$work/http-contexts" > "$work/actual"
 printf 'http contexts ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
-printf '%s\n' 'Two HTTP server workspaces verified over TCP in separate AILang threads.'
+printf '%s\n' 'Two HTTP server workspaces verified over TCP in separate Aila threads.'

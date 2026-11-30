@@ -2,12 +2,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 project=$PWD
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 mkdir -p "$work/group/src"
-manifest=$work/group/ailang.toml
+manifest=$work/group/aila.toml
 cat > "$manifest" <<'TOML'
 [package]
 name = "checked-group"
@@ -15,12 +15,12 @@ version = "0.1.0"
 mode = "safe"
 trusted-adapters = ["std/bytes", "std/socket"]
 TOML
-cp tests/native/task-group.ail "$work/group/src/main.ail"
+cp tests/native/task-group.aila "$work/group/src/main.aila"
 printf '%s\n' 'group resource fixture' > "$work/group/fixture"
 for profile in debug release; do
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
-    AILANGC="$compiler" "$project/native/ailang" build ${flag:+"$flag"} --manifest-path "$manifest"
+    AILAC="$compiler" "$project/native/aila" build ${flag:+"$flag"} --manifest-path "$manifest"
     python3 - "$work/group" "$profile" <<'PY'
 from pathlib import Path
 import os
@@ -77,49 +77,49 @@ done
 
 reject() {
     diagnostic=$1
-    cat > "$work/wrong.ail"
+    cat > "$work/wrong.aila"
     status=0
-    "$compiler" --safe "$work/wrong.ail" -o "$work/rejected" 2> "$work/error" || status=$?
+    "$compiler" --safe "$work/wrong.aila" -o "$work/rejected" 2> "$work/error" || status=$?
     [ "$status" = 2 ]
     [ ! -e "$work/rejected" ]
     grep -Fq "$diagnostic" "$work/error"
 }
 
-reject 'TASK006 join all expects one to eight lexical arguments' <<'AILANG'
+reject 'TASK006 join all expects one to eight lexical arguments' <<'AILA'
 join all();
-AILANG
+AILA
 
-reject 'at most 8 arguments or parameters are supported' <<'AILANG'
+reject 'at most 8 arguments or parameters are supported' <<'AILA'
 join all(give a, give b, give c, give d, give e, give f, give g, give h, give i);
-AILANG
+AILA
 
-reject 'TASK006 join all expects one to eight lexical arguments' <<'AILANG'
+reject 'TASK006 join all expects one to eight lexical arguments' <<'AILA'
 const buffer = Buffer.bytes(1);
 join all(give buffer);
-AILANG
+AILA
 
-reject 'TASK006 join all expects one to eight lexical arguments' <<'AILANG'
+reject 'TASK006 join all expects one to eight lexical arguments' <<'AILA'
 function work() { return 1; }
 match spawn work() {
     Started(task) { join all(use task); }
     NotStarted(error) { throw error; }
 }
-AILANG
+AILA
 
-reject 'OWN007 resource is not live on every path' <<'AILANG'
+reject 'OWN007 resource is not live on every path' <<'AILA'
 function work() { return 1; }
 match spawn work() {
     Started(task) { join all(give task, give task); }
     NotStarted(error) { throw error; }
 }
-AILANG
+AILA
 
-reject 'OWN007 resource is not live on every path' <<'AILANG'
+reject 'OWN007 resource is not live on every path' <<'AILA'
 function work() { return 1; }
 match spawn work() {
     Started(task) { join all(give task); join(give task); }
     NotStarted(error) { throw error; }
 }
-AILANG
+AILA
 
 printf '%s\n' 'PASS task groups: ordered failures, every worker joined, typed results closed and duplicate moves rejected'

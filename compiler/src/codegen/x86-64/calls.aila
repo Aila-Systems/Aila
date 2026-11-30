@@ -1,0 +1,638 @@
+import { nativeWriteEdge, nativeWrites } from "./core-clobber.aila";
+import { ffiMode } from "../../core.aila";
+import { debugEnabled, rememberDebugCall } from "../../debug-map.aila";
+import { bind, branch, call, contextAddress, contextOperand, emitByte, emitBytes, jump, label, loadContext,
+    loadRegister, movImmediate, negativeResult, registerOperand, relative, saveContext, storeRegister,
+    storeU32 } from "./encoding.aila";
+import { exit, winExit } from "./host.aila";
+import { activeApply, activeHandler, attachResourceLabel, bufferCleanupLabel, deepStackLabel,
+    emptyStackLabel, fullSnapshotLabel, inResourceRuntime, instructionLabel, malformedTryLabel, page,
+    raiseLabel, resourceStackSize, runtimeLabelCount, scopedBufferCleanupLabel, scopedListCleanupLabel,
+    snapshot16Label, snapshot24Label, snapshot32Label, stackFloor, uncaughtLabel, unwindBufferCleanupLabel,
+    workerExitLabel, workerSlot } from "./layout.aila";
+
+export function testCallStack(limit, rejected) {
+    emitBytes(0xfd8141, 3); // cmp r13d, 65536
+    emitBytes(limit, 4);
+    branch(0x83, rejected);
+    contextOperand(0x3b, 4, stackFloor(), true); // cmp rsp, [r12 + stackFloor]
+    branch(0x82, rejected);
+}
+
+export function checkCallStackDepth(limit) {
+    if (memory[196] && memory[209]) { return; }
+    testCallStack(limit, deepStackLabel());
+}
+
+export function checkCallStack() { checkCallStackDepth(65536); }
+
+export function compactSnapshotTag() { return 4096; }
+
+// Negative layouts pack up to five slot numbers. Small positive layouts
+// describe a span in base 64. Tagged layouts describe an eight-slot window
+// in base 256, with a mask of the slots actually saved in order.
+export function snapshotLayout(live: u64) -> i64 {
+    if (live === 0u64) { return 63; }
+    let packed = 0;
+    let scale = 1;
+    let count = 0;
+    let lowest = 0;
+    let highest = 0;
+    let slot = 1;
+    let remaining = u64ShiftRight(live, 1);
+    while (remaining !== 0u64) {
+        if (u64And(remaining, 1u64) !== 0u64) {
+            if (count === 0) { lowest = slot; }
+            count = count + 1;
+            highest = slot;
+            if (count <= 5) {
+                packed = packed + scale * slot;
+                scale = scale * 64;
+            }
+        }
+        slot = slot + 1;
+        remaining = u64ShiftRight(remaining, 1);
+    }
+    if (count <= 5) { return 0 - packed; }
+    const span = highest - lowest + 1;
+    if (span <= 8) {
+        const mask = u64And(u64ShiftRight(live, lowest), 255u64);
+        return compactSnapshotTag() + (lowest - 1) * 256 + i64(mask);
+    }
+    let width = 63;
+    if (span <= 16) { width = 16; }
+    else if (span <= 24) { width = 24; }
+    else if (span <= 32) { width = 32; }
+    if (lowest + width > 64) { lowest = 64 - width; }
+    return (lowest - 1) * 64 + width;
+}
+
+function copyCallRegisters(slots) {
+    if (!memory[42]) {
+        movImmediate(1, 63);
+        emitBytes(0xa548f3, 3); // rep movsq
+    } else if (slots === 16) { call(snapshot16Label()); }
+    else if (slots === 24) { call(snapshot24Label()); }
+    else if (slots === 32) { call(snapshot32Label()); }
+    else { call(fullSnapshotLabel()); }
+}
+
+// Copy the selected span between rsi and rdi.
+// Core values are in memory across calls, so xmm0..xmm3 are scratch.
+export function emitSnapshotCopy(entry, slots) {
+    bind(entry);
+    let offset = 0;
+    const pairedBytes = slots / 2 * 16;
+    while (offset < pairedBytes) {
+        const vector = offset / 16 % 4 * 8;
+        let source = 0x86;
+        let size = 4;
+        if (offset < 128) { source = 0x46; size = 1; }
+        emitBytes(0x6f0ff3, 3); // movdqu xmm, [rsi + offset]
+        emitByte(source + vector);
+        emitBytes(offset, size);
+        emitBytes(0x7f0ff3, 3); // movdqu [rdi + offset], xmm
+        emitByte(source + 1 + vector);
+        emitBytes(offset, size);
+        offset = offset + 16;
+    }
+    if (slots === 63) {
+        emitBytes(0x867e0ff3, 4); emitBytes(pairedBytes, 4); // movq xmm0, [rsi+offset]
+        emitBytes(0x87d60f66, 4); emitBytes(pairedBytes, 4); // movq [rdi+offset], xmm0
+    }
+    emitByte(0xc3);
+}
+
+// Both modes start with the previous apply frame. In release the next word
+// describes the snapshot for exception unwinding.
+export function savedSlotsOffset() {
+    if (memory[42]) { return 16; }
+    return 8;
+}
+
+function smallSnapshotCall(target, layout) {
+    let remaining = 0 - layout;
+    let reverse = 0;
+    let slots = 0;
+    while (remaining) {
+        reverse = reverse * 64 + remaining % 64;
+        slots = slots + 1;
+        remaining = remaining / 64;
+    }
+    if (slots % 2) { emitBytes(0x08ec8348, 4); } // align the frame with space above the slots
+    while (reverse) {
+        registerOperand(0xff, 6, reverse % 64); // push qword [r12 + slot]
+        reverse = reverse / 64;
+    }
+    emitByte(0x68); emitBytes(0xffffffff + 1 + layout, 4); // push signed layout
+    loadContext(1, activeApply());
+    emitByte(0x51); // push previous apply frame
+    saveContext(4, activeApply());
+    call(target);
+    emitByte(0x59); // pop previous apply frame
+    saveContext(1, activeApply());
+    emitBytes(0x08c48348, 4); // discard the layout
+    remaining = 0 - layout;
+    while (remaining) {
+        registerOperand(0x8f, 0, remaining % 64); // pop qword [r12 + slot]
+        remaining = remaining / 64;
+    }
+    if (slots % 2) { emitBytes(0x08c48348, 4); } // discard alignment padding
+}
+
+export function compactSnapshotSlots(mask) {
+    let count = 0;
+    while (mask) {
+        count = count + mask % 2;
+        mask = mask / 2;
+    }
+    return count;
+}
+
+function copyCompactSnapshot(first, mask, saving) {
+    let offset = savedSlotsOffset();
+    let slot = first;
+    while (mask) {
+        if (mask % 4 === 3) {
+            if (saving) {
+                emitBytes(0x6f0f41f3, 4); // movdqu xmm0, [r12 + slot*8]
+                emitBytes(0x2484, 2); emitBytes(slot * 8, 4);
+                emitBytes(0x447f0ff3, 4); emitByte(0x24); emitByte(offset); // movdqu [rsp + offset], xmm0
+            } else {
+                emitBytes(0x446f0ff3, 4); emitByte(0x24); emitByte(offset); // movdqu xmm0, [rsp + offset]
+                emitBytes(0x7f0f41f3, 4); // movdqu [r12 + slot*8], xmm0
+                emitBytes(0x2484, 2); emitBytes(slot * 8, 4);
+            }
+            mask = mask / 4;
+            slot = slot + 2;
+            offset = offset + 16;
+        } else {
+            if (mask % 2) {
+                if (saving) {
+                    loadRegister(0, slot);
+                    emitBytes(0x24448948, 4); emitByte(offset); // mov [rsp + offset], rax
+                } else {
+                    emitBytes(0x24448b48, 4); emitByte(offset); // mov rax, [rsp + offset]
+                    storeRegister(slot);
+                }
+                offset = offset + 8;
+            }
+            mask = mask / 2;
+            slot = slot + 1;
+        }
+    }
+}
+
+export function coreCall(target, save, live: u64) {
+    const debug = debugEnabled();
+    if (memory[216] === 1 && memory[217]) { nativeWriteEdge(memory[217] - 1, target - runtimeLabelCount()); }
+    if (memory[216] === 2 && save && live !== 0u64) {
+        live = u64Or(1u64, u64And(live, nativeWrites(target - runtimeLabelCount())));
+    }
+    checkCallStack();
+    emitBytes(0xc5ff41, 3); // inc r13d
+    let layout = 63;
+    if (memory[42] && save) {
+        layout = snapshotLayout(live);
+        if (layout <= 0) {
+            smallSnapshotCall(target, layout);
+            emitBytes(0xcdff41, 3); // dec r13d
+            return;
+        }
+    }
+    const compact = layout >= compactSnapshotTag();
+    const mask = layout % 256;
+    let slots = layout % 64;
+    let first = layout / 64 + 1;
+    if (compact) {
+        slots = compactSnapshotSlots(mask);
+        first = (layout - compactSnapshotTag()) / 256 + 1;
+    }
+    const offset = savedSlotsOffset();
+    let frameSize = 512;
+    if (save) {
+        if (memory[42]) { frameSize = (offset + slots * 8 + 15) / 16 * 16; }
+        emitBytes(0xec8148, 3); // sub rsp, snapshot size
+        emitBytes(frameSize, 4);
+        loadContext(1, activeApply());
+        emitBytes(0x240c8948, 4); // mov [rsp], rcx (prior apply frame)
+        if (memory[42]) {
+            emitBytes(0x2444c748, 4); emitByte(8); emitBytes(layout, 4); // mov qword [rsp + 8], layout
+        }
+        saveContext(4, activeApply());
+        if (compact) { copyCompactSnapshot(first, mask, true); }
+        else {
+            contextAddress(6, first * 8);
+            emitBytes(0x247c8d48, 4); emitByte(offset); // lea rdi, [rsp + saved slots]
+            copyCallRegisters(slots);
+        }
+    }
+    if (debug) {
+        emitByte(0x55); // push rbp
+        emitBytes(0xe58948, 3); // mov rbp, rsp
+    }
+    call(target);
+    if (debug) {
+        rememberDebugCall(memory[186], memory[0], save);
+        emitByte(0x5d); // pop rbp
+    }
+    if (save) {
+        emitBytes(0x240c8b48, 4); // mov rcx, [rsp]
+        saveContext(1, activeApply());
+        if (compact) { copyCompactSnapshot(first, mask, false); }
+        else {
+            emitBytes(0x24748d48, 4); emitByte(offset); // lea rsi, [rsp + saved slots]
+            contextAddress(7, first * 8);
+            copyCallRegisters(slots);
+        }
+        emitBytes(0xc48148, 3); // add rsp, snapshot size
+        emitBytes(frameSize, 4);
+    }
+    emitBytes(0xcdff41, 3); // dec r13d
+}
+
+function checkNativeStack() {
+    contextOperand(0x3b, 4, stackFloor(), true); // cmp rsp, [r12 + stackFloor]
+    branch(0x82, deepStackLabel());
+}
+
+export function beginTry(target, scope) {
+    checkNativeStack();
+    if (debugEnabled()) { emitByte(0x55); } // save the debugger frame chain
+    emitByte(0x68); emitBytes(scope, 4); // first scope abandoned on exception
+    loadContext(0, activeHandler()); emitByte(0x50); // push prior handler
+    loadContext(0, activeApply()); emitByte(0x50); // push enclosing apply
+    emitBytes(0x5541, 2); // push r13 (call depth)
+    emitBytes(0x058d48, 3); relative(target); // lea rax, [rip + catch]
+    emitByte(0x50);
+    saveContext(4, activeHandler());
+}
+
+export function endTry() {
+    contextOperand(0x3b, 4, activeHandler(), true);
+    branch(0x85, malformedTryLabel());
+    emitBytes(0x24448b48, 4); emitByte(24); // mov rax, [rsp + 24]
+    saveContext(0, activeHandler());
+    if (debugEnabled()) { emitBytes(0x30c48348, 4); } // add rsp, 48
+    else { emitBytes(0x28c48348, 4); } // add rsp, 40
+}
+
+export function coreReturn(tag) {
+    emitBytes(0xed8545, 3); // test r13d, r13d
+    branch(0x84, emptyStackLabel());
+    const done = label();
+    loadContext(0, activeHandler());
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x84, done);
+    emitBytes(0x0868394c, 4); // cmp [rax + 8], r13
+    branch(0x84, malformedTryLabel());
+    bind(done);
+    if (tag >= 0) {
+        loadRegister(0, 0); // scalar payload in rax and Core's ordinary return slot
+        movImmediate(2, tag); // the framed call preserves rdx through snapshot restoration
+    }
+    emitByte(0xc3);
+}
+
+export function guardResourceStack(rejected) {
+    // Reserve space for the private, nonrecursive helper chain before an
+    // allocation, a descriptor open or a close changes the resource table.
+    emitBytes(0xfd8141, 3); emitBytes(65536 - 32, 4); // cmp r13d, maximum caller depth
+    branch(0x83, rejected);
+    emitBytes(0x248c8d48, 4); emitBytes(4294967295 + 1 - 4 * page(), 4); // lea rcx, [rsp-16384]
+    contextOperand(0x3b, 1, stackFloor(), true);
+    branch(0x82, rejected);
+}
+
+export function checkResourceStack() { guardResourceStack(deepStackLabel()); }
+
+export function resourceStackAvailable(target) {
+    const unavailable = label();
+    const done = label();
+    guardResourceStack(unavailable);
+    movImmediate(0, 1);
+    jump(done);
+    bind(unavailable);
+    emitBytes(0xc031, 2); // xor eax, eax
+    bind(done);
+    storeRegister(target);
+}
+
+export function ownershipInstruction(op, a, b, c, windows, live: u64, buffer) {
+    if (op === 37) {
+        loadContext(0, activeApply()); storeRegister(1);
+        movImmediate(0, a); storeRegister(2);
+        movImmediate(0, 0); storeRegister(3);
+        cleanupScope(a, buffer, windows, live);
+    } else {
+        loadRegister(0, a); storeRegister(1);
+        movImmediate(0, b); storeRegister(2);
+        if (op === 36) {
+            loadContext(0, activeApply()); storeRegister(3);
+            movImmediate(0, c); storeRegister(4);
+            attachResource(c, windows, live);
+        } else { resourceRuntimeCall(memory[112], windows, live); }
+    }
+}
+
+function cleanupScope(scope, buffer, windows, live: u64) {
+    if (!memory[207] || ffiMode() || memory[216] === 1 || buffer < 0) {
+        cleanupResources(windows, live);
+        return;
+    }
+    const done = label();
+    memory[223] = memory[223] / 2 * 2 + 1;
+    loadRegister(6, buffer);
+    movImmediate(7, scope);
+    call(scopedBufferCleanupLabel());
+    emitBytes(0xc085, 2); // test eax, eax
+    branch(0x84, done);
+    cleanupResources(windows, live);
+    bind(done);
+}
+
+export function cleanupListScope(scope, list, windows, live: u64) {
+    const done = label();
+    memory[223] = memory[223] % 2 + 2;
+    loadRegister(6, list);
+    movImmediate(7, scope);
+    call(scopedListCleanupLabel());
+    emitBytes(0xc085, 2); // test eax, eax
+    branch(0x84, done);
+    ownershipInstruction(37, scope, 0, 0, windows, live, -1);
+    bind(done);
+}
+
+function attachResource(scope, windows, live: u64) {
+    if (!memory[42] || !scope) {
+        resourceRuntimeCall(memory[111], windows, live);
+        return;
+    }
+    const done = label();
+    call(attachResourceLabel());
+    emitBytes(0xc085, 2); // test eax, eax
+    branch(0x84, done);
+    resourceRuntimeCall(memory[111], windows, live);
+    bind(done);
+}
+
+function cleanupResources(windows, live: u64) {
+    if (!memory[42]) { resourceRuntimeCall(memory[110], windows, live); return; }
+    const done = label();
+    call(bufferCleanupLabel());
+    emitBytes(0xc085, 2); // test eax, eax
+    branch(0x84, done);
+    resourceRuntimeCall(memory[110], windows, live);
+    bind(done);
+}
+
+// Helpers can run when the script stack or call depth is exhausted. The
+// context keeps space below its regular floor for this synchronous call.
+export function resourceRuntimeCall(entry, windows, live: u64) {
+    if (entry === 0) { fail(); }
+    loadRegister(0, 0); emitByte(0x50); // save the Core result
+    loadContext(0, activeHandler()); emitByte(0x50);
+    emitBytes(0x5541, 2); // push r13
+    emitByte(0x55); // push rbp
+    emitBytes(0xe58948, 3); // mov rbp, rsp
+    // On Windows the OS grows the stack through guard pages, so keep the
+    // current stack pointer and extend the runtime's floor for cleanup.
+    if (!windows) {
+        loadContext(4, stackFloor());
+        emitBytes(0xec8148, 3); emitBytes(page(), 4); // space for the regular frame prologue
+    }
+    loadContext(0, stackFloor());
+    emitBytes(0x2d48, 2); emitBytes(resourceStackSize(), 4);
+    saveContext(0, stackFloor());
+    storeU32(inResourceRuntime(), 1);
+    movImmediate(0, 0); saveContext(0, activeHandler());
+    emitBytes(0xed3145, 3); // xor r13d, r13d
+    coreCall(instructionLabel(entry - 1), true, live);
+    loadContext(0, stackFloor());
+    emitBytes(0x0548, 2); emitBytes(resourceStackSize(), 4);
+    saveContext(0, stackFloor());
+    storeU32(inResourceRuntime(), 0);
+    emitBytes(0xec8948, 3); // mov rsp, rbp
+    emitByte(0x5d); // pop rbp
+    emitBytes(0x5d41, 2); // pop r13
+    emitByte(0x58); saveContext(0, activeHandler());
+    emitByte(0x58); storeRegister(0);
+}
+
+export function runtimeMessage(start, report, count, code) {
+    const message = label();
+    bind(start);
+    if (code !== 0) {
+        negativeResult(code);
+        call(raiseLabel());
+    }
+    emitBytes(0x358d48, 3); relative(message); // lea rsi, [rip + message]
+    movImmediate(2, count);
+    jump(report);
+    bind(message);
+    emitMessageBytes(count);
+}
+
+function emitMessageBytes(count) {
+    let index = 0;
+    while (index < count) {
+        emitByte(memory[980000 + index]);
+        index = index + 1;
+    }
+}
+
+function restoreApplySlots(transfer) {
+    if (!memory[42]) {
+        contextAddress(7, 8);
+        movImmediate(1, 63);
+        emitBytes(0xa548f3, 3); // rep movsq
+        return;
+    }
+    const sparse = label();
+    const compact = label();
+    emitBytes(0xf84e8b48, 4); // mov rcx, [rsi - 8] (layout)
+    emitBytes(0xc985, 2); // test ecx, ecx
+    branch(0x88, sparse); // js sparse
+    emitBytes(0xf981, 2); emitBytes(compactSnapshotTag(), 4); // cmp ecx, compact tag
+    branch(0x83, compact);
+    emitBytes(0xca89, 2); // mov edx, ecx
+    emitBytes(0x06eac1, 3); // shr edx, 6 (start offset in slots)
+    emitBytes(0xd47c8d49, 4); emitByte(8); // lea rdi, [r12 + rdx*8 + 8]
+    emitBytes(0x3fe183, 3); // and ecx, 63 (count)
+    emitBytes(0xa548f3, 3); // rep movsq
+    jump(transfer);
+
+    bind(compact);
+    const nextCompact = label();
+    emitBytes(0xe981, 2); emitBytes(compactSnapshotTag(), 4); // sub ecx, compact tag
+    emitBytes(0xca89, 2); // mov edx, ecx
+    emitBytes(0x08eac1, 3); // shr edx, 8 (window start minus one)
+    emitBytes(0xd47c8d49, 4); emitByte(8); // lea rdi, [r12 + rdx*8 + 8]
+    emitBytes(0xc9b60f, 3); // movzx ecx, cl (slot mask)
+    bind(nextCompact);
+    emitBytes(0xd1bc0f, 3); // bsf edx, ecx (index of lowest set bit)
+    emitBytes(0x1e8b4c, 3); // mov r11, [rsi]
+    emitBytes(0xd71c894c, 4); // mov [rdi + rdx*8], r11
+    emitBytes(0x08c68348, 4); // add rsi, 8
+    emitBytes(0xff518d, 3); // lea edx, [rcx - 1]
+    emitBytes(0xd121, 2); // and ecx, edx (clear the bit just restored)
+    branch(0x85, nextCompact);
+    jump(transfer);
+
+    bind(sparse);
+    emitBytes(0xd9f7, 2); // neg ecx
+    const next = label();
+    bind(next);
+    emitBytes(0xca89, 2); // mov edx, ecx
+    emitBytes(0x3fe283, 3); // and edx, 63
+    emitBytes(0x1e8b4c, 3); // mov r11, [rsi]
+    emitBytes(0xd41c894d, 4); // mov [r12 + rdx*8], r11
+    emitBytes(0x08c68348, 4); // add rsi, 8
+    emitBytes(0x06e9c1, 3); // shr ecx, 6
+    branch(0x85, next);
+}
+
+export function raiseRuntime(windows) {
+    const worker = label();
+    const main = label();
+    const next = label();
+    const restored = label();
+    const transfer = label();
+    bind(raiseLabel()); // rax is the error. Return only for an uncaught error on main.
+    loadContext(10, activeHandler());
+    emitBytes(0xd2854d, 3); // test r10, r10
+    branch(0x84, worker);
+    emitBytes(0x104a8b4d, 4); // mov r9, [r10 + 16] (apply at handler entry)
+    loadContext(2, activeApply());
+    emitBytes(0xd13949, 3); // cmp r9, rdx
+    branch(0x84, transfer);
+    bind(next);
+    emitBytes(0x728d48, 3); emitByte(savedSlotsOffset()); // lea rsi, [rdx + saved slots]
+    emitBytes(0x128b48, 3); // mov rdx, [rdx] (previous apply)
+    emitBytes(0xd13949, 3);
+    branch(0x85, next);
+    restoreApplySlots(restored);
+    bind(restored);
+    saveContext(9, activeApply());
+    bind(transfer);
+    storeRegister(0);
+    emitBytes(0xd4894c, 3); // mov rsp, r10
+    emitByte(0x59); // pop rcx (catch target)
+    emitBytes(0x5d41, 2); // pop r13 (call depth)
+    emitBytes(0x08c48348, 4); // skip the saved apply pointer
+    emitByte(0x5a); // pop rdx (previous handler)
+    saveContext(2, activeHandler());
+    emitByte(0x5e); // pop rsi (first abandoned lexical scope)
+    if (debugEnabled()) { emitByte(0x5d); } // restore the debugger frame chain
+    unwindOwnedResources(true, windows);
+    emitBytes(0xe1ff, 2); // jmp rcx
+    bind(worker);
+    unwindOwnedResources(false, windows);
+    if (!windows) {
+        loadContext(1, workerSlot());
+        emitBytes(0xc98548, 3);
+        branch(0x84, main);
+        movImmediate(2, 1); // mark the result as an exception, even for throw 0
+        jump(workerExitLabel());
+        bind(main);
+    }
+    emitByte(0xc3);
+}
+
+function unwindOwnedResources(caught, windows) {
+    if (memory[110] === 0) { return; }
+    const done = label();
+    const finish = label();
+    loadContext(7, inResourceRuntime());
+    emitBytes(0xff8548, 3); // test rdi, rdi
+    branch(0x85, done);
+    emitByte(0x50); // push error
+    emitByte(0x51); // push catch address
+    if (memory[42]) {
+        // Keep the native request separate from the catch handler's Core slots.
+        if (caught) {
+            emitByte(0x56); // push rsi (scope)
+            emitBytes(0x5141, 2); // push r9 (frame)
+        } else {
+            emitBytes(0x016a, 2); // push scope 1
+            emitBytes(0x006a, 2); // push frame 0
+        }
+        call(unwindBufferCleanupLabel());
+        emitBytes(0x5941, 2); // pop r9 (frame)
+        emitByte(0x5e); // pop rsi (scope)
+        emitBytes(0xc085, 2); // test eax, eax
+        branch(0x84, finish);
+    }
+    let reg = 1;
+    while (reg <= 4) {
+        loadRegister(0, reg);
+        emitByte(0x50);
+        reg = reg + 1;
+    }
+    if (caught) {
+        registerOperand(0x89, 9, 1); // apply pointer that was saved by beginTry
+        saveContext(6, 16); // lexical scope saved by beginTry
+        movImmediate(0, 1);
+    } else {
+        movImmediate(0, 0); storeRegister(1);
+        movImmediate(0, 1); storeRegister(2);
+    }
+    storeRegister(3); // unwind flag
+    resourceRuntimeCall(memory[110], windows, 0u64);
+    reg = 4;
+    while (reg > 0) {
+        emitByte(0x58);
+        storeRegister(reg);
+        reg = reg - 1;
+    }
+    bind(finish);
+    emitByte(0x59);
+    emitByte(0x58);
+    bind(done);
+}
+
+export function uncaughtRuntime(writeAll, windows) {
+    const length = copyBytes(980000, "uncaught exception: ");
+    const message = label();
+    const unsigned = label();
+    const digit = label();
+    const ready = label();
+    bind(uncaughtLabel());
+    emitByte(0x50); // push rax (exception code)
+    emitBytes(0x358d48, 3); relative(message); // lea rsi, [rip + message]
+    movImmediate(7, 2);
+    movImmediate(2, length);
+    call(writeAll);
+    emitByte(0x58);
+    emitBytes(0x20ec8348, 4); // sub rsp, 32
+    emitBytes(0x24748d48, 4); emitByte(31); // lea rsi, [rsp + 31]
+    emitBytes(0x0a06c6, 3); // mov byte [rsi], newline
+    emitBytes(0xc93145, 3); // xor r9d, r9d (sign)
+    emitBytes(0xc08548, 3);
+    branch(0x89, unsigned);
+    emitBytes(0xc1ff41, 3); // inc r9d
+    emitBytes(0xd8f748, 3); // neg rax; magnitude is unsigned, including INT64_MIN
+    bind(unsigned);
+    movImmediate(1, 10);
+    bind(digit);
+    emitBytes(0xd231, 2); // xor edx, edx
+    emitBytes(0xf1f748, 3); // div rcx
+    emitBytes(0x30c280, 3); // add dl, '0'
+    emitBytes(0xceff48, 3); // dec rsi
+    emitBytes(0x1688, 2); // mov [rsi], dl
+    emitBytes(0xc08548, 3);
+    branch(0x85, digit);
+    emitBytes(0xc98545, 3);
+    branch(0x84, ready);
+    emitBytes(0xceff48, 3);
+    emitBytes(0x2d06c6, 3); // mov byte [rsi], '-'
+    bind(ready);
+    emitBytes(0x24548d48, 4); emitByte(32); // lea rdx, [rsp + 32]
+    emitBytes(0xf22948, 3); // sub rdx, rsi
+    movImmediate(7, 2);
+    call(writeAll);
+    if (windows) { winExit(2); }
+    else { exit(2); }
+    bind(message);
+    emitMessageBytes(length);
+}

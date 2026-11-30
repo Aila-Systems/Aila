@@ -1,6 +1,6 @@
-# AILang DataFrame 0.1.0
+# Aila DataFrame 0.1.0
 
-DataFrame is an optional AILang package. It depends on `data-codecs`. Add
+DataFrame is an optional Aila package. It depends on `data-codecs`. Add
 Navtelecom separately when importing or writing its archive frames.
 
 ```toml

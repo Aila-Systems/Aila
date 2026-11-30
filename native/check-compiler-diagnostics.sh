@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-export AILANGC
-AILANGC=$(realpath "${1:-target/native/ailangc}")
+export AILAC
+AILAC=$(realpath "${1:-target/native/ailac}")
 
 python3 - <<'PY'
 import json
@@ -12,7 +12,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-compiler = Path(os.environ["AILANGC"])
+compiler = Path(os.environ["AILAC"])
 
 
 def span(line, start, end):
@@ -31,10 +31,10 @@ def compile_error(source, artifact, code, expected_range, flags=()):
     return record
 
 
-with TemporaryDirectory(prefix="ailang compiler ") as temporary:
+with TemporaryDirectory(prefix="aila compiler ") as temporary:
     root = Path(temporary)
     image = root / "program"
-    source = root / "program.ail"
+    source = root / "program.aila"
     source.write_text('if (false && fail()) { fail(); }\n'
                       'const value = (70 + 2) / 2 * 2 - 7;\n'
                       'write(value);\n')

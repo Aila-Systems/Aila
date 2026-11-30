@@ -51,7 +51,7 @@ def main():
     trace = output / "late-packet.trace"
     examples = ROOT / "examples"
     packet = examples / "packet"
-    rules = [packet / "position.ail", packet / "position-regression.ail"]
+    rules = [packet / "position.aila", packet / "position-regression.aila"]
     with trace.open("wb") as target:
         target.write((packet / "late-packet.trace").read_bytes())
         for index in range(args.packets - 2):

@@ -15,9 +15,9 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#define AILANG_FFI_EXPORT __declspec(dllexport)
-int64_t ailang_windows_process(int64_t operation, const int64_t *args, int64_t *core);
-int64_t ailang_windows_fs(int64_t operation, const int64_t *args, int64_t *core);
+#define AILA_FFI_EXPORT __declspec(dllexport)
+int64_t aila_windows_process(int64_t operation, const int64_t *args, int64_t *core);
+int64_t aila_windows_fs(int64_t operation, const int64_t *args, int64_t *core);
 #else
 #include <dlfcn.h>
 #if defined(__APPLE__)
@@ -26,17 +26,17 @@ int64_t ailang_windows_fs(int64_t operation, const int64_t *args, int64_t *core)
 #else
 #include <link.h>
 #endif
-#define AILANG_FFI_EXPORT __attribute__((visibility("default")))
+#define AILA_FFI_EXPORT __attribute__((visibility("default")))
 #endif
 
 #if defined(__APPLE__)
-#define AILANG_ENAMETOOLONG 36
-#define AILANG_ENOSYS 38
-#define AILANG_EOVERFLOW 75
+#define AILA_ENAMETOOLONG 36
+#define AILA_ENOSYS 38
+#define AILA_EOVERFLOW 75
 #else
-#define AILANG_ENAMETOOLONG ENAMETOOLONG
-#define AILANG_ENOSYS ENOSYS
-#define AILANG_EOVERFLOW EOVERFLOW
+#define AILA_ENAMETOOLONG ENAMETOOLONG
+#define AILA_ENOSYS ENOSYS
+#define AILA_EOVERFLOW EOVERFLOW
 #endif
 
 enum {
@@ -107,7 +107,7 @@ static int copy_string(const int64_t *core, int64_t start, char text[STRING_BYTE
         if (byte == 0)
             return 0;
     }
-    return -AILANG_ENAMETOOLONG;
+    return -AILA_ENAMETOOLONG;
 }
 
 static int64_t loader_error(const char *message, int error)
@@ -132,7 +132,7 @@ static const char *darwin_loader_path(const char *name, char path[STRING_BYTES])
 {
     if (strncmp(name, "$ORIGIN/", 8) != 0)
         return name;
-    if (ailang_darwin_executable(path, STRING_BYTES) < 0)
+    if (aila_darwin_executable(path, STRING_BYTES) < 0)
         return NULL;
     char *leaf = strrchr(path, '/');
     const size_t size = strlen(name + 8) + 1;
@@ -267,7 +267,7 @@ static int64_t open_library(const int64_t *core, int64_t start)
         if (libraries[index].id != 0)
             continue;
         if (next_id == INT64_MAX)
-            return -AILANG_EOVERFLOW;
+            return -AILA_EOVERFLOW;
         void *handle = loader_open(name, false);
         if (handle == NULL)
             return loader_error(last_loader_error(), ENOENT);
@@ -303,7 +303,7 @@ static int64_t lookup_symbol(const int64_t *core, int64_t id, int64_t start)
     if (available == NULL)
         return -ENOSPC;
     if (next_id == INT64_MAX)
-        return -AILANG_EOVERFLOW;
+        return -AILA_EOVERFLOW;
     *available = (struct symbol){next_id++, id, address};
     return available->id;
 }
@@ -569,11 +569,14 @@ static int load_bytes_adapter(const char *path, bytes_transform *transform)
         return failure;
     }
     const char *failure;
-    void *address = loader_symbol(handle, "ailang_bytes_v1", &failure);
+    void *address = loader_symbol(handle, "aila_bytes_v1", &failure);
+    if (failure != NULL || address == NULL) {
+        address = loader_symbol(handle, "ailang_bytes_v1", &failure);
+    }
     if (failure != NULL || address == NULL || !loader_owns_symbol(handle, address, path)) {
         loader_close(handle);
         free(item);
-        return (int)loader_error("the adapter must export ailang_bytes_v1", ENOENT);
+        return (int)loader_error("the adapter must export aila_bytes_v1", ENOENT);
     }
     // Keep the approved library loaded so its native state persists between calls.
     *item = (struct bytes_adapter){path, (bytes_transform)address, byte_adapters};
@@ -623,7 +626,7 @@ static int64_t invoke_bytes(const struct bytes_request *request, const char *tab
         goto done;
     result = transform(input, (size_t)input_size, output, (size_t)output_capacity);
     if (result > output_capacity)
-        result = -AILANG_EOVERFLOW;
+        result = -AILA_EOVERFLOW;
     for (int64_t index = 0; index < result; index++) {
         const int64_t pair = output_start + index * 2;
         arena[pair] = 0;
@@ -636,8 +639,8 @@ done:
     return result;
 }
 
-AILANG_FFI_EXPORT
-int64_t ailang_ffi_dispatch(int64_t operation, int64_t first, int64_t second, int64_t *core)
+AILA_FFI_EXPORT
+int64_t aila_ffi_dispatch(int64_t operation, int64_t first, int64_t second, int64_t *core)
 {
     switch (operation) {
     case 0: exit((int)first);
@@ -671,10 +674,10 @@ int64_t ailang_ffi_dispatch(int64_t operation, int64_t first, int64_t second, in
 #ifdef _WIN32
     case 15: {
         const int64_t *args = (const int64_t *)(uintptr_t)second;
-        const int64_t result = ailang_windows_process(first, args, core);
-        return result == -38 ? ailang_windows_fs(first, args, core) : result;
+        const int64_t result = aila_windows_process(first, args, core);
+        return result == -38 ? aila_windows_fs(first, args, core) : result;
     }
 #endif
-    default: return -AILANG_ENOSYS;
+    default: return -AILA_ENOSYS;
     }
 }

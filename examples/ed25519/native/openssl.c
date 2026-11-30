@@ -133,7 +133,7 @@ static int64_t verify(const struct Api *api, const uint8_t *key_bytes, const uin
     return result;
 }
 
-int64_t ailang_bytes_v1(const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
+int64_t aila_bytes_v1(const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
 {
     if (size < 1 || capacity > VERSION_LIMIT + 1) return -EINVAL;
     if (pthread_once(&provider_once, load_provider) != 0 || provider_version == NULL) return -ENOSYS;

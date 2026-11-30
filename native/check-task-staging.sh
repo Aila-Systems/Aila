@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-cp "$compiler" "$work/ailangc"
+cp "$compiler" "$work/ailac"
 cp -R "$(realpath "$(dirname "$compiler")/stdlib")" "$work/stdlib"
-cat >> "$work/stdlib/src/internal/buffers.ail" <<'AILANG'
+cat >> "$work/stdlib/src/internal/buffers.aila" <<'AILA'
 
 export function receivedValueForTest(value) -> Bytes {
     if (recordGet(value, 0) !== 42) { fail(); }
@@ -43,15 +43,15 @@ export function bufferForTest(token) -> Bytes { return bytesHandle(snapshotBuffe
 export function fileDescriptorForTest(use file: File) {
     return readCell(liveResource(resourceHandle(use file), fileKind()) + 2);
 }
-AILANG
-cat > "$work/stdlib/src/task-test.ail" <<'AILANG'
+AILA
+cat > "$work/stdlib/src/task-test.aila" <<'AILA'
 export { bufferArgsForTest, fileArgsForTest, mixedArgsForTest, receivedValueForTest, returnValueForTest, bufferForTest,
-    fileDescriptorForTest, prepareTaskArguments, commitTaskArguments } from "./internal/buffers.ail";
-export { recordNew, recordGet, discardTaskStaging, signalStagedTask, awaitTaskResult, copyTaskValue } from "./internal/records.ail";
-AILANG
+    fileDescriptorForTest, prepareTaskArguments, commitTaskArguments } from "./internal/buffers.aila";
+export { recordNew, recordGet, discardTaskStaging, signalStagedTask, awaitTaskResult, copyTaskValue } from "./internal/records.aila";
+AILA
 
 printf %s 'file data' > "$work/file"
-cat > "$work/test.ail" <<'AILANG'
+cat > "$work/test.aila" <<'AILA'
 import { appendBytes, close, freeze, openRead, readInto } from "std/bytes";
 import { bufferArgsForTest, fileArgsForTest, mixedArgsForTest, receivedValueForTest, returnValueForTest,
     bufferForTest, fileDescriptorForTest, prepareTaskArguments, commitTaskArguments, recordNew, recordGet,
@@ -140,7 +140,7 @@ join(returning);
 if (receivedValueForTest(result) !== longValue() || receivedValueForTest(otherResult) !== Bytes("second")) { fail(); }
 try { copyTaskValue(returning); fail(); } catch (error) { if (error !== -22) { throw error; } }
 write("task staging ok\n");
-AILANG
-"$work/ailangc" "$work/test.ail" -o "$work/test"
+AILA
+"$work/ailac" "$work/test.aila" -o "$work/test"
 [ "$(cd "$work" && timeout 15 ./test)" = 'task staging ok' ]
 printf '%s\n' 'Native task staging, launch failure, cancellation, exception cleanup and returned values verified.'

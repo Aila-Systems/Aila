@@ -2,17 +2,17 @@
 set -eu
 cd "$(dirname "$0")/.."
 project=$PWD
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-export AILANGC="$compiler"
-native/ailang build --manifest-path tools/build/ailang.toml --target-dir "$work/builder"
-export AILANGBUILD="$work/builder/debug/ailang-build"
+export AILAC="$compiler"
+native/aila build --manifest-path tools/build/aila.toml --target-dir "$work/builder"
+export AILABUILD="$work/builder/debug/aila-build"
 
 workspace=$work'/work with "quotes"'
 mkdir -p "$workspace/apps/client/src" "$workspace/apps/client/tests" \
     "$workspace/apps/extra/src" "$workspace/shared/src" "$workspace/apps/client/nested"
-manifest=$workspace/ailang.toml
+manifest=$workspace/aila.toml
 cat > "$manifest" <<'TOML'
 # Member paths are relative to this file.
 [workspace]
@@ -24,7 +24,7 @@ members = [
 target-dir = "build output/shared"
 TOML
 
-cat > "$workspace/apps/client/ailang.toml" <<'TOML'
+cat > "$workspace/apps/client/aila.toml" <<'TOML'
 [package]
 name = "client"
 version = "0.1.0"
@@ -32,32 +32,32 @@ version = "0.1.0"
 [dependencies]
 common = { path = "../../shared" }
 TOML
-cat > "$workspace/apps/client/src/main.ail" <<'AILANG'
+cat > "$workspace/apps/client/src/main.aila" <<'AILA'
 import { value } from "common";
 if (value() !== 17 || argument(1, 4000) !== 3 || memory[4000] !== 97) { fail(); }
 write("client ok\n");
-AILANG
-cat > "$workspace/apps/client/tests/value.ail" <<'AILANG'
+AILA
+cat > "$workspace/apps/client/tests/value.aila" <<'AILA'
 import { value } from "common";
 if (value() !== 17) { fail(); }
-AILANG
-cat > "$workspace/apps/extra/ailang.toml" <<'TOML'
+AILA
+cat > "$workspace/apps/extra/aila.toml" <<'TOML'
 [package]
 name = "extra"
 version = "0.1.0"
 TOML
-printf '%s\n' 'write("extra ok\n");' > "$workspace/apps/extra/src/main.ail"
-cat > "$workspace/shared/ailang.toml" <<'TOML'
+printf '%s\n' 'write("extra ok\n");' > "$workspace/apps/extra/src/main.aila"
+cat > "$workspace/shared/aila.toml" <<'TOML'
 [package]
 name = "shared"
 version = "0.1.0"
 
 [generate.value]
-tool = "src/make-value.ail"
-output = "value.ail"
+tool = "src/make-value.aila"
+output = "value.aila"
 TOML
-printf '%s\n' 'export { value } from "generated/value.ail";' > "$workspace/shared/src/lib.ail"
-cat > "$workspace/shared/src/make-value.ail" <<'AILANG'
+printf '%s\n' 'export { value } from "generated/value.aila";' > "$workspace/shared/src/lib.aila"
+cat > "$workspace/shared/src/make-value.aila" <<'AILA'
 import { fileAppend, fileClose } from "std/fs";
 import { fileWriteAll } from "std/io";
 
@@ -65,9 +65,9 @@ copyBytes(2048, "generator-runs\0");
 const runs = fileAppend(2048);
 if (runs < 0 || fileWriteAll(runs, 4096, copyBytes(4096, "x")) < 0 || fileClose(runs) < 0) { fail(); }
 write("export function value() { return 17; }\n");
-AILANG
+AILA
 
-cli() { sh "$project/native/ailang" "$@"; }
+cli() { sh "$project/native/aila" "$@"; }
 
 output="$workspace/build output/shared"
 cli check --workspace --jobs 4 --verify-generator-inputs --manifest-path "$manifest"
@@ -77,7 +77,7 @@ cli check --workspace --jobs 4 --verify-generator-inputs --manifest-path "$manif
 [ -x "$output/client/debug/client" ]
 [ ! -e "$output/extra/debug/extra" ]
 [ ! -e "$workspace/apps/client/target" ]
-[ -d "$output/.ailang-cache/debug" ]
+[ -d "$output/.aila-cache/debug" ]
 identity=$(stat -c %i "$output/client/debug/client")
 
 (cd "$workspace" && cli build --workspace) 2> "$work/build"
@@ -85,13 +85,13 @@ identity=$(stat -c %i "$output/client/debug/client")
 [ "$(cat "$workspace/shared/generator-runs")" = x ]
 [ "$("$output/extra/debug/extra")" = 'extra ok' ]
 cli test --workspace --manifest-path "$manifest" > "$work/tests" 2>&1
-grep -Fxq 'PASS value.ail' "$work/tests"
+grep -Fxq 'PASS value.aila' "$work/tests"
 [ "$(cli run -p client --release --manifest-path "$manifest" -- abc)" = 'client ok' ]
 [ -x "$output/client/release/client" ]
 
 mkdir "$work/mirror"
 cp -R "$manifest" "$workspace/apps" "$workspace/shared" "$work/mirror/"
-cli build --workspace --manifest-path "$work/mirror/ailang.toml" 2> "$work/mirror-build"
+cli build --workspace --manifest-path "$work/mirror/aila.toml" 2> "$work/mirror-build"
 cmp "$output/client/debug/client" "$work/mirror/build output/shared/client/debug/client"
 
 (cd "$workspace" && cli tree) > "$work/tree"
@@ -115,7 +115,7 @@ for graph, names in [(whole, ["client", "extra", "shared"]), (local, ["client", 
     [edge] = graph["dependencies"]
     assert edge["from"] == 1 and edge["to"] == len(names) and edge["alias"] == "common"
     assert edge["declaration"] == {
-        "path": str(Path(manifest).parent / "apps/client/ailang.toml"),
+        "path": str(Path(manifest).parent / "apps/client/aila.toml"),
         "range": {"start": {"line": 6, "column": 1}, "end": {"line": 6, "column": 7}},
     }
 PY
@@ -130,7 +130,7 @@ reject() {
 }
 
 reject "WORK006 unknown workspace package 'missing'" build -p missing --manifest-path "$manifest"
-reject 'WORK001' build --workspace --manifest-path "$workspace/apps/client/ailang.toml"
+reject 'WORK001' build --workspace --manifest-path "$workspace/apps/client/aila.toml"
 printf '%s\n' '[workspace]' 'members = ["shared", "./shared"]' > "$workspace/duplicate.toml"
 reject 'WORK004 duplicate workspace member' build --workspace --manifest-path "$workspace/duplicate.toml"
 cp -R "$workspace/apps/extra" "$workspace/another"

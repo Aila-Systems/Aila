@@ -50,12 +50,12 @@ def linux_link(options, work, image, text, branch, ffi=False):
     name = json.dumps(str(raw), ensure_ascii=False)
     assembly = work / "entry.S"
     assembly.write_text(
-        ".text\n.p2align 2\n.globl ailang_darwin_start\n"
-        ".type ailang_darwin_start,%function\nailang_darwin_start:\n"
-        f".incbin {name}, 0, {branch}\nbl ailang_darwin_syscall\n"
+        ".text\n.p2align 2\n.globl aila_darwin_start\n"
+        ".type aila_darwin_start,%function\naila_darwin_start:\n"
+        f".incbin {name}, 0, {branch}\nbl aila_darwin_syscall\n"
         f'.incbin {name}, {branch + 4}\n.section .note.GNU-stack,"",%progbits\n'
     )
-    flags = ("-DAILANG_DARWIN_FFI",) if ffi else ()
+    flags = ("-DAILA_DARWIN_FFI",) if ffi else ()
     invoke(options.linux_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", *flags,
            runtime, assembly, "-o", image)
 
@@ -78,10 +78,10 @@ def check_native_driver(options, compiler, work, hello):
     sdk = work / "SDK для macOS"
     sdk.mkdir()
     (sdk / "stdlib").symlink_to(project / "stdlib", target_is_directory=True)
-    driver = sdk / "ailangc"
+    driver = sdk / "ailac"
     obj = sdk / "driver.o"
     invoke(compiler, "--emit-object", "--target", target, "--package",
-           "--manifest-path", project / "compiler/ailang.toml", "-o", obj)
+           "--manifest-path", project / "compiler/aila.toml", "-o", obj)
     text, branch = text_and_relocation(obj)
     linux_link(options, work, driver, text, branch)
     environment = dict(os.environ, DARWIN_ZIG=str(Path(options.zig).resolve()), QEMU_LD_PREFIX=options.sysroot)
@@ -95,7 +95,7 @@ def check_native_driver(options, compiler, work, hello):
     native(hello, "-o", output)
     check_executable(output)
     original = output.read_bytes()
-    broken = work / "broken.ail"
+    broken = work / "broken.aila"
     broken.write_text("missingFunction();\n")
     rejected = native(broken, "-o", output, status=2)
     assert b"unknown function" in rejected.stderr and output.read_bytes() == original
@@ -117,15 +117,15 @@ def check_native_driver(options, compiler, work, hello):
 
 
 def check_macos_ffi(options, compiler, work, sdk, environment):
-    environment = dict(environment, AILANG_DARWIN_LIBFFI=options.ffi_sysroot,
-                       AILANG_AARCH64_SYSROOT=options.sysroot,
+    environment = dict(environment, AILA_DARWIN_LIBFFI=options.ffi_sysroot,
+                       AILA_AARCH64_SYSROOT=options.sysroot,
                        AARCH64_CC=options.linux_cc, AARCH64_CXX=options.linux_cxx)
     compile_ffi = project / "stdlib/native/build-ffi.sh"
     bridge_source = project / "stdlib/native/ffi.c"
     shared_test = project / "tests/native/ffi_fixture.cpp"
     raw = work / "c и cpp"
     raw.mkdir()
-    bridge = raw / "libailang-ffi.dylib"
+    bridge = raw / "libaila-ffi.dylib"
     library = raw / "libfixture.dylib"
     posix = raw / "posix"
     posix.mkdir()
@@ -151,7 +151,7 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
         return invoke(options.qemu, "-L", options.sysroot, image, *arguments).stdout
 
     for profile in ((), ("--release",)):
-        obj = object_file(project / "tests/native/ffi.ail", *profile)
+        obj = object_file(project / "tests/native/ffi.aila", *profile)
         macho = raw / "macho-program"
         invoke("sh", project / "native/link-macos.sh", obj, macho, "--ffi", env=environment)
         check_executable(macho)
@@ -160,9 +160,9 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
 
     app = work / "пакет FFI"
     shutil.copytree(project / "native/fixtures/macos-ffi-sdk", app)
-    manifest = app / "ailang.toml"
+    manifest = app / "aila.toml"
     native_dir = app / "код C"
-    source = app / "src/main.ail"
+    source = app / "src/main.aila"
     invoke("sh", compile_ffi, "--aarch64", native_dir / "верх.c", posix / "libupper.dylib", "c", env=environment)
     invoke("sh", compile_ffi, "--aarch64", native_dir / "конец.cpp", posix / "libsuffix.dylib", "cpp", env=environment)
     for profile in ((), ("--release",)):
@@ -171,14 +171,14 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
 
     builder_obj = sdk / "builder.o"
     invoke(compiler, "--emit-object", "--target", target, "--package",
-           "--manifest-path", project / "tools/build/ailang.toml", "-o", builder_obj)
+           "--manifest-path", project / "tools/build/aila.toml", "-o", builder_obj)
     text, branch = text_and_relocation(builder_obj)
-    builder = sdk / "ailang-build"
+    builder = sdk / "aila-build"
     linux_link(options, work, builder, text, branch)
 
     def build(*flags, status=0):
         return invoke("sh", project / "native/with-linux-emulation.sh", "aarch64", options.qemu,
-                      builder, sdk / "ailangc", "build", "--manifest-path", manifest, "--release",
+                      builder, sdk / "ailac", "build", "--manifest-path", manifest, "--release",
                       *flags, status=status, env=environment)
 
     build()
@@ -201,7 +201,7 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", type=Path, default=Path(os.environ.get("AILANGC", "target/native/ailangc")))
+    parser.add_argument("--compiler", type=Path, default=Path(os.environ.get("AILAC", "target/native/ailac")))
     parser.add_argument("--linux-cc", required=True)
     parser.add_argument("--qemu", required=True)
     parser.add_argument("--sysroot", required=True)
@@ -215,7 +215,7 @@ def main():
         parser.error("--ffi-sysroot requires --zig and --linux-cxx")
     compiler = options.compiler.resolve()
 
-    with TemporaryDirectory(prefix="ailang darwin данные ") as directory:
+    with TemporaryDirectory(prefix="aila darwin данные ") as directory:
         work = Path(directory)
         obj = work / "program.o"
         image = work / "program"
@@ -237,19 +237,19 @@ def main():
                 return None
             return run(command, *arguments, status=status, cwd=cwd)
 
-        hello = project / "examples/script/hello.ail"
+        hello = project / "examples/script/hello.aila"
         for profile in ((), ("--release",)):
             build(hello, image, *profile)
-            assert run(None, image).stdout == "Привет, AILang!\n".encode()
+            assert run(None, image).stdout == "Привет, Aila!\n".encode()
 
         # This stub checks the actual Mach-O relocations and load commands.
         # The runtime checks above use the full implementation on QEMU.
         stub = work / "link-fixture.c"
         stub.write_text(
-            "extern void ailang_darwin_start(const void *, void *);\n"
-            "long long ailang_darwin_syscall(long long a, long long b, long long c, long long d,"
+            "extern void aila_darwin_start(const void *, void *);\n"
+            "long long aila_darwin_syscall(long long a, long long b, long long c, long long d,"
             " long long e, long long f, long long number) { return a+b+c+d+e+f+number; }\n"
-            "int main(void) { ailang_darwin_start(0, 0); return 2; }\n"
+            "int main(void) { aila_darwin_start(0, 0); return 2; }\n"
         )
         stub_obj = work / "fixture.o"
         invoke(options.clang, "--target=arm64-apple-macos11", "-c", stub, "-o", stub_obj)
@@ -262,7 +262,7 @@ def main():
         check_executable(macho)
         print("Mach-O arm64 object and executable layout passed.")
 
-        source = work / "fixture.ail"
+        source = work / "fixture.aila"
         source.write_text(
             'import { executablePath } from "std/os/macos/path";\n'
             "const count = executablePath(5000, 4096);\n"
@@ -271,7 +271,7 @@ def main():
             "while (index < count) { write(memory[5000 + index]); index = index + 1; }\n"
         )
         build(source, image)
-        from_path = invoke(options.qemu, "-0", "ailang", "-L", options.sysroot, image, cwd="/")
+        from_path = invoke(options.qemu, "-0", "aila", "-L", options.sysroot, image, cwd="/")
         assert from_path.stdout.decode() == str(image.resolve()), from_path
 
         check_linux_files(fixture, compiler, options.qemu, label, work, source, image)

@@ -1,0 +1,1823 @@
+import { signedArithmetic, signedArithmeticWidth, signedCoreOperation, signedLimit, unsignedArithmetic, unsignedArithmeticWidth, unsignedCoreOperation, unsignedMaximum } from "../../unsigned-core.aila";
+import { floatCoreOperation } from "../../core-operands.aila";
+import { armAddPages, armAddress, armBind, armBranch, armCall, armCompare, armCompareSmall, armDarwinServices, armDispatch,
+    armExit, armFixupBranches, armImmediate, armJump, armLabel, armLoad, armMove, armPathBuffer,
+    armPopLink, armPushLink, armReg, armRet, armStackLoad, armStackStore, armStore, armSubtract,
+    armSubtractPages, armSyscall, armWord, configureArmDarwinSyscalls } from "./aarch64-code.aila";
+import { armProcessServices } from "./aot-aarch64-process.aila";
+import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "../../core.aila";
+import { printDecimal, rejectBackendOperation } from "../../diagnostics.aila";
+import { elfHeader, ffiBridgeOffset, ffiElfData, ffiElfImage, ffiElfPrefix, putLittleEndian, segment, zeros } from "../formats/elf.aila";
+import { emitDarwinArm64Object } from "../formats/macho.aila";
+import { timingFinish, timingStart } from "std/build-timing";
+
+// Linux AArch64. x19 points to the 64 Core registers, x20 to Core memory.
+// x21..x23 track stdout, x24 counts stdin bytes, x25 points to the current
+// apply frame, x26 tracks call depth, x27 holds the stack floor, x28 preserves argc/argv and x29
+// points to the current exception handler. Resource helpers reserve x17 for
+// the saved script stack while using the separate cleanup stack.
+// All references to code are relative to the current instruction.
+
+function armPage() { return 65536; }
+function armImageBase() { return 0x400000; }
+function armDataBase() { return 65536 * 65536; }
+function armMemorySize() { return 1048576; } // 64-bit cells
+function armResourceStackPages() { return 8; }
+function armStackFloor() { return armDataBase() + armPage() + armMemorySize() * 8 + armResourceStackPages() * 4096; }
+function armStackTop() { return armStackFloor() + 0x2800000; }
+
+function armInputDescriptor() { return 66; } // context cell after the value arena
+function armResourceActive() { return 67; }
+function armBridgeCell() { return ffiBridgeOffset() / 8; }
+// Cells 68..97 hold the fifteen private compiler arenas.
+function armNativeStack() { return 98; }
+function armNativeFrame() { return 99; }
+
+record ArmRuntime {
+    haltEntry: i64, failEntry: i64, readEntry: i64, writeEntry: i64, diagnosticEntry: i64, arguments: i64,
+    stackFull: i64, emptyStack: i64, addressError: i64, divisionError: i64,
+    remainderError: i64, fallthrough: i64, raiseEntry: i64, uncaught: i64,
+    malformedHandler: i64, records: i64, files: i64, legacyFiles: i64, inputPath: i64, outputPath: i64,
+}
+
+function armStackCheck(target) {
+    armImmediate(0, 65536);
+    armCompare(26, 0);
+    armBranch(2, target); // hs
+    armAddress(0, 31, 0); // mov x0, sp
+    armCompare(0, 27);
+    armBranch(9, target); // ls
+}
+
+function armSnapshot(save) {
+    if (save) {
+        armAddress(3, 19, 8);
+        armAddress(4, 25, 8);
+    } else {
+        armAddress(3, 25, 8);
+        armAddress(4, 19, 8);
+    }
+    armImmediate(5, 63);
+    const loop = armLabel();
+    armBind(loop);
+    armWord(0xf8408466); // ldr x6, [x3], #8
+    armWord(0xf8008486); // str x6, [x4], #8
+    armWord(0xf10004a5); // subs x5, x5, #1
+    armBranch(1, loop); // ne
+}
+
+function armCoreCall(target, save, runtime: ArmRuntime) {
+    armStackCheck(runtime.stackFull);
+    armAddress(26, 26, 1);
+    armPushLink();
+    if (save) {
+        armSubtract(31, 31, 512);
+        armWord(0xf90003f9); // str x25, [sp] (previous apply frame)
+        armAddress(25, 31, 0);
+        armSnapshot(true);
+    }
+    armCall(target);
+    if (save) {
+        armSnapshot(false);
+        armWord(0xf94003f9); // ldr x25, [sp]
+        armAddress(31, 31, 512);
+    }
+    armPopLink();
+    armSubtract(26, 26, 1);
+}
+
+function armGuardResourceStack(error) {
+    armImmediate(0, 65536 - 32);
+    armCompare(26, 0);
+    armBranch(2, error);
+    armSubtractPages(0, 31, 4);
+    armCompare(0, 27);
+    armBranch(3, error); // lo
+}
+
+function armResourceStackAvailable(target) {
+    const unavailable = armLabel();
+    const done = armLabel();
+    armGuardResourceStack(unavailable);
+    armImmediate(0, 1);
+    armJump(done);
+    armBind(unavailable);
+    armImmediate(0, 0);
+    armBind(done);
+    armStore(0, target);
+}
+
+function armResourceCall(entry, runtime: ArmRuntime) {
+    if (!entry) { fail(); }
+    armPushLink();
+    armSubtract(31, 31, 32);
+    armLoad(0, 0);
+    armStackStore(0, 0);
+    armStackStore(17, 8);
+    armStackStore(26, 16);
+    armStackStore(29, 24);
+    armAddress(17, 31, 0);
+    armSubtractPages(31, 27, 1);
+    armSubtractPages(27, 27, armResourceStackPages());
+    armImmediate(0, 1);
+    armStore(0, armResourceActive());
+    armImmediate(26, 0);
+    armImmediate(29, 0);
+    armCoreCall(entry - 1, true, runtime);
+    armImmediate(0, 0);
+    armStore(0, armResourceActive());
+    armAddPages(27, 27, armResourceStackPages());
+    armAddress(31, 17, 0);
+    armStackLoad(0, 0);
+    armStore(0, 0);
+    armStackLoad(17, 8);
+    armStackLoad(26, 16);
+    armStackLoad(29, 24);
+    armAddress(31, 31, 32);
+    armPopLink();
+}
+
+function armOwnershipInstruction(op, a, b, c, runtime: ArmRuntime) {
+    if (op === 37) {
+        armStore(25, 1);
+        armImmediate(0, a);
+        armStore(0, 2);
+        armImmediate(0, 0);
+        armStore(0, 3);
+        armResourceCall(memory[110], runtime);
+    } else {
+        armLoad(0, a);
+        armStore(0, 1);
+        armImmediate(0, b);
+        armStore(0, 2);
+        if (op === 36) {
+            armStore(25, 3);
+            armImmediate(0, c);
+            armStore(0, 4);
+            armResourceCall(memory[111], runtime);
+        } else { armResourceCall(memory[112], runtime); }
+    }
+}
+
+function armUnwindResources(caught, runtime: ArmRuntime) {
+    if (!memory[110]) { return; }
+    const done = armLabel();
+    armLoad(3, armResourceActive());
+    armCompareSmall(3, 0);
+    armBranch(1, done);
+    armSubtract(31, 31, 48);
+    armStackStore(0, 0); // exception
+    armStackStore(16, 8); // catch address
+    let reg = 1;
+    while (reg <= 4) {
+        armLoad(0, reg);
+        armStackStore(0, 8 + reg * 8);
+        reg = reg + 1;
+    }
+    if (caught) {
+        armStore(25, 1);
+        armStore(2, 2); // first abandoned lexical scope
+    } else {
+        armStore(31, 1);
+        armImmediate(0, 1);
+        armStore(0, 2);
+    }
+    armImmediate(0, 1); // unwind enclosing apply frames
+    armStore(0, 3);
+    armResourceCall(memory[110], runtime);
+    reg = 1;
+    while (reg <= 4) {
+        armStackLoad(0, 8 + reg * 8);
+        armStore(0, reg);
+        reg = reg + 1;
+    }
+    armStackLoad(16, 8);
+    armStackLoad(0, 0);
+    armAddress(31, 31, 48);
+    armBind(done);
+}
+
+function armBeginTry(target, scope, runtime: ArmRuntime) {
+    armStackCheck(runtime.stackFull);
+    armSubtract(31, 31, 48);
+    armWord(0xf90003fd); // str x29, [sp] (previous handler)
+    armWord(0xa90167fa); // stp x26, x25, [sp, #16] (depth and apply frame)
+    armWord(0xf90013fe); // str x30, [sp, #32] (return address in this function)
+    armImmediate(0, scope);
+    armStackStore(0, 40);
+    // The return address from this local call points to the catch trampoline.
+    const saveHandler = armLabel();
+    armCall(saveHandler);
+    armJump(target);
+    armBind(saveHandler);
+    armWord(0xf90007fe); // str x30, [sp, #8]
+    armWord(0xf94013fe); // ldr x30, [sp, #32]
+    armAddress(29, 31, 0);
+}
+
+function armEndTry(runtime: ArmRuntime) {
+    armAddress(0, 31, 0);
+    armCompare(29, 0);
+    armBranch(1, runtime.malformedHandler);
+    armWord(0xf94003fd); // ldr x29, [sp]
+    armAddress(31, 31, 48);
+}
+
+function armRaiseRuntime(runtime: ArmRuntime) {
+    const unwind = armLabel();
+    const caught = armLabel();
+    const uncaught = armLabel();
+    armBind(runtime.raiseEntry);
+    armCompareSmall(29, 0);
+    armBranch(0, uncaught);
+    armWord(0xf9400faf); // ldr x15, [x29, #24] (apply frame when try began)
+    armBind(unwind);
+    armCompare(25, 15);
+    armBranch(0, caught);
+    armSnapshot(false);
+    armWord(0xf9400339); // ldr x25, [x25]
+    armJump(unwind);
+    armBind(caught);
+    armStore(0, 0);
+    armAddress(31, 29, 0);
+    armWord(0xa94043fd); // ldp x29, x16, [sp] (previous handler and catch trampoline)
+    armWord(0xa94167fa); // ldp x26, x25, [sp, #16]
+    armWord(0xf94013fe); // ldr x30, [sp, #32]
+    armStackLoad(2, 40);
+    armAddress(31, 31, 48);
+    armUnwindResources(true, runtime);
+    armWord(0xd61f0200); // br x16
+    armBind(uncaught);
+    armUnwindResources(false, runtime);
+    armRet();
+}
+
+function armBinary(op, a, b, c, runtime: ArmRuntime) {
+    armLoad(0, b);
+    armLoad(1, c);
+    if (op === 4) { armReg(0x8b000000, 0, 0, 1); } // add x0, x0, x1
+    else if (op === 5) { armReg(0xcb000000, 0, 0, 1); } // sub x0, x0, x1
+    else if (op === 6) { armWord(0x9b017c00); } // mul x0, x0, x1
+    else if (op === 7 || op === 8) {
+        let error = runtime.divisionError;
+        if (op === 8) { error = runtime.remainderError; }
+        const divide = armLabel();
+        armCompareSmall(1, 0);
+        armBranch(0, error);
+        armWord(0xb100043f); // cmn x1, #1
+        armBranch(1, divide);
+        armWord(0xd2f00002); // mov x2, #0x8000000000000000
+        armCompare(0, 2);
+        armBranch(0, error);
+        armBind(divide);
+        armWord(0x9ac10c02); // sdiv x2, x0, x1
+        if (op === 7) { armMove(0, 2); }
+        else { armWord(0x9b018040); } // msub x0, x2, x1, x0
+    } else {
+        armCompare(0, 1);
+        if (op === 9) { armWord(0x9a9f17e0); } // cset x0, eq
+        else { armWord(0x9a9fa7e0); } // cset x0, lt
+    }
+    armStore(0, a);
+}
+
+function armMemory(op, a, b, runtime: ArmRuntime) {
+    if (op === 17) { armLoad(0, b); }
+    else { armLoad(0, a); }
+    armImmediate(1, armMemorySize());
+    armCompare(0, 1);
+    armBranch(2, runtime.addressError);
+    if (op === 17) {
+        armWord(0xf8607a80); // ldr x0, [x20, x0, lsl #3]
+        armStore(0, a);
+    } else {
+        armLoad(1, b);
+        armWord(0xf8207a81); // str x1, [x20, x0, lsl #3]
+    }
+}
+
+function armUnsupported(op) {
+    if (!memory[137]) { writeError("AArch64 Core opcode "); printDecimal(op); writeError("\n"); }
+    rejectBackendOperation(Bytes("TARGET006 instruction is unavailable in the AArch64 backend"));
+}
+
+function armHelper(target) {
+    armPushLink();
+    armCall(target);
+    armPopLink();
+}
+
+function armFloatBinary(operation, wide) {
+    let offset = wide * 0x400000; // FP type in arithmetic and comparison encoding
+    armWord(0x1e270000 + wide * 0x80400000); // fmov s0,w0 or d0,x0
+    armWord(0x1e270021 + wide * 0x80400000); // fmov s1,w1 or d1,x1
+    if (operation < 4) {
+        let instruction = 0x1e212800; // fadd
+        if (operation === 1) { instruction = 0x1e213800; } // fsub
+        else if (operation === 2) { instruction = 0x1e210800; } // fmul
+        else if (operation === 3) { instruction = 0x1e211800; } // fdiv
+        armWord(instruction + offset);
+        armWord(0x1e260000 + wide * 0x80400000); // fmov w0,s0 or x0,d0
+    } else {
+        armWord(0x1e212000 + offset); // fcmp
+        if (operation === 5) { armWord(0x9a9f17e0); } // cset x0, eq
+        else if (operation === 6) { armWord(0x9a9f57e0); } // cset x0, mi
+        else { armWord(0x9a9f87e0); } // cset x0, ls: unordered is false
+    }
+}
+
+function armFloat(op, a, b, c) {
+    if (op === 66) { armImmediate(0, c * (0xffffffff + 1) + b); }
+    else {
+        armLoad(0, b);
+        if (op === 65) { armWord(0x2a0003e0); } // mov w0,w0
+        else if (op === 61 || op === 62) {
+            const wide = op === 62;
+            armWord(0x9e220000 + wide * 0x400000); // scvtf s0/d0,x0
+            armWord(0x1e260000 + wide * 0x80400000);
+        } else if (op === 63) {
+            armWord(0x1e270000); armWord(0x1e22c000); armWord(0x9e660000); // f32 to f64
+        } else if (op === 64) {
+            armWord(0x9e670000); armWord(0x1e624000); armWord(0x1e260000); // f64 to f32
+        } else {
+            const wide = op >= 53;
+            const operation = (op - 45) % 8;
+            if (operation === 4) { armWord(0x52010000 + wide * 0x80400000); } // eor sign bit
+            else {
+                armLoad(1, c);
+                armFloatBinary(operation, wide);
+            }
+        }
+    }
+    armStore(0, a);
+}
+
+function armUnsignedGuard(validWhen, runtime: ArmRuntime) {
+    const valid = armLabel();
+    armBranch(validWhen, valid);
+    armImmediate(0, -34);
+    armCall(runtime.raiseEntry);
+    armJump(runtime.uncaught);
+    armBind(valid);
+}
+
+function armUnsignedBound(width, runtime: ArmRuntime) {
+    if (width === 64) {
+        armCompareSmall(0, 0);
+        armUnsignedGuard(5, runtime); // pl
+    } else {
+        armImmediate(1, unsignedMaximum(width));
+        armCompare(0, 1);
+        armUnsignedGuard(9, runtime); // ls
+    }
+}
+
+function armUnsigned(code, a, b, c, runtime: ArmRuntime) {
+    armLoad(0, b);
+    if (code === 78) {
+        armUnsignedBound(c, runtime);
+        armStore(0, a);
+        return;
+    }
+    armLoad(1, c);
+    const op = unsignedArithmetic(code);
+    if (op === 67) { armWord(0xab010000); armUnsignedGuard(3, runtime); } // adds; lo
+    else if (op === 68) { armWord(0xeb010000); armUnsignedGuard(2, runtime); } // subs; hs
+    else if (op === 69) {
+        armWord(0x9bc17c02); // umulh x2,x0,x1
+        armWord(0x9b017c00); // mul x0,x0,x1
+        armCompareSmall(2, 0);
+        armUnsignedGuard(0, runtime);
+    } else if (op === 70 || op === 71) {
+        let error = runtime.divisionError;
+        if (op === 71) { error = runtime.remainderError; }
+        armCompareSmall(1, 0);
+        armBranch(0, error);
+        armWord(0x9ac10802); // udiv x2,x0,x1
+        if (op === 70) { armMove(0, 2); }
+        else { armWord(0x9b018040); } // msub x0,x2,x1,x0
+    } else if (op === 72) {
+        armCompare(0, 1);
+        armWord(0x9a9f27e0); // cset x0,lo
+    } else if (op === 73) { armWord(0x8a010000); } // and
+    else if (op === 74) { armWord(0xaa010000); } // orr
+    else if (op === 75) { armWord(0xca010000); } // eor
+    else {
+        armCompareSmall(1, 64);
+        armUnsignedGuard(3, runtime); // lo
+        if (op === 76) { armWord(0x9ac12000); } // lslv
+        else { armWord(0x9ac12400); } // lsrv
+    }
+    if (code >= 79) { armUnsignedBound(unsignedArithmeticWidth(code), runtime); }
+    armStore(0, a);
+}
+
+function armSigned(code, a, b, c, runtime: ArmRuntime) {
+    let width = c;
+    if (code === 103) { armLoad(0, b); }
+    else {
+        width = signedArithmeticWidth(code);
+        armBinary(signedArithmetic(code), a, b, c, runtime);
+    }
+    const limit = signedLimit(width);
+    armImmediate(1, limit);
+    armCompare(0, 1);
+    armUnsignedGuard(11, runtime); // lt
+    armImmediate(1, 0 - limit);
+    armCompare(0, 1);
+    armUnsignedGuard(10, runtime); // ge
+    armStore(0, a);
+}
+
+function armCoreInstruction(op, a, b, c, runtime: ArmRuntime) {
+    if (op === 0) { armJump(runtime.haltEntry); }
+    else if (op === 1) { armJump(runtime.failEntry); }
+    else if (op === 2) { armImmediate(0, b); armStore(0, a); }
+    else if (op === 3) { armLoad(0, b); armStore(0, a); }
+    else if (op >= 4 && op <= 10) { armBinary(op, a, b, c, runtime); }
+    else if (op === 11) { armJump(a); }
+    else if (op === 12) { armLoad(0, a); armCompareSmall(0, 0); armBranch(0, b); }
+    else if ((op === 13 || op === 19) && !c) {
+        if (b) { armGuardResourceStack(runtime.stackFull); }
+        armCoreCall(a, op === 19, runtime);
+    }
+    else if (op === 14 || op === 114) {
+        armCompareSmall(26, 0);
+        armBranch(0, runtime.emptyStack);
+        const returned = armLabel();
+        armCompareSmall(29, 0);
+        armBranch(0, returned);
+        armWord(0xf9400ba0); // ldr x0, [x29, #16]
+        armCompare(26, 0);
+        armBranch(0, runtime.malformedHandler);
+        armBind(returned);
+        if (op === 114) { armImmediate(2, a); } // x2 survives the caller's snapshot restore
+        armRet();
+    } else if (op === 115) { armStore(2, a); }
+    else if (op === 116) {
+        armLoad(1, a);
+        armLoad(2, b);
+        armLoad(4, 64);
+        armWord(0xf8217882); // str x2, [x4, x1, lsl #3]
+    }
+    else if (op === 15) { armHelper(runtime.readEntry); armStore(0, a); }
+    else if (op === 16) { armLoad(0, a); armHelper(runtime.writeEntry); }
+    else if (op === 17 || op === 18) { armMemory(op, a, b, runtime); }
+    else if (op === 20) { armLoad(0, a); armHelper(runtime.diagnosticEntry); }
+    else if (op === 21) {
+        armLoad(0, b); armLoad(1, c);
+        armHelper(runtime.arguments);
+        armStore(0, a);
+    } else if (op === 22 || op === 23) {
+        armLoad(0, a);
+        if (op === 22) { armHelper(runtime.inputPath); }
+        else { armHelper(runtime.outputPath); }
+    } else if (op === 24) {
+        armLoad(0, b);
+        armLoad(1, c);
+        armHelper(runtime.legacyFiles);
+        armStore(0, a);
+    } else if (op === 25) { armBeginTry(a, b, runtime); }
+    else if (op === 26) { armEndTry(runtime); }
+    else if (op === 27) {
+        armLoad(0, a);
+        armCall(runtime.raiseEntry);
+        armJump(runtime.uncaught);
+    } else if (op === 32 || op === 33) {
+        armLoad(0, b);
+        if (op === 32) { armHelper(runtime.files); }
+        else { armHelper(runtime.records); }
+        armStore(0, a);
+    } else if (op === 34) {
+        armLoad(0, a);
+        armLoad(1, b);
+        armStore(0, 1);
+        armStore(1, 2);
+        armCoreCall(c, true, runtime);
+        armLoad(0, 0);
+        armStore(0, a);
+    } else if (op === 35) { return; } // eliminated by the frontend
+    else if (op >= 36 && op <= 38) { armOwnershipInstruction(op, a, b, c, runtime); }
+    else if (op === 39) { armStackCheck(runtime.stackFull); }
+    else if (op === 42) { armResourceCall(a + 1, runtime); }
+    else if (op === 43) { armGuardResourceStack(runtime.stackFull); }
+    else if (op === 44) { armResourceStackAvailable(a); }
+    else if (floatCoreOperation(op)) { armFloat(op, a, b, c); }
+    else if (unsignedCoreOperation(op)) { armUnsigned(op, a, b, c, runtime); }
+    else if (signedCoreOperation(op)) { armSigned(op, a, b, c, runtime); }
+    else { armUnsupported(op); }
+}
+
+function armFfiInvoke() {
+    if (armDarwinServices()) { armSyscall(1002); return; }
+    armPushLink();
+    armStackStore(17, 8); // resource cleanup saves the script stack here
+    armLoad(16, armBridgeCell());
+    armWord(0xd63f0200); // blr x16
+    armStackLoad(17, 8);
+    armPopLink();
+}
+
+function armFfiExit() {
+    armImmediate(0, 0);
+    armImmediate(2, 0);
+    armMove(3, 20);
+    armFfiInvoke();
+}
+
+function armTerminate(status) {
+    if (ffiMode()) { armImmediate(1, status); armFfiExit(); }
+    armExit(status);
+}
+
+function armStart(allocationError, ffiError, darwin) {
+    if (darwin) {
+        // The Darwin runtime passes an argv table and an anonymous mapping.
+        armMove(28, 0);
+        armMove(19, 1);
+        armAddress(0, 31, 0);
+        armStore(0, armNativeStack());
+        armStore(29, armNativeFrame());
+        armAddPages(20, 19, armPage() / 4096);
+        armImmediate(0, armStackFloor() - armDataBase() + 4096);
+        armReg(0x8b000000, 27, 19, 0);
+        armImmediate(0, armStackTop() - armDataBase());
+        armReg(0x8b000000, 0, 19, 0);
+    } else {
+        armAddress(28, 31, 0); // preserve the process entry stack for argument()
+        if (ffiMode()) { armMove(1, 0); } // preserve the dynamic loader finalizer
+        armImmediate(19, armDataBase());
+        armImmediate(20, armDataBase() + armPage());
+        armImmediate(27, armStackFloor() + 4096); // leave room below the stack check for helpers
+        armImmediate(0, armStackTop());
+    }
+    armAddress(31, 0, 0); // mov sp, x0
+    armImmediate(24, 0);
+    armImmediate(25, 0);
+    armImmediate(26, 0);
+    armImmediate(29, 0);
+    armImmediate(22, 0);
+    armImmediate(23, armPage());
+
+    if (ffiMode()) {
+        armImmediate(0, 13);
+        if (darwin) { armImmediate(1, 0); }
+        armImmediate(2, 0);
+        armMove(3, 20);
+        armFfiInvoke();
+        armCompareSmall(0, 0);
+        armBranch(11, ffiError);
+    }
+    armImmediate(0, 0);
+    armMove(1, 23);
+    armImmediate(2, 3); // PROT_READ | PROT_WRITE
+    armImmediate(3, 0x22); // MAP_PRIVATE | MAP_ANONYMOUS
+    armImmediate(4, -1);
+    armImmediate(5, 0);
+    armSyscall(222); // mmap
+    armCompareSmall(0, 0);
+    armBranch(11, allocationError); // lt
+    armMove(21, 0);
+    armJump(0);
+}
+
+function armDarwinSyscallBridge(entry) {
+    armBind(entry);
+    // Linux syscalls preserve the caller's argument registers other than x0.
+    // Darwin's C ABI may clobber them, and x18 is reserved by the platform.
+    armSubtract(31, 31, 160);
+    let reg = 1;
+    while (reg <= 17) { armStackStore(reg, (reg - 1) * 8); reg = reg + 1; }
+    armStackStore(29, 136);
+    armStackStore(30, 144);
+    armWord(0xd53b4211); // mrs x17, NZCV
+    armStackStore(17, 152);
+    armMove(6, 8);
+    armAddress(17, 31, 0);
+    armLoad(16, armNativeStack());
+    armAddress(31, 16, 0);
+    armSubtract(31, 31, 16);
+    armStackStore(17, 0);
+    armLoad(29, armNativeFrame());
+    const relocation = memory[0];
+    armWord(0x94000000); // bl _aila_darwin_syscall, linked by Mach-O relocation
+    armStackLoad(17, 0);
+    armAddress(31, 17, 0);
+    armStackLoad(30, 144);
+    armStackLoad(29, 136);
+    armStackLoad(17, 152);
+    armWord(0xd51b4211); // msr NZCV, x17
+    reg = 1;
+    while (reg <= 17) { armStackLoad(reg, (reg - 1) * 8); reg = reg + 1; }
+    armAddress(31, 31, 160);
+    armRet();
+    return relocation;
+}
+
+function armReadRuntime(entry, error) {
+    const retry = armLabel();
+    const eof = armLabel();
+    const byteReady = armLabel();
+    armBind(entry);
+    armSubtract(31, 31, 16);
+    armAddress(1, 31, 0); // scratch byte on stack
+    armImmediate(2, 1);
+    armBind(retry);
+    armLoad(0, armInputDescriptor());
+    armSyscall(63);
+    armWord(0xb100101f); // cmn x0, #4, EINTR
+    armBranch(0, retry);
+    armCompareSmall(0, 0);
+    armBranch(11, error);
+    armBranch(0, eof);
+    armLoad(0, armInputDescriptor());
+    armCompareSmall(0, 0);
+    armBranch(1, byteReady);
+    armAddress(24, 24, 1);
+    armBind(byteReady);
+    armWord(0x394003e0); // ldrb w0, [sp]
+    armAddress(31, 31, 16);
+    armRet();
+    armBind(eof);
+    armImmediate(0, -1);
+    armAddress(31, 31, 16);
+    armRet();
+}
+
+function armOpenAtRuntime(entry) {
+    armBind(entry);
+    armImmediate(0, -100); // AT_FDCWD
+    armSyscall(56);
+    armWord(0xb100101f); // cmn x0, #4, EINTR
+    armBranch(0, entry);
+    armRet();
+}
+
+function armCopyPathRuntime(entry, addressError, invalidByte, badPath) {
+    const next = armLabel();
+    const done = armLabel();
+    armBind(entry);
+    armImmediate(2, armMemorySize());
+    armImmediate(3, 4096);
+    armBind(next);
+    armCompare(0, 2);
+    armBranch(2, addressError);
+    armWord(0xf8607a84); // ldr x4, [x20, x0, lsl #3]
+    armCompareSmall(4, 255);
+    armBranch(8, invalidByte);
+    armWord(0x38001424); // strb w4, [x1], #1
+    armCompareSmall(4, 0);
+    armBranch(0, done);
+    armAddress(0, 0, 1);
+    armWord(0xf1000463); // subs x3, x3, #1
+    armBranch(1, next);
+    armJump(badPath);
+    armBind(done);
+    armImmediate(2, 4096);
+    armCompare(3, 2);
+    armBranch(0, badPath);
+    armImmediate(0, 0);
+    armRet();
+}
+
+function armScriptFileRuntime(runtime: ArmRuntime, openAt, invalidByte, badPath, openError) {
+    const copyPath = armLabel();
+    const installed = armLabel();
+    const clearDone = armLabel();
+    const copyByte = armLabel();
+    armCopyPathRuntime(copyPath, runtime.addressError, invalidByte, badPath);
+
+    armBind(runtime.inputPath);
+    armPushLink();
+    armPathBuffer(1, 1);
+    armCall(copyPath);
+    armPathBuffer(1, 1);
+    armImmediate(2, 0); // O_RDONLY
+    armImmediate(3, 0);
+    armCall(openAt);
+    armCompareSmall(0, 0);
+    armBranch(11, openError);
+    armMove(6, 0);
+    armLoad(0, armInputDescriptor());
+    armCompareSmall(0, 2);
+    armBranch(9, installed);
+    armSyscall(57);
+    armBind(installed);
+    armStore(6, armInputDescriptor());
+    armImmediate(24, 0);
+    armLoad(7, 64); // value arena mapping
+    armCompareSmall(7, 0);
+    armBranch(0, clearDone);
+    let cell = 9;
+    while (cell <= 12) {
+        armWord(0xf90000ff + cell * 1024); // str xzr, [x7, cell * 8], clear old trace metadata
+        cell = cell + 1;
+    }
+    armBind(clearDone);
+    armPopLink();
+    armRet();
+
+    armBind(runtime.outputPath);
+    armPushLink();
+    armPathBuffer(1, 1);
+    armCall(copyPath);
+    // Commit the new output path only after validating every byte.
+    armPathBuffer(1, 1);
+    armPathBuffer(2, 2);
+    armBind(copyByte);
+    armWord(0x38401424); // ldrb w4, [x1], #1
+    armWord(0x38001444); // strb w4, [x2], #1
+    armCompareSmall(4, 0);
+    armBranch(1, copyByte);
+    armPopLink();
+    armRet();
+}
+
+function armArgumentsRuntime(entry, addressError) {
+    const missing = armLabel();
+    const next = armLabel();
+    const done = armLabel();
+    armBind(entry);
+    armWord(0xf9400382); // ldr x2, [x28] (argc)
+    armCompare(0, 2);
+    armBranch(2, missing);
+    armAddress(3, 28, 8);
+    armWord(0xf8607863); // ldr x3, [x3, x0, lsl #3] (argv[index])
+    armImmediate(4, armMemorySize());
+    armImmediate(0, 0);
+    armBind(next);
+    armCompare(1, 4);
+    armBranch(2, addressError);
+    armWord(0x38401462); // ldrb w2, [x3], #1
+    armWord(0xf8217a82); // str x2, [x20, x1, lsl #3]
+    armCompareSmall(2, 0);
+    armBranch(0, done);
+    armAddress(0, 0, 1);
+    armAddress(1, 1, 1);
+    armJump(next);
+    armBind(missing);
+    armImmediate(0, -1);
+    armBind(done);
+    armRet();
+}
+
+function armAppendRuntime(entry, invalid, allocationError) {
+    const append = armLabel();
+    armBind(entry);
+    armCompareSmall(0, 255);
+    armBranch(8, invalid); // hi (unsigned)
+    armCompare(22, 23);
+    armBranch(1, append);
+    armMove(6, 0);
+    armMove(0, 21);
+    armMove(1, 23);
+    armReg(0x8b000000, 2, 23, 23); // add x2, x23, x23
+    armImmediate(3, 1); // MREMAP_MAYMOVE
+    armSyscall(216); // mremap
+    armCompareSmall(0, 0);
+    armBranch(11, allocationError);
+    armMove(21, 0);
+    armMove(23, 2);
+    armMove(0, 6);
+    armBind(append);
+    armWord(0x38366aa0); // strb w0, [x21, x22]
+    armAddress(22, 22, 1);
+    armRet();
+}
+
+function armWriteAll(entry) {
+    const error = armLabel();
+    const retry = armLabel();
+    const done = armLabel();
+    armBind(entry);
+    armMove(3, 0); // save descriptor across syscalls
+    armBind(retry);
+    armCompareSmall(2, 0);
+    armBranch(0, done);
+    armMove(0, 3);
+    armSyscall(64);
+    armWord(0xb100101f); // cmn x0, #4, EINTR
+    armBranch(0, retry);
+    armCompareSmall(0, 0);
+    armBranch(13, error); // le
+    armReg(0x8b000000, 1, 1, 0); // add x1, x1, x0
+    armReg(0xcb000000, 2, 2, 0); // sub x2, x2, x0
+    armJump(retry);
+    armBind(done);
+    armImmediate(0, 0);
+    armRet();
+    armBind(error);
+    armImmediate(0, 1);
+    armRet();
+}
+
+function armMessageBytes(size) {
+    let offset = 0;
+    while (offset < size) {
+        let word = 0;
+        let place = 1;
+        let index = 0;
+        while (index < 4 && offset < size) {
+            word = word + memory[980000 + offset] * place;
+            place = place * 256;
+            offset = offset + 1;
+            index = index + 1;
+        }
+        armWord(word);
+    }
+}
+
+function armRuntimeMessage(entry, report, runtime: ArmRuntime, code, size) {
+    armBind(entry);
+    if (code) {
+        armImmediate(0, code);
+        armCall(runtime.raiseEntry);
+    }
+    armWord(0x10000061); // adr x1, .+12
+    armImmediate(2, size);
+    armJump(report);
+    armMessageBytes(size);
+}
+
+function armUncaughtRuntime(entry, writeAll) {
+    const prefix = armLabel();
+    const positive = armLabel();
+    const digit = armLabel();
+    const ready = armLabel();
+    armBind(entry);
+    armSubtract(31, 31, 32);
+    armWord(0xf90003e0); // str x0, [sp]
+    armCall(prefix);
+    armWord(0xf94003e4); // ldr x4, [sp]
+    armAddress(1, 31, 31);
+    armImmediate(0, 10);
+    armWord(0x39000020); // strb w0, [x1] (newline)
+    armImmediate(5, 0);
+    armCompareSmall(4, 0);
+    armBranch(10, positive); // ge
+    armImmediate(5, 1);
+    armWord(0xcb0403e4); // neg x4, x4 (unsigned magnitude)
+    armBind(positive);
+    armImmediate(6, 10);
+    armBind(digit);
+    armWord(0x9ac60887); // udiv x7, x4, x6
+    armWord(0x9b0690e0); // msub x0, x7, x6, x4
+    armAddress(0, 0, 48);
+    armSubtract(1, 1, 1);
+    armWord(0x39000020); // strb w0, [x1]
+    armMove(4, 7);
+    armCompareSmall(4, 0);
+    armBranch(1, digit);
+    armCompareSmall(5, 0);
+    armBranch(0, ready);
+    armSubtract(1, 1, 1);
+    armImmediate(0, 45);
+    armWord(0x39000020); // strb w0, [x1]
+    armBind(ready);
+    armAddress(2, 31, 32);
+    armReg(0xcb000000, 2, 2, 1); // sub x2, x2, x1
+    armImmediate(0, 2);
+    armCall(writeAll);
+    armTerminate(2);
+
+    armBind(prefix);
+    const size = copyBytes(980000, "uncaught exception: ");
+    armWord(0x10000081); // adr x1, .+16
+    armImmediate(0, 2);
+    armImmediate(2, size);
+    armJump(writeAll);
+    armMessageBytes(size);
+}
+
+// Private byte payloads store a flag and a value in each pair of arena cells.
+// x1 and x2 hold the first cell and the byte count.
+function armPrivateByteSpan(invalid) {
+    armLoad(3, 65);
+    armWord(0xd343fc63); // lsr x3, x3, #3
+    armCompare(1, 3);
+    armBranch(8, invalid);
+    armReg(0xcb000000, 3, 3, 1);
+    armWord(0xd341fc63); // lsr x3, x3, #1
+    armCompare(2, 3);
+    armBranch(8, invalid);
+    armLoad(3, 64);
+    armReg(0x8b000c00, 1, 3, 1); // add x1, x3, x1, lsl #3
+}
+
+function armPrivateOpenEntry(entry, open, flags) {
+    armBind(entry);
+    armImmediate(10, flags);
+    armJump(open);
+}
+
+function armPrivateOpen(open, invalid) {
+    const pack = armLabel();
+    armBind(open);
+    armLoad(1, 1);
+    armLoad(2, 2);
+    armCompareSmall(2, 0);
+    armBranch(0, invalid);
+    armCompareSmall(2, 4095);
+    armBranch(8, invalid);
+    armPrivateByteSpan(invalid);
+    armPathBuffer(3, 3);
+    armMove(5, 2);
+    armBind(pack);
+    armWord(0xf9400424); // ldr x4, [x1, #8]
+    armCompareSmall(4, 0);
+    armBranch(0, invalid); // embedded NUL
+    armCompareSmall(4, 255);
+    armBranch(8, invalid);
+    armWord(0x38001464); // strb w4, [x3], #1
+    armAddress(1, 1, 16);
+    armWord(0xf10004a5); // subs x5, x5, #1
+    armBranch(1, pack);
+    armWord(0x3900007f); // strb wzr, [x3]
+    armPathBuffer(1, 3);
+    armImmediate(9, -100);
+    armFileOpenPacked();
+}
+
+function armPrivateRead(entry, invalid, result, positioned) {
+    const retry = armLabel();
+    const expand = armLabel();
+    armBind(entry);
+    armLoad(9, 1);
+    armLoad(1, 2);
+    if (positioned) {
+        armImmediate(2, 1);
+        armPrivateByteSpan(invalid);
+        armWord(0xf9400022); // ldr x2, [x1], request size in the first unused flag cell
+        armLoad(1, 2);
+    } else { armLoad(2, 3); }
+    armPrivateByteSpan(invalid);
+    armBind(retry);
+    armMove(0, 9);
+    if (positioned) {
+        armLoad(3, 3);
+        armSyscall(67); // pread64
+    } else { armSyscall(63); }
+    armWord(0xb100101f); // cmn x0, #4, EINTR
+    armBranch(0, retry);
+    armCompareSmall(0, 0);
+    armBranch(13, result);
+    armMove(5, 0);
+    // Expand the bytes backwards so no packed input is overwritten early.
+    armBind(expand);
+    armSubtract(5, 5, 1);
+    armWord(0x38656824); // ldrb w4, [x1, x5]
+    armWord(0x8b051023); // add x3, x1, x5, lsl #4
+    armWord(0xa900107f); // stp xzr, x4, [x3]
+    armCompareSmall(5, 0);
+    armBranch(1, expand);
+    armRet();
+}
+
+function armPrivateWrite(entry, invalid, success) {
+    const pack = armLabel();
+    const retry = armLabel();
+    armBind(entry);
+    armLoad(9, 1);
+    armLoad(1, 2);
+    armLoad(2, 3);
+    armImmediate(3, 4096);
+    armCompare(2, 3);
+    armBranch(8, invalid);
+    armPrivateByteSpan(invalid);
+    armCompareSmall(2, 0);
+    armBranch(0, success);
+    armPathBuffer(3, 5);
+    armMove(5, 2);
+    armBind(pack);
+    armWord(0xf9400424); // ldr x4, [x1, #8]
+    armCompareSmall(4, 255);
+    armBranch(8, invalid);
+    armWord(0x38001464); // strb w4, [x3], #1
+    armAddress(1, 1, 16);
+    armWord(0xf10004a5); // subs x5, x5, #1
+    armBranch(1, pack);
+    armPathBuffer(1, 5);
+    armBind(retry);
+    armMove(0, 9);
+    armSyscall(64);
+    armWord(0xb100101f);
+    armBranch(0, retry);
+    armRet();
+}
+
+function armPrivateCopy(entry, invalid, success) {
+    const copy = armLabel();
+    armBind(entry);
+    armLoad(1, 1);
+    armLoad(2, 3);
+    armPrivateByteSpan(invalid);
+    armMove(5, 1); // source pointer
+    armLoad(1, 2);
+    armPrivateByteSpan(invalid);
+    armCompareSmall(2, 0);
+    armBranch(0, success);
+
+    // Copy forward so later iterations can read values produced by the match.
+    armBind(copy);
+    armWord(0xf94004a4); // ldr x4, [x5, #8]
+    armAddress(5, 5, 16);
+    armWord(0xa881103f); // stp xzr, x4, [x1], #16
+    armWord(0xf1000442); // subs x2, x2, #1
+    armBranch(1, copy);
+    armJump(success);
+}
+
+// x9 addresses the mapping base and byte capacity. x1 is a cell index or
+// capacity, x2 is the stored value, and x0 selects reserve, load or store.
+function armArenaRuntime(entry) {
+    const reserve = armLabel();
+    const load = armLabel();
+    const allocate = armLabel();
+    const update = armLabel();
+    const success = armLabel();
+    const invalid = armLabel();
+    const error = armLabel();
+    armBind(entry);
+    armDispatch(56, reserve);
+    armWord(0xf9400124); // ldr x4, [x9], arena base
+    armWord(0xf9400525); // ldr x5, [x9, #8], arena byte capacity
+    armWord(0xd343fca5); // lsr x5, x5, #3
+    armCompare(1, 5);
+    armBranch(2, invalid);
+    armDispatch(57, load);
+    armWord(0xf8217882); // str x2, [x4, x1, lsl #3]
+    armJump(success);
+    armBind(load);
+    armWord(0xf8617880); // ldr x0, [x4, x1, lsl #3]
+    armRet();
+
+    armBind(reserve);
+    armWord(0xd37cfc24); // lsr x4, x1, #60
+    armCompareSmall(4, 0);
+    armBranch(1, invalid);
+    armWord(0xd37df022); // lsl x2, x1, #3
+    armImmediate(7, armPage() - 1);
+    armReg(0x8b000000, 7, 2, 7);
+    armWord(0xd350fce7); // lsr x7, x7, #16
+    armWord(0xd370bce7); // lsl x7, x7, #16
+    armCompareSmall(7, 0);
+    armBranch(11, invalid);
+    armWord(0xf9400521); // ldr x1, [x9, #8]
+    armCompare(7, 1);
+    armBranch(9, success);
+    armCompareSmall(1, 0);
+    armBranch(0, allocate);
+    armWord(0xf9400120); // ldr x0, [x9]
+    armMove(2, 7);
+    armImmediate(3, 1); // MREMAP_MAYMOVE
+    armSyscall(216);
+    armJump(update);
+    armBind(allocate);
+    armImmediate(0, 0);
+    armMove(1, 7);
+    armImmediate(2, 3); // PROT_READ | PROT_WRITE
+    armImmediate(3, 0x22); // MAP_PRIVATE | MAP_ANONYMOUS
+    armImmediate(4, -1);
+    armImmediate(5, 0);
+    armSyscall(222);
+    armBind(update);
+    armCompareSmall(0, 0);
+    armBranch(11, error);
+    armWord(0xa9001d20); // stp x0, x7, [x9]
+    armBind(success);
+    armImmediate(0, 0);
+    armBind(error);
+    armRet();
+    armBind(invalid);
+    armImmediate(0, -22);
+    armRet();
+}
+
+function armValueRuntime(entry, arena) {
+    const cells = armLabel();
+    const offset = armLabel();
+    const success = armLabel();
+    const invalid = armLabel();
+    const error = armLabel();
+    const openRead = armLabel();
+    const openAppend = armLabel();
+    const openCreate = armLabel();
+    const openFollowing = armLabel();
+    const open = armLabel();
+    const readBytes = armLabel();
+    const readBytesAt = armLabel();
+    const writeBytes = armLabel();
+    const copySpan = armLabel();
+    let ffiBytes = 0;
+    if (memory[126]) { ffiBytes = armLabel(); }
+
+    armBind(entry);
+    armDispatch(56, cells);
+    armDispatch(57, cells);
+    armDispatch(58, cells);
+    armDispatch(59, readBytes);
+    armDispatch(104, readBytesAt);
+    armDispatch(105, copySpan);
+    armDispatch(60, openRead);
+    armDispatch(66, offset);
+    armDispatch(68, writeBytes);
+    armDispatch(69, openAppend);
+    armDispatch(84, openCreate);
+    armDispatch(85, openFollowing);
+    if (ffiBytes) { armDispatch(83, ffiBytes); }
+    armImmediate(0, -38); // ENOSYS
+    armRet();
+
+    armPrivateOpenEntry(openRead, open, 0x88000);
+    armPrivateOpenEntry(openAppend, open, 0x88441);
+    armPrivateOpenEntry(openCreate, open, 0x880c1);
+    armPrivateOpenEntry(openFollowing, open, 0x80000);
+    armPrivateOpen(open, invalid);
+    armPrivateRead(readBytes, invalid, error, false);
+    armPrivateRead(readBytesAt, invalid, error, true);
+    armPrivateWrite(writeBytes, invalid, success);
+    armPrivateCopy(copySpan, invalid, success);
+    if (ffiBytes) { armFfiBytes(ffiBytes, invalid); }
+
+    armBind(cells);
+    armLoad(1, 1);
+    armLoad(2, 2);
+    armAddress(9, 19, 64 * 8); // private value arena
+    armJump(arena);
+    armBind(offset);
+    armMove(0, 24);
+    armRet();
+    armBind(success);
+    armImmediate(0, 0);
+    armBind(error);
+    armRet();
+    armBind(invalid);
+    armImmediate(0, -22);
+    armRet();
+}
+
+function armFfiBytes(entry, invalid) {
+    armBind(entry);
+    armLoad(0, 64); // private arena base
+    armCompareSmall(0, 0);
+    armBranch(0, invalid);
+    armLoad(2, 65); // private capacity in bytes
+    armWord(0xd343fc42); // lsr x2, x2, #3
+    armWord(0xf9400001); // ldr x1, [x0], allocation cursor
+    armCompare(1, 2);
+    armBranch(8, invalid);
+    armSubtract(31, 31, 32);
+    armStackStore(0, 0);
+    armStackStore(1, 8);
+    armLoad(0, 1); armStackStore(0, 16); // adapter alias
+    armLoad(0, 2); armStackStore(0, 24); // validated request record
+    armAddress(2, 31, 0);
+    const instruction = memory[0];
+    armWord(0x10000001); // adr x1, adapter table
+    armImmediate(0, 14);
+    armMove(3, 20);
+    armFfiInvoke();
+    armAddress(31, 31, 32);
+    armRet();
+    const delta = (memory[0] - instruction) * 4;
+    arenaWrite(3, instruction, 0x10000001 + delta / 4 * 32);
+    let index = 0;
+    while (index < memory[126]) {
+        let word = 0;
+        let scale = 1;
+        let byte = 0;
+        while (byte < 4 && index < memory[126]) {
+            word = word + arenaRead(4, index) * scale;
+            scale = scale * 256;
+            index = index + 1;
+            byte = byte + 1;
+        }
+        armWord(word);
+    }
+}
+
+function armCheckedFilePath(path, slot, result) {
+    armPushLink();
+    armPathBuffer(1, slot);
+    armCall(path);
+    armPopLink();
+    armCompareSmall(0, 0);
+    armBranch(1, result);
+    armPathBuffer(1, slot);
+}
+
+function armFileOpenEntry(entry, open, flags, directoryRelative) {
+    armBind(entry);
+    if (directoryRelative) {
+        armLoad(9, 1); // directory descriptor
+        armLoad(0, 2);
+    } else {
+        armImmediate(9, -100); // AT_FDCWD
+        armLoad(0, 1);
+    }
+    armImmediate(10, flags);
+    armJump(open);
+}
+
+function armFileOpenPacked() {
+    const retry = armLabel();
+    armMove(2, 10);
+    armImmediate(3, 384); // 0600
+    armBind(retry);
+    armMove(0, 9);
+    armSyscall(56); // openat
+    armWord(0xb100101f); // cmn x0, #4, EINTR
+    armBranch(0, retry);
+    armRet();
+}
+
+function armFileOpen(open, path, result) {
+    armBind(open);
+    armCheckedFilePath(path, 3, result);
+    armFileOpenPacked();
+}
+
+// x1 is the first Core cell and x2 is the maximum packed byte count.
+function armFileOutputSpan(invalid) {
+    armImmediate(5, 4096);
+    armCompare(2, 5);
+    armBranch(8, invalid);
+    armImmediate(5, armMemorySize());
+    armReg(0xcb000000, 5, 5, 2); // sub x5, x5, x2
+    armCompare(1, 5);
+    armBranch(8, invalid);
+    armReg(0x8b000c00, 9, 20, 1); // add x9, x20, x1, lsl #3
+    armPathBuffer(1, 5);
+}
+
+function armFileByteSpan(invalid) {
+    armLoad(10, 1); // descriptor
+    armLoad(1, 2); // Core cell offset
+    armLoad(2, 3); // byte count
+    armFileOutputSpan(invalid);
+}
+
+function armExpandFileBytes(result) {
+    const copy = armLabel();
+    armCompareSmall(0, 0);
+    armBranch(13, result);
+    armMove(3, 1);
+    armMove(5, 0);
+    armBind(copy);
+    armWord(0x38401464); // ldrb w4, [x3], #1
+    armWord(0xf8008524); // str x4, [x9], #8
+    armWord(0xf10004a5); // subs x5, x5, #1
+    armBranch(1, copy);
+    armRet();
+}
+
+function armFileRead(entry, syscall, invalid, result) {
+    const retry = armLabel();
+    armBind(entry);
+    armFileByteSpan(invalid);
+    armBind(retry);
+    armMove(0, 10);
+    armSyscall(syscall);
+    armWord(0xb100101f);
+    armBranch(0, retry);
+    armExpandFileBytes(result);
+}
+
+function armPathReadLink(entry, path, invalid, result) {
+    armBind(entry);
+    armLoad(1, 2); // Core output cells
+    armLoad(2, 3);
+    armFileOutputSpan(invalid);
+    armLoad(0, 1);
+    armCheckedFilePath(path, 3, result);
+    armLoad(3, 3);
+    armPathBuffer(2, 5);
+    armImmediate(0, -100);
+    armSyscall(78); // readlinkat
+    armPathBuffer(1, 5);
+    armExpandFileBytes(result);
+}
+
+function armPathOutput(entry, syscall, invalid, result) {
+    armBind(entry);
+    armLoad(1, 1);
+    armLoad(2, 2);
+    armFileOutputSpan(invalid);
+    armMove(0, 1);
+    armMove(1, 2);
+    armSyscall(syscall);
+    armPathBuffer(1, 5);
+    armExpandFileBytes(result);
+}
+
+function armFileWrite(entry, invalid) {
+    const copy = armLabel();
+    const retry = armLabel();
+    armBind(entry);
+    armFileByteSpan(invalid);
+    armMove(3, 1);
+    armMove(5, 2);
+    armCompareSmall(5, 0);
+    armBranch(0, retry);
+    armBind(copy);
+    armWord(0xf8408524); // ldr x4, [x9], #8
+    armCompareSmall(4, 255);
+    armBranch(8, invalid);
+    armWord(0x38001464); // strb w4, [x3], #1
+    armWord(0xf10004a5);
+    armBranch(1, copy);
+    armBind(retry);
+    armMove(0, 10);
+    armSyscall(64); // write
+    armWord(0xb100101f);
+    armBranch(0, retry);
+    armRet();
+}
+
+function armFileStat(mode, size, pathMode, path, result) {
+    const descriptor = armLabel();
+    const modeResult = armLabel();
+    armBind(pathMode);
+    armLoad(0, 1);
+    armCheckedFilePath(path, 3, result);
+    armImmediate(0, -100); // AT_FDCWD
+    armPathBuffer(2, 5);
+    armImmediate(3, 0); // follow the final symlink
+    armSyscall(79); // newfstatat
+    armJump(modeResult);
+    armBind(mode);
+    armImmediate(9, 0);
+    armJump(descriptor);
+    armBind(size);
+    armImmediate(9, 1);
+    armBind(descriptor);
+    armLoad(0, 1);
+    armPathBuffer(1, 5);
+    armSyscall(80); // fstat
+    armWord(0xb100101f);
+    armBranch(0, descriptor);
+    armCompareSmall(0, 0);
+    armBranch(1, result);
+    armCompareSmall(9, 0);
+    armBranch(0, modeResult);
+    armWord(0xf9401820); // ldr x0, [x1, #48], st_size
+    armRet();
+    armBind(modeResult);
+    armCompareSmall(0, 0);
+    armBranch(1, result);
+    armPathBuffer(1, 5);
+    armWord(0xb9401020); // ldr w0, [x1, #16], st_mode
+    armRet();
+}
+
+function armFileRemove(entry, path, result) {
+    armBind(entry);
+    armLoad(0, 2);
+    armCheckedFilePath(path, 3, result);
+    armLoad(0, 1);
+    armImmediate(2, 0);
+    armSyscall(35); // unlinkat
+    armRet();
+}
+
+function armFileRename(entry, relative, path, result) {
+    armBind(entry);
+    if (relative) { armLoad(0, 2); }
+    else { armLoad(0, 1); }
+    armCheckedFilePath(path, 3, result);
+    if (relative) { armLoad(0, 3); }
+    else { armLoad(0, 2); }
+    armCheckedFilePath(path, 4, result);
+    armMove(3, 1);
+    armPathBuffer(1, 3);
+    if (relative) { armLoad(0, 1); }
+    else { armImmediate(0, -100); }
+    armMove(2, 0);
+    armImmediate(4, 0);
+    armSyscall(276); // renameat2
+    armRet();
+}
+
+function armDirectoryOperation(entry, operation, path, result) {
+    armBind(entry);
+    armLoad(0, 1);
+    armCheckedFilePath(path, 3, result);
+    if (operation === 49) {
+        armMove(0, 1);
+    } else {
+        armImmediate(0, -100);
+        if (operation === 34) { armLoad(2, 2); }
+        else { armImmediate(2, 512); } // AT_REMOVEDIR
+    }
+    armSyscall(operation);
+    armRet();
+}
+
+function armSymbolicLink(entry, path, result) {
+    armBind(entry);
+    armLoad(0, 1);
+    armCheckedFilePath(path, 3, result);
+    armLoad(0, 2);
+    armCheckedFilePath(path, 4, result);
+    armMove(2, 1);
+    armPathBuffer(0, 3);
+    armImmediate(1, -100);
+    armSyscall(36); // symlinkat
+    armRet();
+}
+
+function armFileClock(monotonic, realtime, result) {
+    const reading = armLabel();
+    armBind(monotonic);
+    armImmediate(0, 1); // CLOCK_MONOTONIC
+    armJump(reading);
+    armBind(realtime);
+    armImmediate(0, 0);
+    armBind(reading);
+    armPathBuffer(1, 5);
+    armSyscall(113); // clock_gettime
+    armCompareSmall(0, 0);
+    armBranch(1, result);
+    armWord(0xf9400022); // ldr x2, [x1], seconds
+    armWord(0xf9400423); // ldr x3, [x1, #8], nanoseconds
+    armImmediate(4, 1000);
+    armWord(0x9b047c42); // mul x2, x2, x4
+    armImmediate(4, 1000000);
+    armWord(0x9ac40863); // udiv x3, x3, x4
+    armReg(0x8b000000, 0, 2, 3);
+    armRet();
+}
+
+function armLegacyDescriptorRuntime(entry, files) {
+    const invalid = armLabel();
+    armBind(entry);
+    armImmediate(2, armMemorySize() - 4);
+    armCompare(1, 2);
+    armBranch(8, invalid);
+    armReg(0x8b000c00, 9, 20, 1); // add x9, x20, x1, lsl #3
+    armPushLink();
+    armSubtract(31, 31, 32);
+    let cell = 1;
+    while (cell <= 3) {
+        armLoad(2, cell);
+        armStackStore(2, (cell - 1) * 8);
+        armWord(0xf9400122 + (cell - 1) * 1024); // ldr x2, [x9, argument offset]
+        armStore(2, cell);
+        cell = cell + 1;
+    }
+    armCall(files);
+    cell = 1;
+    while (cell <= 3) {
+        armStackLoad(2, (cell - 1) * 8);
+        armStore(2, cell);
+        cell = cell + 1;
+    }
+    armAddress(31, 31, 32);
+    armPopLink();
+    armRet();
+    armBind(invalid);
+    armImmediate(0, -22);
+    armRet();
+}
+
+function armDescriptorRuntime(entry, arena, darwin) {
+    armBind(entry);
+    const openRead = armLabel();
+    const openAppend = armLabel();
+    const openCreate = armLabel();
+    const openDirectory = armLabel();
+    const openRegular = armLabel();
+    const open = armLabel();
+    const readBlock = armLabel();
+    const writeBlock = armLabel();
+    const readDirectory = armLabel();
+    const close = armLabel();
+    const sync = armLabel();
+    const rename = armLabel();
+    const remove = armLabel();
+    const statMode = armLabel();
+    const statSize = armLabel();
+    const truncate = armLabel();
+    const chmod = armLabel();
+    const lock = armLabel();
+    const waitLock = armLabel();
+    const pathMode = armLabel();
+    const readLink = armLabel();
+    const currentDirectory = armLabel();
+    const makeDirectory = armLabel();
+    const changeDirectory = armLabel();
+    const removeDirectory = armLabel();
+    const symbolicLink = armLabel();
+    const movePath = armLabel();
+    const exitProcess = armLabel();
+    const process = armLabel();
+    const monotonic = armLabel();
+    const realtime = armLabel();
+    const workArena = armLabel();
+    const path = armLabel();
+    const result = armLabel();
+    const invalid = armLabel();
+    let executable = 0;
+    if (darwin) { executable = armLabel(); }
+    let ffi = 0;
+    if (ffiMode()) { ffi = armLabel(); }
+    armDispatch(1, openRead);
+    armDispatch(2, openAppend);
+    armDispatch(3, openCreate);
+    armDispatch(4, openDirectory);
+    armDispatch(5, readBlock);
+    armDispatch(6, writeBlock);
+    armDispatch(7, close);
+    armDispatch(8, sync);
+    armDispatch(9, rename);
+    armDispatch(10, remove);
+    armDispatch(11, statMode);
+    armDispatch(12, lock);
+    armDispatch(13, statSize);
+    armDispatch(14, truncate);
+    armDispatch(15, chmod);
+    armDispatch(16, exitProcess);
+    armDispatch(32, monotonic);
+    armDispatch(36, realtime);
+    if (ffi) { armDispatch(39, ffi); }
+    armDispatch(40, readLink);
+    armDispatch(41, currentDirectory);
+    armDispatch(42, pathMode);
+    armDispatch(43, makeDirectory);
+    armDispatch(45, readDirectory);
+    armDispatch(48, movePath);
+    armDispatch(50, changeDirectory);
+    armDispatch(51, removeDirectory);
+    armDispatch(52, process);
+    armDispatch(53, waitLock);
+    armDispatch(54, openRegular);
+    armDispatch(55, symbolicLink);
+    armDispatch(56, workArena);
+    armDispatch(57, workArena);
+    armDispatch(58, workArena);
+    if (executable) { armDispatch(103, executable); }
+    armProcessServices(invalid);
+    armImmediate(0, -38); // ENOSYS for other file or system operations
+    armRet();
+    if (ffi) {
+        armBind(ffi);
+        armLoad(0, 1);
+        armLoad(1, 2);
+        armLoad(2, 3);
+        armMove(3, 20);
+        armFfiInvoke();
+        armRet();
+    }
+
+    armCopyPathRuntime(path, invalid, invalid, invalid);
+    // ARM Linux has its own O_DIRECTORY and O_NOFOLLOW bits.
+    armFileOpenEntry(openRead, open, 0x88000, false);
+    armFileOpenEntry(openAppend, open, 0x88441, false);
+    armFileOpenEntry(openCreate, open, 0x880c1, true);
+    armFileOpenEntry(openDirectory, open, 0x8c000, false);
+    armFileOpenEntry(openRegular, open, 0x80800, false);
+    armFileOpen(open, path, result);
+    armFileRead(readBlock, 63, invalid, result); // read
+    armFileRead(readDirectory, 61, invalid, result); // getdents64
+    armFileWrite(writeBlock, invalid);
+    armFileStat(statMode, statSize, pathMode, path, result);
+    armFileRemove(remove, path, result);
+    armFileRename(rename, true, path, result);
+    armFileRename(movePath, false, path, result);
+    armPathReadLink(readLink, path, invalid, result);
+    armPathOutput(currentDirectory, 17, invalid, result); // getcwd
+    if (executable) { armPathOutput(executable, 1001, invalid, result); }
+    armDirectoryOperation(makeDirectory, 34, path, result); // mkdirat
+    armDirectoryOperation(changeDirectory, 49, path, result); // chdir
+    armDirectoryOperation(removeDirectory, 35, path, result); // unlinkat
+    armSymbolicLink(symbolicLink, path, result);
+    armFileClock(monotonic, realtime, result);
+
+    armBind(workArena);
+    armLoad(3, 1);
+    armCompareSmall(3, 14);
+    armBranch(8, invalid);
+    armAddress(9, 19, 68 * 8);
+    armReg(0x8b001000, 9, 9, 3); // add x9, x9, x3, lsl #4
+    armLoad(1, 2);
+    armLoad(2, 3);
+    armJump(arena);
+
+    armBind(close);
+    armLoad(0, 1);
+    armSyscall(57);
+    armRet();
+    armBind(sync);
+    armLoad(0, 1);
+    armSyscall(82);
+    armWord(0xb100101f); // cmn x0, #4, EINTR
+    armBranch(0, sync);
+    armRet();
+    armBind(truncate);
+    armLoad(0, 1);
+    armLoad(1, 2);
+    armSyscall(46);
+    armWord(0xb100101f);
+    armBranch(0, truncate);
+    armRet();
+    armBind(chmod);
+    armLoad(0, 1);
+    armLoad(1, 2);
+    armSyscall(52); // fchmod
+    armWord(0xb100101f);
+    armBranch(0, chmod);
+    armRet();
+    armBind(lock);
+    armLoad(0, 1);
+    armImmediate(1, 6); // LOCK_EX | LOCK_NB
+    armSyscall(32); // flock
+    armRet();
+    armBind(waitLock);
+    armLoad(0, 1);
+    armImmediate(1, 2); // LOCK_EX
+    armSyscall(32);
+    armWord(0xb100101f);
+    armBranch(0, waitLock);
+    armRet();
+    armBind(exitProcess);
+    if (ffiMode()) { armLoad(1, 1); armFfiExit(); }
+    armLoad(0, 1);
+    armSyscall(94);
+    armBind(process);
+    armSyscall(172);
+    armRet();
+    armBind(invalid);
+    armImmediate(0, -22);
+    armBind(result);
+    armRet();
+}
+
+function armBuildRuntime(runtime: ArmRuntime, darwin) {
+    const report = armLabel();
+    const writeAll = armLabel();
+    const arena = armLabel();
+    const invalidByte = armLabel();
+    const allocationError = armLabel();
+    const inputError = armLabel();
+    const outputError = armLabel();
+    const diagnosticError = armLabel();
+    const openAt = armLabel();
+    const badPath = armLabel();
+    const openError = armLabel();
+    const stdout = armLabel();
+    const flush = armLabel();
+    const ffiError = armLabel();
+    armStart(allocationError, ffiError, darwin);
+    armReadRuntime(runtime.readEntry, inputError);
+    armArgumentsRuntime(runtime.arguments, runtime.addressError);
+    armAppendRuntime(runtime.writeEntry, invalidByte, allocationError);
+    armWriteAll(writeAll);
+    armRaiseRuntime(runtime);
+    armUncaughtRuntime(runtime.uncaught, writeAll);
+    armArenaRuntime(arena);
+    armValueRuntime(runtime.records, arena);
+    armDescriptorRuntime(runtime.files, arena, darwin);
+    armLegacyDescriptorRuntime(runtime.legacyFiles, runtime.files);
+    armOpenAtRuntime(openAt);
+    armScriptFileRuntime(runtime, openAt, invalidByte, badPath, openError);
+
+    armBind(runtime.haltEntry);
+    armPathBuffer(1, 2);
+    armWord(0x39400020); // ldrb w0, [x1]
+    armCompareSmall(0, 0);
+    armBranch(0, stdout);
+    armImmediate(2, 0x241); // O_WRONLY | O_CREAT | O_TRUNC
+    armImmediate(3, 493); // 0755
+    armCall(openAt);
+    armCompareSmall(0, 0);
+    armBranch(11, openError);
+    armJump(flush);
+    armBind(stdout);
+    armImmediate(0, 1);
+    armBind(flush);
+    armMove(1, 21);
+    armMove(2, 22);
+    armCall(writeAll);
+    armCompareSmall(0, 0);
+    armBranch(1, outputError);
+    armTerminate(0);
+
+    armBind(runtime.diagnosticEntry);
+    armCompareSmall(0, 255);
+    armBranch(8, invalidByte);
+    armPushLink();
+    armWord(0x390023e0); // strb w0, [sp, #8]
+    armAddress(1, 31, 8);
+    armImmediate(0, 2);
+    armImmediate(2, 1);
+    armCall(writeAll);
+    armCompareSmall(0, 0);
+    armBranch(1, diagnosticError);
+    armPopLink();
+    armRet();
+
+    armBind(report);
+    armImmediate(0, 2);
+    armCall(writeAll);
+    armBind(diagnosticError);
+    armTerminate(2);
+    armRuntimeMessage(runtime.failEntry, report, runtime, -1001, copyBytes(980000, "program rejected its input (fail)\n"));
+    armRuntimeMessage(runtime.stackFull, report, runtime, -1003, copyBytes(980000, "call stack overflow\n"));
+    armRuntimeMessage(runtime.emptyStack, report, runtime, -1002, copyBytes(980000, "return with an empty call stack\n"));
+    armRuntimeMessage(runtime.addressError, report, runtime, -1004, copyBytes(980000, "memory address out of range\n"));
+    armRuntimeMessage(runtime.divisionError, report, runtime, -1005, copyBytes(980000, "division by zero or overflow\n"));
+    armRuntimeMessage(runtime.remainderError, report, runtime, -1006, copyBytes(980000, "remainder by zero or overflow\n"));
+    armRuntimeMessage(runtime.fallthrough, report, runtime, -1007, copyBytes(980000, "execution reached the end without halt\n"));
+    armRuntimeMessage(invalidByte, report, runtime, -1008, copyBytes(980000, "write expects a byte in 0..256\n"));
+    armRuntimeMessage(allocationError, report, runtime, -1009, copyBytes(980000, "cannot grow stdout buffer\n"));
+    armRuntimeMessage(inputError, report, runtime, -1010, copyBytes(980000, "cannot read stdin\n"));
+    armRuntimeMessage(outputError, report, runtime, -1011, copyBytes(980000, "cannot write stdout\n"));
+    if (ffiMode()) {
+        armRuntimeMessage(ffiError, report, runtime, -1017, copyBytes(980000, "cannot initialize FFI bridge\n"));
+    }
+    armRuntimeMessage(badPath, report, runtime, -1012, copyBytes(980000, "empty file path or path too long\n"));
+    armRuntimeMessage(openError, report, runtime, -1013, copyBytes(980000, "cannot open file\n"));
+    armRuntimeMessage(runtime.malformedHandler, report, runtime, -1015, copyBytes(980000, "invalid Core control flow across a try block\n"));
+}
+
+function armEmitElf() {
+    let codeOffset = 64 + 3 * 56;
+    if (ffiMode()) { codeOffset = armPage(); }
+    const textEnd = codeOffset + memory[0] * 4;
+    const dataOffset = (textEnd + armPage() - 1) / armPage() * armPage();
+    if (ffiMode()) {
+        const layout = ffiElfImage(183, 0, armImageBase(), armDataBase(), armStackTop() - armDataBase(),
+            armPage(), 1025, Bytes("/lib/ld-linux-aarch64.so.1"));
+        ffiElfPrefix(layout, textEnd, dataOffset);
+    } else {
+        elfHeader(183, armImageBase() + codeOffset, 3, 0); // EM_AARCH64
+        segment(1, 5, 0, armImageBase(), textEnd, textEnd, armPage());
+        segment(1, 6, dataOffset, armDataBase(), 0, armStackTop() - armDataBase(), armPage());
+        segment(0x6474e551, 6, 0, 0, 0, 0, 16); // GNU_STACK
+    }
+    let index = 0;
+    while (index < memory[0]) {
+        putLittleEndian(arenaRead(3, index), 4);
+        index = index + 1;
+    }
+    zeros(dataOffset - textEnd);
+    if (ffiMode()) { ffiElfData(armImageBase(), armPage()); }
+}
+
+function emitArmMachineCode(darwin) {
+    const machine = timingStart(memory[170]);
+    memory[0] = 0;
+    memory[1] = memory[3];
+    memory[2] = 0;
+    let systemCall = 0;
+    if (darwin) { systemCall = armLabel(); }
+    configureArmDarwinSyscalls(systemCall);
+    const runtime = ArmRuntime {
+        haltEntry: armLabel(), failEntry: armLabel(), readEntry: armLabel(), writeEntry: armLabel(), diagnosticEntry: armLabel(),
+        arguments: armLabel(),
+        stackFull: armLabel(), emptyStack: armLabel(), addressError: armLabel(),
+        divisionError: armLabel(), remainderError: armLabel(), fallthrough: armLabel(),
+        raiseEntry: armLabel(), uncaught: armLabel(), malformedHandler: armLabel(),
+        records: armLabel(), files: armLabel(), legacyFiles: armLabel(), inputPath: armLabel(), outputPath: armLabel(),
+    };
+    armBuildRuntime(runtime, darwin);
+    let index = 0;
+    while (index < memory[3]) {
+        const position = coreRecord(index);
+        const op = coreCell(position);
+        const a = coreCell(position + 1);
+        const b = coreCell(position + 2);
+        const c = coreCell(position + 3);
+        validateCoreInstruction(op, a, b, c);
+        armBind(index);
+        armCoreInstruction(op, a, b, c, runtime);
+        index = index + 1;
+    }
+    armJump(runtime.fallthrough);
+    let relocation = 0;
+    if (darwin) { relocation = armDarwinSyscallBridge(systemCall); }
+    timingFinish(machine, Bytes("compiler"), Bytes("machine-code"));
+    return relocation;
+}
+
+export function emitLinuxAArch64() {
+    if (memory[115] || memory[116]) {
+        rejectBackendOperation(Bytes("TARGET006 the property oracle is unavailable in the Linux AArch64 backend"));
+    }
+    emitArmMachineCode(false);
+    const link = timingStart(memory[170]);
+    armFixupBranches();
+    armEmitElf();
+    timingFinish(link, Bytes("compiler"), Bytes("link-elf"));
+}
+
+export function emitMacosAArch64Object() {
+    if (memory[115] || memory[116]) {
+        rejectBackendOperation(Bytes("TARGET006 the property oracle is unavailable in the macOS AArch64 object backend"));
+    }
+    const relocation = emitArmMachineCode(true);
+    const link = timingStart(memory[170]);
+    armFixupBranches();
+    emitDarwinArm64Object(memory[0], relocation);
+    timingFinish(link, Bytes("compiler"), Bytes("emit-macho"));
+}

@@ -1,0 +1,314 @@
+import { appendByte, bufferLength, bufferReadByte, bufferReadToken, bufferRemaining, setBufferByte,
+    truncateBuffer } from "./internal/buffers.aila";
+import { I64List } from "./collections.aila";
+import { checkedAddI64 } from "./int.aila";
+import { String } from "./string.aila";
+
+export class I64Lookup {
+    present: i64;
+    number: i64;
+
+    init(present: i64, number: i64) {
+        self.present = present;
+        self.number = number;
+    }
+
+    public method found(view self) -> i64 { return self.present; }
+
+    public method value(view self) -> i64 {
+        if (!self.present) { throw -2; }
+        return self.number;
+    }
+}
+
+export protocol StringI64Lookup {
+    method length(view self) -> i64;
+    method get(view self, view key: String) -> I64Lookup;
+}
+
+export class StringI64Snapshot {
+    entries: I64List;
+    keys: Buffer<Byte>;
+    keyToken: i64;
+
+    init(take entries: I64List, take keys: Buffer<Byte>) {
+        if (entries.length() % 3 !== 0) { throw -2101; }
+        self.keyToken = bufferReadToken(use keys);
+        self.entries = give entries;
+        self.keys = give keys;
+    }
+
+    public method length(view self) -> i64 { return self.entries.length() / 3; }
+
+    method row(view self, index: i64) -> i64 {
+        if (index < 0 || index >= self.length()) { throw -2101; }
+        return index * 3;
+    }
+
+    public method keyAt(view self, index: i64) -> String {
+        const row = self.row(index);
+        const start = self.entries.at(row);
+        const length = self.entries.at(row + 1);
+        const buffer = Buffer.bytes(length);
+        let offset = 0;
+        while (offset < length) {
+            appendByte(use buffer, bufferReadByte(self.keyToken, start + offset));
+            offset = offset + 1;
+        }
+        const key = new String(give buffer);
+        return give key;
+    }
+
+    public method valueAt(view self, index: i64) -> i64 {
+        return self.entries.at(self.row(index) + 2);
+    }
+}
+
+// Buckets contain an entry number, zero for empty, or -1 for a deletion.
+// Entry numbers start at 1. Each row holds the key offset and length, hash,
+// value, then the previous and next entry numbers in insertion order.
+function entryRow(entry: i64) -> i64 { return (entry - 1) * 6; }
+
+function bucketCapacity(entries: i64) -> i64 {
+    let capacity = 2;
+    while (capacity < entries * 2) { capacity = capacity * 2; }
+    return capacity;
+}
+
+export class StringI64Map {
+    buckets: I64List;
+    entries: I64List;
+    keys: Buffer<Byte>;
+    keyToken: i64;
+    keyLimit: i64;
+    entryLimit: i64;
+    keyBytes: i64;
+    size: i64;
+    first: i64;
+    last: i64;
+    free: i64;
+
+    init(entryLimit: i64, keyByteLimit: i64) {
+        if (entryLimit < 0 || entryLimit > 67108864 || keyByteLimit < 0) { throw -2101; }
+        const buckets = new I64List(2, bucketCapacity(entryLimit));
+        (use buckets).append(0);
+        (use buckets).append(0);
+        const entries = new I64List(0, entryLimit * 6);
+        const keys = Buffer.bytes(keyByteLimit);
+        self.keyToken = bufferReadToken(use keys);
+        self.buckets = give buckets;
+        self.entries = give entries;
+        self.keys = give keys;
+        self.keyLimit = keyByteLimit;
+        self.entryLimit = entryLimit;
+        self.keyBytes = 0;
+        self.size = 0;
+        self.first = 0;
+        self.last = 0;
+        self.free = 0;
+    }
+
+    public method length(view self) -> i64 { return self.size; }
+
+    method equalKey(view self, row: i64, view key: String, hash: i64) -> i64 {
+        const length = key.byteLength();
+        if (self.entries.at(row + 2) !== hash || self.entries.at(row + 1) !== length) { return false; }
+        const start = self.entries.at(row);
+        let offset = 0;
+        while (offset < length) {
+            if (bufferReadByte(self.keyToken, start + offset) !== key.byteAt(offset)) { return false; }
+            offset = offset + 1;
+        }
+        return true;
+    }
+
+    method bucket(view self, view key: String, hash: i64) -> i64 {
+        const capacity = self.buckets.length();
+        let index = hash % capacity;
+        let deleted = -1;
+        let scanned = 0;
+        while (scanned < capacity) {
+            const entry = self.buckets.at(index);
+            if (entry === 0) {
+                if (deleted >= 0) { return deleted; }
+                return index;
+            }
+            if (entry > 0 && self.equalKey(entryRow(entry), view key, hash)) { return index; }
+            if (entry < 0 && deleted < 0) { deleted = index; }
+            index = (index + 1) % capacity;
+            scanned = scanned + 1;
+        }
+        return deleted;
+    }
+
+    method lookup(view self, entry: i64) -> I64Lookup {
+        let value = 0;
+        if (entry > 0) { value = self.entries.at(entryRow(entry) + 3); }
+        const result = new I64Lookup(entry > 0, value);
+        return give result;
+    }
+
+    public method get(view self, view key: String) -> I64Lookup {
+        const index = self.bucket(view key, key.hash());
+        const result = self.lookup(self.buckets.at(index));
+        return give result;
+    }
+
+    public method reserve(use self, count: i64) {
+        if (count < 0 || count > self.entryLimit) { throw -2101; }
+        const next = bucketCapacity(count);
+        const old = self.buckets.length();
+        if (next <= old) { return; }
+        let index = 0;
+        while (index < old) {
+            (use self.buckets).set(index, 0);
+            index = index + 1;
+        }
+        while (index < next) {
+            (use self.buckets).append(0);
+            index = index + 1;
+        }
+        let entry = self.first;
+        while (entry > 0) {
+            const row = entryRow(entry);
+            index = self.entries.at(row + 2) % next;
+            while (self.buckets.at(index) !== 0) { index = (index + 1) % next; }
+            (use self.buckets).set(index, entry);
+            entry = self.entries.at(row + 5);
+        }
+    }
+
+    method compactKeys(use self) {
+        let entry = self.first;
+        let destination = 0;
+        while (entry > 0) {
+            const row = entryRow(entry);
+            const source = self.entries.at(row);
+            const length = self.entries.at(row + 1);
+            let offset = 0;
+            while (source !== destination && offset < length) {
+                const byte = bufferReadByte(self.keyToken, source + offset);
+                setBufferByte(use self.keys, destination + offset, byte);
+                offset = offset + 1;
+            }
+            (use self.entries).set(row, destination);
+            destination = destination + length;
+            entry = self.entries.at(row + 5);
+        }
+        truncateBuffer(use self.keys, destination);
+    }
+
+    method appendEntry(use self, view key: String, hash: i64, value: i64) {
+        const length = key.byteLength();
+        if (self.size === self.entryLimit || length > self.keyLimit - self.keyBytes) { throw -28; }
+        (use self).reserve(self.size + 1);
+        if (length > bufferRemaining(use self.keys)) { (use self).compactKeys(); }
+        const index = self.bucket(view key, hash);
+        let entry = self.free;
+        if (entry > 0) { self.free = self.entries.at(entryRow(entry) + 5); }
+        else {
+            entry = self.entries.length() / 6 + 1;
+            let field = 0;
+            while (field < 6) {
+                (use self.entries).append(0);
+                field = field + 1;
+            }
+        }
+        const row = entryRow(entry);
+        (use self.entries).set(row, bufferLength(use self.keys));
+        (use self.entries).set(row + 1, length);
+        (use self.entries).set(row + 2, hash);
+        (use self.entries).set(row + 3, value);
+        (use self.entries).set(row + 4, self.last);
+        (use self.entries).set(row + 5, 0);
+        let offset = 0;
+        while (offset < length) {
+            appendByte(use self.keys, key.byteAt(offset));
+            offset = offset + 1;
+        }
+        if (self.last === 0) { self.first = entry; }
+        else { (use self.entries).set(entryRow(self.last) + 5, entry); }
+        self.last = entry;
+        (use self.buckets).set(index, entry);
+        self.keyBytes = self.keyBytes + length;
+        self.size = self.size + 1;
+    }
+
+    public method put(use self, view key: String, value: i64) -> I64Lookup {
+        const hash = key.hash();
+        const entry = self.buckets.at(self.bucket(view key, hash));
+        const previous = self.lookup(entry);
+        if (entry > 0) { (use self.entries).set(entryRow(entry) + 3, value); }
+        else { (use self).appendEntry(view key, hash, value); }
+        return give previous;
+    }
+
+    public method increment(use self, view key: String, delta: i64) -> i64 {
+        const hash = key.hash();
+        const entry = self.buckets.at(self.bucket(view key, hash));
+        if (entry === 0 || entry === -1) {
+            (use self).appendEntry(view key, hash, delta);
+            return delta;
+        }
+        const row = entryRow(entry);
+        const total = checkedAddI64(self.entries.at(row + 3), delta);
+        (use self.entries).set(row + 3, total);
+        return total;
+    }
+
+    method eraseEntry(use self, index: i64, entry: i64) {
+        const row = entryRow(entry);
+        const before = self.entries.at(row + 4);
+        const after = self.entries.at(row + 5);
+        if (before > 0) { (use self.entries).set(entryRow(before) + 5, after); }
+        else { self.first = after; }
+        if (after > 0) { (use self.entries).set(entryRow(after) + 4, before); }
+        else { self.last = before; }
+        (use self.buckets).set(index, -1);
+        (use self.entries).set(row + 5, self.free);
+        self.free = entry;
+        self.keyBytes = self.keyBytes - self.entries.at(row + 1);
+        self.size = self.size - 1;
+    }
+
+    public method erase(use self, view key: String) -> i64 {
+        const index = self.bucket(view key, key.hash());
+        const entry = self.buckets.at(index);
+        if (entry <= 0) { return false; }
+        (use self).eraseEntry(index, entry);
+        return true;
+    }
+
+    public method remove(use self, view key: String) -> I64Lookup {
+        const index = self.bucket(view key, key.hash());
+        const entry = self.buckets.at(index);
+        const previous = self.lookup(entry);
+        if (entry > 0) { (use self).eraseEntry(index, entry); }
+        return give previous;
+    }
+
+    public method snapshot(view self) -> StringI64Snapshot {
+        const entries = new I64List(self.size * 3, self.size * 3);
+        const keys = Buffer.bytes(self.keyBytes);
+        let entry = self.first;
+        let destination = 0;
+        while (entry > 0) {
+            const row = entryRow(entry);
+            const position = self.entries.at(row);
+            const length = self.entries.at(row + 1);
+            (use entries).append(destination);
+            (use entries).append(length);
+            (use entries).append(self.entries.at(row + 3));
+            let offset = 0;
+            while (offset < length) {
+                appendByte(use keys, bufferReadByte(self.keyToken, position + offset));
+                offset = offset + 1;
+            }
+            destination = destination + length;
+            entry = self.entries.at(row + 5);
+        }
+        const result = new StringI64Snapshot(give entries, give keys);
+        return give result;
+    }
+}
+impl StringI64Lookup for StringI64Map;

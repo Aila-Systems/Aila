@@ -1,0 +1,576 @@
+import { addArgument, buildIssue, hostCheck, joinPath, runArguments, sameText, showText, startArguments,
+    textCopy, textSize } from "./host.aila";
+import { copyArtifact, fingerprintFile, publishFingerprintEntry, reuseFingerprintWithFiles } from "./fingerprint.aila";
+import { startBuildTiming } from "./timing.aila";
+import { timingCache } from "std/build-timing";
+import { endPlanStep, planDependencies, planNumber, planOutputs, planStep, planString } from "./plan.aila";
+import { addProviderTrace, prepareProviderInputs, recordProviderTrace } from "./provider-inputs.aila";
+import { fileAppend, fileClose, fileSize, fileSync, pathReadLink, pathRemove, pathSymbolicLink, regularFileOpen } from "std/fs";
+import { fileRead, fileReaderByte, fileReaderInit, fileWriteAll } from "std/io";
+import { cStringLength, equalBytes, parseUnsignedDecimal } from "std/text";
+
+// Metadata fields point into the captured package report at 520000..839999.
+// 410..441 holds pairs of library names and source paths. 450..483 holds
+// the bridge and companion paths in the staged or published bundle. Native
+// Windows also verifies the program behind its published launcher.
+function metadataError() { writeError("invalid compiler FFI metadata\n"); fail(); }
+
+function ffiField(limit) {
+    const start = memory[385];
+    const size = cStringLength(start, limit - start);
+    // A compiled input can have a two-byte tag before its path.
+    if (size < 0 || size > 4097) { metadataError(); }
+    memory[385] = start + size + 1;
+    return start;
+}
+
+export function readFfiMetadata(start, end) {
+    memory[385] = start;
+    const bridge = ffiField(end);
+    const source = ffiField(end);
+    const count = ffiField(end);
+    const libraries = parseUnsignedDecimal(count, textSize(count), 16);
+    if (libraries < 0) { metadataError(); }
+    memory[389] = libraries;
+    if (memory[bridge] === 0 && (memory[source] !== 0 || memory[389] !== 0)) { metadataError(); }
+    memory[387] = bridge;
+    memory[388] = source;
+    let i = 0;
+    while (i < memory[389] * 2) {
+        memory[410 + i] = ffiField(end);
+        if (memory[memory[410 + i]] === 0) { metadataError(); }
+        i = i + 1;
+    }
+    return memory[385];
+}
+
+export function hasFfi() { return memory[memory[387]] !== 0; }
+
+export function configureFfiTarget(windows, compiler) {
+    memory[384] = windows;
+    memory[442] = compiler;
+}
+
+function windowsFfi() { return memory[384]; }
+export function macosFfi() { return memory[443]; }
+
+function nativeWindowsFfi() {
+    #[if target=windows]
+        return windowsFfi();
+    #[else]
+        return false;
+    #[endif]
+}
+
+export function configureFfiPlatform(target, cross) {
+    memory[383] = cross;
+    memory[386] = 0;
+    memory[443] = false;
+    if (windowsFfi()) { return true; }
+    #[if target=windows]
+    #[else]
+        copyBytes(856200, "aarch64-apple-darwin\0");
+        if (sameText(target, 856200)) { memory[443] = true; return true; }
+    #[endif]
+    copyBytes(856200, "aarch64-unknown-linux-gnu\0");
+    if (sameText(target, 856200)) { memory[386] = 183; }
+    else {
+        copyBytes(856200, "riscv64-unknown-linux-gnu\0");
+        if (sameText(target, 856200)) { memory[386] = 243; }
+    }
+    #[if target=windows]
+        return !cross;
+    #[else]
+        return !cross || memory[386] !== 0;
+    #[endif]
+}
+
+function lowerDllByte(byte) {
+    if (byte >= 65 && byte <= 90) { return byte + 32; }
+    return byte;
+}
+
+function dllPath(path) {
+    const length = textSize(path);
+    return length > 4 && memory[path + length - 4] === 46
+        && lowerDllByte(memory[path + length - 3]) === 100
+        && lowerDllByte(memory[path + length - 2]) === 108
+        && lowerDllByte(memory[path + length - 1]) === 108;
+}
+
+export function validWindowsFfiLayout() {
+    const toolchain = memory[memory[388]] !== 0;
+    if (!toolchain && !dllPath(memory[387])) { return false; }
+    let index = 0;
+    while (index < memory[389]) {
+        const path = memory[411 + index * 2];
+        if ((!toolchain && adapterSource(path)) || !dllPath(memory[410 + index * 2])) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function dylibPath(path) {
+    const length = textSize(path);
+    if (length <= 6) { return false; }
+    copyBytes(856200, ".dylib\0");
+    return equalBytes(path + length - 6, 856200, 6);
+}
+
+export function validMacosFfiLayout() {
+    const toolchain = memory[memory[388]] !== 0;
+    if (!toolchain && !dylibPath(memory[387])) { return false; }
+    let index = 0;
+    while (index < memory[389]) {
+        if (!dylibPath(memory[410 + index * 2])) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function ffiBridgeName(output) {
+    if (windowsFfi()) { return copyBytes(output, "libaila-ffi.dll\0"); }
+    if (macosFfi()) { return copyBytes(output, "libaila-ffi.dylib\0"); }
+    return copyBytes(output, "libaila-ffi.so\0");
+}
+
+function ffiFileCount() { return 1 + memory[389]; }
+
+function ffiFilePaths(bundle) {
+    ffiBridgeName(856000);
+    let i = 0;
+    while (i < ffiFileCount()) {
+        let name = 856000;
+        if (i > 0) { name = memory[410 + (i - 1) * 2]; }
+        const path = 860000 + i * 4096;
+        joinPath(bundle, name, path);
+        memory[450 + i * 2] = name;
+        memory[451 + i * 2] = path;
+        i = i + 1;
+    }
+}
+
+export function fingerprintFfiInputs() {
+    const bridge = memory[387];
+    const source = memory[388];
+    fingerprintFile(bridge, bridge);
+    if (nativeWindowsFfi()) {
+        nativeWindowsLauncher(934096);
+        fingerprintFile(934096, 934096);
+    }
+    if (memory[source] !== 0) {
+        fingerprintFile(source, source);
+        copyBytes(856200, "compiled FFI bridge\0");
+        fingerprintFile(856200, memory[451]);
+    }
+    let i = 0;
+    while (i < memory[389]) {
+        const input = memory[411 + i * 2];
+        if (adapterSource(input)) {
+            fingerprintFile(input + 2, input + 2);
+            fingerprintFile(memory[410 + i * 2], memory[453 + i * 2]);
+        } else { fingerprintFile(input, input); }
+        i = i + 1;
+    }
+}
+
+function adapterSource(input) {
+    // Compiled adapter inputs carry a language tag. Prebuilt paths are absolute.
+    return (memory[input] === 99 || memory[input] === 120) && memory[input + 1] === 58
+        && memory[input + 2] === 47;
+}
+
+export function reportFfiAdapterPlan(id, host, target) {
+    const kind = 856200;
+    let started = false;
+    let index = 0;
+    while (index < memory[389]) {
+        const input = memory[411 + index * 2];
+        if (adapterSource(input)) {
+            if (!started) {
+                copyBytes(kind, "ffi-adapters\0"); planStep(id, kind, memory[387], host, target);
+                started = true;
+            } else { write(","); }
+            planString(input + 2);
+        }
+        index = index + 1;
+    }
+    if (!started) { return id; }
+    planOutputs();
+    let comma = false;
+    index = 0;
+    while (index < memory[389]) {
+        if (adapterSource(memory[411 + index * 2])) {
+            if (comma) { write(","); }
+            planString(memory[410 + index * 2]);
+            comma = true;
+        }
+        index = index + 1;
+    }
+    planDependencies(); endPlanStep();
+    return id + 1;
+}
+
+export function reportFfiBundlePlan(id, host, target, executable) {
+    const kind = 856200;
+    copyBytes(kind, "ffi-bundle\0"); planStep(id, kind, memory[387], host, target);
+    if (memory[memory[388]]) { planString(memory[388]); }
+    else { planString(memory[387]); }
+    let index = 0;
+    while (index < memory[389]) {
+        const input = memory[411 + index * 2];
+        if (!adapterSource(input)) { write(","); planString(input); }
+        index = index + 1;
+    }
+    planOutputs();
+    ffiBridgeName(kind); planString(kind);
+    index = 0;
+    while (index < memory[389]) {
+        write(","); planString(memory[410 + index * 2]);
+        index = index + 1;
+    }
+    planDependencies(); planNumber(executable); endPlanStep();
+}
+
+function startFfiCompiler(bridge, stage) {
+    startArguments();
+    addProviderTrace(stage);
+    copyBytes(856200, "/bin/sh\0"); addArgument(856200);
+    addArgument(bridge);
+    if (windowsFfi()) { copyBytes(856200, "--windows\0"); addArgument(856200); }
+    else if (macosFfi()) { copyBytes(856200, "--macos\0"); addArgument(856200); }
+    else if (memory[383]) {
+        if (memory[386] === 183) { copyBytes(856200, "--aarch64\0"); }
+        else { copyBytes(856200, "--riscv64\0"); }
+        addArgument(856200);
+    }
+}
+
+function windowsSdkFile(name, output) {
+    const compiler = memory[442];
+    let size = textSize(compiler);
+    while (size > 0 && memory[compiler + size - 1] !== 47) { size = size - 1; }
+    textCopy(compiler, 930000, size);
+    joinPath(930000, name, output);
+}
+
+function nativeWindowsLauncher(output) {
+    copyBytes(856200, "aila-ffi-launch.exe\0");
+    windowsSdkFile(856200, output);
+}
+
+function windowsToolPath(path) {
+    if (memory[path] === 47 && memory[path + 2] === 58) { return path + 1; }
+    return path;
+}
+
+function compileWindowsAdapter(input, output) {
+    startArguments();
+    const arg = 856200;
+    const c = memory[input] === 99;
+    if (c) { copyBytes(arg, "x86_64-w64-mingw32-clang.exe\0"); }
+    else { copyBytes(arg, "x86_64-w64-mingw32-clang++.exe\0"); }
+    addArgument(arg);
+    if (c) { copyBytes(arg, "-std=c11\0"); }
+    else { copyBytes(arg, "-std=c++17\0"); }
+    addArgument(arg);
+    copyBytes(arg, "-O2\0"); addArgument(arg);
+    copyBytes(arg, "-Wall\0"); addArgument(arg);
+    copyBytes(arg, "-Wextra\0"); addArgument(arg);
+    copyBytes(arg, "-Werror\0"); addArgument(arg);
+    copyBytes(arg, "-shared\0"); addArgument(arg);
+    copyBytes(arg, "-static\0"); addArgument(arg);
+    copyBytes(arg, "-Wl,--no-insert-timestamp,--image-base,0x180000000\0"); addArgument(arg);
+    addArgument(windowsToolPath(input + 2));
+    copyBytes(arg, "-o\0"); addArgument(arg);
+    addArgument(windowsToolPath(output));
+    return runArguments();
+}
+
+function compileFfiAdapter(bridge, stage, input, output) {
+    if (nativeWindowsFfi()) { return compileWindowsAdapter(input, output); }
+    startFfiCompiler(bridge, stage);
+    addArgument(input + 2); addArgument(output);
+    if (memory[input] === 99) { copyBytes(856200, "c\0"); }
+    else { copyBytes(856200, "cpp\0"); }
+    addArgument(856200);
+    return runArguments();
+}
+
+export function stageCompiledFfi(stage, trackInputs) {
+    ffiFilePaths(stage);
+    const bridge = memory[387];
+    const source = memory[388];
+    // Compile native inputs before checking the bundle fingerprint. Headers
+    // and libraries selected by the toolchain can change between builds.
+    if (memory[source] !== 0) {
+        if (nativeWindowsFfi()) {
+            ffiBridgeName(856000); windowsSdkFile(856000, 934096);
+            copyArtifact(934096, memory[451]);
+            checkStagedFfiBinary(memory[451], 934096);
+        } else {
+            if (trackInputs) { prepareProviderInputs(stage); }
+            startFfiCompiler(bridge, stage);
+            addArgument(source); addArgument(memory[451]);
+            if (runArguments() !== 0) { writeError("build FFI bridge failed\n"); fail(); }
+            recordProviderTrace();
+            checkStagedFfiBinary(memory[451], source);
+        }
+    }
+    let nativeUntracked = trackInputs && nativeWindowsFfi();
+    let i = 0;
+    while (i < memory[389]) {
+        const input = memory[411 + i * 2];
+        if (adapterSource(input)) {
+            if (nativeUntracked) { prepareProviderInputs(stage); nativeUntracked = false; }
+            const output = memory[453 + i * 2];
+            if (compileFfiAdapter(bridge, stage, input, output) !== 0) {
+                writeError("build FFI adapter failed: "); showText(input + 2); writeError("\n"); fail();
+            }
+            recordProviderTrace();
+            checkStagedFfiBinary(output, input + 2);
+        }
+        i = i + 1;
+    }
+}
+
+// A native Windows entry carries the same relative path as the Unix symlink,
+// in a fixed-size footer on the SDK's launcher executable.
+function readWindowsBundleFooter(artifact) {
+    const tail = 943000;
+    const width = 64;
+    nativeWindowsLauncher(938192);
+    const launcher = regularFileOpen(938192);
+    if (launcher < 0) { return -1; }
+    let skip = fileSize(launcher);
+    fileClose(launcher);
+    const fd = regularFileOpen(artifact);
+    if (fd < 0) { return -1; }
+    let count = -1;
+    if (skip > 0 && fileSize(fd) === skip + width) {
+        while (skip > 0) {
+            let block = skip;
+            if (block > 4096) { block = 4096; }
+            const consumed = fileRead(fd, 944000, block);
+            if (consumed <= 0) { break; }
+            skip = skip - consumed;
+        }
+        if (skip === 0) { count = fileRead(fd, tail, width); }
+    }
+    if (fileClose(fd) < 0 || count !== width) { return -1; }
+    const magic = copyBytes(856200, "AILB1\n");
+    if (!equalBytes(856200, tail, magic)) { return -1; }
+    const length = cStringLength(tail + magic, width - magic);
+    if (length < 0) { return -1; }
+    textCopy(tail + magic, 930000, length);
+    return length;
+}
+
+function publishedBundle(profile, artifact) {
+    const link = 930000;
+    let length = -1;
+    if (nativeWindowsFfi()) { length = readWindowsBundleFooter(artifact); }
+    else { length = pathReadLink(artifact, link, 4096); }
+    const prefix = copyBytes(856100, ".aila-");
+    let suffix = 0;
+    if (windowsFfi()) { suffix = copyBytes(856120, "/program.exe"); }
+    else { suffix = copyBytes(856120, "/program"); }
+    if (length <= prefix + suffix || length >= 4096 || !equalBytes(link, 856100, prefix)
+        || !equalBytes(link + length - suffix, 856120, suffix)) { return false; }
+    let i = prefix;
+    while (i < length - suffix) {
+        const byte = memory[link + i];
+        if (byte !== 45 && (byte < 48 || byte > 57)) { return false; }
+        i = i + 1;
+    }
+    memory[link + i] = 0;
+    joinPath(profile, link, 934096);
+    return true;
+}
+
+function stagedWindowsFfiProgram() {
+    copyBytes(856200, "program.exe\0");
+    joinPath(934096, 856200, 938192);
+    return 938192;
+}
+
+export function windowsFfiImage(profile, artifact) {
+    if (nativeWindowsFfi()) { return artifact; }
+    if (!publishedBundle(profile, artifact)) {
+        writeError("cannot resolve the published Windows FFI bundle\n"); fail();
+    }
+    return stagedWindowsFfiProgram();
+}
+
+export function reuseFfiBundle(profile, artifact) {
+    const started = startBuildTiming();
+    if (!publishedBundle(profile, artifact)) {
+        timingCache(started, Bytes("artifact-cache"), false, artifact);
+        writeError("rebuild: "); showText(artifact); writeError("\n");
+        return false;
+    }
+    ffiFilePaths(934096);
+    let count = ffiFileCount();
+    if (nativeWindowsFfi()) {
+        copyBytes(856128, "FFI program\0");
+        memory[450 + count * 2] = 856128;
+        memory[451 + count * 2] = stagedWindowsFfiProgram();
+        count = count + 1;
+    }
+    return reuseFingerprintWithFiles(artifact, 450, count);
+}
+
+function binaryInteger(reader, width) {
+    let value = 0;
+    let place = 1;
+    while (width > 0) {
+        const byte = fileReaderByte(reader);
+        if (byte < 0 || byte > 255) { return -1; }
+        value = value + byte * place;
+        place = place * 256;
+        width = width - 1;
+    }
+    return value;
+}
+
+function skipBinaryBytes(reader, count) {
+    while (count > 0) {
+        if (binaryInteger(reader, 1) < 0) { return false; }
+        count = count - 1;
+    }
+    return true;
+}
+
+function windowsDllHeader(reader, size) {
+    if (binaryInteger(reader, 2) !== 0x5a4d || !skipBinaryBytes(reader, 58)) { return false; } // MZ
+    const header = binaryInteger(reader, 4);
+    if (header < 64 || header > size - 26 || !skipBinaryBytes(reader, header - 64)) { return false; }
+    if (binaryInteger(reader, 4) !== 0x4550 || binaryInteger(reader, 2) !== 0x8664) { return false; }
+    if (!skipBinaryBytes(reader, 14) || binaryInteger(reader, 2) < 2) { return false; } // optional header size
+    const characteristics = binaryInteger(reader, 2);
+    return characteristics / 8192 % 2 === 1 && binaryInteger(reader, 2) === 0x20b; // DLL, PE32+
+}
+
+function checkStagedWindowsDll(staged, source) {
+    const reader = 944000;
+    const fd = regularFileOpen(staged);
+    if (fd >= 0) {
+        const valid = fileReaderInit(reader, fd) >= 0 && windowsDllHeader(reader, fileSize(fd));
+        fileClose(fd);
+        if (valid) { return; }
+    }
+    copyBytes(856232, "TARGET006\0");
+    copyBytes(856256, "Windows FFI requires an AMD64 PE32+ DLL\0");
+    buildIssue(856232, 856256, source);
+    fail();
+}
+
+function targetElfLibrary(reader, machine) {
+    if (binaryInteger(reader, 4) !== 0x464c457f || binaryInteger(reader, 3) !== 0x010102
+        || !skipBinaryBytes(reader, 9) || binaryInteger(reader, 2) !== 3
+        || binaryInteger(reader, 2) !== machine) { return false; }
+    if (machine === 243) {
+        if (!skipBinaryBytes(reader, 28)) { return false; }
+        const flags = binaryInteger(reader, 4);
+        return flags >= 0 && flags / 2 % 4 === 2; // EF_RISCV_FLOAT_ABI_DOUBLE
+    }
+    return true;
+}
+
+function targetMachLibrary(reader) {
+    return binaryInteger(reader, 4) === 0xfeedfacf
+        && binaryInteger(reader, 4) === 0x0100000c
+        && binaryInteger(reader, 4) % 0x01000000 === 0
+        && binaryInteger(reader, 4) === 6; // MH_DYLIB
+}
+
+function checkStagedFfiBinary(staged, source) {
+    if (windowsFfi()) { checkStagedWindowsDll(staged, source); return; }
+    const machine = memory[386];
+    const macos = macosFfi();
+    if (!machine && !macos) { return; }
+    const reader = 944000;
+    const fd = regularFileOpen(staged);
+    if (fd >= 0) {
+        let valid = false;
+        if (fileSize(fd) >= 64 && fileReaderInit(reader, fd) >= 0) {
+            if (macos) { valid = targetMachLibrary(reader); }
+            else { valid = targetElfLibrary(reader, machine); }
+        }
+        fileClose(fd);
+        if (valid) { return; }
+    }
+    copyBytes(856232, "TARGET006\0");
+    if (macos) { copyBytes(856256, "FFI requires an arm64 Mach-O dynamic library\0"); }
+    else if (machine === 183) { copyBytes(856256, "FFI requires an AArch64 ELF64 shared library\0"); }
+    else { copyBytes(856256, "FFI requires a RISC-V LP64D ELF64 shared library\0"); }
+    buildIssue(856232, 856256, source);
+    fail();
+}
+
+export function stageFfiBundle(stage) {
+    ffiFilePaths(stage);
+    const bridge = memory[387];
+    const source = memory[388];
+    const output = memory[451];
+    if (memory[source] === 0) {
+        copyArtifact(bridge, output);
+        checkStagedFfiBinary(output, bridge);
+    }
+    let i = 0;
+    while (i < memory[389]) {
+        const input = memory[411 + i * 2];
+        if (!adapterSource(input)) {
+            const library = memory[453 + i * 2];
+            copyArtifact(input, library);
+            checkStagedFfiBinary(library, input);
+        }
+        i = i + 1;
+    }
+}
+
+export function publishFfiBundle(profile, stage, image, artifact) {
+    let i = 0;
+    while (i < ffiFileCount()) {
+        fingerprintFile(memory[450 + i * 2], memory[451 + i * 2]);
+        i = i + 1;
+    }
+    const relative = image + textSize(profile) + 1;
+    if (nativeWindowsFfi()) { nativeWindowsLauncher(934096); }
+    copyBytes(856200, ".publish\0"); joinPath(stage, 856200, 930000);
+    if (nativeWindowsFfi()) {
+        copyArtifact(934096, 930000);
+        addWindowsBundleFooter(relative, 930000);
+        copyBytes(856128, "FFI program\0"); fingerprintFile(856128, image);
+        publishFingerprintEntry(930000, artifact, 930000);
+        return;
+    }
+    const result = pathSymbolicLink(relative, 930000);
+    copyBytes(856200, "create FFI bundle entry\0"); hostCheck(result, 856200);
+    publishFingerprintEntry(image, artifact, 930000);
+}
+
+function addWindowsBundleFooter(relative, entry) {
+    const tail = 943000;
+    const width = 64;
+    const magic = copyBytes(tail, "AILB1\n");
+    const size = textSize(relative);
+    if (magic + size >= width) { writeError("FFI bundle path is too long\n"); fail(); }
+    const end = textCopy(relative, tail + magic, size);
+    let offset = end;
+    while (offset < tail + width) { memory[offset] = 0; offset = offset + 1; }
+    copyBytes(856200, "write Windows FFI bundle entry\0");
+    const fd = hostCheck(fileAppend(entry), 856200);
+    let status = fileWriteAll(fd, tail, width);
+    if (status >= 0) { status = fileSync(fd); }
+    const closed = fileClose(fd);
+    hostCheck(status, 856200); hostCheck(closed, 856200);
+}
+
+export function removeFfiBundle(stage) {
+    ffiFilePaths(stage);
+    let i = 0;
+    while (i < ffiFileCount()) { pathRemove(memory[451 + i * 2]); i = i + 1; }
+    copyBytes(856200, ".publish\0"); joinPath(stage, 856200, 930000);
+    pathRemove(930000);
+}

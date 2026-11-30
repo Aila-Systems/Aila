@@ -1,0 +1,254 @@
+import { appendByte, bufferByteAt, bufferLength, clearBuffer, setBufferByte } from "../bytes.aila";
+import { bufferReadByte, bufferReadToken, callBufferBytes } from "../internal/buffers.aila";
+import { Reader, Transfer, Writer, readSome, writeAll } from "../stream.aila";
+import { String } from "../string.aila";
+
+// The provider can consume part of each submitted block. The command header
+// moves across bytes already consumed, immediately before the unread payload.
+function writeStep(use request: Buffer<Byte>, offset: i64, stream: i64, finished: i64) {
+    setBufferByte(use request, offset, 2);
+    let index = 1;
+    let id = stream;
+    while (index <= 4) {
+        setBufferByte(use request, offset + index, id % 256);
+        id = id / 256;
+        index = index + 1;
+    }
+    setBufferByte(use request, offset + 5, finished);
+}
+
+function byteBudget(block: i64, limit: i64, count: i64) -> i64 {
+    const remaining = limit - count;
+    if (remaining < block) { return remaining + 1; }
+    return block;
+}
+
+function startStream(adapter: Bytes, mode: i64, level: i64, use request: Buffer<Byte>, use reply: Buffer<Byte>) -> i64 {
+    appendByte(use request, 1);
+    appendByte(use request, mode);
+    appendByte(use request, level);
+    if (callBufferBytes(adapter, use request, 0, 3, use reply, 4) !== 4) { throw -74; }
+    let id = 0;
+    let offset = 4;
+    while (offset > 0) {
+        offset = offset - 1;
+        id = id * 256 + bufferByteAt(use reply, offset);
+    }
+    if (id === 0) { throw -74; }
+    return id;
+}
+
+function closeStream(adapter: Bytes, stream: i64, use request: Buffer<Byte>, use reply: Buffer<Byte>) {
+    clearBuffer(use request);
+    clearBuffer(use reply);
+    appendByte(use request, 3);
+    let id = stream;
+    let index = 0;
+    while (index < 4) {
+        appendByte(use request, id % 256);
+        id = id / 256;
+        index = index + 1;
+    }
+    callBufferBytes(adapter, use request, 0, 5, use reply, 0);
+}
+
+export protocol GzipReport {
+    method inputBytes(view self) -> i64;
+    method outputBytes(view self) -> i64;
+}
+
+class TransferCounts {
+    inputSize: i64;
+    outputSize: i64;
+
+    init() {
+        self.inputSize = 0;
+        self.outputSize = 0;
+    }
+
+    public method inputBytes(view self) -> i64 { return self.inputSize; }
+    public method outputBytes(view self) -> i64 { return self.outputSize; }
+
+    public method record(use self, input: i64, output: i64) {
+        self.inputSize = input;
+        self.outputSize = output;
+    }
+}
+impl GzipReport for TransferCounts;
+
+function lowerHex(value: i64) -> i64 {
+    if (value < 10) { return 48 + value; }
+    return 87 + value;
+}
+
+export class ContentDigest {
+    size: i64;
+    crc: i64;
+    sha: String;
+
+    init(size: i64, crc32: i64, take sha256: String) {
+        self.size = size;
+        self.crc = crc32;
+        self.sha = give sha256;
+    }
+
+    public method inputBytes(view self) -> i64 { return self.size; }
+    public method crc32(view self) -> i64 { return self.crc; }
+
+    public method crc32Hex(view self) -> String {
+        const data = Buffer.bytes(8);
+        let divisor = 268435456;
+        while (divisor > 0) {
+            appendByte(use data, lowerHex(self.crc / divisor % 16));
+            divisor = divisor / 16;
+        }
+        const text = new String(give data);
+        return give text;
+    }
+
+    public method sha256Hex(view self) -> String {
+        const text = self.sha.slice(0, self.sha.byteLength());
+        return give text;
+    }
+}
+
+class DigestSink {
+    data: Buffer<Byte>;
+    token: i64;
+
+    init() {
+        const data = Buffer.bytes(36);
+        self.token = bufferReadToken(use data);
+        self.data = give data;
+    }
+
+    public method write(use self, use source: Buffer<Byte>, offset: i64, count: i64) -> i64 {
+        const end = bufferLength(use source);
+        if (offset < 0 || offset > end || count < 0 || count > end - offset
+            || count > 36 - bufferLength(use self.data)) { throw -74; }
+        let index = 0;
+        while (index < count) {
+            appendByte(use self.data, bufferByteAt(use source, offset + index));
+            index = index + 1;
+        }
+        return count;
+    }
+
+    public method content(view self, size: i64) -> ContentDigest {
+        let crc32 = 0;
+        let index = 4;
+        while (index > 0) {
+            index = index - 1;
+            crc32 = crc32 * 256 + bufferReadByte(self.token, index);
+        }
+        const data = Buffer.bytes(64);
+        index = 4;
+        while (index < 36) {
+            const byte = bufferReadByte(self.token, index);
+            appendByte(use data, lowerHex(byte / 16));
+            appendByte(use data, lowerHex(byte % 16));
+            index = index + 1;
+        }
+        const sha256 = new String(give data);
+        const result = new ContentDigest(size, crc32, give sha256);
+        return give result;
+    }
+}
+impl Writer for DigestSink;
+
+record PumpLimits { outputBlock: i64, input: i64, output: i64 }
+
+export class Gzip {
+    adapter: Bytes;
+    block: i64;
+
+    init(adapter: Bytes, blockSize: i64) {
+        if (blockSize < 1 || blockSize > 16384) { throw -2101; }
+        self.adapter = adapter;
+        self.block = blockSize;
+    }
+
+    method pump(view self, stream: i64, limits: PumpLimits, use source: Reader, use target: Writer, use request: Buffer<Byte>, use reply: Buffer<Byte>, use result: TransferCounts) io {
+        let input = 0;
+        let output = 0;
+        let offset = 0;
+        let pending = 0;
+        let eof = false;
+        while (true) {
+            if (offset === pending && !eof) {
+                clearBuffer(use request);
+                let index = 0;
+                while (index < 6) {
+                    appendByte(use request, 0);
+                    index = index + 1;
+                }
+                pending = readSome(use source, use request, byteBudget(self.block, limits.input, input));
+                if (pending > limits.input - input) { throw -7; }
+                input = input + pending;
+                eof = pending === 0;
+                offset = 0;
+            }
+            writeStep(use request, offset, stream, eof);
+            clearBuffer(use reply);
+            const capacity = 3 + byteBudget(limits.outputBlock, limits.output, output);
+            const size = callBufferBytes(self.adapter, use request, offset, 6 + pending - offset, use reply, capacity);
+            if (size < 3) { throw -74; }
+            const consumed = bufferByteAt(use reply, 0) + 256 * bufferByteAt(use reply, 1);
+            const done = bufferByteAt(use reply, 2);
+            const produced = size - 3;
+            if (consumed > pending - offset || done > 1 || (done && (!eof || consumed !== pending - offset))) {
+                throw -74;
+            }
+            if (produced > limits.output - output) { throw -27; }
+            if (produced > 0) {
+                const transfer: Transfer = writeAll(use target, use reply, 3, produced);
+                if (transfer.error()) { throw transfer.error(); }
+                output = output + produced;
+            }
+            offset = offset + consumed;
+            if (done) { break; }
+            if (consumed === 0 && produced === 0) { throw -5; }
+        }
+        (use result).record(input, output);
+    }
+
+    method transform(view self, mode: i64, level: i64, use source: Reader, use target: Writer, maxInput: i64, maxOutput: i64) -> GzipReport io {
+        if (level < 0 || level > 9 || maxInput < 0 || maxOutput < 0) { throw -2101; }
+        let outputBlock = self.block;
+        if (mode === 3) { outputBlock = 36; }
+        let replyCapacity = outputBlock + 3;
+        if (replyCapacity < 4) { replyCapacity = 4; }
+        const request = Buffer.bytes(self.block + 6);
+        const reply = Buffer.bytes(replyCapacity);
+        const counts = new TransferCounts();
+        const limits = PumpLimits { outputBlock: outputBlock, input: maxInput, output: maxOutput };
+        const stream = startStream(self.adapter, mode, level, use request, use reply);
+        try {
+            self.pump(stream, limits, use source, use target, use request, use reply, use counts);
+        } catch (error) {
+            try { closeStream(self.adapter, stream, use request, use reply); } catch (ignored) {}
+            throw error;
+        }
+        closeStream(self.adapter, stream, use request, use reply);
+        const result: GzipReport = give counts;
+        return give result;
+    }
+
+    public method compress(view self, use source: Reader, use target: Writer, maxInput: i64, maxOutput: i64, level: i64) -> GzipReport io {
+        const result = self.transform(1, level, use source, use target, maxInput, maxOutput);
+        return give result;
+    }
+
+    public method decompress(view self, use source: Reader, use target: Writer, maxInput: i64, maxOutput: i64) -> GzipReport io {
+        const result = self.transform(2, 0, use source, use target, maxInput, maxOutput);
+        return give result;
+    }
+
+    public method digest(view self, use source: Reader, maxInput: i64) -> ContentDigest io {
+        const sink = new DigestSink();
+        const counts = self.transform(3, 0, use source, use sink, maxInput, 36);
+        if (counts.outputBytes() !== 36) { throw -74; }
+        const digest = sink.content(counts.inputBytes());
+        return give digest;
+    }
+}

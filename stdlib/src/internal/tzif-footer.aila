@@ -1,0 +1,216 @@
+import { byteAt } from "../bytes.aila";
+import { GregorianCalendar, LocalDate } from "../calendar.aila";
+
+record TransitionRule {
+    kind: i64, date: i64, week: i64, weekday: i64, wallSeconds: i64
+}
+
+record FooterRules {
+    count: i64, standard: i64, daylight: i64, start: TransitionRule, finish: TransitionRule
+}
+
+function noRules(count: i64, offset: i64) -> FooterRules {
+    const empty = TransitionRule { kind: 0, date: 0, week: 0, weekday: 0, wallSeconds: 0 };
+    return FooterRules { count: count, standard: offset, daylight: offset, start: empty, finish: empty };
+}
+
+function isDigit(byte: i64) -> i64 { return byte >= 48 && byte <= 57; }
+
+function isLetter(byte: i64) -> i64 {
+    return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+}
+
+class TzParser {
+    data: Bytes;
+    position: i64;
+    limit: i64;
+    extendedTime: i64;
+
+    init(data: Bytes, from: i64, until: i64, version: i64) {
+        self.data = data;
+        self.position = from;
+        self.limit = until;
+        self.extendedTime = version >= 51;
+    }
+
+    method peek(view self) -> i64 {
+        if (self.position === self.limit) { return -1; }
+        return byteAt(self.data, self.position);
+    }
+
+    method takeByte(use self, expected: i64) -> i64 {
+        if (self.peek() !== expected) { return false; }
+        self.position = self.position + 1;
+        return true;
+    }
+
+    method requireByte(use self, expected: i64) {
+        if (!(use self).takeByte(expected)) { throw -74; }
+    }
+
+    method readName(use self) {
+        const quoted = (use self).takeByte(60);
+        const start = self.position;
+        let byte = self.peek();
+        while (isLetter(byte) || (quoted && (isDigit(byte) || byte === 43 || byte === 45))) {
+            self.position = self.position + 1;
+            byte = self.peek();
+        }
+        const size = self.position - start;
+        if (size < 3) { throw -74; }
+        if (quoted) { (use self).requireByte(62); }
+        if (size === 3 && byteAt(self.data, start) === 45 && byteAt(self.data, start + 1) === 48
+            && byteAt(self.data, start + 2) === 48) { throw -95; }
+    }
+
+    method number(use self, maximum: i64) -> i64 {
+        let byte = self.peek();
+        if (!isDigit(byte)) { throw -74; }
+        let result = 0;
+        while (isDigit(byte)) {
+            result = result * 10 + byte - 48;
+            if (result > maximum) { throw -74; }
+            self.position = self.position + 1;
+            byte = self.peek();
+        }
+        return result;
+    }
+
+    method time(use self, maxHour: i64, signed: i64) -> i64 {
+        let sign = 1;
+        const leading = self.peek();
+        if (leading === 43 || leading === 45) {
+            if (!signed) { throw -74; }
+            self.position = self.position + 1;
+            if (leading === 45) { sign = -1; }
+        }
+        const hour = (use self).number(maxHour);
+        let minute = 0;
+        let second = 0;
+        if ((use self).takeByte(58)) {
+            minute = (use self).number(59);
+            if ((use self).takeByte(58)) { second = (use self).number(59); }
+        }
+        return sign * (hour * 3600 + minute * 60 + second);
+    }
+
+    method readRule(use self) -> TransitionRule {
+        let kind = 0;
+        let date = 0;
+        let week = 0;
+        let weekday = 0;
+        if ((use self).takeByte(77)) {
+            kind = 2;
+            date = (use self).number(12);
+            (use self).requireByte(46);
+            week = (use self).number(5);
+            (use self).requireByte(46);
+            weekday = (use self).number(6);
+            if (date === 0 || week === 0) { throw -74; }
+        } else if ((use self).takeByte(74)) {
+            kind = 1;
+            date = (use self).number(365);
+            if (date === 0) { throw -74; }
+        } else { date = (use self).number(365); }
+        let seconds = 7200;
+        if ((use self).takeByte(47)) {
+            let maxHour = 24;
+            if (self.extendedTime) { maxHour = 167; }
+            seconds = (use self).time(maxHour, self.extendedTime);
+            const suffix = self.peek();
+            if (suffix === 115 || suffix === 119 || suffix === 117 || suffix === 103 || suffix === 122) { throw -95; }
+        }
+        return TransitionRule { kind: kind, date: date, week: week, weekday: weekday, wallSeconds: seconds };
+    }
+
+    public method read(use self) -> FooterRules {
+        if (self.peek() === -1) { return noRules(0, 0); }
+        if (self.peek() === 58) { throw -95; }
+        (use self).readName();
+        // POSIX offsets count westward from UTC. The SDK counts eastward.
+        const standard = 0 - (use self).time(24, true);
+        if (self.peek() === -1) { return noRules(1, standard); }
+
+        (use self).readName();
+        let daylight = standard + 3600;
+        const byte = self.peek();
+        if (byte !== 44 && byte !== -1) { daylight = 0 - (use self).time(24, true); }
+        if (self.peek() === -1) { throw -95; }
+        (use self).requireByte(44);
+        const start = (use self).readRule();
+        (use self).requireByte(44);
+        const finish = (use self).readRule();
+        if (self.peek() !== -1) { throw -74; }
+        return FooterRules { count: 2, standard: standard, daylight: daylight, start: start, finish: finish };
+    }
+}
+
+function eventTime(rule: TransitionRule, year: i64, offsetBefore: i64) -> i64 {
+    let day = 0;
+    if (rule.kind === 2) {
+        const first = new LocalDate(year, rule.date, 1);
+        const next = first.plusMonths(1);
+        const firstDay = first.epochDay();
+        const weekday = ((firstDay + 4) % 7 + 7) % 7;
+        let fromFirst = (rule.weekday - weekday + 7) % 7 + (rule.week - 1) * 7;
+        if (fromFirst >= next.epochDay() - firstDay) { fromFirst = fromFirst - 7; }
+        day = firstDay + fromFirst;
+    } else {
+        const first = new LocalDate(year, 1, 1);
+        day = first.epochDay() + rule.date;
+        if (rule.kind === 1) {
+            const march = new LocalDate(year, 3, 1);
+            day = day - 1 + (rule.date >= 60 && march.epochDay() - first.epochDay() === 60);
+        }
+    }
+    return day * 86400 + rule.wallSeconds - offsetBefore;
+}
+
+export class TzifFooter {
+    rules: FooterRules;
+    calendar: GregorianCalendar;
+
+    init(data: Bytes, from: i64, until: i64, version: i64) {
+        const parser = new TzParser(data, from, until, version);
+        let rules = noRules(0, 0);
+        try { rules = (use parser).read(); }
+        catch (error) { if (error !== -95) { throw error; } }
+        self.rules = rules;
+        self.calendar = new GregorianCalendar();
+    }
+
+    public method count(view self) -> i64 { return self.rules.count; }
+
+    public method offset(view self, index: i64) -> i64 {
+        if (index < 0 || index >= self.rules.count) { throw -2101; }
+        if (index === 0) { return self.rules.standard; }
+        return self.rules.daylight;
+    }
+
+    public method secondsEast(view self, seconds: i64) -> i64 {
+        if (self.rules.count === 0) { throw -95; }
+        if (self.rules.count === 1) { return self.rules.standard; }
+
+        // Gregorian dates and weekdays repeat after 400 years. Reducing the
+        // instant keeps even the extremes of the signed TZif range in bounds.
+        const anchor = 946684800; // 2000-01-01T00:00:00Z
+        const cycle = 146097 * 86400;
+        const phase = (seconds % cycle - anchor) % cycle;
+        const target = anchor + phase + cycle * (phase < 0);
+        const date = self.calendar.fromEpochDay(target / 86400);
+        let year = date.year() - 2;
+        const lastYear = date.year() + 1;
+        let latest = 0;
+        let daylight = false;
+        while (year <= lastYear) {
+            const start = eventTime(self.rules.start, year, self.rules.standard);
+            const finish = eventTime(self.rules.finish, year, self.rules.daylight);
+            // When an end and the next start coincide, DST is continuous.
+            if (start <= target && start >= latest) { latest = start; daylight = true; }
+            if (finish <= target && finish > latest) { latest = finish; daylight = false; }
+            year = year + 1;
+        }
+        if (daylight) { return self.rules.daylight; }
+        return self.rules.standard;
+    }
+}

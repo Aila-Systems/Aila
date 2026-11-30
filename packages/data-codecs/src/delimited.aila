@@ -1,0 +1,347 @@
+import { ByteStorage } from "std/byte-storage";
+import { byteAt, byteLength } from "std/bytes";
+import { I64List } from "std/collections";
+import { BufferedReader, Reader } from "std/stream";
+import { String, utf8ErrorOffset } from "std/string";
+import { CodecDiagnostic } from "./codec.aila";
+
+function startsWith(value: Bytes, prefix: Bytes) -> i64 {
+    const size = byteLength(prefix);
+    if (size > byteLength(value)) { return false; }
+    let index = 0;
+    while (index < size) {
+        if (byteAt(prefix, index) !== byteAt(value, index)) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function conflict(left: Bytes, right: Bytes) -> i64 {
+    return startsWith(left, right) || startsWith(right, left);
+}
+
+export class DelimitedDialect {
+    fieldMark: Bytes;
+    recordMark: Bytes;
+    lineEndings: i64;
+    quoteByte: i64;
+    skipEmpty: i64;
+
+    init(fieldSeparator: Bytes, recordSeparator: Bytes, readLfAndCrlf: i64, quote: i64, skipBlank: i64) {
+        if (byteLength(fieldSeparator) === 0 || byteLength(recordSeparator) === 0
+            || utf8ErrorOffset(fieldSeparator) >= 0 || utf8ErrorOffset(recordSeparator) >= 0
+            || quote < 0 || quote > 127 || quote === 10 || quote === 13) { throw -22; }
+        if (conflict(fieldSeparator, recordSeparator)
+            || (readLfAndCrlf && recordSeparator !== Bytes("\n") && recordSeparator !== Bytes("\r\n"))
+            || (readLfAndCrlf && (conflict(fieldSeparator, Bytes("\n")) || conflict(fieldSeparator, Bytes("\r\n"))))
+            || (quote > 0 && (byteAt(fieldSeparator, 0) === quote || byteAt(recordSeparator, 0) === quote))) {
+            throw -17;
+        }
+        self.fieldMark = fieldSeparator;
+        self.recordMark = recordSeparator;
+        self.lineEndings = readLfAndCrlf !== 0;
+        self.quoteByte = quote;
+        self.skipEmpty = skipBlank !== 0;
+    }
+
+    public method fieldSeparator(view self) -> Bytes { return self.fieldMark; }
+    public method recordSeparator(view self) -> Bytes { return self.recordMark; }
+    public method acceptsLineEndings(view self) -> i64 { return self.lineEndings; }
+    public method quote(view self) -> i64 { return self.quoteByte; }
+    public method skipBlank(view self) -> i64 { return self.skipEmpty; }
+}
+
+// Look ahead across input blocks without consuming a byte until its role is known.
+class Lookahead {
+    input: BufferedReader;
+    bytes: I64List;
+    capacity: i64;
+    head: i64;
+    size: i64;
+    offset: i64;
+    lineNumber: i64;
+    columnNumber: i64;
+
+    init(take input: Reader, blockSize: i64, capacity: i64) {
+        self.input = new BufferedReader(give input, blockSize);
+        self.bytes = new I64List(capacity, capacity);
+        self.capacity = capacity;
+        self.head = 0;
+        self.size = 0;
+        self.offset = 0;
+        self.lineNumber = 1;
+        self.columnNumber = 1;
+        let index = 0;
+        while (index < capacity) { (use self.bytes).append(0); index = index + 1; }
+    }
+
+    public method position(view self) -> i64 { return self.offset; }
+    public method line(view self) -> i64 { return self.lineNumber; }
+    public method column(view self) -> i64 { return self.columnNumber; }
+
+    public method peek(use self, distance: i64) -> i64 io {
+        while (self.size <= distance) {
+            const next = (use self.input).next();
+            if (next < 0) { return -1; }
+            (use self.bytes).set((self.head + self.size) % self.capacity, next);
+            self.size = self.size + 1;
+        }
+        return self.bytes.at((self.head + distance) % self.capacity);
+    }
+
+    public method matches(use self, marker: Bytes) -> i64 io {
+        let index = 0;
+        while (index < byteLength(marker)) {
+            if ((use self).peek(index) !== byteAt(marker, index)) { return false; }
+            index = index + 1;
+        }
+        return true;
+    }
+
+    public method consume(use self) -> i64 io {
+        const byte = (use self).peek(0);
+        if (byte >= 0) {
+            self.head = (self.head + 1) % self.capacity;
+            self.size = self.size - 1;
+            self.offset = self.offset + 1;
+            if (byte === 10) {
+                self.lineNumber = self.lineNumber + 1;
+                self.columnNumber = 1;
+            } else {
+                self.columnNumber = self.columnNumber + 1;
+            }
+        }
+        return byte;
+    }
+}
+
+export class DelimitedReader {
+    dialect: DelimitedDialect;
+    input: Lookahead;
+    value: ByteStorage;
+    fields: I64List;
+    fieldLimit: i64;
+    recordLimit: i64;
+    start: i64;
+    current: i64;
+    records: i64;
+    ready: i64;
+
+    init(take input: Reader, take dialect: DelimitedDialect, blockSize: i64, maxRecordBytes: i64, maxFields: i64) {
+        if (maxFields < 1 || maxFields > 4294967295 / 16 || maxRecordBytes < 1) { throw -22; }
+        let width = byteLength(dialect.fieldSeparator());
+        if (byteLength(dialect.recordSeparator()) > width) { width = byteLength(dialect.recordSeparator()); }
+        if (width < 3) { width = 3; }
+        self.dialect = give dialect;
+        self.input = new Lookahead(give input, blockSize, width);
+        self.value = new ByteStorage(maxRecordBytes);
+        self.fields = new I64List(0, maxFields * 2);
+        self.fieldLimit = maxFields;
+        self.recordLimit = maxRecordBytes;
+        self.start = 0;
+        self.current = 0;
+        self.records = 0;
+        self.ready = false;
+    }
+
+    public method rowId(view self) -> i64 { return self.records; }
+    public method byteStart(view self) -> i64 { return self.start; }
+    public method byteEnd(view self) -> i64 { return self.input.position(); }
+    public method fieldCount(view self) -> i64 {
+        if (!self.ready) { return 0; }
+        return self.fields.length() / 2;
+    }
+
+    public method field(view self, index: i64) -> String {
+        if (index < 0 || index >= self.fieldCount()) { throw -34; }
+        const start = self.fields.at(index * 2);
+        const bytes = self.value.copy(start, self.fields.at(index * 2 + 1));
+        return new String(give bytes);
+    }
+
+    method consume(use self) -> i64 io {
+        if (self.input.position() - self.start === self.recordLimit) { throw -28; }
+        return (use self.input).consume();
+    }
+
+    method skip(use self, count: i64) io {
+        let index = 0;
+        while (index < count) { (use self).consume(); index = index + 1; }
+    }
+
+    method boundary(use self) -> i64 io {
+        if (self.dialect.acceptsLineEndings()) {
+            if ((use self.input).matches(Bytes("\n"))) { return 1; }
+            if ((use self.input).matches(Bytes("\r\n"))) { return 2; }
+            return 0;
+        }
+        const separator = self.dialect.recordSeparator();
+        if ((use self.input).matches(separator)) { return byteLength(separator); }
+        return 0;
+    }
+
+    method quoted(use self) io {
+        const quote = self.dialect.quote();
+        (use self).consume();
+        while (true) {
+            const byte = (use self.input).peek(0);
+            if (byte < 0) { throw -61; }
+            (use self).consume();
+            if (byte === quote) {
+                if ((use self.input).peek(0) !== quote) { return; }
+                (use self).consume();
+            }
+            (use self.value).append(byte);
+        }
+    }
+
+    method readField(use self) -> i64 io {
+        const separator = self.dialect.fieldSeparator();
+        const quote = self.dialect.quote();
+        const quoted = quote > 0 && (use self.input).peek(0) === quote;
+        if (quoted) { (use self).quoted(); }
+        while (true) {
+            const next = (use self.input).peek(0);
+            if (next < 0) { return 0; }
+            if ((use self.input).matches(separator)) {
+                (use self).skip(byteLength(separator));
+                return -1;
+            }
+            const boundary = (use self).boundary();
+            if (boundary > 0) { return boundary; }
+            if (quoted || (quote > 0 && next === quote)) { throw -22; }
+            (use self.value).append((use self).consume());
+        }
+        return 0;
+    }
+
+    public method next(use self, use diagnostic: CodecDiagnostic) -> i64 io {
+        (use diagnostic).clear(Bytes("decode"));
+        self.ready = false;
+        try {
+            if (self.input.position() === 0 && (use self.input).peek(0) === 239
+                && (use self.input).peek(1) === 187 && (use self.input).peek(2) === 191) {
+                let skipped = 0;
+                while (skipped < 3) { (use self.input).consume(); skipped = skipped + 1; }
+            }
+            while (true) {
+                self.start = self.input.position();
+                self.current = 0;
+                (use self.fields).clear();
+                (use self.value).truncate(0);
+                if ((use self.input).peek(0) < 0) { return false; }
+                const boundary = (use self).boundary();
+                if (boundary > 0 && self.dialect.skipBlank()) {
+                    (use self).skip(boundary);
+                    continue;
+                }
+                let end = -1;
+                while (end < 0) {
+                    if (self.current === self.fieldLimit) { throw -28; }
+                    const start = self.value.length();
+                    end = (use self).readField();
+                    const size = self.value.length() - start;
+                    const data = self.value.copy(start, size);
+                    const checked = new String(give data);
+                    (use self.fields).append(start);
+                    (use self.fields).append(size);
+                    self.current = self.current + 1;
+                }
+                (use self).skip(end);
+                self.records = self.records + 1;
+                self.ready = true;
+                return true;
+            }
+        } catch (code) {
+            let category = Bytes("InvalidDelimitedRow");
+            if (code === -28) { category = Bytes("LimitExceeded"); }
+            if (code === -61) { category = Bytes("Truncated"); }
+            (use diagnostic).failure(code, category, self.records + 1, self.current, self.start, self.input.position());
+            (use diagnostic).textLocation(self.input.line(), self.input.column());
+            throw code;
+        }
+        return false;
+    }
+}
+
+function overlaps(view text: String, offset: i64, token: Bytes, following: Bytes) -> i64 {
+    const size = text.byteLength();
+    const left = size - offset;
+    let tokenSize = byteLength(token);
+    const available = left + byteLength(following);
+    // A following value or record can complete a matching suffix. Quote the
+    // field now so the encoded boundary is independent of the next write.
+    if (tokenSize > available) { tokenSize = available; }
+    let index = 0;
+    while (index < tokenSize) {
+        let byte = 0;
+        if (index < left) { byte = text.byteAt(offset + index); }
+        else { byte = byteAt(following, index - left); }
+        if (byte !== byteAt(token, index)) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+export class DelimitedRowWriter {
+    dialect: DelimitedDialect;
+    result: ByteStorage;
+    fields: i64;
+    done: i64;
+
+    init(take dialect: DelimitedDialect, maxRecordBytes: i64) {
+        self.dialect = give dialect;
+        self.result = new ByteStorage(maxRecordBytes);
+        self.fields = 0;
+        self.done = false;
+    }
+
+    public method begin(use self) {
+        (use self.result).truncate(0);
+        self.fields = 0;
+        self.done = false;
+    }
+
+    public method field(use self, view text: String, last: i64) {
+        if (self.done) { throw -22; }
+        let following = self.dialect.fieldSeparator();
+        if (last) { following = self.dialect.recordSeparator(); }
+        const quote = self.dialect.quote();
+        let quoteCount = 0;
+        let needsQuote = self.fields === 0 && last && text.byteLength() === 0 && self.dialect.skipBlank();
+        let index = 0;
+        while (index < text.byteLength()) {
+            if (quote > 0 && text.byteAt(index) === quote) {
+                quoteCount = quoteCount + 1;
+                needsQuote = true;
+            }
+            if (overlaps(view text, index, self.dialect.fieldSeparator(), following)
+                || overlaps(view text, index, self.dialect.recordSeparator(), following)
+                || (self.dialect.acceptsLineEndings() && (overlaps(view text, index, Bytes("\n"), following)
+                    || overlaps(view text, index, Bytes("\r\n"), following)))) {
+                needsQuote = true;
+            }
+            index = index + 1;
+        }
+        if (needsQuote && quote === 0) { throw -22; }
+        const size = text.byteLength() + quoteCount + needsQuote * 2 + byteLength(following);
+        if (size > self.result.remaining()) { throw -28; }
+        if (needsQuote) { (use self.result).append(quote); }
+        index = 0;
+        while (index < text.byteLength()) {
+            const byte = text.byteAt(index);
+            if (needsQuote && byte === quote) { (use self.result).append(quote); }
+            (use self.result).append(byte);
+            index = index + 1;
+        }
+        if (needsQuote) { (use self.result).append(quote); }
+        (use self.result).appendBytes(following);
+        self.fields = self.fields + 1;
+        self.done = last !== 0;
+    }
+
+    public method bytes(view self) -> Buffer<Byte> {
+        if (!self.done) { throw -22; }
+        return self.result.copy(0, self.result.length());
+    }
+}

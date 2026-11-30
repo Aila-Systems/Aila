@@ -246,7 +246,7 @@ done:
     return status;
 }
 
-int64_t ailang_execute_windows_image(const wchar_t *executable, wchar_t *line)
+int64_t aila_execute_windows_image(const wchar_t *executable, wchar_t *line)
 {
     PROCESS_INFORMATION process = {0};
     const int launched = launch_child(executable, line, -1, -1, NULL, &process);
@@ -363,7 +363,7 @@ static int stop_child(struct child *child, bool group)
     return terminated ? 0 : windows_error(GetLastError());
 }
 
-int64_t ailang_windows_process(int64_t operation, const int64_t *args, int64_t *core)
+int64_t aila_windows_process(int64_t operation, const int64_t *args, int64_t *core)
 {
     switch (operation) {
     case 20:

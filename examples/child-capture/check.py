@@ -19,7 +19,7 @@ cases = [
     ("environment", directory, b"working directory and explicit environment ok\n"),
 ]
 for scenario, argument, expected in cases:
-    environment = dict(os.environ, AILANG_MISSING="present in the wrapper")
+    environment = dict(os.environ, AILA_MISSING="present in the wrapper")
     result = subprocess.run([program, scenario, argument], capture_output=True, timeout=15, env=environment)
     assert result.returncode == 0, (scenario, result)
     assert result.stdout == expected and not result.stderr, (scenario, result)

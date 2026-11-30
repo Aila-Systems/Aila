@@ -1,6 +1,6 @@
-# AILang data-codecs 0.1.0
+# Aila data-codecs 0.1.0
 
-`data-codecs` is a standalone AILang package for schema-checked parsing and
+`data-codecs` is a standalone Aila package for schema-checked parsing and
 serialization. A project may depend on it without adding DataFrame or
 Navtelecom.
 

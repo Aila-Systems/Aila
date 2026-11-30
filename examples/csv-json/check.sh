@@ -10,7 +10,7 @@ for profile in debug release; do
     record_example_profile "$profile" START
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
-    native/ailang build ${flag:+"$flag"} --manifest-path examples/csv-json/ailang.toml --target-dir "$work"
+    native/aila build ${flag:+"$flag"} --manifest-path examples/csv-json/aila.toml --target-dir "$work"
     python3 examples/csv-json/check.py "$work/$profile/csv-json"
     record_example_profile "$profile" PASS
 done

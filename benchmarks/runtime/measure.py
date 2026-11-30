@@ -1,4 +1,4 @@
-"""Build and measure paired native AILang and Rust release workloads."""
+"""Build and measure paired native Aila and Rust release workloads."""
 
 import argparse
 import hashlib
@@ -22,7 +22,7 @@ ROOT = HERE.parents[1]
 MAX_ITERATIONS = 200_000_000
 MAXIMUM_PAIRED_RATIO = 1.05
 NANOSECONDS_PER_MS = 1_000_000
-CLOCK_RESOLUTION_NS = {"ailang": NANOSECONDS_PER_MS, "rust": 1}
+CLOCK_RESOLUTION_NS = {"aila": NANOSECONDS_PER_MS, "rust": 1}
 
 
 class Case(NamedTuple):
@@ -115,40 +115,40 @@ def timed(command, output, name, *, timeout):
     }
 
 
-def build(output, ailangc, rustc, group):
+def build(output, ailac, rustc, group):
     generation_inputs = set()
     if group == "copy":
-        ailang_source = HERE / "copy.ail"
+        aila_source = HERE / "copy.aila"
         rust_inputs = [HERE / "copy.rs"]
     elif group == "numeric":
-        ailang_source = output / "numbers.ail"
-        ailang_source.write_text(numeric.ailang_source())
-        generation_inputs = {HERE / "numbers.ail", HERE / "numeric.py"}
+        aila_source = output / "numbers.aila"
+        aila_source.write_text(numeric.aila_source())
+        generation_inputs = {HERE / "numbers.aila", HERE / "numeric.py"}
         rust_inputs = [HERE / "numbers.rs"]
     elif group == "utf8":
-        ailang_source = HERE / "utf8.ail"
+        aila_source = HERE / "utf8.aila"
         rust_inputs = [HERE / "utf8.rs"]
     elif group == "methods":
-        ailang_source = HERE / "methods.ail"
+        aila_source = HERE / "methods.aila"
         rust_inputs = [HERE / "methods.rs"]
     elif group == "buffers":
-        ailang_source = HERE / "buffers.ail"
+        aila_source = HERE / "buffers.aila"
         rust_inputs = [HERE / "buffers.rs"]
     elif group == "collections":
-        ailang_source = HERE / "collections.ail"
+        aila_source = HERE / "collections.aila"
         rust_inputs = [HERE / "collections.rs"]
     elif group == "values":
-        ailang_source = HERE / "values.ail"
+        aila_source = HERE / "values.aila"
         rust_inputs = [HERE / "values.rs"]
     else:
-        ailang_source = HERE / "main.ail"
+        aila_source = HERE / "main.aila"
         rust_inputs = [HERE / "reference.rs", HERE / "byte_kernels.rs", HERE / "memory.rs"]
-    dependency_command = [ailangc, "--dependencies", ailang_source]
+    dependency_command = [ailac, "--dependencies", aila_source]
     paths = command_output(dependency_command, text=False).stdout.split(b"\0")
-    ailang_inputs = sorted({Path(os.fsdecode(path)) for path in paths if path} | {ailang_source} | generation_inputs)
+    aila_inputs = sorted({Path(os.fsdecode(path)) for path in paths if path} | {aila_source} | generation_inputs)
     rust_options = ["--edition=2021", "-C", "opt-level=3", "-C", "target-cpu=x86-64"]
     commands = {
-        "ailang": ([ailangc, "--release", ailang_source, "-o", output / "ailang"], ailang_inputs),
+        "aila": ([ailac, "--release", aila_source, "-o", output / "aila"], aila_inputs),
         "rust": ([rustc, *rust_options, rust_inputs[0], "-o", output / "rust"], rust_inputs),
     }
     records = {}
@@ -201,9 +201,9 @@ def verify_pair(case, pair, expected=None):
         return values["digest"], values["warmup_digest"], values["input_digest"]
 
     oracle = outputs(pair["rust"])
-    candidate = outputs(pair["ailang"])
+    candidate = outputs(pair["aila"])
     if candidate != oracle or (expected is not None and oracle != expected):
-        raise RuntimeError(f"{case}: output mismatch, expected {expected}, Rust {oracle}, AILang {candidate}")
+        raise RuntimeError(f"{case}: output mismatch, expected {expected}, Rust {oracle}, Aila {candidate}")
     return oracle
 
 
@@ -386,7 +386,7 @@ def calibrate(output, case, seed, minimum, maximum):
     iterations = case.initial_iterations
     attempts = []
     for round_number in range(8):
-        order = ("rust", "ailang") if round_number % 2 else ("ailang", "rust")
+        order = ("rust", "aila") if round_number % 2 else ("aila", "rust")
         pair = run_pair(output, case, iterations, seed, order)
         expected = expected_pair(case, iterations, seed)
         verify_pair(case, pair, expected)
@@ -419,15 +419,15 @@ def measure(output, name, case, args):
     expected = expected_pair(case, iterations, args.seed)
     samples = []
     for round_number in range(args.repeats):
-        order = ("ailang", "rust") if round_number % 2 == 0 else ("rust", "ailang")
+        order = ("aila", "rust") if round_number % 2 == 0 else ("rust", "aila")
         pair = run_pair(output, case, iterations, args.seed, order)
         expected = verify_pair(name, pair, expected)
         samples.append({"order": order, "samples": pair})
 
     elapsed = {engine: [item["samples"][engine]["elapsed_ns"] for item in samples]
-               for engine in ("ailang", "rust")}
+               for engine in ("aila", "rust")}
     positive = all(value > 0 for values in elapsed.values() for value in values)
-    ratios = [left / right for left, right in zip(elapsed["ailang"], elapsed["rust"])] if positive else []
+    ratios = [left / right for left, right in zip(elapsed["aila"], elapsed["rust"])] if positive else []
     ratio = median(ratios) if ratios else None
     enough_time = all(min(values) >= minimum for values in elapsed.values())
     if enough_time:
@@ -466,7 +466,7 @@ def main():
     parser.add_argument("--max-ms", type=int, default=1500)
     parser.add_argument("--iterations", type=int)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--ailangc", default=os.environ.get("AILANGC", str(ROOT / "target/native/ailangc")))
+    parser.add_argument("--ailac", default=os.environ.get("AILAC", str(ROOT / "target/native/ailac")))
     parser.add_argument("--rustc", default=os.environ.get("RUSTC", "rustc"))
     args = parser.parse_args()
     if args.list:
@@ -496,7 +496,7 @@ def main():
                      if line.startswith("model name"))
     selected = dict.fromkeys(args.case or CASES)
     groups = dict.fromkeys(CASES[name].group for name in selected)
-    ailangc = executable(args.ailangc)
+    ailac = executable(args.ailac)
     rustc = executable(args.rustc)
     result = {
         "platform": platform.platform(),
@@ -516,7 +516,7 @@ def main():
         group_output.mkdir(exist_ok=True)
         group_outputs[group] = group_output
         key = "builds" if group == "runtime" else f"{group}_builds"
-        result[key] = build(group_output, ailangc, rustc, group)
+        result[key] = build(group_output, ailac, rustc, group)
     for name in selected:
         case = CASES[name]
         row = measure(group_outputs[case.group], name, case, args)

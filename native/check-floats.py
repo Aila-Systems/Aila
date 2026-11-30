@@ -10,8 +10,8 @@ from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
-COMPILER = Path(os.environ.get("AILANGC", ROOT / "target/native/ailangc")).resolve(strict=True)
-SAMPLE = ROOT / "tests/native/floats.ail"
+COMPILER = Path(os.environ.get("AILAC", ROOT / "target/native/ailac")).resolve(strict=True)
+SAMPLE = ROOT / "tests/native/floats.aila"
 
 
 def invoke(*args, status=0):
@@ -50,7 +50,7 @@ def check_literal_rounding(work):
         oracle64 = struct.unpack("<Q", struct.pack("<d", float(token)))[0]
         source.append(f"check({oracle32}, f32Bits({token}f32));")
         source.append(f"check({as_integer_literal(oracle64)}, f64Bits({token}));")
-    path = work / "literal-rounding.ail"
+    path = work / "literal-rounding.aila"
     path.write_text("\n".join(source) + "\n")
     binary = work / "literal-rounding"
     invoke(COMPILER, "--safe", path, "-o", binary)
@@ -71,19 +71,19 @@ def check_diagnostics(work):
             b"FLOAT001",
         ),
     }.items():
-        path = work / (name + ".ail")
+        path = work / (name + ".aila")
         path.write_text(source + "\n")
         result = invoke(COMPILER, "--safe", "--check", path, status=2)
         assert diagnostic in result.stderr, (name, result)
     print("Mixed widths, integer operations, condition, bit cast and malformed literals diagnosed")
 
 
-with TemporaryDirectory(prefix="ailang-floats-") as directory:
+with TemporaryDirectory(prefix="aila-floats-") as directory:
     work = Path(directory)
     check_backend(work, "native", True)
-    check_backend(work, "aarch64-unknown-linux-gnu", os.environ.get("AILANG_AARCH64_RUNNER"))
-    check_backend(work, "riscv64-unknown-linux-gnu", os.environ.get("AILANG_RISCV64_RUNNER"))
-    check_backend(work, "x86_64-pc-windows-msvc", os.environ.get("AILANG_WINDOWS_RUNNER"))
+    check_backend(work, "aarch64-unknown-linux-gnu", os.environ.get("AILA_AARCH64_RUNNER"))
+    check_backend(work, "riscv64-unknown-linux-gnu", os.environ.get("AILA_RISCV64_RUNNER"))
+    check_backend(work, "x86_64-pc-windows-msvc", os.environ.get("AILA_WINDOWS_RUNNER"))
     invoke(COMPILER, "--safe", "--target", "aarch64-apple-darwin", "--emit-object",
            SAMPLE, "-o", work / "arm64.o")
     print("aarch64-apple-darwin: OBJECT BUILT")

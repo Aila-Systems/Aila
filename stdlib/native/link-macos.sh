@@ -17,10 +17,10 @@ if [ -d "$output" ]; then
     printf 'output names a directory: %s\n' "$output" >&2
     exit 2
 fi
-stage=$(mktemp -d "$(dirname "$output")/.ailang-macos.XXXXXX")
+stage=$(mktemp -d "$(dirname "$output")/.aila-macos.XXXXXX")
 trap 'rm -f -- "$stage/program"; rmdir -- "$stage"' EXIT
 set --
-if [ "$ffi" = --ffi ]; then set -- -DAILANG_DARWIN_FFI; fi
+if [ "$ffi" = --ffi ]; then set -- -DAILA_DARWIN_FFI; fi
 # The linker debug map would embed the random staging paths in every image.
 macos_compile c "$@" -std=c11 -O2 -g0 -Wall -Wextra -Werror -Wl,-S \
     "$object" "$native/darwin-arm64.c" -o "$stage/program"

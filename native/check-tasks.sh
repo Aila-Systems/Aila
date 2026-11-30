@@ -2,12 +2,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 project=$PWD
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 mkdir -p "$work/safe/src"
-manifest=$work/safe/ailang.toml
+manifest=$work/safe/aila.toml
 cat > "$manifest" <<'TOML'
 [package]
 name = "checked-tasks"
@@ -16,7 +16,7 @@ mode = "safe"
 trusted-adapters = ["std/bytes"]
 TOML
 printf %s 'test content' > "$work/safe/file"
-cat > "$work/safe/src/worker.ail" <<'AILANG'
+cat > "$work/safe/src/worker.aila" <<'AILA'
 import { appendBytes, setBufferByte } from "std/bytes";
 export function expand(take buffer: Buffer<Byte>, suffix: Bytes) -> Buffer<Byte> {
     appendBytes(use buffer, suffix);
@@ -29,10 +29,10 @@ export function fill(value: Bytes) -> Buffer<Byte> {
     setBufferByte(use buffer, 0, 90);
     return give buffer;
 }
-AILANG
-cat > "$work/safe/src/main.ail" <<'AILANG'
+AILA
+cat > "$work/safe/src/main.aila" <<'AILA'
 import { appendBytes, close, freeze, openRead, readInto } from "std/bytes";
-import { expand, fill } from "./worker.ail";
+import { expand, fill } from "./worker.aila";
 
 record Count { value: i64 }
 record Request { count: Count, name: Bytes }
@@ -111,12 +111,12 @@ match spawn error() {
     NotStarted(code) { fail(); }
 }
 write("checked tasks ok\n");
-AILANG
-AILANGC="$compiler" "$project/native/ailang" build --manifest-path "$manifest"
+AILA
+AILAC="$compiler" "$project/native/aila" build --manifest-path "$manifest"
 [ "$(cd "$work/safe" && timeout 12 ./target/debug/checked-tasks)" = 'checked tasks ok' ]
 
 # Raw calls fill the native table and expose the descriptor only for this test.
-cat > "$work/refusal.ail" <<'AILANG'
+cat > "$work/refusal.aila" <<'AILA'
 import { appendBytes, close, freeze, openRead, readInto } from "std/bytes";
 import { fileClose, fileOpen } from "std/fs";
 function idle() { return 0; }
@@ -179,38 +179,38 @@ try {
     }
 } catch (code) { if (code !== 79) { throw code; } }
 write("rollback and unwind ok\n");
-AILANG
-"$compiler" "$work/refusal.ail" -o "$work/refusal"
+AILA
+"$compiler" "$work/refusal.aila" -o "$work/refusal"
 [ "$(cd "$work/safe" && timeout 12 ../refusal 2> "$work/unwind")" = 'rollback and unwind ok' ]
 [ "$(cat "$work/unwind")" = 'error discarding a task during cleanup: 99' ]
 
 reject() {
     diagnostic=$1
-    cat > "$work/wrong.ail"
+    cat > "$work/wrong.aila"
     status=0
-    "$compiler" --safe "$work/wrong.ail" -o "$work/rejected" 2> "$work/error" || status=$?
+    "$compiler" --safe "$work/wrong.aila" -o "$work/rejected" 2> "$work/error" || status=$?
     [ "$status" = 2 ]
     [ ! -e "$work/rejected" ]
     grep -Fq "$diagnostic" "$work/error"
 }
 
-reject "TASK002 scope can exit with an unjoined task 'task'" <<'AILANG'
+reject "TASK002 scope can exit with an unjoined task 'task'" <<'AILA'
 function idle() { return 1; }
 match spawn idle() {
     Started(task) { if (read() >= 0) { join(give task); } }
     NotStarted(code) { throw code; }
 }
-AILANG
+AILA
 
-reject "OWN007 resource is not live on every path to this operation 'task'" <<'AILANG'
+reject "OWN007 resource is not live on every path to this operation 'task'" <<'AILA'
 function idle() { return 1; }
 match spawn idle() {
     Started(task) { join(give task); join(give task); }
     NotStarted(code) { throw code; }
 }
-AILANG
+AILA
 
-reject "OWN007 resource is not live on every path to this operation 'buffer'" <<'AILANG'
+reject "OWN007 resource is not live on every path to this operation 'buffer'" <<'AILA'
 import { bufferLength } from "std/bytes";
 function work(take buffer: Buffer<Byte>) { return 0; }
 const buffer = Buffer.bytes(1);
@@ -219,23 +219,23 @@ match spawn work(give buffer) {
     NotStarted(code, restored) { bufferLength(use restored); }
 }
 bufferLength(use buffer);
-AILANG
+AILA
 
-reject "TASK003 a task can only be consumed by join(give task) or join all(give task, ...) 'task'" <<'AILANG'
+reject "TASK003 a task can only be consumed by join(give task) or join all(give task, ...) 'task'" <<'AILA'
 function idle() { return 1; }
 match spawn idle() {
     Started(task) { const escaped = give task; }
     NotStarted(code) { throw code; }
 }
-AILANG
+AILA
 
-reject "TASK004 a worker argument cannot borrow a resource 'buffer'" <<'AILANG'
+reject "TASK004 a worker argument cannot borrow a resource 'buffer'" <<'AILA'
 function work(use buffer: Buffer<Byte>) { return 0; }
 const buffer = Buffer.bytes(1);
 match spawn work(use buffer) {
     Started(task) { join(give task); }
     NotStarted(code) { throw code; }
 }
-AILANG
+AILA
 
 printf '%s\n' 'Checked spawn, ownership restoration, typed join and task cleanup verified.'

@@ -3,7 +3,7 @@
 Демо назначает напоминания на 09:00 в `Europe/Warsaw` с 28 по 30 марта 2026 года. `ManualClocks` продвигает независимые часы, а одноразовый `DeadlineTimer` выдаёт каждое напоминание по монотонному сроку.
 
 ```sh
-native/ailang run -p calendar-reminders -- stdlib/tests/fixtures/tzif/warsaw-2026b.tzif
+native/aila run -p calendar-reminders -- stdlib/tests/fixtures/tzif/warsaw-2026b.tzif
 sh examples/calendar-reminders/check.sh
 ```
 

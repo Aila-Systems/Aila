@@ -336,7 +336,7 @@ static int read_entry(struct Archive *archive, uint16_t index, uint32_t offset,
     return (int)size;
 }
 
-int64_t ailang_bytes_v1(const uint8_t *input, size_t length, uint8_t *output, size_t capacity)
+int64_t aila_bytes_v1(const uint8_t *input, size_t length, uint8_t *output, size_t capacity)
 {
     if (!load_zlib()) return -ENOSYS;
     if (length == 0) {

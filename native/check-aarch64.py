@@ -10,8 +10,8 @@ from tempfile import TemporaryDirectory
 from linux_files import check_linux_files, check_linux_ownership
 from linux_process import check_linux_process
 
-compiler = os.environ.get("AILANGC", "target/native/ailangc")
-runner = os.environ.get("AILANG_AARCH64_RUNNER")
+compiler = os.environ.get("AILAC", "target/native/ailac")
+runner = os.environ.get("AILA_AARCH64_RUNNER")
 if runner and "/" in runner:
     runner = os.path.abspath(runner)
 target = "aarch64-unknown-linux-gnu"
@@ -23,9 +23,9 @@ def invoke(*argv, stdin=b"", status=0, cwd=None):
     return result
 
 
-with TemporaryDirectory(prefix="ailang-aarch64-") as directory:
+with TemporaryDirectory(prefix="aila-aarch64-") as directory:
     root = Path(directory)
-    source = root / "binary.ail"
+    source = root / "binary.aila"
     source.write_text("""\
 function fib(n) {
     if (n < 2) { return n; }
@@ -107,8 +107,8 @@ throw minimum;
         assert not failed.stdout and failed.stderr == b"uncaught exception: -9223372036854775808\n", failed
 
     # The standalone linker receives the same validated Core records.
-    cli = Path(__file__).resolve().with_name("ailang")
-    core_source = cli.parent.parent / "examples/core/echo.ail"
+    cli = Path(__file__).resolve().with_name("aila")
+    core_source = cli.parent.parent / "examples/core/echo.aila"
     bytecode = root / "echo.alc"
     invoke(cli, "core", "compile", core_source, bytecode)
     invoke(cli, "core", "link", bytecode, image, "--target", target)

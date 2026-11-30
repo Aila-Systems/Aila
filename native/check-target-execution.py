@@ -6,9 +6,9 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-cli = Path(__file__).resolve().with_name("ailang")
+cli = Path(__file__).resolve().with_name("aila")
 target = "aarch64-unknown-linux-gnu"
-runner = os.environ.get("AILANG_AARCH64_RUNNER")
+runner = os.environ.get("AILA_AARCH64_RUNNER")
 
 
 def invoke(*args, stdin=b"", status=0):
@@ -17,22 +17,22 @@ def invoke(*args, stdin=b"", status=0):
     return result
 
 
-with TemporaryDirectory(prefix="ailang runner данные ") as directory:
+with TemporaryDirectory(prefix="aila runner данные ") as directory:
     root = Path(directory)
     member = root / "member"
     (member / "src").mkdir(parents=True)
     (member / "tests").mkdir()
-    manifest = member / "ailang.toml"
-    workspace = root / "ailang.toml"
+    manifest = member / "aila.toml"
+    workspace = root / "aila.toml"
     workspace.write_text('[workspace]\nmembers = ["member"]\n')
     manifest.write_text('[package]\nname = "assembly"\nversion = "0.1.0"\nmode = "raw"\n')
-    (member / "src/main.ail").write_text("""\
+    (member / "src/main.aila").write_text("""\
 const size = argument(1, 100);
 if (size < 0) { fail(); }
 let index = 0;
 while (index < size) { write(memory[100 + index]); index = index + 1; }
 """)
-    (member / "tests/suite.ail").write_text("""\
+    (member / "tests/suite.aila").write_text("""\
 function check(expected: Truth3, actual: Truth3) {
     if (actual !== expected) { fail(); }
 }
@@ -63,8 +63,8 @@ if (-7 % 3 !== -1 || -7 / 3 !== -2) { fail(); }
     assert image.read_bytes()[18:20] == b"\xb7\0"
 
     trace = root / "reading.ailtr"
-    source = root / "reading.ail"
-    writer = root / "write.ail"
+    source = root / "reading.aila"
+    writer = root / "write.aila"
     record = 'record Reading schema "sensor.reading" version 1 { degrees @1: i64 }\n'
     writer.write_text(record + "trace.write(Reading { degrees: 23 });\n")
     source.write_text(record + "const reading = trace.read(Reading); write(42 + reading.degrees);\n")

@@ -3,7 +3,7 @@
 Программа читает CSV с заголовком `invoice,amount` из stdin. Она округляет сумму каждой строки методом half-even до сотых, складывает целые сотые по счёту и печатает суммы в порядке ключей. В отчёте и общем итоге всегда два знака после точки.
 
 ```sh
-printf 'invoice,amount\nA,1.005\nA,2.005\nB,-2.355\n' | native/ailang run -p invoice-reconcile
+printf 'invoice,amount\nA,1.005\nA,2.005\nB,-2.355\n' | native/aila run -p invoice-reconcile
 sh examples/invoice-reconcile/check.sh
 ```
 

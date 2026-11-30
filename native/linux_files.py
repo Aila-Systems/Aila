@@ -98,8 +98,8 @@ if (writeBytes(use second, appended, 0, 1) !== 1 || close(give second) !== 0) { 
     for profile in ("debug", "release"):
         flags = ("--release",) if profile == "release" else ()
         for fixture, expected in (
-            (ownership / "owned-bytes.ail", b"bounded packet ok\n"),
-            (ownership / "ownership.ail", b"ownership flow ok\n"),
+            (ownership / "owned-bytes.aila", b"bounded packet ok\n"),
+            (ownership / "ownership.aila", b"ownership flow ok\n"),
             (source, b""),
         ):
             invoke(compiler, fixture, "-o", image, "--target", target, *flags)

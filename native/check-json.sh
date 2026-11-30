@@ -1,16 +1,16 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-seed=${1:-target/native/ailangc}
+seed=${1:-target/native/ailac}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-cp "$seed" "$work/ailangc"
+cp "$seed" "$work/ailac"
 cp -R stdlib "$work/stdlib"
 
 isolated() {
     bwrap --unshare-all --die-with-parent --clearenv --bind "$work" / --chdir / "$@"
 }
-isolated /ailangc /stdlib/tests/json.ail -o /check
+isolated /ailac /stdlib/tests/json.aila -o /check
 timeout 10 bwrap --unshare-all --die-with-parent --clearenv --bind "$work" / --chdir / /check > "$work/actual"
 printf 'json and text ok\n' > "$work/expected"
 cmp "$work/actual" "$work/expected"

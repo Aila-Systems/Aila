@@ -3,8 +3,8 @@
 Пример использует `std/http/https` и публикует тело ответа через `Directory.atomicWrite`. Путь меняется после успешного ответа 2xx и записи всех байтов. Неудачная загрузка убирает временный файл и сохраняет прежнее содержимое.
 
 ```sh
-native/ailang run --manifest-path examples/https-download/ailang.toml -- --provider
-native/ailang run --manifest-path examples/https-download/ailang.toml -- \
+native/aila run --manifest-path examples/https-download/aila.toml -- --provider
+native/aila run --manifest-path examples/https-download/aila.toml -- \
     download.test 8443 127.0.0.1 /artifact ca.pem 1736899200 3000 5 result.bin
 sh examples/https-download/check.sh
 ```

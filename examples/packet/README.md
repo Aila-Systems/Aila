@@ -4,9 +4,9 @@
 
 ```sh
 sh bootstrap/install-native.sh
-native/ailang run examples/position.ail examples/late-packet.trace
-native/ailang compare examples/position.ail examples/position-regression.ail examples/late-packet.trace
-native/ailang test -p packet-replay
+native/aila run examples/position.aila examples/late-packet.trace
+native/aila compare examples/position.aila examples/position-regression.aila examples/late-packet.trace
+native/aila test -p packet-replay
 ```
 
 Сборщик переводит правила в предикаты по манифесту. В примере с опоздавшим пакетом исходное правило сохраняет P1, кандидат ставит P2. `compare` показывает первую разницу и входной префикс до нарушенного свойства. Команда возвращает `1`, если кандидат нарушил свойство. При правке свойства прежний вариант также проверяется на кандидате.

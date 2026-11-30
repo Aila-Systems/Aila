@@ -9,7 +9,7 @@
 Штатный сборщик компилирует C-адаптер. Нужны заголовки ICU4C, PCRE2 от 10.44 и libffi, а при запуске — библиотеки ICU того же основного выпуска и `libpcre2-8.so.0`. `Unicode.versions()` возвращает версии подключённых данных. Набор проверен с ICU **77.1**, Unicode **16.0**, CLDR **47.0** и PCRE2 **10.47** с таблицами Unicode **16.0.0**.
 
 ```sh
-native/ailang build --manifest-path examples/localization/ailang.toml
+native/aila build --manifest-path examples/localization/aila.toml
 target/debug/localization
 sh examples/localization/check.sh
 ```

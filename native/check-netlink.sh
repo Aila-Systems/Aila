@@ -1,15 +1,15 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-seed=${1:-target/native/ailangc}
+seed=${1:-target/native/ailac}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-cp "$seed" "$work/ailangc"
+cp "$seed" "$work/ailac"
 cp -R stdlib "$work/stdlib"
-cp tests/native/netlink.ail "$work/netlink.ail"
+cp tests/native/netlink.aila "$work/netlink.aila"
 bwrap --unshare-all --die-with-parent --clearenv --bind "$work" / --chdir / \
-    /ailangc /netlink.ail -o /netlink
+    /ailac /netlink.aila -o /netlink
 
 unshare --user --map-root-user --net sh -c '
     set -eu

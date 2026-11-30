@@ -1,16 +1,16 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-cat > "$work/evidence.ail" <<'AILANG'
+cat > "$work/evidence.aila" <<'AILA'
 export function uncertain() -> Truth3 { return Truth3.Maybe; }
-AILANG
+AILA
 
-cat > "$work/logic.ail" <<'AILANG'
-import { uncertain } from "./evidence.ail";
+cat > "$work/logic.aila" <<'AILA'
+import { uncertain } from "./evidence.aila";
 
 function check(expected: Truth3, actual: Truth3) { if (actual !== expected) { fail(); } }
 const yes = Truth3.Yes;
@@ -81,38 +81,38 @@ if (!stillUncertain(1) || stillUncertain(2)) { fail(); }
 strengthen(1);
 check(yes, Facts[1].confidence);
 write("truth3 ok\n");
-AILANG
+AILA
 
-"$compiler" --safe "$work/logic.ail" -o "$work/logic"
+"$compiler" --safe "$work/logic.aila" -o "$work/logic"
 [ "$("$work/logic")" = 'truth3 ok' ]
 
 reject() {
     expected=$1
-    cat > "$work/invalid.ail"
+    cat > "$work/invalid.aila"
     status=0
-    "$compiler" --safe --check "$work/invalid.ail" 2> "$work/error" || status=$?
+    "$compiler" --safe --check "$work/invalid.aila" 2> "$work/error" || status=$?
     [ "$status" = 2 ]
     grep -Fq "$expected" "$work/error"
 }
 
-reject "TYPE001 expected 'Truth3', found 'Answer'" <<'AILANG'
+reject "TYPE001 expected 'Truth3', found 'Answer'" <<'AILA'
 enum Answer { No, Maybe, Yes }
 const judgment = not Answer.Maybe;
-AILANG
-reject "TYPE001 expected 'Truth3', found 'Answer'" <<'AILANG'
+AILA
+reject "TYPE001 expected 'Truth3', found 'Answer'" <<'AILA'
 enum Answer { No, Maybe, Yes }
 const judgment = Truth3.No and participant();
 function participant() -> Answer { return Answer.Yes; }
-AILANG
-reject "TYPE001 expected 'Truth3', found 'Answer'" <<'AILANG'
+AILA
+reject "TYPE001 expected 'Truth3', found 'Answer'" <<'AILA'
 enum Answer { No, Maybe, Yes }
 const judgment = Answer.Yes or Truth3.Maybe;
-AILANG
-reject 'ENUM006 a condition needs a boolean' <<'AILANG'
+AILA
+reject 'ENUM006 a condition needs a boolean' <<'AILA'
 if (Truth3.Maybe) { fail(); }
-AILANG
-reject 'TYPE002 cannot expose' <<'AILANG'
+AILA
+reject 'TYPE002 cannot expose' <<'AILA'
 const number = Truth3.Maybe as i64;
-AILANG
+AILA
 
 printf '%s\n' 'Truth3 tables, short circuiting, explicit conditions and nominal separation verified.'

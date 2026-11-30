@@ -26,7 +26,7 @@ run_reference() {
     number=$1
     package=$2
     dependencies=$3
-    manifest=examples/$package/ailang.toml
+    manifest=examples/$package/aila.toml
     script=examples/$package/check.sh
     log=$evidence/$number-$package.log
     profiles=$evidence/$number-$package.profiles.tsv
@@ -37,7 +37,7 @@ run_reference() {
         status=77
         result=BLOCKED
     else
-        AILANG_REFERENCE_PROFILES="$profiles" sh "$script" > "$log" 2>&1 || status=$?
+        AILA_REFERENCE_PROFILES="$profiles" sh "$script" > "$log" 2>&1 || status=$?
         if [ "$status" -eq 77 ]; then result=BLOCKED
         elif [ "$status" -ne 0 ]; then result=FAIL
         else result=PASS; fi
@@ -68,7 +68,7 @@ run_reference 05 https-download 'std/bytes, named HTTPS FFI provider, libffi, li
 run_reference 06 sqlite-http 'std/socket, named SQLite FFI provider, libffi, sqlite3, Python 3, loopback'
 run_reference 07 job-queue 'Linux clone, shared memory and futex'
 run_reference 08 child-capture 'std/command, Linux process and pipe syscalls, Python 3, procfs'
-run_reference 09 invoice-reconcile 'AILang SDK'
+run_reference 09 invoice-reconcile 'Aila SDK'
 run_reference 10 observable-map 'AILTR v1, Python 3'
 printf '%s/10 PASS\n' "$passed" | tee "$evidence/summary.txt"
 [ "$passed" -ge 9 ]

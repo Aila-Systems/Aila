@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "native" / "ailang"
+CLI = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "native" / "aila"
 PACKET = ROOT / "examples" / "packet"
 
 
@@ -23,10 +23,10 @@ def compare(left, right, replay, status):
     return report
 
 
-with TemporaryDirectory(prefix="ailang compare трасса ") as work:
+with TemporaryDirectory(prefix="aila compare трасса ") as work:
     work = Path(work)
-    baseline = PACKET / "position.ail"
-    candidate = PACKET / "position-regression.ail"
+    baseline = PACKET / "position.aila"
+    candidate = PACKET / "position-regression.aila"
     trace = PACKET / "late-packet.trace"
 
     gps = compare(baseline, candidate, trace, 1)
@@ -61,11 +61,11 @@ with TemporaryDirectory(prefix="ailang compare трасса ") as work:
     human = run("compare", baseline, candidate, trace, status=1)
     assert b"First behavioral difference at event 2:" in human.stdout
 
-    main = ROOT / "examples" / "state-transport" / "src" / "main.ail"
-    transport = main.with_name("transport.ail")
-    altered = work / "main.ail"
+    main = ROOT / "examples" / "state-transport" / "src" / "main.aila"
+    transport = main.with_name("transport.aila")
+    altered = work / "main.aila"
     altered.write_bytes(main.read_bytes())
-    altered.with_name("transport.ail").write_text(transport.read_text().replace(
+    altered.with_name("transport.aila").write_text(transport.read_text().replace(
         "fix.measured_at > position.measured_at", "fix.measured_at >= position.measured_at"
     ))
     emitter = work / "emit"

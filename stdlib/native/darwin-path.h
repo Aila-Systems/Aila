@@ -1,5 +1,5 @@
-#ifndef AILANG_DARWIN_PATH_H
-#define AILANG_DARWIN_PATH_H
+#ifndef AILA_DARWIN_PATH_H
+#define AILA_DARWIN_PATH_H
 
 #include <errno.h>
 #include <mach-o/dyld.h>
@@ -8,7 +8,7 @@
 #include <string.h>
 
 // dyld's path may name a symlink. Load companions from the real executable.
-static inline int ailang_darwin_executable(char *output, size_t capacity)
+static inline int aila_darwin_executable(char *output, size_t capacity)
 {
     char path[4096];
     uint32_t length = sizeof(path);

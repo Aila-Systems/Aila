@@ -132,7 +132,7 @@ static int on_message(WebKitUserContentManager *manager, JSCValue *value,
     (void)manager;
     (void)data;
     if (session.closed || session.failed || session.reply || !api.jsc_value_is_string(value)) {
-        api.webkit_script_message_reply_return_error_message(reply, "AILang bridge is busy or the message is invalid");
+        api.webkit_script_message_reply_return_error_message(reply, "Aila bridge is busy or the message is invalid");
         return 1;
     }
     GBytes *bytes = api.jsc_value_to_string_as_bytes(value);
@@ -215,7 +215,7 @@ static int on_permission(WebKitWebView *view, WebKitPermissionRequest *request, 
 static void close_window(void)
 {
     if (session.reply) {
-        api.webkit_script_message_reply_return_error_message(session.reply, "AILang window closed");
+        api.webkit_script_message_reply_return_error_message(session.reply, "Aila window closed");
         release_message();
     }
     api.g_signal_handlers_disconnect_matched(session.window, MATCH_SIGNAL_DATA, 0, 0, NULL, NULL, &session);
@@ -362,7 +362,7 @@ static int64_t dispatch(const uint8_t *input, size_t count, uint8_t *output, siz
     return -EINVAL;
 }
 
-int64_t ailang_bytes_v1(const uint8_t *input, size_t count, uint8_t *output, size_t capacity)
+int64_t aila_bytes_v1(const uint8_t *input, size_t count, uint8_t *output, size_t capacity)
 {
     const int locked = pthread_mutex_trylock(&ui_lock);
     if (locked != 0)

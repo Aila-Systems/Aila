@@ -12,8 +12,8 @@ selected=
 files=()
 
 usage() {
-    printf '%s\n' 'usage: ailang fmt [--check] [--target TARGET] [--dialect script|packet|probe|core] [source.ail ...|-]' \
-        '       ailang fmt [--check] [--target TARGET] [--workspace|-p package] [--manifest-path ailang.toml]' >&2
+    printf '%s\n' 'usage: aila fmt [--check] [--target TARGET] [--dialect script|packet|probe|core] [source.aila ...|-]' \
+        '       aila fmt [--check] [--target TARGET] [--workspace|-p package] [--manifest-path aila.toml]' >&2
     exit 2
 }
 
@@ -105,7 +105,7 @@ format_file() {
         return
     fi
 
-    if ! replacement=$(mktemp --tmpdir="$(dirname -- "$source")" .ailang-fmt.XXXXXX); then
+    if ! replacement=$(mktemp --tmpdir="$(dirname -- "$source")" .aila-fmt.XXXXXX); then
         status=2
         return
     fi
@@ -150,18 +150,18 @@ ignored_file() {
 
 scan_directory() {
     local root=$1 file
-    read_patterns "$root/.ailangfmtignore"
+    read_patterns "$root/.ailafmtignore"
     package_patterns=("${patterns[@]}")
-    find "$root" -mindepth 1 \( -type d \( -name .git -o -name target -o -name '.ailang-*' \
-        -o -exec test '{}' = "$workspace_target" \; -o -exec test -f '{}/ailang.toml' \; \) -prune \) \
-        -o -type f -name '*.ail' -print0 | LC_ALL=C sort -z > "$work/files"
+    find "$root" -mindepth 1 \( -type d \( -name .git -o -name target -o -name '.aila-*' \
+        -o -exec test '{}' = "$workspace_target" \; -o -exec test -f '{}/aila.toml' \; \) -prune \) \
+        -o -type f -name '*.aila' -print0 | LC_ALL=C sort -z > "$work/files"
     while IFS= read -r -d '' file; do
         if ! ignored_file "$file" "$root"; then format_file "$file"; fi
     done < "$work/files"
 }
 
 read_extra_paths() {
-    local configured=$workspace_root/.ailangfmtpaths entry path
+    local configured=$workspace_root/.ailafmtpaths entry path
     if [[ ! -f $configured ]]; then return; fi
     while IFS= read -r entry || [[ -n $entry ]]; do
         entry=${entry%$'\r'}
@@ -186,7 +186,7 @@ format_workspace() {
         IFS= read -r -d '' workspace_root
     } < "$work/location"
     "$compiler" --workspace-files --manifest-path "$workspace_manifest" > "$work/members" || exit 2
-    read_patterns "$workspace_root/.ailangfmtignore"
+    read_patterns "$workspace_root/.ailafmtignore"
     workspace_patterns=("${patterns[@]}")
     {
         IFS= read -r -d '' workspace_target

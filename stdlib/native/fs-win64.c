@@ -235,7 +235,7 @@ static int64_t lock_directory(int64_t fd)
     if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
         return -20;
     wchar_t name[80];
-    if (swprintf(name, sizeof(name) / sizeof(*name), L"Global\\AILang-package-%08lx-%08lx%08lx",
+    if (swprintf(name, sizeof(name) / sizeof(*name), L"Global\\Aila-package-%08lx-%08lx%08lx",
                  (unsigned long)info.dwVolumeSerialNumber, (unsigned long)info.nFileIndexHigh,
                  (unsigned long)info.nFileIndexLow) < 0)
         return -5;
@@ -260,7 +260,7 @@ static int unlock_directory(int64_t token)
     return released < 0 ? released : closed;
 }
 
-int64_t ailang_windows_fs(int64_t operation, const int64_t *args, int64_t *core)
+int64_t aila_windows_fs(int64_t operation, const int64_t *args, int64_t *core)
 {
     switch (operation) {
     case 40:

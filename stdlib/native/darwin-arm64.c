@@ -23,13 +23,13 @@
 #if defined(__APPLE__)
 #include "darwin-path.h"
 #endif
-#if defined(AILANG_DARWIN_FFI)
+#if defined(AILA_DARWIN_FFI)
 #include <dlfcn.h>
 #endif
 
 // The first two arguments describe the Linux-shaped argument table and the
 // workspace used by the shared AArch64 runtime. The entry never returns.
-_Noreturn void ailang_darwin_start(const uintptr_t *arguments, void *workspace);
+_Noreturn void aila_darwin_start(const uintptr_t *arguments, void *workspace);
 
 static int linux_error(void)
 {
@@ -214,7 +214,7 @@ static int64_t executable_path(char *output, size_t capacity)
     if (capacity == 0)
         return -22;
 #if defined(__APPLE__)
-    const int size = ailang_darwin_executable(output, capacity);
+    const int size = aila_darwin_executable(output, capacity);
     return size < 0 ? linux_error() : size + 1;
 #else
     if (capacity < 2)
@@ -229,13 +229,13 @@ static int64_t executable_path(char *output, size_t capacity)
 #endif
 }
 
-#if defined(AILANG_DARWIN_FFI)
+#if defined(AILA_DARWIN_FFI)
 static int64_t ffi_call(int64_t operation, int64_t first, int64_t second, int64_t *core)
 {
     typedef int64_t (*dispatch)(int64_t, int64_t, int64_t, int64_t *);
     static dispatch bridge;
     if (bridge == NULL) {
-        static const char library[] = "libailang-ffi.dylib";
+        static const char library[] = "libaila-ffi.dylib";
         char path[4096];
         if (executable_path(path, sizeof(path)) < 0)
             return -2;
@@ -246,7 +246,7 @@ static int64_t ffi_call(int64_t operation, int64_t first, int64_t second, int64_
         void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (handle == NULL)
             return -2;
-        bridge = (dispatch)dlsym(handle, "ailang_ffi_dispatch");
+        bridge = (dispatch)dlsym(handle, "aila_ffi_dispatch");
         if (bridge == NULL) {
             dlclose(handle);
             return -2;
@@ -256,9 +256,9 @@ static int64_t ffi_call(int64_t operation, int64_t first, int64_t second, int64_
 }
 #endif
 
-// Entry for the AILang machine-code bridge. Only operations used by the
+// Entry for the Aila machine-code bridge. Only operations used by the
 // shared runtime are translated, with errors in its Linux-compatible form.
-int64_t ailang_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
+int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
                              int64_t e, int64_t f, int64_t number)
 {
     switch (number) {
@@ -353,7 +353,7 @@ int64_t ailang_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
                                directory_fd(c), (const char *)(intptr_t)d));
     case 1001: // Portable executable location on the Darwin backend.
         return executable_path((char *)(intptr_t)a, (size_t)b);
-#if defined(AILANG_DARWIN_FFI)
+#if defined(AILA_DARWIN_FFI)
     case 1002:
         return ffi_call(a, b, c, (int64_t *)(intptr_t)d);
 #endif
@@ -367,7 +367,7 @@ int main(int argc, char **argv, char **envp)
     const size_t workspace_size = 65536 + (size_t)1048576 * 8 + 8 * 4096 + 0x2800000;
     const int64_t workspace = map_buffer(workspace_size);
     if (workspace < 0) {
-        fputs("cannot allocate the AILang workspace\n", stderr);
+        fputs("cannot allocate the Aila workspace\n", stderr);
         return 2;
     }
 
@@ -376,7 +376,7 @@ int main(int argc, char **argv, char **envp)
         environment++;
     uintptr_t *arguments = calloc((size_t)argc + environment + 3, sizeof(*arguments));
     if (arguments == NULL) {
-        fputs("cannot allocate the AILang argument table\n", stderr);
+        fputs("cannot allocate the Aila argument table\n", stderr);
         return 2;
     }
     arguments[0] = (uintptr_t)argc;
@@ -384,5 +384,5 @@ int main(int argc, char **argv, char **envp)
         arguments[index + 1] = (uintptr_t)argv[index];
     for (size_t index = 0; index < environment; index++)
         arguments[(size_t)argc + 2 + index] = (uintptr_t)envp[index];
-    ailang_darwin_start(arguments, (void *)(intptr_t)workspace);
+    aila_darwin_start(arguments, (void *)(intptr_t)workspace);
 }

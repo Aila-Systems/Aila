@@ -1,0 +1,152 @@
+import { CodecDiagnostic, DataRecord, DataSchema, FieldType, PrefixedTextBinary, PrefixedTextDecoder,
+    PreservedFrame, copySpan, decodePrefixedPreserving, writeEncoded } from "../src/lib.aila";
+import { ByteStorage } from "std/byte-storage";
+import { bufferByteAt, bufferLength } from "std/bytes";
+import { MemoryWriter, Writer } from "std/stream";
+import { String, decodeUtf8 } from "std/string";
+import { assertBytesEqual, assertEqual } from "std/test";
+
+function makeSchema() -> DataSchema {
+    const schema = new DataSchema(Bytes("example.reading"), 1, 2, 32);
+    const sensor = new FieldType(Bytes("text"), 16);
+    const raw = new FieldType(Bytes("signed"), 64);
+    (use schema).add(1, Bytes("sensor"), view sensor, true, false, Bytes(""));
+    (use schema).add(2, Bytes("raw"), view raw, true, false, Bytes("count"));
+    return give schema;
+}
+
+const schema: DataSchema = makeSchema();
+const codec = new PrefixedTextBinary(view schema, 0, 1, 1, 2, true, 19);
+const diagnostic = new CodecDiagnostic(Bytes("example-binary"), 1, Bytes("fixture"));
+const record = new DataRecord(view schema, 16);
+const t7: String = decodeUtf8(Bytes("T7"));
+(use record).setText(view schema, 0, view t7);
+(use record).setInteger(view schema, 1, 20);
+const first = codec.encode(view schema, view record, use diagnostic);
+assertEqual(5, bufferLength(use first), Bytes("original frame length"));
+assertEqual(2, bufferByteAt(use first, 0), Bytes("prefix computed without original bytes"));
+assertEqual(20, bufferByteAt(use first, 3), Bytes("low raw byte"));
+assertEqual(0, bufferByteAt(use first, 4), Bytes("high raw byte"));
+const t17: String = decodeUtf8(Bytes("T17"));
+(use record).setText(view schema, 0, view t17);
+const second = codec.encode(view schema, view record, use diagnostic);
+assertEqual(6, bufferLength(use second), Bytes("edited frame length"));
+assertEqual(3, bufferByteAt(use second, 0), Bytes("prefix recomputed"));
+assertEqual(49, bufferByteAt(use second, 2), Bytes("T17 text"));
+assertEqual(20, bufferByteAt(use second, 4), Bytes("raw preserved"));
+
+const combined = new ByteStorage(11);
+let index = 0;
+while (index < bufferLength(use first)) {
+    (use combined).append(bufferByteAt(use first, index));
+    index = index + 1;
+}
+index = 0;
+while (index < bufferLength(use second)) {
+    (use combined).append(bufferByteAt(use second, index));
+    index = index + 1;
+}
+
+function verifyRecord(view row: DataRecord, view schema: DataSchema, number: i64) {
+    const text: String = row.text(view schema, 0);
+    assertEqual(20, row.integer(view schema, 1), Bytes("value survives frame slicing"));
+    assertEqual(number, row.rowId(), Bytes("successive frame ID"));
+    if (number === 1) {
+        assertBytesEqual(Bytes("T7"), text.toBytes(), Bytes("first text"));
+        assertEqual(0, row.byteStart(), Bytes("first frame starts at zero"));
+        assertEqual(5, row.byteEnd(), Bytes("first frame boundary"));
+    } else {
+        assertBytesEqual(Bytes("T17"), text.toBytes(), Bytes("second text"));
+        assertEqual(5, row.byteStart(), Bytes("second frame starts after first"));
+        assertEqual(11, row.byteEnd(), Bytes("second frame boundary"));
+    }
+}
+
+function verifySplit(view schema: DataSchema, view bytes: ByteStorage, split: i64, use diagnostic: CodecDiagnostic) {
+    const profile = new PrefixedTextBinary(view schema, 0, 1, 1, 2, true, 19);
+    const input = new PrefixedTextDecoder(give profile);
+    const row = new DataRecord(view schema, 16);
+    let consumed = 0;
+    let records = 0;
+    while (consumed < bytes.length()) {
+        let until = bytes.length();
+        if (consumed < split) { until = split; }
+        consumed = consumed + (use input).feed(view schema, view bytes, consumed,
+            until - consumed, use row, use diagnostic);
+        if (input.status() === Bytes("Record")) {
+            records = records + 1;
+            verifyRecord(view row, view schema, records);
+        } else {
+            assertBytesEqual(Bytes("NeedMore"), input.status(), Bytes("incomplete prefix is valid"));
+        }
+    }
+    assertEqual(2, records, Bytes("both records published"));
+    assertEqual(true, (use input).finish(use diagnostic), Bytes("clean EOF"));
+}
+
+let split = 0;
+while (split <= combined.length()) {
+    verifySplit(view schema, view combined, split, use diagnostic);
+    split = split + 1;
+}
+
+const prefixProfile = new PrefixedTextBinary(view schema, 0, 1, 1, 2, true, 19);
+const partial = new PrefixedTextDecoder(give prefixProfile);
+index = 0;
+while (index < 4) {
+    assertEqual(1, (use partial).feed(view schema, view combined, index, 1, use record,
+        use diagnostic), Bytes("bytewise supply"));
+    index = index + 1;
+}
+assertEqual(false, (use partial).finish(use diagnostic), Bytes("truncated frame rejected at finish"));
+assertBytesEqual(Bytes("Truncated"), diagnostic.category(), Bytes("explicit truncation category"));
+assertEqual(4, diagnostic.endByte(), Bytes("absolute truncation position"));
+const prior: String = record.text(view schema, 0);
+assertBytesEqual(Bytes("T17"), prior.toBytes(), Bytes("partial frame never changes published data"));
+
+const restricted = new PrefixedTextBinary(view schema, 0, 1, 1, 2, true, 4);
+const limited = new PrefixedTextDecoder(give restricted);
+assertEqual(1, (use limited).feed(view schema, view combined, 0, combined.length(), use record,
+    use diagnostic), Bytes("bad declared length rejected at first determinable byte"));
+assertBytesEqual(Bytes("LimitExceeded"), diagnostic.category(), Bytes("frame limit distinguished"));
+assertEqual(1, diagnostic.accepted(), Bytes("input after bad prefix remains unread"));
+
+(use record).setInteger(view schema, 1, 70000);
+let rejected = 0;
+try { const unexpected = codec.encode(view schema, view record, use diagnostic); }
+catch (code) { rejected = code; }
+assertEqual(-34, rejected, Bytes("u16 cannot represent 70000"));
+assertEqual(1, diagnostic.field(), Bytes("unrepresentable field index"));
+assertBytesEqual(Bytes("Unrepresentable"), diagnostic.category(), Bytes("write failure class"));
+assertBytesEqual(Bytes("0..65535"), diagnostic.expected(), Bytes("valid wire range"));
+assertBytesEqual(Bytes("70000"), diagnostic.actual(), Bytes("unrepresentable column value"));
+
+const slow: Writer = new MemoryWriter(6, 1);
+assertEqual(6, writeEncoded(use slow, use second, 1, use diagnostic), Bytes("short writer loops to completion"));
+const broken: Writer = new MemoryWriter(3, 2);
+rejected = 0;
+try { writeEncoded(use broken, use second, 1, use diagnostic); }
+catch (code) { rejected = code; }
+assertEqual(-28, rejected, Bytes("sink error surfaced"));
+assertEqual(3, diagnostic.accepted(), Bytes("partial output position preserved"));
+assertBytesEqual(Bytes("SinkError"), diagnostic.category(), Bytes("sink failure distinguished"));
+
+function verifyExactFrame(view schema: DataSchema, view frames: ByteStorage, use diagnostic: CodecDiagnostic) {
+    const profile = new PrefixedTextBinary(view schema, 0, 1, 1, 2, true, 19);
+    const input = new ByteStorage(5);
+    copySpan(view frames, 0, 5, use input);
+    const frame: PreservedFrame = decodePrefixedPreserving(give profile, view schema, give input, 16, use diagnostic);
+    const replay = new DataRecord(view schema, 16);
+    frame.read(use replay);
+    const output: Writer = new MemoryWriter(5, 1);
+    assertEqual(5, frame.encodePreserving(view replay, use output, use diagnostic), Bytes("one whole frame replays"));
+
+    const badProfile = new PrefixedTextBinary(view schema, 0, 1, 1, 2, true, 19);
+    const bad = new ByteStorage(6);
+    copySpan(view frames, 0, 6, use bad);
+    let failure = 0;
+    try { const extra: PreservedFrame = decodePrefixedPreserving(give badProfile, view schema, give bad, 16, use diagnostic); }
+    catch (code) { failure = code; }
+    assertEqual(-22, failure, Bytes("exact capture rejects bytes beyond the declared frame"));
+}
+verifyExactFrame(view schema, view combined, use diagnostic);

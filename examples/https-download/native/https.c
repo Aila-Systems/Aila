@@ -425,7 +425,7 @@ static void load_provider(void)
     if (curl != NULL) dlclose(curl);
 }
 
-int64_t ailang_bytes_v1(const uint8_t *bytes, size_t length, uint8_t *output, size_t capacity)
+int64_t aila_bytes_v1(const uint8_t *bytes, size_t length, uint8_t *output, size_t capacity)
 {
     struct Request request;
     if (length > 0 && (capacity < 4 + HEADER_LIMIT || capacity > 4 + HEADER_LIMIT + BODY_LIMIT

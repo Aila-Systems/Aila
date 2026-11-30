@@ -1,4 +1,4 @@
-# Вызовы C и C++ из AILang
+# Вызовы C и C++ из Aila
 
 ## Адаптеры байтов в safe
 
@@ -18,13 +18,13 @@ bridge = "toolchain"
 transform = "native/libtransform.so"
 ```
 
-`ailang build` помещает каждую объявленную библиотеку рядом с ELF. Сборщик учитывает её содержимое в отпечатке сборки. `ailangc --adapters --package` печатает используемый адаптер SDK и привязки `имя → библиотека`. Сборки `safe` принимают мост `toolchain` и библиотеки из `[ffi.adapters]`. Вызовы выполняются в главном потоке динамического ELF. Интерфейс `std/ffi` с дескрипторами и указателями доступен в `raw`.
+`aila build` помещает каждую объявленную библиотеку рядом с ELF. Сборщик учитывает её содержимое в отпечатке сборки. `ailac --adapters --package` печатает используемый адаптер SDK и привязки `имя → библиотека`. Сборки `safe` принимают мост `toolchain` и библиотеки из `[ffi.adapters]`. Вызовы выполняются в главном потоке динамического ELF. Интерфейс `std/ffi` с дескрипторами и указателями доступен в `raw`.
 
 Адаптер можно объявить исходником в том же разделе манифеста.
 
 ```toml
 [ffi.adapters]
-gtk = { source = "native/window.c", library = "libailang-gtk.so" }
+gtk = { source = "native/window.c", library = "libaila-gtk.so" }
 ```
 
 `source` указывает на обычный файл `.c` или `.cpp` внутри пакета. `library` задаёт имя библиотеки в комплекте сборки. Сборщик компилирует исходник в отдельном временном каталоге через `CC` или `CXX` и проверяет отпечаток полученной библиотеки вместе с остальными входами. Изменение заголовка, отразившееся в библиотеке, вызывает публикацию нового результата. Ошибка нативной сборки сохраняет прежний комплект. [Пример GTK](../examples/gtk/README.md) · [Проверки адаптеров](../native/check-safe-ffi.sh)
@@ -35,13 +35,13 @@ gtk = { source = "native/window.c", library = "libailang-gtk.so" }
 #include <stddef.h>
 #include <stdint.h>
 
-int64_t ailang_bytes_v1(const uint8_t *input, size_t input_size,
+int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
                         uint8_t *output, size_t output_capacity);
 ```
 
-Функция возвращает количество записанных байтов либо отрицательный код ошибки. Оба указателя действуют в течение синхронного вызова. Договор требует, чтобы библиотека соблюдала границы и не сохраняла указатели. Объявленная библиотека входит в доверенную часть процесса. Мост копирует вход и временный выход, проверяет длину результата и только после успеха переносит выходные байты в AILang.
+Функция возвращает количество записанных байтов либо отрицательный код ошибки. Оба указателя действуют в течение синхронного вызова. Договор требует, чтобы библиотека соблюдала границы и не сохраняла указатели. Объявленная библиотека входит в доверенную часть процесса. Мост копирует вход и временный выход, проверяет длину результата и только после успеха переносит выходные байты в Aila. Ранее собранные адаптеры с экспортом `ailang_bytes_v1` также поддерживаются.
 
-<!-- ailang-test: ffi-safe -->
+<!-- aila-test: ffi-safe -->
 ```js
 import { callBytes } from "std/ffi-bytes";
 import { freeze } from "std/bytes";
@@ -56,7 +56,7 @@ const result = freeze(give output);
 
 ## Вызовы из raw
 
-Программа импортирует функции из `std/ffi`. Раздел `[ffi]` в `ailang.toml` включает динамический ELF для приложения и его тестов. Обычные пакеты продолжают выпускать статический ELF.
+Программа импортирует функции из `std/ffi`. Раздел `[ffi]` в `aila.toml` включает динамический ELF для приложения и его тестов. Обычные пакеты продолжают выпускать статический ELF.
 
 ```toml
 [ffi]
@@ -64,23 +64,23 @@ bridge = "toolchain"
 libraries = ["native/libbridge.so"]
 ```
 
-`bridge = "toolchain"` собирает `libailang-ffi.so` из поставляемого исходника. Для нативной сборки на Linux нужны glibc, C-компилятор, `pkg-config` и заголовки libffi. Вместо `toolchain` можно указать путь внутри пакета к готовой прослойке с экспортом `ailang_ffi_dispatch`. Необязательный массив `libraries` перечисляет готовые C- или C++-библиотеки внутри пакета. Сборщик помещает их рядом с ELF, а `ffiOpen` принимает путь вида `$ORIGIN/libbridge.so`. Системные библиотеки можно открыть по имени, как `libgtk-3.so.0`.
+`bridge = "toolchain"` собирает `libaila-ffi.so` из поставляемого исходника. Для нативной сборки на Linux нужны glibc, C-компилятор, `pkg-config` и заголовки libffi. Вместо `toolchain` можно указать путь внутри пакета к готовой прослойке с экспортом `aila_ffi_dispatch`. Необязательный массив `libraries` перечисляет готовые C- или C++-библиотеки внутри пакета. Сборщик помещает их рядом с ELF, а `ffiOpen` принимает путь вида `$ORIGIN/libbridge.so`. Системные библиотеки можно открыть по имени, как `libgtk-3.so.0`.
 
-Для кросс-сборки Linux на AArch64 или RISC-V укажите целевой sysroot с glibc и метаданными `libffi.pc` в `AILANG_AARCH64_SYSROOT` или `AILANG_RISCV64_SYSROOT`. По умолчанию используются GNU-компиляторы с префиксом `aarch64-linux-gnu-` или `riscv64-linux-gnu-`. Их можно задать через `AARCH64_CC`, `AARCH64_CXX`, `RISCV64_CC` и `RISCV64_CXX`. Сборщик проверяет архитектуру каждой библиотеки и ABI LP64D для RISC-V перед публикацией. Для `ailang run` и `ailang test` можно передать через `--runner` программу, которая запускает QEMU с этим sysroot. [Проверка Linux FFI](../native/check-linux-ffi-target.sh)
+Для кросс-сборки Linux на AArch64 или RISC-V укажите целевой sysroot с glibc и метаданными `libffi.pc` в `AILA_AARCH64_SYSROOT` или `AILA_RISCV64_SYSROOT`. По умолчанию используются GNU-компиляторы с префиксом `aarch64-linux-gnu-` или `riscv64-linux-gnu-`. Их можно задать через `AARCH64_CC`, `AARCH64_CXX`, `RISCV64_CC` и `RISCV64_CXX`. Сборщик проверяет архитектуру каждой библиотеки и ABI LP64D для RISC-V перед публикацией. Для `aila run` и `aila test` можно передать через `--runner` программу, которая запускает QEMU с этим sysroot. [Проверка Linux FFI](../native/check-linux-ffi-target.sh)
 
-Для `--target x86_64-pc-windows-msvc` сборщик на Linux принимает готовую прослойку AMD64 PE32+ DLL или компилирует её с MinGW-w64 при `bridge = "toolchain"`. `AILANG_MINGW_SYSROOT` задаёт корень с `include/ffi.h` и `lib/libffi.a`. `MINGW_CC` и `MINGW_CXX` задают целевые компиляторы. Имена выходов `[ffi.adapters]` и библиотек пакета должны оканчиваться на `.dll`. В опубликованном комплекте рядом с `.exe` лежат прослойка и адаптеры, доступные по `$ORIGIN/`. [Проверка Windows FFI](../native/check-windows-ffi.sh)
+Для `--target x86_64-pc-windows-msvc` сборщик на Linux принимает готовую прослойку AMD64 PE32+ DLL или компилирует её с MinGW-w64 при `bridge = "toolchain"`. `AILA_MINGW_SYSROOT` задаёт корень с `include/ffi.h` и `lib/libffi.a`. `MINGW_CC` и `MINGW_CXX` задают целевые компиляторы. Имена выходов `[ffi.adapters]` и библиотек пакета должны оканчиваться на `.dll`. В опубликованном комплекте рядом с `.exe` лежат прослойка и адаптеры, доступные по `$ORIGIN/`. [Проверка Windows FFI](../native/check-windows-ffi.sh)
 
-Windows SDK берёт прослойку из каталога `ailangc.exe`. Для компиляции адаптеров из исходников добавьте каталог `bin` Windows-версии LLVM-MinGW в `PATH`. Сборщик напрямую запускает `x86_64-w64-mingw32-clang.exe` и `x86_64-w64-mingw32-clang++.exe`. Опубликованный `target\debug\<имя>.exe` запускает приложение из соседнего каталога с прослойкой и адаптерами. Публикация заменяет этот файл одной операцией и работает без прав на создание симлинков. При переносе готового приложения берите каталог с `program.exe` и DLL вместе. В чистом Wine-префиксе проверены сборка, запуск, тест и сохранение предыдущей версии после ошибки компиляции. [Проверка Windows SDK](../native/check-windows-sdk.sh) · [Поставки LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases)
+Windows SDK берёт прослойку из каталога `ailac.exe`. Для компиляции адаптеров из исходников добавьте каталог `bin` Windows-версии LLVM-MinGW в `PATH`. Сборщик напрямую запускает `x86_64-w64-mingw32-clang.exe` и `x86_64-w64-mingw32-clang++.exe`. Опубликованный `target\debug\<имя>.exe` запускает приложение из соседнего каталога с прослойкой и адаптерами. Публикация заменяет этот файл одной операцией и работает без прав на создание симлинков. При переносе готового приложения берите каталог с `program.exe` и DLL вместе. В чистом Wine-префиксе проверены сборка, запуск, тест и сохранение предыдущей версии после ошибки компиляции. [Проверка Windows SDK](../native/check-windows-sdk.sh) · [Поставки LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases)
 
-Для macOS arm64 указывайте имена библиотек с расширением `.dylib`. При `bridge = "toolchain"` переменная `AILANG_DARWIN_LIBFFI` задаёт установку целевой libffi с `include/ffi.h` и `lib/libffi.a`. Сборка использует Apple Clang и macOS SDK либо Zig через `DARWIN_ZIG`. Путь `$ORIGIN/` разрешается относительно фактического файла приложения. Перед вызовом типизированного адаптера прослойка проверяет, что экспорт определён в указанной библиотеке. [Проверка Darwin FFI](../native/check-macos-object.py) · [Apple dlopen](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/dlopen.3.html)
+Для macOS arm64 указывайте имена библиотек с расширением `.dylib`. При `bridge = "toolchain"` переменная `AILA_DARWIN_LIBFFI` задаёт установку целевой libffi с `include/ffi.h` и `lib/libffi.a`. Сборка использует Apple Clang и macOS SDK либо Zig через `DARWIN_ZIG`. Путь `$ORIGIN/` разрешается относительно фактического файла приложения. Перед вызовом типизированного адаптера прослойка проверяет, что экспорт определён в указанной библиотеке. [Проверка Darwin FFI](../native/check-macos-object.py) · [Apple dlopen](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/dlopen.3.html)
 
-`ailang check` проверяет исходники и манифест. `ailang build`, `ailang run` и `ailang test` подготавливают прослойку для запуска. `target/debug/<имя>` указывает на опубликованный каталог с ELF и библиотеками. При переносе результата используйте весь каталог, адрес которого можно получить через `realpath`. Прежняя однофайловая команда `native/ailang ffi compile source.ail program` по-прежнему выпускает ELF и библиотеку рядом с ним.
+`aila check` проверяет исходники и манифест. `aila build`, `aila run` и `aila test` подготавливают прослойку для запуска. `target/debug/<имя>` указывает на опубликованный каталог с ELF и библиотеками. При переносе результата используйте весь каталог, адрес которого можно получить через `realpath`. Прежняя однофайловая команда `native/aila ffi compile source.aila program` по-прежнему выпускает ELF и библиотеку рядом с ним.
 
 Сборка из исходников запускает C/C++-инструменты перед проверкой кэша. На Linux с `strace` и GNU Coreutils сборщик учитывает содержимое запущенных инструментов и открытых ими файлов, в том числе заголовков и библиотек целевого sysroot. Когда трасса недоступна, `BUILD009` сообщает, что повторное использование проверяется по байтам заново скомпилированных библиотек. [Проверка ключа FFI](../native/check-ffi.sh)
 
 Программа называет библиотеку и функцию, а также задаёт сигнатуру. Прослойка загружает динамическую библиотеку, разрешает символ и вызывает функцию по ABI платформы. [Документация libffi](https://github.com/libffi/libffi/blob/master/doc/libffi.texi)
 
-<!-- ailang-test: ffi-raw -->
+<!-- aila-test: ffi-raw -->
 ```js
 import { ffiArgument, ffiCString, ffiCall, ffiClose, ffiOpen, ffiPrepare,
     ffiResult, ffiSymbol, ffiU64 } from "std/ffi";
@@ -93,20 +93,20 @@ copyBytes(32, "strlen\0");
 const strlen = ffiSymbol(libc, 32);
 if (strlen < 0) { fail(); }
 
-copyBytes(64, "AILang\0");
+copyBytes(64, "Aila\0");
 const frame = 128;
 if (ffiPrepare(frame, strlen, ffiU64(), 1) < 0) { fail(); }
 if (ffiArgument(frame, 0, ffiCString(), 64) < 0) { fail(); }
-if (ffiCall(frame) < 0 || ffiResult(frame) !== 6) { fail(); }
+if (ffiCall(frame) < 0 || ffiResult(frame) !== 4) { fail(); }
 if (ffiClose(libc) < 0) { fail(); }
 ```
 
 ## Сигнатуры и память
 
-| Тип | Значение в AILang |
+| Тип | Значение в Aila |
 | --- | --- |
 | `ffiI8()`, `ffiI16()`, `ffiI32()`, `ffiI64()` | Знаковое число |
-| `ffiU8()`, `ffiU16()`, `ffiU32()`, `ffiU64()` | Беззнаковое число. Для 64 бит используется битовое представление в ячейке AILang |
+| `ffiU8()`, `ffiU16()`, `ffiU32()`, `ffiU64()` | Беззнаковое число. Для 64 бит используется битовое представление в ячейке Aila |
 | `ffiF32()`, `ffiF64()` | Биты IEEE 754. `ffiF32FromInt` и `ffiF64FromInt` преобразуют целое в нужное представление |
 | `ffiPointer()` | Нативный адрес или `0` для `NULL` |
 | `ffiCString()` | Аргумент со строкой из последовательных ячеек `memory` и завершающим нулём. Прослойка копирует до 4096 байтов на время вызова |
@@ -114,7 +114,7 @@ if (ffiClose(libc) < 0) { fail(); }
 
 Сигнатура принимает до 16 аргументов фиксированной арности. Для кадра `ffiPrepare` выделите `4 + 2 × число аргументов` ячеек. `ffiCall` возвращает статус прослойки. Результат самой C-функции читает `ffiResult` после успешного вызова, поэтому отрицательное число может быть обычным результатом. `ffiOpen` и `ffiSymbol` возвращают положительные дескрипторы либо отрицательный код ошибки. `ffiLastError(address, capacity)` копирует последнюю диагностику загрузчика. `ffiClose` делает недействительными дескрипторы символов этой библиотеки.
 
-Для памяти, которую библиотека будет менять или хранить, используйте `ffiAlloc(size)` и `ffiFree(pointer)`. `ffiCopyTo(frame, pointer, offset, address, count)` и `ffiCopyFrom` передают байты между нативным буфером и AILang. Им нужен отдельный кадр из четырёх ячеек. Они проверяют границы выделенного буфера. Нативные адреса, переданные через `ffiPointer`, должны соответствовать контракту вызванной функции.
+Для памяти, которую библиотека будет менять или хранить, используйте `ffiAlloc(size)` и `ffiFree(pointer)`. `ffiCopyTo(frame, pointer, offset, address, count)` и `ffiCopyFrom` передают байты между нативным буфером и Aila. Им нужен отдельный кадр из четырёх ячеек. Они проверяют границы выделенного буфера. Нативные адреса, переданные через `ffiPointer`, должны соответствовать контракту вызванной функции.
 
 ## Обёртки C++ и GTK
 
@@ -126,6 +126,6 @@ c++ -std=c++17 -O2 -shared -fPIC bridge.cpp -o libbridge.so
 
 Укажите `libbridge.so` в `libraries`. Передайте `$ORIGIN/libbridge.so` в `ffiOpen`, а экспортированное имя функции в `ffiSymbol`.
 
-`ffiAddress(symbol)` даёт нативный адрес уже существующей C-функции. Пример GTK передаёт такой адрес как обработчик сигнала кнопки «Закрыть». Окно создаётся вызовами GTK из AILang, и AILang обслуживает цикл событий. [Пример GTK](../examples/gtk/README.md)
+`ffiAddress(symbol)` даёт нативный адрес уже существующей C-функции. Пример GTK передаёт такой адрес как обработчик сигнала кнопки «Закрыть». Окно создаётся вызовами GTK из Aila, и Aila обслуживает цикл событий. [Пример GTK](../examples/gtk/README.md)
 
 `sh native/check-ffi.sh` проверяет вызовы libc и C++-обёртки, смешанные аргументы, нативные буферы и продолжение вывода после вызовов. `sh examples/gtk/check.sh` открывает настоящее окно в Xvfb, отправляет на кнопку клавишу Enter и проверяет завершение программы.

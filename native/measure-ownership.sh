@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 project=$PWD
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -16,7 +16,7 @@ head -n 1 /proc/meminfo
 test ! -r /sys/fs/cgroup/cpu.max || cat /sys/fs/cgroup/cpu.max
 test ! -r /sys/fs/cgroup/memory.max || cat /sys/fs/cgroup/memory.max
 /usr/bin/time --version | head -n 1
-printf '%s\n' 'Build: AILANGC=compiler native/ailang build --release --manifest-path $keys/$mode/ailang.toml'
+printf '%s\n' 'Build: AILAC=compiler native/aila build --release --manifest-path $keys/$mode/aila.toml'
 printf '%s\n' 'Run: /usr/bin/time -f "%e %M" ./$mode/target/release/ownership-$mode (from the corpus directory)'
 printf '%s\n' 'Order: raw buffer frozen record safe; reverse on trial 2. Sweeps omit the intermediate stages.'
 printf '%s\n' 'Variants: mutable buffer, freeze to Bytes, construct Packet, publish transition to Latest.'
@@ -223,15 +223,15 @@ for variant in sys.argv[4:]:
         else:
             program += plain_accept
         program += tail
-    (package / "ailang.toml").write_text(manifest)
-    (package / "src/main.ail").write_text(program.replace("KEYS", str(keys)) + show_result)
+    (package / "aila.toml").write_text(manifest)
+    (package / "src/main.aila").write_text(program.replace("KEYS", str(keys)) + show_result)
 PY
     cd "$work/$vehicles"
     printf '\nKeys: %s\nInput: %s packets, 17 bytes per packet, 1 worker (main)\n' "$vehicles" "$events"
     printf 'Input SHA-256: %s\n' "$(sha256sum packets.bin | cut -d ' ' -f 1)"
     printf 'Expected output: %s\n' "$(cat expected)"
     for mode in $modes; do
-        AILANGC="$compiler" "$project/native/ailang" build --release --manifest-path "$mode/ailang.toml"
+        AILAC="$compiler" "$project/native/aila" build --release --manifest-path "$mode/aila.toml"
         sha256sum "$mode/target/release/ownership-$mode"
     done
     for trial in 1 2 3; do

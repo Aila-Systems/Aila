@@ -10,7 +10,7 @@
 enum { FOOTER_SIZE = 64, MAX_COMMAND = 32767 };
 static const char footer_magic[] = "AILB1\n";
 
-int64_t ailang_execute_windows_image(const wchar_t *executable, wchar_t *line);
+int64_t aila_execute_windows_image(const wchar_t *executable, wchar_t *line);
 
 static bool read_footer(const wchar_t *image, char footer[FOOTER_SIZE])
 {
@@ -41,7 +41,8 @@ static const char *bundle_relative_path(const char footer[FOOTER_SIZE])
     if (memcmp(footer, footer_magic, magic_size) != 0)
         return NULL;
     const char *path = footer + magic_size;
-    if (memchr(path, '\0', FOOTER_SIZE - magic_size) == NULL || strncmp(path, ".ailang-", 8) != 0)
+    if (memchr(path, '\0', FOOTER_SIZE - magic_size) == NULL ||
+        strncmp(path, ".aila-", sizeof(".aila-") - 1) != 0)
         return NULL;
     const char *end = after_digits(path + 8);
     if (end == NULL || *end != '-')
@@ -78,19 +79,19 @@ int main(void)
     const DWORD size = GetModuleFileNameW(NULL, image, MAX_COMMAND);
     char footer[FOOTER_SIZE];
     if (size == 0 || size >= MAX_COMMAND || !read_footer(image, footer))
-        return launch_error("cannot read the AILang FFI bundle launcher");
+        return launch_error("cannot read the Aila FFI bundle launcher");
     const char *relative = bundle_relative_path(footer);
     wchar_t *leaf = wcsrchr(image, L'\\');
     if (relative == NULL || leaf == NULL || (size_t)(leaf + 1 - image) + strlen(relative) >= MAX_COMMAND)
-        return launch_error("invalid AILang FFI bundle path");
+        return launch_error("invalid Aila FFI bundle path");
     leaf++;
     for (; *relative != '\0'; relative++)
         *leaf++ = *relative == '/' ? L'\\' : (unsigned char)*relative;
     *leaf = L'\0';
     if (swprintf(command, MAX_COMMAND, L"\"%ls\"%ls", image, argument_tail()) < 0)
-        return launch_error("AILang FFI launch arguments exceed the Windows limit");
-    const int64_t result = ailang_execute_windows_image(image, command);
+        return launch_error("Aila FFI launch arguments exceed the Windows limit");
+    const int64_t result = aila_execute_windows_image(image, command);
     if (result < 0)
-        return launch_error("cannot start the published AILang FFI bundle");
+        return launch_error("cannot start the published Aila FFI bundle");
     ExitProcess((DWORD)result);
 }

@@ -7,10 +7,10 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-compiler = os.environ.get("AILANGC", "target/native/ailangc")
-runner = os.environ.get("AILANG_WINDOWS_RUNNER")
+compiler = os.environ.get("AILAC", "target/native/ailac")
+runner = os.environ.get("AILA_WINDOWS_RUNNER")
 target = "x86_64-pc-windows-msvc"
-cli = Path(__file__).resolve().with_name("ailang")
+cli = Path(__file__).resolve().with_name("aila")
 
 
 def invoke(*arguments, stdin=b"", status=0, cwd=None):
@@ -47,9 +47,9 @@ def is_amd64_pe(image):
     return count > 0 and next_rva == image_size
 
 
-with TemporaryDirectory(prefix="ailang win64 данные ") as temporary:
+with TemporaryDirectory(prefix="aila win64 данные ") as temporary:
     root = Path(temporary)
-    program = root / "echo.ail"
+    program = root / "echo.aila"
     program.write_text("""\
 function fib(n) {
     if (n < 2) { return n; }
@@ -214,21 +214,21 @@ write("ownership ok\\n");
             assert completed.stdout == b"ownership ok\n" and not completed.stderr, completed
         print(f"{target} {profile} ownership BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
 
-    call_frames = cli.parent.parent / "tests/native/release-call-frames.ail"
+    call_frames = cli.parent.parent / "tests/native/release-call-frames.aila"
     invoke(compiler, call_frames, "-o", image, "--target", target, "--release")
     if runner:
         completed = invoke(runner, image)
         assert completed.stdout == b"nested throw and ownership ok\n" and not completed.stderr, completed
     print(f"{target} release call frames BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
 
-    scalar_result = cli.parent.parent / "tests/native/release-scalar-result.ail"
+    scalar_result = cli.parent.parent / "tests/native/release-scalar-result.aila"
     invoke(compiler, scalar_result, "-o", image, "--target", target, "--release")
     if runner:
         completed = invoke(runner, image)
         assert completed.stdout == b"scalar results ok\n" and not completed.stderr, completed
     print(f"{target} release scalar result BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
 
-    memory_copy = cli.parent.parent / "stdlib/tests/memory-copy.ail"
+    memory_copy = cli.parent.parent / "stdlib/tests/memory-copy.aila"
     invoke(compiler, memory_copy, "-o", image, "--target", target, "--release")
     if runner:
         completed = invoke(runner, image)
@@ -356,12 +356,12 @@ write("file publication ok\\n");
 
     (root / "src").mkdir()
     (root / "tests").mkdir()
-    manifest = root / "ailang.toml"
+    manifest = root / "aila.toml"
     manifest.write_text('[package]\nname = "windows-probe"\nversion = "0.1.0"\nmode = "raw"\n')
-    (root / "src/main.ail").write_text(
+    (root / "src/main.aila").write_text(
         '#[if target=windows] write("Windows branch\\n"); #[else] fail(); #[endif]\n'
     )
-    (root / "tests/arithmetic.ail").write_text("if (-7 % 3 !== -1) { fail(); }\n")
+    (root / "tests/arithmetic.aila").write_text("if (-7 % 3 !== -1) { fail(); }\n")
     flags = ("--manifest-path", manifest, "--target", target, "--release")
     planned = invoke(cli, "plan", *flags)
     steps = json.loads(planned.stdout)["steps"]
@@ -371,7 +371,7 @@ write("file publication ok\\n");
     assert is_amd64_pe(root / "target" / target / "release/windows-probe.exe")
     ffi_root = root / "ffi"
     ffi_root.mkdir()
-    ffi_manifest = cli.parent.parent / "examples/gtk/ailang.toml"
+    ffi_manifest = cli.parent.parent / "examples/gtk/aila.toml"
     ffi = invoke(cli, "build", "--manifest-path", ffi_manifest, "--target", target,
                  "--target-dir", ffi_root, "--diagnostics=json", status=2)
     assert any(line.startswith(b"{") and json.loads(line)["code"] == "TARGET006"

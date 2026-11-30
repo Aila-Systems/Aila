@@ -3,8 +3,8 @@
 `log-frequency` читает UTF-8 из указанного файла или stdin. Отчёт — JSON-массив пар «строка, число появлений». При равной частоте сохраняется порядок первого появления.
 
 ```sh
-printf '%s\n' ёж кот кит кот кит | native/ailang run -p log-frequency
-native/ailang run -p log-frequency -- /path/to/log
+printf '%s\n' ёж кот кит кот кит | native/aila run -p log-frequency
+native/aila run -p log-frequency -- /path/to/log
 sh examples/log-frequency/check.sh
 ```
 

@@ -5,9 +5,9 @@ cd "$(dirname "$0")/../.."
 require_example_commands observable-map python3
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-compiler=${AILANGC:-target/native/ailangc}
+compiler=${AILAC:-target/native/ailac}
 
-"$compiler" --safe examples/observable-map/emit-trace.ail -o "$work/emit"
+"$compiler" --safe examples/observable-map/emit-trace.aila -o "$work/emit"
 "$work/emit" > "$work/input.ailtr"
 printf '%s\n' 'A Missing event=0 evaluations=0 changes=0' 'B Missing event=0 evaluations=0 changes=0' \
     'A Yes event=1 evaluations=1 changes=1' 'A Yes event=2 evaluations=2 changes=1' \
@@ -16,13 +16,13 @@ for profile in debug release; do
     record_example_profile "$profile" START
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
-    native/ailang build ${flag:+"$flag"} --manifest-path examples/observable-map/ailang.toml --target-dir "$work/build"
+    native/aila build ${flag:+"$flag"} --manifest-path examples/observable-map/aila.toml --target-dir "$work/build"
     "$work/build/$profile/observable-map" < "$work/input.ailtr" > "$work/actual"
     cmp "$work/expected" "$work/actual"
     record_example_profile "$profile" PASS
 done
 
-"$compiler" --safe --transition-report examples/observable-map/src/main.ail -o "$work/instrumented"
+"$compiler" --safe --transition-report examples/observable-map/src/main.aila -o "$work/instrumented"
 for pass in first second; do
     "$work/instrumented" < "$work/input.ailtr" > "$work/$pass.out" 2> "$work/$pass.observations"
     cmp "$work/expected" "$work/$pass.out"

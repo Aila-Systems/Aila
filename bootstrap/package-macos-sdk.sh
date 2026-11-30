@@ -1,18 +1,18 @@
 #!/bin/sh
 set -eu
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    printf '%s\n' 'usage: sh bootstrap/package-macos-sdk.sh OUTPUT.tar.gz [HOST_AILANGC]' >&2
+    printf '%s\n' 'usage: sh bootstrap/package-macos-sdk.sh OUTPUT.tar.gz [HOST_AILAC]' >&2
     exit 2
 fi
 archive=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$1")
 cd "$(dirname "$0")/.."
 compiler=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' \
-    "${2:-target/native/ailangc}")
+    "${2:-target/native/ailac}")
 stdlib=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' \
     "$(dirname "$compiler")/stdlib")
 destination=$(dirname "$archive")
 mkdir -p "$destination"
-work=$(mktemp -d "$destination/.ailang-macos-sdk.XXXXXX")
+work=$(mktemp -d "$destination/.aila-macos-sdk.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 sdk=$work/sdk
 mkdir "$sdk"
@@ -23,12 +23,12 @@ compile() {
     "$compiler" --emit-object --package --manifest-path "$1" --target "$target" -o "$work/$2.o"
     sh "$sdk/stdlib/native/link-macos.sh" "$work/$2.o" "$sdk/$2"
 }
-compile compiler/ailang.toml ailangc
-compile tools/cli/ailang.toml ailang
-compile tools/build/ailang.toml ailang-build
-compile tools/format/ailang.toml ailang-fmt
+compile compiler/aila.toml ailac
+compile tools/cli/aila.toml aila
+compile tools/build/aila.toml aila-build
+compile tools/format/aila.toml aila-fmt
 
-sdk_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$sdk/stdlib/ailang.toml")
+sdk_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$sdk/stdlib/aila.toml")
 test -n "$sdk_version"
 if [ -n "${DARWIN_ZIG:-}" ]; then
     linker="Zig $("$DARWIN_ZIG" version)"
@@ -64,7 +64,7 @@ from pathlib import Path
 
 sdk, work = map(Path, sys.argv[1:3])
 archive_name = sys.argv[3]
-tools = ("ailang", "ailangc", "ailang-build", "ailang-fmt")
+tools = ("aila", "ailac", "aila-build", "aila-fmt")
 checksums = {}
 for name in tools:
     path = sdk / name
@@ -83,7 +83,7 @@ for name in tools:
     checksums[name] = hashlib.sha256(data).hexdigest()
 
 with (sdk / "build-info.tsv").open("a") as metadata:
-    metadata.write(f"compiler-sha256\t{checksums['ailangc']}\n")
+    metadata.write(f"compiler-sha256\t{checksums['ailac']}\n")
 (sdk / "SHA256SUMS").write_text("".join(f"{digest}  {name}\n" for name, digest in checksums.items()))
 
 def normalize(entry):

@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compiler=${AILANGC:-target/native/ailangc}
+compiler=${AILAC:-target/native/ailac}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-cat > "$work/measure.ail" <<'AILANG'
+cat > "$work/measure.aila" <<'AILA'
 import { Arguments } from "std/cli";
 import { StringBuilder } from "std/string";
 import { I64Lookup, StringI64Map } from "std/string-map";
@@ -48,9 +48,9 @@ if (mode.bytes() === Bytes("retain")) { count = retain(view data, copies); }
 else if (mode.bytes() === Bytes("release")) { count = release(view data, copies); }
 else { fail(); }
 if (count !== keys * copies) { fail(); }
-AILANG
+AILA
 
-"$compiler" --safe "$work/measure.ail" -o "$work/measure"
+"$compiler" --safe "$work/measure.aila" -o "$work/measure"
 printf 'mode\tkeys\tsnapshots\tpeak_rss_kib\telapsed_seconds\n'
 for mode in release retain; do
     format=$(printf '%s\t1024\t128\t%%M\t%%e' "$mode")

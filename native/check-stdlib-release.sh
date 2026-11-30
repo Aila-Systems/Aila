@@ -9,7 +9,7 @@ evidence=$(realpath -m "$2")
 mkdir -p "$evidence"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-unset AILANGC AILANGBUILD AILANGFMT
+unset AILAC AILABUILD AILAFMT
 
 (cd "$(dirname "$archive")" && sha256sum -- "$(basename "$archive")") > "$evidence/archive.sha256"
 unzip -z "$archive" > "$evidence/archive-source.txt"
@@ -35,7 +35,7 @@ require_release_link() {
 }
 
 links_ok=0
-require_release_link examples/state-transport.ail state-transport/src/main.ail || links_ok=1
+require_release_link examples/state-transport.aila state-transport/src/main.aila || links_ok=1
 require_release_link stdlib/tests/fixtures/directory/sub/back .. || links_ok=1
 [ "$links_ok" -eq 0 ]
 printf '%s\n' 'PASS both release symlinks and their targets'
@@ -54,17 +54,17 @@ cp target/release-bootstrap/sources.sha256 "$evidence/compiler-sources.sha256"
 printf '%s\n' 'PASS stage2 and stage3 are identical'
 
 full=0
-AILANG_STDLIB_REPORT="$evidence/references" sh native/check-all.sh --require-live > "$evidence/full.log" 2>&1 || full=$?
+AILA_STDLIB_REPORT="$evidence/references" sh native/check-all.sh --require-live > "$evidence/full.log" 2>&1 || full=$?
 if [ "$full" -eq 0 ]; then printf '%s\n' 'PASS full Linux suite';
 else printf 'FAIL full Linux suite (%s)\n' "$full" >&2; tail -n 24 "$evidence/full.log" >&2; fi
 
-if [ ! -x target/native/ailangc ]; then
+if [ ! -x target/native/ailac ]; then
     printf '%s\n' 'BLOCKED reference matrix because the compiler failed to install' >&2
     exit 2
 fi
-sha256sum bootstrap/seed/ailangc-linux-x86_64 target/native/ailangc stdlib/tests/fixtures/tzif/warsaw-2026b.tzif \
+sha256sum bootstrap/seed/ailac-linux-x86_64 target/native/ailac stdlib/tests/fixtures/tzif/warsaw-2026b.tzif \
     > "$evidence/toolchain-and-data.sha256"
-cmp target/release-bootstrap/stage3/ailangc target/native/ailangc
+cmp target/release-bootstrap/stage3/ailac target/native/ailac
 if [ "$full" -ne 0 ]; then
     sh native/check-stdlib-references.sh "$evidence/references" || true
     exit "$full"

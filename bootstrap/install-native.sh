@@ -1,10 +1,10 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-destination=${1:-target/native/ailangc}
+destination=${1:-target/native/ailac}
 directory=$(dirname "$destination")
 mkdir -p "$directory"
-work=$(mktemp -d "$directory/.ailangc-install.XXXXXX")
+work=$(mktemp -d "$directory/.ailac-install.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 if [ "$#" -ge 2 ]; then
@@ -17,17 +17,17 @@ elif [ -x "$destination" ]; then
 else
     sh bootstrap/build.sh "$work" > "$work/build.log"
 fi
-candidate=$work/stage3/ailangc
-"$candidate" examples/script/hello.ail -o "$work/hello"
-"$candidate" tools/build/src/main.ail -o "$work/bootstrap-build"
-AILANGC="$candidate" AILANGBUILD="$work/bootstrap-build" native/ailang build \
-    --manifest-path tools/build/ailang.toml --target-dir "$work/builder"
-builder=$work/builder/debug/ailang-build
-AILANGC="$candidate" AILANGBUILD="$builder" native/ailang build \
-    --manifest-path tools/format/ailang.toml --target-dir "$work/formatter"
-formatter=$work/formatter/debug/ailang-fmt
+candidate=$work/stage3/ailac
+"$candidate" examples/script/hello.aila -o "$work/hello"
+"$candidate" tools/build/src/main.aila -o "$work/bootstrap-build"
+AILAC="$candidate" AILABUILD="$work/bootstrap-build" native/aila build \
+    --manifest-path tools/build/aila.toml --target-dir "$work/builder"
+builder=$work/builder/debug/aila-build
+AILAC="$candidate" AILABUILD="$builder" native/aila build \
+    --manifest-path tools/format/aila.toml --target-dir "$work/formatter"
+formatter=$work/formatter/debug/aila-fmt
 "$work/hello" > "$work/hello.actual"
-printf 'Привет, AILang!\n' > "$work/hello.expected"
+printf 'Привет, Aila!\n' > "$work/hello.expected"
 cmp "$work/hello.expected" "$work/hello.actual"
 for image in "$candidate" "$builder" "$formatter"; do
     readelf -lW "$image" > "$work/headers"
@@ -41,11 +41,11 @@ done
 bundle=$work/bundle
 mkdir "$bundle"
 cp -R stdlib "$bundle/stdlib"
-mv -T -- "$candidate" "$bundle/ailangc"
-mv -T -- "$builder" "$bundle/ailang-build"
-mv -T -- "$formatter" "$bundle/ailang-fmt"
+mv -T -- "$candidate" "$bundle/ailac"
+mv -T -- "$builder" "$bundle/aila-build"
+mv -T -- "$formatter" "$bundle/aila-fmt"
 # Validate that the compiler finds and imports the SDK in its final layout.
-"$bundle/ailangc" --require-target sdk --target native > "$work/target"
-"$bundle/ailangc" --check --package --manifest-path tools/build/ailang.toml
+"$bundle/ailac" --require-target sdk --target native > "$work/target"
+"$bundle/ailac" --check --package --manifest-path tools/build/aila.toml
 
 sh bootstrap/publish-native.sh "$destination" "$work" "$bundle"

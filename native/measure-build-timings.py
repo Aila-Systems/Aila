@@ -1,4 +1,4 @@
-"""Measure build phases on working copies of the reference AILang packages."""
+"""Measure build phases on working copies of the reference Aila packages."""
 
 import argparse
 import hashlib
@@ -14,7 +14,7 @@ from time import perf_counter
 
 
 REPOSITORY = Path(__file__).resolve().parent.parent
-PACKAGES = {"csv-json": "examples/csv-json", "ailangc": "compiler"}
+PACKAGES = {"csv-json": "examples/csv-json", "ailac": "compiler"}
 REQUIRED = {
     "resolve-package-graph", "package-graph", "parse-units", "resolve-imports",
     "checks", "validate-dependency-plan", "read-and-hash", "artifact-cache",
@@ -27,19 +27,19 @@ def stage_package(work, package):
     def copy(relative):
         src = REPOSITORY / relative
         dst = work / relative
-        shutil.copytree(src, dst, ignore=shutil.ignore_patterns("target", "ailang.lock"))
+        shutil.copytree(src, dst, ignore=shutil.ignore_patterns("target", "aila.lock"))
         return dst
 
     root = copy(PACKAGES[package])
-    if package == "ailangc":
+    if package == "ailac":
         copy("tools/rule-text")
-    with (root / "ailang.toml").open("a", encoding="utf-8") as file:
-        file.write('\n[generate.measurement]\ntool = "src/timing-generator.ail"\noutput = "timing.ail"\n')
-    main = root / "src/main.ail"
+    with (root / "aila.toml").open("a", encoding="utf-8") as file:
+        file.write('\n[generate.measurement]\ntool = "src/timing-generator.aila"\noutput = "timing.aila"\n')
+    main = root / "src/main.aila"
     original = main.read_text()
     main.write_text(
-        'import { timingGenerated } from "generated/timing.ail";\n'
-        'import { timingImported } from "./timing-import.ail";\n'
+        'import { timingGenerated } from "generated/timing.aila";\n'
+        'import { timingImported } from "./timing-import.aila";\n'
         'if (timingGenerated() < 0 || timingImported() < 0) { fail(); }\n'
         + original
     )
@@ -47,16 +47,16 @@ def stage_package(work, package):
 
 
 def write_inputs(root, imported, generated):
-    (root / "src/timing-import.ail").write_text(f"export function timingImported() {{ return {imported}; }}\n")
-    (root / "src/timing-generator.ail").write_text(
+    (root / "src/timing-import.aila").write_text(f"export function timingImported() {{ return {imported}; }}\n")
+    (root / "src/timing-generator.aila").write_text(
         f'write("export function timingGenerated() {{ return {generated}; }}\\n");\n'
     )
 
 
 def build(root, output, package, timings=True):
     command = [
-        REPOSITORY / "native/ailang", "build", "--release", "--diagnostics=json",
-        "--manifest-path", root / "ailang.toml", "--target-dir", output,
+        REPOSITORY / "native/aila", "build", "--release", "--diagnostics=json",
+        "--manifest-path", root / "aila.toml", "--target-dir", output,
     ]
     if timings:
         command.append("--timings")
@@ -100,8 +100,8 @@ def measure(root, package, repeats, evidence):
         record("warm", elapsed, rows, baseline, repeat, stats, digests, evidence)
 
         for scenario, imported, generated, name, reruns in (
-            ("changed-import", 19, 18, "timing-import.ail", False),
-            ("changed-generator", 19, 20, "timing-generator.ail", True),
+            ("changed-import", 19, 18, "timing-import.aila", False),
+            ("changed-generator", 19, 20, "timing-generator.aila", True),
         ):
             write_inputs(root, imported, generated)
             binary, elapsed, rows = build(root, output, package)
@@ -136,7 +136,7 @@ def main():
         parser.error("--repeats must be positive")
     print("#", platform.platform(), flush=True)
     print("package\tprofile\tscenario\tsamples\tmedian_wall_s\tsha256", flush=True)
-    with tempfile.TemporaryDirectory(prefix="ailang-build-timings-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="aila-build-timings-") as scratch:
         for package in args.package or PACKAGES:
             root = stage_package(Path(scratch), package)
             evidence = args.evidence / package if args.evidence is not None else None

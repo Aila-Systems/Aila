@@ -1,0 +1,530 @@
+import { arenaRead, arenaWrite, coreCell, coreRecord, frontStorageIndex, setCoreCell } from "../../core.aila";
+import { bitwiseScalar, loweredOperandRoles, scalarImmediateFits } from "../../core-operands.aila";
+import { signedLimit, unsignedMaximum } from "../../unsigned-core.aila";
+
+// The graph keeps lowered instruction indices stable. A block starts at
+// an instruction index and ends just before its next block. Each row holds
+// the endpoint with entry flags, incoming try, work queue, predecessor head, and next
+// links for the block's two possible local edges.
+function flowCell(index, field) { return arenaRead(6, frontStorageIndex(22, index * 6 + field)); }
+function setFlowCell(index, field, value) { arenaWrite(6, frontStorageIndex(22, index * 6 + field), value); }
+
+export function coreBlockEnd(start) { return flowCell(start, 0) / 4; }
+export function coreBlockEntry(start) { return flowCell(start, 0) % 2 === 1; }
+export function coreBlockCatch(start) { return flowCell(start, 0) % 4 >= 2; }
+export function coreBlockPredecessor(start) { return flowCell(start, 3); }
+export function coreEdgeSource(edge) { return (edge - 1) / 2; }
+export function coreNextPredecessor(edge) { return flowCell(coreEdgeSource(edge), 4 + (edge - 1) % 2); }
+
+export function coreLoopHeader(start) {
+    let edge = coreBlockPredecessor(start);
+    while (edge) {
+        const source = coreEdgeSource(edge);
+        if (source >= start && coreBlockBranch(source) === start) { return true; }
+        edge = coreNextPredecessor(edge);
+    }
+    return false;
+}
+
+function invalidFlow() {
+    writeError("invalid lowered Core control flow\n");
+    fail();
+}
+
+function markLeader(index, entry) {
+    if (index < 0 || index >= memory[3]) { invalidFlow(); }
+    const known = flowCell(index, 0);
+    if (entry && (known === 0 || known === -1)) { setFlowCell(index, 0, -2); }
+    else if (entry && known === -3) { setFlowCell(index, 0, -4); }
+    else if (known === 0) { setFlowCell(index, 0, -1); }
+}
+
+function markCatch(index) {
+    markLeader(index, false);
+    const known = flowCell(index, 0);
+    if (known === -1 || known === -2) { setFlowCell(index, 0, known - 2); }
+}
+
+function callTarget(at, op) {
+    if (op === 13 || op === 19 || op === 28 || op === 42) { return coreCell(at + 1); }
+    if (op === 34) { return coreCell(at + 3); }
+    return -1;
+}
+
+function branchTarget(at, op) {
+    if (op === 11) { return coreCell(at + 1); }
+    if (op === 12) { return coreCell(at + 2); }
+    return -1;
+}
+
+function followingBlock(end, op) {
+    if (end === memory[3] || op === 0 || op === 1 || op === 11 || op === 14 || op === 27 || op === 114) { return -1; }
+    return end;
+}
+
+function mayRaise(op) {
+    // Calls, I/O, checked memory and ownership operations are barriers.
+    // Keep the exceptional edge even when the particular runtime call
+    // reports an error as an ordinary return value.
+    return op <= 1 || op === 7 || op === 8 || op === 13
+        || (op >= 15 && op <= 25) || (op >= 27 && op <= 34)
+        || (op >= 36 && op <= 39) || op === 42 || op === 43
+        || (op >= 67 && op <= 71) || (op >= 76 && op <= 103);
+}
+
+function endsBlock(op) {
+    return op === 0 || op === 11 || op === 12 || op === 14 || op === 26 || op === 114 || mayRaise(op);
+}
+
+export function coreBlockBranch(start) {
+    const tail = coreRecord(coreBlockEnd(start) - 1);
+    return branchTarget(tail, coreCell(tail));
+}
+
+export function coreBlockFallthrough(start) {
+    const end = coreBlockEnd(start);
+    return followingBlock(end, coreCell(coreRecord(end - 1)));
+}
+
+export function coreBlockCallee(start) {
+    const tail = coreRecord(coreBlockEnd(start) - 1);
+    return callTarget(tail, coreCell(tail));
+}
+
+// State zero means unseen, one means outside a local handler, and a larger
+// state points to the instruction that installed the innermost local try.
+function incomingTry(start) { return flowCell(start, 1); }
+
+export function coreBlockReachable(start) { return incomingTry(start) !== 0; }
+
+function outerTry(state) { return incomingTry(state - 2); }
+function catchTarget(state) { return coreCell(coreRecord(state - 2) + 1); }
+
+export function coreBlockException(start) {
+    const state = incomingTry(start);
+    if (state <= 1 || !mayRaise(coreCell(coreRecord(coreBlockEnd(start) - 1)))) { return -1; }
+    return catchTarget(state);
+}
+
+function enqueue(start, state, queued) {
+    if (start < 0 || start >= memory[3] || coreBlockEnd(start) <= start || state < 1) { invalidFlow(); }
+    const known = incomingTry(start);
+    if (known === state) { return queued; }
+    if (known !== 0) { invalidFlow(); }
+    setFlowCell(start, 1, state);
+    setFlowCell(queued, 2, start);
+    return queued + 1;
+}
+
+function connect(source, slot, target, state, queued) {
+    const next = enqueue(target, state, queued);
+    setFlowCell(source, 4 + slot, coreBlockPredecessor(target));
+    setFlowCell(target, 3, source * 2 + slot + 1);
+    return next;
+}
+
+function markLeaders() {
+    markLeader(0, true);
+    let entry = 0;
+    while (entry < memory[36]) {
+        // Frontend function rows start at 1 and contain eight cells.
+        markLeader(arenaRead(6, frontStorageIndex(0, 2 + entry * 8)), true);
+        entry = entry + 1;
+    }
+
+    let index = 0;
+    while (index < memory[3]) {
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        const target = branchTarget(at, op);
+        if (op === 11 || op === 12) { markLeader(target, false); }
+        const callee = callTarget(at, op);
+        if (op === 13 || op === 19 || op === 28 || op === 34 || op === 42) { markLeader(callee, true); }
+        if (op === 25) {
+            markLeader(index, false);
+            markCatch(coreCell(at + 1));
+        }
+        if (endsBlock(op) && index + 1 < memory[3]) { markLeader(index + 1, false); }
+        index = index + 1;
+    }
+}
+
+function materializeBlocks() {
+    let start = 0;
+    let queued = 0;
+    while (start < memory[3]) {
+        const flags = 0 - flowCell(start, 0) - 1;
+        let end = start + 1;
+        while (end < memory[3] && flowCell(end, 0) === 0) { end = end + 1; }
+        setFlowCell(start, 0, end * 4 + flags);
+        if (coreBlockEntry(start)) { queued = enqueue(start, 1, queued); }
+        start = end;
+    }
+    return queued;
+}
+
+function validateReachable(queued) {
+    let visited = 0;
+    while (visited < queued) {
+        const start = flowCell(visited, 2);
+        const tail = coreBlockEnd(start) - 1;
+        const op = coreCell(coreRecord(tail));
+        let state = incomingTry(start);
+        const handler = coreBlockException(start);
+        if (handler >= 0) { queued = connect(start, 1, handler, outerTry(state), queued); }
+        if (op === 25) {
+            if (start !== tail) { invalidFlow(); }
+            // The machine instruction takes the address even when the try
+            // body has no throwing instruction. Validate and retain it.
+            queued = enqueue(coreCell(coreRecord(tail) + 1), state, queued);
+            state = tail + 2;
+        } else if (op === 26) {
+            if (state === 1) { invalidFlow(); }
+            state = outerTry(state);
+        } else if ((op === 14 || op === 114) && state !== 1) { invalidFlow(); }
+        const branch = coreBlockBranch(start);
+        if (branch >= 0) { queued = connect(start, 1, branch, state, queued); }
+        const next = coreBlockFallthrough(start);
+        if (next >= 0 && next !== branch) { queued = connect(start, 0, next, state, queued); }
+        visited = visited + 1;
+    }
+    setFlowCell(memory[3], 2, queued);
+}
+
+// Called once after lowering. Native image relayout can emit the same graph
+// a second time without changing block identities or handler contexts.
+export function buildCoreFlow() {
+    markLeaders();
+    validateReachable(materializeBlocks());
+}
+
+// Discard the old block partition after a pass changes call targets or adds
+// code. A fresh build reconstructs all edges from Core.
+export function resetCoreFlow(limit) {
+    let start = 0;
+    while (start < limit) {
+        const end = coreBlockEnd(start);
+        setFlowCell(start, 0, 0);
+        setFlowCell(start, 1, 0);
+        setFlowCell(start, 3, 0);
+        start = end;
+    }
+}
+
+export function revalidateCoreFlow() {
+    const visited = flowCell(memory[3], 2);
+    let index = 0;
+    while (index < visited) {
+        const start = flowCell(index, 2);
+        setFlowCell(start, 1, 0);
+        setFlowCell(start, 3, 0);
+        index = index + 1;
+    }
+    let queued = 0;
+    let start = 0;
+    while (start < memory[3]) {
+        if (coreBlockEntry(start)) { queued = enqueue(start, 1, queued); }
+        start = coreBlockEnd(start);
+    }
+    validateReachable(queued);
+}
+
+// Per-slot scratch beyond the block table. Each region uses a fresh stamp
+// so a value cannot cross a block boundary or an unsupported instruction.
+function constantRow(slot) { return memory[3] + 1 + slot; }
+function knownConstant(slot, stamp) { return flowCell(constantRow(slot), 0) === stamp; }
+function constantValue(slot) { return flowCell(constantRow(slot), 1); }
+function rememberConstant(slot, stamp, value) {
+    setFlowCell(constantRow(slot), 0, stamp);
+    setFlowCell(constantRow(slot), 1, value);
+}
+
+// A negative stamp records only a bound on a nonnegative value.
+function nonnegativeUpper(slot, stamp) {
+    const row = constantRow(slot);
+    const known = flowCell(row, 0);
+    if (known === stamp || known === -stamp) { return flowCell(row, 1); }
+    return -1;
+}
+
+function rememberUpper(slot, stamp, value) { rememberConstant(slot, -stamp, value); }
+
+function fitsIntegerCast(op, source, width, stamp) {
+    if (op === 103 && knownConstant(source, stamp)) {
+        const value = constantValue(source);
+        const limit = signedLimit(width);
+        return value >= -limit && value < limit;
+    }
+    const upper = nonnegativeUpper(source, stamp);
+    if (upper < 0) { return false; }
+    if (op === 103) { return upper < signedLimit(width); }
+    return width === 64 || upper <= unsignedMaximum(width);
+}
+
+function defineSlot(slot, version) {
+    const row = constantRow(slot);
+    setFlowCell(row, 2, version);
+    setFlowCell(row, 3, 0);
+}
+
+function rememberCopy(slot, source, stamp) {
+    const row = constantRow(slot);
+    setFlowCell(row, 3, stamp);
+    setFlowCell(row, 4, source);
+    setFlowCell(row, 5, flowCell(constantRow(source), 2));
+}
+
+function forwardCopy(at, field, slot, stamp) {
+    const row = constantRow(slot);
+    if (flowCell(row, 3) === stamp) {
+        const source = flowCell(row, 4);
+        if (flowCell(row, 5) === flowCell(constantRow(source), 2)) {
+            setCoreCell(at + field, source);
+            return source;
+        }
+    }
+    return slot;
+}
+
+export function setInstruction(at, op, a, b, c) {
+    setCoreCell(at, op);
+    setCoreCell(at + 1, a);
+    setCoreCell(at + 2, b);
+    setCoreCell(at + 3, c);
+}
+
+export function copyCoreInstruction(from, to) {
+    const row = coreRecord(from);
+    setInstruction(coreRecord(to), coreCell(row), coreCell(row + 1), coreCell(row + 2), coreCell(row + 3));
+}
+
+function writeConstant(at, slot, value) {
+    const word = 0xffffffff + 1;
+    if (value >= 0 && value < word) { setInstruction(at, 2, slot, value, 0); return; }
+    let low = value % word;
+    if (low < 0) { low = low + word; }
+    let high = (value - low) / word;
+    if (high < 0) { high = high + word; }
+    setInstruction(at, 66, slot, low, high);
+}
+
+function evaluateConstant(op, left, right) {
+    if (op === 4) { return left + right; }
+    if (op === 5) { return left - right; }
+    if (op === 6) { return left * right; }
+    if (op === 9) { return left === right; }
+    if (op === 10) { return left < right; }
+    const leftBits = u64FromBits(left);
+    const rightBits = u64FromBits(right);
+    if (op === 73) { return u64Bits(u64And(leftBits, rightBits)); }
+    if (op === 74) { return u64Bits(u64Or(leftBits, rightBits)); }
+    return u64Bits(u64Xor(leftBits, rightBits));
+}
+
+function lowerConstantDivision(at, op, target, source, divisor) {
+    if (divisor <= 0 || u64And(u64FromBits(divisor), u64FromBits(divisor - 1)) !== 0u64) { return false; }
+    if (divisor === 1) {
+        if (op === 7) { setInstruction(at, 3, target, source, 0); }
+        else { writeConstant(at, target, 0); }
+        return true;
+    }
+    let shift = 0;
+    while (divisor > 1) { divisor = divisor / 2; shift = shift + 1; }
+    setInstruction(at, 104 + op - 7, target, source, shift);
+    return true;
+}
+
+function lowerScalarImmediate(at, op, target, source, value) {
+    let immediate = op + 102;
+    if (bitwiseScalar(op)) { immediate = op + 38; }
+    else if (op >= 9) { immediate = op + 100; }
+    if (scalarImmediateFits(immediate, value)) { setInstruction(at, immediate, target, source, value); }
+}
+
+function foldBlock(start, end) {
+    let changed = false;
+    let stamp = start + 1;
+    let index = start;
+    while (index < end) {
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        let a = coreCell(at + 1);
+        let b = coreCell(at + 2);
+        let c = coreCell(at + 3);
+        // First operands of these instructions are reads. Keep implicit
+        // call and adapter argument slots in their original locations.
+        if (op === 12 || op === 16 || op === 18 || op === 20 || (op >= 22 && op <= 23) || op === 27) {
+            a = forwardCopy(at, 1, a, stamp);
+        }
+        const explicitReads = (op >= 3 && op <= 10) || (op >= 17 && op <= 18) || (op >= 29 && op <= 34)
+            || (op >= 45 && op <= 103) || op === 21 || op === 24;
+        if (explicitReads) {
+            const roles = loweredOperandRoles(op);
+            if (roles / 4 % 4 === 1) { b = forwardCopy(at, 2, b, stamp); }
+            if (roles / 16 % 4 === 1) { c = forwardCopy(at, 3, c, stamp); }
+        }
+        if (op === 2) {
+            defineSlot(a, index + 1);
+            rememberConstant(a, stamp, b);
+        } else if (op === 66) {
+            defineSlot(a, index + 1);
+            const word = 0xffffffff + 1;
+            let high = c;
+            if (high >= 2147483648) { high = high - word; }
+            rememberConstant(a, stamp, high * word + b);
+        } else if (op === 3 || (op >= 4 && op <= 6) || op === 9 || op === 10 || bitwiseScalar(op)) {
+            const knownLeft = knownConstant(b, stamp);
+            const knownRight = op !== 3 && knownConstant(c, stamp);
+            if (knownLeft && (op === 3 || knownRight)) {
+                let value = constantValue(b);
+                if (op !== 3) { value = evaluateConstant(op, value, constantValue(c)); }
+                writeConstant(at, a, value);
+                defineSlot(a, index + 1);
+                rememberConstant(a, stamp, value);
+                changed = true;
+            } else if (op === 3 && a === b) {
+                setInstruction(at, 35, 0, 0, 0);
+            } else {
+                let upper = -1;
+                if (op === 3 || op === 73) { upper = nonnegativeUpper(b, stamp); }
+                if (op === 73) {
+                    const rightUpper = nonnegativeUpper(c, stamp);
+                    if (rightUpper >= 0 && (upper < 0 || rightUpper < upper)) { upper = rightUpper; }
+                }
+                defineSlot(a, index + 1);
+                setFlowCell(constantRow(a), 0, 0);
+                if (op === 3) { rememberCopy(a, b, stamp); }
+                else if (knownRight) { lowerScalarImmediate(at, op, a, b, constantValue(c)); }
+                else if (knownLeft && (op === 4 || op === 6 || op === 9 || bitwiseScalar(op))) {
+                    lowerScalarImmediate(at, op, a, c, constantValue(b));
+                }
+                if (upper >= 0) { rememberUpper(a, stamp, upper); }
+            }
+        } else if ((op === 78 || op === 103) && fitsIntegerCast(op, b, c, stamp)) {
+            if (a === b) { setInstruction(at, 35, 0, 0, 0); }
+            else { setInstruction(at, 3, a, b, 0); }
+            changed = true;
+        } else if (op === 12 && knownConstant(a, stamp)) {
+            if (constantValue(a) === 0) { setInstruction(at, 11, b, 0, 0); }
+            else { setInstruction(at, 35, 0, 0, 0); }
+            changed = true;
+        } else if (op !== 35) {
+            if ((op === 7 || op === 8) && knownConstant(c, stamp)
+                && lowerConstantDivision(at, op, a, b, constantValue(c))) { changed = true; }
+            // Known arena accesses carry the address as an explicit operand.
+            // The old selector slot is dead once the operation is selected.
+            if ((op === 32 || op === 33) && !c && knownConstant(b, stamp)) {
+                const selector = constantValue(b);
+                if ((op === 32 && selector === 108)
+                    || (op === 33 && (selector === 57 || selector === 58 || selector === 106 || selector === 107))) {
+                    if (op === 33 && (selector === 57 || selector === 58)) {
+                        setCoreCell(at + 2, forwardCopy(at, 2, 1, stamp));
+                    }
+                    setCoreCell(at + 3, selector);
+                }
+            }
+            stamp = index + 1;
+        }
+        index = index + 1;
+    }
+    return changed;
+}
+
+function threadForwardBranches() {
+    let changed = false;
+    let index = memory[3];
+    while (index > 0) {
+        index = index - 1;
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        const target = branchTarget(at, op);
+        if (target > index && coreBlockEnd(target) === target + 1 && !coreBlockEntry(target) && !coreBlockCatch(target) && coreCell(coreRecord(target)) === 11) {
+            const next = coreCell(coreRecord(target) + 1);
+            if (next > target) {
+                let field = 1;
+                if (op === 12) { field = 2; }
+                setCoreCell(at + field, next);
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+// Like a basic CFG cleanup, keep all external entries and simplify the
+// edges between them. Aila retains original instruction identities and
+// restricts forwarding to increasing targets, so cycles need no rewriting.
+export function simplifyCoreFlow() {
+    let changed = false;
+    let start = 0;
+    while (start < memory[3]) {
+        const end = coreBlockEnd(start);
+        if (coreBlockReachable(start) && foldBlock(start, end)) { changed = true; }
+        start = end;
+    }
+    if (threadForwardBranches()) { changed = true; }
+    start = 0;
+    while (start < memory[3]) {
+        const end = coreBlockEnd(start);
+        if (end < memory[3] && coreBlockBranch(start) === end) {
+            setInstruction(coreRecord(end - 1), 35, 0, 0, 0);
+            changed = true;
+        }
+        start = end;
+    }
+    if (changed) { revalidateCoreFlow(); }
+}
+
+// Follow the final definition of r0 backward. In an ordinary apply, the
+// callee's other slot writes are private to the frame.
+function leafResult(entry) {
+    const end = coreBlockEnd(entry);
+    if (end <= entry || coreCell(coreRecord(end - 1)) !== 14) { return 0; }
+    let index = end - 1;
+    let input = 0;
+    let literal = 0;
+    while (index > entry) {
+        index = index - 1;
+        const at = coreRecord(index);
+        const op = coreCell(at);
+        if (op !== 2 && op !== 3 && op !== 35 && op !== 66) { return 0; }
+        if (!literal && op !== 35 && coreCell(at + 1) === input) {
+            if (op === 3) { input = coreCell(at + 2); }
+            else { literal = at + 1; }
+        }
+    }
+    if (literal) { return literal; }
+    return 0 - input - 1;
+}
+
+// After the final graph validation, reuse the work queue column. A positive
+// result encodes a literal record, a negative result encodes an input slot,
+// and zero leaves the call to the ordinary ABI.
+export function cacheCoreLeaves() {
+    let start = 0;
+    while (start < memory[3]) {
+        if (coreBlockEntry(start)) { setFlowCell(start, 2, leafResult(start)); }
+        start = coreBlockEnd(start);
+    }
+}
+
+export function coreLeafResult(entry) { return flowCell(entry, 2); }
+
+// Entry and catch labels never inherit state from an adjacent block.
+export function coreUniqueFallthrough(start) {
+    const end = coreBlockEnd(start);
+    if (end >= memory[3] || coreBlockEntry(end) || coreBlockCatch(end) || coreBlockFallthrough(start) !== end
+        || coreBlockBranch(start) >= 0 || coreBlockException(start) >= 0) { return 0; }
+    const edge = coreBlockPredecessor(end);
+    if (!edge || coreEdgeSource(edge) !== start || coreNextPredecessor(edge)) { return 0; }
+    return end;
+}
+
+export function coreLinearEnd(start) {
+    let next = coreUniqueFallthrough(start);
+    while (next) {
+        start = next;
+        next = coreUniqueFallthrough(start);
+    }
+    return coreBlockEnd(start);
+}

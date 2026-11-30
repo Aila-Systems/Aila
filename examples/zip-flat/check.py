@@ -47,7 +47,7 @@ def assert_empty(directory):
     assert list(directory.iterdir()) == [], list(directory.iterdir())
 
 
-with tempfile.TemporaryDirectory(prefix="ailang-zip-flat-") as directory:
+with tempfile.TemporaryDirectory(prefix="aila-zip-flat-") as directory:
     root = Path(directory)
     target = root / "target"
     target.mkdir()

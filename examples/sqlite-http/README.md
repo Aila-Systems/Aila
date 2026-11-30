@@ -3,7 +3,7 @@
 Пример открывает БД по пути из аргумента и слушает `127.0.0.1`. Необязательный аргумент порта по умолчанию равен нулю. Выбранный порт появляется в stderr в строке `listening port=...`.
 
 ```sh
-native/ailang build -p sqlite-http
+native/aila build -p sqlite-http
 target/debug/sqlite-http ./objects.sqlite3 8088
 ```
 

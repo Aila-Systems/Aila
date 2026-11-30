@@ -12,12 +12,12 @@ their length against the enclosing record. Static values are raw
 physical integers so the original fixed-width bits can be reconstructed.
 
 ```sh
-ailang test --manifest-path packages/navtelecom/ailang.toml
+aila test --manifest-path packages/navtelecom/aila.toml
 ```
 
 ## Архивы Навтелеком
 
-Эталоны в `tests/published-frames.ail` взяты со страниц 14 и 142–144
+Эталоны в `tests/published-frames.aila` взяты со страниц 14 и 142–144
 документа редакции 6.1. CRC8 сверяется по приложению Б. Контрольный кадр
 `~A` заново строится из явных значений. При смене напряжения с 12052
 на 12000 мВ последние байты составляют `E0 2E 8E`.

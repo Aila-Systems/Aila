@@ -1,18 +1,18 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compiler=${1:-target/native/ailangc}
+compiler=${1:-target/native/ailac}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-"$compiler" tests/native/try.ail -o "$work/try"
+"$compiler" tests/native/try.aila -o "$work/try"
 timeout 10 "$work/try" > "$work/actual"
 printf 'try ok\n' > "$work/expected"
 cmp "$work/actual" "$work/expected"
 
-cp "$compiler" "$work/ailangc"
+cp "$compiler" "$work/ailac"
 cp -R stdlib "$work/stdlib"
-"$work/ailangc" tests/native/threads.ail -o "$work/threads"
+"$work/ailac" tests/native/threads.aila -o "$work/threads"
 printf A > "$work/a"
 printf B > "$work/b"
 timeout 10 bwrap --unshare-all --die-with-parent --clearenv --bind "$work" / --chdir / \
@@ -24,29 +24,29 @@ cmp "$work/actual" "$work/expected"
 check_failure() {
     expected=$1
     status=0
-    "$compiler" "$work/failure.ail" -o "$work/failure"
+    "$compiler" "$work/failure.aila" -o "$work/failure"
     timeout 5 "$work/failure" > "$work/actual" 2> "$work/error" || status=$?
     [ "$status" = 2 ]
     [ ! -s "$work/actual" ]
     grep -Fxq -- "$expected" "$work/error"
 }
 
-printf '%s\n' 'write("discard"); throw -2147483648 * 4294967295 - 2147483648;' > "$work/failure.ail"
+printf '%s\n' 'write("discard"); throw -2147483648 * 4294967295 - 2147483648;' > "$work/failure.aila"
 check_failure 'uncaught exception: -9223372036854775808'
-printf '%s\n' 'function work() { throw 19; } join(spawn work());' > "$work/failure.ail"
+printf '%s\n' 'function work() { throw 19; } join(spawn work());' > "$work/failure.aila"
 check_failure 'uncaught exception: 19'
-printf '%s\n' 'function work() { return 1; } spawn work();' > "$work/failure.ail"
+printf '%s\n' 'function work() { return 1; } spawn work();' > "$work/failure.aila"
 check_failure 'main exited with unjoined tasks'
 
 status=0
-printf '%s\n' 'try {}' > "$work/failure.ail"
-"$compiler" "$work/failure.ail" -o "$work/failure" 2> "$work/error" || status=$?
+printf '%s\n' 'try {}' > "$work/failure.aila"
+"$compiler" "$work/failure.aila" -o "$work/failure" 2> "$work/error" || status=$?
 [ "$status" = 2 ]
 grep -Fq "expected 'catch' after 'try' block" "$work/error"
 
 status=0
-printf '%s\n' 'function work() { return 1; } join(spawn work());' > "$work/failure.ail"
-"$compiler" "$work/failure.ail" -o "$work/failure" --ffi 2> "$work/error" || status=$?
+printf '%s\n' 'function work() { return 1; } join(spawn work());' > "$work/failure.aila"
+"$compiler" "$work/failure.aila" -o "$work/failure" --ffi 2> "$work/error" || status=$?
 [ "$status" = 2 ]
 grep -Fq 'spawn and join require the standalone native runtime' "$work/error"
 

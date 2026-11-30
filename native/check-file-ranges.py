@@ -8,16 +8,16 @@ from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
-COMPILER = Path(os.environ.get("AILANGC", ROOT / "target/native/ailangc")).resolve(strict=True)
+COMPILER = Path(os.environ.get("AILAC", ROOT / "target/native/ailac")).resolve(strict=True)
 
 
-with TemporaryDirectory(prefix="ailang-file-ranges-") as directory:
+with TemporaryDirectory(prefix="aila-file-ranges-") as directory:
     work = Path(directory)
-    manifest = work / "ailang.toml"
+    manifest = work / "aila.toml"
     manifest.write_text('[package]\nname = "file-ranges"\nversion = "1.0.0"\n'
                         'mode = "safe"\ntrusted-adapters = ["std/bytes"]\n')
     (work / "src").mkdir()
-    copyfile(ROOT / "tests/native/file-ranges.ail", work / "src/main.ail")
+    copyfile(ROOT / "tests/native/file-ranges.aila", work / "src/main.aila")
     fixture = work / "sparse.bin"
     with fixture.open("wb") as output:
         output.write(b"ab")
@@ -26,8 +26,8 @@ with TemporaryDirectory(prefix="ailang-file-ranges-") as directory:
 
     for target, runner in (
         ("x86_64-unknown-linux-gnu", True),
-        ("aarch64-unknown-linux-gnu", os.environ.get("AILANG_AARCH64_RUNNER")),
-        ("riscv64-unknown-linux-gnu", os.environ.get("AILANG_RISCV64_RUNNER")),
+        ("aarch64-unknown-linux-gnu", os.environ.get("AILA_AARCH64_RUNNER")),
+        ("riscv64-unknown-linux-gnu", os.environ.get("AILA_RISCV64_RUNNER")),
     ):
         binary = work / target
         run([COMPILER, "--target", target, "--package", "--manifest-path", manifest, "-o", binary],

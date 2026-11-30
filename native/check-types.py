@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
-COMPILER = Path(os.environ.get("AILANGC", ROOT / "target/native/ailangc")).resolve(strict=True)
+COMPILER = Path(os.environ.get("AILAC", ROOT / "target/native/ailac")).resolve(strict=True)
 SAMPLES = {
     "unsigned": b"unsigned ok\n",
     "signed-widths": b"signed widths ok\n",
@@ -25,7 +25,7 @@ def check_backend(work, target, runner, profile=()):
     for sample, expected in SAMPLES.items():
         suffix = ".exe" if "windows" in target else ""
         binary = work / (sample + "-" + target + suffix)
-        source = ROOT / "tests/native" / (sample + ".ail")
+        source = ROOT / "tests/native" / (sample + ".aila")
         invoke(COMPILER, "--safe", *profile, "--target", target, source, "-o", binary)
         if runner:
             command = [binary] if runner is True else [runner, binary]
@@ -51,22 +51,22 @@ def check_diagnostics(work):
             b"OOP013",
         ),
     }.items():
-        path = work / (case + ".ail")
+        path = work / (case + ".aila")
         path.write_text(source + "\n")
         result = invoke(COMPILER, "--safe", "--check", path, status=2)
         assert diagnostic in result.stderr, (case, result)
     print("Integer range, exact types, match exhaustiveness, keys and ownership diagnosed")
 
 
-with TemporaryDirectory(prefix="ailang-types-") as directory:
+with TemporaryDirectory(prefix="aila-types-") as directory:
     work = Path(directory)
     check_backend(work, "x86_64-unknown-linux-gnu", True)
     check_backend(work, "x86_64-unknown-linux-gnu", True, ("--release",))
-    check_backend(work, "aarch64-unknown-linux-gnu", os.environ.get("AILANG_AARCH64_RUNNER"))
-    check_backend(work, "riscv64-unknown-linux-gnu", os.environ.get("AILANG_RISCV64_RUNNER"))
-    check_backend(work, "x86_64-pc-windows-msvc", os.environ.get("AILANG_WINDOWS_RUNNER"))
+    check_backend(work, "aarch64-unknown-linux-gnu", os.environ.get("AILA_AARCH64_RUNNER"))
+    check_backend(work, "riscv64-unknown-linux-gnu", os.environ.get("AILA_RISCV64_RUNNER"))
+    check_backend(work, "x86_64-pc-windows-msvc", os.environ.get("AILA_WINDOWS_RUNNER"))
     for sample in SAMPLES:
         invoke(COMPILER, "--safe", "--target", "aarch64-apple-darwin", "--emit-object",
-               ROOT / "tests/native" / (sample + ".ail"), "-o", work / (sample + ".o"))
+               ROOT / "tests/native" / (sample + ".aila"), "-o", work / (sample + ".o"))
     print("aarch64-apple-darwin OBJECT BUILT")
     check_diagnostics(work)

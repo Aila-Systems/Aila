@@ -3,7 +3,7 @@
 Два потребителя получают одну версию значения. Первый заменяет его на 17. Попытка второго записать значение с прежней версией возвращает конфликт. Итог остаётся 17.
 
 ```sh
-native/ailang run --manifest-path examples/kv-store/ailang.toml
+native/aila run --manifest-path examples/kv-store/aila.toml
 sh examples/kv-store/check.sh
 ```
 

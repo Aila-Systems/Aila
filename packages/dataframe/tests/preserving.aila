@@ -1,0 +1,123 @@
+import { CodecDiagnostic, DataBatch, DataRecord, DataSchema, DelimitedDialect, DelimitedReader, DelimitedRecords,
+    DelimitedRows, DelimitedValues, FieldType, JsonLinePolicy, JsonLinesReader, JsonRows, RowDecoderFactory, RowReader,
+    XmlEvents, XmlMapping, XmlRows, XmlRowsReader } from "data_codecs";
+import { PreserveLimits, PreservedTable, decodePreserving } from "../src/lib.aila";
+import { appendByte, appendBytes, bufferByteAt, byteAt, byteLength, freeze } from "std/bytes";
+import { MemoryReader, Reader, Writer } from "std/stream";
+import { assertBytesEqual, assertEqual } from "std/test";
+
+class Formats {
+    name: Bytes;
+
+    init(name: Bytes) { self.name = name; }
+
+    public method open(view self, view schema: DataSchema, take input: Reader) -> RowReader {
+        if (self.name === Bytes("csv") || self.name === Bytes("spaces")) {
+            let marker = Bytes(",");
+            if (self.name === Bytes("spaces")) { marker = Bytes("   "); }
+            const dialect = new DelimitedDialect(marker, Bytes("\n"), true, 34, false);
+            const lexical = new DelimitedReader(give input, give dialect, 2, 128, 2);
+            const records = new DelimitedRecords(give lexical, view schema, 32, self.name === Bytes("csv"));
+            const values = new DelimitedValues(Bytes(""), Bytes(""));
+            const rows: RowReader = new DelimitedRows(give records, give values);
+            return give rows;
+        }
+        if (self.name === Bytes("jsonl")) {
+            const policy = new JsonLinePolicy(false, false, false);
+            const reader = new JsonLinesReader(give input, view schema, 2, 128, 4, 32, view policy);
+            const rows: RowReader = new JsonRows(give reader);
+            return give rows;
+        }
+        const events = new XmlEvents(give input, 2, 8, 8, 64, 128, 512);
+        const reader = new XmlRowsReader(give events, view schema, 32, 128, 256);
+        const map = new XmlMapping(view schema, Bytes("readings"), Bytes("urn:readings"), Bytes("row"),
+            Bytes("urn:readings"), 64, true);
+        (use map).add(Bytes("name"), Bytes(""), true, false);
+        (use map).add(Bytes("raw"), Bytes("urn:readings"), false, false);
+        const rows: RowReader = new XmlRows(give reader, give map);
+        return give rows;
+    }
+}
+impl RowDecoderFactory for Formats;
+
+class ExpectBytes {
+    expected: Bytes;
+    offset: i64;
+    limit: i64;
+
+    init(expected: Bytes, limit: i64) {
+        self.expected = expected;
+        self.offset = 0;
+        self.limit = limit;
+    }
+
+    public method write(use self, use bytes: Buffer<Byte>, start: i64, count: i64) -> i64 io {
+        if (self.offset === self.limit) { throw -28; }
+        let accepted = count;
+        if (count > 3) { accepted = 3; }
+        if (accepted > self.limit - self.offset) { accepted = self.limit - self.offset; }
+        let index = 0;
+        while (index < accepted) {
+            assertEqual(byteAt(self.expected, self.offset + index), bufferByteAt(use bytes, start + index),
+                Bytes("exact replay preserves every byte"));
+            index = index + 1;
+        }
+        self.offset = self.offset + accepted;
+        return accepted;
+    }
+}
+impl Writer for ExpectBytes;
+
+function withBom(source: Bytes) -> Bytes {
+    const bytes = Buffer.bytes(byteLength(source) + 3);
+    appendByte(use bytes, 239);
+    appendByte(use bytes, 187);
+    appendByte(use bytes, 191);
+    appendBytes(use bytes, source);
+    return freeze(give bytes);
+}
+
+function verify(view schema: DataSchema, format: Bytes, original: Bytes) {
+    const input: Reader = new MemoryReader(original, 1);
+    const factory: RowDecoderFactory = new Formats(format);
+    const limits = new PreserveLimits(512, 3, 64, 32, 5);
+    const report = new CodecDiagnostic(format, 1, Bytes("captured document"));
+    const captured: PreservedTable = decodePreserving(use input, view schema, view factory, view limits, use report);
+    assertEqual(1, captured.count(), Bytes("one typed reading from original"));
+    assertEqual(byteLength(original), captured.bytes(), Bytes("complete capture, including header and epilogue"));
+    const row = new DataRecord(view schema, 32);
+    captured.read(0, use row);
+    assertEqual(1, row.integer(view schema, 1), Bytes("001 parses as a numeric cell"));
+    const table = new DataBatch(view schema, 3, 64);
+    (use table).append(view row);
+    const output: Writer = new ExpectBytes(original, byteLength(original));
+    assertEqual(byteLength(original), captured.encodePreserving(view schema, view table, use output, use report),
+        Bytes("exact replay through short writes"));
+    const truncated: Writer = new ExpectBytes(original, 7);
+    let error = 0;
+    try { captured.encodePreserving(view schema, view table, use truncated, use report); }
+    catch (code) { error = code; }
+    assertEqual(-28, error, Bytes("sink failure is reported"));
+    assertEqual(7, report.accepted(), Bytes("counts accepted prefix across output chunks"));
+
+    (use row).setInteger(view schema, 1, 2);
+    (use table).clear();
+    (use table).append(view row);
+    error = 0;
+    const unused: Writer = new ExpectBytes(original, 0);
+    try { captured.encodePreserving(view schema, view table, use unused, use report); }
+    catch (code) { error = code; }
+    assertEqual(-22, error, Bytes("changed value demands a new canonical encoding"));
+    assertEqual(0, report.accepted(), Bytes("reject exact mode before writing"));
+    assertBytesEqual(Bytes("OriginalChanged"), report.category(), Bytes("actionable diagnosis"));
+}
+
+const schema = new DataSchema(Bytes("preserving.example"), 1, 2, 24);
+const string = new FieldType(Bytes("text"), 16);
+const integer = new FieldType(Bytes("signed"), 64);
+(use schema).add(1, Bytes("name"), view string, true, false, Bytes(""));
+(use schema).add(2, Bytes("raw"), view integer, true, false, Bytes(""));
+verify(view schema, Bytes("csv"), withBom(Bytes("name,raw\r\n\"a,\"\"β\r\nx\",\"001\"")));
+verify(view schema, Bytes("spaces"), Bytes("\"a \"   001"));
+verify(view schema, Bytes("jsonl"), withBom(Bytes("{ \"raw\":1, \"name\":\"T\\u0037\" }")));
+verify(view schema, Bytes("xml"), withBom(Bytes("<?xml version='1.0'?><?prefix original?><e:readings xmlns:e='urn:readings'>\r\n<e:row name='T&#55;'><!--x--><e:raw><![CDATA[00]]>1</e:raw></e:row></e:readings>")));

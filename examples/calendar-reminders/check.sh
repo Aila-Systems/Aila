@@ -12,7 +12,7 @@ for profile in debug release; do
     record_example_profile "$profile" START
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
-    native/ailang build ${flag:+"$flag"} --manifest-path examples/calendar-reminders/ailang.toml --target-dir "$work/build"
+    native/aila build ${flag:+"$flag"} --manifest-path examples/calendar-reminders/aila.toml --target-dir "$work/build"
     program=$work/build/$profile/calendar-reminders
     TZ=UTC "$program" "$zone" > "$work/actual"
     cmp "$work/expected" "$work/actual"

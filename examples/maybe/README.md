@@ -1,10 +1,10 @@
 # Предложение и ответ «возможно»
 
-Запустите пакет из корня репозитория с установленным нативным `ailangc`.
+Запустите пакет из корня репозитория с установленным нативным `ailac`.
 
 ```sh
-sh native/ailang run --manifest-path examples/maybe/ailang.toml
-sh native/ailang test -p ail-maybe
+sh native/aila run --manifest-path examples/maybe/aila.toml
+sh native/aila test -p ail-maybe
 ```
 
 Пакет собирается в режиме `safe`. В начале у предложения № 17 есть прогноз `Maybe` и отсутствует запись личного ответа. Входная реплика содержит номер предложения, идентификатор события и значение ответа. Автор передаётся отдельно. В демонстрации `fromSasha` и `fromLina` подставляют личности заранее заданных сессий. При подключении внешнего источника автора должен поставлять его аутентифицированный адаптер.
@@ -22,7 +22,7 @@ sh native/ailang test -p ail-maybe
 | Грудка с йогуртом | Постоянный прогноз `No` |
 | Приглашение в поп-дуэт | Связь участника с поп-музыкой, включая ещё отсутствующую связь |
 
-Каждый запуск фиксируется в `ForecastAttempts`. `EstimateChanges` получает запись, когда меняется прогноз. Отзыв связи представлен значением `Withdrawn`, а отсутствие прогноза — `EstimateValue.Missing`. Ошибка вычисления записывается в попытке и сохраняет последний прогноз. Все обновления одной попытки публикуются атомарно. [Код демо](src/offers.ail) · [Проверка](../../native/check-maybe.sh)
+Каждый запуск фиксируется в `ForecastAttempts`. `EstimateChanges` получает запись, когда меняется прогноз. Отзыв связи представлен значением `Withdrawn`, а отсутствие прогноза — `EstimateValue.Missing`. Ошибка вычисления записывается в попытке и сохраняет последний прогноз. Все обновления одной попытки публикуются атомарно. [Код демо](src/offers.aila) · [Проверка](../../native/check-maybe.sh)
 
 Проверка прогоняет один поток событий через инкрементальный диспетчер и сверяет значения с полным пересчётом открытых наблюдений после каждого события. Количество попыток и изменений проверяется отдельно. Дополнительный сценарий меняет правило риса и проверяет реакцию на новое чтение музыкального предпочтения. [Трасса приёмки](reactivity-cases.txt)
 
@@ -31,8 +31,8 @@ sh native/ailang test -p ail-maybe
 Сохраните исходный поток событий и воспроизведите его с объяснением.
 
 ```sh
-sh native/ailang run examples/maybe/emit-trace.ail > offers.ailtr
-sh native/ailang run examples/maybe/replay.ail offers.ailtr --explain
+sh native/aila run examples/maybe/emit-trace.aila > offers.ailtr
+sh native/aila run examples/maybe/replay.aila offers.ailtr --explain
 ```
 
 Строки `AILOBS` показывают входной кадр, идентификаторы события и предложения, участника, вид записи, источник, правило, значение до и после, исход и причину. `Missing` означает отсутствие значения. `keepPlate=1` отмечает создание намерения. `recordedRules` в исходном потоке хранит версию правил при записи событий.
@@ -40,12 +40,12 @@ sh native/ailang run examples/maybe/replay.ail offers.ailtr --explain
 Скопируйте каталог примера и измените правила в копии. `compare` воспроизводит обе версии на одном потоке, показывает первое расхождение и проверяет исходные свойства на переходах кандидата. `--prefix` сохраняет исходные кадры до расхождения включительно.
 
 ```sh
-sh native/ailang compare examples/maybe/replay.ail candidate/replay.ail offers.ailtr --prefix difference.ailtr
+sh native/aila compare examples/maybe/replay.aila candidate/replay.aila offers.ailtr --prefix difference.ailtr
 ```
 
 Для журнала добавляйте результаты воспроизведения в отдельный файл. Каждый кадр результата содержит исходное событие с его `recordedRules` и применённую версию `appliedRules`. Исходный `offers.ailtr` задаёт полный порядок событий, включая события без наблюдаемого результата.
 
 ```sh
-sh native/ailang run examples/maybe/history.ail offers.ailtr >> history.ailtr
-sh native/ailang run candidate/history.ail offers.ailtr --explain >> history.ailtr
+sh native/aila run examples/maybe/history.aila offers.ailtr >> history.ailtr
+sh native/aila run candidate/history.aila offers.ailtr --explain >> history.ailtr
 ```

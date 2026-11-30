@@ -7,7 +7,7 @@
 `Gzip.digest()` вычисляет CRC32 для проверки случайных повреждений и SHA-256 для идентификации содержимого. Оба значения относятся ко всему входному потоку. [Контейнер gzip](https://www.rfc-editor.org/rfc/rfc1952) · [zlib](https://zlib.net/manual.html) · [Дайджесты OpenSSL](https://docs.openssl.org/3.5/man3/EVP_DigestInit/)
 
 ```sh
-native/ailang build --manifest-path examples/gzip-stream/ailang.toml
+native/aila build --manifest-path examples/gzip-stream/aila.toml
 target/debug/gzip-stream compress 1000000 1100000 < data > data.gz
 target/debug/gzip-stream decompress 1100000 1000000 < data.gz > roundtrip
 target/debug/gzip-stream digest 1000000 < roundtrip

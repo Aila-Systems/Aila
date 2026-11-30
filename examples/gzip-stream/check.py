@@ -81,7 +81,7 @@ with subprocess.Popen(
         if child.poll() is None:
             child.kill()
 
-with tempfile.TemporaryDirectory(prefix="ailang-gzip-stream-") as directory:
+with tempfile.TemporaryDirectory(prefix="aila-gzip-stream-") as directory:
     base = Path(directory)
     output_directory = base / "output"
     output_directory.mkdir()

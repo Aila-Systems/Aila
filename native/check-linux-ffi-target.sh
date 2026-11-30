@@ -13,32 +13,32 @@ case "$target" in
     riscv64-unknown-linux-gnu) interpreter=/lib/ld-linux-riscv64-lp64d.so.1; triplet=riscv64-linux-gnu ;;
     *) exit 2 ;;
 esac
-compiler=$(realpath -e -- "${AILANGC:-target/native/ailangc}")
+compiler=$(realpath -e -- "${AILAC:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 ulimit -c 0
 ln -s "$sysroot" "$work/целевой sysroot"
 case "$target" in
     aarch64-*)
-        export AILANG_AARCH64_SYSROOT="$work/целевой sysroot"
+        export AILA_AARCH64_SYSROOT="$work/целевой sysroot"
         export AARCH64_CC="${CC:-$triplet-gcc}" AARCH64_CXX="${CXX:-$triplet-g++}"
         flag=--aarch64
         ;;
     riscv64-*)
-        export AILANG_RISCV64_SYSROOT="$work/целевой sysroot"
+        export AILA_RISCV64_SYSROOT="$work/целевой sysroot"
         export RISCV64_CC="${CC:-$triplet-gcc}" RISCV64_CXX="${CXX:-$triplet-g++}"
         flag=--riscv64
         ;;
 esac
 
-sh stdlib/native/build-ffi.sh "$flag" stdlib/native/ffi.c "$work/libailang-ffi.so"
+sh stdlib/native/build-ffi.sh "$flag" stdlib/native/ffi.c "$work/libaila-ffi.so"
 sh stdlib/native/build-ffi.sh "$flag" tests/native/ffi_fixture.cpp "$work/libfixture.so" cpp
 LC_ALL=C awk 'BEGIN { for (byte = 0; byte < 22000; byte++) printf "%c", 65 + byte % 26 }' > "$work/expected"
 printf '%s\n' 'C++ finalizer' >> "$work/expected"
 
 app="$work/типизированный пакет"
 mkdir -p "$app/src"
-cat > "$app/ailang.toml" <<'TOML'
+cat > "$app/aila.toml" <<'TOML'
 [package]
 name = "checked-ffi"
 version = "0.1.0"
@@ -53,7 +53,7 @@ cat > "$work/upper.c" <<'C'
 #include <stddef.h>
 #include <stdint.h>
 
-int64_t ailang_bytes_v1(const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
+int64_t aila_bytes_v1(const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
 {
     if (size > capacity) return -28;
     for (size_t index = 0; index < size; index++)
@@ -62,8 +62,8 @@ int64_t ailang_bytes_v1(const uint8_t *input, size_t size, uint8_t *output, size
 }
 C
 sh stdlib/native/build-ffi.sh "$flag" "$work/upper.c" "$app/libupper.so" c
-cp "$work/libailang-ffi.so" "$app/"
-cat > "$app/src/main.ail" <<'AILANG'
+cp "$work/libaila-ffi.so" "$app/"
+cat > "$app/src/main.aila" <<'AILA'
 import { bufferLength, freeze } from "std/bytes";
 import { callBytes } from "std/ffi-bytes";
 const input = Bytes("abc");
@@ -75,27 +75,27 @@ catch (error) { if (error !== -2 || bufferLength(use output) !== 0) { fail(); } 
 if (callBytes(Bytes("upper"), input, 0, 3, use output, 3) !== 3
     || freeze(give output) !== Bytes("ABC")) { fail(); }
 write("checked adapter ok\n");
-AILANG
+AILA
 printf '%s\n' 'checked adapter ok' > "$work/expected-adapter"
 
 for profile in debug release; do
     set --
     if [ "$profile" = release ]; then set -- --release; fi
-    "$compiler" --ffi --target "$target" tests/native/ffi.ail -o "$work/program" "$@"
+    "$compiler" --ffi --target "$target" tests/native/ffi.aila -o "$work/program" "$@"
     readelf -lW "$work/program" > "$work/elf"
     grep -Fq "$interpreter" "$work/elf"
     "$runner" -L "$sysroot" "$work/program" "$work/libfixture.so" > "$work/actual"
     cmp "$work/expected" "$work/actual"
-    "$compiler" --package --manifest-path "$app/ailang.toml" --ffi --target "$target" -o "$app/adapter" "$@"
+    "$compiler" --package --manifest-path "$app/aila.toml" --ffi --target "$target" -o "$app/adapter" "$@"
     "$runner" -L "$sysroot" "$app/adapter" > "$work/actual"
     cmp "$work/expected-adapter" "$work/actual"
     printf '%s C, C++ and checked byte adapters passed in %s.\n' "$target" "$profile"
 done
 
-export AILANGC="$compiler" AILANG_FFI_QEMU="$runner" AILANG_FFI_SYSROOT="$sysroot"
+export AILAC="$compiler" AILA_FFI_QEMU="$runner" AILA_FFI_SYSROOT="$sysroot"
 cat > "$work/run-target" <<'SH'
 #!/bin/sh
-exec "$AILANG_FFI_QEMU" -L "$AILANG_FFI_SYSROOT" "$@"
+exec "$AILA_FFI_QEMU" -L "$AILA_FFI_SYSROOT" "$@"
 SH
 chmod +x "$work/run-target"
 mkdir "$app/native code" "$app/tests"
@@ -105,7 +105,7 @@ cat > "$app/native code/suffix.cpp" <<'CPP'
 #include <cstdint>
 #include "suffix.hpp"
 
-extern "C" std::int64_t ailang_bytes_v1(
+extern "C" std::int64_t aila_bytes_v1(
     const std::uint8_t *, std::size_t, std::uint8_t *output, std::size_t capacity)
 {
     if (capacity == 0) return -28;
@@ -114,27 +114,27 @@ extern "C" std::int64_t ailang_bytes_v1(
 }
 CPP
 printf '%s\n' "constexpr char suffix = '!';" > "$app/native code/suffix.hpp"
-manifest=$app/ailang.toml
+manifest=$app/aila.toml
 sed -i 's/upper = "libupper.so"/upper = { source = "native code\/upper.c", library = "libupper.so" }/' "$manifest"
 printf '%s\n' 'suffix = { source = "native code/suffix.cpp", library = "libsuffix.so" }' >> "$manifest"
 sed -i -e 's/Buffer.bytes(3)/Buffer.bytes(4)/' \
     -e '/|| freeze/i\    || callBytes(Bytes("suffix"), input, 0, 1, use output, 1) !== 1' \
-    -e 's/Bytes("ABC")/Bytes("ABC!")/' "$app/src/main.ail"
-cp "$app/src/main.ail" "$app/tests/call.ail"
+    -e 's/Bytes("ABC")/Bytes("ABC!")/' "$app/src/main.aila"
+cp "$app/src/main.aila" "$app/tests/call.aila"
 
 for profile in debug release; do
     set --
     if [ "$profile" = release ]; then set -- --release; fi
-    native/ailang run --manifest-path "$manifest" --target "$target" --runner "$work/run-target" "$@" > "$work/actual"
+    native/aila run --manifest-path "$manifest" --target "$target" --runner "$work/run-target" "$@" > "$work/actual"
     cmp "$work/expected-adapter" "$work/actual"
     artifact="$app/target/$target/$profile/checked-ffi"
     bundle=$(dirname -- "$(realpath -e -- "$artifact")")
-    for library in libailang-ffi.so libupper.so libsuffix.so; do
+    for library in libaila-ffi.so libupper.so libsuffix.so; do
         test -f "$bundle/$library"
     done
-    native/ailang build --manifest-path "$manifest" --target "$target" "$@"
+    native/aila build --manifest-path "$manifest" --target "$target" "$@"
     test "$(dirname -- "$(realpath -e -- "$artifact")")" = "$bundle"
-    native/ailang test --manifest-path "$manifest" --target "$target" --runner "$work/run-target" "$@" > "$work/test" 2>&1
+    native/aila test --manifest-path "$manifest" --target "$target" --runner "$work/run-target" "$@" > "$work/test" 2>&1
     grep -Fxq '1 passed, 0 failed' "$work/test"
     printf '%s package C and C++ adapters passed in %s.\n' "$target" "$profile"
 done
@@ -153,7 +153,7 @@ else:
 library.write_bytes(image)
 PY
 status=0
-native/ailang build --manifest-path "$manifest" --target "$target" --release --diagnostics=json > "$work/out" 2> "$work/rejected" || status=$?
+native/aila build --manifest-path "$manifest" --target "$target" --release --diagnostics=json > "$work/out" 2> "$work/rejected" || status=$?
 test "$status" = 2
 grep -Fq '"code":"TARGET006"' "$work/rejected"
 grep -Fq 'ELF64 shared library' "$work/rejected"

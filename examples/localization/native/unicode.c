@@ -477,7 +477,7 @@ static int find(struct Request *input, uint8_t *output, size_t capacity)
     return result;
 }
 
-int64_t ailang_bytes_v1(const uint8_t *source, size_t length, uint8_t *output, size_t capacity)
+int64_t aila_bytes_v1(const uint8_t *source, size_t length, uint8_t *output, size_t capacity)
 {
     if (length > 2 * TEXT_LIMIT + TAG_LIMIT + 16 || capacity > RESULT_LIMIT) return -E2BIG;
     if (length != 0 && source[0] == FIND) {

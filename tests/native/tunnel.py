@@ -1,4 +1,4 @@
-"""Check the AILang packet format and route real traffic through two TUN peers."""
+"""Check the Aila packet format and route real traffic through two TUN peers."""
 
 import contextlib
 import json
@@ -30,7 +30,7 @@ def tunnel_peer(binary, enter, local, port, peer, peer_port):
         try:
             with selectors.DefaultSelector() as ready:
                 ready.register(process.stderr, selectors.EVENT_READ)
-                assert ready.select(4), "AILang tunnel did not report readiness"
+                assert ready.select(4), "Aila tunnel did not report readiness"
                 diagnostic = process.stderr.readline()
             assert diagnostic == b"tunnel ready\n", diagnostic
             yield
@@ -155,7 +155,7 @@ def check_traffic(work, binary):
         for enter in ([], client):
             link = subprocess.run([*enter, "ip", "link", "show", "dev", DEVICE], capture_output=True, timeout=3)
             assert link.returncode != 0 and b"does not exist" in link.stderr
-    print("Two native AILang peers carried bidirectional ping and HTTP through TUN over UDP.")
+    print("Two native Aila peers carried bidirectional ping and HTTP through TUN over UDP.")
 
 
 if __name__ == "__main__":

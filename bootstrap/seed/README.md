@@ -1,25 +1,25 @@
-# Стартовый `ailangc-linux-x86_64`
+# Стартовый `ailac-linux-x86_64`
 
-Стартовый ELF собран из пакета `compiler` ревизии `f6e8d17224d03563cae6b67a5f9c27f316d725d5`. Ревизия включает упрощение проверки перед пробированием скалярного `HashMap` и прямой вызов машинной процедуры поиска байта из release-кода x86-64. SHA-256 списка фактических входов `sources.sha256` составляет `3ba2841df54fa68ee962bbd869a29d9a0c3770546b52d2e3471cd63e5338cd1c`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/ailang.toml)
+Стартовый ELF собран из пакета `compiler` с исходниками `.aila` и манифестом `aila.toml`. SHA-256 списка фактических входов `sources.sha256` составляет `be38be001cf2bbd0dc99756c8dd72b5f1772c0867bef28d76a47f09224b35702`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/aila.toml)
 
-Предыдущий ELF из `ecc66e5` собирает эту ревизию на текущем SDK. Стадии 1–3 совпадают побайтно. Для воспроизведения перехода выполните команды из корня репозитория.
+Предыдущий ELF из `23fc9b8` читает манифесты и импорты под прежними именами. При его запуске процедура перехода готовит временную копию дерева со старыми путями и компилирует из неё `ailac`, который уже читает новый SDK. Переходный компилятор и стадии 1–3 совпадают побайтно. Для воспроизведения выполните команды из корня репозитория. [Процедура перехода](../build-rename-bridge.sh)
 
 ```sh
 mkdir -p target
-x86_previous=$(mktemp -d target/x86-map-insert-previous.XXXXXX)
-git show ecc66e5:bootstrap/seed/ailangc-linux-x86_64 > "$x86_previous/ailangc"
-chmod 0755 "$x86_previous/ailangc"
-sh bootstrap/build.sh target/x86-map-insert-transition "$x86_previous/ailangc"
-cmp target/x86-map-insert-transition/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
+aila_previous=$(mktemp target/aila-predecessor.XXXXXX)
+git show 23fc9b8:bootstrap/seed/ailangc-linux-x86_64 > "$aila_previous"
+chmod 0755 "$aila_previous"
+sh bootstrap/build.sh target/aila-rename-transition "$aila_previous"
+cmp target/aila-rename-transition/stage3/ailac bootstrap/seed/ailac-linux-x86_64
 ```
 
 Обычная установка пробует уже установленный компилятор и при сбое самосборки повторяет её из стартового ELF. Рецепты перехода для более ранних поколений содержат совместимые исходники. [Переход SDK](../sdk-transition/README.md) · [Переход ООП](../transition/README.md)
 
 ```sh
 sh bootstrap/build.sh
-sh bootstrap/verify-native.sh target/native-bootstrap/stage3/ailangc
-install -m 0755 target/native-bootstrap/stage3/ailangc bootstrap/seed/ailangc-linux-x86_64
-sha256sum bootstrap/seed/ailangc-linux-x86_64 > bootstrap/seed/SHA256SUMS
+sh bootstrap/verify-native.sh target/native-bootstrap/stage3/ailac
+install -m 0755 target/native-bootstrap/stage3/ailac bootstrap/seed/ailac-linux-x86_64
+sha256sum bootstrap/seed/ailac-linux-x86_64 > bootstrap/seed/SHA256SUMS
 ```
 
-При обновлении укажите ревизию стартового ELF и SHA-256 списка `sources.sha256`. [Как устроена самосборка](../../tech_doc/BOOTSTRAP.md)
+При обновлении укажите исходную ревизию или SHA-256 списка `sources.sha256`. [Как устроена самосборка](../../tech_doc/BOOTSTRAP.md)

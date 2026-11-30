@@ -71,7 +71,7 @@ with TemporaryDirectory(prefix="csv atomic ") as directory:
     assert child.returncode == 2 and not child.stdout, child
     assert b"CSV error at record 902, field 2, byte " in child.stderr, child.stderr
     assert target.read_bytes() == saved
-    assert not list(path.glob(".ailang-tmp-*")), list(path.iterdir())
+    assert not list(path.glob(".aila-tmp-*")), list(path.iterdir())
 
     link = path / "link.json"
     link.symlink_to(target.name)
@@ -83,7 +83,7 @@ with TemporaryDirectory(prefix="csv atomic ") as directory:
     occupied.mkdir()
     child = subprocess.run([program, "--out", occupied], input=header, capture_output=True)
     assert child.returncode == 2 and occupied.is_dir(), child
-    assert not list(path.glob(".ailang-tmp-*")), list(path.iterdir())
+    assert not list(path.glob(".aila-tmp-*")), list(path.iterdir())
 
 
 def limit_address_space():

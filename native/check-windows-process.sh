@@ -7,12 +7,12 @@ if [ "$#" -ne 2 ]; then
 fi
 bridge=$(realpath -e -- "$1")
 runner=$(realpath -e -- "$(command -v "$2")")
-compiler=$(realpath -e -- "${AILANGC:-target/native/ailangc}")
+compiler=$(realpath -e -- "${AILAC:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 target=x86_64-pc-windows-msvc
 
-cat > "$work/child.ail" <<'AILANG'
+cat > "$work/child.aila" <<'AILA'
 import { byteAt, byteLength, bytesFromCells } from "std/bytes";
 import { fileClose, fileCreate } from "std/fs";
 import { fileWriteAll } from "std/io";
@@ -50,9 +50,9 @@ if (action === Bytes("worker")) {
     if (fileWriteAll(1, 5000, size) !== 0) { fail(); }
     processExit(7);
 }
-AILANG
+AILA
 
-cat > "$work/parent.ail" <<'AILANG'
+cat > "$work/parent.aila" <<'AILA'
 import { byteAt, byteLength, bytesFromCells } from "std/bytes";
 import { pathMode } from "std/fs";
 import { processAddArgument, processCapture, processExitStatus, processInit, processReplace,
@@ -95,16 +95,16 @@ if (linuxIo(31, 0, 1400, 0) !== 0) { fail(); }
 copyBytes(10000, "survived.bin\0");
 if (pathMode(10000) !== -2) { fail(); }
 write("processes ok\n");
-AILANG
+AILA
 
 for profile in debug release; do
     set --
     if [ "$profile" = release ]; then set -- --release; fi
     stage="$work/$profile"
     mkdir "$stage"
-    cp "$bridge" "$stage/libailang-ffi.dll"
-    "$compiler" --ffi --target "$target" "$work/child.ail" -o "$stage/дочерняя программа.exe" "$@"
-    "$compiler" --ffi --target "$target" "$work/parent.ail" -o "$stage/parent.exe" "$@"
+    cp "$bridge" "$stage/libaila-ffi.dll"
+    "$compiler" --ffi --target "$target" "$work/child.aila" -o "$stage/дочерняя программа.exe" "$@"
+    "$compiler" --ffi --target "$target" "$work/parent.aila" -o "$stage/parent.exe" "$@"
     (cd "$stage" && "$runner" ./parent.exe) > "$work/out"
     printf 'processes ok\n' > "$work/expected"
     cmp "$work/expected" "$work/out"

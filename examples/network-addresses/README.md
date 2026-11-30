@@ -3,7 +3,7 @@
 Пример разбирает URL, передаёт его имя системному резолверу и выводит оба loopback-адреса с указанным портом. Пакет объявляет проверяемый адаптер `dns` для glibc NSS.
 
 ```sh
-native/ailang run --manifest-path examples/network-addresses/ailang.toml
+native/aila run --manifest-path examples/network-addresses/aila.toml
 sh examples/network-addresses/check.sh
 ```
 

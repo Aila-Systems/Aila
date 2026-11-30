@@ -4,8 +4,8 @@
 
 ```sh
 sh examples/schema-evolution/check.sh
-native/ailang run --manifest-path examples/schema-evolution/ailang.toml -- write-native > old.ailtr
-native/ailang run --manifest-path examples/schema-evolution/ailang.toml -- read-stream < old.ailtr
+native/aila run --manifest-path examples/schema-evolution/aila.toml -- write-native > old.ailtr
+native/aila run --manifest-path examples/schema-evolution/aila.toml -- read-stream < old.ailtr
 ```
 
 `std/serialization/ailtr` работает с кадрами AILTR v1 для полей `i64`. Писатель получает схему и значения в порядке декларации. Читатель получает заголовок через `nextHeader()`, проверяет выбранную схему через `decode()` и выдаёт значения по номерам полей. Порядок значений во входе свободный. Необъявленный или повторный номер в теле кадра даёт `-2001`, неизвестная версия или несовпадение декларации дают `-2002`. Для вложенных записей и выбора маршрута миграции используется встроенный AILTR. Потоковый пример следует явному маршруту от версии 1 к версии 2.

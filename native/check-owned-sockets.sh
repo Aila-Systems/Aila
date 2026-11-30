@@ -2,19 +2,19 @@
 set -eu
 cd "$(dirname "$0")/.."
 project=$PWD
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 mkdir -p "$work/package/src"
-manifest=$work/package/ailang.toml
+manifest=$work/package/aila.toml
 cat > "$manifest" <<'TOML'
 [package]
 name = "owned-sockets"
 version = "0.1.0"
 mode = "safe"
 TOML
-cat > "$work/package/src/main.ail" <<'AILANG'
+cat > "$work/package/src/main.aila" <<'AILA'
 import { appendBytes, bufferByteAt, bufferLength, clearBuffer, freeze } from "std/bytes";
 import { tcp4, udp4, unixStream, parseIpv4, bindIpv4, bindUnix, listen, accept, connectIpv4,
     connectUnix, finishConnect, localPort, waitSocket, shutdownWrite, sendBytes, sendToIpv4,
@@ -162,14 +162,14 @@ const peer = accept(use unixListener);
 if (sendBytes(use unixClient, Bytes("unix"), 0, 4) !== 4 || takeBytes(use peer, 4) !== Bytes("unix")
     || close(give peer) !== 0 || close(give unixClient) !== 0 || close(give unixListener) !== 0) { fail(); }
 write("owned sockets ok\n");
-AILANG
+AILA
 
 status=0
 "$compiler" --check --manifest-path "$manifest" 2> "$work/error" || status=$?
 [ "$status" = 2 ]
 grep -Fq "SAFE003 adapter must be named in [package].trusted-adapters 'std/socket'" "$work/error"
 printf '%s\n' 'trusted-adapters = ["std/bytes", "std/socket"]' >> "$manifest"
-AILANGC="$compiler" "$project/native/ailang" build --manifest-path "$manifest" 2> "$work/build"
+AILAC="$compiler" "$project/native/aila" build --manifest-path "$manifest" 2> "$work/build"
 grep -Fxq 'Trusted adapter: std/socket' "$work/build"
 [ "$("$compiler" --adapters --manifest-path "$manifest")" = 'std/socket' ]
 unshare --user --map-root-user --net sh -eu -c '
@@ -181,24 +181,24 @@ grep -Fxq 'owned sockets ok' "$work/output"
 
 reject() {
     diagnostic=$1
-    cat > "$work/package/src/main.ail"
+    cat > "$work/package/src/main.aila"
     status=0
     "$compiler" --check --manifest-path "$manifest" 2> "$work/error" || status=$?
     [ "$status" = 2 ]
     grep -Fq "$diagnostic" "$work/error"
 }
 
-reject "SAFE002 standard library export has no safe interface 'tcpSocket'" <<'AILANG'
+reject "SAFE002 standard library export has no safe interface 'tcpSocket'" <<'AILA'
 import { tcpSocket } from "std/net";
 tcpSocket();
-AILANG
-reject "OWN001 a resource needs use or give and an owner for each result 'Socket'" <<'AILANG'
+AILA
+reject "OWN001 a resource needs use or give and an owner for each result 'Socket'" <<'AILA'
 const socket = Socket(4);
-AILANG
-reject "OWN007 resource is not live on every path to this operation 'socket'" <<'AILANG'
+AILA
+reject "OWN007 resource is not live on every path to this operation 'socket'" <<'AILA'
 import { tcp4, close, localPort } from "std/socket";
 const socket = tcp4();
 close(give socket);
 localPort(use socket);
-AILANG
+AILA
 printf '%s\n' 'Owned TCP, UDP and Unix sockets, bounded transfers and worker ownership verified.'

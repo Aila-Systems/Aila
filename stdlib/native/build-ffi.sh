@@ -8,9 +8,9 @@ if [ "${1:-}" = --macos ]; then
         3:c) standard=c11 ;;
         3:cpp) standard=c++17 ;;
         2:)
-            sysroot=${AILANG_DARWIN_LIBFFI:?set AILANG_DARWIN_LIBFFI to the arm64 libffi installation}
+            sysroot=${AILA_DARWIN_LIBFFI:?set AILA_DARWIN_LIBFFI to the arm64 libffi installation}
             macos_compile c -std=c11 -O2 -g0 -Wall -Wextra -Werror -dynamiclib -fvisibility=hidden \
-                -Wl,-S,-install_name,@rpath/libailang-ffi.dylib \
+                -Wl,-S,-install_name,@rpath/libaila-ffi.dylib \
                 "-I$sysroot/include" "$1" "$sysroot/lib/libffi.a" -o "$2"
             exit
             ;;
@@ -35,9 +35,9 @@ if [ "${1:-}" = --windows ]; then
             -shared -static "$linker_flags" "$1" -o "$2"
     fi
     if [ "$#" -ne 2 ]; then exit 2; fi
-    sysroot=${AILANG_MINGW_SYSROOT:-/usr/x86_64-w64-mingw32/sys-root/mingw}
+    sysroot=${AILA_MINGW_SYSROOT:-/usr/x86_64-w64-mingw32/sys-root/mingw}
     if [ ! -r "$sysroot/include/ffi.h" ] || [ ! -r "$sysroot/lib/libffi.a" ]; then
-        printf 'Windows FFI needs MinGW-w64 libffi headers and libffi.a in %s. Set AILANG_MINGW_SYSROOT.\n' "$sysroot" >&2
+        printf 'Windows FFI needs MinGW-w64 libffi headers and libffi.a in %s. Set AILA_MINGW_SYSROOT.\n' "$sysroot" >&2
         exit 2
     fi
     exec "${MINGW_CC:-x86_64-w64-mingw32-gcc}" -std=c11 -O2 -Wall -Wextra -Werror \
@@ -51,14 +51,14 @@ sysroot=
 case "${1:-}" in
     --aarch64)
         triplet=aarch64-linux-gnu
-        sysroot=${AILANG_AARCH64_SYSROOT:?set AILANG_AARCH64_SYSROOT to the AArch64 FFI sysroot}
+        sysroot=${AILA_AARCH64_SYSROOT:?set AILA_AARCH64_SYSROOT to the AArch64 FFI sysroot}
         compile_c=${AARCH64_CC:-aarch64-linux-gnu-gcc}
         compile_cxx=${AARCH64_CXX:-aarch64-linux-gnu-g++}
         shift
         ;;
     --riscv64)
         triplet=riscv64-linux-gnu
-        sysroot=${AILANG_RISCV64_SYSROOT:?set AILANG_RISCV64_SYSROOT to the RISC-V FFI sysroot}
+        sysroot=${AILA_RISCV64_SYSROOT:?set AILA_RISCV64_SYSROOT to the RISC-V FFI sysroot}
         compile_c=${RISCV64_CC:-riscv64-linux-gnu-gcc}
         compile_cxx=${RISCV64_CXX:-riscv64-linux-gnu-g++}
         shift
@@ -95,11 +95,11 @@ if [ -n "$sysroot" ]; then
     case "$ffi_include" in "$sysroot"/*) ;; *) ffi_include=$sysroot$ffi_include ;; esac
     case "$ffi_lib" in "$sysroot"/*) ;; *) ffi_lib=$sysroot$ffi_lib ;; esac
     run_compiler "$compile_c" -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC -fvisibility=hidden \
-        -Wl,-soname,libailang-ffi.so,-z,relro,-z,now \
+        -Wl,-soname,libaila-ffi.so,-z,relro,-z,now \
         "-I$ffi_include" "$1" "-L$ffi_lib" -lffi -ldl -o "$2"
 fi
 ffi_cflags=$(pkg-config --cflags libffi)
 ffi_libs=$(pkg-config --libs libffi)
 run_compiler "$compile_c" -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC -fvisibility=hidden \
-    -Wl,-soname,libailang-ffi.so,-z,relro,-z,now \
+    -Wl,-soname,libaila-ffi.so,-z,relro,-z,now \
     $ffi_cflags "$1" $ffi_libs -ldl -o "$2"

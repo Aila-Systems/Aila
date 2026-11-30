@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    printf '%s\n' 'usage: sh bootstrap/package-sdk.sh OUTPUT.tar.gz [INSTALLED_AILANGC]' >&2
+    printf '%s\n' 'usage: sh bootstrap/package-sdk.sh OUTPUT.tar.gz [INSTALLED_AILAC]' >&2
     exit 2
 fi
 archive=$(realpath -m -- "$1")
 cd "$(dirname "$0")/.."
-compiler=$(realpath -e -- "${2:-target/native/ailangc}")
+compiler=$(realpath -e -- "${2:-target/native/ailac}")
 installed=$(dirname -- "$compiler")
 architecture=$("$compiler" --require-target backend --target native | tr -d '\000')
 case "$architecture" in
@@ -21,26 +21,26 @@ esac
 
 destination=$(dirname -- "$archive")
 mkdir -p -- "$destination"
-work=$(mktemp -d "$destination/.ailang-release.XXXXXX")
+work=$(mktemp -d "$destination/.aila-release.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 release=$work/sdk
 mkdir "$release"
-"$compiler" --package --manifest-path tools/cli/ailang.toml -o "$release/ailang"
-cp -p -- "$compiler" "$release/ailangc"
-cp -p -- "$installed/ailang-build" "$installed/ailang-fmt" "$release/"
+"$compiler" --package --manifest-path tools/cli/aila.toml -o "$release/aila"
+cp -p -- "$compiler" "$release/ailac"
+cp -p -- "$installed/aila-build" "$installed/aila-fmt" "$release/"
 cp -a -- "$(realpath -e -- "$installed/stdlib")" "$release/stdlib"
 
-comparison=$release/share/ailang
+comparison=$release/share/aila
 mkdir -p "$comparison/native"
 : > "$comparison/.installed-sdk"
-install -m 0755 native/ailang "$comparison/native/ailang"
+install -m 0755 native/aila "$comparison/native/aila"
 install -m 0644 native/compare-report.awk "$comparison/native/compare-report.awk"
 for package in examples/packet tools/packet tools/rule-text; do
     mkdir -p "$comparison/$package"
-    cp -R "$package/ailang.toml" "$package/src" "$comparison/$package/"
+    cp -R "$package/aila.toml" "$package/src" "$comparison/$package/"
 done
 
-for tool in ailang ailangc ailang-build ailang-fmt; do
+for tool in aila ailac aila-build aila-fmt; do
     test -x "$release/$tool"
     if [ "$(od -An -j18 -N2 -tx1 "$release/$tool" | tr -d ' \n')" != "$machine" ]; then
         printf 'Architecture of %s does not match %s.\n' "$tool" "$architecture" >&2
@@ -54,9 +54,9 @@ for tool in ailang ailangc ailang-build ailang-fmt; do
     fi
 done
 
-compiler_hash=$(sha256sum "$release/ailangc")
-launcher_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' tools/cli/ailang.toml)
-sdk_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$release/stdlib/ailang.toml")
+compiler_hash=$(sha256sum "$release/ailac")
+launcher_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' tools/cli/aila.toml)
+sdk_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$release/stdlib/aila.toml")
 test -n "$launcher_version"
 test -n "$sdk_version"
 {
@@ -64,9 +64,9 @@ test -n "$sdk_version"
     printf 'compiler-sha256\t%s\n' "${compiler_hash%% *}"
     printf 'launcher-version\t%s\n' "$launcher_version"
     printf 'sdk-version\t%s\n' "$sdk_version"
-    printf '%s\n' 'linker	ailangc native ELF64' 'dynamic-libraries	none'
+    printf '%s\n' 'linker	ailac native ELF64' 'dynamic-libraries	none'
 } > "$release/build-info.tsv"
-(cd "$release" && sha256sum ailang ailangc ailang-build ailang-fmt > SHA256SUMS)
+(cd "$release" && sha256sum aila ailac aila-build aila-fmt > SHA256SUMS)
 
 tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
     -cf "$work/sdk.tar" -C "$release" .

@@ -9,25 +9,25 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-cli = Path(__file__).resolve().with_name("ailang")
+cli = Path(__file__).resolve().with_name("aila")
 host = "x86_64-unknown-linux-gnu"
 arm = "aarch64-unknown-linux-gnu"
 
 
-with TemporaryDirectory(prefix="ailang jobs данные ") as directory:
+with TemporaryDirectory(prefix="aila jobs данные ") as directory:
     root = Path(directory)
-    manifest = root / "ailang.toml"
+    manifest = root / "aila.toml"
     manifest.write_text('[workspace]\nmembers = ["first", "second"]\ntarget-dir = "build output"\n')
-    for name, text in (("first", 'import { code } from "generated/code.ail"; write(code());'),
+    for name, text in (("first", 'import { code } from "generated/code.aila"; write(code());'),
                        ("second", 'write("B");')):
         package = root / name
         (package / "src").mkdir(parents=True)
         package_manifest = f'[package]\nname = "{name}"\nversion = "0.1.0"\nmode = "raw"\n'
         if name == "first":
-            package_manifest += '[generate.code]\ntool = "src/generate.ail"\noutput = "code.ail"\n'
-        (package / "ailang.toml").write_text(package_manifest)
-        (package / "src/main.ail").write_text(text + "\n")
-    generator = root / "first/src/generate.ail"
+            package_manifest += '[generate.code]\ntool = "src/generate.aila"\noutput = "code.aila"\n'
+        (package / "aila.toml").write_text(package_manifest)
+        (package / "src/main.aila").write_text(text + "\n")
+    generator = root / "first/src/generate.aila"
     normal = """\
 import { fileAppend, fileClose } from "std/fs";
 import { fileWriteAll } from "std/io";
@@ -100,20 +100,20 @@ while (monotonicMillis() - started < 30000) {}
         assert subprocess.check_output([image(name, host, "release")], timeout=10) == byte
 
     for name in ("first", "second"):
-        (root / name / "src/main.ail").write_text("const missing = ;\n")
+        (root / name / "src/main.aila").write_text("const missing = ;\n")
     invalid = invoke("check", "--jobs", "4", "--diagnostics=json", status=2)
     issues = [json.loads(line) for line in invalid.stderr.splitlines()]
     assert [Path(issue["path"]).parent.parent.name for issue in issues if issue["path"]] == ["first", "second"]
-    assert not list(output.rglob(".ailang-job-*"))
+    assert not list(output.rglob(".aila-job-*"))
     assert b"CLI001" in invoke("build", "--diagnostics=json", "--jobs", "0", status=2).stderr
 
 print("Concurrent workspaces preserve target outputs and ordered diagnostics and recover after cancellation.")
 
-with TemporaryDirectory(prefix="ailang generator jobs данные ") as directory:
+with TemporaryDirectory(prefix="aila generator jobs данные ") as directory:
     root = Path(directory)
     source = root / "src"
     source.mkdir()
-    manifest = root / "ailang.toml"
+    manifest = root / "aila.toml"
     manifest.write_text("""\
 [package]
 name = "generators"
@@ -121,16 +121,16 @@ version = "0.1.0"
 mode = "raw"
 
 [generate.alpha]
-tool = "src/alpha.ail"
-output = "alpha.ail"
+tool = "src/alpha.aila"
+output = "alpha.aila"
 
 [generate.beta]
-tool = "src/beta.ail"
-output = "beta.ail"
+tool = "src/beta.aila"
+output = "beta.aila"
 """)
-    (source / "main.ail").write_text("""\
-import { alpha } from "generated/alpha.ail";
-import { beta } from "generated/beta.ail";
+    (source / "main.aila").write_text("""\
+import { alpha } from "generated/alpha.aila";
+import { beta } from "generated/beta.aila";
 write(alpha());
 write(beta());
 """)
@@ -150,7 +150,7 @@ if (fd < 0 || fileClose(fd) < 0) {{ fail(); }}
 const started = monotonicMillis();
 while (monotonicMillis() - started < 30000) {{}}
 ''' + program
-            (source / f"{name}.ail").write_text(program)
+            (source / f"{name}.aila").write_text(program)
 
     def build(output, jobs):
         return [cli, "build", *common, "--target-dir", output, "--jobs", str(jobs)]

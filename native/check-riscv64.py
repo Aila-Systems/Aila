@@ -10,12 +10,12 @@ from tempfile import TemporaryDirectory
 from linux_files import check_linux_files, check_linux_ownership
 from linux_process import check_linux_process
 
-compiler = os.environ.get("AILANGC", "target/native/ailangc")
-runner = os.environ.get("AILANG_RISCV64_RUNNER")
+compiler = os.environ.get("AILAC", "target/native/ailac")
+runner = os.environ.get("AILA_RISCV64_RUNNER")
 if runner and "/" in runner:
     runner = os.path.abspath(runner)
 target = "riscv64-unknown-linux-gnu"
-cli = Path(__file__).resolve().with_name("ailang")
+cli = Path(__file__).resolve().with_name("aila")
 
 
 def invoke(*argv, stdin=b"", status=0, cwd=None):
@@ -44,9 +44,9 @@ def verify_elf(image):
     return elf
 
 
-with TemporaryDirectory(prefix="ailang-riscv64-") as directory:
+with TemporaryDirectory(prefix="aila-riscv64-") as directory:
     root = Path(directory)
-    source = root / "binary.ail"
+    source = root / "binary.aila"
     source.write_text("""\
 function fib(n) {
     if (n < 2) { return n; }
@@ -166,7 +166,7 @@ write("ownership ok\\n");
     check_linux_process(invoke, compiler, runner, target, root, source, image)
 
     bytecode = root / "echo.alc"
-    invoke(cli, "core", "compile", cli.parent.parent / "examples/core/echo.ail", bytecode)
+    invoke(cli, "core", "compile", cli.parent.parent / "examples/core/echo.aila", bytecode)
     invoke(cli, "core", "link", bytecode, image, "--target", target)
     verify_elf(image)
     if runner:

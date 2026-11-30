@@ -1,0 +1,319 @@
+import { appendByte, bufferByteAt, bufferLength, bufferRemaining, clearBuffer } from "./buffers.aila";
+import { allocateShared, lockShared as lock, notifyShared as changed, sharedCell,
+    sharedRevision as revision, storeShared, unlockShared as unlock, waitSharedChange as waitForChange } from "./state.aila";
+import { checkedAddI64 } from "../int.aila";
+import { monotonicMillis } from "../time.aila";
+
+// Shared rows: next, allocated cells, ID (0 if retired), capacity, byte
+// limit, waiter limit, head, count, closed, manual clock, clock value,
+// last ticket and waiter count. Each waiter stores tag, ticket and cancel
+// flag. The ring follows the waiters, with a length cell per message.
+function headerSize() { return 13; }
+
+function findQueue(id: i64) -> i64 {
+    if (id <= 0) { return 0; }
+    let row = sharedCell(4);
+    while (row > 0) {
+        if (sharedCell(row + 2) === id) { return row; }
+        row = sharedCell(row);
+    }
+    return 0;
+}
+
+function requireQueue(id: i64) -> i64 {
+    const row = findQueue(id);
+    if (row === 0) { throw -32; }
+    return row;
+}
+
+function initializeQueue(capacity: i64, maxBytes: i64, maxWaiters: i64, manual: i64) -> i64 {
+    const size = headerSize() + maxWaiters * 3 + capacity * (maxBytes + 1);
+    let row = sharedCell(4);
+    while (row > 0 && (sharedCell(row + 2) !== 0 || sharedCell(row + 1) < size)) {
+        row = sharedCell(row);
+    }
+    if (row <= 0) {
+        row = allocateShared(size);
+        storeShared(row, sharedCell(4));
+        storeShared(row + 1, size);
+        storeShared(4, row);
+    }
+    const id = checkedAddI64(sharedCell(5), 1);
+    storeShared(5, id);
+    storeShared(row + 3, capacity);
+    storeShared(row + 4, maxBytes);
+    storeShared(row + 5, maxWaiters);
+    storeShared(row + 9, manual !== 0);
+    let offset = 6;
+    while (offset < headerSize() + maxWaiters * 3) {
+        if (offset !== 9) { storeShared(row + offset, 0); }
+        offset = offset + 1;
+    }
+    storeShared(row + 2, id);
+    return id;
+}
+
+export function createQueue(capacity: i64, maxBytes: i64, maxWaiters: i64, manual: i64) -> i64 {
+    if (capacity < 1 || capacity > 65536 || maxBytes < 0 || maxBytes > 1048576
+        || maxWaiters < 1 || maxWaiters > 65536) { throw -2101; }
+    lock();
+    let id = 0;
+    try { id = initializeQueue(capacity, maxBytes, maxWaiters, manual); }
+    catch (error) { unlock(); throw error; }
+    unlock();
+    return id;
+}
+
+function queueClock(row: i64) -> i64 {
+    if (sharedCell(row + 9)) { return sharedCell(row + 10); }
+    const now = monotonicMillis();
+    if (now < 0) { throw now; }
+    return now;
+}
+
+function waitDelay(row: i64, deadline: i64) -> i64 {
+    if (deadline === -1) { return -1; }
+    const left = deadline - queueClock(row);
+    if (left <= 0) { return 0; }
+    if (sharedCell(row + 9)) { return -1; }
+    return left;
+}
+
+function queueEnd(row: i64) -> i64 { return row + headerSize() + 3 * sharedCell(row + 5); }
+
+function findWaiter(row: i64, tag: i64) -> i64 {
+    const end = queueEnd(row);
+    let waiter = row + headerSize();
+    while (waiter < end && sharedCell(waiter) !== tag) { waiter = waiter + 3; }
+    if (waiter === end) { return 0; }
+    return waiter;
+}
+
+function firstWaiter(row: i64) -> i64 {
+    if (!sharedCell(row + 12)) { return 0; }
+    const end = queueEnd(row);
+    let cursor = row + headerSize();
+    let first = 0;
+    while (cursor < end) {
+        if (sharedCell(cursor) !== 0 && !sharedCell(cursor + 2)
+            && (first === 0 || sharedCell(cursor + 1) < sharedCell(first + 1))) { first = cursor; }
+        cursor = cursor + 3;
+    }
+    return first;
+}
+
+function joinWaiting(row: i64, tag: i64) -> i64 {
+    if (findWaiter(row, tag) !== 0) { return -114; }
+    const waiter = findWaiter(row, 0);
+    if (waiter === 0) { return -105; }
+    let ticket = 1;
+    if (sharedCell(row + 12)) { ticket = checkedAddI64(sharedCell(row + 11), 1); }
+    storeShared(row + 11, ticket);
+    storeShared(waiter + 1, ticket);
+    storeShared(waiter + 2, 0);
+    storeShared(waiter, tag);
+    storeShared(row + 12, sharedCell(row + 12) + 1);
+    changed();
+    return waiter;
+}
+
+function stopWaiting(row: i64, waiter: i64) {
+    if (waiter === 0) { return; }
+    storeShared(waiter, 0);
+    storeShared(row + 12, sharedCell(row + 12) - 1);
+    changed();
+}
+
+function push(row: i64, use payload: Buffer<Byte>, size: i64) {
+    const count = sharedCell(row + 7);
+    const index = (sharedCell(row + 6) + count) % sharedCell(row + 3);
+    const slot = queueEnd(row) + index * (sharedCell(row + 4) + 1);
+    let offset = 0;
+    while (offset < size) {
+        storeShared(slot + 1 + offset, bufferByteAt(use payload, offset));
+        offset = offset + 1;
+    }
+    storeShared(slot, size);
+    storeShared(row + 7, count + 1);
+    clearBuffer(use payload);
+    changed();
+}
+
+function pull(row: i64, use target: Buffer<Byte>) -> i64 {
+    const index = sharedCell(row + 6);
+    const slot = queueEnd(row) + index * (sharedCell(row + 4) + 1);
+    const size = sharedCell(slot);
+    if (size > bufferRemaining(use target)) { return -28; }
+    let offset = 0;
+    while (offset < size) {
+        appendByte(use target, sharedCell(slot + 1 + offset));
+        offset = offset + 1;
+    }
+    storeShared(slot, 0);
+    storeShared(row + 6, (index + 1) % sharedCell(row + 3));
+    storeShared(row + 7, sharedCell(row + 7) - 1);
+    changed();
+    return size;
+}
+
+export function sendQueue(id: i64, tag: i64, use payload: Buffer<Byte>, deadline: i64, blocking: i64) -> i64 {
+    if (tag <= 0 || deadline < -1) { return -22; }
+    const size = bufferLength(use payload);
+    let waiter = 0;
+    while (true) {
+        let row = 0;
+        let seen = 0;
+        let delay = -1;
+        let status = -11;
+        lock();
+        try {
+            row = findQueue(id);
+            if (row === 0 || sharedCell(row + 8)) { status = -32; }
+            else if (waiter !== 0 && sharedCell(waiter + 2)) { status = -125; }
+            else if (size > sharedCell(row + 4)) { status = -90; }
+            else {
+                delay = waitDelay(row, deadline);
+                if (delay === 0) { status = -110; }
+                else if (sharedCell(row + 7) < sharedCell(row + 3) && firstWaiter(row) === waiter
+                    && (waiter !== 0 || !sharedCell(row + 12) || findWaiter(row, tag) === 0)) {
+                        push(row, use payload, size);
+                        status = 0;
+                    } else if (blocking && waiter === 0) {
+                        const registered = joinWaiting(row, tag);
+                        if (registered < 0) { status = registered; }
+                        else { waiter = registered; }
+                    }
+            }
+            if (status !== -11 || !blocking) { stopWaiting(row, waiter); }
+            seen = revision();
+        } catch (error) {
+            stopWaiting(row, waiter);
+            unlock();
+            return error;
+        }
+        unlock();
+        if (status !== -11 || !blocking) { return status; }
+        try { waitForChange(seen, delay); }
+        catch (error) {
+            lock();
+            stopWaiting(row, waiter);
+            unlock();
+            return error;
+        }
+    }
+    return -5;
+}
+
+export function receiveQueue(id: i64, use target: Buffer<Byte>, deadline: i64, blocking: i64) -> i64 {
+    if (deadline < -1) { return -22; }
+    while (true) {
+        let seen = 0;
+        let delay = -1;
+        let status = -11;
+        lock();
+        try {
+            const row = findQueue(id);
+            if (row === 0) { status = -32; }
+            else if (!sharedCell(row + 7) && sharedCell(row + 8)) { status = -32; }
+            else {
+                delay = waitDelay(row, deadline);
+                if (delay === 0) { status = -110; }
+                else if (sharedCell(row + 7)) { status = pull(row, use target); }
+            }
+            seen = revision();
+        } catch (error) { unlock(); throw error; }
+        unlock();
+        if (status !== -11 || !blocking) { return status; }
+        waitForChange(seen, delay);
+    }
+    return -5;
+}
+
+export function observeQueue(id: i64, selector: i64) -> i64 {
+    lock();
+    let result = 0;
+    try {
+        const row = requireQueue(id);
+        if (selector === 0) { result = sharedCell(row + 7); }
+        else if (selector === 1) { result = sharedCell(row + 12); }
+        else { result = queueClock(row); }
+    } catch (error) { unlock(); throw error; }
+    unlock();
+    return result;
+}
+
+export function waitQueueSenders(id: i64, minimum: i64, deadline: i64) -> i64 {
+    if (minimum < 1 || deadline < -1) { return -22; }
+    while (true) {
+        let seen = 0;
+        let delay = -1;
+        let status = -11;
+        lock();
+        try {
+            const row = requireQueue(id);
+            if (minimum > sharedCell(row + 5)) { status = -22; }
+            else if (sharedCell(row + 12) >= minimum) { status = 0; }
+            else if (sharedCell(row + 8)) { status = -32; }
+            else {
+                delay = waitDelay(row, deadline);
+                if (delay === 0) { status = -110; }
+            }
+            seen = revision();
+        } catch (error) { unlock(); throw error; }
+        unlock();
+        if (status !== -11) { return status; }
+        waitForChange(seen, delay);
+    }
+    return -5;
+}
+
+export function cancelQueueSender(id: i64, tag: i64) -> i64 {
+    if (tag <= 0) { throw -22; }
+    lock();
+    let cancelled = false;
+    try {
+        const row = requireQueue(id);
+        const waiter = findWaiter(row, tag);
+        cancelled = !sharedCell(row + 8) && waiter !== 0 && !sharedCell(waiter + 2);
+        if (cancelled) { storeShared(waiter + 2, true); changed(); }
+    } catch (error) { unlock(); throw error; }
+    unlock();
+    return cancelled;
+}
+
+export function advanceQueueClock(id: i64, milliseconds: i64) {
+    if (milliseconds < 0) { throw -22; }
+    lock();
+    try {
+        const row = requireQueue(id);
+        if (!sharedCell(row + 9)) { throw -95; }
+        storeShared(row + 10, checkedAddI64(sharedCell(row + 10), milliseconds));
+        changed();
+    } catch (error) { unlock(); throw error; }
+    unlock();
+}
+
+export function closeQueue(id: i64) {
+    lock();
+    try {
+        const row = requireQueue(id);
+        storeShared(row + 8, true);
+        changed();
+    } catch (error) { unlock(); throw error; }
+    unlock();
+}
+
+export function retireQueue(id: i64) -> i64 {
+    lock();
+    let discarded = 0;
+    try {
+        const row = requireQueue(id);
+        if (!sharedCell(row + 8) || sharedCell(row + 12)) { throw -16; }
+        discarded = sharedCell(row + 7);
+        storeShared(row + 7, 0);
+        storeShared(row + 2, 0);
+        changed();
+    } catch (error) { unlock(); throw error; }
+    unlock();
+    return discarded;
+}

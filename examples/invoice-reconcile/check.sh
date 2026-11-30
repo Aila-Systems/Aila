@@ -14,7 +14,7 @@ for profile in debug release; do
     record_example_profile "$profile" START
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
-    native/ailang build ${flag:+"$flag"} --manifest-path examples/invoice-reconcile/ailang.toml --target-dir "$work/build"
+    native/aila build ${flag:+"$flag"} --manifest-path examples/invoice-reconcile/aila.toml --target-dir "$work/build"
     program=$work/build/$profile/invoice-reconcile
     "$program" < "$work/input" > "$work/actual"
     cmp "$work/expected" "$work/actual"

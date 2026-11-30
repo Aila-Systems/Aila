@@ -11,8 +11,8 @@ printf '%s\n' 'é' '1.234.567' '29. März 2026' 'de-DE: ä, z' 'sv-SE: z, ä' > 
 for profile in debug release; do
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
-    native/ailang test ${flag:+"$flag"} --manifest-path examples/localization/ailang.toml --target-dir "$work/build"
-    native/ailang build ${flag:+"$flag"} --manifest-path examples/localization/ailang.toml --target-dir "$work/build"
+    native/aila test ${flag:+"$flag"} --manifest-path examples/localization/aila.toml --target-dir "$work/build"
+    native/aila build ${flag:+"$flag"} --manifest-path examples/localization/aila.toml --target-dir "$work/build"
     program=$work/build/$profile/localization
     LC_ALL=C TZ=Pacific/Kiritimati "$program" > "$work/first"
     LC_ALL=C.UTF-8 TZ=America/Los_Angeles "$program" > "$work/second"

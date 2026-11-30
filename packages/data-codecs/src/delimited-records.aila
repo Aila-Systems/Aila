@@ -1,0 +1,164 @@
+import { byteLength } from "std/bytes";
+import { I64List } from "std/collections";
+import { String, decodeUtf8 } from "std/string";
+import { CodecDiagnostic } from "./codec.aila";
+import { DelimitedReader, DelimitedRowWriter } from "./delimited.aila";
+import { DataRecord } from "./record.aila";
+import { DataSchema } from "./schema.aila";
+import { setFromText, valueText } from "./text-values.aila";
+
+// Empty markers disable the respective representation. Known text is checked
+// for collisions so an encoded value is never decoded as a missing value.
+export class DelimitedValues {
+    missing: String;
+    empty: String;
+    hasMissing: i64;
+    hasNull: i64;
+
+    init(absentMarker: Bytes, nullMarker: Bytes) {
+        if (byteLength(nullMarker) > 0 && absentMarker === nullMarker) { throw -17; }
+        self.missing = decodeUtf8(absentMarker);
+        self.empty = decodeUtf8(nullMarker);
+        self.hasMissing = byteLength(absentMarker) > 0;
+        self.hasNull = byteLength(nullMarker) > 0;
+    }
+
+    public method decode(view self, view schema: DataSchema, index: i64, view text: String, use row: DataRecord) {
+        if (self.hasMissing && self.missing.equals(view text)) { (use row).setAbsent(index); }
+        else if (self.hasNull && self.empty.equals(view text)) { (use row).setNull(view schema, index); }
+        else { setFromText(view schema, index, view text, use row); }
+    }
+
+    public method encode(view self, view schema: DataSchema, index: i64, view row: DataRecord) -> String {
+        const status = row.status(index);
+        if (status === Bytes("absent")) {
+            if (!self.hasMissing) { throw -22; }
+            return self.missing.slice(0, self.missing.byteLength());
+        }
+        if (status === Bytes("null")) {
+            if (!self.hasNull) { throw -22; }
+            return self.empty.slice(0, self.empty.byteLength());
+        }
+        if (status !== Bytes("known")) { throw -22; }
+        const text: String = valueText(view schema, index, view row);
+        if ((self.hasMissing && self.missing.equals(view text)) || (self.hasNull && self.empty.equals(view text))) {
+            throw -22;
+        }
+        return give text;
+    }
+}
+
+export class DelimitedRecords {
+    reader: DelimitedReader;
+    staging: DataRecord;
+    columns: I64List;
+    withHeader: i64;
+    haveColumns: i64;
+
+    init(take reader: DelimitedReader, view schema: DataSchema, maxPayload: i64, header: i64) {
+        self.reader = give reader;
+        self.staging = new DataRecord(view schema, maxPayload);
+        self.columns = new I64List(0, schema.fieldCount());
+        self.withHeader = header !== 0;
+        self.haveColumns = false;
+    }
+
+    method readColumns(use self, view schema: DataSchema, use diagnostic: CodecDiagnostic) io {
+        (use self.columns).clear();
+        let count = schema.fieldCount();
+        if (self.withHeader) {
+            if (!(use self.reader).next(use diagnostic)) { throw -61; }
+            count = self.reader.fieldCount();
+            if (count > schema.fieldCount()) { throw -22; }
+        }
+        let column = 0;
+        while (column < count) {
+            let field = column;
+            if (self.withHeader) {
+                const name: String = self.reader.field(column);
+                field = schema.indexOfName(view name);
+                if (field < 0) { throw -2; }
+                let prior = 0;
+                while (prior < column) {
+                    if (self.columns.at(prior) === field) { throw -17; }
+                    prior = prior + 1;
+                }
+            }
+            (use self.columns).append(field);
+            column = column + 1;
+        }
+        self.haveColumns = true;
+    }
+
+    public method next(use self, view schema: DataSchema, view values: DelimitedValues,
+        use row: DataRecord, use diagnostic: CodecDiagnostic) -> i64 io {
+        row.requireSchema(view schema);
+        self.staging.requireSchema(view schema);
+        (use diagnostic).clear(Bytes("decode"));
+        let field = -1;
+        try {
+            if (!self.haveColumns) { (use self).readColumns(view schema, use diagnostic); }
+            if (!(use self.reader).next(use diagnostic)) { return false; }
+            if (self.reader.fieldCount() > self.columns.length()) { throw -22; }
+            (use self.staging).clear();
+            let column = 0;
+            while (column < self.reader.fieldCount()) {
+                field = self.columns.at(column);
+                const text: String = self.reader.field(column);
+                values.decode(view schema, field, view text, use self.staging);
+                column = column + 1;
+            }
+            field = self.staging.firstUnwritable(view schema);
+            if (field >= 0) { throw -22; }
+            (use self.staging).locate(self.reader.rowId(), self.reader.byteStart(), self.reader.byteEnd());
+            (use row).copyFrom(view self.staging);
+            return true;
+        } catch (code) {
+            if (diagnostic.code() === 0) {
+                let category = Bytes("InvalidField");
+                if (!self.haveColumns) { category = Bytes("InvalidHeader"); }
+                else if (code === -28) { category = Bytes("LimitExceeded"); }
+                else if (code === -95) { category = Bytes("UnsupportedField"); }
+                (use diagnostic).failure(code, category, self.reader.rowId(), field,
+                    self.reader.byteStart(), self.reader.byteEnd());
+            }
+            throw code;
+        }
+        return false;
+    }
+}
+
+export function encodeDelimitedHeader(view schema: DataSchema, use output: DelimitedRowWriter) -> Buffer<Byte> {
+    (use output).begin();
+    let field = 0;
+    while (field < schema.fieldCount()) {
+        const name: String = schema.fieldName(field);
+        (use output).field(view name, field + 1 === schema.fieldCount());
+        field = field + 1;
+    }
+    return output.bytes();
+}
+
+export function encodeDelimitedRecord(view schema: DataSchema, view values: DelimitedValues,
+    view row: DataRecord, use output: DelimitedRowWriter, use diagnostic: CodecDiagnostic) -> Buffer<Byte> {
+    (use diagnostic).clear(Bytes("encode"));
+    let field = row.firstUnwritable(view schema);
+    try {
+        if (field >= 0) { throw -22; }
+        (use output).begin();
+        field = 0;
+        while (field < schema.fieldCount()) {
+            const text: String = values.encode(view schema, field, view row);
+            (use output).field(view text, field + 1 === schema.fieldCount());
+            field = field + 1;
+        }
+        return output.bytes();
+    } catch (code) {
+        let category = Bytes("Unrepresentable");
+        if (code === -28) { category = Bytes("LimitExceeded"); }
+        if (code === -95) { category = Bytes("UnsupportedField"); }
+        (use diagnostic).failure(code, category, row.rowId(), field, row.byteStart(), row.byteEnd());
+        throw code;
+    }
+    throw -22;
+}

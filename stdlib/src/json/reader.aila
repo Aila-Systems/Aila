@@ -1,0 +1,478 @@
+import { appendByte, clearBuffer } from "../bytes.aila";
+import { I64List } from "../collections.aila";
+import { bufferReadByte, bufferReadToken } from "../internal/buffers.aila";
+import { hexDigitValue } from "../internal/hex.aila";
+import { BufferedReader, Reader } from "../stream.aila";
+import { String } from "../string.aila";
+import { utf8LeadValue, utf8LeadWidth, utf8Width } from "../text.aila";
+
+enum Token { None, ObjectStart, ObjectEnd, ArrayStart, ArrayEnd, Name, String, Number, Boolean, Null }
+enum Lexical { Idle, Quoted, Number, Literal }
+enum Quoted { Content, Escape, Hex, LowSlash, LowEscape, LowHex }
+enum Number { Sign, Zero, Whole, Point, Fraction, Exponent, ExponentSign, ExponentDigits }
+
+function whitespace(byte: i64) -> i64 { return byte === 32 || byte === 9 || byte === 10 || byte === 13; }
+function digit(byte: i64) -> i64 { return byte >= 48 && byte <= 57; }
+function boundary(byte: i64) -> i64 {
+    return byte < 0 || whitespace(byte) || byte === 44 || byte === 93 || byte === 125;
+}
+
+export class JsonReader {
+    source: BufferedReader;
+    stack: I64List;
+    bytes: Buffer<Byte>;
+    bytesToken: i64;
+    tokenLimit: i64;
+    depthLimit: i64;
+    size: i64;
+    current: Token;
+    lexical: Lexical;
+    upcoming: Token;
+    tokenOffset: i64;
+    tokenDepth: i64;
+    reservedByte: i64;
+    reservedOffset: i64;
+    rootStarted: i64;
+    ended: i64;
+    error: i64;
+    errorOffset: i64;
+
+    quotePhase: Quoted;
+    escapeOffset: i64;
+    hexCount: i64;
+    hexValue: i64;
+    highSurrogate: i64;
+    utf8Offset: i64;
+    utf8Count: i64;
+    utf8Scalar: i64;
+    utf8Size: i64;
+
+    numberPhase: Number;
+    isInteger: i64;
+    literalTail: i64;
+    truth: i64;
+
+    init(take source: Reader, blockSize: i64, maxTokenBytes: i64, maxDepth: i64) {
+        if (maxTokenBytes < 0 || maxDepth < 0) { throw -2101; }
+        const bytes = Buffer.bytes(maxTokenBytes);
+        self.bytesToken = bufferReadToken(use bytes);
+        self.bytes = give bytes;
+        self.source = new BufferedReader(give source, blockSize);
+        self.stack = new I64List(maxDepth, maxDepth);
+        self.tokenLimit = maxTokenBytes;
+        self.depthLimit = maxDepth;
+        self.size = 0;
+        self.current = Token.None;
+        self.lexical = Lexical.Idle;
+        self.upcoming = Token.None;
+        self.tokenOffset = -1;
+        self.tokenDepth = -1;
+        self.reservedByte = -1;
+        self.reservedOffset = -1;
+        self.rootStarted = false;
+        self.ended = false;
+        self.error = 0;
+        self.errorOffset = -1;
+
+        self.quotePhase = Quoted.Content;
+        self.escapeOffset = -1;
+        self.hexCount = 0;
+        self.hexValue = 0;
+        self.highSurrogate = 0;
+        self.utf8Offset = -1;
+        self.utf8Count = 0;
+        self.utf8Scalar = 0;
+        self.utf8Size = 0;
+
+        self.numberPhase = Number.Sign;
+        self.isInteger = false;
+        self.literalTail = 0;
+        self.truth = false;
+    }
+
+    public method isObjectStart(view self) -> i64 { return self.current === Token.ObjectStart; }
+    public method isObjectEnd(view self) -> i64 { return self.current === Token.ObjectEnd; }
+    public method isArrayStart(view self) -> i64 { return self.current === Token.ArrayStart; }
+    public method isArrayEnd(view self) -> i64 { return self.current === Token.ArrayEnd; }
+    public method isName(view self) -> i64 { return self.current === Token.Name; }
+    public method isString(view self) -> i64 { return self.current === Token.String; }
+    public method isNumber(view self) -> i64 { return self.current === Token.Number; }
+    public method isBoolean(view self) -> i64 { return self.current === Token.Boolean; }
+    public method isNull(view self) -> i64 { return self.current === Token.Null; }
+    public method bytePosition(view self) -> i64 {
+        if (self.current === Token.None) { return -1; }
+        return self.tokenOffset;
+    }
+    public method depth(view self) -> i64 {
+        if (self.current === Token.None) { return -1; }
+        return self.tokenDepth;
+    }
+    public method errorByte(view self) -> i64 { return self.errorOffset; }
+
+    method copiedText(view self) -> String {
+        const data = Buffer.bytes(self.size);
+        let index = 0;
+        while (index < self.size) {
+            appendByte(use data, bufferReadByte(self.bytesToken, index));
+            index = index + 1;
+        }
+        const value = new String(give data);
+        return give value;
+    }
+
+    public method text(view self) -> String {
+        if (!self.isName() && !self.isString()) { throw -2110; }
+        const value = self.copiedText();
+        return give value;
+    }
+
+    public method nameEquals(view self, view name: String) -> i64 {
+        if (!self.isName()) { throw -2110; }
+        if (name.byteLength() !== self.size) { return false; }
+        let index = 0;
+        while (index < self.size) {
+            if (bufferReadByte(self.bytesToken, index) !== name.byteAt(index)) { return false; }
+            index = index + 1;
+        }
+        return true;
+    }
+
+    public method numberText(view self) -> String {
+        if (!self.isNumber()) { throw -2110; }
+        const value = self.copiedText();
+        return give value;
+    }
+
+    public method integer(view self) -> i64 {
+        if (!self.isNumber() || !self.isInteger) { throw -2110; }
+        const value = self.copiedText();
+        return value.parseI64();
+    }
+
+    public method boolean(view self) -> i64 {
+        if (!self.isBoolean()) { throw -2110; }
+        return self.truth;
+    }
+
+    method reject(use self, error: i64, offset: i64) {
+        self.error = error;
+        self.errorOffset = offset;
+        throw error;
+    }
+
+    method append(use self, byte: i64, offset: i64) {
+        if (self.size === self.tokenLimit) { (use self).reject(-7, offset); }
+        appendByte(use self.bytes, byte);
+        self.size = self.size + 1;
+    }
+
+    method appendScalar(use self, scalar: i64) {
+        const offset = self.escapeOffset;
+        const width = utf8Width(scalar);
+        if (width < 0) { (use self).reject(-84, offset); }
+        if (width > self.tokenLimit - self.size) { (use self).reject(-7, offset); }
+        if (width === 1) { (use self).append(scalar, offset); return; }
+        let prefix = 192;
+        let place = 64;
+        if (width === 3) { prefix = 224; place = 4096; }
+        if (width === 4) { prefix = 240; place = 262144; }
+        (use self).append(prefix + scalar / place, offset);
+        place = place / 64;
+        while (place > 0) {
+            (use self).append(128 + scalar / place % 64, offset);
+            place = place / 64;
+        }
+    }
+
+    method emit(use self, kind: Token, offset: i64, depth: i64) -> i64 {
+        self.current = kind;
+        self.tokenOffset = offset;
+        self.tokenDepth = depth;
+        return true;
+    }
+
+    method beginToken(use self, lexical: Lexical, kind: Token, offset: i64, depth: i64) {
+        clearBuffer(use self.bytes);
+        self.size = 0;
+        self.lexical = lexical;
+        self.upcoming = kind;
+        self.tokenOffset = offset;
+        self.tokenDepth = depth;
+    }
+
+    method finishToken(use self) -> i64 {
+        self.lexical = Lexical.Idle;
+        return (use self).emit(self.upcoming, self.tokenOffset, self.tokenDepth);
+    }
+
+    method finishWord(use self, byte: i64, offset: i64) -> i64 {
+        if (!boundary(byte)) { (use self).reject(-22, offset); }
+        self.reservedByte = byte;
+        self.reservedOffset = offset;
+        return (use self).finishToken();
+    }
+
+    method startQuoted(use self, kind: Token, offset: i64, depth: i64) {
+        (use self).beginToken(Lexical.Quoted, kind, offset, depth);
+        self.quotePhase = Quoted.Content;
+        self.utf8Count = 0;
+    }
+
+    method continueUtf8(use self, byte: i64, offset: i64) {
+        if (byte < 128 || byte > 191) { (use self).reject(-84, self.utf8Offset); }
+        self.utf8Scalar = self.utf8Scalar * 64 + byte - 128;
+        self.utf8Count = self.utf8Count - 1;
+        if (self.utf8Count === 0 && utf8Width(self.utf8Scalar) !== self.utf8Size) {
+            (use self).reject(-84, self.utf8Offset);
+        }
+        (use self).append(byte, offset);
+    }
+
+    method quotedContent(use self, byte: i64, offset: i64) -> i64 {
+        if (self.utf8Count > 0) { (use self).continueUtf8(byte, offset); return false; }
+        if (byte === 34) { return (use self).finishToken(); }
+        if (byte < 32) { (use self).reject(-22, offset); }
+        if (byte === 92) {
+            self.quotePhase = Quoted.Escape;
+            self.escapeOffset = offset;
+            return false;
+        }
+        if (byte >= 128) {
+            const width = utf8LeadWidth(byte);
+            if (width < 0) { (use self).reject(-84, offset); }
+            self.utf8Offset = offset;
+            self.utf8Count = width - 1;
+            self.utf8Scalar = utf8LeadValue(byte, width);
+            self.utf8Size = width;
+        }
+        (use self).append(byte, offset);
+        return false;
+    }
+
+    method escaped(use self, byte: i64, offset: i64) {
+        if (byte === 117) {
+            self.quotePhase = Quoted.Hex;
+            self.hexValue = 0;
+            self.hexCount = 0;
+            return;
+        }
+        let scalar = byte;
+        if (byte === 98) { scalar = 8; }
+        else if (byte === 102) { scalar = 12; }
+        else if (byte === 110) { scalar = 10; }
+        else if (byte === 114) { scalar = 13; }
+        else if (byte === 116) { scalar = 9; }
+        else if (byte !== 34 && byte !== 47 && byte !== 92) { (use self).reject(-22, offset); }
+        (use self).append(scalar, self.escapeOffset);
+        self.quotePhase = Quoted.Content;
+    }
+
+    method unicodeDigit(use self, byte: i64, offset: i64) {
+        const value = hexDigitValue(byte);
+        if (value < 0) { (use self).reject(-22, offset); }
+        self.hexValue = self.hexValue * 16 + value;
+        self.hexCount = self.hexCount + 1;
+        if (self.hexCount < 4) { return; }
+        let scalar = self.hexValue;
+        if (self.quotePhase === Quoted.LowHex) {
+            if (scalar < 0xdc00 || scalar > 0xdfff) { (use self).reject(-84, self.escapeOffset); }
+            scalar = 0x10000 + (self.highSurrogate - 0xd800) * 1024 + scalar - 0xdc00;
+        } else if (scalar >= 0xd800 && scalar <= 0xdbff) {
+            self.highSurrogate = scalar;
+            self.quotePhase = Quoted.LowSlash;
+            return;
+        }
+        (use self).appendScalar(scalar);
+        self.quotePhase = Quoted.Content;
+    }
+
+    method consumeQuoted(use self, byte: i64, offset: i64) -> i64 {
+        if (self.quotePhase === Quoted.Content) { return (use self).quotedContent(byte, offset); }
+        if (self.quotePhase === Quoted.Escape) { (use self).escaped(byte, offset); }
+        else if (self.quotePhase === Quoted.LowSlash) {
+            if (byte !== 92) { (use self).reject(-84, self.escapeOffset); }
+            self.quotePhase = Quoted.LowEscape;
+        } else if (self.quotePhase === Quoted.LowEscape) {
+            if (byte !== 117) { (use self).reject(-84, self.escapeOffset); }
+            self.quotePhase = Quoted.LowHex;
+            self.hexValue = 0;
+            self.hexCount = 0;
+        } else { (use self).unicodeDigit(byte, offset); }
+        return false;
+    }
+
+    method consumeNumber(use self, byte: i64, offset: i64) -> i64 {
+        const phase = self.numberPhase;
+        if (phase === Number.Sign) {
+            if (!digit(byte)) { (use self).reject(-22, offset); }
+            self.numberPhase = Number.Whole;
+            if (byte === 48) { self.numberPhase = Number.Zero; }
+        } else if (phase === Number.Point) {
+            if (!digit(byte)) { (use self).reject(-22, offset); }
+            self.numberPhase = Number.Fraction;
+        } else if (phase === Number.Exponent || phase === Number.ExponentSign) {
+            if (phase === Number.Exponent && (byte === 43 || byte === 45)) {
+                self.numberPhase = Number.ExponentSign;
+            } else if (digit(byte)) { self.numberPhase = Number.ExponentDigits; }
+            else { (use self).reject(-22, offset); }
+        } else if (byte === 46 && (phase === Number.Whole || phase === Number.Zero)) {
+            self.numberPhase = Number.Point;
+            self.isInteger = false;
+        } else if ((byte === 101 || byte === 69) && phase !== Number.ExponentDigits) {
+            self.numberPhase = Number.Exponent;
+            self.isInteger = false;
+        } else if (!digit(byte) || phase === Number.Zero) {
+            return (use self).finishWord(byte, offset);
+        }
+        (use self).append(byte, offset);
+        return false;
+    }
+
+    method consumeLiteral(use self, byte: i64, offset: i64) -> i64 {
+        if (self.literalTail === 0) { return (use self).finishWord(byte, offset); }
+        if (byte !== self.literalTail % 256) { (use self).reject(-22, offset); }
+        self.literalTail = self.literalTail / 256;
+        return false;
+    }
+
+    method value(use self, byte: i64, offset: i64, depth: i64) -> i64 {
+        if (byte === 123 || byte === 91) {
+            if (depth === self.depthLimit) { (use self).reject(-7, offset); }
+            if (byte === 91) {
+                (use self.stack).append(1);
+                return (use self).emit(Token.ArrayStart, offset, depth);
+            }
+            (use self.stack).append(4);
+            return (use self).emit(Token.ObjectStart, offset, depth);
+        }
+        if (byte === 34) { (use self).startQuoted(Token.String, offset, depth); }
+        else if (byte === 45 || digit(byte)) {
+            (use self).beginToken(Lexical.Number, Token.Number, offset, depth);
+            if (byte === 45) { self.numberPhase = Number.Sign; }
+            else if (byte === 48) { self.numberPhase = Number.Zero; }
+            else { self.numberPhase = Number.Whole; }
+            self.isInteger = true;
+            (use self).append(byte, offset);
+        } else if (byte === 110 || byte === 116 || byte === 102) {
+            let kind = Token.Boolean;
+            if (byte === 110) {
+                kind = Token.Null;
+                self.literalTail = 0x6c6c75; // ull
+            } else if (byte === 116) { self.literalTail = 0x657572; } // rue
+            else { self.literalTail = 0x65736c61; } // alse
+            (use self).beginToken(Lexical.Literal, kind, offset, depth);
+            self.truth = byte === 116;
+        } else { (use self).reject(-22, offset); }
+        return false;
+    }
+
+    // Array states: first value or close (1), comma or close (2), value (3).
+    // Object states: first name or close (4), name (5), colon (6), value (7), comma or close (8).
+    method structure(use self, byte: i64, offset: i64) -> i64 {
+        if (whitespace(byte)) { return false; }
+        const depth = self.stack.length();
+        if (byte < 0) {
+            if (depth > 0 || !self.rootStarted) { (use self).reject(-22, offset); }
+            self.ended = true;
+            return false;
+        }
+        if (depth === 0) {
+            if (self.rootStarted) { (use self).reject(-22, offset); }
+            self.rootStarted = true;
+            return (use self).value(byte, offset, depth);
+        }
+
+        const index = depth - 1;
+        const phase = self.stack.at(index);
+        if ((phase === 1 || phase === 2) && byte === 93) {
+            (use self.stack).pop();
+            return (use self).emit(Token.ArrayEnd, offset, index);
+        }
+        if ((phase === 4 || phase === 8) && byte === 125) {
+            (use self.stack).pop();
+            return (use self).emit(Token.ObjectEnd, offset, index);
+        }
+        if (phase === 1 || phase === 3 || phase === 7) {
+            let after = 2;
+            if (phase === 7) { after = 8; }
+            (use self.stack).set(index, after);
+            return (use self).value(byte, offset, depth);
+        }
+        if (phase === 4 || phase === 5) {
+            if (byte !== 34) { (use self).reject(-22, offset); }
+            (use self.stack).set(index, 6);
+            (use self).startQuoted(Token.Name, offset, depth);
+        } else if (phase === 6) {
+            if (byte !== 58) { (use self).reject(-22, offset); }
+            (use self.stack).set(index, 7);
+        } else {
+            if (byte !== 44) { (use self).reject(-22, offset); }
+            let after = 3;
+            if (phase === 8) { after = 5; }
+            (use self.stack).set(index, after);
+        }
+        return false;
+    }
+
+    public method next(use self) -> i64 io {
+        if (self.error) { throw self.error; }
+        self.current = Token.None;
+        while (!self.ended) {
+            let byte = self.reservedByte;
+            let offset = self.reservedOffset;
+            if (byte < 0) {
+                offset = self.source.position();
+                byte = (use self.source).next();
+            } else { self.reservedByte = -1; }
+            let ready = false;
+            if (self.lexical === Lexical.Quoted) { ready = (use self).consumeQuoted(byte, offset); }
+            else if (self.lexical === Lexical.Number) { ready = (use self).consumeNumber(byte, offset); }
+            else if (self.lexical === Lexical.Literal) { ready = (use self).consumeLiteral(byte, offset); }
+            else { ready = (use self).structure(byte, offset); }
+            if (ready) { return true; }
+        }
+        return false;
+    }
+}
+
+// A one-shot search of the direct members of the current object. The query
+// owns its key and can resume after a transient read failure on the reader.
+export class JsonObjectMember {
+    name: String;
+    objectDepth: i64;
+    objectOffset: i64;
+    started: i64;
+    matched: i64;
+    finished: i64;
+
+    init(view reader: JsonReader, take name: String) {
+        if (!reader.isObjectStart()) { throw -2110; }
+        self.name = give name;
+        self.objectDepth = reader.depth();
+        self.objectOffset = reader.bytePosition();
+        self.started = false;
+        self.matched = false;
+        self.finished = false;
+    }
+
+    public method find(use self, use reader: JsonReader) -> i64 io {
+        if (self.finished) { throw -2101; }
+        if (!self.started) {
+            if (!reader.isObjectStart() || reader.depth() !== self.objectDepth
+                || reader.bytePosition() !== self.objectOffset) { throw -2110; }
+            self.started = true;
+        }
+        while ((use reader).next()) {
+            if (self.matched) { self.finished = true; return true; }
+            const depth = reader.depth();
+            if (reader.isObjectEnd() && depth === self.objectDepth) {
+                self.finished = true;
+                return false;
+            }
+            if (reader.isName() && depth === self.objectDepth + 1) {
+                self.matched = reader.nameEquals(view self.name);
+            }
+        }
+        throw -22;
+    }
+}

@@ -113,7 +113,7 @@ def rows(database):
 
 def run(program):
     ids = set()
-    with tempfile.TemporaryDirectory(prefix="ailang-sqlite-http-") as directory:
+    with tempfile.TemporaryDirectory(prefix="aila-sqlite-http-") as directory:
         work = Path(directory)
         database = work / "objects.sqlite3"
         before = work / "before.log"

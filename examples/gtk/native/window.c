@@ -121,7 +121,7 @@ static const char *take_string(const uint8_t **cursor, const uint8_t *end)
     return (const char *)start;
 }
 
-int64_t ailang_bytes_v1(const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
+int64_t aila_bytes_v1(const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
 {
     // Two little-endian uint16 dimensions and three NUL-terminated strings.
     if (size < 7) return -EINVAL;

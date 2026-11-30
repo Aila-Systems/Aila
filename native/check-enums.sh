@@ -1,19 +1,19 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-cat > "$work/write.ail" <<'AILANG'
+cat > "$work/write.aila" <<'AILA'
 enum Answer { Yes, No, Maybe }
 record ReplyV1 schema "offer.reply" version 1 { offer @1: i64, answer @2: Answer }
 trace.write(ReplyV1 { offer: 10, answer: Answer.Yes });
 trace.write(ReplyV1 { offer: 20, answer: Answer.No });
 trace.write(ReplyV1 { offer: 30, answer: Answer.Maybe });
-AILANG
+AILA
 
-cat > "$work/read.ail" <<'AILANG'
+cat > "$work/read.aila" <<'AILA'
 enum Answer { Yes, No, Maybe }
 record ReplyV1 schema "offer.reply" version 1 { offer @1: i64, answer @2: Answer }
 record Reply schema "offer.reply" version 2 {
@@ -49,16 +49,16 @@ catch (error) {
     if (error !== -2201) { throw error; }
     write("Absent\n");
 }
-AILANG
+AILA
 
-"$compiler" --safe "$work/write.ail" -o "$work/write"
-"$compiler" --safe "$work/read.ail" -o "$work/read"
+"$compiler" --safe "$work/write.aila" -o "$work/write"
+"$compiler" --safe "$work/read.aila" -o "$work/read"
 "$work/write" > "$work/answers.trace"
 printf '%s\n' Yes No Maybe Absent > "$work/expected"
 "$work/read" < "$work/answers.trace" > "$work/actual"
 cmp "$work/expected" "$work/actual"
 
-cat > "$work/replay.ail" <<'AILANG'
+cat > "$work/replay.aila" <<'AILA'
 enum Answer { Yes, No, Maybe }
 record Reply schema "offer.reply" version 1 { offer @1: i64, answer @2: Answer }
 state Latest[i64]: Reply;
@@ -76,11 +76,11 @@ while (trace.more()) {
     receive(reply);
     trace.write(Latest[reply.offer]);
 }
-AILANG
-AILANGC="$compiler" sh native/ailang compare "$work/replay.ail" "$work/replay.ail" "$work/answers.trace" > "$work/compare"
+AILA
+AILAC="$compiler" sh native/aila compare "$work/replay.aila" "$work/replay.aila" "$work/answers.trace" > "$work/compare"
 grep -Fxq 'Baseline properties PASSED ON TRACE.' "$work/compare"
 grep -Fxq 'No behavioral difference observed on this trace.' "$work/compare"
-AILANGC="$compiler" sh native/ailang run "$work/replay.ail" "$work/answers.trace" --explain > "$work/replayed.trace" 2> "$work/explain"
+AILAC="$compiler" sh native/aila run "$work/replay.aila" "$work/answers.trace" --explain > "$work/replayed.trace" 2> "$work/explain"
 cmp "$work/answers.trace" "$work/replayed.trace"
 awk -F '\t' '
     $1 == "AILSTATE" && $2 == 3 && $6 == "delta" && $12 == "answer" && $13 == "absent" && $14 == 3 { inserted=1 }
@@ -102,67 +102,67 @@ for tag in '\000' '\004'; do
     reject_trace -2001
 done
 
-sed 's/Yes, No, Maybe/Maybe, No, Yes/' "$work/write.ail" > "$work/reordered.ail"
-"$compiler" --safe "$work/reordered.ail" -o "$work/reordered"
+sed 's/Yes, No, Maybe/Maybe, No, Yes/' "$work/write.aila" > "$work/reordered.aila"
+"$compiler" --safe "$work/reordered.aila" -o "$work/reordered"
 "$work/reordered" > "$work/invalid.trace"
 reject_trace -2002
 
 reject() {
     message=$1
-    cat > "$work/invalid.ail"
+    cat > "$work/invalid.aila"
     status=0
-    "$compiler" --safe --check "$work/invalid.ail" > "$work/actual" 2> "$work/error" || status=$?
+    "$compiler" --safe --check "$work/invalid.aila" > "$work/actual" 2> "$work/error" || status=$?
     [ "$status" = 2 ]
     grep -Fq "$message" "$work/error"
 }
 
-reject 'ENUM006 a condition needs a boolean' <<'AILANG'
+reject 'ENUM006 a condition needs a boolean' <<'AILA'
 enum Answer { Yes, No, Maybe }
 const answer = Answer.Maybe;
 if (answer) { fail(); }
-AILANG
-reject 'ENUM006 a condition needs a boolean' <<'AILANG'
+AILA
+reject 'ENUM006 a condition needs a boolean' <<'AILA'
 enum Answer { Yes, No, Maybe }
 write(!recommendation());
 function recommendation() -> Answer { return Answer.Maybe; }
-AILANG
-reject "ENUM003 missing match arm for variant 'Maybe'" <<'AILANG'
+AILA
+reject "ENUM003 missing match arm for variant 'Maybe'" <<'AILA'
 enum Answer { Yes, No, Maybe }
 const answer = Answer.Maybe;
 match answer { Answer.Yes {} Answer.No {} }
-AILANG
-reject "ENUM002 duplicate enum variant or match arm 'Maybe'" <<'AILANG'
+AILA
+reject "ENUM002 duplicate enum variant or match arm 'Maybe'" <<'AILA'
 enum Answer { Yes, No, Maybe }
 match Answer.Maybe { Answer.Yes {} Answer.No {} Answer.Maybe {} Answer.Maybe {} }
-AILANG
-reject 'ENUM004 all match arms must use the same enum' <<'AILANG'
+AILA
+reject 'ENUM004 all match arms must use the same enum' <<'AILA'
 enum Answer { Yes, No, Maybe }
 match Answer.Maybe { Answer.Yes {} Answer.No {} Truth3.Maybe {} }
-AILANG
-reject 'ENUM005 use a named enum variant' <<'AILANG'
+AILA
+reject 'ENUM005 use a named enum variant' <<'AILA'
 enum Answer { Yes, No, Maybe }
 const forged = Answer(3);
-AILANG
-reject 'TYPE002 cannot expose' <<'AILANG'
+AILA
+reject 'TYPE002 cannot expose' <<'AILA'
 enum Answer { Yes, No, Maybe }
 const weight = Answer.Maybe as i64;
-AILANG
-reject 'TYPE010 ordering requires numeric values' <<'AILANG'
+AILA
+reject 'TYPE010 ordering requires numeric values' <<'AILA'
 enum Answer { Yes, No, Maybe }
 write(Answer.Maybe < Answer.Yes);
-AILANG
+AILA
 
-cat > "$work/types.ail" <<'AILANG'
+cat > "$work/types.aila" <<'AILA'
 export enum Choice { First, Second }
 enum Hidden { Private }
 export function choice() -> Choice { return Choice.Second; }
-AILANG
-cat > "$work/exports.ail" <<'AILANG'
-export { Choice as PublicChoice, choice } from "./types.ail";
-AILANG
-cat > "$work/consumer.ail" <<'AILANG'
-import { PublicChoice as Selection, choice } from "./exports.ail";
-import { Choice as Original } from "./types.ail";
+AILA
+cat > "$work/exports.aila" <<'AILA'
+export { Choice as PublicChoice, choice } from "./types.aila";
+AILA
+cat > "$work/consumer.aila" <<'AILA'
+import { PublicChoice as Selection, choice } from "./exports.aila";
+import { Choice as Original } from "./types.aila";
 
 class Reader {
     init() {}
@@ -177,21 +177,21 @@ match selected {
     Original.Second { write("second\n"); }
 }
 if (selected !== Selection.Second) { fail(); }
-AILANG
-"$compiler" --safe "$work/consumer.ail" -o "$work/consumer"
+AILA
+"$compiler" --safe "$work/consumer.aila" -o "$work/consumer"
 "$work/consumer" > "$work/actual"
 grep -Fxq second "$work/actual"
-reject "unit does not export 'Hidden'" <<'AILANG'
-import { Hidden } from "./types.ail";
-AILANG
-reject "ENUM003 missing match arm for variant 'Second'" <<'AILANG'
-import { Choice } from "./types.ail";
+reject "unit does not export 'Hidden'" <<'AILA'
+import { Hidden } from "./types.aila";
+AILA
+reject "ENUM003 missing match arm for variant 'Second'" <<'AILA'
+import { Choice } from "./types.aila";
 match Choice.First { Choice.First {} }
-AILANG
-reject 'ENUM004 all match arms must use the same enum' <<'AILANG'
-import { Choice } from "./types.ail";
+AILA
+reject 'ENUM004 all match arms must use the same enum' <<'AILA'
+import { Choice } from "./types.aila";
 enum Local { First, Second }
 match Choice.First { Choice.First {} Local.Second {} }
-AILANG
+AILA
 
 printf '%s\n' 'native enums ok'

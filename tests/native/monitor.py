@@ -1,4 +1,4 @@
-"""Drive the AILang monitor against a real TCP port in its own network namespace."""
+"""Drive the Aila monitor against a real TCP port in its own network namespace."""
 
 from pathlib import Path
 import socket

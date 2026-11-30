@@ -31,7 +31,7 @@ def serve_probe(work, address, device):
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stderr, selectors.EVENT_READ)
-                assert selector.select(4), "AILang endpoint did not report its port"
+                assert selector.select(4), "Aila endpoint did not report its port"
                 ready = process.stderr.readline()
             assert ready.strip().isdigit(), ready
             yield int(ready)

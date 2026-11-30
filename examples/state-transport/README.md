@@ -4,10 +4,10 @@
 
 ```sh
 sh bootstrap/install-native.sh
-native/ailang run -p state-transport -- --emit > target/positions.ailtr
-native/ailang run -p state-transport -- < target/positions.ailtr
-native/ailang test -p state-transport
+native/aila run -p state-transport -- --emit > target/positions.ailtr
+native/aila run -p state-transport -- < target/positions.ailtr
+native/aila test -p state-transport
 sh native/check-state.sh
 ```
 
-Тест пакета читает сохранённую трассу и проверяет позиции и версии записей отдельно для двух машин. Сквозная проверка дополнительно записывает новую трассу, сравнивает поведение после правки правила и проверяет права и свойства исходной версии. Приложение использует `raw` для строки аргументов и вывода чисел через `std/io`. Записи AILTR, снимки и переходы типизированы. [Исходник перехода](src/transport.ail) · [Проверки контрактов](../../native/check-state.sh)
+Тест пакета читает сохранённую трассу и проверяет позиции и версии записей отдельно для двух машин. Сквозная проверка дополнительно записывает новую трассу, сравнивает поведение после правки правила и проверяет права и свойства исходной версии. Приложение использует `raw` для строки аргументов и вывода чисел через `std/io`. Записи AILTR, снимки и переходы типизированы. [Исходник перехода](src/transport.aila) · [Проверки контрактов](../../native/check-state.sh)

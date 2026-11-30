@@ -40,7 +40,7 @@ def invoke(arguments, root, stdin=b""):
 
 
 def fixture(root):
-    compiled = invoke(["sdk/ailang", "compile", "telemetry/fixture.ail", "fixture"], root)
+    compiled = invoke(["sdk/aila", "compile", "telemetry/fixture.aila", "fixture"], root)
     compiled.check_returncode()
     recorded = invoke(["./fixture"], root)
     recorded.check_returncode()
@@ -87,7 +87,7 @@ def matches_target(image, target):
 def run_configuration(root, row, trace):
     target, profile = row["target"], row["profile"]
     command = [
-        "sdk/ailang", "build", "--manifest-path", "telemetry/ailang.toml",
+        "sdk/aila", "build", "--manifest-path", "telemetry/aila.toml",
         "--target-dir", "build", "--target", target, "--verify-generator-inputs",
     ]
     if profile == "release":
@@ -188,13 +188,13 @@ def main():
     if args.macos or args.macos_runner or artifacts:
         runners[macos] = args.macos_runner.resolve() if args.macos_runner else None
     checksum = verify_archive(args.archive)
-    with TemporaryDirectory(prefix="ailang-sdk-matrix-") as directory:
+    with TemporaryDirectory(prefix="aila-sdk-matrix-") as directory:
         root = Path(directory)
         with tarfile.open(args.archive) as archive:
             archive.extractall(root / "sdk", filter="data")
         info = dict(line.split("\t", 1) for line in (root / "sdk/build-info.tsv").read_text().splitlines())
         shutil.copytree(repository / "examples/telemetry-normalizer", root / "telemetry",
-                        ignore=shutil.ignore_patterns("target", "ailang.lock"))
+                        ignore=shutil.ignore_patterns("target", "aila.lock"))
         rows = matrix_rows(info, checksum, runners)
         try:
             trace = fixture(root)

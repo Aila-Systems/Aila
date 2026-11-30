@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parent.parent
-COMPILER = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target" / "native" / "ailangc"
+COMPILER = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target" / "native" / "ailac"
 
 
 def run(*argv):
@@ -15,15 +15,15 @@ def run(*argv):
     return completed.stdout
 
 
-with TemporaryDirectory(prefix="ailang отладка ") as directory:
+with TemporaryDirectory(prefix="aila отладка ") as directory:
     work = Path(directory)
     src = work / "src"
     src.mkdir()
-    manifest = work / "ailang.toml"
+    manifest = work / "aila.toml"
     manifest.write_text('[package]\nname = "debug-fixture"\nversion = "0.1.0"\n')
-    main = src / "main.ail"
-    source = src / "imported.ail"
-    main.write_text('import { double } from "./imported.ail";\nconst result = double(21);\nwrite(result);\n')
+    main = src / "main.aila"
+    source = src / "imported.aila"
+    main.write_text('import { double } from "./imported.aila";\nconst result = double(21);\nwrite(result);\n')
     source.write_text(
         "export function double(input: i64) -> i64 {\n"
         "    const copied: i64 = input;\n"

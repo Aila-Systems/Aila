@@ -3,8 +3,8 @@
 Программа читает UTF-8 CSV из stdin или из файла и пишет JSON-массив в stdout. Первая запись задаёт имена полей. Все значения JSON — строки, поэтому сохраняются пустые поля и ведущие нули. Заголовки должны быть уникальными, количество полей одинаковым во всех записях.
 
 ```sh
-printf 'id,note\n1,"ёж,кот"\n' | native/ailang run -p csv-json
-native/ailang run -p csv-json -- input.csv --out result.json
+printf 'id,note\n1,"ёж,кот"\n' | native/aila run -p csv-json
+native/aila run -p csv-json -- input.csv --out result.json
 sh examples/csv-json/check.sh
 ```
 

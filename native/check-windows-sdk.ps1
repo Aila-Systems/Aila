@@ -91,10 +91,10 @@ function Invoke-Program([string]$Executable, [string[]]$Arguments, [int]$Expecte
 $Archive = (Resolve-Path -LiteralPath $Archive).Path
 $LlvmMingw = (Resolve-Path -LiteralPath $LlvmMingw).Path
 if ($TelemetryDirectory) { $TelemetryDirectory = (Resolve-Path -LiteralPath $TelemetryDirectory).Path }
-$manifest = (Resolve-Path -LiteralPath (Join-Path $SourceRoot 'compiler/ailang.toml')).Path
+$manifest = (Resolve-Path -LiteralPath (Join-Path $SourceRoot 'compiler/aila.toml')).Path
 $utf8 = New-Object Text.UTF8Encoding($false, $true)
-$work = Join-Path ([IO.Path]::GetTempPath()) ("ailang-native-" + [Guid]::NewGuid().ToString('N'))
-$sdk = Join-Path $work 'AILang SDK'
+$work = Join-Path ([IO.Path]::GetTempPath()) ("aila-native-" + [Guid]::NewGuid().ToString('N'))
+$sdk = Join-Path $work 'Aila SDK'
 $app = Join-Path $work 'внешнее приложение'
 $pathBefore = $env:Path
 $env:Path = "$LlvmMingw\bin;$pathBefore"
@@ -110,33 +110,33 @@ try {
     Expand-Archive -LiteralPath $Archive -DestinationPath $sdk
     $sdkNames = @(Confirm-ChecksumFile $sdk (Join-Path $sdk 'SHA256SUMS'))
     [Array]::Sort($sdkNames, [StringComparer]::Ordinal)
-    Assert-Equal ($sdkNames -join ',') 'ailang-build.exe,ailang-ffi-launch.exe,ailang-fmt.exe,ailang.exe,ailangc.exe,libailang-ffi.dll' 'SDK checksum entries'
+    Assert-Equal ($sdkNames -join ',') 'aila-build.exe,aila-ffi-launch.exe,aila-fmt.exe,aila.exe,ailac.exe,libaila-ffi.dll' 'SDK checksum entries'
     Get-Content -LiteralPath (Join-Path $sdk 'build-info.tsv')
 
-    $cli = Join-Path $sdk 'ailang.exe'
-    $compiler = Join-Path $sdk 'ailangc.exe'
-    $formatter = Join-Path $sdk 'ailang-fmt.exe'
+    $cli = Join-Path $sdk 'aila.exe'
+    $compiler = Join-Path $sdk 'ailac.exe'
+    $formatter = Join-Path $sdk 'aila-fmt.exe'
     $targetRow = (Invoke-Program $cli @('targets')).Output -split '\r?\n' |
         Where-Object { $_.StartsWith("$windows`t") }
     $columns = $targetRow -split '\t'
     Assert-Equal $columns[11] 'available' 'Windows runner'
     Assert-Equal $columns[12] 'available' 'Windows SDK'
 
-    Write-Source 'ailang.toml' @'
+    Write-Source 'aila.toml' @'
 [package]
 name = "sdk-client"
 version = "0.1.0"
 mode = "raw"
 '@
-    Write-Source 'src\main.ail' @'
+    Write-Source 'src\main.aila' @'
 import { writeI64 } from "std/io";
 const size = argument(1, 10000);
 if (size !== 13 || memory[10006] !== 32) { fail(); }
 writeI64(10100, 42);
 write("\n");
 '@
-    Write-Source 'tests\арифметика\check.ail' 'if (-7 % 3 !== -1) { fail(); }'
-    Invoke-Program $cli @('compile', 'src/main.ail', 'direct.exe') | Out-Null
+    Write-Source 'tests\арифметика\check.aila' 'if (-7 % 3 !== -1) { fail(); }'
+    Invoke-Program $cli @('compile', 'src/main.aila', 'direct.exe') | Out-Null
     Assert-Equal (Invoke-Program "$app\direct.exe" @('раз два')).Output "42`n" 'Direct Win64 execution'
     $plan = (Invoke-Program $cli @('plan', '--release')).Output | ConvertFrom-Json
     Assert-Equal $plan.host $windows 'Build plan host'
@@ -158,21 +158,21 @@ write("\n");
     Assert-Equal (Get-Item -LiteralPath $artifact).LastWriteTimeUtc $mtime 'Cached application modification time'
     Assert-Equal (Invoke-Program $cli @('run', '--release', '--', 'раз два')).Output "42`n" 'Package execution'
     $test = (Invoke-Program $cli @('test', '--release')).Error -split '\r?\n'
-    if ('PASS арифметика/check.ail' -cnotin $test -or '1 passed, 0 failed' -cnotin $test) {
+    if ('PASS арифметика/check.aila' -cnotin $test -or '1 passed, 0 failed' -cnotin $test) {
         throw "Unexpected package test result: $test"
     }
-    $formatted = (Invoke-Program $formatter @('script', 'src/main.ail', 'src/main.ail')).Output
+    $formatted = (Invoke-Program $formatter @('script', 'src/main.aila', 'src/main.aila')).Output
     if (!$formatted) { throw 'Windows formatter produced no output.' }
-    [IO.File]::WriteAllText((Join-Path $app 'formatted.ail'), $formatted, $utf8)
-    $again = (Invoke-Program $formatter @('script', 'formatted.ail', 'src/main.ail')).Output
+    [IO.File]::WriteAllText((Join-Path $app 'formatted.aila'), $formatted, $utf8)
+    $again = (Invoke-Program $formatter @('script', 'formatted.aila', 'src/main.aila')).Output
     Assert-Equal $again $formatted 'Formatter idempotence'
-    [IO.File]::AppendAllText((Join-Path $app 'src\main.ail'), "missingFunction();`n", $utf8)
+    [IO.File]::AppendAllText((Join-Path $app 'src\main.aila'), "missingFunction();`n", $utf8)
     Invoke-Program $cli $arguments 2 | Out-Null
     Assert-Equal (Get-ImageHash $artifact) $hash 'Retained application SHA-256'
     Write-Output 'PASS archive, compile, plan, parallel build, cache, run, test, format and failure preservation'
 
     New-Item -ItemType Directory -Path 'нативный код' | Out-Null
-    Write-Source 'ailang.toml' @'
+    Write-Source 'aila.toml' @'
 [package]
 name = "sdk-client"
 version = "0.1.0"
@@ -188,7 +188,7 @@ suffix = { source = "нативный код/окончание.cpp", library = 
 #include <stddef.h>
 #include <stdint.h>
 
-__declspec(dllexport) int64_t ailang_bytes_v1(
+__declspec(dllexport) int64_t aila_bytes_v1(
     const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
 {
     if (size > capacity) return -28;
@@ -201,7 +201,7 @@ __declspec(dllexport) int64_t ailang_bytes_v1(
 #include <cstddef>
 #include <cstdint>
 
-extern "C" __declspec(dllexport) std::int64_t ailang_bytes_v1(
+extern "C" __declspec(dllexport) std::int64_t aila_bytes_v1(
     const std::uint8_t *, std::size_t, std::uint8_t *output, std::size_t capacity)
 {
     if (capacity == 0) return -28;
@@ -209,7 +209,7 @@ extern "C" __declspec(dllexport) std::int64_t ailang_bytes_v1(
     return 1;
 }
 '@
-    Write-Source 'src\main.ail' @'
+    Write-Source 'src\main.aila' @'
 import { freeze } from "std/bytes";
 import { Arguments } from "std/cli";
 import { callBytes } from "std/ffi-bytes";
@@ -228,12 +228,12 @@ if (first.present()) {
 }
 write("native adapters ok\n");
 '@
-    Copy-Item -LiteralPath 'src\main.ail' -Destination 'tests\арифметика\check.ail'
+    Copy-Item -LiteralPath 'src\main.aila' -Destination 'tests\арифметика\check.aila'
     foreach ($profile in @('debug', 'release')) {
         $flags = @()
         if ($profile -eq 'release') { $flags = @('--release') }
         $test = (Invoke-Program $cli (@('test') + $flags)).Error -split '\r?\n'
-        if ('PASS арифметика/check.ail' -cnotin $test -or '1 passed, 0 failed' -cnotin $test) {
+        if ('PASS арифметика/check.aila' -cnotin $test -or '1 passed, 0 failed' -cnotin $test) {
             throw "Unexpected FFI test result: $test"
         }
         Invoke-Program $cli (@('build') + $flags) | Out-Null

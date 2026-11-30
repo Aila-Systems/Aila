@@ -1,0 +1,464 @@
+import { sumType } from "./generic-types.aila";
+import { arenaRead, arenaWrite, coreCell, coreRecord, setCoreCell } from "./core.aila";
+import { enumInfo, readEnumVariant, sameEnumDefinition } from "./enums.aila";
+import { allocateSyntax, callCell, emitCore, expectToken, exprError, findFunction, functionCell, hereError,
+    lowerExpression, nextToken, node, parseExpression, patchCore, readName, recordCall, resultValue, sameName,
+    setCallCell, setSyntaxCell, sourceError, syntaxCell, takeToken, takeWord } from "./frontend.aila";
+import { lexColumn, lexKeepByte, lexLength, lexLine, lexStoredByte, lexValue } from "rule_text";
+import { rememberRecordConstruction, rememberRecordInitialization, rememberRecordProjection } from "./codegen/optimize/scalar-records.aila";
+import { resourceKind } from "./ownership.aila";
+import { draftBase, readDraft } from "./state.aila";
+import { importStdlib } from "./stdlib.aila";
+import { bytesType, readValueType, registerType, registerValueType, requireType, resolvedType, signatureType,
+    typeCell, typeName } from "./types.aila";
+import { textLength } from "./units.aila";
+
+// Work areas 9..12 hold descriptors, fields, projections and equality checks.
+// The immediate-base slot of a nominal type holds the negated descriptor
+// index for records. Layout indexes are separate from public field numbers.
+export function recordInfo(type) {
+    if (type > 0 && typeCell(type + 1) < 0) { return 0 - typeCell(type + 1); }
+    return 0;
+}
+
+export function heapValueType(type) { return type === bytesType() || recordInfo(type) !== 0 || sumType(type); }
+
+export function scalarRecordFields(type) {
+    const info = recordInfo(type);
+    if (!info) { return 0; }
+    const fields = arenaRead(9, info + 1);
+    if (fields > 8) { return 0; }
+    let offset = 0;
+    while (offset < fields) {
+        if (heapValueType(arenaRead(10, recordField(info, offset) + 1))) { return 0; }
+        offset = offset + 1;
+    }
+    return fields;
+}
+
+function requireRecord(type, line, column, name) {
+    const info = recordInfo(type);
+    if (info === 0) { sourceError(45, line, column, name); }
+    return info;
+}
+
+export function recordDescriptor(index) { return 1 + index * 7; }
+export function recordField(info, offset) { return (arenaRead(9, info) + offset) * 7; }
+
+export function findRecordField(info, name) {
+    const count = arenaRead(9, info + 1);
+    let i = 0;
+    while (i < count) {
+        if (sameName(arenaRead(10, recordField(info, i)), name)) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+function positiveSchemaNumber() {
+    if (memory[30] !== 2 || lexValue() === 0) { hereError(50); }
+    const value = lexValue();
+    nextToken();
+    return value;
+}
+
+function recordSchemaName() {
+    if (memory[30] !== 3 || lexLength() === 0) { hereError(50); }
+    const name = lexValue();
+    lexKeepByte(0);
+    if (textLength(name) !== lexLength()) { hereError(50); }
+    nextToken();
+    return name;
+}
+
+function addRecordField(info, name, type, number, line, column) {
+    const count = arenaRead(9, info + 1);
+    let i = 0;
+    while (i < count) {
+        const field = recordField(info, i);
+        if (sameName(name, arenaRead(10, field)) || (number !== 0 && number === arenaRead(10, field + 2))) {
+            sourceError(47, line, column, name);
+        }
+        i = i + 1;
+    }
+    const field = memory[80] * 7;
+    arenaWrite(10, field, name);
+    arenaWrite(10, field + 1, type);
+    arenaWrite(10, field + 2, number);
+    arenaWrite(10, field + 5, line);
+    arenaWrite(10, field + 6, column);
+    memory[80] = memory[80] + 1;
+    arenaWrite(9, info + 1, count + 1);
+    return field;
+}
+
+function parseFieldDefault(field, type) {
+    if (enumInfo(type)) {
+        const line = lexLine();
+        if (!takeWord(typeName(type))) { hereError(101); }
+        const value = readEnumVariant(type);
+        arenaWrite(10, field + 3, true);
+        arenaWrite(10, field + 4, value);
+        return line;
+    }
+    if (heapValueType(type)) { hereError(54); }
+    const negative = takeToken(45);
+    if (memory[30] !== 2) { hereError(54); }
+    const line = lexLine();
+    let value = lexValue();
+    if (negative) { value = 0 - value; }
+    nextToken();
+    arenaWrite(10, field + 3, true);
+    arenaWrite(10, field + 4, value);
+    return line;
+}
+
+function parseRecordFields(info, published) {
+    expectToken(123);
+    while (!takeToken(125)) {
+        const line = lexLine();
+        const column = lexColumn();
+        const name = readName();
+        let number = 0;
+        if (takeToken(64)) { number = positiveSchemaNumber(); }
+        if (published && number === 0) { sourceError(50, line, column, name); }
+        expectToken(58);
+        let lastLine = lexLine();
+        const type = readValueType();
+        if (published && sumType(type)) { sourceError(155, line, column, typeName(type)); }
+        if (resourceKind(type)) { sourceError(74, line, column, name); }
+        const field = addRecordField(info, name, type, number, line, column);
+        if (takeToken(61)) {
+            if (!published) { hereError(54); }
+            lastLine = parseFieldDefault(field, type);
+        }
+        if (!takeToken(44) && !takeToken(59) && memory[30] !== 125 && lexLine() <= lastLine) { hereError(2); }
+    }
+}
+
+export function sameSchema(left, right) {
+    const name = arenaRead(9, left + 2);
+    const other = arenaRead(9, right + 2);
+    return name !== 0 && other !== 0 && sameName(name, other);
+}
+
+function findFieldNumber(info, number) {
+    let offset = 0;
+    while (offset < arenaRead(9, info + 1)) {
+        const field = recordField(info, offset);
+        if (arenaRead(10, field + 2) === number) { return field; }
+        offset = offset + 1;
+    }
+    return -1;
+}
+
+function sameFieldType(left, right) {
+    if (left === right) { return true; }
+    if (enumInfo(left) || enumInfo(right)) { return sameEnumDefinition(left, right); }
+    const leftRecord = recordInfo(left);
+    const rightRecord = recordInfo(right);
+    if (leftRecord !== 0 || rightRecord !== 0) {
+        return leftRecord !== 0 && rightRecord !== 0 && sameSchema(leftRecord, rightRecord);
+    }
+    while (left !== 0 && right !== 0 && sameName(typeName(left), typeName(right))) {
+        left = typeCell(left + 1);
+        right = typeCell(right + 1);
+    }
+    return left === right;
+}
+
+export function schemaFieldError(info, field, reason) {
+    memory[44] = arenaRead(9, info + 4);
+    sourceError(reason, arenaRead(10, field + 5), arenaRead(10, field + 6), arenaRead(10, field));
+}
+
+function verifyFieldHistory(info, field) {
+    const version = arenaRead(9, info + 3);
+    const number = arenaRead(10, field + 2);
+    const type = arenaRead(10, field + 1);
+    let earliest = version;
+    let latestGap = 0;
+    let i = 0;
+    while (i < memory[79]) {
+        const old = recordDescriptor(i);
+        const before = arenaRead(9, old + 3);
+        if (before < version && sameSchema(info, old)) {
+            const previous = findFieldNumber(old, number);
+            if (previous >= 0) {
+                if (!sameFieldType(type, arenaRead(10, previous + 1))) { schemaFieldError(info, field, 55); }
+                if (before < earliest) { earliest = before; }
+            } else if (before > latestGap) { latestGap = before; }
+        }
+        i = i + 1;
+    }
+    if (latestGap > earliest) { schemaFieldError(info, field, 56); }
+}
+
+export function verifySchemaHistory() {
+    let i = 0;
+    while (i < memory[79]) {
+        const info = recordDescriptor(i);
+        if (arenaRead(9, info + 2) !== 0) {
+            let offset = 0;
+            while (offset < arenaRead(9, info + 1)) {
+                verifyFieldHistory(info, recordField(info, offset));
+                offset = offset + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+export function declareRecord() {
+    const line = lexLine();
+    const column = lexColumn();
+    const name = readName();
+    let schema = 0;
+    let version = 0;
+    if (takeWord(848)) {
+        schema = recordSchemaName();
+        if (!takeWord(864)) { hereError(50); }
+        version = positiveSchemaNumber();
+        let i = 0;
+        while (i < memory[79]) {
+            const other = recordDescriptor(i);
+            if (arenaRead(9, other + 3) === version && sameName(arenaRead(9, other + 2), schema)) {
+                sourceError(49, line, column, schema);
+            }
+            i = i + 1;
+        }
+    }
+    const info = recordDescriptor(memory[79]);
+    memory[79] = memory[79] + 1;
+    arenaWrite(9, info, memory[80]);
+    arenaWrite(9, info + 1, 0);
+    arenaWrite(9, info + 2, schema);
+    arenaWrite(9, info + 3, version);
+    arenaWrite(9, info + 4, memory[44]);
+    arenaWrite(9, info + 5, line);
+    arenaWrite(9, info + 6, column);
+    parseRecordFields(info, schema !== 0);
+    takeToken(59);
+    registerValueType(name, 0 - info, line, column);
+    loadRecordRuntime(line, column);
+}
+
+export function parseRecordValue(type, line, column, name) {
+    const info = requireRecord(type, line, column, name);
+    const count = arenaRead(9, info + 1);
+    const seen = allocateSyntax(count);
+    let i = 0;
+    while (i < count) { setSyntaxCell(seen + i, 0); i = i + 1; }
+    let first = 0;
+    let previous = 0;
+    expectToken(123);
+    while (!takeToken(125)) {
+        const fieldLine = lexLine();
+        const fieldColumn = lexColumn();
+        const field = readName();
+        const offset = findRecordField(info, field);
+        if (offset < 0) { sourceError(46, fieldLine, fieldColumn, field); }
+        if (syntaxCell(seen + offset)) { sourceError(47, fieldLine, fieldColumn, field); }
+        setSyntaxCell(seen + offset, true);
+        expectToken(58);
+        const value = parseExpression(1);
+        const item = node(11, offset, value, 0, fieldLine, fieldColumn);
+        if (first === 0) { first = item; }
+        else { setSyntaxCell(previous + 3, item); }
+        previous = item;
+        if (takeToken(125)) { break; }
+        expectToken(44);
+    }
+    i = 0;
+    while (i < count) {
+        if (!syntaxCell(seen + i)) { sourceError(48, line, column, arenaRead(10, recordField(info, i))); }
+        i = i + 1;
+    }
+    return node(9, type, first, 0, line, column);
+}
+
+export function initRecordNames() {
+    copyBytes(952000, "recordNew\0");
+    copyBytes(952032, "recordGet\0");
+    copyBytes(952064, "recordInitialize\0");
+    copyBytes(952096, "recordEqual\0");
+    copyBytes(952128, "schemaCache\0");
+    copyBytes(952160, "setSchemaCache\0");
+    copyBytes(952192, "traceWriteRecord\0");
+    copyBytes(952224, "traceReadRecord\0");
+    copyBytes(952256, "traceDispatchMigration\0");
+    copyBytes(952288, "traceDecodePayload\0");
+    copyBytes(952320, "appendTraceReport\0");
+    copyBytes(952352, "observe\0");
+    copyBytes(952384, "traceObserveRecord\0");
+    copyBytes(952416, "cachedBytesLiteral\0");
+    copyBytes(952448, "cacheBytesLiteral\0");
+    copyBytes(952480, "recordBytesEqual\0");
+    copyBytes(952512, "readCell\0");
+    memory[189] = 0;
+}
+
+export function loadRecordRuntime(line, column) {
+    if (memory[78] !== 0) { return; }
+    const length = copyBytes(80664, "std/internal/records");
+    memory[80664 + length] = 0;
+    memory[78] = importStdlib(80664, length, line, column);
+}
+
+export function emitRecordCall(name, arity, expr) {
+    loadRecordRuntime(syntaxCell(expr + 4), syntaxCell(expr + 5));
+    const call = recordCall(name, arity, emitCore(19, 0, 0, 0), expr);
+    setCallCell(call + 5, memory[78]);
+    setCallCell(call + 6, 0); // private immutable-value primitives
+}
+
+export function lowerBytesLiteral(expr, target) {
+    if (syntaxCell(expr) !== 2) { exprError(61, expr, 953064); }
+    const start = syntaxCell(expr + 1);
+    const size = syntaxCell(expr + 2);
+    // Literal sites are numbered across all units of the current executable.
+    const literal = memory[189];
+    memory[189] = literal + 1;
+    emitCore(2, 1, literal, 0);
+    emitRecordCall(952416, 1, expr);
+    emitCore(3, target, 0, 0);
+    const uncached = emitCore(12, target, 0, 0);
+    const done = emitCore(11, 0, 0, 0);
+    patchCore(uncached, 1, memory[3]);
+    emitCore(2, 1, size, 0);
+    emitRecordCall(952000, 1, expr);
+    emitCore(3, target, 0, 0);
+    let index = 0;
+    while (index < size) {
+        emitCore(3, 1, target, 0);
+        emitCore(2, 2, index, 0);
+        emitCore(2, 3, lexStoredByte(start + index), 0);
+        emitCore(2, 4, false, 0);
+        emitRecordCall(952064, 4, expr);
+        index = index + 1;
+    }
+    emitCore(3, 2, target, 0);
+    emitCore(2, 1, literal, 0);
+    emitRecordCall(952448, 2, expr);
+    emitCore(3, target, 0, 0);
+    patchCore(done, 0, memory[3]);
+}
+
+export function lowerRecordValue(expr, target) {
+    const type = syntaxCell(expr + 1);
+    const info = recordInfo(type);
+    const mark = memory[32];
+    const first = memory[3];
+    const fields = arenaRead(9, info + 1);
+    let scalar = memory[42] && fields > 0 && fields <= 8;
+    emitCore(2, 1, fields, 0);
+    emitRecordCall(952000, 1, expr);
+    emitCore(3, target, 0, 0);
+    let item = syntaxCell(expr + 2);
+    while (item !== 0) {
+        const offset = syntaxCell(item + 1);
+        const value = syntaxCell(item + 2);
+        const reg = resultValue(value);
+        const fieldType = arenaRead(10, recordField(info, offset) + 1);
+        requireType(registerType(reg), fieldType, value, false);
+        if (heapValueType(fieldType)) { scalar = false; }
+        if (scalar) { rememberRecordInitialization(memory[3]); }
+        emitCore(3, 1, target, 0);
+        emitCore(2, 2, offset, 0);
+        emitCore(3, 3, reg, 0);
+        emitCore(2, 4, heapValueType(fieldType), 0);
+        emitRecordCall(952064, 4, expr);
+        memory[32] = mark;
+        item = syntaxCell(item + 3);
+    }
+    if (scalar) { rememberRecordConstruction(first, fields); }
+    return type;
+}
+
+function resolveProjection(type, name, line, column, instruction) {
+    const info = requireRecord(type, line, column, name);
+    const offset = findRecordField(info, name);
+    if (offset < 0) { sourceError(46, line, column, name); }
+    patchCore(instruction, 1, offset);
+    return arenaRead(10, recordField(info, offset) + 1);
+}
+
+function projectType(type, expr, instruction) {
+    const name = syntaxCell(expr + 2);
+    const line = syntaxCell(expr + 4);
+    const column = syntaxCell(expr + 5);
+    if (type >= 0) { return resolveProjection(type, name, line, column, instruction); }
+    const index = memory[81];
+    const row = index * 6;
+    arenaWrite(11, row, type);
+    arenaWrite(11, row + 1, name);
+    arenaWrite(11, row + 2, line);
+    arenaWrite(11, row + 3, column);
+    arenaWrite(11, row + 4, memory[44]);
+    arenaWrite(11, row + 5, instruction);
+    memory[81] = index + 1;
+    return 0 - (index + 1) * 2 - 1;
+}
+
+export function lowerRecordProjection(expr, target) {
+    const base = syntaxCell(expr + 1);
+    const draft = draftBase(base);
+    let type = 0;
+    if (draft) { type = readDraft(draft, target, expr); }
+    else { type = lowerExpression(base, target); }
+    emitCore(3, 1, target, 0);
+    if (memory[42]) { rememberRecordProjection(memory[3] - 1); }
+    const result = projectType(type, expr, emitCore(2, 2, 0, 0));
+    emitRecordCall(952032, 2, expr);
+    emitCore(3, target, 0, 0);
+    return result;
+}
+
+export function resolveProjections() {
+    let row = 0;
+    const end = memory[81] * 6;
+    while (row < end) {
+        memory[44] = arenaRead(11, row + 4);
+        const type = resolveProjection(resolvedType(arenaRead(11, row)), arenaRead(11, row + 1),
+            arenaRead(11, row + 2), arenaRead(11, row + 3), arenaRead(11, row + 5));
+        arenaWrite(11, row, type);
+        row = row + 6;
+    }
+}
+
+export function rememberEquality(type, instruction) {
+    if (type === 0 || (type > 0 && !heapValueType(type))) { return; }
+    const row = memory[82] * 2;
+    arenaWrite(12, row, type);
+    arenaWrite(12, row + 1, instruction);
+    memory[82] = memory[82] + 1;
+}
+
+export function resolveRecordEqualities() {
+    let row = 0;
+    const end = memory[82] * 2;
+    while (row < end) {
+        const type = resolvedType(arenaRead(12, row));
+        if (heapValueType(type)) {
+            const record = coreRecord(arenaRead(12, row + 1));
+            let helper = 0;
+            if (type === bytesType()) { helper = findFunction(memory[78], 952480); }
+            if (helper === 0) { helper = findFunction(memory[78], 952096); }
+            if (helper === 0) { fail(); }
+            setCoreCell(record, 34);
+            setCoreCell(record + 2, coreCell(record + 3));
+            setCoreCell(record + 3, functionCell(helper + 1));
+        }
+        row = row + 2;
+    }
+}
+
+export function verifyTaskSignature(call, target, arity) {
+    if (signatureType(target, 0) !== 0) { sourceError(44, callCell(call + 3), callCell(call + 4), callCell(call)); }
+    let i = 1;
+    while (i <= arity) {
+        const type = signatureType(target, i);
+        if (heapValueType(type)) { sourceError(53, callCell(call + 3), callCell(call + 4), typeName(type)); }
+        i = i + 1;
+    }
+}

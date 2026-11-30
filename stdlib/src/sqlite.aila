@@ -1,0 +1,278 @@
+import { appendByte, appendBytes, byteAt, byteLength } from "./bytes.aila";
+import { appendBufferI64, bufferLength, bufferReadByte, bufferReadI64, bufferReadToken,
+    bufferRemaining, callBufferBytes } from "./internal/buffers.aila";
+import { String } from "./string.aila";
+
+function appendU16(use output: Buffer<Byte>, value: i64) {
+    appendByte(use output, value % 256);
+    appendByte(use output, value / 256);
+}
+
+function appendText(use output: Buffer<Byte>, view text: String) {
+    const size = text.byteLength();
+    appendU16(use output, size);
+    let index = 0;
+    while (index < size) {
+        appendByte(use output, text.byteAt(index));
+        index = index + 1;
+    }
+}
+
+function appendEncoded(use output: Buffer<Byte>, token: i64, size: i64) {
+    let index = 0;
+    while (index < size) {
+        appendByte(use output, bufferReadByte(token, index));
+        index = index + 1;
+    }
+}
+
+export class SqlParameters {
+    data: Buffer<Byte>;
+    token: i64;
+    size: i64;
+    count: i64;
+
+    init(capacity: i64) {
+        if (capacity < 0 || capacity > 65536) { throw -2101; }
+        const data = Buffer.bytes(capacity);
+        self.token = bufferReadToken(use data);
+        self.data = give data;
+        self.size = 0;
+        self.count = 0;
+    }
+
+    public method payloadSize(view self) -> i64 { return self.size; }
+    public method length(view self) -> i64 { return self.count; }
+
+    method reserve(use self, size: i64) {
+        if (self.count === 16 || size > bufferRemaining(use self.data)) { throw -7; }
+    }
+
+    public method addNull(use self) {
+        (use self).reserve(1);
+        appendByte(use self.data, 0);
+        self.count = self.count + 1;
+        self.size = self.size + 1;
+    }
+
+    public method addInteger(use self, value: i64) {
+        (use self).reserve(9);
+        appendByte(use self.data, 1);
+        appendBufferI64(use self.data, value);
+        self.count = self.count + 1;
+        self.size = self.size + 9;
+    }
+
+    public method addText(use self, view value: String) {
+        const size = value.byteLength();
+        if (size > 65535) { throw -7; }
+        (use self).reserve(size + 3);
+        appendByte(use self.data, 2);
+        appendText(use self.data, view value);
+        self.count = self.count + 1;
+        self.size = self.size + size + 3;
+    }
+
+    public method appendTo(view self, use output: Buffer<Byte>) {
+        if (bufferRemaining(use output) < self.size + 1) { throw -7; }
+        appendByte(use output, self.count);
+        appendEncoded(use output, self.token, self.size);
+    }
+}
+
+export class SqlBatch {
+    data: Buffer<Byte>;
+    token: i64;
+    writes: i64;
+    count: i64;
+    size: i64;
+
+    init(writable: i64, capacity: i64) {
+        if (capacity < 0 || capacity > 65536) { throw -2101; }
+        const data = Buffer.bytes(capacity);
+        self.token = bufferReadToken(use data);
+        self.data = give data;
+        self.writes = writable !== 0;
+        self.count = 0;
+        self.size = 0;
+    }
+
+    public method length(view self) -> i64 { return self.count; }
+    public method writable(view self) -> i64 { return self.writes; }
+    public method payloadSize(view self) -> i64 { return self.size; }
+
+    public method add(use self, view statement: String, view parameters: SqlParameters) {
+        const sqlSize = statement.byteLength();
+        const size = sqlSize + 3 + parameters.payloadSize();
+        if (sqlSize < 1 || sqlSize > 4096) { throw -22; }
+        if (self.count === 32 || size > bufferRemaining(use self.data)) { throw -7; }
+        appendText(use self.data, view statement);
+        parameters.appendTo(use self.data);
+        self.count = self.count + 1;
+        self.size = self.size + size;
+    }
+
+    public method appendTo(view self, use output: Buffer<Byte>) {
+        if (bufferRemaining(use output) < self.size) { throw -7; }
+        appendEncoded(use output, self.token, self.size);
+    }
+}
+
+export protocol SqlRows {
+    method next(use self) -> i64;
+    method statement(view self) -> i64;
+    method columns(view self) -> i64;
+    method isNull(view self, column: i64) -> i64;
+    method integer(view self, column: i64) -> i64;
+    method text(view self, column: i64) -> String;
+}
+
+export protocol SqlDatabase {
+    method run(view self, view batch: SqlBatch, resultLimit: i64) -> SqlRows io;
+}
+
+class SqliteRows {
+    data: Buffer<Byte>;
+    token: i64;
+    capacity: i64;
+    size: i64;
+    statementNumber: i64;
+    rowColumns: i64;
+    rowStart: i64;
+    cursor: i64;
+
+    init(capacity: i64) {
+        const data = Buffer.bytes(capacity);
+        self.token = bufferReadToken(use data);
+        self.data = give data;
+        self.capacity = capacity;
+        self.size = 0;
+        self.statementNumber = -1;
+        self.rowColumns = 0;
+        self.rowStart = 0;
+        self.cursor = 0;
+    }
+
+    public method fill(use self, adapter: Bytes, use request: Buffer<Byte>) io {
+        self.size = callBufferBytes(adapter, use request, 0, bufferLength(use request), use self.data, self.capacity);
+    }
+
+    method textSize(view self, offset: i64) -> i64 {
+        if (self.size - offset < 3) { throw -74; }
+        return bufferReadByte(self.token, offset + 1) + bufferReadByte(self.token, offset + 2) * 256;
+    }
+
+    method nextValue(view self, offset: i64) -> i64 {
+        if (offset >= self.size) { throw -74; }
+        const kind = bufferReadByte(self.token, offset);
+        let size = 1;
+        if (kind === 1) { size = 9; }
+        else if (kind === 2) { size = 3 + self.textSize(offset); }
+        else if (kind !== 0) { throw -74; }
+        if (size > self.size - offset) { throw -74; }
+        return offset + size;
+    }
+
+    public method next(use self) -> i64 {
+        const start = self.cursor;
+        if (start === self.size) {
+            self.statementNumber = -1;
+            self.rowColumns = 0;
+            return false;
+        }
+        if (self.size - start < 2) { throw -74; }
+        const statement = bufferReadByte(self.token, start);
+        const columns = bufferReadByte(self.token, start + 1);
+        if (statement > 31 || columns < 1 || columns > 32) { throw -74; }
+        let next = start + 2;
+        let index = 0;
+        while (index < columns) {
+            next = self.nextValue(next);
+            index = index + 1;
+        }
+        self.statementNumber = statement;
+        self.rowColumns = columns;
+        self.rowStart = start + 2;
+        self.cursor = next;
+        return true;
+    }
+
+    public method statement(view self) -> i64 {
+        if (self.statementNumber < 0) { throw -2101; }
+        return self.statementNumber;
+    }
+
+    public method columns(view self) -> i64 { return self.rowColumns; }
+
+    method columnOffset(view self, column: i64) -> i64 {
+        if (column < 0 || column >= self.rowColumns) { throw -2101; }
+        let offset = self.rowStart;
+        let index = 0;
+        while (index < column) {
+            offset = self.nextValue(offset);
+            index = index + 1;
+        }
+        return offset;
+    }
+
+    public method isNull(view self, column: i64) -> i64 {
+        return bufferReadByte(self.token, self.columnOffset(column)) === 0;
+    }
+
+    public method integer(view self, column: i64) -> i64 {
+        const offset = self.columnOffset(column);
+        if (bufferReadByte(self.token, offset) !== 1) { throw -22; }
+        return bufferReadI64(self.token, offset + 1);
+    }
+
+    public method text(view self, column: i64) -> String {
+        const offset = self.columnOffset(column);
+        if (bufferReadByte(self.token, offset) !== 2) { throw -22; }
+        const size = self.textSize(offset);
+        const data = Buffer.bytes(size);
+        let index = 0;
+        while (index < size) {
+            appendByte(use data, bufferReadByte(self.token, offset + 3 + index));
+            index = index + 1;
+        }
+        const value = new String(give data);
+        return give value;
+    }
+}
+impl SqlRows for SqliteRows;
+
+export class SqliteDatabase {
+    adapter: Bytes;
+    path: Bytes;
+    pathSize: i64;
+
+    init(adapter: Bytes, path: Bytes) {
+        const size = byteLength(path);
+        if (size < 1 || size > 4095) { throw -22; }
+        let index = 0;
+        while (index < size) {
+            if (byteAt(path, index) === 0) { throw -22; }
+            index = index + 1;
+        }
+        self.adapter = adapter;
+        self.path = path;
+        self.pathSize = size;
+    }
+
+    public method run(view self, view batch: SqlBatch, resultLimit: i64) -> SqlRows io {
+        const size = 5 + self.pathSize + batch.payloadSize();
+        if (batch.length() === 0 || size > 65536 || resultLimit < 0 || resultLimit > 65536) { throw -2101; }
+        const request = Buffer.bytes(size);
+        appendByte(use request, 1);
+        appendByte(use request, batch.writable());
+        appendByte(use request, batch.length());
+        appendU16(use request, self.pathSize);
+        appendBytes(use request, self.path);
+        batch.appendTo(use request);
+        const result = new SqliteRows(resultLimit);
+        (use result).fill(self.adapter, use request);
+        const rows: SqlRows = give result;
+        return give rows;
+    }
+}
+impl SqlDatabase for SqliteDatabase;

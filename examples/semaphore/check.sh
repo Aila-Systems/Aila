@@ -8,9 +8,9 @@ printf '%s\n' 'first worker released the permit' 'second worker acquired the per
 for profile in debug release; do
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
-    native/ailang build ${flag:+"$flag"} --manifest-path examples/semaphore/ailang.toml --target-dir "$work/build"
+    native/aila build ${flag:+"$flag"} --manifest-path examples/semaphore/aila.toml --target-dir "$work/build"
     timeout 12 "$work/build/$profile/semaphore" > "$work/actual"
     cmp "$work/expected" "$work/actual"
-    native/ailang test ${flag:+"$flag"} --manifest-path stdlib/ailang.toml --filter semaphore --target-dir "$work/tests"
+    native/aila test ${flag:+"$flag"} --manifest-path stdlib/aila.toml --filter semaphore --target-dir "$work/tests"
 done
 printf '%s\n' 'PASS semaphore: two-worker handoff, cancellation, deadline, shutdown and scoped release'

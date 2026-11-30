@@ -12,24 +12,24 @@ from time import monotonic, sleep
 ROOT = Path(__file__).resolve().parent.parent
 REAL_MV = shutil.which("mv")
 PUBLISH = ROOT / "bootstrap/publish-native.sh"
-CLI = ROOT / "native/ailang"
+CLI = ROOT / "native/aila"
 
 
 def fixture(bundle, tag):
     (bundle / "stdlib/sub").mkdir(parents=True)
-    (bundle / "stdlib/ailang.toml").write_text(tag + "\n")
+    (bundle / "stdlib/aila.toml").write_text(tag + "\n")
     (bundle / "stdlib/sub/back").symlink_to("..")
-    for image in ("ailangc", "ailang-build", "ailang-fmt"):
+    for image in ("ailac", "aila-build", "aila-fmt"):
         path = bundle / image
         script = f"#!/bin/sh\nprintf '%s\\n' '{tag}'\n"
-        if image == "ailang-build":
+        if image == "aila-build":
             script += """
 if [ -n "${TEST_BUILD_READY:-}" ]; then
     : > "$TEST_BUILD_READY"
     while [ ! -f "$TEST_BUILD_GO" ]; do sleep 0.01; done
 fi
 "$1"
-cat "$(dirname -- "$1")/stdlib/ailang.toml"
+cat "$(dirname -- "$1")/stdlib/aila.toml"
 """
         path.write_text(script)
         path.chmod(0o755)
@@ -40,7 +40,7 @@ def launch(root, scratch, tag, env=None):
     candidate = work / "candidate"
     fixture(candidate, tag)
     return subprocess.Popen(
-        ["sh", PUBLISH, root / "ailangc", work, candidate],
+        ["sh", PUBLISH, root / "ailac", work, candidate],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         start_new_session=True,
     )
@@ -67,16 +67,16 @@ def stop(process):
 
 
 def snapshot(root):
-    current = (root / ".ailang-current").resolve(strict=True)
-    assert current.parent == root / ".ailang-versions", current
-    tag = (current / "stdlib/ailang.toml").read_text().strip()
-    for image in ("ailangc", "ailang-build", "ailang-fmt"):
+    current = (root / ".aila-current").resolve(strict=True)
+    assert current.parent == root / ".aila-versions", current
+    tag = (current / "stdlib/aila.toml").read_text().strip()
+    for image in ("ailac", "aila-build", "aila-fmt"):
         assert f"'{tag}'" in (current / image).read_text(), (current, image)
     assert (current / "stdlib/sub/back").readlink() == Path("..")
     return current, tag
 
 
-with tempfile.TemporaryDirectory(prefix="ailang-atomic-publication-") as directory:
+with tempfile.TemporaryDirectory(prefix="aila-atomic-publication-") as directory:
     scratch = Path(directory)
     root = scratch / "sdk"
     root.mkdir()
@@ -104,7 +104,7 @@ with tempfile.TemporaryDirectory(prefix="ailang-atomic-publication-") as directo
     for phase, expected in (("before", "first"), ("after", "after")):
         marker = scratch / phase
         fault = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", TEST_PHASE=phase,
-                     TEST_POINTER=str(root / ".ailang-current"), TEST_MARKER=str(marker))
+                     TEST_POINTER=str(root / ".aila-current"), TEST_MARKER=str(marker))
         installation = launch(root, scratch, phase, fault)
         try:
             wait_for(marker, installation)
@@ -126,11 +126,11 @@ with tempfile.TemporaryDirectory(prefix="ailang-atomic-publication-") as directo
                 stop(child)
     _, old = snapshot(root)
     assert old in {"concurrent-a", "concurrent-b"}
-    assert (previous / "ailangc").is_file()
+    assert (previous / "ailac").is_file()
 
     ready, go = scratch / "build-ready", scratch / "build-go"
-    pin = dict(os.environ, AILANGC=str(root / "ailangc"), TEST_BUILD_READY=str(ready), TEST_BUILD_GO=str(go))
-    pin["AILANGBUILD"] = str(root / "ailang-build")
+    pin = dict(os.environ, AILAC=str(root / "ailac"), TEST_BUILD_READY=str(ready), TEST_BUILD_GO=str(go))
+    pin["AILABUILD"] = str(root / "aila-build")
     build = subprocess.Popen([CLI, "build"], env=pin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, start_new_session=True)
     try:
@@ -148,9 +148,9 @@ with tempfile.TemporaryDirectory(prefix="ailang-atomic-publication-") as directo
     check_done(launch(root, scratch, "latest"))
     assert snapshot(root)[0] == selected
 
-    for label, path in (("ailangc", root / "ailangc"), ("ailang-build", root / "ailang-build"),
-                        ("ailang-fmt", root / "ailang-fmt"), ("stdlib", root / "stdlib")):
-        assert path.readlink() == Path(".ailang-current") / label, path
+    for label, path in (("ailac", root / "ailac"), ("aila-build", root / "aila-build"),
+                        ("aila-fmt", root / "aila-fmt"), ("stdlib", root / "stdlib")):
+        assert path.readlink() == Path(".aila-current") / label, path
 
     legacy = scratch / "legacy"
     fixture(legacy, "legacy")
@@ -158,6 +158,6 @@ with tempfile.TemporaryDirectory(prefix="ailang-atomic-publication-") as directo
     (legacy / "stdlib").symlink_to(".old-sdk")
     check_done(launch(legacy, scratch, "replacement"))
     assert snapshot(legacy)[1] == "replacement"
-    assert any((path / "stdlib/ailang.toml").read_text() == "legacy\n"
-               for path in (legacy / ".ailang-versions").iterdir())
+    assert any((path / "stdlib/aila.toml").read_text() == "legacy\n"
+               for path in (legacy / ".aila-versions").iterdir())
     print("Publication preserves complete bundles before and after interruption, across concurrent installs and for pinned builds.")

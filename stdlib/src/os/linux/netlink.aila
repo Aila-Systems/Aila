@@ -1,0 +1,245 @@
+import { fileCall, fileSpanFits } from "../../fs.aila";
+import { netLoadLittle, netStoreLittle, socketBind, socketClose, socketControlOffset, socketEvent, socketPack, socketUnpack, socketWait } from "../../net.aila";
+import { monotonicMillis } from "../../time.aila";
+
+// Linux Netlink helpers. One request at a time per socket. The caller owns
+// 48 cells of state and a separate 32768-byte request/reply buffer.
+export function nlCapacity() { return 32768; }
+export function nlBuffer(state) { return memory[state + 2]; }
+export function nlMessage(state) { return memory[state + 6]; }
+export function nlMessageSize(state) { return memory[state + 7]; }
+export function nlMessageType(state) { return memory[state + 8]; }
+export function nlAlign(length) { return (length + 3) / 4 * 4; }
+
+export function nlClear(address, count) {
+    let offset = 0;
+    while (offset < count) {
+        memory[address + offset] = 0;
+        offset = offset + 1;
+    }
+}
+
+export function nlKernelAddress(address) {
+    nlClear(address, 12);
+    memory[address] = 16; // AF_NETLINK, pid zero means the kernel.
+}
+
+export function nlOpen(state, buffer, protocol) {
+    if (!fileSpanFits(state, 48) || !fileSpanFits(buffer, nlCapacity())) { return -22; }
+    if (state < buffer + nlCapacity() && buffer < state + 48) { return -22; }
+    if (protocol !== 0 && protocol !== 16) { return -22; }
+    let kind = 4; // NETLINK_ROUTE
+    if (protocol === 16) { kind = 5; } // NETLINK_GENERIC
+    const fd = fileCall(22, kind, 0, 0);
+    if (fd < 0) { return fd; }
+    nlKernelAddress(state + 16);
+    const bound = socketBind(fd, state + 16, 12);
+    if (bound < 0) { socketClose(fd); return bound; }
+    memory[state] = fd;
+    memory[state + 1] = 0;
+    memory[state + 2] = buffer;
+    return 0;
+}
+
+export function nlClose(state) { return socketClose(memory[state]); }
+
+// Reserve the header and the protocol's fixed payload. Append attributes
+// at the returned cursor, then pass the final cursor to nlSend.
+export function nlBegin(state, messageType, flags, fixedSize) {
+    const buffer = nlBuffer(state);
+    let sequence = memory[state + 1] + 1;
+    if (sequence > 0xffffffff) { sequence = 1; }
+    memory[state + 1] = sequence;
+    nlClear(buffer, 16 + fixedSize);
+    netStoreLittle(buffer + 4, messageType, 2);
+    netStoreLittle(buffer + 6, flags, 2);
+    netStoreLittle(buffer + 8, sequence, 4);
+    memory[state + 4] = 0;
+    memory[state + 5] = 0;
+    memory[state + 9] = 0;
+    memory[state + 10] = 0;
+    return buffer + 16 + fixedSize;
+}
+
+export function nlStartAttribute(address, kind) {
+    netStoreLittle(address + 2, kind, 2);
+    return address + 4;
+}
+
+export function nlFinishAttribute(address, end) {
+    const length = end - address;
+    const aligned = nlAlign(length);
+    netStoreLittle(address, length, 2);
+    nlClear(end, aligned - length);
+    return address + aligned;
+}
+
+export function nlNumberAttribute(address, kind, value, size) {
+    const data = nlStartAttribute(address, kind);
+    netStoreLittle(data, value, size);
+    return nlFinishAttribute(address, data + size);
+}
+
+export function nlBytesAttribute(address, kind, source, size) {
+    const data = nlStartAttribute(address, kind);
+    let offset = 0;
+    while (offset < size) {
+        memory[data + offset] = memory[source + offset];
+        offset = offset + 1;
+    }
+    return nlFinishAttribute(address, data + size);
+}
+
+export function nlWait(state, event) {
+    memory[state + 32] = memory[state];
+    memory[state + 33] = event;
+    const ready = socketWait(state + 32, 1, memory[state + 3], state + 40);
+    if (ready === 0) { return -110; }
+    if (ready < 0) { return ready; }
+    return 0;
+}
+
+export function nlSend(state, end) {
+    const buffer = nlBuffer(state);
+    const size = end - buffer;
+    if (size < 16 || size > nlCapacity()) { return -22; }
+    const now = monotonicMillis();
+    if (now < 0) { return now; }
+    memory[state + 3] = now + 2000;
+    netStoreLittle(buffer, size, 4);
+    const packed = socketPack(buffer, 0, size);
+    if (packed < 0) { return packed; }
+    nlKernelAddress(state + 16);
+    while (true) {
+        const time = monotonicMillis();
+        if (time < 0) { return time; }
+        if (time >= memory[state + 3]) { return -110; }
+        const destination = socketPack(state + 16, socketControlOffset(), 12);
+        if (destination < 0) { return destination; }
+        const sent = fileCall(27, memory[state], size, 12);
+        if (sent >= 0) {
+            if (sent === size) { return 0; }
+            return -5;
+        }
+        if (sent !== -4 && sent !== -11) { return sent; }
+        const ready = nlWait(state, 4);
+        if (ready < 0) { return ready; }
+    }
+}
+
+export function nlReceive(state) {
+    while (true) {
+        const now = monotonicMillis();
+        if (now < 0) { return now; }
+        if (now >= memory[state + 3]) { return -110; }
+        const received = fileCall(28, memory[state], nlCapacity(), 1);
+        if (received === -4 || received === -11) {
+            const ready = nlWait(state, 1);
+            if (ready < 0) { return ready; }
+        } else {
+            if (received < 0) { return received; }
+            if (received > nlCapacity()) { return -90; }
+            const source = state + 16;
+            const staged = socketUnpack(source, socketControlOffset(), 12);
+            if (staged < 0) { return staged; }
+            if (netLoadLittle(source, 2) === 16 && netLoadLittle(source + 4, 4) === 0) {
+                const data = socketUnpack(nlBuffer(state), 0, received);
+                if (data < 0) { return data; }
+                return received;
+            }
+        }
+    }
+}
+
+export function nlSigned32(address) {
+    const value = netLoadLittle(address, 4);
+    if (value >= 0x80000000) { return value - 0xffffffff - 1; }
+    return value;
+}
+
+// 1 means a data message is available, 0 means ACK/DONE, negative means
+// the request failed. Read message contents before asking for another message.
+export function nlNext(state) {
+    if (memory[state + 10] !== 0) { return -22; }
+    while (true) {
+        if (memory[state + 4] === memory[state + 5]) {
+            const packet = nlReceive(state);
+            if (packet < 0) { return packet; }
+            if (packet === 0) { return -71; }
+            memory[state + 4] = 0;
+            memory[state + 5] = packet;
+        }
+        const offset = memory[state + 4];
+        const remaining = memory[state + 5] - offset;
+        const address = nlBuffer(state) + offset;
+        if (remaining < 16) { return -71; }
+        const size = netLoadLittle(address, 4);
+        if (size < 16 || size > remaining) { return -71; }
+        let step = nlAlign(size);
+        if (size === remaining) { step = size; }
+        if (step > remaining) { return -71; }
+        memory[state + 4] = offset + step;
+        if (netLoadLittle(address + 8, 4) === memory[state + 1]) {
+            const kind = netLoadLittle(address + 4, 2);
+            const flags = netLoadLittle(address + 6, 2);
+            if (socketEvent(flags, 16)) { memory[state + 9] = 1; } // NLM_F_DUMP_INTR
+            if (kind === 2 || kind === 3) { // NLMSG_ERROR or NLMSG_DONE
+                memory[state + 10] = 1;
+                let result = 0;
+                if (size >= 20) { result = nlSigned32(address + 16); }
+                else if (kind === 2 || size !== 16) { return -71; }
+                if (result > 0) { return -71; }
+                if (result === 0 && memory[state + 9] !== 0) { return -4; }
+                return result;
+            }
+            if (kind === 4) { return -105; } // NLMSG_OVERRUN
+            if (kind >= 16) {
+                memory[state + 6] = address;
+                memory[state + 7] = size;
+                memory[state + 8] = kind;
+                return 1;
+            }
+        }
+    }
+}
+
+export function nlAck(state, end) {
+    const sent = nlSend(state, end);
+    if (sent < 0) { return sent; }
+    const reply = nlNext(state);
+    if (reply > 0) { return -71; }
+    return reply;
+}
+
+export function nlFindAttribute(address, end, kind) {
+    let cursor = address;
+    while (cursor < end) {
+        if (end - cursor < 4) { return -71; }
+        const length = netLoadLittle(cursor, 2);
+        if (length < 4 || length > end - cursor) { return -71; }
+        if (length < end - cursor && nlAlign(length) > end - cursor) { return -71; }
+        if (netLoadLittle(cursor + 2, 2) % 16384 === kind) { return cursor; }
+        cursor = cursor + nlAlign(length);
+    }
+    return -2;
+}
+
+export function nlFamily(state, name, length) {
+    const attributes = nlBegin(state, 16, 5, 4); // GENL_ID_CTRL, REQUEST | ACK
+    memory[attributes - 4] = 3; // CTRL_CMD_GETFAMILY
+    memory[attributes - 3] = 2; // controller version
+    const end = nlBytesAttribute(attributes, 2, name, length); // CTRL_ATTR_FAMILY_NAME
+    const sent = nlSend(state, end);
+    if (sent < 0) { return sent; }
+    const reply = nlNext(state);
+    if (reply < 0) { return reply; }
+    if (reply !== 1 || nlMessageType(state) !== 16 || nlMessageSize(state) < 20) { return -71; }
+    const message = nlMessage(state);
+    const attribute = nlFindAttribute(message + 20, message + nlMessageSize(state), 1);
+    if (attribute < 0 || netLoadLittle(attribute, 2) !== 6) { return -71; }
+    const family = netLoadLittle(attribute + 4, 2);
+    const done = nlNext(state);
+    if (done < 0) { return done; }
+    if (done !== 0 || family < 16) { return -71; }
+    return family;
+}

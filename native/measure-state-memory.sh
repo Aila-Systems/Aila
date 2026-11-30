@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-cp "$compiler" "$work/ailangc"
+cp "$compiler" "$work/ailac"
 cp -LR "$(dirname "$compiler")/stdlib" "$work/stdlib"
-cat >> "$work/stdlib/src/internal/state.ail" <<'AIL'
+cat >> "$work/stdlib/src/internal/state.aila" <<'AIL'
 
 export function measureSharedCell(index) {
     const status = valueIo(61, 0, 0);
@@ -18,18 +18,18 @@ export function measureSharedCell(index) {
     return result;
 }
 AIL
-cat >> "$work/stdlib/src/internal/records.ail" <<'AIL'
+cat >> "$work/stdlib/src/internal/records.aila" <<'AIL'
 
 export function measurePrivateCells() { return readCell(0); }
 export function measurePrivateCapacity() { return readCell(1); }
 AIL
-cat > "$work/stdlib/src/state-measure.ail" <<'AIL'
-export { snapshotState, measureSharedCell as sharedCell } from "./internal/state.ail";
+cat > "$work/stdlib/src/state-measure.aila" <<'AIL'
+export { snapshotState, measureSharedCell as sharedCell } from "./internal/state.aila";
 export { recordGet, reportNumber, measurePrivateCells as privateCells,
-    measurePrivateCapacity as privateCapacity } from "./internal/records.ail";
+    measurePrivateCapacity as privateCapacity } from "./internal/records.aila";
 AIL
 
-"$work/ailangc" native/measure-state-memory.ail -o "$work/worker"
+"$work/ailac" native/measure-state-memory.aila -o "$work/worker"
 printf 'Compiler SHA-256: %s\n' "$(sha256sum "$compiler" | cut -d ' ' -f 1)"
 printf 'Worker SHA-256: %s\n' "$(sha256sum "$work/worker" | cut -d ' ' -f 1)"
 printf '%s\n' '128 keys, 400000 generated events, the same worker per run; rollback every 257th write.'

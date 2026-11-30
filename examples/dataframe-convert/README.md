@@ -1,14 +1,14 @@
-# AILang DataFrame conversion
+# Aila DataFrame conversion
 
 The example uses a single logical schema with a UTF-8 sensor identifier and an
 integer reading in `count` units. CSV has a header. Delimited text uses three
-literal spaces. XML uses the `urn:ailang:telemetry` namespace. The binary
+literal spaces. XML uses the `urn:aila:telemetry` namespace. The binary
 format uses a one-byte identifier length and a little-endian unsigned reading.
 
 ```sh
-ailang run --manifest-path examples/dataframe-convert/ailang.toml -- memory csv - readings.csv
-ailang run --manifest-path examples/dataframe-convert/ailang.toml -- csv xml readings.csv readings.xml
-ailang run --manifest-path examples/dataframe-convert/ailang.toml -- xml binary readings.xml readings.bin
+aila run --manifest-path examples/dataframe-convert/aila.toml -- memory csv - readings.csv
+aila run --manifest-path examples/dataframe-convert/aila.toml -- csv xml readings.csv readings.xml
+aila run --manifest-path examples/dataframe-convert/aila.toml -- xml binary readings.xml readings.bin
 ```
 
 Choose `-` for stdin or stdout. For a file destination the example publishes
@@ -18,7 +18,7 @@ at the end of the document prevent publication.
 Run the conversion matrix from the repository root.
 
 ```sh
-ailang build --manifest-path examples/dataframe-convert/ailang.toml
+aila build --manifest-path examples/dataframe-convert/aila.toml
 python3 examples/dataframe-convert/check.py target/dataframe-convert/debug/dataframe-convert
 ```
 
@@ -36,7 +36,7 @@ versions, dependency key, and successive results for the missing, added
 and removed unit.
 
 ~~~sh
-ailang run --manifest-path examples/dataframe-convert/ailang.toml -- explain csv readings.csv
+aila run --manifest-path examples/dataframe-convert/aila.toml -- explain csv readings.csv
 ~~~
 
 Команда принимает также разделённый текст, JSONL, XML и двоичный источник.

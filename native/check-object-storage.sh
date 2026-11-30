@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-cp "$compiler" "$work/ailangc"
+cp "$compiler" "$work/ailac"
 cp -R stdlib "$work/stdlib"
-cat >> "$work/stdlib/src/internal/buffers.ail" <<'AILANG'
+cat >> "$work/stdlib/src/internal/buffers.aila" <<'AILA'
 
 export function testOwnedFile(path: Bytes) { return openOwned(valueHandle(path), 60); }
 export function testFileDescriptor(token) { return readCell(liveResource(token, fileKind()) + 2); }
@@ -20,15 +20,15 @@ export function testFreeObjectCells() {
     }
     return cells;
 }
-AILANG
-cat > "$work/stdlib/src/object-test.ail" <<'AILANG'
+AILA
+cat > "$work/stdlib/src/object-test.aila" <<'AILA'
 export { attachResource, dropResources, objectNew, objectClass, objectInitialize, objectRead,
-    objectWrite, objectDrop, testOwnedFile, testFileDescriptor, testFreeObjectCells } from "./internal/buffers.ail";
-export { readCell, reportNumber } from "./internal/records.ail";
-AILANG
+    objectWrite, objectDrop, testOwnedFile, testFileDescriptor, testFreeObjectCells } from "./internal/buffers.aila";
+export { readCell, reportNumber } from "./internal/records.aila";
+AILA
 
 printf 'object file\n' > "$work/fixture"
-"$work/ailangc" tests/native/object-storage.ail -o "$work/test"
+"$work/ailac" tests/native/object-storage.aila -o "$work/test"
 python3 - "$work" <<'PY'
 from pathlib import Path
 import subprocess

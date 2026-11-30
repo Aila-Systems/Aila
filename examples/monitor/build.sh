@@ -19,23 +19,23 @@ trap 'rm -rf -- "$work"' EXIT
 if [ "$#" -gt 0 ]; then
     # Construct an independent manifest for explicit baseline and candidate files.
     mkdir -p "$work/examples/monitor" "$work/examples/probe-policy" "$work/tools"
-    cp -R "$example/src" "$example/ailang.toml" "$work/examples/monitor/"
+    cp -R "$example/src" "$example/aila.toml" "$work/examples/monitor/"
     cp -R "$project/examples/probe-policy/src" "$work/examples/probe-policy/"
     for tool in probe rule-text; do
         mkdir -p "$work/tools/$tool"
-        cp -R "$project/tools/$tool/ailang.toml" "$project/tools/$tool/src" "$work/tools/$tool/"
+        cp -R "$project/tools/$tool/aila.toml" "$project/tools/$tool/src" "$work/tools/$tool/"
     done
     rules=$work/examples/probe-policy
-    cp "$1" "$rules/policy.ail"
-    inputs='["policy.ail"]'
+    cp "$1" "$rules/policy.aila"
+    inputs='["policy.aila"]'
     if [ "$#" -eq 2 ]; then
-        cp "$2" "$rules/candidate.ail"
-        inputs='["policy.ail", "candidate.ail"]'
+        cp "$2" "$rules/candidate.aila"
+        inputs='["policy.aila", "candidate.aila"]'
     fi
-    sed "s/^inputs = .*/inputs = $inputs/" "$project/examples/probe-policy/ailang.toml" > "$rules/ailang.toml"
+    sed "s/^inputs = .*/inputs = $inputs/" "$project/examples/probe-policy/aila.toml" > "$rules/aila.toml"
     example=$work/examples/monitor
 fi
-"$project/native/ailang" build --manifest-path "$example/ailang.toml"
+"$project/native/aila" build --manifest-path "$example/aila.toml"
 mkdir -p -- "$(dirname -- "$output")"
 artifact=$example/target/debug/ail-monitor
 if [ ! "$artifact" -ef "$output" ]; then install -m 0755 -- "$artifact" "$output"; fi

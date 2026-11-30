@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-compiler = Path(os.environ.get("AILANGC", "target/native/ailangc")).resolve()
+compiler = Path(os.environ.get("AILAC", "target/native/ailac")).resolve()
 
 
 def run(source, option, cwd):
@@ -30,15 +30,15 @@ def plan(source, cwd):
     return paths, fields[1:]
 
 
-with TemporaryDirectory(prefix="ailang dependency plan данные ") as temporary:
+with TemporaryDirectory(prefix="aila dependency plan данные ") as temporary:
     root = Path(temporary)
-    entry = root / "main.ail"
-    entry.write_text('import { value } from "./alias.ail";\nwrite(value());\n')
-    first = root / "first.ail"
-    second = root / "second.ail"
+    entry = root / "main.aila"
+    entry.write_text('import { value } from "./alias.aila";\nwrite(value());\n')
+    first = root / "first.aila"
+    second = root / "second.aila"
     first.write_text("export function value() { return 65; }\n")
     second.write_text("export function value() { return 66; }\n")
-    alias = root / "alias.ail"
+    alias = root / "alias.aila"
     alias.symlink_to(first.name)
 
     for resolved in (first, second):
@@ -52,21 +52,21 @@ with TemporaryDirectory(prefix="ailang dependency plan данные ") as tempor
             alias.symlink_to(second.name)
 print("Dependency plans record import resolution, while the plain dependency list remains unchanged.")
 
-cli = Path(__file__).resolve().with_name("ailang")
+cli = Path(__file__).resolve().with_name("aila")
 
-with TemporaryDirectory(prefix="ailang plan cache данные ") as temporary:
+with TemporaryDirectory(prefix="aila plan cache данные ") as temporary:
     root = Path(temporary)
     source = root / "src"
     source.mkdir()
-    manifest = root / "ailang.toml"
+    manifest = root / "aila.toml"
     manifest.write_text('[package]\nname = "probe"\nversion = "0.1.0"\nmode = "raw"\n')
-    (source / "main.ail").write_text('import { value } from "./alias.ail";\nwrite(value());\n')
-    (source / "first.ail").write_text("export function value() { return 65; }\n")
-    second = source / "second.ail"
+    (source / "main.aila").write_text('import { value } from "./alias.aila";\nwrite(value());\n')
+    (source / "first.aila").write_text("export function value() { return 65; }\n")
+    second = source / "second.aila"
     normal = "export function value() { return 66; }\n"
     second.write_text(normal)
-    alias = source / "alias.ail"
-    alias.symlink_to("first.ail")
+    alias = source / "alias.aila"
+    alias.symlink_to("first.aila")
     output = root / "target"
     image = output / "debug/probe"
 
@@ -86,7 +86,7 @@ with TemporaryDirectory(prefix="ailang plan cache данные ") as temporary:
     assert image.stat().st_ino == first_inode
 
     alias.unlink()
-    alias.symlink_to("second.ail")
+    alias.symlink_to("second.aila")
     assert "dependencies" in build()
     assert subprocess.check_output([image], timeout=10) == b"B"
     good = image.read_bytes()
@@ -105,7 +105,7 @@ with TemporaryDirectory(prefix="ailang plan cache данные ") as temporary:
     assert saved.read_bytes().startswith(b"AILDEP\x01\0")
     assert image.read_bytes() == good
     assert "dependencies" not in build()
-    library = source / "lib.ail"
+    library = source / "lib.aila"
     library.write_text("export function independent() { return 1; }\n")
     assert "dependencies" in build()
     assert "dependencies" not in build()

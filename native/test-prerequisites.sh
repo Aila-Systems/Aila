@@ -35,7 +35,7 @@ require_example_loopback() {
 }
 
 record_example_profile() {
-    if [ -n "${AILANG_REFERENCE_PROFILES:-}" ]; then
-        printf '%s\t%s\n' "$1" "$2" >> "$AILANG_REFERENCE_PROFILES"
+    if [ -n "${AILA_REFERENCE_PROFILES:-}" ]; then
+        printf '%s\t%s\n' "$1" "$2" >> "$AILA_REFERENCE_PROFILES"
     fi
 }

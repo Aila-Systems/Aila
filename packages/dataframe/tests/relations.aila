@@ -1,0 +1,106 @@
+import { CodecDiagnostic, DataBatch, DataRecord, DataSchema, FieldType } from "data_codecs";
+import { GroupBudget, GroupMean, GroupSummary, GroupedStatistics, JoinPlan, QueryStatus, groupBy, groupByWithBudget } from "../src/lib.aila";
+import { Decimal } from "std/decimal";
+import { String, decodeUtf8 } from "std/string";
+import { assertBytesEqual, assertEqual } from "std/test";
+
+function record(use batch: DataBatch, view schema: DataSchema, key: Bytes, value: i64, state: Bytes) {
+    const row = new DataRecord(view schema, 16);
+    if (key !== Bytes("")) {
+        const label: String = decodeUtf8(key);
+        (use row).setText(view schema, 0, view label);
+    } else {
+        (use row).setNull(view schema, 0);
+    }
+    if (state === Bytes("known")) { (use row).setInteger(view schema, 1, value); }
+    if (state === Bytes("null")) { (use row).setNull(view schema, 1); }
+    (use batch).append(view row);
+}
+
+const schema = new DataSchema(Bytes("reading"), 1, 2, 32);
+const text = new FieldType(Bytes("text"), 16);
+const integer = new FieldType(Bytes("signed"), 64);
+(use schema).add(1, Bytes("sensor"), view text, true, true, Bytes(""));
+(use schema).add(2, Bytes("raw"), view integer, false, true, Bytes("count"));
+const data = new DataBatch(view schema, 8, 64);
+record(use data, view schema, Bytes("T7"), 30, Bytes("known"));
+record(use data, view schema, Bytes("T7"), 10, Bytes("known"));
+record(use data, view schema, Bytes("T7"), 0, Bytes("null"));
+record(use data, view schema, Bytes("T8"), 0, Bytes("absent"));
+record(use data, view schema, Bytes(""), 32, Bytes("known"));
+const groups: GroupedStatistics = groupBy(view schema, view data, 0, 1, true, 3, 32, 32);
+assertEqual(3, groups.count(), Bytes("order of first occurrence and separate null group"));
+const first: GroupSummary = groups.summary(0);
+assertEqual(3, first.countRows(), Bytes("all three rows"));
+assertEqual(2, first.countKnown(), Bytes("only two known values"));
+assertEqual(1, first.countNull(), Bytes("one explicit null"));
+const sum: Decimal = first.sum();
+assertEqual(40, sum.coefficient(), Bytes("sum skips unknown cells"));
+const mean: GroupMean = first.mean();
+assertEqual(40, mean.coefficient(), Bytes("exact average numerator"));
+assertEqual(2, mean.divisor(), Bytes("exact average denominator"));
+const missing: GroupSummary = groups.summary(1);
+assertEqual(false, missing.hasValue(), Bytes("empty known group has no sum or mean"));
+let emptyMean = 0;
+try { const unused: GroupMean = missing.mean(); } catch (code) { emptyMean = code; }
+assertEqual(-2, emptyMean, Bytes("empty group signals missing mean"));
+assertEqual(1, missing.countAbsent(), Bytes("absent count distinct from null"));
+assertBytesEqual(Bytes("null"), groups.keyStatus(2), Bytes("explicit unknown-key group"));
+
+const lookup = new DataSchema(Bytes("reference"), 1, 2, 32);
+(use lookup).add(1, Bytes("key"), view text, true, true, Bytes(""));
+(use lookup).add(2, Bytes("factor"), view integer, false, true, Bytes("per-count"));
+const reference = new DataBatch(view lookup, 5, 64);
+record(use reference, view lookup, Bytes("T7"), 36, Bytes("known"));
+record(use reference, view lookup, Bytes("T7"), 10, Bytes("known"));
+record(use reference, view lookup, Bytes(""), 99, Bytes("known"));
+
+const output = new DataSchema(Bytes("joined"), 1, 2, 32);
+(use output).add(1, Bytes("sensor"), view text, true, true, Bytes(""));
+(use output).add(2, Bytes("factor"), view integer, false, true, Bytes("per-count"));
+const matching = new JoinPlan(1, 1, Bytes("left"), false, 2, 5, 64);
+(use matching).bind(view schema, 1, view output, 1, false);
+(use matching).bind(view lookup, 2, view output, 2, true);
+const joined = new DataBatch(view output, 12, 64);
+matching.run(view schema, view data, view lookup, view reference, view output, use joined, 32);
+assertEqual(8, joined.count(), Bytes("left order, multiple right matches, and misses"));
+const row = new DataRecord(view output, 16);
+joined.read(0, use row);
+assertEqual(36, row.integer(view output, 1), Bytes("first right match in input order"));
+joined.read(1, use row);
+assertEqual(10, row.integer(view output, 1), Bytes("second right match in input order"));
+joined.read(7, use row);
+assertBytesEqual(Bytes("null"), row.status(0), Bytes("left null key survives"));
+assertBytesEqual(Bytes("absent"), row.status(1), Bytes("null keys do not join"));
+
+const strict = new JoinPlan(1, 1, Bytes("inner"), true, 2, 5, 64);
+(use strict).bind(view schema, 1, view output, 1, false);
+(use strict).bind(view lookup, 2, view output, 2, true);
+const rejected = new DataBatch(view output, 12, 64);
+let failure = 0;
+try { strict.run(view schema, view data, view lookup, view reference, view output, use rejected, 32); }
+catch (code) { failure = code; }
+assertEqual(-17, failure, Bytes("ambiguous many-to-one mapping rejected"));
+assertEqual(0, rejected.count(), Bytes("reject duplicate before producing rows"));
+
+function checkQueryBudgets(view schema: DataSchema, view data: DataBatch, view lookup: DataSchema,
+    view reference: DataBatch, view target: DataSchema, use output: DataBatch) {
+    const control = new GroupBudget(1, 32, 32);
+    const diagnostic = new CodecDiagnostic(Bytes("dataframe"), 1, Bytes("memory"));
+    let error = 0;
+    try { const failed: GroupedStatistics = groupByWithBudget(view schema, view data, 0, 1, true, view control, use diagnostic); }
+    catch (code) { error = code; }
+    assertEqual(-28, error, Bytes("group state fits only one key"));
+    assertBytesEqual(Bytes("LimitExceeded"), diagnostic.category(), Bytes("documented group limit status"));
+    assertBytesEqual(Bytes("groupBy"), diagnostic.operation(), Bytes("name failed operation"));
+
+    const small = new JoinPlan(1, 1, Bytes("inner"), false, 2, 1, 64);
+    (use small).bind(view schema, 1, view target, 1, false);
+    (use small).bind(view lookup, 2, view target, 2, true);
+    const status: QueryStatus = small.runChecked(view schema, view data, view lookup, view reference, view target, use output, 32);
+    assertEqual(-28, status.code(), Bytes("right-hand index exceeds one row before allocation"));
+    assertBytesEqual(Bytes("LimitExceeded"), status.category(), Bytes("documented join limit status"));
+    assertBytesEqual(Bytes("join"), status.operation(), Bytes("name failed join"));
+    assertEqual(0, output.count(), Bytes("no joined row if right index exceeds budget"));
+}
+checkQueryBudgets(view schema, view data, view lookup, view reference, view output, use rejected);

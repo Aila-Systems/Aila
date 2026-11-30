@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-export AILANGC
-AILANGC=$(realpath "${1:-target/native/ailangc}")
+export AILAC
+AILAC=$(realpath "${1:-target/native/ailac}")
 
 python3 - <<'PY'
 from pathlib import Path
@@ -12,24 +12,24 @@ from tempfile import TemporaryDirectory
 
 
 documents = ("tech_doc/SYNTAX.md", "stdlib/README.md", "tech_doc/IO.md", "README.md", "tech_doc/ARCHITECTURE.md")
-pattern = re.compile(r"^<!-- ailang-test: ([a-z-]+) -->\n```(?:js|text)\n(.*?)^```$", re.MULTILINE | re.DOTALL)
+pattern = re.compile(r"^<!-- aila-test: ([a-z-]+) -->\n```(?:js|text)\n(.*?)^```$", re.MULTILINE | re.DOTALL)
 entries = [entry for path in documents for entry in pattern.findall(Path(path).read_text())]
 snippets = dict(entries)
 assert len(entries) == len(snippets), "duplicate documentation test name"
 
-with TemporaryDirectory(prefix="ailang docs ") as temporary:
+with TemporaryDirectory(prefix="aila docs ") as temporary:
     root = Path(temporary)
 
     def run(name, source, input_bytes=b""):
-        path = root / f"{name}.ail"
+        path = root / f"{name}.aila"
         image = root / name
         path.write_text(source)
-        subprocess.run(["native/ailang", "compile", path, image], check=True, timeout=30)
+        subprocess.run(["native/aila", "compile", path, image], check=True, timeout=30)
         result = subprocess.run([image], cwd=root, input=input_bytes, capture_output=True, timeout=30)
         assert result.returncode == 0, (name, result.stderr.decode(errors="replace"))
         return result
 
-    (root / "numbers.ail").write_text("export function total() { return 42; }\n")
+    (root / "numbers.aila").write_text("export function total() { return 42; }\n")
     (root / "message.txt").write_text("🙂\n")
     (root / "packet.bin").write_bytes(b"ABC")
     (root / "config").write_bytes(b"active")
@@ -46,7 +46,7 @@ with TemporaryDirectory(prefix="ailang docs ") as temporary:
         "io-socket": '\nif (receiveOnce(-1, 200, 16) !== -9) { fail(); }\n',
     }
     expected_stdout = {
-        "hello": "Привет, AILang!\n",
+        "hello": "Привет, Aila!\n",
         "imports": "0",
         "enum": "да\nнет\nвозможно\n",
         "truth": "Требуется проверка\n",
@@ -70,10 +70,10 @@ with TemporaryDirectory(prefix="ailang docs ") as temporary:
 
     for name, source in entries:
         if name in packet_examples:
-            path = root / f"{name}.ail"
+            path = root / f"{name}.aila"
             path.write_text(source)
             replay = subprocess.check_output(
-                ["native/ailang", "run", path, "examples/packet/late-packet.trace"], text=True, timeout=30
+                ["native/aila", "run", path, "examples/packet/late-packet.trace"], text=True, timeout=30
             )
             assert "program: position_stays_fresh PASSED ON TRACE (1 checked)" in replay, (name, replay)
             continue

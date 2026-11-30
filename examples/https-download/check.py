@@ -47,8 +47,8 @@ def certificate(name, subject, issuer=None):
     return work / f"{name}.pem", work / f"{name}.key"
 
 
-ca, _ = certificate("trust", "AILang Local Test CA")
-certificate("other-trust", "AILang Untrusted CA")
+ca, _ = certificate("trust", "Aila Local Test CA")
+certificate("other-trust", "Aila Untrusted CA")
 good = certificate("valid", "download.test", "trust")
 wrong = certificate("wrong", "wrong.test", "trust")
 untrusted = certificate("untrusted", "download.test", "other-trust")
@@ -94,10 +94,10 @@ def run_case(name, credentials, tail, diagnostic=None, stalled=False, verify=ver
                             location = b"/artifact?k=v"
                         connection.sendall(
                             b"HTTP/1.1 302 Found\r\nLocation: " + location
-                            + b"\r\nX-AILang: redirect\r\nConnection: close\r\nContent-Length: 9\r\n\r\nredirect!",
+                            + b"\r\nX-Aila: redirect\r\nConnection: close\r\nContent-Length: 9\r\n\r\nredirect!",
                         )
                         return
-                    connection.sendall(b"HTTP/1.1 200 OK\r\nX-AILang: fixture\r\nConnection: close\r\n\r\nab")
+                    connection.sendall(b"HTTP/1.1 200 OK\r\nX-Aila: fixture\r\nConnection: close\r\n\r\nab")
                     prefix_sent.set()
                     if stalled:
                         stop.wait(4)
@@ -138,7 +138,7 @@ def run_case(name, credentials, tail, diagnostic=None, stalled=False, verify=ver
     assert not errors, (name, errors)
     assert sni == ["download.test"] * connections, (name, sni, result.stderr)
     if redirect == "relative":
-        assert result.stdout == b"HTTP/1.1 200 OK\r\nX-AILang: fixture\r\nConnection: close\r\n\r\n", result.stdout
+        assert result.stdout == b"HTTP/1.1 200 OK\r\nX-Aila: fixture\r\nConnection: close\r\n\r\n", result.stdout
         assert len(request) == 2 and request[1].startswith(b"GET /final?k=v HTTP/1.1\r\n"), request
     else:
         assert not result.stdout, (name, result.stdout)
@@ -149,7 +149,7 @@ def run_case(name, credentials, tail, diagnostic=None, stalled=False, verify=ver
         assert result.returncode == 2, (name, result.returncode, result.stderr)
         assert diagnostic in result.stderr, (name, result.stderr)
         assert output.read_bytes() == b"old", (name, output.read_bytes())
-    assert not list(work.glob(".ailang-tmp-*")), name
+    assert not list(work.glob(".aila-tmp-*")), name
     if credentials == good and verify == verification:
         if redirect in (None, "relative"):
             assert prefix_sent.is_set(), name

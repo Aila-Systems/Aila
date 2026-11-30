@@ -17,7 +17,7 @@ if [ "$#" -eq 2 ]; then
 fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-sdk="$work/AILang SDK"
+sdk="$work/Aila SDK"
 app="$work/внешнее приложение"
 mkdir -p "$sdk" "$app/src" "$app/tests/арифметика" "$work/stages"
 tar -xzf "$archive" -C "$sdk"
@@ -32,29 +32,29 @@ uname -smr
 sw_vers
 cat "$sdk/build-info.tsv"
 cd "$app"
-cat > ailang.toml <<'TOML'
+cat > aila.toml <<'TOML'
 [package]
 name = "sdk-client"
 version = "0.1.0"
 mode = "raw"
 TOML
-cat > src/main.ail <<'AILANG'
+cat > src/main.aila <<'AILA'
 import { writeI64 } from "std/io";
 const size = argument(1, 10000);
 if (size !== 13 || memory[10006] !== 32) { fail(); }
 writeI64(10100, 42);
 write("\n");
-AILANG
-printf '%s\n' 'if (-7 % 3 !== -1) { fail(); }' > tests/арифметика/check.ail
+AILA
+printf '%s\n' 'if (-7 % 3 !== -1) { fail(); }' > tests/арифметика/check.aila
 
-cli="$sdk/ailang"
+cli="$sdk/aila"
 artifact=target/release/sdk-client
 printf '42\n' > "$work/expected"
 "$cli" targets > "$work/targets"
 awk -F '\t' '$1 == "aarch64-apple-darwin" && $11 == "experimental" && $12 == "available" && $13 == "available" {
     found = 1
 } END { exit !found }' "$work/targets"
-"$cli" compile src/main.ail direct
+"$cli" compile src/main.aila direct
 ./direct 'раз два' > "$work/direct"
 cmp "$work/expected" "$work/direct"
 "$cli" plan --release > "$work/plan"
@@ -75,36 +75,36 @@ test "$(stat -f '%i' "$artifact")" = "$inode"
 "$cli" run --release -- 'раз два' > "$work/run"
 cmp "$work/expected" "$work/run"
 "$cli" test --release > "$work/test" 2>&1
-grep -Fxq 'PASS арифметика/check.ail' "$work/test"
+grep -Fxq 'PASS арифметика/check.aila' "$work/test"
 grep -Fxq '1 passed, 0 failed' "$work/test"
-"$sdk/ailang-fmt" script src/main.ail src/main.ail > "$work/formatted.ail"
-"$sdk/ailang-fmt" script "$work/formatted.ail" src/main.ail > "$work/formatted-again.ail"
-cmp "$work/formatted.ail" "$work/formatted-again.ail"
-printf '%s\n' 'missingFunction();' >> src/main.ail
+"$sdk/aila-fmt" script src/main.aila src/main.aila > "$work/formatted.aila"
+"$sdk/aila-fmt" script "$work/formatted.aila" src/main.aila > "$work/formatted-again.aila"
+cmp "$work/formatted.aila" "$work/formatted-again.aila"
+printf '%s\n' 'missingFunction();' >> src/main.aila
 status=0
 "$cli" build --release > "$work/rejected" 2>&1 || status=$?
 test "$status" = 2
 shasum -a 256 --check "$work/image.sha256"
 
 ln -s "$sdk/stdlib" "$work/stages/stdlib"
-manifest="$project/compiler/ailang.toml"
-"$sdk/ailangc" --package --manifest-path "$manifest" -o "$work/stages/stage2"
+manifest="$project/compiler/aila.toml"
+"$sdk/ailac" --package --manifest-path "$manifest" -o "$work/stages/stage2"
 "$work/stages/stage2" --package --manifest-path "$manifest" -o "$work/stages/stage3"
 cmp "$work/stages/stage2" "$work/stages/stage3"
 shasum -a 256 "$work/stages/stage2" "$work/stages/stage3"
 printf '%s\n' 'Native macOS arm64 SDK passed compile, build, run, test, formatting and self-hosting.'
 
 pending=0
-if [ -n "${AILANG_DARWIN_LIBFFI:-}" ]; then
-    shasum -a 256 "$AILANG_DARWIN_LIBFFI/lib/libffi.a"
+if [ -n "${AILA_DARWIN_LIBFFI:-}" ]; then
+    shasum -a 256 "$AILA_DARWIN_LIBFFI/lib/libffi.a"
     mkdir "$work/ffi"
     native="$sdk/stdlib/native"
-    sh "$native/build-ffi.sh" --macos "$native/ffi.c" "$work/ffi/libailang-ffi.dylib"
+    sh "$native/build-ffi.sh" --macos "$native/ffi.c" "$work/ffi/libaila-ffi.dylib"
     sh "$native/build-ffi.sh" --macos "$project/tests/native/ffi_fixture.cpp" "$work/ffi/libfixture.dylib" cpp
     for profile in debug release; do
         set --
         if [ "$profile" = release ]; then set -- --release; fi
-        "$sdk/ailangc" --ffi "$project/tests/native/ffi.ail" -o "$work/ffi/program" "$@"
+        "$sdk/ailac" --ffi "$project/tests/native/ffi.aila" -o "$work/ffi/program" "$@"
         "$work/ffi/program" "$work/ffi/libfixture.dylib" > "$work/ffi/output"
         python3 - "$work/ffi/output" <<'PY'
 import sys
@@ -119,7 +119,7 @@ PY
     cp -R "$project/native/fixtures/macos-ffi-sdk" "$ffi_app"
     cd "$ffi_app"
     mkdir tests
-    cp src/main.ail tests/adapters.ail
+    cp src/main.aila tests/adapters.aila
     printf '%s\n' 'adapter passed' > "$work/ffi/expected"
     for profile in debug release; do
         set --
@@ -128,7 +128,7 @@ PY
             cat "$work/ffi/test" >&2
             exit 1
         fi
-        grep -Fxq 'PASS adapters.ail' "$work/ffi/test"
+        grep -Fxq 'PASS adapters.aila' "$work/ffi/test"
         grep -Fxq '1 passed, 0 failed' "$work/ffi/test"
         "$cli" build "$@"
         "./target/$profile/darwin-ffi" > "$work/ffi/output"
@@ -138,7 +138,7 @@ PY
         printf 'Native macOS arm64 C and C++ FFI %s PASSED (raw and package adapters).\n' "$profile"
     done
 else
-    printf '%s\n' 'Native macOS arm64 FFI NOT_RUN. AILANG_DARWIN_LIBFFI is unset.'
+    printf '%s\n' 'Native macOS arm64 FFI NOT_RUN. AILA_DARWIN_LIBFFI is unset.'
     pending=77
 fi
 

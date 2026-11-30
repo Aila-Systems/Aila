@@ -1,14 +1,14 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-export AILANGC="$compiler"
-native/ailang build --manifest-path tools/build/ailang.toml --target-dir "$work/builder"
-export AILANGBUILD="$work/builder/debug/ailang-build"
+export AILAC="$compiler"
+native/aila build --manifest-path tools/build/aila.toml --target-dir "$work/builder"
+export AILABUILD="$work/builder/debug/aila-build"
 
-python3 - "$PWD/native/ailang" "$work" <<'PY'
+python3 - "$PWD/native/aila" "$work" <<'PY'
 import json
 import os
 from pathlib import Path
@@ -25,8 +25,8 @@ def cli(*args, cwd=root, status=0):
 def package(directory, name, source=None):
     project = root / directory
     (project / "src").mkdir(parents=True)
-    (project / "ailang.toml").write_text(f'[package]\nname = "{name}"\nversion = "1.0.0"\n')
-    (project / "src/lib.ail").write_text(source or 'export function value() { return 17; }\n')
+    (project / "aila.toml").write_text(f'[package]\nname = "{name}"\nversion = "1.0.0"\n')
+    (project / "src/lib.aila").write_text(source or 'export function value() { return 17; }\n')
     return project
 
 def error(result, code):
@@ -37,8 +37,8 @@ def error(result, code):
 app = package('app with "quotes"', "app")
 first = package('lib with "quotes"', "first")
 second = package("second", "second")
-manifest = app / "ailang.toml"
-source = app / "src/main.ail"
+manifest = app / "aila.toml"
+source = app / "src/main.aila"
 source.write_text('import { value } from "first"; if (value() !== 17) { fail(); }\n')
 original = b'# Keep this comment\r\n[package]\r\nname = "app"\r\nversion = "1.0.0"'
 manifest.write_bytes(original)
@@ -70,23 +70,23 @@ assert d["path"] == str(manifest) and "first" in d["message"]
 assert d["range"]["end"]["column"] - d["range"]["start"]["column"] == len("first")
 
 loop = package("loop", "loop")
-with (loop / "ailang.toml").open("a") as out:
+with (loop / "aila.toml").open("a") as out:
     out.write('[dependencies]\napp = { path = "../app with \\"quotes\\"" }\n')
 d = error(cli("add", "--path", loop, "--diagnostics=json", cwd=app, status=2), "PKG011")
-assert d["path"] == str(loop / "ailang.toml") and d["range"]["start"] == {"line": 5, "column": 1}
-assert manifest.read_bytes() == added and not list(app.glob(".ailang-add-*"))
+assert d["path"] == str(loop / "aila.toml") and d["range"]["start"] == {"line": 5, "column": 1}
+assert manifest.read_bytes() == added and not list(app.glob(".aila-add-*"))
 
 interleaved = package("interleaved", "interleaved")
-interleaved_manifest = interleaved / "ailang.toml"
-(interleaved / "src/generate.ail").write_text('write("export function generated() {}\\n");\n')
+interleaved_manifest = interleaved / "aila.toml"
+(interleaved / "src/generate.aila").write_text('write("export function generated() {}\\n");\n')
 with interleaved_manifest.open("a") as out:
     out.write('\n[dependencies] # Keep header comment\n# Keep entry comment\n\n'
-              '[generate.helper]\ntool = "src/generate.ail"\noutput = "helper.ail"\n')
+              '[generate.helper]\ntool = "src/generate.aila"\noutput = "helper.aila"\n')
 before = interleaved_manifest.read_bytes()
 cli("add", "--path", second, cwd=interleaved)
 assert interleaved_manifest.read_bytes() == before.replace(
     b"# Keep entry comment", b'second = { path = "../second" }\n# Keep entry comment')
-(interleaved / "src/generate.ail").write_text('unknownGeneratorCall();\n')
+(interleaved / "src/generate.aila").write_text('unknownGeneratorCall();\n')
 result = cli("check", "--diagnostics=json", cwd=interleaved, status=2)
 assert [json.loads(line)["code"] for line in result.stderr.splitlines()] == ["AIL011", "BUILD006"]
 
@@ -114,22 +114,22 @@ assert d["related"][0]["message"] == "effect 'write' in 'changeState'"
 suffix = ' "quote"\\slash\ttab\nline'
 compiler_app = package("compiler" + suffix, "compiler-app", "export function broken() { absent(); }\n")
 builder_app = package("builder" + suffix, "builder-app")
-(builder_app / "src/main.ail").mkdir()
-for project, code, path in ((compiler_app, "AIL011", "src/lib.ail"),
-                            (builder_app, "BUILD002", "src/main.ail")):
+(builder_app / "src/main.aila").mkdir()
+for project, code, path in ((compiler_app, "AIL011", "src/lib.aila"),
+                            (builder_app, "BUILD002", "src/main.aila")):
     graph = cli("tree", "--json", cwd=project)
     diagnostic = cli("check", "--diagnostics=json", cwd=project, status=2)
-    assert json.loads(graph.stdout)["packages"][0]["manifest"] == str(project / "ailang.toml")
+    assert json.loads(graph.stdout)["packages"][0]["manifest"] == str(project / "aila.toml")
     assert error(diagnostic, code)["path"] == str(project / path)
     for text in (graph.stdout, diagnostic.stderr):
         assert all(escape in text for escape in (r'\"quote\"', r'\\slash', r'\u0009', r'\u000a')), text
 
-workspace = root / "ailang.toml"
+workspace = root / "aila.toml"
 workspace.write_text('[workspace]\nmembers = ["second", "third"]\n')
 error(cli("check", "-p", "absent", "--diagnostics=json", status=2), "WORK006")
 workspace.write_text('[workspace]\nmembers = []\n')
 d = error(cli("tree", "--json", "--diagnostics=json", status=2), "WORK002")
-assert d["path"] == str(workspace) and not list(app.glob(".ailang-add-*"))
+assert d["path"] == str(workspace) and not list(app.glob(".aila-add-*"))
 
 print("Atomic local dependency edits and structured compiler and workspace diagnostics verified.")
 PY

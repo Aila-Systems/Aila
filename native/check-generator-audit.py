@@ -5,21 +5,21 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-cli = Path(__file__).resolve().with_name("ailang")
+cli = Path(__file__).resolve().with_name("aila")
 
 
-with TemporaryDirectory(prefix="ailang audit данные ") as directory:
+with TemporaryDirectory(prefix="aila audit данные ") as directory:
     root = Path(directory)
     source = root / "src"
     source.mkdir()
-    manifest = root / "ailang.toml"
+    manifest = root / "aila.toml"
     original = (
         '[package]\nname = "audit-style"\nversion = "0.1.0"\nmode = "raw"\n'
-        '[generate.style]\ntool = "src/generate.ail"\noutput = "style.ail"\n'
+        '[generate.style]\ntool = "src/generate.aila"\noutput = "style.aila"\n'
     )
     manifest.write_text(original)
-    (source / "main.ail").write_text('import { style } from "generated/style.ail";\nwrite(style());\n')
-    generator = source / "generate.ail"
+    (source / "main.aila").write_text('import { style } from "generated/style.aila";\nwrite(style());\n')
+    generator = source / "generate.aila"
     reader = """\
 import { fileAppend, fileClose } from "std/fs";
 import { fileWriteAll, writeI64 } from "std/io";
@@ -52,7 +52,7 @@ write("; }\\n");
         issues = invoke(fallback, *missing, "--release")
         assert issues[0]["code"] == "BUILD008" and issues[0]["severity"] == "warning", issues
         assert (root / "runs").read_bytes() == previous
-    assert not list((fallback / ".ailang-cache").rglob("style.ail"))
+    assert not list((fallback / ".aila-cache").rglob("style.aila"))
     assert subprocess.check_output([fallback / "release/audit-style"], timeout=10) == b"A"
     release_failure = invoke(root / "strict-missing", *missing, "--release", "--verify-generator-inputs", status=2)
     assert release_failure[0]["code"] == "BUILD008" and release_failure[0]["severity"] == "error", release_failure
@@ -70,7 +70,7 @@ write("; }\\n");
                 result = invoke(strict, *options, status=2)
             assert (result[0]["code"], result[0]["path"]) == ("BUILD007", str(style)), result
             assert not (strict / "release/audit-style").exists()
-            assert not list((strict / ".ailang-cache").rglob("style.ail"))
+            assert not list((strict / ".aila-cache").rglob("style.aila"))
 
         manifest.write_text(original + f'inputs = ["{style.name}"]\n')
         assert not invoke(strict, *options)
@@ -112,7 +112,7 @@ write("; }\\n");
         for _ in range(2):
             issues = invoke(unsupported, "--release")
             assert issues[0]["code"] == "BUILD008" and issues[0]["severity"] == "warning", issues
-        assert not list((unsupported / ".ailang-cache").rglob("style.ail"))
+        assert not list((unsupported / ".aila-cache").rglob("style.aila"))
         assert subprocess.check_output([unsupported / "release/audit-style"], timeout=10) == b"B"
         issues = invoke(strict, *options, status=2)
         assert issues[0]["code"] == "BUILD008" and binary.read_bytes() == incremental

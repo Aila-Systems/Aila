@@ -13,7 +13,7 @@ from pathlib import Path
 
 FORMATS = ("csv", "delimited", "jsonl", "xml", "binary")
 READINGS = [("T7", 20), ("T8", 0), ("001", 65535)]
-URI = "{urn:ailang:telemetry}"
+URI = "{urn:aila:telemetry}"
 
 
 def rows(data, kind):
@@ -57,7 +57,7 @@ def convert(program, source, target, source_path, target_path, check=True):
 
 def main():
     program = Path(sys.argv[1]).resolve()
-    with tempfile.TemporaryDirectory(prefix="ailang-dataframe-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="aila-dataframe-") as temporary:
         work = Path(temporary)
         for kind in FORMATS:
             path = work / kind

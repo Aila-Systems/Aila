@@ -7,11 +7,11 @@ if [ "$#" -ne 2 ]; then
 fi
 sysroot=$(realpath -e -- "$1")
 runner=$(realpath -e -- "$(command -v "$2")")
-compiler=$(realpath -e -- "${AILANGC:-target/native/ailangc}")
+compiler=$(realpath -e -- "${AILAC:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 target=x86_64-pc-windows-msvc
-bridge=$work/libailang-ffi.dll
+bridge=$work/libaila-ffi.dll
 fixture='библиотека с пробелом.dll'
 
 "${MINGW_CC:-x86_64-w64-mingw32-gcc}" -std=c11 -O2 -Wall -Wextra -Werror \
@@ -28,7 +28,7 @@ printf '%s\r\n' 'C++ finalizer' >> "$work/expected"
 for profile in debug release; do
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
-    "$compiler" --ffi --target "$target" tests/native/ffi.ail -o "$work/program.exe" ${flag:+"$flag"}
+    "$compiler" --ffi --target "$target" tests/native/ffi.aila -o "$work/program.exe" ${flag:+"$flag"}
     (cd "$work" && "$runner" ./program.exe "./$fixture") > "$work/actual"
     cmp "$work/expected" "$work/actual"
     printf '%s\n' "Windows C and C++ FFI passed in $profile."
@@ -36,7 +36,7 @@ done
 
 package="$work/пакет FFI"
 mkdir -p "$package/src" "$package/tests" "$package/native files"
-cp tests/native/ffi.ail "$package/src/main.ail"
+cp tests/native/ffi.aila "$package/src/main.aila"
 cp -- "$bridge" "$package/native files/win-bridge.dll"
 cp -- "$work/$fixture" "$package/native files/libfixture.dll"
 libraries='"native files/libfixture.dll"'
@@ -44,7 +44,7 @@ if [ -f "$work/libwinpthread-1.dll" ]; then
     cp -- "$work/libwinpthread-1.dll" "$package/native files/"
     libraries="$libraries, \"native files/libwinpthread-1.dll\""
 fi
-cat > "$package/ailang.toml" <<TOML
+cat > "$package/aila.toml" <<TOML
 [package]
 name = "win-ffi"
 version = "0.1.0"
@@ -54,41 +54,41 @@ mode = "raw"
 bridge = "native files/win-bridge.dll"
 libraries = [$libraries]
 TOML
-cat > "$package/tests/load.ail" <<'AILANG'
+cat > "$package/tests/load.aila" <<'AILA'
 import { ffiClose, ffiOpen } from "std/ffi";
 copyBytes(500, "$ORIGIN/libfixture.dll\0");
 const library = ffiOpen(500);
 if (library < 0 || ffiClose(library) !== 0) { fail(); }
-AILANG
+AILA
 
-export AILANGC="$compiler"
-manifest="$package/ailang.toml"
-native/ailang plan --manifest-path "$manifest" --target "$target" > "$work/plan"
-grep -Fq '"libailang-ffi.dll"' "$work/plan"
-native/ailang build --manifest-path "$manifest" --target "$target" --release
+export AILAC="$compiler"
+manifest="$package/aila.toml"
+native/aila plan --manifest-path "$manifest" --target "$target" > "$work/plan"
+grep -Fq '"libaila-ffi.dll"' "$work/plan"
+native/aila build --manifest-path "$manifest" --target "$target" --release
 artifact="$package/target/$target/release/win-ffi.exe"
 bundle=$(dirname -- "$(realpath -e -- "$artifact")")
-test -f "$bundle/libailang-ffi.dll"
+test -f "$bundle/libaila-ffi.dll"
 test -f "$bundle/libfixture.dll"
-test ! -e "$bundle/libailang-ffi.so"
-native/ailang run --manifest-path "$manifest" --target "$target" --runner "$runner" --release -- libfixture.dll > "$work/actual"
+test ! -e "$bundle/libaila-ffi.so"
+native/aila run --manifest-path "$manifest" --target "$target" --runner "$runner" --release -- libfixture.dll > "$work/actual"
 cmp "$work/expected" "$work/actual"
 test "$(dirname -- "$(realpath -e -- "$artifact")")" = "$bundle"
-native/ailang test --manifest-path "$manifest" --target "$target" --runner "$runner" --release > "$work/test" 2>&1
+native/aila test --manifest-path "$manifest" --target "$target" --runner "$runner" --release > "$work/test" 2>&1
 grep -Fxq '1 passed, 0 failed' "$work/test"
 printf '%s\n' 'damaged bridge' > "$package/native files/win-bridge.dll"
 status=0
-native/ailang build --manifest-path "$manifest" --target "$target" --release --diagnostics=json > "$work/out" 2> "$work/rejected" || status=$?
+native/aila build --manifest-path "$manifest" --target "$target" --release --diagnostics=json > "$work/out" 2> "$work/rejected" || status=$?
 test "$status" = 2
 grep -Fq '"code":"TARGET006"' "$work/rejected"
 grep -Fq 'AMD64 PE32+ DLL' "$work/rejected"
 test "$(dirname -- "$(realpath -e -- "$artifact")")" = "$bundle"
-cmp "$bridge" "$bundle/libailang-ffi.dll"
+cmp "$bridge" "$bundle/libaila-ffi.dll"
 printf '%s\n' 'The package retained and executed its published Win64 DLL bundle.'
 
 safe="$work/проверенные адаптеры"
 mkdir -p "$safe/src" "$safe/tests" "$safe/native code"
-cat > "$safe/ailang.toml" <<'TOML'
+cat > "$safe/aila.toml" <<'TOML'
 [package]
 name = "win-safe-ffi"
 version = "0.1.0"
@@ -104,7 +104,7 @@ cat > "$safe/native code/upper.c" <<'C'
 #include <stddef.h>
 #include <stdint.h>
 
-__declspec(dllexport) int64_t ailang_bytes_v1(
+__declspec(dllexport) int64_t aila_bytes_v1(
     const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
 {
     if (size > capacity) return -28;
@@ -118,7 +118,7 @@ cat > "$safe/native code/suffix.cpp" <<'CPP'
 #include <cstdint>
 #include "suffix.hpp"
 
-extern "C" __declspec(dllexport) std::int64_t ailang_bytes_v1(
+extern "C" __declspec(dllexport) std::int64_t aila_bytes_v1(
     const std::uint8_t *, std::size_t, std::uint8_t *output, std::size_t capacity)
 {
     if (capacity == 0) return -28;
@@ -127,7 +127,7 @@ extern "C" __declspec(dllexport) std::int64_t ailang_bytes_v1(
 }
 CPP
 printf '%s\n' "#define SUFFIX '!'" > "$safe/native code/suffix.hpp"
-cat > "$safe/src/main.ail" <<'AILANG'
+cat > "$safe/src/main.aila" <<'AILA'
 import { bufferLength, freeze } from "std/bytes";
 import { callBytes } from "std/ffi-bytes";
 const source = Bytes("abc");
@@ -142,30 +142,30 @@ const result = freeze(give output);
 if (result === Bytes("ABC!")) { write("ABC!\n"); }
 else if (result === Bytes("ABC?")) { write("ABC?\n"); }
 else { fail(); }
-AILANG
-cp "$safe/src/main.ail" "$safe/tests/cardinal.ail"
-export AILANG_MINGW_SYSROOT="$sysroot"
-manifest="$safe/ailang.toml"
-native/ailang plan --manifest-path "$manifest" --target "$target" > "$work/safe-plan"
+AILA
+cp "$safe/src/main.aila" "$safe/tests/cardinal.aila"
+export AILA_MINGW_SYSROOT="$sysroot"
+manifest="$safe/aila.toml"
+native/aila plan --manifest-path "$manifest" --target "$target" > "$work/safe-plan"
 grep -Fq '"libupper.dll"' "$work/safe-plan"
 grep -Fq '"libsuffix.dll"' "$work/safe-plan"
 printf '%s\n' 'ABC!' > "$work/safe-expected"
 for profile in debug release; do
     flag=
     if [ "$profile" = release ]; then flag=--release; fi
-    native/ailang run --manifest-path "$manifest" --target "$target" --runner "$runner" ${flag:+"$flag"} > "$work/actual"
+    native/aila run --manifest-path "$manifest" --target "$target" --runner "$runner" ${flag:+"$flag"} > "$work/actual"
     cmp "$work/safe-expected" "$work/actual"
     artifact="$safe/target/$target/$profile/win-safe-ffi.exe"
     bundle=$(dirname -- "$(realpath -e -- "$artifact")")
-    test -f "$bundle/libailang-ffi.dll" && test -f "$bundle/libupper.dll" && test -f "$bundle/libsuffix.dll"
-    native/ailang test --manifest-path "$manifest" --target "$target" --runner "$runner" ${flag:+"$flag"} > "$work/test" 2>&1
+    test -f "$bundle/libaila-ffi.dll" && test -f "$bundle/libupper.dll" && test -f "$bundle/libsuffix.dll"
+    native/aila test --manifest-path "$manifest" --target "$target" --runner "$runner" ${flag:+"$flag"} > "$work/test" 2>&1
     grep -Fxq '1 passed, 0 failed' "$work/test"
     printf 'Windows checked C and C++ adapters built and ran in %s.\n' "$profile"
 done
-native/ailang build --manifest-path "$manifest" --target "$target" --release
+native/aila build --manifest-path "$manifest" --target "$target" --release
 test "$(dirname -- "$(realpath -e -- "$artifact")")" = "$bundle"
 printf '%s\n' "#define SUFFIX '?'" > "$safe/native code/suffix.hpp"
 printf '%s\n' 'ABC?' > "$work/safe-expected"
-native/ailang run --manifest-path "$manifest" --target "$target" --runner "$runner" --release > "$work/actual"
+native/aila run --manifest-path "$manifest" --target "$target" --runner "$runner" --release > "$work/actual"
 cmp "$work/safe-expected" "$work/actual"
 test "$(dirname -- "$(realpath -e -- "$artifact")")" != "$bundle"

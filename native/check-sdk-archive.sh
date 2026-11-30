@@ -18,38 +18,38 @@ case "$target" in
 esac
 app="$work/внешнее приложение"
 
-cat > "$app/ailang.toml" <<'CONFIG'
+cat > "$app/aila.toml" <<'CONFIG'
 [package]
 name = "sdk-client"
 version = "0.1.0"
 mode = "raw"
 CONFIG
-cat > "$app/src/main.ail" <<'AILANG'
+cat > "$app/src/main.aila" <<'AILA'
 import { writeI64 } from "std/io";
 const size = argument(1, 10000);
 if (size !== 6 || memory[10003] !== 32) { fail(); }
 writeI64(10100, 42);
 write("\n");
-AILANG
-printf '%s\n' 'if (-7 % 3 !== -1) { fail(); }' > "$app/tests/arithmetic.ail"
+AILA
+printf '%s\n' 'if (-7 % 3 !== -1) { fail(); }' > "$app/tests/arithmetic.aila"
 
 isolated() {
     bwrap --unshare-all --die-with-parent --clearenv --bind "$work" / --proc /proc         --chdir '/внешнее приложение' "$@"
 }
 
-isolated /sdk/ailang targets > "$work/targets"
+isolated /sdk/aila targets > "$work/targets"
 awk -F '\t' -v target="$target" '$1 == target && $12 == "available" && $13 == "available" { found = 1 } END { exit !found }' "$work/targets"
-isolated /sdk/ailang compile '/внешнее приложение/src/main.ail' direct
+isolated /sdk/aila compile '/внешнее приложение/src/main.aila' direct
 isolated './direct' 'one ok' > "$work/direct.out"
-isolated /sdk/ailang build --release
-isolated /sdk/ailang run --release -- 'one ok' > "$work/run.out"
+isolated /sdk/aila build --release
+isolated /sdk/aila run --release -- 'one ok' > "$work/run.out"
 printf '42\n' > "$work/expected"
 cmp "$work/expected" "$work/direct.out"
 cmp "$work/expected" "$work/run.out"
-isolated /sdk/ailang test --release > "$work/tests" 2>&1
+isolated /sdk/aila test --release > "$work/tests" 2>&1
 grep -Fxq '1 passed, 0 failed' "$work/tests"
-isolated /sdk/ailang-fmt script src/main.ail src/main.ail > "$work/formatted.ail"
-test -s "$work/formatted.ail"
-isolated /sdk/ailang-fmt script /formatted.ail src/main.ail > "$work/formatted-again.ail"
-cmp "$work/formatted.ail" "$work/formatted-again.ail"
+isolated /sdk/aila-fmt script src/main.aila src/main.aila > "$work/formatted.aila"
+test -s "$work/formatted.aila"
+isolated /sdk/aila-fmt script /formatted.aila src/main.aila > "$work/formatted-again.aila"
+cmp "$work/formatted.aila" "$work/formatted-again.aila"
 printf '%s\n' 'The extracted native SDK compiled, built, ran, tested and formatted an external project in a clean root.'

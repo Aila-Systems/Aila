@@ -3,7 +3,7 @@
 Пакет в режиме `safe` объявляет именованный адаптер `openssl`. Пример печатает версию загруженной библиотеки и доступную возможность, проверяет два опубликованных вектора RFC 8032 и отклоняет изменённые данные и подпись.
 
 ```sh
-native/ailang run --manifest-path examples/ed25519/ailang.toml
+native/aila run --manifest-path examples/ed25519/aila.toml
 sh examples/ed25519/check.sh
 ```
 

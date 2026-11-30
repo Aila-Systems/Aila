@@ -1,16 +1,16 @@
-# AILang
+# Aila
 
 [Русский](README.md) · **English**
 
-AILang is a compiled, general-purpose language for people and AI agents who write and revise code together. At each call site, you can see what access an operation gets to its inputs. A transition declares which parts of the program’s state it can change. If an edit changes how the program behaves, you can run both versions against the same events and see where they first diverge.
+Aila is a compiled, general-purpose language for people and AI agents who write and revise code together. At each call site, you can see what access an operation gets to its inputs. A transition declares which parts of the program’s state it can change. If an edit changes how the program behaves, you can run both versions against the same events and see where they first diverge.
 
-The compiler itself is written in AILang. Existing applications include a streaming CSV-to-JSON converter, an HTTP service backed by SQLite, and a desktop app with an HTML interface. You can build and run programs locally with the AILang toolchain.
+The compiler itself is written in Aila. Existing applications include a streaming CSV-to-JSON converter, an HTTP service backed by SQLite, and a desktop app with an HTML interface. You can build and run programs locally with the Aila toolchain.
 
 ## Read it, modify it, take ownership
 
 Three keywords tell you what a call can do with an object. Here a dispatcher’s app builds a window title from the label “Рейс 42” (“Trip 42”).
 
-```ail
+```aila
 import { StringBuilder, decodeUtf8 } from "std/string";
 
 const label = decodeUtf8(Bytes("Рейс 42"));
@@ -25,15 +25,15 @@ const title = (give builder).finish();
 | `use builder` | Modify the builder for the duration of `append` | Append more text to the builder |
 | `give builder` | Take ownership of the builder to finish the string | Use the resulting `title`. Ownership of the builder has passed to `finish` |
 
-On the receiving side, the method is declared as `finish(take self)`. During review, you can see exactly where the caller gives up the builder. If an agent adds another `append` after `finish`, the compiler reports `OWN007` and points to both the attempted reuse and the earlier transfer. To try it after installation, save the snippet as `title.ail`, add the extra call, and run `native/ailang run title.ail`. [StringBuilder implementation](stdlib/src/string.ail) · [Ownership rules](tech_doc/AILang-ownership-memory-v0.1.md)
+On the receiving side, the method is declared as `finish(take self)`. During review, you can see exactly where the caller gives up the builder. If an agent adds another `append` after `finish`, the compiler reports `OWN007` and points to both the attempted reuse and the earlier transfer. To try it after installation, save the snippet as `title.aila`, add the extra call, and run `native/aila run title.aila`. [StringBuilder implementation](stdlib/src/string.aila) · [Ownership rules](tech_doc/Aila-ownership-memory-v0.1.md)
 
 ## First run
 
-From the project root on Linux x86-64, build the tools with the bundled bootstrap compiler. The second command prints `Привет, AILang!` (“Hello, AILang!”).
+From the project root on Linux x86-64, build the tools with the bundled bootstrap compiler. The second command prints `Привет, Aila!` (“Hello, Aila!”).
 
 ```sh
 sh bootstrap/install-native.sh
-native/ailang run examples/script/hello.ail
+native/aila run examples/script/hello.aila
 ```
 
 You can now try the examples below. Building the toolchain from source requires GNU utilities and `readelf`. A full workspace build also needs the C/FFI dependencies and the libraries used by platform-specific examples. [Installation](tech_doc/BOOTSTRAP.md) · [Test suite and prerequisites](tech_doc/TESTING.md)
@@ -42,9 +42,9 @@ You can now try the examples below. Building the toolchain from source requires 
 
 Lina has been invited to sing a pop duet. The organizer records a prediction based on her taste in music and keeps her reply to this particular invitation separately. Today she *might* like pop. Tomorrow she might say she loves it. That gives the organizer more confidence in the prediction. The invitation is still awaiting her reply.
 
-For conditions whose outcome is uncertain, AILang has a `Truth3` type with the values `Yes`, `No`, and `Maybe`. If a resource is available and it is still unclear whether access is blocked, the result of the check is `Maybe`. This snippet prints “Требуется проверка” (“A check is needed”).
+For conditions whose outcome is uncertain, Aila has a `Truth3` type with the values `Yes`, `No`, and `Maybe`. If a resource is available and it is still unclear whether access is blocked, the result of the check is `Maybe`. This snippet prints “Требуется проверка” (“A check is needed”).
 
-```ail
+```aila
 function canContinue(available: Truth3, blocked: Truth3) -> Truth3 {
     return available and not blocked;
 }
@@ -57,44 +57,44 @@ if (canContinue(Truth3.Yes, Truth3.Maybe) === Truth3.Maybe) {
 The invitation app also defines `Missing` for predictions. It means there is no information to base a prediction on yet. Lina’s reply is stored separately. When her preference for pop changes, the app reevaluates the open invitations whose rules read that particular preference. It can do this because it kept the keys each rule read during its last evaluation. When you add a rule, you can check which invitations were reevaluated and which predictions actually changed.
 
 ```sh
-native/ailang run -p ail-maybe
+native/aila run -p ail-maybe
 ```
 
-One line of output reads “Связь Лины с поп-музыкой появилась, изменилась и была отозвана. Личного ответа по-прежнему нет.” It means “Lina’s preference for pop was recorded, updated, and withdrawn. She still hasn’t replied.” [Rules and event handling](examples/maybe/src/offers.ail) · [Replay the invitation history](examples/maybe/README.md)
+One line of output reads “Связь Лины с поп-музыкой появилась, изменилась и была отозвана. Личного ответа по-прежнему нет.” It means “Lina’s preference for pop was recorded, updated, and withdrawn. She still hasn’t replied.” [Rules and event handling](examples/maybe/src/offers.aila) · [Replay the invitation history](examples/maybe/README.md)
 
 ## State and transitions
 
 An **event** tells you what happened. **State** is what the program remembers when the next event arrives. A GPS packet, for example, reports a vehicle’s coordinates at the time of measurement. A dispatch system keeps the last accepted position of each vehicle. Packets can arrive late, so the system must decide whether an incoming measurement should update the stored position.
 
-AILang declares state with the `state` keyword. In the `Latest` table, a vehicle ID (`VehicleId`) is the key and its position (`Position`) is the value.
+Aila declares state with the `state` keyword. In the `Latest` table, a vehicle ID (`VehicleId`) is the key and its position (`Position`) is the value.
 
-```ail
+```aila
 state Latest[VehicleId]: Position;
 ```
 
 A **transition** is a named operation that can change state. Its declaration lists the records it may read and the fields it may update. This is the start of the transition that accepts a GPS measurement called `fix`.
 
-```ail
+```aila
 transition accept_fix(fix: Fix)
     reads Latest[fix.vehicle]
     writes Latest[fix.vehicle].{ measured_at, point }
 ```
 
-The transition can write to **the vehicle named in this packet** and only to **two fields** of its position (measurement time and coordinates). The same record has a `confirmed` flag. If a person or an agent adds a line that also sets that flag, the compiler rejects the edit. The same check applies if the write happens inside a helper function. A reviewer can see the scope of a change just by reading the declaration. [Full transition in the vehicle tracking example](examples/state-transport/src/transport.ail)
+The transition can write to **the vehicle named in this packet** and only to **two fields** of its position (measurement time and coordinates). The same record has a `confirmed` flag. If a person or an agent adds a line that also sets that flag, the compiler rejects the edit. The same check applies if the write happens inside a helper function. A reviewer can see the scope of a change just by reading the declaration. [Full transition in the vehicle tracking example](examples/state-transport/src/transport.aila)
 
 ## What makes a state change valid?
 
 Write access determines which fields a transition may change. A **property** alongside the transition specifies which values it may commit. In a property, `before` refers to the state before the operation, and `after` to the result the operation is about to commit. If the property fails, the entire transition is rejected and the previous state is preserved.
 
-In the vehicle tracking example, a second measurement with the same timestamp must preserve the point already accepted. Here is that requirement in AILang.
+In the vehicle tracking example, a second measurement with the same timestamp must preserve the point already accepted. Here is that requirement in Aila.
 
-```ail
+```aila
 property equal_time_keeps_point on accept_fix(fix)
     given fix.measured_at === before.Latest[fix.vehicle].measured_at
     require after.Latest[fix.vehicle].point === before.Latest[fix.vehicle].point;
 ```
 
-`given` says when the requirement applies. `require` says what must hold. A developer can change how the system chooses a position. A reviewer can still read the guarantee the program makes to the dispatcher. In the desktop app, a property of the same kind keeps a counter between 0 and 9 as commands arrive from JavaScript. [Vehicle position contract](examples/state-transport/README.md) · [Counter property](examples/webview/src/model.ail)
+`given` says when the requirement applies. `require` says what must hold. A developer can change how the system chooses a position. A reviewer can still read the guarantee the program makes to the dispatcher. In the desktop app, a property of the same kind keeps a counter between 0 and 9 as commands arrive from JavaScript. [Vehicle position contract](examples/state-transport/README.md) · [Counter property](examples/webview/src/model.aila)
 
 ## Traces and comparing versions
 
@@ -102,9 +102,9 @@ A bug in a stateful program often depends on the order of its inputs. A late GPS
 
 A **trace** is a record of input events in the order they arrived. On replay, the program starts from a specified initial state and processes the events in sequence. The `compare` command feeds the same inputs to the original and revised programs, finds the first difference in behavior, and checks their properties. A revision can handle an event differently and still satisfy every condition checked on that input. The report shows both the change in behavior and the outcome of the checks.
 
-Here is a short rule in AILang’s GPS packet rule format. The first three lines select the more recent measurement. The last two require the timestamp of the accepted position to stay the same or increase.
+Here is a short rule in Aila’s GPS packet rule format. The first three lines select the more recent measurement. The last two require the timestamp of the accepted position to stay the same or increase.
 
-<!-- ailang-test: packet-overview -->
+<!-- aila-test: packet-overview -->
 ```text
 rule update_position on Packet
   given packet.measured_at > position.measured_at
@@ -117,7 +117,7 @@ property position_stays_fresh on Packet
 The repository includes a second version that uses **arrival time** in place of **measurement time**. You can compare the two with one command.
 
 ```sh
-native/ailang compare examples/packet/position.ail examples/packet/position-regression.ail examples/packet/late-packet.trace
+native/aila compare examples/packet/position.aila examples/packet/position-regression.aila examples/packet/late-packet.trace
 ```
 
 ```text
@@ -128,7 +128,7 @@ First behavioral difference at event 2: 11:55 12:02 P2
 
 At 12:02 a packet arrived with a measurement taken at 11:55. The original version kept P1, the more recent position measured at 12:00. The revised version moved the vehicle back to P2. For this input, the command exits with code `1` and names the property that failed, `position_stays_fresh`.
 
-You can attach the trace to a bug report. An agent can replay it after each edit. Even if the edit changes the property itself, `compare` still checks the original requirement against the revised program. For typed events, AILang uses the binary AILTR format. With `--prefix`, you can save just the inputs up to and including the first difference. [Comparison and exit codes](tech_doc/ARCHITECTURE.md) · [Replaying typed events](examples/maybe/README.md#трасса-и-сравнение-правил)
+You can attach the trace to a bug report. An agent can replay it after each edit. Even if the edit changes the property itself, `compare` still checks the original requirement against the revised program. For typed events, Aila uses the binary AILTR format. With `--prefix`, you can save just the inputs up to and including the first difference. [Comparison and exit codes](tech_doc/ARCHITECTURE.md) · [Replaying typed events](examples/maybe/README.md#трасса-и-сравнение-правил)
 
 ## Where to go next
 
@@ -138,6 +138,6 @@ You can attach the trace to a bug report. An agent can replay it after each edit
 | Record actions from a graphical interface and replay them without opening a window | [Desktop app with WebView](examples/webview/README.md) |
 | Read data written with an older version of a schema | [Telemetry migration](examples/telemetry-normalizer/README.md) |
 | Write a utility or service | [Streaming CSV to JSON](examples/csv-json/README.md) · [SQLite-backed HTTP service](examples/sqlite-http/README.md) |
-| Build for another platform | `native/ailang targets` · [Linux, Windows, and macOS support](tech_doc/BACKLOG-MULTIPLATFORM-BUILD.md) |
+| Build for another platform | `native/aila targets` · [Linux, Windows, and macOS support](tech_doc/BACKLOG-MULTIPLATFORM-BUILD.md) |
 
 [Language syntax](tech_doc/SYNTAX.md) · [Standard library](stdlib/README.md) · [Files and sockets](tech_doc/IO.md) · [Calling C and C++](tech_doc/FFI.md)

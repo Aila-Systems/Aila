@@ -1,0 +1,350 @@
+import { unicodeWhitespace as lexSpace, utf8Decode, utf8Encode, utf8LeadWidth } from "std/text";
+export { unicodeWhitespace as lexSpace } from "std/text";
+
+// Lexer for the readable Aila frontend.
+// Slots 16..25 hold the lookahead, token and arena cursor. Slots 26..29 stage UTF-8.
+// Rule tools use the caller's Core memory. The compiler uses work area 8
+// and represents its text addresses above the end of Core memory.
+
+export function lexStart() {
+    memory[24] = 600000;
+    lexBegin();
+}
+
+export function lexArenaStart() { memory[24] = lexArenaBase(); }
+
+function lexArenaBase() { return 1048576; }
+
+export function lexStoredByte(address) {
+    if (address < lexArenaBase()) { return memory[address]; }
+    return linuxIo(57, 8, address - lexArenaBase(), 0);
+}
+
+export function lexBegin() {
+    memory[17] = 1;
+    memory[18] = 1;
+    memory[19] = -3;
+    memory[16] = lexReadCharacter();
+}
+
+export function lexLine() { return memory[22]; }
+export function lexColumn() { return memory[23]; }
+export function lexValue() { return memory[20]; }
+export function lexLength() { return memory[21]; }
+
+function rememberLexPosition() {
+    memory[22] = memory[17];
+    memory[23] = memory[18];
+    memory[20] = 0;
+    memory[21] = 0;
+}
+
+// The Script compiler reads the header after a #[ token through this entry point.
+export function lexDirectiveNext() {
+    while (memory[16] === 32 || memory[16] === 9) { lexAdvance(); }
+    rememberLexPosition();
+    const ch = memory[16];
+    if (lexNameStart(ch)) { return lexName(); }
+    if (ch === 61 || ch === 93) { lexAdvance(); return ch; }
+    return -1;
+}
+
+// The token values for single-character punctuation are their ASCII codes.
+// 0 = end, 1 = name, 2 = integer, 3 = string, 4 = f32, 5 = f64.
+// 6 through 9 are u64, u32, u16, u8. 10 through 13 are i64, i32, i16, i8.
+// 128 = equal, 129 = not equal, 130 = less or equal, 131 = greater or equal,
+// 132 = and, 133 = or, 134 = arrow, 135 = Script directive opener.
+export function lexNext() {
+    while (true) {
+        const ch = memory[16];
+        if (lexSpace(ch)) { lexAdvance(); continue; }
+        rememberLexPosition();
+        if (ch < 0) {
+            if (ch === -1) { return 0; }
+            return -1;
+        }
+        if (ch === 47) {
+            lexAdvance();
+            if (lexTake(47)) {
+                while (memory[16] >= 0 && memory[16] !== 10) { lexAdvance(); }
+                continue;
+            }
+            if (lexTake(42)) {
+                let closed = false;
+                while (memory[16] >= 0) {
+                    if (lexTake(42)) {
+                        if (lexTake(47)) { closed = true; break; }
+                    } else {
+                        lexAdvance();
+                    }
+                }
+                if (!closed) { return -1; }
+                continue;
+            }
+            return 47;
+        }
+        if (lexNameStart(ch)) { return lexName(); }
+        if (ch >= 48 && ch <= 57) { return lexNumber(); }
+        if (ch === 34 || ch === 39) { return lexString(ch); }
+        return lexPunctuation(ch);
+    }
+}
+
+export function lexAdvance() {
+    if (memory[16] === 10) {
+        memory[17] = memory[17] + 1;
+        memory[18] = 1;
+    } else {
+        memory[18] = memory[18] + 1;
+    }
+    if (memory[19] === -3) { memory[16] = lexReadCharacter(); }
+    else {
+        memory[16] = memory[19];
+        memory[19] = -3;
+    }
+}
+
+function lexPeek() {
+    if (memory[19] === -3) { memory[19] = lexReadCharacter(); }
+    return memory[19];
+}
+
+function lexTake(expected) {
+    if (memory[16] !== expected) { return false; }
+    lexAdvance();
+    return true;
+}
+
+function lexReadCharacter() {
+    const first = read();
+    if (first < 128) { return first; }
+    const width = utf8LeadWidth(first);
+    if (width < 0) { return -2; }
+    const scratch = 26;
+    memory[scratch] = first;
+    let index = 1;
+    while (index < width) {
+        const byte = read();
+        if (byte < 128 || byte > 191) { return -2; }
+        memory[scratch + index] = byte;
+        index = index + 1;
+    }
+    const value = utf8Decode(scratch, width);
+    if (value < 0) { return -2; }
+    return value;
+}
+
+function lexNameStart(ch) {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+        || ch === 95 || ch === 36;
+}
+
+function lexName() {
+    const start = memory[24];
+    while (lexNameStart(memory[16]) || (memory[16] >= 48 && memory[16] <= 57)) {
+        lexKeepByte(memory[16]);
+        lexAdvance();
+    }
+    memory[20] = start;
+    memory[21] = memory[24] - start;
+    lexKeepByte(0); // Names have a terminator for symbol and keyword lookup.
+    return 1;
+}
+
+function lexDigit(ch) {
+    if (ch >= 48 && ch <= 57) { return ch - 48; }
+    if (ch >= 65 && ch <= 70) { return ch - 55; }
+    if (ch >= 97 && ch <= 102) { return ch - 87; }
+    return -1;
+}
+
+function decimalDigit(ch) { return ch >= 48 && ch <= 57; }
+
+function rememberNumberByte() {
+    lexKeepByte(memory[16]);
+    lexAdvance();
+}
+
+function decimalDigits(start) {
+    let count = 0;
+    while (decimalDigit(memory[16])) {
+        if (memory[24] - start >= 2048) { return -1; }
+        rememberNumberByte();
+        count = count + 1;
+    }
+    return count;
+}
+
+function integerSuffix() {
+    const unsigned = lexTake(117);
+    if (!unsigned && !lexTake(105)) { return 2; }
+    let kind = -1;
+    if (lexTake(54)) { if (lexTake(52)) { kind = 6; } }
+    else if (lexTake(51)) { if (lexTake(50)) { kind = 7; } }
+    else if (lexTake(49)) { if (lexTake(54)) { kind = 8; } }
+    else if (lexTake(56)) { kind = 9; }
+    if (kind < 0 || lexNameStart(memory[16]) || decimalDigit(memory[16])) { return -1; }
+    return kind + (1 - unsigned) * 4;
+}
+
+function integerToken(start, length, radix) {
+    const kind = integerSuffix();
+    if (kind < 0 || length < 1) { return -1; }
+    const word = 0xffffffff + 1;
+    let high = 0;
+    let low = 0;
+    let index = 0;
+    while (index < length) {
+        const digit = lexDigit(lexStoredByte(start + index));
+        const next = low * radix + digit;
+        low = next % word;
+        high = high * radix + next / word;
+        if (high >= word) { return -1; }
+        index = index + 1;
+    }
+    if (kind !== 6 && kind !== 10 && high !== 0) { return -1; }
+    if (kind === 10 && (high > 2147483648 || (high === 2147483648 && low !== 0))) { return -1; }
+    if ((kind === 11 && low > 2147483648) || (kind === 12 && low > 32768)
+        || (kind === 13 && low > 128)) { return -1; }
+    if ((kind === 8 && low > 65535) || (kind === 9 && low > 255)) { return -1; }
+    if (high >= 2147483648) { high = high - word; }
+    memory[20] = high * word + low;
+    memory[24] = start;
+    return kind;
+}
+
+function lexHex() {
+    const start = memory[24];
+    while (lexDigit(memory[16]) >= 0) {
+        if (memory[24] - start >= 2048) { return -1; }
+        rememberNumberByte();
+    }
+    return integerToken(start, memory[24] - start, 16);
+}
+
+function lexNumber() {
+    const start = memory[24];
+    if (memory[16] === 48 && (lexPeek() === 120 || lexPeek() === 88)) {
+        lexAdvance();
+        lexAdvance();
+        return lexHex();
+    }
+    if (decimalDigits(start) < 0) { return -1; }
+    let fractional = false;
+    if (memory[16] === 46 && decimalDigit(lexPeek())) {
+        fractional = true;
+        rememberNumberByte();
+        if (decimalDigits(start) < 0) { return -1; }
+    }
+    if (memory[16] === 101 || memory[16] === 69) {
+        fractional = true;
+        rememberNumberByte();
+        if (memory[16] === 43 || memory[16] === 45) { rememberNumberByte(); }
+        if (decimalDigits(start) < 1) { return -1; }
+    }
+    const length = memory[24] - start;
+    let kind = 5;
+    if (memory[16] === 102 && (lexPeek() === 51 || lexPeek() === 54)) {
+        lexAdvance();
+        if (lexTake(51)) {
+            if (!lexTake(50)) { return -1; }
+            kind = 4;
+        } else {
+            lexAdvance();
+            if (!lexTake(52)) { return -1; }
+        }
+        if (lexNameStart(memory[16]) || decimalDigit(memory[16])) { return -1; }
+        fractional = true;
+    }
+    if (fractional) {
+        memory[20] = start;
+        memory[21] = length;
+        return kind;
+    }
+    return integerToken(start, length, 10);
+}
+
+function lexString(quote) {
+    const start = memory[24];
+    lexAdvance();
+    while (true) {
+        const ch = memory[16];
+        if (ch === quote) {
+            lexAdvance();
+            memory[20] = start;
+            memory[21] = memory[24] - start;
+            return 3;
+        }
+        if (ch < 0 || ch === 10 || ch === 13) { return -1; }
+        if (lexTake(92)) {
+            const escape = memory[16];
+            if (escape === 110) { lexKeepByte(10); }
+            else if (escape === 114) { lexKeepByte(13); }
+            else if (escape === 116) { lexKeepByte(9); }
+            else if (escape === 48) { lexKeepByte(0); }
+            else if (escape === 34 || escape === 39 || escape === 92) {
+                lexKeepByte(escape);
+            } else { return -1; }
+            lexAdvance();
+        } else {
+            lexKeepCharacter(ch);
+            lexAdvance();
+        }
+    }
+}
+
+export function lexKeepByte(byte) {
+    const next = memory[24];
+    if (next < lexArenaBase()) {
+        if (next >= 900000) { fail(); }
+        memory[next] = byte;
+    } else {
+        const index = next - lexArenaBase();
+        if (index >= memory[25]) {
+            let capacity = memory[25] * 2;
+            if (capacity === 0) { capacity = 512; }
+            if (linuxIo(56, 8, capacity, 0) < 0) {
+                writeError("cannot grow compiler text storage\n"); fail();
+            }
+            memory[25] = capacity;
+        }
+        if (linuxIo(58, 8, index, byte) < 0) { fail(); }
+    }
+    memory[24] = next + 1;
+}
+
+export function lexKeepCharacter(ch) {
+    if (ch < 128) { lexKeepByte(ch); }
+    else {
+        const scratch = 26;
+        const size = utf8Encode(scratch, 4, ch);
+        if (size < 0) { fail(); }
+        let index = 0;
+        while (index < size) { lexKeepByte(memory[scratch + index]); index = index + 1; }
+    }
+}
+
+function lexPunctuation(ch) {
+    lexAdvance();
+    if (ch === 35 && lexTake(91)) { return 135; }
+    if (ch === 61 || ch === 33) { // = or !
+        if (lexTake(61)) {
+            lexTake(61);
+            if (ch === 61) { return 128; }
+            return 129;
+        }
+        return ch;
+    }
+    if (ch === 60 || ch === 62) { // < or >
+        if (!lexTake(61)) { return ch; }
+        if (ch === 60) { return 130; }
+        return 131;
+    }
+    if (ch === 38) { if (lexTake(38)) { return 132; } return -1; }
+    if (ch === 124) { if (lexTake(124)) { return 133; } return -1; }
+    if (ch === 45 && lexTake(62)) { return 134; }
+    if (ch === 40 || ch === 41 || ch === 123 || ch === 125 || ch === 91
+        || ch === 93 || ch === 59 || ch === 44 || ch === 43 || ch === 45 || ch === 58
+        || ch === 42 || ch === 37 || ch === 46 || ch === 64) { return ch; }
+    return -1;
+}

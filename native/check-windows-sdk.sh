@@ -20,34 +20,34 @@ trap cleanup EXIT
 "$runner" wineboot --init
 wineserver -w
 
-sdk="$WINEPREFIX/drive_c/AILang SDK"
+sdk="$WINEPREFIX/drive_c/Aila SDK"
 app="$WINEPREFIX/drive_c/внешнее приложение"
 mkdir -p "$sdk" "$app/src" "$app/tests/арифметика"
 python3 -m zipfile -e "$archive" "$sdk"
 (cd "$sdk" && sha256sum --check SHA256SUMS)
 if [ -L "$WINEPREFIX/dosdevices/z:" ]; then unlink "$WINEPREFIX/dosdevices/z:"; fi
-launcher='C:\AILang SDK\ailang.exe'
-formatter='C:\AILang SDK\ailang-fmt.exe'
+launcher='C:\Aila SDK\aila.exe'
+formatter='C:\Aila SDK\aila-fmt.exe'
 
-cat > "$app/ailang.toml" <<'TOML'
+cat > "$app/aila.toml" <<'TOML'
 [package]
 name = "sdk-client"
 version = "0.1.0"
 mode = "raw"
 TOML
-cat > "$app/src/main.ail" <<'AILANG'
+cat > "$app/src/main.aila" <<'AILA'
 import { writeI64 } from "std/io";
 const size = argument(1, 10000);
 if (size !== 13 || memory[10006] !== 32) { fail(); }
 writeI64(10100, 42);
 write("\n");
-AILANG
-printf '%s\n' 'if (-7 % 3 !== -1) { fail(); }' > "$app/tests/арифметика/check.ail"
+AILA
+printf '%s\n' 'if (-7 % 3 !== -1) { fail(); }' > "$app/tests/арифметика/check.aila"
 
 cd "$app"
 "$runner" "$launcher" targets > "$work/targets"
 awk -F '\t' '$1 == "x86_64-pc-windows-msvc" && $12 == "available" && $13 == "available" { found = 1 } END { exit !found }' "$work/targets"
-"$runner" "$launcher" compile src/main.ail direct.exe
+"$runner" "$launcher" compile src/main.aila direct.exe
 "$runner" '.\direct.exe' 'раз два' > "$work/direct"
 "$runner" "$launcher" plan --release > "$work/plan"
 python3 - "$work/plan" <<'PY'
@@ -58,7 +58,7 @@ from pathlib import Path
 plan = json.loads(Path(sys.argv[1]).read_text())
 assert plan["host"] == plan["target"] == "x86_64-pc-windows-msvc", plan
 publish = plan["steps"][-1]
-assert publish["tool"].lower().startswith("/c:/ailang sdk/"), publish
+assert publish["tool"].lower().startswith("/c:/aila sdk/"), publish
 assert publish["outputs"][0].endswith("/target/release/sdk-client.exe"), publish
 PY
 "$runner" "$launcher" build --release > "$work/first-build" 2>&1 & first=$!
@@ -77,14 +77,14 @@ printf '42\n' > "$work/expected"
 cmp "$work/expected" "$work/direct"
 cmp "$work/expected" "$work/run"
 "$runner" "$launcher" test --release > "$work/tests" 2>&1
-grep -Fxq 'PASS арифметика/check.ail' "$work/tests"
+grep -Fxq 'PASS арифметика/check.aila' "$work/tests"
 grep -Fxq '1 passed, 0 failed' "$work/tests"
 
-"$runner" "$formatter" script src/main.ail src/main.ail > formatted.ail
-test -s formatted.ail
-"$runner" "$formatter" script formatted.ail src/main.ail > formatted-again.ail
-cmp formatted.ail formatted-again.ail
-printf '%s\n' 'import { missing } from "./absent.ail";' >> src/main.ail
+"$runner" "$formatter" script src/main.aila src/main.aila > formatted.aila
+test -s formatted.aila
+"$runner" "$formatter" script formatted.aila src/main.aila > formatted-again.aila
+cmp formatted.aila formatted-again.aila
+printf '%s\n' 'import { missing } from "./absent.aila";' >> src/main.aila
 status=0
 "$runner" "$launcher" build --release > "$work/rejected-out" 2> "$work/rejected" || status=$?
 test "$status" = 2
@@ -96,7 +96,7 @@ ln -s "$toolchain" "$WINEPREFIX/dosdevices/d:"
 export WINEPATH='D:\bin'
 app="$WINEPREFIX/drive_c/приложение с адаптерами"
 mkdir -p "$app/src" "$app/tests" "$app/нативный код"
-cat > "$app/ailang.toml" <<'TOML'
+cat > "$app/aila.toml" <<'TOML'
 [package]
 name = "ffi-client"
 version = "0.1.0"
@@ -112,7 +112,7 @@ cat > "$app/нативный код/верх.c" <<'C'
 #include <stddef.h>
 #include <stdint.h>
 
-__declspec(dllexport) int64_t ailang_bytes_v1(
+__declspec(dllexport) int64_t aila_bytes_v1(
     const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
 {
     if (size > capacity) return -28;
@@ -126,7 +126,7 @@ cat > "$app/нативный код/окончание.cpp" <<'CPP'
 #include <cstdint>
 #include "данные.hpp"
 
-extern "C" __declspec(dllexport) std::int64_t ailang_bytes_v1(
+extern "C" __declspec(dllexport) std::int64_t aila_bytes_v1(
     const std::uint8_t *, std::size_t, std::uint8_t *output, std::size_t capacity)
 {
     if (capacity == 0) return -28;
@@ -135,7 +135,7 @@ extern "C" __declspec(dllexport) std::int64_t ailang_bytes_v1(
 }
 CPP
 printf '%s\n' "constexpr char suffix = '!';" > "$app/нативный код/данные.hpp"
-cat > "$app/src/main.ail" <<'AILANG'
+cat > "$app/src/main.aila" <<'AILA'
 import { freeze } from "std/bytes";
 import { Arguments } from "std/cli";
 import { callBytes } from "std/ffi-bytes";
@@ -153,8 +153,8 @@ if (first.present()) {
         || third.bytes() !== Bytes("a\"b\\c")) { fail(); }
 }
 write("native adapters ok\n");
-AILANG
-cp "$app/src/main.ail" "$app/tests/adapters.ail"
+AILA
+cp "$app/src/main.aila" "$app/tests/adapters.aila"
 cd "$app"
 printf '%s\n' 'native adapters ok' > "$work/ffi-expected"
 for profile in debug release; do
@@ -164,7 +164,7 @@ for profile in debug release; do
         cat "$work/ffi-test" >&2
         exit 1
     fi
-    grep -Fxq 'PASS adapters.ail' "$work/ffi-test"
+    grep -Fxq 'PASS adapters.aila' "$work/ffi-test"
     grep -Fxq '1 passed, 0 failed' "$work/ffi-test"
     if ! "$runner" "$launcher" build "$@" > "$work/ffi-build" 2>&1; then
         cat "$work/ffi-build" >&2

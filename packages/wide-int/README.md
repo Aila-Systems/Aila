@@ -5,6 +5,6 @@
 `littleEndianBytes` writes exactly 16 bytes. `readInt128Le(data, offset)` reads one value starting at the requested byte offset and throws `-61` for truncated input. `decimalBytes` returns the exact signed base-10 representation. `decimalDigits` counts the magnitude digits, including the single digit in zero.
 
 ```sh
-native/ailang test -p wide-int
-native/ailang test -p wide-int --release
+native/aila test -p wide-int
+native/aila test -p wide-int --release
 ```

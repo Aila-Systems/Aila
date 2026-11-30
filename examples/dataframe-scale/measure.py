@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 BUDGET = 64 * 1024 * 1024
-# Admitted payload, token, row, schema and input allocations in main.ail
+# Admitted payload, token, row, schema and input allocations in main.aila
 # fit inside this per-process allowance, including simultaneous row copies.
 WORKER_BUFFER_BOUND = 32 * 1024
 

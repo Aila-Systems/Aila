@@ -9,7 +9,7 @@
 Штатный сборщик компилирует именованный адаптер из C. Для сборки нужны заголовки zlib и libffi, при запуске — `libz.so.1`. Распаковка проверена с zlib-ng 1.3.1 в режиме совместимости.
 
 ```sh
-native/ailang build --manifest-path examples/zip-flat/ailang.toml
+native/aila build --manifest-path examples/zip-flat/aila.toml
 mkdir output
 target/debug/zip-flat files.zip output 1048576
 sh examples/zip-flat/check.sh

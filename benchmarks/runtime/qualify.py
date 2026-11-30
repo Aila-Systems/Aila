@@ -30,7 +30,7 @@ def verify_case(name, row, minimum):
 
     times = []
     for index, sample in enumerate(row["samples"]):
-        order = ["rust", "ailang"] if index % 2 else ["ailang", "rust"]
+        order = ["rust", "aila"] if index % 2 else ["aila", "rust"]
         if sample["order"] != order:
             raise ValueError(f"{name}: the two engines must alternate order")
         pair = sample["samples"]
@@ -38,11 +38,11 @@ def verify_case(name, row, minimum):
         for engine, run in pair.items():
             if run["command"][1:] != case_arguments(engine, case, iterations, seed):
                 raise ValueError(f"{name}: the recorded command uses different inputs")
-        times.append((pair["ailang"]["elapsed_ns"], pair["rust"]["elapsed_ns"]))
+        times.append((pair["aila"]["elapsed_ns"], pair["rust"]["elapsed_ns"]))
     if not times or any(min(pair) < 0 for pair in times):
         raise ValueError(f"{name}: missing samples or negative elapsed time")
     shortest = min(map(min, times))
-    ratios = [ailang / rust for ailang, rust in times] if shortest > 0 else []
+    ratios = [aila / rust for aila, rust in times] if shortest > 0 else []
     ratio = median(ratios) if ratios else None
     status = "INCONCLUSIVE"
     if shortest >= minimum:
@@ -70,7 +70,7 @@ def read_series(paths, host, artifacts):
             key = "builds" if group == "runtime" else f"{group}_builds"
             fingerprint = {
                 engine: {field: report[key][engine][field] for field in ("compiler_sha256", "binary_sha256")}
-                for engine in ("ailang", "rust")
+                for engine in ("aila", "rust")
             }
             if fingerprint != artifacts.setdefault(group, fingerprint):
                 raise ValueError(f"{path}: compiler or binary changed within the {group} runs")
@@ -120,7 +120,7 @@ def main():
         host, artifacts = {}, {}
         first = read_series(args.first, host, artifacts)
         second = read_series(args.second, host, artifacts)
-        for engine in ("ailang", "rust"):
+        for engine in ("aila", "rust"):
             if len({group[engine]["compiler_sha256"] for group in artifacts.values()}) > 1:
                 raise ValueError(f"{engine}: compiler changed between benchmark groups")
         cases = {name: combine(first.get(name), second.get(name)) for name in CASES}

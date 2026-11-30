@@ -308,7 +308,7 @@ static int64_t execute_request(const struct SQLite *api, const uint8_t *bytes, s
     return (int64_t)(capacity - output.left);
 }
 
-int64_t ailang_bytes_v1(const uint8_t *bytes, size_t length, uint8_t *target, size_t capacity)
+int64_t aila_bytes_v1(const uint8_t *bytes, size_t length, uint8_t *target, size_t capacity)
 {
     if (length > INPUT_LIMIT || capacity > OUTPUT_LIMIT) return -E2BIG;
     void *library = dlopen("libsqlite3.so.0", RTLD_NOW | RTLD_LOCAL);

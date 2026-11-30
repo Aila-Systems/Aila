@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/../.."
-compiler=$(realpath "${1:-target/native/ailangc}")
+compiler=$(realpath "${1:-target/native/ailac}")
 example=$(realpath "${2:-examples/maybe}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-"$compiler" --state-reads --manifest-path "$example/ailang.toml" > "$work/reads.jsonl"
-"$compiler" --manifest-path "$example/ailang.toml" "$example/report-routes.ail" -o "$work/report-routes"
+"$compiler" --state-reads --manifest-path "$example/aila.toml" > "$work/reads.jsonl"
+"$compiler" --manifest-path "$example/aila.toml" "$example/report-routes.aila" -o "$work/report-routes"
 "$work/report-routes" > "$work/routes"
 python3 - "$work" <<'PY'
 import json
@@ -27,12 +27,12 @@ seen = set()
 for line in (work / "reads.jsonl").read_text().splitlines():
     read = json.loads(line)
     rule = read["rule"]
-    if read["unit"] != "offers.ail" or rule not in routes:
+    if read["unit"] != "offers.aila" or rule not in routes:
         continue
     seen.add(rule)
     if read["state"] is None:
         continue
-    if (read["state_unit"] == "offers.ail" and read["key"] == "$1.person"
+    if (read["state_unit"] == "offers.aila" and read["key"] == "$1.person"
             and read["state"] in routes[rule]):
         continue
     print(f'{read["path"]}:{read["line"]}:{read["column"]}: DEP001 {rule} reads '

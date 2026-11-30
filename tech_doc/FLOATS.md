@@ -1,6 +1,6 @@
 # Числа с плавающей точкой
 
-AILang поддерживает IEEE 754 binary32 и binary64 как встроенные типы
+Aila поддерживает IEEE 754 binary32 и binary64 как встроенные типы
 `f32` и `f64`. Десятичный литерал с дробной частью или экспонентой имеет
 тип `f64`. Суффикс `f32` выбирает другую ширину. Суффикс `f64` можно
 указать явно, в том числе у числа без десятичной точки.
@@ -34,7 +34,7 @@ const count: f64 = f64(readingsPerSecond) * seconds;
 
 ## Floating-point values
 
-AILang has built-in IEEE 754 `f32` and `f64` types. Fractional and
+Aila has built-in IEEE 754 `f32` and `f64` types. Fractional and
 scientific notation defaults to `f64`. Use an `f32` or `f64` suffix to
 specify the width. The compiler rounds decimal literals directly to
 their chosen type, ties to even.
@@ -45,5 +45,5 @@ or `f64(value)` conversions for mixed widths or integer inputs.
 `f32Bits`, `f64Bits`, `f32FromBits` and `f64FromBits` round-trip the
 representation. `BinaryLayout.floating` maps these values to IEEE 754
 fields of either byte order without changing their bit patterns.
-[Compiler tests](../tests/native/floats.ail) ·
-[Binary codec tests](../packages/data-codecs/tests/binary-floats.ail)
+[Compiler tests](../tests/native/floats.aila) ·
+[Binary codec tests](../packages/data-codecs/tests/binary-floats.aila)

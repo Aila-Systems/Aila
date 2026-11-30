@@ -6,16 +6,16 @@ case $#:${1:-} in
     *) printf '%s\n' 'usage: sh native/check-all.sh [--require-live]' >&2; exit 2 ;;
 esac
 
-sh bootstrap/install-native.sh target/native/ailangc bootstrap/seed/ailangc-linux-x86_64
-export AILANGC="$PWD/target/native/ailangc" AILANGBUILD="$PWD/target/native/ailang-build"
-native/ailang fmt --check --workspace
-native/ailang build --workspace
-native/ailang build --workspace --release
-native/ailang test --workspace
-native/ailang test --workspace --release
+sh bootstrap/install-native.sh target/native/ailac bootstrap/seed/ailac-linux-x86_64
+export AILAC="$PWD/target/native/ailac" AILABUILD="$PWD/target/native/aila-build"
+native/aila fmt --check --workspace
+native/aila build --workspace
+native/aila build --workspace --release
+native/aila test --workspace
+native/aila test --workspace --release
 sh native/check-format.sh
-sh native/check.sh "$AILANGC"
-sh native/check-netlink.sh "$AILANGC"
+sh native/check.sh "$AILAC"
+sh native/check-netlink.sh "$AILAC"
 sh native/check-ffi.sh
-sh native/check-properties.sh "$AILANGC"
+sh native/check-properties.sh "$AILAC"
 sh native/check-examples.sh "$@"

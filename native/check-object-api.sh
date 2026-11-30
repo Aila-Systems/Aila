@@ -1,24 +1,24 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compiler=$(realpath "${1:-target/native/ailangc}")
-export AILANGC="$compiler"
+compiler=$(realpath "${1:-target/native/ailac}")
+export AILAC="$compiler"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-sed -n '/^```ail$/,/^```$/p' tech_doc/BACKLOG-OOP.md | sed '/^```/d' > "$work/example.ail"
-"$compiler" --safe "$work/example.ail" -o "$work/original"
+sed -n '/^```aila$/,/^```$/p' tech_doc/BACKLOG-OOP.md | sed '/^```/d' > "$work/example.aila"
+"$compiler" --safe "$work/example.aila" -o "$work/original"
 "$work/original"
-sed -e 's/^    *//' -e 's/ = /  =  /g' "$work/example.ail" > "$work/formatted.ail"
+sed -e 's/^    *//' -e 's/ = /  =  /g' "$work/example.aila" > "$work/formatted.aila"
 status=0
-sh native/ailang fmt --check "$work/formatted.ail" > "$work/style" || status=$?
+sh native/aila fmt --check "$work/formatted.aila" > "$work/style" || status=$?
 [ "$status" = 1 ]
-sh native/ailang fmt "$work/formatted.ail"
-sh native/ailang fmt --check "$work/formatted.ail"
-"$compiler" --safe "$work/formatted.ail" -o "$work/formatted"
+sh native/aila fmt "$work/formatted.aila"
+sh native/aila fmt --check "$work/formatted.aila"
+"$compiler" --safe "$work/formatted.aila" -o "$work/formatted"
 "$work/formatted"
-"$compiler" --safe --object-api "$work/formatted.ail" > "$work/api.jsonl"
-"$compiler" --safe --object-api tests/native/object-state.ail > "$work/state-api.jsonl"
+"$compiler" --safe --object-api "$work/formatted.aila" > "$work/api.jsonl"
+"$compiler" --safe --object-api tests/native/object-state.aila > "$work/state-api.jsonl"
 
 python3 - "$work/api.jsonl" "$work/state-api.jsonl" <<'PY'
 import json
@@ -54,14 +54,14 @@ assert any(row["kind"] == "method" and row["name"] == "present"
 PY
 
 mkdir -p "$work/base/src" "$work/client/src"
-printf '%s\n' '[package]' 'name = "oop-api-base"' 'version = "0.1.0"' 'mode = "safe"' > "$work/base/ailang.toml"
-cat > "$work/base/src/lib.ail" <<'AIL'
+printf '%s\n' '[package]' 'name = "oop-api-base"' 'version = "0.1.0"' 'mode = "safe"' > "$work/base/aila.toml"
+cat > "$work/base/src/lib.aila" <<'AIL'
 export open class Base {
     init() {}
     public virtual method value(view self) -> i64 { return 2; }
 }
 AIL
-cat > "$work/client/ailang.toml" <<'TOML'
+cat > "$work/client/aila.toml" <<'TOML'
 [package]
 name = "oop-api-client"
 version = "0.1.0"
@@ -70,7 +70,7 @@ mode = "safe"
 [dependencies]
 base = { path = "../base" }
 TOML
-cat > "$work/client/src/main.ail" <<'AIL'
+cat > "$work/client/src/main.aila" <<'AIL'
 import { Base } from "base";
 class Derived extends Base {
     init() { super.init(); }
@@ -79,20 +79,20 @@ class Derived extends Base {
 const object: Base = new Derived();
 if (object.value() !== 17) { fail(); }
 AIL
-manifest=$work/client/ailang.toml
-sh native/ailang build --manifest-path "$manifest" --target-dir "$work/build"
-sh native/ailang build --release --manifest-path "$manifest" --target-dir "$work/build"
+manifest=$work/client/aila.toml
+sh native/aila build --manifest-path "$manifest" --target-dir "$work/build"
+sh native/aila build --release --manifest-path "$manifest" --target-dir "$work/build"
 "$work/build/debug/oop-api-client"
 "$work/build/release/oop-api-client"
 
-sed -i 's/-> i64 { return 2; }/-> Bytes { return Bytes("two"); }/' "$work/base/src/lib.ail"
+sed -i 's/-> i64 { return 2; }/-> Bytes { return Bytes("two"); }/' "$work/base/src/lib.aila"
 check_changed_contract() {
     status=0
-    sh native/ailang build --manifest-path "$manifest" --target-dir "$work/$1" ${2:+"$2"} \
+    sh native/aila build --manifest-path "$manifest" --target-dir "$work/$1" ${2:+"$2"} \
         > "$work/out" 2> "$work/error" || status=$?
     [ "$status" = 2 ]
     grep -Fq 'OOP028 override does not preserve its public signature' "$work/error"
-    grep -Fq "$work/base/src/lib.ail:3:" "$work/error"
+    grep -Fq "$work/base/src/lib.aila:3:" "$work/error"
 }
 for directory in build fresh; do
     check_changed_contract "$directory"
@@ -105,9 +105,9 @@ status=0
 [ "$status" = 2 ]
 [ ! -s "$work/out" ]
 sed 's/public override method size(view self)/public override method size(use self)/' \
-    "$work/formatted.ail" > "$work/wrong-receiver.ail"
+    "$work/formatted.aila" > "$work/wrong-receiver.aila"
 status=0
-"$compiler" --safe --object-api --diagnostics=json "$work/wrong-receiver.ail" \
+"$compiler" --safe --object-api --diagnostics=json "$work/wrong-receiver.aila" \
     > "$work/out" 2>"$work/same-file-diagnostic" || status=$?
 [ "$status" = 2 ]
 [ ! -s "$work/out" ]
@@ -118,12 +118,12 @@ import sys
 
 value = json.loads(Path(sys.argv[1]).read_text())
 assert value["code"] == "OOP028"
-assert value["path"].endswith("/client/src/main.ail")
-assert value["related"][0]["path"].endswith("/base/src/lib.ail")
+assert value["path"].endswith("/client/src/main.aila")
+assert value["related"][0]["path"].endswith("/base/src/lib.aila")
 
 value = json.loads(Path(sys.argv[2]).read_text())
 assert value["code"] == "OOP028"
-assert value["path"].endswith("/wrong-receiver.ail")
+assert value["path"].endswith("/wrong-receiver.aila")
 base = value["related"][0]
 assert base["path"] == value["path"]
 assert base["range"]["start"]["line"] < value["range"]["start"]["line"]

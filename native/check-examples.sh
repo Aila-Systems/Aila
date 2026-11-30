@@ -17,16 +17,16 @@ run_live() {
     return "$status"
 }
 
-native/ailang run examples/script/hello.ail > "$work/hello"
-printf 'Привет, AILang!\n' > "$work/expected"
+native/aila run examples/script/hello.aila > "$work/hello"
+printf 'Привет, Aila!\n' > "$work/expected"
 cmp "$work/hello" "$work/expected"
-printf 'AILang\000\377\n' > "$work/input"
-native/ailang run examples/script/echo.ail --input "$work/input" > "$work/echo"
+printf 'Aila\000\377\n' > "$work/input"
+native/aila run examples/script/echo.aila --input "$work/input" > "$work/echo"
 cmp "$work/input" "$work/echo"
-native/ailang core run examples/core/echo.ail "$work/input" > "$work/core"
+native/aila core run examples/core/echo.aila "$work/input" > "$work/core"
 cmp "$work/input" "$work/core"
-if [ -n "${AILANG_STDLIB_REPORT:-}" ]; then
-    sh native/check-stdlib-references.sh "$AILANG_STDLIB_REPORT"
+if [ -n "${AILA_STDLIB_REPORT:-}" ]; then
+    sh native/check-stdlib-references.sh "$AILA_STDLIB_REPORT"
 else
     sh examples/log-frequency/check.sh
     sh examples/calendar-reminders/check.sh
@@ -40,19 +40,19 @@ else
     run_live sqlite-http
 fi
 
-native/ailang test --manifest-path examples/packet/ailang.toml --target-dir "$work/packet"
-native/ailang run examples/packet/position.ail examples/packet/late-packet.trace > "$work/replay"
+native/aila test --manifest-path examples/packet/aila.toml --target-dir "$work/packet"
+native/aila run examples/packet/position.aila examples/packet/late-packet.trace > "$work/replay"
 grep -Fxq 'program: position_stays_fresh PASSED ON TRACE (1 checked)' "$work/replay"
 status=0
-native/ailang compare examples/packet/position.ail examples/packet/position-regression.ail \
+native/aila compare examples/packet/position.aila examples/packet/position-regression.aila \
     examples/packet/late-packet.trace > "$work/compare" || status=$?
 [ "$status" -eq 1 ]
 grep -Fxq 'First behavioral difference at event 2: 11:55 12:02 P2' "$work/compare"
 grep -Fxq 'candidate: position_stays_fresh VIOLATED at event 2 (after.measured_at >= before.measured_at)' "$work/compare"
-native/ailang test --manifest-path examples/probe-policy/ailang.toml --target-dir "$work/probe"
-sh native/check-state.sh "${AILANGC:-target/native/ailangc}"
-sh native/check-maybe.sh "${AILANGC:-target/native/ailangc}"
-sh native/check-doc-examples.sh "${AILANGC:-target/native/ailangc}"
+native/aila test --manifest-path examples/probe-policy/aila.toml --target-dir "$work/probe"
+sh native/check-state.sh "${AILAC:-target/native/ailac}"
+sh native/check-maybe.sh "${AILAC:-target/native/ailac}"
+sh native/check-doc-examples.sh "${AILAC:-target/native/ailac}"
 
 run_live http
 run_live monitor
@@ -69,4 +69,4 @@ sh examples/semaphore/check.sh
 sh stdlib/tests/fixtures/config-live.sh
 run_live tunnel
 run_live gtk
-printf '%s\n' 'AILang example checks finished.'
+printf '%s\n' 'Aila example checks finished.'

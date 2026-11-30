@@ -1,11 +1,11 @@
-# HTTP-сервис статуса на AILang
+# HTTP-сервис статуса на Aila
 
 Сервис принимает TCP-подключения на указанном интерфейсе. `GET /status` возвращает статус из файла конфигурации и добавляет запись в журнал JSON Lines.
 
 ```sh
 sh bootstrap/install-native.sh
-native/ailang build --manifest-path examples/http/ailang.toml
-native/ailang test --manifest-path examples/http/ailang.toml
+native/aila build --manifest-path examples/http/aila.toml
+native/aila test --manifest-path examples/http/aila.toml
 sh examples/http/check.sh
 ```
 

@@ -1,0 +1,1649 @@
+import { firstValueCell, readCell, storeCell, valueAllocate, recordNew, recordGet, recordByteAt, recordInitialize,
+    stagedCell, storeStagedCell, allocateStagedCells, stageTaskValue, discardTaskStaging,
+    signalStagedTask, awaitTaskResult, returnedCell, taskResultCell, reapTask, joinTaskOutput,
+    copyTaskValue } from "./records.aila";
+import { fileSync } from "../fs.aila";
+import { textSpan } from "../text.aila";
+
+// The slot stores the free link, generation, payload size or descriptor,
+// capacity, length (or socket protocol), kind, owner frame, scope and links.
+// A live byte buffer uses -1 in the free-link cell for packed local bytes.
+// Other negative values refer to immutable byte pairs in the same arena.
+function bufferData(slot) { return slot + 10; }
+
+function packedByte(word: i64, index: i64) -> i64 {
+    return i64(u64And(u64ShiftRight(u64FromBits(word), index % 8 * 8), 255u64));
+}
+
+function expandBufferPayload(slot) {
+    const payload = bufferData(slot);
+    const token = readCell(slot + 1) * bufferTokenBase() + slot;
+    if (valueIo(107, 0 - token, 269, 0) === 0) { return payload; }
+    let index = readCell(slot + 4);
+    // Materialize backward to avoid overwriting packed bytes still to read.
+    while (index > 0) {
+        index = index - 1;
+        const byte = packedByte(readCell(payload + index / 8), index);
+        storeCell(payload + index * 2, 0);
+        storeCell(payload + index * 2 + 1, byte);
+    }
+    storeCell(slot, 0);
+    return payload;
+}
+
+function bufferPayload(slot) {
+    const backing = readCell(slot);
+    if (backing === -1) { return expandBufferPayload(slot); }
+    if (backing < 0) { return 0 - backing; }
+    return bufferData(slot);
+}
+
+function writableBufferPayload(slot) {
+    const backing = readCell(slot);
+    const payload = bufferData(slot);
+    if (backing === -1) { return expandBufferPayload(slot); }
+    if (backing < 0) {
+        copyBytePairs(0 - backing, payload, readCell(slot + 4));
+        storeCell(slot, 0);
+    }
+    return payload;
+}
+
+function bufferKind() { return 1; }
+function fileKind() { return 2; }
+function socketKind() { return 4; }
+function objectKind() { return 5; }
+function descriptorKind(kind) { return kind === fileKind() || kind === socketKind(); }
+function resourceFreeList(kind) {
+    if (kind === bufferKind()) { return 5; }
+    if (kind === objectKind()) { return 17; }
+    return 6; // files and sockets have the same slot layout
+}
+function bufferTokenBase() { return 4294967295 + 1; }
+function maximumGeneration() { return 2147483647; }
+function boundsError() { throw -2101; }
+
+function allocateResource(kind, capacity) {
+    let previous = resourceFreeList(kind);
+    let slot = readCell(previous);
+    while (slot > 0 && capacity > 0 && readCell(slot + 2) < capacity) {
+        previous = slot;
+        slot = readCell(slot);
+    }
+    let generation = 1;
+    if (slot > 0) {
+        storeCell(previous, readCell(slot));
+        generation = 1 - readCell(slot + 1);
+    } else {
+        let cells = 10 + capacity * 2;
+        if (kind === objectKind()) { cells = 11 + capacity * 3; }
+        slot = valueAllocate(cells, 4294967295);
+        storeCell(slot + 2, capacity);
+    }
+    storeCell(slot + 1, generation);
+    storeCell(slot + 3, capacity);
+    storeCell(slot + 4, 0);
+    storeCell(slot + 5, kind);
+    return generation * bufferTokenBase() + slot;
+}
+
+function bufferNew(capacity) {
+    if (capacity < 0 || capacity > 4294967295) { boundsError(); }
+    const reused = valueIo(107, -1, 259, capacity);
+    if (reused > 0) { return reused; }
+    return allocateResource(bufferKind(), capacity);
+}
+
+function checkedResourceSlot(token, kind) {
+    const generation = token / bufferTokenBase();
+    const slot = token % bufferTokenBase();
+    if (generation < 1 || slot < firstValueCell() || bufferData(slot) > readCell(0)
+        || readCell(slot + 5) !== kind || readCell(slot + 1) !== generation) { return -1; }
+    return slot;
+}
+
+function liveResource(token, kind) {
+    const ready = valueIo(107, 0 - token, 266, kind);
+    if (ready >= 0) { return ready; }
+    const slot = checkedResourceSlot(token, kind);
+    if (slot < 0) { throw -2102; }
+    return slot;
+}
+
+export function liveBuffer(token) { return liveResource(token, bufferKind()); }
+
+function unlinkOwner(slot) {
+    if (readCell(slot + 7) === 0) { return; }
+    const previous = readCell(slot + 8);
+    const next = readCell(slot + 9);
+    if (previous === 0) { storeCell(7, next); }
+    else { storeCell(previous + 9, next); }
+    if (next !== 0) { storeCell(next + 8, previous); }
+    storeCell(slot + 7, 0);
+}
+
+export function attachResource(token, kind, frame, scope) {
+    const slot = liveResource(token, kind);
+    unlinkOwner(slot);
+    const first = readCell(7);
+    storeCell(slot + 6, frame);
+    storeCell(slot + 7, scope);
+    storeCell(slot + 8, 0);
+    storeCell(slot + 9, first);
+    if (first !== 0) { storeCell(first + 8, slot); }
+    storeCell(7, slot);
+}
+
+export function detachResource(token, kind) { unlinkOwner(liveResource(token, kind)); }
+
+function retireResource(slot, kind) {
+    unlinkOwner(slot);
+    const generation = readCell(slot + 1);
+    storeCell(slot + 1, 0 - generation);
+    if (generation < maximumGeneration()) {
+        const head = resourceFreeList(kind);
+        storeCell(slot, readCell(head));
+        storeCell(head, slot);
+    }
+}
+
+function requireDescriptor(slot) {
+    const descriptor = readCell(slot + 2);
+    if (descriptor < 0) { throw -9; }
+    return descriptor;
+}
+
+function closeDescriptor(slot) {
+    const descriptor = readCell(slot + 2);
+    if (descriptor < 0) { return 0; }
+    // Linux releases the number even if close reports a late error. Mark
+    // the slot before calling close so a later release cannot close a recycled number.
+    storeCell(slot + 2, -1);
+    return linuxIo(7, descriptor, 0, 0);
+}
+
+function releaseResource(slot, kind) {
+    if (kind === objectKind()) { return releaseObject(slot); }
+    retireResource(slot, kind);
+    if (descriptorKind(kind)) { return closeDescriptor(slot); }
+    return 0;
+}
+
+function releaseBuffer(token) { releaseResource(liveBuffer(token), bufferKind()); }
+
+// Collections release their two backings together. Check the head pair in
+// either order, including the reference-count word in each block. If it
+// fits, the ordinary first-fit allocator can satisfy both requests.
+export function canReuseWordStoragePair(entries, buckets) -> bool {
+    const first = valueIo(57, resourceFreeList(bufferKind()), 0);
+    if (first <= 0) { return false; }
+    const second = valueIo(57, first, 0);
+    if (second <= 0) { return false; }
+    const firstCapacity = valueIo(57, first + 2, 0);
+    const secondCapacity = valueIo(57, second + 2, 0);
+    return (firstCapacity > entries && secondCapacity > buckets)
+        || (secondCapacity > entries && firstCapacity > buckets);
+}
+
+// An object stores its class and the head of its field cleanup chain. Each
+// field stores a link, the owned resource kind or zero, and its value.
+// A zero link marks a field that has never been initialized.
+// Generic collections own word storage independently of the ordinary byte API.
+export function wordStorageNew(capacity, reuseLimit) {
+    if (capacity < 0 || capacity >= 4294967295) { boundsError(); }
+    const token = bufferNew(capacity + 1);
+    // bufferNew has already allocated or reactivated this slot.
+    const slot = token % bufferTokenBase();
+    storeCell(bufferData(slot), 1);
+    // Word storage uses the unused byte-length cell to remember the
+    // original capacity when a fresh List can use a larger recycled block.
+    if (reuseLimit > capacity && reuseLimit < readCell(slot + 2)) {
+        storeCell(slot + 4, capacity);
+        storeCell(slot + 3, reuseLimit + 1);
+    }
+    return token;
+}
+
+// The caller has chosen a larger logical capacity. A reused block may
+// already contain enough reserved word pairs, including the refcount pair.
+export function wordStorageSlotGrowInPlace(slot, capacity) -> bool {
+    if (capacity >= readCell(slot + 2) || readCell(slot) < 0 || readCell(bufferData(slot)) !== 1) { return false; }
+    storeCell(slot + 3, capacity + 1);
+    return true;
+}
+
+export function wordStorageSlotCapacity(slot) { return readCell(slot + 3) - 1; }
+export function wordStorageCapacity(token) { return wordStorageSlotCapacity(liveBuffer(token)); }
+export function wordStorageSlotShared(slot) { return readCell(bufferData(slot)) > 1; }
+export function wordStorageListHighWater(slot) { return readCell(slot + 4); }
+
+export function rememberListLength(token, length) {
+    const slot = token % bufferTokenBase();
+    const remembered = wordStorageListHighWater(slot);
+    if (remembered && length > remembered) { storeCell(slot + 4, length); }
+}
+
+function wordStorageSlotBase(slot) { return bufferData(slot) + 2; }
+
+// The caller owns the checked word storage and keeps its token alive.
+export function ownedWordStorageBase(token) { return wordStorageSlotBase(token % bufferTokenBase()); }
+export function wordStorageBaseCapacity(base) { return wordStorageSlotCapacity(base - wordStorageSlotBase(0)); }
+
+export function scalarMapHash(key) {
+    const bits = u64FromBits(key);
+    return u64Bits(u64Xor(bits, u64ShiftRight(bits, 32))) * 0x9e3779b9;
+}
+
+export function mapBucketIndex(hash, size) {
+    const index = hash % size;
+    if (index < 0) { return index + size; }
+    return index;
+}
+
+// The owned ranges include every entry and bucket used by this insertion.
+// A positive result names an existing value. Minus one means a new entry
+// was published, and zero leaves the insertion to the growth path.
+export function insertOwnedMapWord(fields, ranges: u64, key, value) {
+    const count = valueIo(57, fields, 0);
+    const entries = i64(u64And(ranges, 0xffffffffu64));
+    const buckets = i64(u64ShiftRight(ranges, 32));
+    // The prefix begins twelve cells into the slot, with capacity at cell three.
+    const size = valueIo(57, buckets - 12 + 3, 0) - 1;
+    if (count < 0) { return 0; }
+    if (count >= size / 2) { return 0; }
+    // Keep the scalar hash and first bucket in this frame on the insertion path.
+    const bits = u64FromBits(key);
+    const hash = u64Bits(u64Xor(bits, u64ShiftRight(bits, 32))) * 0x9e3779b9;
+    let index = hash % size;
+    if (index < 0) { index = index + size; }
+    let bucket = buckets + index * 2;
+    let occupied = valueIo(57, bucket, 0);
+    while (occupied) {
+        if (occupied < 0 || occupied > count) { throw -2101; }
+        const offset = entries + (occupied - 1) * 6;
+        if (valueIo(57, offset, 0) === key) { return offset + 2; }
+        index = index + 1;
+        if (index === size) { index = 0; }
+        bucket = buckets + index * 2;
+        occupied = valueIo(57, bucket, 0);
+    }
+    storeIndexedMapEntry(fields, bucket, entries + count * 6, count + 1, key, value, hash);
+    return -1;
+}
+
+// Each word is the value lane of a pair beginning one cell earlier.
+function clearMapBuckets(buckets, size) {
+    let index = 0;
+    while (index < size) {
+        const status = valueIo(58, buckets + index * 2, 0);
+        if (status < 0) { throw status; }
+        index = index + 1;
+        if (index === 8 && index < size) {
+            // Forward copy repeats the eight zero words, one vector block at a time.
+            const copied = valueIo(105, buckets - 1, buckets - 1 + index * 2, size - index);
+            if (copied === 0) { return; }
+            if (copied !== -22 && copied !== -38) { throw copied; }
+        }
+    }
+}
+
+// Both prefixes have been checked by the caller. The entry array contains
+// unique keys, so reinsertion needs only each hash and a free bucket.
+export function buildOwnedMapIndex(entries, buckets, size, length) {
+    clearMapBuckets(buckets, size);
+    const mask = u64FromBits(size - 1);
+    const powerOfTwo = u64And(u64FromBits(size), mask) === 0u64;
+    const bucketEnd = buckets + size * 2;
+    let hashCell = entries + 4;
+    let index = 0;
+    while (index < length) {
+        const hash = valueIo(57, hashCell, 0);
+        let bucket = 0;
+        if (powerOfTwo) { bucket = u64Bits(u64And(u64FromBits(hash), mask)); }
+        else {
+            // Refill makes no calls once it starts changing the old index.
+            bucket = hash % size;
+            if (bucket < 0) { bucket = bucket + size; }
+        }
+        let cell = buckets + bucket * 2;
+        while (valueIo(57, cell, 0)) {
+            cell = cell + 2;
+            if (cell === bucketEnd) { cell = buckets; }
+        }
+        const status = valueIo(58, cell, index + 1);
+        if (status < 0) { throw status; }
+        hashCell = hashCell + 6;
+        index = index + 1;
+    }
+}
+
+export function rebuildMapIndexInPlace(slot, storage, length, size) -> bool {
+    const buckets = wordStorageSlotBase(slot);
+    const end = readCell(0);
+    if (length < 0 || size <= length || size >= readCell(slot + 2) || readCell(slot) < 0
+        || readCell(bufferData(slot)) !== 1 || buckets > end || size > (end - buckets) / 2) { return false; }
+    const entries = wordStoragePrefix(storage, length * 3);
+    // Validate before touching the old index. The refill only accesses the
+    // checked arena ranges and the new capacity is published after it.
+    buildOwnedMapIndex(entries, buckets, size, length);
+    const status = valueIo(58, slot + 3, size + 1);
+    if (status < 0) { throw status; }
+    return true;
+}
+
+// Publish the new count after writing the indexed entry.
+export function storeIndexedMapEntry(count, bucket, entry, length, key, value, hash) {
+    let status = valueIo(58, bucket, length);
+    if (status < 0) { throw status; }
+    status = valueIo(58, entry, key);
+    if (status < 0) { throw status; }
+    status = valueIo(58, entry + 2, value);
+    if (status < 0) { throw status; }
+    status = valueIo(58, entry + 4, hash);
+    if (status < 0) { throw status; }
+    status = valueIo(58, count, length);
+    if (status < 0) { throw status; }
+}
+
+export function wordStorageRetain(token) {
+    const refs = bufferData(liveBuffer(token));
+    const count = readCell(refs);
+    if (count >= 4294967295) { throw -28; }
+    storeCell(refs, count + 1);
+}
+
+export function wordStorageDrop(token) {
+    const slot = liveBuffer(token);
+    const refs = bufferData(slot);
+    const count = readCell(refs) - 1;
+    if (count === 0) { retireResource(slot, bufferKind()); }
+    else { storeCell(refs, count); }
+}
+
+export function wordStorageCell(token, offset) {
+    const slot = liveBuffer(token);
+    if (offset < 0 || offset >= readCell(slot + 3) - 1) { boundsError(); }
+    return bufferData(slot) + (offset + 1) * 2;
+}
+
+export function wordStorageRead(token, offset) { return readCell(wordStorageCell(token, offset)); }
+export function wordStorageWrite(token, offset, value) { storeCell(wordStorageCell(token, offset), value); }
+
+// The address is valid while the caller keeps the backing live and does not
+// replace it. Each word in the checked prefix occupies the first cell of a pair.
+export function wordStoragePrefix(token, count) {
+    return wordStorageSlotPrefix(liveBuffer(token), count);
+}
+
+export function wordStorageSlotPrefix(slot, count) {
+    const base = wordStorageSlotBase(slot);
+    const end = readCell(0);
+    if (count < 0 || count > wordStorageSlotCapacity(slot) || readCell(slot) < 0
+        || base > end || count > (end - base) / 2) { boundsError(); }
+    return base;
+}
+
+export function wordStorageCopyForward(source, start, target, offset, count) {
+    const from = liveBuffer(source);
+    const to = liveBuffer(target);
+    if (count < 0 || start < 0 || offset < 0 || count > readCell(from + 3) - 1 - start
+        || count > readCell(to + 3) - 1 - offset) { boundsError(); }
+    // Word storage uses the first cell of each pair. Starting one cell
+    // earlier lets the byte-pair copier carry the word in its value lane.
+    // The cleared cells between words are unused, including after the refcount.
+    copyBytePairs(bufferData(from) + start * 2 + 1, bufferData(to) + offset * 2 + 1, count);
+}
+
+export function collectionWordCell(token, index) { return valueIo(107, 0 - token, 260, index); }
+
+function collectionClass() { return 0xffffffff + 1; }
+
+function initializeCollectionField(field, value) {
+    storeCell(field, -1);
+    storeCell(field + 1, 0);
+    storeCell(field + 2, value);
+}
+
+function initializeCollection(token, length, maximum, storage, start, kind, key) {
+    // Collections have no fields with owned resource kinds. Their fields use
+    // nonzero initialization markers and leave the cleanup chain empty.
+    // releaseObject releases the data and index backing by class.
+    const slot = token % bufferTokenBase();
+    const field = slot + 11;
+    storeCell(slot + 4, collectionClass());
+    initializeCollectionField(field, length);
+    initializeCollectionField(field + 3, maximum);
+    initializeCollectionField(field + 6, storage);
+    initializeCollectionField(field + 9, 0);
+    initializeCollectionField(field + 12, start);
+    initializeCollectionField(field + 15, kind);
+    initializeCollectionField(field + 18, key);
+    storeCell(slot + 10, -1);
+}
+
+export function collectionRoot(maximum, kind, key) {
+    // A retired collection at the head already has this class and all
+    // seven initialized field markers. Keep them while replacing the values.
+    const slot = valueIo(57, 17, 0);
+    if (slot >= firstValueCell() && slot < bufferTokenBase() && slot + 32 <= valueIo(57, 0, 0)
+        && valueIo(57, slot + 4, 0) === collectionClass() && valueIo(57, slot + 3, 0) === 7
+        && valueIo(57, slot + 2, 0) >= 7 && valueIo(57, slot + 5, 0) === objectKind()
+        && valueIo(57, slot + 7, 0) === 0 && valueIo(57, slot + 10, 0) === -1) {
+        const generation = 1 - valueIo(57, slot + 1, 0);
+        if (generation >= 2 && generation <= maximumGeneration()) {
+            const next = valueIo(57, slot, 0);
+            let status = valueIo(58, 17, next);
+            if (status < 0) { throw status; }
+            status = valueIo(58, slot + 1, generation);
+            if (status < 0) { throw status; }
+            status = valueIo(58, slot + 13, 0);
+            if (status < 0) { throw status; }
+            status = valueIo(58, slot + 16, maximum);
+            if (status < 0) { throw status; }
+            status = valueIo(58, slot + 19, 0);
+            if (status < 0) { throw status; }
+            status = valueIo(58, slot + 22, 0);
+            if (status < 0) { throw status; }
+            status = valueIo(58, slot + 25, 0);
+            if (status < 0) { throw status; }
+            status = valueIo(58, slot + 28, kind);
+            if (status < 0) { throw status; }
+            status = valueIo(58, slot + 31, key);
+            if (status < 0) { throw status; }
+            return generation * bufferTokenBase() + slot;
+        }
+    }
+    const token = allocateResource(objectKind(), 7);
+    initializeCollection(token, 0, maximum, 0, 0, kind, key);
+    return token;
+}
+
+// The reserved collection class initializes all seven fields together.
+// The first cell returned is a value. The following values are three cells apart.
+export function collectionValueBase(token) {
+    const slot = liveResource(token, objectKind());
+    if (readCell(slot + 4) !== collectionClass() || readCell(slot + 3) !== 7) { boundsError(); }
+    return slot + 13;
+}
+
+// Speculative check for a loop holding an exclusive borrow of a scalar map.
+// The compiler leaves the per-insertion check available on refusal.
+function mapWriteFields(token) {
+    let slot = valueIo(107, 0 - token, 266, objectKind());
+    if (slot < 0) { slot = checkedResourceSlot(token, objectKind()); }
+    if (slot < 0 || valueIo(57, slot + 4, 0) !== collectionClass() || valueIo(57, slot + 3, 0) !== 7
+        || valueIo(57, slot + 28, 0) !== 4 || valueIo(57, slot + 31, 0) > 1) { return 0; }
+    return slot + 13;
+}
+
+// A negative result marks a loop with at least the map's limit in puts.
+// The address itself stays valid across changes to the two backings.
+function mapWriteBulkFields(token, start, end) {
+    const fields = mapWriteFields(token);
+    if (fields && start >= 0 && end > start && end - start >= valueIo(57, fields + 3, 0)) { return 0 - fields; }
+    return fields;
+}
+
+// The compiler keeps these arena indices for one loop over an immutable
+// borrow. Zero leaves empty maps and failed checks on the ordinary path.
+function mapReadRanges(token) {
+    const object = checkedResourceSlot(token, objectKind());
+    if (object < 0 || readCell(object + 4) !== collectionClass() || readCell(object + 3) !== 7
+        || readCell(object + 28) !== 4 || readCell(object + 31) > 1) { return 0; }
+    const length = readCell(object + 13);
+    if (length <= 0 || length > (0xffffffff - 1) / 3) { return 0; }
+    const buckets = checkedResourceSlot(readCell(object + 22), bufferKind());
+    const storage = checkedResourceSlot(readCell(object + 19), bufferKind());
+    if (buckets < 0 || storage < 0) { return 0; }
+    const size = wordStorageSlotCapacity(buckets);
+    if (size <= 0 || size > 0xffffffff) { return 0; }
+    let entries = 0;
+    let index = 0;
+    try {
+        entries = wordStorageSlotPrefix(storage, length * 3);
+        index = wordStorageSlotPrefix(buckets, size);
+    } catch (code) { return 0; }
+    if (entries > 0xffffffff || index > 0xffffffff) { return 0; }
+    return index * 4294967296i64 + entries;
+}
+
+// Used immediately after mapReadRanges succeeds for the same token.
+function mapReadShape(token) {
+    const object = token % bufferTokenBase();
+    const buckets = readCell(object + 22) % bufferTokenBase();
+    return wordStorageSlotCapacity(buckets) * 4294967296i64 + readCell(object + 13);
+}
+
+// The compiler keeps these ranges live through the immediate match.
+// Slot three retains the scalar flag staged by the boxed lookup.
+function mapValueCellInRanges(ranges, key, nested, shape) {
+    const entries = u64Bits(u64And(u64FromBits(ranges), 0xffffffffu64));
+    const buckets = u64Bits(u64ShiftRight(u64FromBits(ranges), 32));
+    const length = u64Bits(u64And(u64FromBits(shape), 0xffffffffu64));
+    const size = u64Bits(u64ShiftRight(u64FromBits(shape), 32));
+    const bits = u64FromBits(key);
+    const hash = u64Bits(u64Xor(bits, u64ShiftRight(bits, 32))) * 0x9e3779b9;
+    let index = hash % size;
+    if (index < 0) { index = index + size; }
+    let bucket = buckets + index * 2;
+    let entry = valueIo(57, bucket, 0);
+    while (entry) {
+        if (entry < 0 || entry > length) { throw -2101; }
+        const offset = entries + (entry - 1) * 6;
+        if (valueIo(57, offset, 0) === key) { return offset + 2; }
+        index = index + 1;
+        if (index === size) { index = 0; }
+        bucket = buckets + index * 2;
+        entry = valueIo(57, bucket, 0);
+    }
+    return 0;
+}
+
+export function collectionSliceRoot(source, start, end) {
+    if (start < 0 || end < start) { throw -34; }
+    // Only List and Slice reach this bridge. Their initialized fields
+    // describe a contiguous span even when the source is already a slice.
+    const sourceSlot = liveResource(source, objectKind());
+    if (end > readCell(sourceSlot + 13)) { throw -34; }
+    const size = end - start;
+    const token = allocateResource(objectKind(), 7);
+    let storage = 0;
+    let first = 0;
+    if (size) {
+        storage = readCell(sourceSlot + 19);
+        try { wordStorageRetain(storage); }
+        catch (code) {
+            retireResource(token % bufferTokenBase(), objectKind());
+            throw code;
+        }
+        first = readCell(sourceSlot + 25) + start;
+    }
+    initializeCollection(token, size, size, storage, first, 8, 0);
+    return token;
+}
+
+// The compiler establishes that the source stays borrowed for the lifetime
+// of the unboxed window. Its base is an arena cell index.
+export function borrowedSliceBase(source, start, end) {
+    if (start < 0 || end < start) { throw -34; }
+    if (start < end) {
+        const last = valueIo(107, 0 - source, 260, end - 1);
+        // The compiler supplies a List, whose head is zero.
+        if (last >= 0) {
+            if (readCell(last - end * 2) >= 4294967295) { throw -28; }
+            return last - (end - start - 1) * 2;
+        }
+    }
+    const slot = liveResource(source, objectKind());
+    if (end > readCell(slot + 13)) { throw -34; }
+    if (start === end) { return 0; }
+    const head = readCell(slot + 25);
+    const storage = liveBuffer(readCell(slot + 19));
+    const base = bufferData(storage);
+    if (head + end >= readCell(storage + 3)) { boundsError(); }
+    if (readCell(base) >= 4294967295) { throw -28; }
+    return base + (head + start + 1) * 2;
+}
+
+// A speculative prefix check cannot raise an error. A failed check lets
+// the original slice report any error at its original execution point.
+export function borrowedSlicePrefix(source, end) {
+    if (end <= 0) { return 0; }
+    const last = valueIo(107, 0 - source, 260, end - 1);
+    let first = 0;
+    if (last >= 0) { first = last - (end - 1) * 2; }
+    else {
+        const slot = checkedResourceSlot(source, objectKind());
+        if (slot < 0 || end > readCell(slot + 13)) { return 0; }
+        const storage = checkedResourceSlot(readCell(slot + 19), bufferKind());
+        if (storage < 0 || end >= readCell(storage + 3)) { return 0; }
+        first = bufferData(storage) + 2;
+    }
+    if (readCell(first - 2) >= 4294967295) { return 0; }
+    return first;
+}
+
+export function borrowedSliceAt(base, index, length) {
+    if (index < 0 || index >= length) { throw -34; }
+    return valueIo(57, base + index * 2, 0);
+}
+
+// A nonempty writable span in a List. Both ends are cell indices, with
+// the exclusive end in the high word. Growth and detaching stay in append.
+export function listAppendSpan(token) {
+    let slot = valueIo(107, 0 - token, 266, objectKind());
+    if (slot < 0) { slot = checkedResourceSlot(token, objectKind()); }
+    if (slot < 0 || valueIo(57, slot + 4, 0) !== collectionClass() || valueIo(57, slot + 3, 0) !== 7
+        || valueIo(57, slot + 28, 0) !== 3 || valueIo(57, slot + 25, 0) !== 0) { return 0; }
+    const length = valueIo(57, slot + 13, 0);
+    const limit = valueIo(57, slot + 16, 0);
+    if (length < 0 || length >= limit) { return 0; }
+    const backing = valueIo(57, slot + 19, 0);
+    let storage = valueIo(107, 0 - backing, 266, bufferKind());
+    if (storage < 0) { storage = checkedResourceSlot(backing, bufferKind()); }
+    if (storage < 0 || valueIo(57, storage, 0) < 0 || valueIo(57, storage + 10, 0) !== 1) { return 0; }
+    let capacity = valueIo(57, storage + 3, 0) - 1;
+    if (capacity > limit) { capacity = limit; }
+    if (length >= capacity) { return 0; }
+    const first = storage + 12;
+    const end = first + capacity * 2;
+    if (end > valueIo(57, 0, 0) || end > 0xffffffff) { return 0; }
+    return end * 4294967296i64 + first + length * 2;
+}
+
+// Only used after listAppendSpan has validated the collection token.
+// The low word is the length cell index and the high word is its value.
+export function listAppendProgress(token) {
+    const lengthCell = i64(u64And(u64FromBits(token), 0xffffffffu64)) + 13;
+    return valueIo(57, lengthCell, 0) * 4294967296i64 + lengthCell;
+}
+
+// Append within the existing, exclusively owned storage of a List or Deque.
+// Growth, shared storage and a full logical limit follow genericAppend.
+export function appendExistingCollectionWord(token, value) -> bool {
+    const native = valueIo(107, 0 - token, 272, value);
+    if (native >= 0) { return native === 0; }
+    const slot = liveResource(token, objectKind());
+    if (readCell(slot + 4) !== collectionClass() || readCell(slot + 3) !== 7) { return false; }
+    const lengthField = slot + 11;
+    const limitField = lengthField + 3;
+    const storageField = lengthField + 6;
+    const headField = lengthField + 12;
+    const kindField = lengthField + 15;
+    if (!readCell(lengthField) || readCell(lengthField + 1) !== 0 || !readCell(limitField)
+        || !readCell(storageField) || !readCell(headField) || !readCell(kindField)) { return false; }
+    const kind = readCell(kindField + 2);
+    if (kind !== 3 && kind !== 6) { return false; }
+    const size = readCell(lengthField + 2);
+    const data = readCell(storageField + 2);
+    if (!data || size < 0 || size >= readCell(limitField + 2)) { return false; }
+    const storage = liveBuffer(data);
+    const capacity = readCell(storage + 3) - 1;
+    const base = bufferData(storage);
+    if (size >= capacity || readCell(storage) < 0 || readCell(base) !== 1) { return false; }
+    const start = readCell(headField + 2);
+    if (start < 0 || start >= capacity || (kind === 3 && start !== 0)) { return false; }
+    let index = start + size;
+    if (index >= capacity) { index = index - capacity; }
+    storeCell(base + (index + 1) * 2, value);
+    storeCell(lengthField + 2, size + 1);
+    return true;
+}
+
+function dropCollectionStorage(slot, index) {
+    const field = objectField(slot, index);
+    if (!readCell(field)) { return; }
+    const token = readCell(field + 2);
+    if (token) { wordStorageDrop(token); }
+}
+
+function objectField(slot, index) {
+    if (index < 0 || index >= readCell(slot + 3)) { boundsError(); }
+    return slot + 11 + index * 3;
+}
+
+export function objectNew(classId, fields) {
+    if (classId < 1 || fields < 0 || fields > 4294967295) { boundsError(); }
+    const token = allocateResource(objectKind(), fields);
+    const slot = liveResource(token, objectKind());
+    storeCell(slot + 4, classId);
+    storeCell(slot + 10, -1);
+    let index = 0;
+    while (index < fields) {
+        storeCell(objectField(slot, index), 0);
+        index = index + 1;
+    }
+    return token;
+}
+
+export function objectClass(token) { return readCell(liveResource(token, objectKind()) + 4); }
+
+export function objectFinish(token) {
+    const slot = liveResource(token, objectKind());
+    let index = 0;
+    while (index < readCell(slot + 3)) {
+        if (readCell(objectField(slot, index)) === 0) { throw -2102; }
+        index = index + 1;
+    }
+}
+
+export function objectInitialize(token, index, kind, value) {
+    const slot = liveResource(token, objectKind());
+    const field = objectField(slot, index);
+    if (readCell(field) !== 0) { throw -2102; }
+    if (kind !== 0) {
+        if (kind !== bufferKind() && kind !== objectKind() && !descriptorKind(kind)) { throw -2102; }
+        const child = liveResource(value, kind);
+        if (child === slot) { throw -2102; }
+        unlinkOwner(child);
+    }
+    storeCell(field, readCell(slot + 10));
+    storeCell(field + 1, kind);
+    storeCell(field + 2, value);
+    storeCell(slot + 10, field);
+}
+
+export function objectRead(token, index) {
+    // Negative handles and needles above 255 encode owned reads in the
+    // private byte query service. Older hosts reject them without effects.
+    const value = valueIo(107, 0 - token, 256, index);
+    if (value !== -38 && value !== -22) { return value; }
+    const field = objectField(liveResource(token, objectKind()), index);
+    if (readCell(field) === 0) { throw -2102; }
+    return readCell(field + 2);
+}
+
+export function objectWrite(token, index, value) {
+    const field = objectField(liveResource(token, objectKind()), index);
+    if (readCell(field) === 0 || readCell(field + 1) !== 0) { throw -2102; }
+    storeCell(field + 2, value);
+}
+
+function releaseObject(slot) {
+    unlinkOwner(slot);
+    // A fully initialized collection has no child fields to traverse.
+    if (valueIo(57, slot + 4, 0) === collectionClass() && valueIo(57, slot + 3, 0) === 7
+        && valueIo(57, slot + 10, 0) === -1 && valueIo(57, slot + 17, 0) && valueIo(57, slot + 20, 0)) {
+        const storage = valueIo(57, slot + 19, 0);
+        if (storage) { wordStorageDrop(storage); }
+        const index = valueIo(57, slot + 22, 0);
+        if (index) { wordStorageDrop(index); }
+        retireResource(slot, objectKind());
+        return 0;
+    }
+    // During cleanup, the detached slot's previous-owner link holds its parent.
+    storeCell(slot + 8, 0);
+    let status = 0;
+    while (slot !== 0) {
+        const field = readCell(slot + 10);
+        if (field < 0) {
+            const parent = readCell(slot + 8);
+            if (readCell(slot + 4) === collectionClass()) {
+                dropCollectionStorage(slot, 2);
+                dropCollectionStorage(slot, 3);
+            }
+            retireResource(slot, objectKind());
+            slot = parent;
+        } else {
+            storeCell(slot + 10, readCell(field));
+            const kind = readCell(field + 1);
+            if (kind === objectKind()) {
+                const child = liveResource(readCell(field + 2), kind);
+                storeCell(child + 8, slot);
+                slot = child;
+            } else if (kind !== 0) {
+                const closed = releaseResource(liveResource(readCell(field + 2), kind), kind);
+                if (status === 0) { status = closed; }
+            }
+        }
+    }
+    return status;
+}
+
+export function objectDrop(token) { return releaseObject(liveResource(token, objectKind())); }
+
+function stageTaskResource(token, kind) {
+    const slot = liveResource(token, kind);
+    const capacity = readCell(slot + 3);
+    const length = readCell(slot + 4);
+    const staged = allocateStagedCells(10 + capacity * 2, 4294967295);
+    storeStagedCell(staged + 1, 1); // first generation in the new heap
+    let payload = capacity;
+    if (descriptorKind(kind)) { payload = readCell(slot + 2); }
+    storeStagedCell(staged + 2, payload);
+    storeStagedCell(staged + 3, capacity);
+    storeStagedCell(staged + 4, length);
+    storeStagedCell(staged + 5, kind);
+    // The startup frame owns the arguments until the worker binds its take parameters.
+    const previous = stagedCell(7);
+    storeStagedCell(staged + 7, 1);
+    storeStagedCell(staged + 9, previous);
+    if (previous) { storeStagedCell(previous + 8, staged); }
+    storeStagedCell(7, staged);
+    let index = 0;
+    if (kind === bufferKind() && length) {
+        const payload = bufferPayload(slot);
+        while (index < length) {
+            const value = readCell(payload + 2 * index + 1);
+            storeStagedCell(bufferData(staged) + 2 * index + 1, value);
+            index = index + 1;
+        }
+    }
+    return bufferTokenBase() + staged;
+}
+
+// Three bits per argument encode a number, buffer, file, immutable value or socket.
+function requireTaskArguments(args, kinds) {
+    const count = readCell(args);
+    if (count < 0 || count > 8 || kinds < 0) { throw -22; }
+    const encoding = kinds;
+    let index = 0;
+    while (index < count) {
+        const kind = kinds % 8;
+        if (kind > socketKind()) { throw -22; }
+        if (kind === bufferKind() || descriptorKind(kind)) {
+            const token = recordGet(args, index);
+            liveResource(token, kind);
+            let previous = 0;
+            let priorKinds = encoding;
+            while (previous < index) {
+                if (priorKinds % 8 === kind && recordGet(args, previous) === token) { throw -2102; }
+                previous = previous + 1;
+                priorKinds = priorKinds / 8;
+            }
+        }
+        kinds = kinds / 8;
+        index = index + 1;
+    }
+    if (kinds !== 0) { throw -22; }
+    return count;
+}
+
+export function prepareTaskArguments(args, kinds) {
+    const count = requireTaskArguments(args, kinds);
+    if (stagedCell(0) >= 0) { throw -16; }
+    const staged = recordNew(count);
+    try {
+        allocateStagedCells(1, 0); // install the gate even with only scalar arguments
+        let index = 0;
+        while (index < count) {
+            const kind = kinds % 8;
+            let value = recordGet(args, index);
+            if (kind === 3) { value = stageTaskValue(value); }
+            else if (kind !== 0) { value = stageTaskResource(value, kind); }
+            recordInitialize(staged, index, value, false);
+            kinds = kinds / 8;
+            index = index + 1;
+        }
+    } catch (error) { discardTaskStaging(); throw error; }
+    return staged;
+}
+
+export function commitTaskArguments(task, args, kinds) {
+    signalStagedTask(task, 1);
+    const count = requireTaskArguments(args, kinds);
+    let index = 0;
+    while (index < count) {
+        const kind = kinds % 8;
+        if (kind === bufferKind() || descriptorKind(kind)) {
+            retireResource(liveResource(recordGet(args, index), kind), kind);
+        }
+        kinds = kinds / 8;
+        index = index + 1;
+    }
+    signalStagedTask(task, 2);
+}
+
+function returnedResourceSlot(task, kind) {
+    const token = taskResultCell(task);
+    const slot = token % bufferTokenBase();
+    const generation = token / bufferTokenBase();
+    if (slot < firstValueCell() || generation < 1 || bufferData(slot) > returnedCell(task, 0)
+        || returnedCell(task, slot + 5) !== kind || returnedCell(task, slot + 1) !== generation) { throw -2102; }
+    return slot;
+}
+
+function copyTaskResource(task, kind) {
+    const source = returnedResourceSlot(task, kind);
+    const capacity = returnedCell(task, source + 3);
+    const length = returnedCell(task, source + 4);
+    const end = returnedCell(task, 0);
+    if (capacity < 0 || length < 0 || (kind === bufferKind() && length > capacity)
+        || capacity > (end - bufferData(source)) / 2) { throw -2102; }
+    let payload = bufferData(source);
+    let packed = false;
+    if (kind === bufferKind()) {
+        const backing = returnedCell(task, source);
+        packed = backing === -1;
+        if (backing < -1) { payload = 0 - backing; }
+        if (payload < firstValueCell() || payload > end || length > (end - payload) / 2) { throw -2102; }
+    }
+    const token = allocateResource(kind, capacity);
+    const local = liveResource(token, kind);
+    if (descriptorKind(kind)) { storeCell(local + 2, returnedCell(task, source + 2)); }
+    storeCell(local + 4, length);
+    let index = 0;
+    while (kind === bufferKind() && index < length) {
+        const offset = 2 * index + 1;
+        let byte = 0;
+        if (packed) { byte = packedByte(returnedCell(task, payload + index / 8), index); }
+        else { byte = returnedCell(task, payload + offset); }
+        storeCell(bufferData(local) + offset, byte);
+        index = index + 1;
+    }
+    return token;
+}
+
+function taskErrorDigits(code) {
+    const quotient = code / 10;
+    if (quotient !== 0) { taskErrorDigits(quotient); }
+    let digit = code % 10;
+    if (digit < 0) { digit = 0 - digit; }
+    writeError(48 + digit);
+}
+
+function taskCleanupDiagnostic(code) {
+    try {
+        writeError("error discarding a task during cleanup: ");
+        if (code < 0) { writeError("-"); }
+        taskErrorDigits(code);
+        writeError("\n");
+    } catch (ignored) {}
+}
+
+export function discardCheckedTask(task, kind) {
+    if (task === 0) { return; }
+    try {
+        if (awaitTaskResult(task) === 0 && descriptorKind(kind)) {
+            const slot = returnedResourceSlot(task, kind);
+            const descriptor = returnedCell(task, slot + 2);
+            if (descriptor >= 0) {
+                const status = linuxIo(7, descriptor, 0, 0);
+                if (status < 0) { taskCleanupDiagnostic(status); }
+            }
+        }
+    } catch (error) { taskCleanupDiagnostic(error); }
+    try { reapTask(task); } catch (error) { taskCleanupDiagnostic(error); }
+}
+
+export function joinCheckedTask(task, kind) {
+    let failed = -1;
+    let copied = 0;
+    try {
+        failed = awaitTaskResult(task);
+        if (failed) { return joinTaskOutput(task); }
+        if (kind === 3) { copied = copyTaskValue(task); }
+        else if (kind !== 0) { copied = copyTaskResource(task, kind); }
+        const result = joinTaskOutput(task);
+        if (kind === 0) { return result; }
+        return copied;
+    } catch (error) {
+        if (failed !== 1) {
+            if (copied && kind !== 3) { retireResource(liveResource(copied, kind), kind); }
+            discardCheckedTask(task, kind);
+        }
+        throw error;
+    }
+}
+
+// Group waits consume the worker's result and preserve successful stdout
+// without copying the returned buffer or immutable values into the caller.
+export function joinDiscardedTask(task, kind) {
+    let failed = -1;
+    let descriptor = -1;
+    try {
+        failed = awaitTaskResult(task);
+        if (!failed && descriptorKind(kind)) {
+            const slot = returnedResourceSlot(task, kind);
+            descriptor = returnedCell(task, slot + 2);
+        }
+        joinTaskOutput(task);
+    } catch (error) {
+        // A reported worker exception already removed its native task slot.
+        if (failed !== 1) { discardCheckedTask(task, kind); }
+        throw error;
+    }
+    if (descriptor >= 0) {
+        const closed = linuxIo(7, descriptor, 0, 0);
+        if (closed < 0) { throw closed; }
+    }
+}
+
+export function dropResources(frame, scope, unwinding) {
+    let slot = readCell(7);
+    while (slot > 0) {
+        const next = readCell(slot + 9);
+        const owner = readCell(slot + 6);
+        const sameFrame = owner === frame;
+        const innerFrame = owner !== 0 && (frame === 0 || owner < frame);
+        if ((sameFrame && readCell(slot + 7) >= scope) || (unwinding && innerFrame)) {
+            if (releaseResource(slot, readCell(slot + 5)) < 0) {
+                try {
+                    const kind = readCell(slot + 5);
+                    if (kind === socketKind()) { writeError("error closing an owned socket during cleanup\n"); }
+                    else if (kind === objectKind()) { writeError("error releasing an owned object during cleanup\n"); }
+                    else { writeError("error closing an owned file during cleanup\n"); }
+                } catch (ignored) {}
+            }
+        }
+        slot = next;
+    }
+}
+
+function openOwnedAt(path, operation, directory) {
+    const token = allocateResource(fileKind(), 0);
+    const slot = liveResource(token, fileKind());
+    const fd = valueIo(operation, path + 1, readCell(path), directory);
+    if (fd < 0) {
+        retireResource(slot, fileKind());
+        throw fd;
+    }
+    storeCell(slot + 2, fd);
+    return token;
+}
+
+function openOwned(path, operation) { return openOwnedAt(path, operation, -100); }
+
+export function openTunResource(nameLength) -> File {
+    const token = allocateResource(fileKind(), 0);
+    const slot = liveResource(token, fileKind());
+    const fd = linuxIo(38, nameLength, 0, 0);
+    if (fd < 0) { retireResource(slot, fileKind()); throw fd; }
+    storeCell(slot + 2, fd);
+    return fileHandle(token);
+}
+
+export function ownedFileDescriptor(use file: File) {
+    return requireDescriptor(liveResource(resourceHandle(use file), fileKind()));
+}
+
+// An adapter keeps the owned slot in its field after closing the descriptor.
+export function closeBorrowedFile(use file: File) -> i64 {
+    return closeDescriptor(liveResource(resourceHandle(use file), fileKind()));
+}
+
+export function closeBorrowedSocket(use socket: Socket) -> i64 {
+    return closeDescriptor(liveResource(resourceHandle(use socket), socketKind()));
+}
+
+export function createSocketResource(operation, input) {
+    let protocol = input;
+    let payload = input;
+    if (operation === 25) {
+        payload = socketDescriptor(input, 0, 1);
+        protocol = readCell(liveResource(input, socketKind()) + 4);
+    }
+    const token = allocateResource(socketKind(), 0);
+    const slot = liveResource(token, socketKind());
+    const fd = linuxIo(operation, payload, 0, 0);
+    if (fd < 0) { retireResource(slot, socketKind()); throw fd; }
+    storeCell(slot + 2, fd);
+    storeCell(slot + 4, protocol);
+    return token;
+}
+
+export function socketDescriptor(token, family, transport) {
+    const slot = liveResource(token, socketKind());
+    const descriptor = requireDescriptor(slot);
+    const protocol = readCell(slot + 4);
+    let actualFamily = 1;
+    if (protocol === 2 || protocol === 3) { actualFamily = 2; }
+    else if (protocol === 6 || protocol === 7) { actualFamily = 10; }
+    if (family !== 0 && family !== actualFamily) { throw -97; }
+    const datagram = protocol === 3 || protocol === 7;
+    if ((transport === 1 && datagram) || (transport === 2 && !datagram)) { throw -93; }
+    return descriptor;
+}
+
+export function closeSocketResource(token) { return releaseResource(liveResource(token, socketKind()), socketKind()); }
+export function socketPayloadLimit() { return 32768; }
+
+export function receiveSocketBytes(fd, token, count, datagram) {
+    const slot = liveBuffer(token);
+    const length = readCell(slot + 4);
+    if (count < 0 || count > readCell(slot + 3) - length) { boundsError(); }
+    if (!datagram && count === 0) { return 0; }
+    let block = count;
+    if (block > socketPayloadLimit()) { block = socketPayloadLimit(); }
+    const actual = linuxIo(28, fd, block, datagram);
+    if (actual < 0) { throw actual; }
+    let copied = actual;
+    if (copied > block) { copied = block; }
+    const status = valueIo(81, 0, writableBufferPayload(slot) + length * 2, copied);
+    if (status < 0) { throw status; }
+    storeCell(slot + 4, length + copied);
+    return actual;
+}
+
+function readOwned(file, buffer, count) {
+    return readBuffer(requireDescriptor(liveResource(file, fileKind())), buffer, count);
+}
+
+function closeOwned(file) {
+    return releaseResource(liveResource(file, fileKind()), fileKind());
+}
+
+export function detachScopedFile(take file: File) -> i64 {
+    const token = resourceHandle(use file);
+    detachResource(token, fileKind());
+    return token;
+}
+
+export function claimScopedFile(token: i64) -> File {
+    liveResource(token, fileKind());
+    return fileHandle(token);
+}
+
+export function closeScopedFile(token: i64) -> i64 { return closeOwned(token); }
+
+function readBuffer(fd, token, count) {
+    return readBufferOperation(fd, token, count, 59);
+}
+
+function readBufferOperation(fd, token, count, operation) {
+    const slot = liveBuffer(token);
+    const length = readCell(slot + 4);
+    if (count < 0 || count > readCell(slot + 3) - length) { boundsError(); }
+    if (count === 0) { return 0; }
+    const actual = valueIo(operation, fd, writableBufferPayload(slot) + length * 2, count);
+    if (actual < 0) { throw actual; }
+    storeCell(slot + 4, length + actual);
+    return actual;
+}
+
+function copyBytePairs(source: i64, target: i64, count: i64) {
+    if (count === 0) { return; }
+    const status = valueIo(105, source, target, count);
+    if (status === 0) { return; }
+    // Older bootstrap compilers and targets without the bulk service use the same forward copy.
+    if (status !== -22 && status !== -38) { throw status; }
+    let index = 0;
+    while (index < count) {
+        const destination = target + index * 2;
+        const value = readCell(source + index * 2 + 1);
+        storeCell(destination, 0);
+        storeCell(destination + 1, value);
+        index = index + 1;
+    }
+}
+
+// A negative first tag records an optional packed copy in the same arena.
+function finishBytesRecord(handle, size) {
+    if (size < 64 || valueIo(107, -1, 263, 0) !== 0) { return handle; }
+    let packed = 0;
+    try { packed = valueAllocate((size + 15) / 16 * 2, 0); }
+    catch (error) {
+        if (error === -12) { return handle; }
+        throw error;
+    }
+    if (valueIo(107, 0 - handle, 263, packed) === 0) { storeCell(handle + 1, 0 - packed); }
+    return handle;
+}
+
+function copyBufferBytes(payload, count) {
+    const bytes = recordNew(count);
+    copyBytePairs(payload, bytes + 1, count);
+    return finishBytesRecord(bytes, count);
+}
+
+function snapshotBuffer(token) {
+    const slot = liveBuffer(token);
+    return copyBufferBytes(bufferPayload(slot), readCell(slot + 4));
+}
+
+export function byteLength(value: Bytes) { return readCell(valueHandle(value)); }
+
+export function checkedBytesHandle(value: Bytes) -> i64 {
+    const handle = valueHandle(value);
+    const end = readCell(0);
+    if (handle < firstValueCell() || handle >= end) { throw -22; }
+    const size = readCell(handle);
+    if (size < 0 || size > (end - handle - 1) / 2) { throw -22; }
+    return handle;
+}
+
+export function byteAt(value: Bytes, index) {
+    return recordByteAt(valueHandle(value), index);
+}
+
+function findBytePortable(handle, byte, start) {
+    if (byte < 0 || byte > 255) { throw -22; }
+    const end = readCell(0);
+    if (handle < firstValueCell() || handle >= end) { throw -22; }
+    const count = readCell(handle);
+    if (count < 0 || count > (end - handle - 1) / 2) { throw -22; }
+    let index = start;
+    if (index < 0 || index > count) { throw -2101; }
+    while (index < count) {
+        if (readCell(handle + 2 + index * 2) === byte) { return index; }
+        index = index + 1;
+    }
+    return -1;
+}
+
+export function findByte(value: Bytes, byte: i64, start: i64) -> i64 {
+    const handle = valueHandle(value);
+    const result = valueIo(107, handle, byte, start);
+    if (result < -1) { return findBytePortable(handle, byte, start); }
+    return result;
+}
+
+export function readI64LeAt(value: Bytes, offset: i64) -> i64 {
+    const bytes = valueHandle(value);
+    const length = readCell(bytes);
+    if (offset < 0 || offset > length) { boundsError(); }
+    if (length - offset < 8) { throw -61; }
+
+    // Immutable Bytes has a record header followed by tag/value pairs.
+    const first = bytes + 2 + offset * 2;
+    let word = readCell(first + 14);
+    if (word >= 128) { word = word - 256; }
+    word = word * 256 + readCell(first + 12);
+    word = word * 256 + readCell(first + 10);
+    word = word * 256 + readCell(first + 8);
+    word = word * 256 + readCell(first + 6);
+    word = word * 256 + readCell(first + 4);
+    word = word * 256 + readCell(first + 2);
+    return word * 256 + readCell(first);
+}
+
+// Copy a raw caller's byte span into an immutable value. Safe units cannot
+// import this bridge because they cannot establish the provenance of an address.
+export function bytesFromCells(address: i64, count: i64) -> Bytes {
+    if (!textSpan(address, count)) { boundsError(); }
+    let index = 0;
+    while (index < count) {
+        const byte = memory[address + index];
+        if (byte < 0 || byte > 255) { throw -22; }
+        index = index + 1;
+    }
+    const bytes = recordNew(count);
+    index = 0;
+    while (index < count) {
+        recordInitialize(bytes, index, memory[address + index], false);
+        index = index + 1;
+    }
+    return bytesHandle(finishBytesRecord(bytes, count));
+}
+
+function loadFile(path, token, count) {
+    const file = openOwned(path, 60);
+    try { readOwned(file, token, count); }
+    catch (error) {
+        if (closeOwned(file) < 0) { writeError("secondary error closing a byte stream\n"); }
+        throw error;
+    }
+    const closed = closeOwned(file);
+    if (closed < 0) { throw closed; }
+}
+
+export function readBytes(path: Bytes, capacity) -> Bytes {
+    const token = bufferNew(capacity);
+    let bytes = 0;
+    try {
+        loadFile(valueHandle(path), token, capacity);
+        bytes = snapshotBuffer(token);
+    } catch (error) {
+        releaseBuffer(token);
+        throw error;
+    }
+    releaseBuffer(token);
+    return bytesHandle(bytes);
+}
+
+export function openRead(path: Bytes) -> File {
+    return fileHandle(openOwned(valueHandle(path), 60));
+}
+
+export function openReadFollowing(path: Bytes) -> File {
+    return fileHandle(openOwned(valueHandle(path), 85));
+}
+
+export function openAppend(path: Bytes) -> File {
+    return fileHandle(openOwned(valueHandle(path), 69));
+}
+
+export function openCreate(path: Bytes) -> File {
+    return fileHandle(openOwned(valueHandle(path), 84));
+}
+
+export function readInto(use file: File, use buffer: Buffer<Byte>, count) {
+    return readOwned(resourceHandle(use file), resourceHandle(use buffer), count);
+}
+
+export function fileByteLength(use file: File) -> u64 {
+    const size = linuxIo(13, ownedFileDescriptor(use file), 0, 0);
+    if (size < 0) { throw size; }
+    return u64(size);
+}
+
+export function readIntoAt(use file: File, use buffer: Buffer<Byte>, offset: u64, count: i64) -> i64 {
+    #[if target=linux]
+    const fd = ownedFileDescriptor(use file);
+    const slot = liveBuffer(resourceHandle(use buffer));
+    const length = readCell(slot + 4);
+    if (count < 0 || count > readCell(slot + 3) - length) { boundsError(); }
+    const start = i64(offset);
+    const limit = i64(offset + u64(count));
+    if (count === 0) { return 0; }
+    const payload = writableBufferPayload(slot) + length * 2;
+    // The host reads the request size from the first unused flag cell.
+    // A successful read replaces it while expanding the returned bytes.
+    storeCell(payload, limit - start);
+    const actual = valueIo(104, fd, payload, start);
+    if (actual <= 0) {
+        storeCell(payload, 0);
+        if (actual < 0) { throw actual; }
+        return 0;
+    }
+    storeCell(slot + 4, length + actual);
+    return actual;
+    #[else]
+    throw -38;
+    #[endif]
+}
+
+export function openDirectoryAt(use directory: File, name: Bytes) -> File {
+    return fileHandle(openOwnedAt(valueHandle(name), 87, ownedFileDescriptor(use directory)));
+}
+
+export function createEntryAt(use directory: File, name: Bytes) -> File {
+    return fileHandle(openOwnedAt(valueHandle(name), 89, ownedFileDescriptor(use directory)));
+}
+
+export function unlinkEntryAt(use directory: File, name: Bytes) -> i64 {
+    const address = valueHandle(name);
+    return valueIo(90, address + 1, readCell(address), ownedFileDescriptor(use directory));
+}
+
+export function renameEntryAt(use directory: File, name: Bytes, target: Bytes) -> i64 {
+    return valueIo(91, valueHandle(name), valueHandle(target), ownedFileDescriptor(use directory));
+}
+
+export function directoryEntryMode(use directory: File, name: Bytes) -> i64 {
+    const address = valueHandle(name);
+    const mode = valueIo(88, address + 1, readCell(address), ownedFileDescriptor(use directory));
+    if (mode < 0) { throw mode; }
+    return mode;
+}
+
+export function readDirectoryInto(use directory: File, use buffer: Buffer<Byte>, count: i64) -> i64 {
+    return readBufferOperation(ownedFileDescriptor(use directory), resourceHandle(use buffer), count, 86);
+}
+
+export function makeDirectoryAt(use directory: File, name: Bytes) -> i64 {
+    const path = valueHandle(name);
+    return valueIo(95, path + 1, readCell(path), ownedFileDescriptor(use directory));
+}
+
+export function removeDirectoryAt(use directory: File, name: Bytes) -> i64 {
+    const path = valueHandle(name);
+    return valueIo(96, path + 1, readCell(path), ownedFileDescriptor(use directory));
+}
+
+export function openScopedDirectoryAt(use directory: File, name: Bytes) -> File {
+    const file = fileHandle(openOwnedAt(valueHandle(name), 97, ownedFileDescriptor(use directory)));
+    return give file;
+}
+
+export function lastFileStatField(offset: i64) -> i64 { return valueIo(98, offset, 0); }
+
+function writePayload(fd, payload, count) {
+    if (count === 0) { return 0; }
+    let block = count;
+    if (block > 4096) { block = 4096; }
+    const written = valueIo(68, fd, payload, block);
+    if (written < 0) { throw written; }
+    return written;
+}
+
+export function writeBytes(use file: File, value: Bytes, start, count) {
+    const fd = ownedFileDescriptor(use file);
+    const bytes = valueHandle(value);
+    const length = readCell(bytes);
+    if (start < 0 || start > length || count < 0 || count > length - start) { boundsError(); }
+    return writePayload(fd, bytes + 1 + start * 2, count);
+}
+
+export function writeBuffer(use file: File, use buffer: Buffer<Byte>, start, count) {
+    return writeFileToken(resourceHandle(use file), use buffer, start, count);
+}
+
+// The token is private to a Writer valid during an atomic publication callback.
+export function fileWriteToken(use file: File) -> i64 { return resourceHandle(use file); }
+
+export function writeFileToken(token: i64, use buffer: Buffer<Byte>, start: i64, count: i64) -> i64 {
+    const fd = requireDescriptor(liveResource(token, fileKind()));
+    return writePayload(fd, bufferSlice(resourceHandle(use buffer), start, count), count);
+}
+
+export function readStdin(use buffer: Buffer<Byte>, count: i64) -> i64 {
+    return readBuffer(0, resourceHandle(use buffer), count);
+}
+
+export function readCommandPipe(fd: i64, use buffer: Buffer<Byte>, count: i64) -> i64 {
+    return readBuffer(fd, resourceHandle(use buffer), count);
+}
+
+export function writeStdout(use buffer: Buffer<Byte>, start: i64, count: i64) -> i64 {
+    return writePayload(1, bufferSlice(resourceHandle(use buffer), start, count), count);
+}
+
+export function sync(use file: File) {
+    const result = fileSync(ownedFileDescriptor(use file));
+    if (result < 0) { throw result; }
+    return result;
+}
+
+export function callBytes(adapter: Bytes, input: Bytes, start, count, use output: Buffer<Byte>, capacity) {
+    const source = valueHandle(input);
+    const length = readCell(source);
+    if (start < 0 || start > length || count < 0 || count > length - start) { boundsError(); }
+    return callBytePayload(adapter, source + 1 + start * 2, count, use output, capacity);
+}
+
+export function callBufferBytes(adapter: Bytes, use input: Buffer<Byte>, start: i64, count: i64, use output: Buffer<Byte>, capacity: i64) -> i64 {
+    const payload = bufferSlice(resourceHandle(use input), start, count);
+    return callBytePayload(adapter, payload, count, use output, capacity);
+}
+
+function callBytePayload(adapter: Bytes, input: i64, count: i64, use output: Buffer<Byte>, capacity: i64) -> i64 {
+    const slot = liveBuffer(resourceHandle(use output));
+    const used = readCell(slot + 4);
+    if (capacity < 0 || capacity > readCell(slot + 3) - used) { boundsError(); }
+    let frame = readCell(16);
+    if (frame <= 0) {
+        frame = recordNew(4);
+        storeCell(16, frame);
+    }
+    recordInitialize(frame, 0, input, false);
+    recordInitialize(frame, 1, count, false);
+    recordInitialize(frame, 2, writableBufferPayload(slot) + used * 2, false);
+    recordInitialize(frame, 3, capacity, false);
+    const produced = valueIo(83, valueHandle(adapter), frame);
+    if (produced < 0) { throw produced; }
+    storeCell(slot + 4, used + produced);
+    return produced;
+}
+
+export function bufferLength(use buffer: Buffer<Byte>) {
+    const token = resourceHandle(use buffer);
+    const length = valueIo(107, 0 - token, 265, 0);
+    if (length >= 0) { return length; }
+    return readCell(liveBuffer(token) + 4);
+}
+
+export function bufferRemaining(use buffer: Buffer<Byte>) -> i64 {
+    const slot = liveBuffer(resourceHandle(use buffer));
+    return readCell(slot + 3) - readCell(slot + 4);
+}
+
+function checkedBufferSliceSlot(token, start, count) {
+    const slot = liveBuffer(token);
+    const length = readCell(slot + 4);
+    if (start < 0 || start > length || count < 0 || count > length - start) { boundsError(); }
+    return slot;
+}
+
+export function bufferSlice(token, start, count) {
+    return bufferPayload(checkedBufferSliceSlot(token, start, count)) + start * 2;
+}
+
+function writableBufferSlice(token, start, count) {
+    return writableBufferPayload(checkedBufferSliceSlot(token, start, count)) + start * 2;
+}
+
+// Private SDK access for immutable owners. The typed owner must live for the
+// lifetime of the token. These operations only read the backing allocation.
+export function bufferReadToken(use buffer: Buffer<Byte>) -> i64 {
+    return resourceHandle(use buffer);
+}
+
+export function utf8SpanError(payload: i64, size: i64) -> i64 {
+    return valueIo(107, 0 - payload, 261, size);
+}
+
+export function bufferUtf8Scalar(token: i64, index: i64) -> i64 {
+    return valueIo(107, 0 - token, 262, index);
+}
+
+export function findBufferSubstring(token: i64, pattern: i64, start: i64) -> i64 {
+    return valueIo(107, 0 - token, pattern, start);
+}
+
+export function bufferByteValueCell(token: i64, index: i64) -> i64 {
+    const cell = valueIo(107, 0 - token, 257, index);
+    if (cell >= 0) { return cell; }
+    const slot = liveBuffer(token);
+    if (index < 0 || index >= readCell(slot + 4)) { boundsError(); }
+    return bufferPayload(slot) + index * 2 + 1;
+}
+
+export function bufferReadByte(token: i64, index: i64) -> i64 {
+    const byte = valueIo(107, 0 - token, 264, index);
+    if (byte >= 0) { return byte; }
+    return readCell(bufferByteValueCell(token, index));
+}
+
+export function bufferReadBytes(token: i64, start: i64, count: i64) -> Bytes {
+    return bytesHandle(copyBufferBytes(bufferSlice(token, start, count), count));
+}
+
+export function bufferByteAt(use buffer: Buffer<Byte>, index: i64) {
+    return bufferReadByte(resourceHandle(use buffer), index);
+}
+
+export function bufferI64(use buffer: Buffer<Byte>, offset: i64) {
+    return bufferReadI64(resourceHandle(use buffer), offset);
+}
+
+export function bufferReadI64(token: i64, offset: i64) -> i64 {
+    const payload = bufferSlice(token, offset, 8);
+    let value = readCell(payload + 15);
+    if (value >= 128) { value = value - 256; }
+    let index = 7;
+    while (index > 0) {
+        index = index - 1;
+        value = value * 256 + readCell(payload + 1 + index * 2);
+    }
+    return value;
+}
+
+export function setBufferI64(use buffer: Buffer<Byte>, offset: i64, value: i64) {
+    const payload = writableBufferSlice(resourceHandle(use buffer), offset, 8);
+    storeI64(payload, value);
+}
+
+function storeI64(payload, value) {
+    let index = 0;
+    while (index < 8) {
+        let byte = value % 256;
+        if (byte < 0) { byte = byte + 256; }
+        storeCell(payload + 1 + index * 2, byte);
+        value = (value - byte) / 256;
+        index = index + 1;
+    }
+}
+
+export function appendBufferI64(use buffer: Buffer<Byte>, value: i64) {
+    const slot = liveBuffer(resourceHandle(use buffer));
+    const length = readCell(slot + 4);
+    if (readCell(slot + 3) - length < 8) { boundsError(); }
+    storeI64(writableBufferPayload(slot) + length * 2, value);
+    storeCell(slot + 4, length + 8);
+}
+
+export function bufferBytes(use buffer: Buffer<Byte>, start: i64, count: i64) -> Bytes {
+    return bufferReadBytes(resourceHandle(use buffer), start, count);
+}
+
+export function appendByte(use buffer: Buffer<Byte>, byte: i64) {
+    if (byte < 0 || byte > 255) { throw -22; }
+    const token = resourceHandle(use buffer);
+    if (valueIo(107, 0 - token, 258, byte) === 0) { return; }
+    const slot = liveBuffer(token);
+    const length = readCell(slot + 4);
+    if (length === readCell(slot + 3)) { boundsError(); }
+    const pair = writableBufferPayload(slot) + length * 2;
+    storeCell(pair, 0);
+    storeCell(pair + 1, byte);
+    storeCell(slot + 4, length + 1);
+}
+
+export function growBuffer(take buffer: Buffer<Byte>, capacity: i64) -> Buffer<Byte> {
+    const oldToken = resourceHandle(use buffer);
+    const old = liveBuffer(oldToken);
+    if (capacity < 0) { boundsError(); }
+    if (capacity <= readCell(old + 3)) { return give buffer; }
+    const enlarged = Buffer.bytes(capacity);
+    const newToken = resourceHandle(use enlarged);
+    const slot = liveBuffer(newToken);
+    const length = readCell(old + 4);
+    const backing = readCell(old);
+    if (backing === -1) {
+        if (valueIo(107, 0 - oldToken, 271, newToken) === 0) { return give enlarged; }
+        copyBytePairs(expandBufferPayload(old), bufferData(slot), length);
+    } else if (backing < 0) { storeCell(slot, backing); }
+    else { copyBytePairs(bufferData(old), bufferData(slot), length); }
+    storeCell(slot + 4, length);
+    return give enlarged;
+}
+
+export function setBufferByte(use buffer: Buffer<Byte>, index: i64, byte: i64) {
+    if (byte < 0 || byte > 255) { throw -22; }
+    const token = resourceHandle(use buffer);
+    if (index >= 0 && index < 4294967296i64 && valueIo(107, 0 - token, 270, index * 256 + byte) === 0) { return; }
+    storeCell(writableBufferSlice(token, index, 1) + 1, byte);
+}
+
+export function clearBuffer(use buffer: Buffer<Byte>) {
+    const slot = liveBuffer(resourceHandle(use buffer));
+    storeCell(slot, 0);
+    storeCell(slot + 4, 0);
+}
+
+export function truncateBuffer(use buffer: Buffer<Byte>, length: i64) {
+    const slot = liveBuffer(resourceHandle(use buffer));
+    if (length < 0 || length > readCell(slot + 4)) { boundsError(); }
+    storeCell(slot + 4, length);
+}
+
+export function appendBytesRange(use buffer: Buffer<Byte>, value: Bytes, start: i64, count: i64) {
+    const bytes = valueHandle(value);
+    const size = readCell(bytes);
+    if (start < 0 || start > size || count < 0 || count > size - start) { boundsError(); }
+    const slot = liveBuffer(resourceHandle(use buffer));
+    const length = readCell(slot + 4);
+    if (count > readCell(slot + 3) - length) { boundsError(); }
+    if (count === 0) { return; }
+    const payload = bytes + 1 + start * 2;
+    // Older hosts have native readers that only recognize local payloads.
+    if (length === 0 && count >= 64 && valueIo(107, -1, 267, 0) === 0) {
+        checkedBytesHandle(value);
+        storeCell(slot, 0 - payload);
+    }
+    else { copyBytePairs(payload, writableBufferPayload(slot) + length * 2, count); }
+    storeCell(slot + 4, length + count);
+}
+
+export function appendBytes(use buffer: Buffer<Byte>, value: Bytes) {
+    const count = byteLength(value);
+    if (count >= 64 && valueIo(107, 0 - resourceHandle(use buffer), 268, valueHandle(value)) === 0) { return; }
+    appendBytesRange(use buffer, value, 0, count);
+}
+
+export function appendBufferHistory(use buffer: Buffer<Byte>, distance: i64, count: i64) {
+    const slot = liveBuffer(resourceHandle(use buffer));
+    const length = readCell(slot + 4);
+    if (distance < 1 || distance > length || count < 0 || count > readCell(slot + 3) - length) { boundsError(); }
+    if (count === 0) { return; }
+    const start = writableBufferPayload(slot) + length * 2;
+    copyBytePairs(start - distance * 2, start, count);
+    storeCell(slot + 4, length + count);
+}
+
+export function freeze(take buffer: Buffer<Byte>) -> Bytes {
+    return bytesHandle(snapshotBuffer(resourceHandle(use buffer)));
+}
+
+export function close(take file: File) { return closeOwned(resourceHandle(use file)); }

@@ -1,11 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-compiler=${1:-target/native/ailangc}
+compiler=${1:-target/native/ailac}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-"$compiler" --manifest-path compiler/ailang.toml compiler/tests/core-flow.ail -o "$work/flow"
+"$compiler" --manifest-path compiler/aila.toml compiler/tests/core-flow.aila -o "$work/flow"
 "$work/flow" > "$work/actual"
 printf 'Core flow ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
@@ -18,82 +18,82 @@ for invalid in target handler return endtry; do
     grep -Fxq 'invalid lowered Core control flow' "$work/error"
 done
 
-"$compiler" --manifest-path compiler/ailang.toml compiler/tests/core-flow-simplify.ail -o "$work/simplify"
+"$compiler" --manifest-path compiler/aila.toml compiler/tests/core-flow-simplify.aila -o "$work/simplify"
 "$work/simplify" > "$work/actual"
 printf 'Core simplification ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --manifest-path compiler/ailang.toml compiler/tests/core-liveness.ail -o "$work/liveness"
+"$compiler" --manifest-path compiler/aila.toml compiler/tests/core-liveness.aila -o "$work/liveness"
 "$work/liveness" > "$work/actual"
 printf 'Core liveness ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --manifest-path compiler/ailang.toml compiler/tests/core-unsigned-ranges.ail -o "$work/unsigned-ranges"
+"$compiler" --manifest-path compiler/aila.toml compiler/tests/core-unsigned-ranges.aila -o "$work/unsigned-ranges"
 "$work/unsigned-ranges" > "$work/actual"
 printf 'Core unsigned ranges ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --manifest-path compiler/ailang.toml compiler/tests/core-remainder-loops.ail -o "$work/core-remainder-loops"
+"$compiler" --manifest-path compiler/aila.toml compiler/tests/core-remainder-loops.aila -o "$work/core-remainder-loops"
 "$work/core-remainder-loops" > "$work/actual"
 printf 'Core remainder loops ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --release tests/native/release-flow.ail -o "$work/release-flow"
+"$compiler" --release tests/native/release-flow.aila -o "$work/release-flow"
 "$work/release-flow" > "$work/actual"
 printf 'ABC\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --release tests/native/release-update-loops.ail -o "$work/update-loops"
+"$compiler" --release tests/native/release-update-loops.aila -o "$work/update-loops"
 "$work/update-loops" > "$work/actual"
 printf 'vector updates ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --release tests/native/unsigned.ail -o "$work/unsigned"
+"$compiler" --release tests/native/unsigned.aila -o "$work/unsigned"
 "$work/unsigned" > "$work/actual"
 printf 'unsigned ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --release tests/native/release-scalar-result.ail -o "$work/scalar-result"
+"$compiler" --release tests/native/release-scalar-result.aila -o "$work/scalar-result"
 "$work/scalar-result" > "$work/actual"
 printf 'scalar results ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --release tests/native/release-scalar-records.ail -o "$work/scalar-records"
+"$compiler" --release tests/native/release-scalar-records.aila -o "$work/scalar-records"
 "$work/scalar-records" > "$work/actual"
 printf 'scalar records ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --release tests/native/release-remainder-loops.ail -o "$work/remainder-loops"
+"$compiler" --release tests/native/release-remainder-loops.aila -o "$work/remainder-loops"
 "$work/remainder-loops" > "$work/actual"
 printf 'remainder loops ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --release tests/native/release-borrowed-slices.ail -o "$work/borrowed-slices"
+"$compiler" --release tests/native/release-borrowed-slices.aila -o "$work/borrowed-slices"
 "$work/borrowed-slices" > "$work/actual"
 printf 'borrowed slices ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --release tests/native/release-append-loops.ail -o "$work/append-loops"
+"$compiler" --release tests/native/release-append-loops.aila -o "$work/append-loops"
 "$work/append-loops" > "$work/actual"
 printf 'append loops ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --release tests/native/release-take-inline.ail -o "$work/take-inline"
+"$compiler" --release tests/native/release-take-inline.aila -o "$work/take-inline"
 "$work/take-inline" > "$work/actual"
 printf 'take inlining ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --release tests/native/release-arena-loops.ail -o "$work/arena-loops"
+"$compiler" --release tests/native/release-arena-loops.aila -o "$work/arena-loops"
 "$work/arena-loops" > "$work/actual"
 printf 'arena loops ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-"$compiler" --release tests/native/release-arena-stack.ail -o "$work/arena-stack"
+"$compiler" --release tests/native/release-arena-stack.aila -o "$work/arena-stack"
 "$work/arena-stack" > "$work/actual"
 printf 'SSSSSESESEEEEEEE\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
-cat > "$work/arena-output.ail" <<'AIL'
+cat > "$work/arena-output.aila" <<'AIL'
 import { byteAt } from "std/bytes";
 const bytes = Bytes("AB");
 let index = 0;
@@ -102,7 +102,7 @@ while (index < 8194) {
     index = index + 1;
 }
 AIL
-"$compiler" --release "$work/arena-output.ail" -o "$work/arena-output"
+"$compiler" --release "$work/arena-output.aila" -o "$work/arena-output"
 "$work/arena-output" > "$work/actual"
 LC_ALL=C awk 'BEGIN { for (i = 0; i < 4097; i++) printf "AB" }' > "$work/expected"
 cmp "$work/expected" "$work/actual"
