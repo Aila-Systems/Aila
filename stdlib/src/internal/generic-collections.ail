@@ -1,8 +1,9 @@
 import { appendExistingCollectionWord, collectionValueBase, collectionRoot, collectionSliceRoot,
-    collectionWordCell, liveBuffer, objectRead, objectWrite, wordStorageCapacity, wordStorageCell, wordStorageCopyForward,
+    collectionWordCell, liveBuffer, objectRead, objectWrite, ownedWordStorageBase, storeIndexedMapEntry,
+    wordStorageBaseCapacity, wordStorageCapacity, wordStorageCell, wordStorageCopyForward,
     wordStorageDrop, wordStorageGrowInPlace, wordStorageNew, wordStoragePrefix, wordStorageRead, wordStorageShared,
     wordStorageSlotCapacity, wordStorageSlotPrefix, wordStorageWrite } from "./buffers.ail";
-import { readCell, recordEqual, recordGet, recordInitialize, recordNew, storeCell } from "./records.ail";
+import { readCell, recordBytesEqual, recordGet, recordInitialize, recordNew, storeCell } from "./records.ail";
 
 // The object owns a data buffer and, for hashed containers, an index buffer.
 // Slices share the data buffer. List writes detach a shared backing first.
@@ -158,12 +159,16 @@ export function genericPopFront(object, nested) {
 export function genericSlice(object, start, end) { return collectionSliceRoot(object, start, end); }
 
 export function genericClear(object) {
-    replaceData(object, 0);
-    const index = objectRead(object, 3);
-    objectWrite(object, 3, 0);
+    const fields = collectionValueBase(object);
+    if (readCell(fields + 15) === 4) { storeCell(fields + 12, 0); }
+    const storage = readCell(fields + 6);
+    storeCell(fields + 6, 0);
+    if (storage) { wordStorageDrop(storage); }
+    const index = readCell(fields + 9);
+    storeCell(fields + 9, 0);
     if (index) { wordStorageDrop(index); }
-    objectWrite(object, 0, 0);
-    objectWrite(object, 4, 0);
+    storeCell(fields, 0);
+    storeCell(fields + 12, 0);
 }
 
 function keyOrder(left, right, representation) {
@@ -188,8 +193,7 @@ function keyOrder(left, right, representation) {
 }
 
 function keyMatches(left, right, representation) {
-    if (representation === 2) { return recordEqual(left, right); }
-    return left === right;
+    return left === right || (representation === 2 && recordBytesEqual(left, right));
 }
 
 function keyHash(key, representation) {
@@ -233,10 +237,10 @@ function mapWords(length) {
     return length * 3;
 }
 
-function fillBuckets(object, buckets) {
-    const storage = data(object);
+function fillBuckets(fields, buckets) {
+    const storage = readCell(fields + 6);
     const size = wordStorageCapacity(buckets);
-    const length = count(object);
+    const length = readCell(fields);
     const entries = wordStoragePrefix(storage, mapWords(length));
     const bucketBase = wordStoragePrefix(buckets, size);
     if (length && size <= 0) { throw -2101; }
@@ -267,27 +271,51 @@ function fillBuckets(object, buckets) {
     }
 }
 
-function ensureMapSpace(object, required) {
-    const maximum = limit(object);
+// HashMap uses its spare head field for the base indices of owned storage.
+// Half the published bucket capacity must fit in the entry allocation.
+function rememberMapWriteRanges(fields, storage, capacity, index, size) {
+    if (size > capacity * 2) { return; }
+    const entries = ownedWordStorageBase(storage);
+    const buckets = ownedWordStorageBase(index);
+    if (entries > 0xffffffff || buckets > 0xffffffff) { return; }
+    storeCell(fields + 12, buckets * 4294967296i64 + entries);
+}
+
+function ensureMapSpace(fields, required) {
+    const maximum = readCell(fields + 3);
     if (required > maximum) { throw -28; }
-    const previous = data(object);
-    let capacity = physicalCapacity(object) / 3;
+    const collection = readCell(fields + 15);
+    const cache = collection === 4 && readCell(fields + 18) !== 2;
+    // Either backing can change before a later allocation fails.
+    if (cache) { storeCell(fields + 12, 0); }
+    let storage = readCell(fields + 6);
+    let capacity = 0;
+    if (storage) { capacity = wordStorageCapacity(storage) / 3; }
     if (required > capacity) {
         capacity = expandedCapacity(capacity, required, maximum);
         const replacement = wordStorageNew(capacity * 3);
-        const length = count(object) * 3;
+        const length = readCell(fields) * 3;
         if (length) {
-            wordStorageCopyForward(previous, 0, replacement, 0, length);
+            wordStorageCopyForward(storage, 0, replacement, 0, length);
         }
-        replaceData(object, replacement);
+        storeCell(fields + 6, replacement);
+        if (storage) { wordStorageDrop(storage); }
+        storage = replacement;
     }
-    if (kind(object) === 7) { return; }
-    const buckets = objectRead(object, 3);
-    if (buckets && wordStorageCapacity(buckets) >= required * 2) { return; }
+    if (collection === 7) { return; }
+    const buckets = readCell(fields + 9);
+    if (buckets) {
+        const size = wordStorageCapacity(buckets);
+        if (size >= required * 2) {
+            if (cache) { rememberMapWriteRanges(fields, storage, capacity, buckets, size); }
+            return;
+        }
+    }
     const replacement = wordStorageNew(capacity * 2);
-    fillBuckets(object, replacement);
-    objectWrite(object, 3, replacement);
+    fillBuckets(fields, replacement);
+    storeCell(fields + 9, replacement);
     if (buckets) { wordStorageDrop(buckets); }
+    if (cache) { rememberMapWriteRanges(fields, storage, capacity, replacement, capacity * 2); }
 }
 
 export function genericLowerBound(object, key) {
@@ -313,9 +341,9 @@ function mapLocation(object, key, mode: MapLocation) {
     const length = readCell(fields);
     if (length === 0) { return 0; }
     const keyRepresentation = readCell(fields + 18);
-    const storage = readCell(fields + 6);
     const collectionKind = readCell(fields + 15);
     if (collectionKind === 7) {
+        const storage = readCell(fields + 6);
         const position = genericLowerBound(object, key);
         if (position < length && keyMatches(wordStorageRead(storage, position * 3), key, keyRepresentation)) {
             if (mode === MapLocation.Entry) { return position + 1; }
@@ -323,11 +351,21 @@ function mapLocation(object, key, mode: MapLocation) {
         }
         return 0;
     }
-    const bucketSlot = liveBuffer(readCell(fields + 9));
-    const size = wordStorageSlotCapacity(bucketSlot);
-    const entries = wordStoragePrefix(storage, mapWords(length));
-    const cell = bucketCell(entries, wordStorageSlotPrefix(bucketSlot, size),
-        size, length, key, keyHash(key, keyRepresentation), keyRepresentation);
+    const ranges = u64FromBits(readCell(fields + 12));
+    let size = 0;
+    let entries = 0;
+    let buckets = 0;
+    if (ranges !== 0u64) {
+        entries = i64(u64And(ranges, 0xffffffffu64));
+        buckets = i64(u64ShiftRight(ranges, 32));
+        size = wordStorageBaseCapacity(buckets);
+    } else {
+        const bucketSlot = liveBuffer(readCell(fields + 9));
+        size = wordStorageSlotCapacity(bucketSlot);
+        entries = wordStoragePrefix(readCell(fields + 6), mapWords(length));
+        buckets = wordStorageSlotPrefix(bucketSlot, size);
+    }
+    const cell = bucketCell(entries, buckets, size, length, key, keyHash(key, keyRepresentation), keyRepresentation);
     const entry = readCell(cell);
     if (entry) {
         if (mode === MapLocation.Entry) { return entry; }
@@ -346,8 +384,7 @@ function writeMapEntry(entry, key, value, hash) {
 
 // A positive result is the value cell of an existing entry. Zero leaves
 // the operation to the ordinary path. Minus one means the entry was added.
-function tryScalarMapPut(object, key, value) {
-    const fields = collectionValueBase(object);
+function tryScalarMapPut(fields, key, value) {
     const length = readCell(fields);
     if (length <= 0 || readCell(fields + 15) !== 4) { return 0; }
     const bucketSlot = liveBuffer(readCell(fields + 9));
@@ -360,22 +397,24 @@ function tryScalarMapPut(object, key, value) {
     const cell = bucketCell(entries, buckets, size, length, key, hash, representation);
     const entry = readCell(cell);
     if (entry) { return entries + (entry - 1) * 6 + 2; }
-    storeCell(cell, length + 1);
-    writeMapEntry(entries + length * 6, key, value, hash);
-    storeCell(fields, length + 1);
+    storeIndexedMapEntry(fields, cell, entries + length * 6, length + 1, key, value, hash);
     return -1;
 }
 
 function mapInsertNew(object, key, value, location) {
-    const size = count(object);
-    if (!location) { ensureMapSpace(object, size + 1); }
-    const storage = data(object);
-    const representation = objectRead(object, 6);
+    const fields = collectionValueBase(object);
+    const size = readCell(fields);
+    if (!location) { ensureMapSpace(fields, size + 1); }
+    const storage = readCell(fields + 6);
+    const representation = readCell(fields + 18);
     const hash = keyHash(key, representation);
     const entries = wordStoragePrefix(storage, mapWords(size + 1));
     let position = size;
-    if (location < 0) { storeCell(0 - location, position + 1); }
-    else if (kind(object) === 7) {
+    if (location < 0) {
+        storeIndexedMapEntry(fields, 0 - location, entries + position * 6, size + 1, key, value, hash);
+        return;
+    }
+    if (readCell(fields + 15) === 7) {
         position = genericLowerBound(object, key);
         let cell = size * 3;
         while (cell > position * 3) {
@@ -383,18 +422,20 @@ function mapInsertNew(object, key, value, location) {
             wordStorageWrite(storage, cell + 3, wordStorageRead(storage, cell));
         }
     } else {
-        const buckets = objectRead(object, 3);
+        const buckets = readCell(fields + 9);
         const length = wordStorageCapacity(buckets);
         const cell = bucketCell(entries, wordStoragePrefix(buckets, length), length, size, key, hash, representation);
-        storeCell(cell, position + 1);
+        storeIndexedMapEntry(fields, cell, entries + position * 6, size + 1, key, value, hash);
+        return;
     }
     writeMapEntry(entries + position * 6, key, value, hash);
-    objectWrite(object, 0, size + 1);
+    storeCell(fields, size + 1);
 }
 
 function mapRemoveAt(object, position) {
-    const storage = data(object);
-    const remaining = (count(object) - 1) * 3;
+    const fields = collectionValueBase(object);
+    const storage = readCell(fields + 6);
+    const remaining = (readCell(fields) - 1) * 3;
     const cell = position * 3;
     if (cell < remaining) {
         wordStorageCopyForward(storage, cell + 3, storage, cell, remaining - cell);
@@ -402,9 +443,9 @@ function mapRemoveAt(object, position) {
     wordStorageWrite(storage, remaining, 0);
     wordStorageWrite(storage, remaining + 1, 0);
     wordStorageWrite(storage, remaining + 2, 0);
-    objectWrite(object, 0, remaining / 3);
-    const buckets = objectRead(object, 3);
-    if (buckets) { fillBuckets(object, buckets); }
+    storeCell(fields, remaining / 3);
+    const buckets = readCell(fields + 9);
+    if (buckets) { fillBuckets(fields, buckets); }
 }
 
 export function genericPut(object, key, value, nested) {
@@ -421,7 +462,37 @@ export function genericPut(object, key, value, nested) {
 
 // The compiler selects this private entry only with its scalar return ABI.
 function genericScalarPut(object, key, value) -> Option<i64> {
-    let location = tryScalarMapPut(object, key, value);
+    const fields = collectionValueBase(object);
+    const ranges = u64FromBits(readCell(fields + 12));
+    if (ranges !== 0u64) {
+        const length = readCell(fields);
+        const entries = i64(u64And(ranges, 0xffffffffu64));
+        const buckets = i64(u64ShiftRight(ranges, 32));
+        const size = wordStorageBaseCapacity(buckets);
+        if (length >= 0 && length < size / 2) {
+            const hash = keyHash(key, 0);
+            let bucket = bucketIndex(hash, size);
+            let cell = buckets + bucket * 2;
+            let entry = readCell(cell);
+            while (entry) {
+                if (entry < 0 || entry > length) { throw -2101; }
+                const offset = entries + (entry - 1) * 6;
+                if (readCell(offset) === key) {
+                    const previous = readCell(offset + 2);
+                    storeCell(offset + 2, value);
+                    return Option<i64>.Some(previous);
+                }
+                bucket = bucket + 1;
+                if (bucket === size) { bucket = 0; }
+                cell = buckets + bucket * 2;
+                entry = readCell(cell);
+            }
+            storeIndexedMapEntry(fields, cell, entries + length * 6, length + 1, key, value, hash);
+            return Option<i64>.None;
+        }
+    }
+    let location = 0;
+    if (ranges === 0u64) { location = tryScalarMapPut(fields, key, value); }
     if (location < 0) { return Option<i64>.None; }
     if (!location) { location = mapLocation(object, key, MapLocation.Insertion); }
     if (location <= 0) {
