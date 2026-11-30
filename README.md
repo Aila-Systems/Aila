@@ -4,7 +4,7 @@
 
 Aila is a compiled, general-purpose language for people and AI agents who write and revise code together. The language lets you specify which data a function can read or modify and which data it takes ownership of. Transitions declare which records they read and which fields they may update, and properties check the new state before it is committed. `aila compare` runs two versions on the same recorded events, shows the first difference in behavior, and reports property violations separately.
 
-The compiler itself is written in Aila. Existing applications include a streaming CSV-to-JSON converter, an HTTP service backed by SQLite, and a desktop app with an HTML interface. You can build and run programs locally with the Aila toolchain.
+Aila compiles itself to a native executable. Its backend is a compact, LLVM-like pipeline with its own Core intermediate representation, optimization passes, and machine-code generators. In Linux x86-64 microbenchmarks, Aila ran within 3% of Free Pascal 3.2.3 on integer reduction, division with remainder, and indirect array reads. It was 4.7× as fast at summing 4,096 consecutive `i64` values. [Self-hosting](tech_doc/BOOTSTRAP.md) · [Free Pascal benchmarks](benchmarks/runtime/PASCAL.md)
 
 ## Read it, modify it, take ownership
 
