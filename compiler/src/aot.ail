@@ -14,7 +14,8 @@ import { mapEntryStore, rangedMapLookupEntry } from "./map-loops.ail";
 import { consumingEntry, scopeBufferSlot } from "./ownership.ail";
 import { isBufferAllocator, isBufferByteAppender, isBufferByteReader, isBufferLengthReader, isBytesEqualityHelper } from "./core-byte-reader.ail";
 import { afterLoopScratch, boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum,
-    loopHasArenaCalls, loopHasInlineCalls, loopInlineSaved, loopRegisterSlot, loopWritesRegister, planLoopRegisters,
+    loopArgumentSources, loopArgumentStart, loopHasArenaCalls, loopHasInlineCalls, loopInlineSaved, loopRegisterSlot,
+    loopWritesRegister, planLoopRegisters,
     rawLoopBase, rawLoopBaseSlot, rawLoopIndirect, rawLoopSum, rawLoopTargetBase, rawLoopTargetBaseSlot,
     rawLoopUpdateDelta, sequenceLoopReader, utf8LoopTotal } from "./core-loop.ail";
 import { debugEnabled, rememberDebugCall, resetDebugCalls, writeDebugMap } from "./debug-map.ail";
@@ -394,6 +395,25 @@ function storeValueCell(target, cell, value, cachedArena) {
     emitBytes(0xc031, 2); // xor eax, eax
     bind(done);
     storeRegister(target);
+}
+
+function storeCheckedValueCell(cell, value, accumulator) {
+    let index = 0;
+    let source = 2;
+    if (cell < 0) { index = 0 - cell; }
+    else if (cell !== accumulator) {
+        // Keep the most recent value in RAX when it is the source.
+        if (value === accumulator) { index = 2; }
+        loadRegister(index, cell);
+    }
+    if (value < 0) { source = 0 - value; }
+    else if (value === accumulator) { source = 0; }
+    else { loadRegister(2, value); }
+    loadContext(1, valueArenaOffset());
+    emitByte(0x48 + source / 8 * 4 + index / 8 * 2);
+    emitByte(0x89);
+    emitByte(0x04 + source % 8 * 8);
+    emitByte(0xc1 + index % 8 * 8); // mov [rcx + index*8], source
 }
 
 function division(op) {
@@ -1034,14 +1054,23 @@ function conditionalJump(slot, target, accumulator, comparison) {
     branch(0x84, target);
 }
 
-function copyInlineInputs(entry) {
+function inlineArgumentSource(slot, first, call) {
+    while (call > first) {
+        call = call - 1;
+        const row = coreRecord(call);
+        if (coreCell(row) === 3 && coreCell(row + 1) === slot) { return coreCell(row + 2); }
+    }
+    return slot;
+}
+
+function copyInlineInputs(entry, first, call) {
     let inputs = u64ShiftRight(coreBlockLiveIn(entry), 1);
     let slot = 1;
     while (inputs !== 0u64) {
         if (u64And(inputs, 1u64) !== 0u64) {
             const mapped = inlineSlot(slot);
-            let source = slot;
-            if (memory[196]) { source = loopOperand(slot); }
+            let source = inlineArgumentSource(slot, first, call);
+            if (memory[196]) { source = loopOperand(source); }
             if (mapped < 0) { loadRegister(0 - mapped, source); }
             else if (mapped !== source) { loadRegister(0, source); storeRegister(mapped); }
         }
@@ -1438,15 +1467,17 @@ function emitIndirectFault(invalid, width, total, index, updates) {
     jump(addressErrorLabel());
 }
 
-function inlineSmallCall(target, live: u64, windows) {
+function inlineSmallCall(target, live: u64, windows, firstArgument, index) {
     if (live === 0u64 || debugEnabled()) { return false; }
     let entry = target;
     let depth = 65536;
     const forwarded = forwardedArenaCall(entry);
     if (forwarded >= 0) { entry = forwarded; depth = depth - 1; }
     let end = 0;
-    if (memory[196]) { end = planLoopInlineCall(entry, loopInlineSaved(live), memory[209] === 2); }
-    else if (target === entry && (entry === memory[225] || entry === memory[226])) {
+    if (memory[196]) {
+        const saved = u64Or(live, loopArgumentSources(firstArgument, index));
+        end = planLoopInlineCall(entry, loopInlineSaved(saved), memory[209] === 2);
+    } else if (target === entry && (entry === memory[225] || entry === memory[226])) {
         end = planArenaLeafCall(entry, live, entry === memory[226]);
     } else { end = planInlineCall(entry, live); }
     if (!end) { return false; }
@@ -1456,7 +1487,7 @@ function inlineSmallCall(target, live: u64, windows) {
     memory[1] = memory[1] + end - entry;
     const done = label();
     checkCallStackDepth(depth);
-    copyInlineInputs(entry);
+    copyInlineInputs(entry, firstArgument, index);
     // The inline body shares one checked arena mapping.
     if (usesArena && !memory[196]) { loadArenaRegisters(); }
     let block = entry;
@@ -1599,7 +1630,7 @@ function inlineGuardedDispatch(entry, live: u64, windows) {
             emitBytes(0x3d48, 2); // cmp rax, class tag
             emitBytes(guardedDispatchTag(entry, arm), 4);
             branch(0x85, next);
-            if (!inlineSmallCall(guardedDispatchBody(entry, arm), live, windows)) { fail(); }
+            if (!inlineSmallCall(guardedDispatchBody(entry, arm), live, windows, 0, 0)) { fail(); }
             jump(done);
             bind(next);
         }
@@ -1632,16 +1663,6 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
     } else if (op === 11) { jump(loopTarget(a)); }
     else if (op === 12) { conditionalJump(a, loopTarget(b), accumulator, comparison); }
     else if (op === 13 || op === 19) {
-        if (memory[196]) {
-            if (index === memory[211]) {
-                emitBytes(0x028b49, 3); // mov rax, [r10]
-                storeRegister(-9);
-                emitBytes(0x10c28349, 4); // add r10, 16 (next tag/value pair)
-                return;
-            }
-            if (!inlineSmallCall(a, coreCallLiveSlots(index), windows)) { fail(); }
-            return;
-        }
         if (memory[42] && op === 19 && scalarResultCall(index)) {
             const live = coreCallLiveSlots(index);
             if (!b && !c && inlineOwnedCall(a, live, windows)) { return; }
@@ -1657,17 +1678,12 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
         if (op === 19 && !c && inlineCheckedBufferCall(a, live, b)) { return; }
         if (op === 19 && !b && !c && inlineOwnedCall(a, live, windows)) { return; }
         if (op === 19 && !b && !c && memory[207] && inlineGuardedDispatch(a, live, windows)) { return; }
-        if (!b && !c && inlineSmallCall(a, live, windows)) { return; }
+        if (!b && !c && inlineSmallCall(a, live, windows, 0, 0)) { return; }
         coreCall(instructionLabel(a), op === 19, live);
     } else if (op === 14) { coreReturn(-1); }
     else if (op === 114) { coreReturn(a); }
     else if (op === 115) { saveContext(2, a * 8); }
-    else if (op === 116) {
-        loadRegister(0, a);
-        loadContext(1, valueArenaOffset());
-        loadRegister(2, b);
-        emitBytes(0xc1148948, 4); // mov [rcx + rax*8], rdx
-    }
+    else if (op === 116) { storeCheckedValueCell(a, b, accumulator); }
     else if (op === 15) { call(readLabel()); storeRegister(a); }
     else if (op === 16) { loadRegister(0, a); call(writeLabel()); }
     else if (op === 20) { loadRegister(0, a); call(diagnosticLabel()); }
@@ -7553,6 +7569,16 @@ function preserveLoopOffset(start) {
     }
 }
 
+function emitLoopCall(entry, index, firstArgument, windows) {
+    if (index === memory[211]) {
+        emitBytes(0x028b49, 3); // mov rax, [r10]
+        storeRegister(-9);
+        emitBytes(0x10c28349, 4); // add r10, 16 (next tag/value pair)
+        return;
+    }
+    if (!inlineSmallCall(entry, coreCallLiveSlots(index), windows, firstArgument, index)) { fail(); }
+}
+
 function emitCoreRange(start, end, windows) {
     let compareOnly = -1;
     if (memory[196]) {
@@ -7566,7 +7592,15 @@ function emitCoreRange(start, end, windows) {
     let nextBlock = start;
     let throwChain = end;
     let throwBlock = start;
+    let loopBlock = start;
+    let loopCall = -1;
+    let firstArgument = end;
     while (index < end) {
+        if (memory[196] && memory[209] && index === loopBlock) {
+            loopBlock = coreBlockEnd(index);
+            loopCall = loopBlock - 1;
+            firstArgument = loopArgumentStart(index, loopCall);
+        }
         if (memory[42] && !memory[196] && index === throwBlock) {
             throwBlock = coreBlockEnd(index);
             throwChain = throwValueChain(index, throwBlock);
@@ -7586,6 +7620,10 @@ function emitCoreRange(start, end, windows) {
         if ((!memory[196] && !memory[210]) || index !== memory[197]) {
             if (memory[196] && memory[208]) { bind(memory[208] + index); }
             else { bind(instructionLabel(index)); }
+        }
+        if (memory[196] && memory[209] && index >= firstArgument && index < loopCall) {
+            index = index + 1;
+            continue;
         }
         if (memory[196] && memory[211] && (index === memory[212] || index === memory[213])) {
             index = index + 1;
@@ -7608,7 +7646,8 @@ function emitCoreRange(start, end, windows) {
         }
         let target = a;
         if (index >= throwChain && op !== 27 && op !== 35) { target = accumulatorResult(); }
-        coreInstruction(op, target, b, c, windows, index, accumulator, comparison);
+        if (memory[196] && op === 19) { emitLoopCall(a, index, firstArgument, windows); }
+        else { coreInstruction(op, target, b, c, windows, index, accumulator, comparison); }
         if (op !== 35) {
             accumulator = -1;
             comparison = 0;
