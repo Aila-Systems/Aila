@@ -72,6 +72,9 @@ for kernel in ("list-append", "list-access", "list-walk", "map-insert", "map-loo
         operations = size * 2 if kernel == "map-lookup" else size
         initial_passes = 1 if kernel == "map-remove-restore" else 30
         CASES[f"{kernel}-{scale}"] = Case(kernel, size, initial_passes, operations, "collections")
+for kernel in ("record-create", "record-pass", "list-slice"):
+    for scale, size in (("short", 64), ("large", 4096)):
+        CASES[f"{kernel}-{scale}"] = Case(kernel, size, 30, size, "values")
 
 OWNED_RESULT_REFERENCES = {
     "call-owned-result-ok": "call-owned-ok",
@@ -134,6 +137,9 @@ def build(output, ailangc, rustc, group):
     elif group == "collections":
         ailang_source = HERE / "collections.ail"
         rust_inputs = [HERE / "collections.rs"]
+    elif group == "values":
+        ailang_source = HERE / "values.ail"
+        rust_inputs = [HERE / "values.rs"]
     else:
         ailang_source = HERE / "main.ail"
         rust_inputs = [HERE / "reference.rs", HERE / "byte_kernels.rs", HERE / "memory.rs"]
@@ -278,6 +284,8 @@ def expected_pair(case, iterations, seed):
         return methods_oracle(case.kernel, iterations, seed)
     if case.group == "collections":
         return collections_oracle(case, iterations, seed)
+    if case.group == "values":
+        return values_oracle(case, iterations, seed)
     if case.kernel in ("buffer-grow", "buffer-grow-written"):
         pattern = [case.size + ((seed + index * 17) & 255) for index in range(case.size)]
         if case.kernel == "buffer-grow-written":
@@ -320,6 +328,34 @@ def collections_oracle(case, iterations, seed):
             return seed + work * contribution
 
     return digest(iterations), digest(iterations // 20 + 1), data
+
+
+def values_oracle(case, iterations, seed):
+    size = case.size
+    fixture = seed * 65537 + size
+    if case.kernel == "list-slice":
+        values = [(index * 73 + seed * 13) % 65536 - 32768 for index in range(size)]
+        for value in values:
+            fixture = (fixture * 257 + value + 32768) % 2147483647
+        per_pass = sum(size - index + 3 * value + 5 * values[-1] for index, value in enumerate(values))
+        return seed + iterations * per_pass, seed + (iterations // 20 + 1) * per_pass, fixture
+
+    immutable = 3 * (seed - 32768) + 5 * (seed % 257) + size
+    state = seed
+    prefix = [0]
+    for _ in range(65536):
+        state = (state * 17 + 11) % 65536
+        if case.kernel == "record-create":
+            result = 3 * (state - 32768) + 5 * ((state + size) % 257) + state // 8 + state % 17
+        else:
+            result = immutable + state
+        prefix.append(prefix[-1] + result)
+
+    def digest(work):
+        rounds, extra = divmod(work * size, 65536)
+        return seed + rounds * prefix[-1] + prefix[extra]
+
+    return digest(iterations), digest(iterations // 20 + 1), fixture
 
 
 def methods_oracle(kernel, iterations, seed):
