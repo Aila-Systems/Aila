@@ -11,7 +11,7 @@ import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiv
 import { bufferRelayInput, forwardedArenaCall, inlineSlot, ownedInlineLive, planArenaLeafCall, planInlineCall, planLoopInlineCall,
     planOwnedInlineCall } from "./core-inline.ail";
 import { mapEntryStore, rangedMapLookupEntry } from "./map-loops.ail";
-import { consumingEntry, scopeBufferSlot } from "./ownership.ail";
+import { consumingEntry, scopeBufferSlot, scopeListSlot } from "./ownership.ail";
 import { isBufferAllocator, isBufferByteAppender, isBufferByteReader, isBufferLengthReader, isBytesEqualityHelper } from "./core-byte-reader.ail";
 import { afterLoopScratch, boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum,
     loopArgumentSources, loopArgumentStart, loopDirectArena, loopHasInlineCalls, loopUsesArena, loopInlineSaved, loopRegisterSlot,
@@ -121,7 +121,8 @@ function copyBytePairScalarLabel() { return 47; }
 function packedBufferReadLabel() { return 48; }
 function packedBufferAppendLabel() { return 49; }
 function unwindBufferCleanupLabel() { return 50; }
-function runtimeLabelCount() { return 51; }
+function scopedListCleanupLabel() { return 51; }
+function runtimeLabelCount() { return 52; }
 function instructionLabel(index) { return runtimeLabelCount() + index; }
 
 function byteScale(index) {
@@ -1754,7 +1755,13 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
         let live = 0u64;
         if (memory[42]) { live = coreCallLiveSlots(index); }
         let buffer = -1;
-        if (op === 37) { buffer = scopeBufferSlot(index); }
+        if (op === 37) {
+            if (memory[207] && !ffiMode() && memory[216] !== 1) {
+                const list = scopeListSlot(index);
+                if (list >= 0) { cleanupListScope(a, list, windows, live); return; }
+            }
+            buffer = scopeBufferSlot(index);
+        }
         ownershipInstruction(op, a, b, c, windows, live, buffer);
     }
     else if (op === 39) { checkCallStack(); }
@@ -1837,13 +1844,25 @@ function cleanupScope(scope, buffer, windows, live: u64) {
         return;
     }
     const done = label();
-    memory[223] = true;
+    memory[223] = memory[223] / 2 * 2 + 1;
     loadRegister(6, buffer);
     movImmediate(7, scope);
     call(scopedBufferCleanupLabel());
     emitBytes(0xc085, 2); // test eax, eax
     branch(0x84, done);
     cleanupResources(windows, live);
+    bind(done);
+}
+
+function cleanupListScope(scope, list, windows, live: u64) {
+    const done = label();
+    memory[223] = memory[223] % 2 + 2;
+    loadRegister(6, list);
+    movImmediate(7, scope);
+    call(scopedListCleanupLabel());
+    emitBytes(0xc085, 2); // test eax, eax
+    branch(0x84, done);
+    ownershipInstruction(37, scope, 0, 0, windows, live, -1);
     bind(done);
 }
 
@@ -4215,6 +4234,102 @@ function scopedBufferCleanupRuntime() {
     emitBytes(0xc031, 2); // xor eax, eax
     emitByte(0xc3);
     bind(invalid);
+    negativeResult(-22);
+    emitByte(0xc3);
+}
+
+// RSI addresses a detached slot, RAX is its index and RDX its generation.
+function retireDetachedSlot(freeList, done) {
+    emitBytes(0xdaf748, 3); // neg rdx
+    emitBytes(0x08568948, 4); // mov [rsi + 8], rdx
+    emitBytes(0xfa8148, 3); emitBytes(0x80000001, 4); // cmp rdx, -maximum generation
+    branch(0x8e, done);
+    emitBytes(0x918b4c, 3); emitBytes(freeList * 8, 4); // mov r10, [rcx + freeList*8]
+    emitBytes(0x16894c, 3); // mov [rsi], r10
+    emitBytes(0x818948, 3); emitBytes(freeList * 8, 4); // mov [rcx + freeList*8], rax
+}
+
+// Ownership analysis found one List in this scope. The leaf handles a list
+// at the head with no backing or with one unshared backing. It validates
+// the whole release before changing the owner chain or either free list.
+function scopedListCleanupRuntime() {
+    const invalid = label();
+    const ownerReady = label();
+    const empty = label();
+    const unlink = label();
+    const clearOwner = label();
+    const retireList = label();
+    const done = label();
+    bind(scopedListCleanupLabel());
+    emitBytes(0x5041, 2); // push r8 (stdout limit)
+    liveOwnedSlot(5, 32, invalid);
+    loadContext(10, activeApply());
+    emitBytes(0x3056394c, 4); // cmp [rsi + 48], r10 (owner frame)
+    branch(0x85, invalid);
+    emitBytes(0x387e3948, 4); // cmp [rsi + 56], rdi (first abandoned scope)
+    branch(0x8c, invalid);
+    emitBytes(0x38413948, 4); // cmp [rcx + 56], rax (owner head)
+    branch(0x85, invalid);
+    emitBytes(0x407e8348, 4); emitByte(0); // cmp qword [rsi + 64], 0 (previous owner)
+    branch(0x85, invalid);
+    checkedCollectionFields(12, invalid); // data and index fields
+    emitBytes(0x507e8348, 4); emitByte(255); // cmp qword [rsi + 80], -1 (empty field cleanup chain)
+    branch(0x85, invalid);
+    emitBytes(0xbe8348, 3); emitBytes(176, 4); emitByte(0); // cmp qword [rsi + 176], 0 (no index)
+    branch(0x85, invalid);
+    emitBytes(0xbe8348, 3); emitBytes(224, 4); emitByte(3); // cmp qword [rsi + 224], 3 (List)
+    branch(0x85, invalid);
+    emitBytes(0x48568b4c, 4); // mov r10, [rsi + 72] (next owner)
+    emitBytes(0xd2854d, 3); // test r10, r10
+    branch(0x84, ownerReady);
+    emitBytes(0x13fa8349, 4); // cmp r10, first value cell
+    branch(0x82, invalid);
+    emitBytes(0x198b4c, 3); // mov r11, [rcx] (allocated end)
+    emitBytes(0xd3294d, 3); // sub r11, r10
+    branch(0x82, invalid);
+    emitBytes(0x0afb8349, 4); // cmp r11, 10
+    branch(0x82, invalid);
+    emitBytes(0xd11c8d4e, 4); // lea r11, [rcx + r10*8]
+    emitBytes(0x40433949, 4); // cmp [r11 + 64], rax (backlink)
+    branch(0x85, invalid);
+
+    bind(ownerReady);
+    emitBytes(0xc78948, 3); // mov rdi, rax (list index)
+    emitBytes(0xf08949, 3); // mov r8, rsi (list address)
+    emitBytes(0xb68b48, 3); emitBytes(152, 4); // mov rsi, [rsi + 152] (backing token)
+    emitBytes(0xf68548, 3); // test rsi, rsi
+    branch(0x84, empty);
+    liveOwnedSlot(1, 11, invalid); // include the refcount cell
+    emitBytes(0x387e8348, 4); emitByte(0); // cmp qword [rsi + 56], 0 (backing is detached)
+    branch(0x85, invalid);
+    emitBytes(0x507e8348, 4); emitByte(1); // cmp qword [rsi + 80], 1 (unique)
+    branch(0x85, invalid);
+    jump(unlink);
+    bind(empty);
+    emitBytes(0xc031, 2); // xor eax, eax (no backing to retire)
+
+    bind(unlink);
+    emitBytes(0x48488b4d, 4); // mov r9, [r8 + 72] (next owner)
+    emitBytes(0x3849894c, 4); // mov [rcx + 56], r9
+    emitBytes(0xc9854d, 3); // test r9, r9
+    branch(0x84, clearOwner);
+    emitBytes(0xc944c74a, 4); emitByte(64); emitBytes(0, 4); // mov qword [rcx + r9*8 + 64], 0
+    bind(clearOwner);
+    emitBytes(0x3840c749, 4); emitBytes(0, 4); // mov qword [r8 + 56], 0
+    emitBytes(0xc08548, 3); // test rax, rax
+    branch(0x84, retireList);
+    retireDetachedSlot(5, retireList);
+    bind(retireList);
+    emitBytes(0xc6894c, 3); // mov rsi, r8
+    emitBytes(0xf88948, 3); // mov rax, rdi
+    emitBytes(0x08568b48, 4); // mov rdx, [rsi + 8]
+    retireDetachedSlot(17, done);
+    bind(done);
+    emitBytes(0x5841, 2); // pop r8
+    emitBytes(0xc031, 2); // xor eax, eax
+    emitByte(0xc3);
+    bind(invalid);
+    emitBytes(0x5841, 2); // pop r8
     negativeResult(-22);
     emitByte(0xc3);
 }
@@ -7980,7 +8095,7 @@ function emitMachineCode(windows) {
     memory[217] = 0;
     memory[219] = 0;
     memory[221] = false;
-    memory[223] = false; // a scope requested the single-buffer cleanup helper
+    memory[223] = 0; // requested single-resource cleanup helpers
     if (debugEnabled()) {
         resetDebugCalls();
         memory[186] = -1;
@@ -8027,7 +8142,8 @@ function emitMachineCode(windows) {
         fault = fault + 1;
     }
     if (memory[195]) { copyCellsRuntime(); }
-    if (memory[223]) { scopedBufferCleanupRuntime(); }
+    if (memory[223] % 2) { scopedBufferCleanupRuntime(); }
+    if (memory[223] / 2) { scopedListCleanupRuntime(); }
     extendedOwnedRequestRuntime();
     copyAvx2BytePairs();
     packedBufferRuntime();
