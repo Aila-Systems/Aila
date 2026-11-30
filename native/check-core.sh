@@ -202,12 +202,12 @@ reject_allocation() {
     (ulimit -v 50000; "$seed" "$1" -o "$work/limited") 2> "$work/error" || status=$?
     [ "$status" = 2 ]
     [ ! -e "$work/limited" ]
-    grep -Fxq "$2" "$work/error"
+    grep -Exq "$2" "$work/error"
 }
 
 # Short names make the repeated calls exercise the compiler tables. A single
 # long literal fills the text arena without producing many syntax nodes.
-reject_allocation "$work/script.aila" 'cannot grow the compiler work area'
+reject_allocation "$work/script.aila" 'compiler arena [0-9]+ at cell [0-9]+: cannot grow the compiler work area'
 {
     printf 'write("'
     head -c 6291456 /dev/zero | tr '\000' x
