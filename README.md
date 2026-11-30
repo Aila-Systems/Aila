@@ -1,6 +1,6 @@
 # Aila
 
-[Русский](README.ru.md) · **English**
+[Русский](README.ru.md) · **English** · [简体中文](README.zh-CN.md)
 
 Aila is a compiled, general-purpose language for people and AI agents who write and revise code together. At each call site, you can see what access an operation gets to its inputs. A transition declares which parts of the program’s state it can change. If an edit changes how the program behaves, you can run both versions against the same events and see where they first diverge.
 

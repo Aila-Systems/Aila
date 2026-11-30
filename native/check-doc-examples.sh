@@ -11,6 +11,12 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
+fence = re.compile(r"^```(\w+)\n(.*?)^```$", re.MULTILINE | re.DOTALL)
+readme_examples = fence.findall(Path("README.md").read_text())
+for locale in ("ru", "zh-CN"):
+    path = Path(f"README.{locale}.md")
+    assert fence.findall(path.read_text()) == readme_examples, f"README examples differ in {path}"
+
 documents = ("tech_doc/SYNTAX.md", "stdlib/README.md", "tech_doc/IO.md", "README.md", "tech_doc/ARCHITECTURE.md")
 pattern = re.compile(r"^<!-- aila-test: ([a-z-]+) -->\n```(?:js|text)\n(.*?)^```$", re.MULTILINE | re.DOTALL)
 entries = [entry for path in documents for entry in pattern.findall(Path(path).read_text())]

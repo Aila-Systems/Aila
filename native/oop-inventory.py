@@ -43,6 +43,8 @@ POLICY = {
 }
 REFERENCE_DOCS = {
     "README.md",
+    "README.ru.md",
+    "README.zh-CN.md",
     "tech_doc/Aila-ownership-memory-v0.1.md",
     "tech_doc/ARCHITECTURE.md",
     "tech_doc/BUILD_BACKLOG.md",
