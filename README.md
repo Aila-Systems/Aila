@@ -2,7 +2,7 @@
 
 [Русский](README.ru.md) · **English** · [简体中文](README.zh-CN.md)
 
-Aila is a compiled, general-purpose language for people and AI agents who write and revise code together. At each call site, you can see what access an operation gets to its inputs. A transition declares which parts of the program’s state it can change. If an edit changes how the program behaves, you can run both versions against the same events and see where they first diverge.
+Aila is a compiled, general-purpose language for people and AI agents who write and revise code together. At each call site, you can see whether the function can read the data, modify it, or take ownership. Transitions declare which records they read and which fields they may update, and properties check the new state before it is committed. `aila compare` runs two versions on the same recorded events, shows the first difference in behavior, and reports property violations separately.
 
 The compiler itself is written in Aila. Existing applications include a streaming CSV-to-JSON converter, an HTTP service backed by SQLite, and a desktop app with an HTML interface. You can build and run programs locally with the Aila toolchain.
 
