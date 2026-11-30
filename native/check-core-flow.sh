@@ -28,6 +28,11 @@ cmp "$work/expected" "$work/actual"
 printf 'Core liveness ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+"$compiler" --manifest-path compiler/ailang.toml compiler/tests/core-unsigned-ranges.ail -o "$work/unsigned-ranges"
+"$work/unsigned-ranges" > "$work/actual"
+printf 'Core unsigned ranges ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 "$compiler" --manifest-path compiler/ailang.toml compiler/tests/core-remainder-loops.ail -o "$work/core-remainder-loops"
 "$work/core-remainder-loops" > "$work/actual"
 printf 'Core remainder loops ok\n' > "$work/expected"
@@ -41,6 +46,11 @@ cmp "$work/expected" "$work/actual"
 "$compiler" --release tests/native/release-update-loops.ail -o "$work/update-loops"
 "$work/update-loops" > "$work/actual"
 printf 'vector updates ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
+"$compiler" --release tests/native/unsigned.ail -o "$work/unsigned"
+"$work/unsigned" > "$work/actual"
+printf 'unsigned ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
 "$compiler" --release tests/native/release-scalar-result.ail -o "$work/scalar-result"

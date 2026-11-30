@@ -1,10 +1,11 @@
-import { signedArithmetic, signedArithmeticWidth, signedCoreOperation, unsignedArithmetic, unsignedArithmeticWidth, unsignedCoreOperation } from "./unsigned-core.ail";
+import { signedArithmetic, signedArithmeticWidth, signedCoreOperation, unsignedArithmetic, unsignedArithmeticWidth, unsignedCoreOperation, unsignedMaximum } from "./unsigned-core.ail";
 import { floatCoreOperation, immediateScalar, loweredOperandRoles, powerOfTwoDivision } from "./core-operands.ail";
 import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode, validateCoreInstruction } from "./core.ail";
 import { buildCoreFlow, cacheCoreLeaves, coreBlockEnd, coreBlockReachable, coreLeafResult, coreLinearEnd, coreLoopHeader,
     simplifyCoreFlow } from "./core-flow.ail";
 import { beginNativeWrites, mergeNativeWrites, nativeWriteEdge, nativeWrites, noteNativeWrites } from "./core-clobber.ail";
 import { scalarResultCall } from "./scalar-results.ail";
+import { analyzeUnsignedRanges, boundedUnsignedInputs } from "./core-unsigned-ranges.ail";
 import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiveSlots, coreFlagsOnly,
     discardDeadCoreValues, markFlagBranches, throwValueChain } from "./core-liveness.ail";
 import { bufferRelayInput, forwardedArenaCall, inlineSlot, ownedInlineLive, planArenaLeafCall, planInlineCall, planLoopInlineCall,
@@ -899,18 +900,19 @@ function integerGuard(validWhen) {
     bind(valid);
 }
 
-// A value fits precisely when truncating and extending it gives the same bits.
 // Keep the original operand in rax for the success path.
 function narrowIntegerGuard(width, signed) {
+    if (!signed && width < 32) {
+        emitBytes(0x3d48, 2); emitBytes(unsignedMaximum(width), 4); // cmp rax, maximum
+        integerGuard(0x86); // jbe (also rejects negative bit patterns)
+        return;
+    }
+    // The bound fits when truncation and extension preserve every bit.
     if (signed) {
         if (width === 8) { emitBytes(0xc8be0f48, 4); } // movsx rcx, al
         else if (width === 16) { emitBytes(0xc8bf0f48, 4); } // movsx rcx, ax
         else { emitBytes(0xc86348, 3); } // movsxd rcx, eax
-    } else {
-        if (width === 8) { emitBytes(0xc8b60f, 3); } // movzx ecx, al
-        else if (width === 16) { emitBytes(0xc8b70f, 3); } // movzx ecx, ax
-        else { emitBytes(0xc189, 2); } // mov ecx, eax
-    }
+    } else { emitBytes(0xc189, 2); } // mov ecx, eax
     emitBytes(0xc83948, 3); // cmp rax, rcx
     integerGuard(0x84); // je
 }
@@ -922,16 +924,35 @@ function unsignedBound(width) {
     } else { narrowIntegerGuard(width, false); }
 }
 
-function unsignedInstruction(code, a, b, c, accumulator) {
+function narrowUnsignedArithmetic(op, width) {
+    if (op === 67) { emitBytes(0xc801, 2); } // add eax, ecx
+    else if (op === 68) { emitBytes(0xc829, 2); } // sub eax, ecx
+    else if (width === 32) { emitBytes(0xe1f7, 2); } // mul ecx
+    else { emitBytes(0xc1af0f, 3); } // imul eax, ecx
+    if (width === 32) { integerGuard(0x83); } // no carry, borrow or high product
+    else {
+        // A product of two <=16-bit operands fits in EAX. A borrow leaves
+        // a value above the limit even when the subtraction wraps in EAX.
+        emitByte(0x3d); emitBytes(unsignedMaximum(width), 4); // cmp eax, maximum
+        integerGuard(0x86); // jbe
+    }
+}
+
+function unsignedInstruction(code, a, b, c, accumulator, index) {
     if (code === 78) {
         if (b !== accumulator) { loadRegister(0, b); }
         unsignedBound(c);
         storeRegister(a);
         return;
     }
-    loadRegister(0, b);
+    if (b !== accumulator) { loadRegister(0, b); }
     loadRegister(1, c);
     const op = unsignedArithmetic(code);
+    if (code >= 79 && memory[207] && boundedUnsignedInputs(index)) {
+        narrowUnsignedArithmetic(op, unsignedArithmeticWidth(code));
+        storeRegister(a);
+        return;
+    }
     if (op === 67) { emitBytes(0xc80148, 3); integerGuard(0x83); } // add, jnc
     else if (op === 68) { emitBytes(0xc82948, 3); integerGuard(0x83); } // sub, jnc
     else if (op === 69) { emitBytes(0xe1f748, 3); integerGuard(0x83); } // mul rcx, jnc
@@ -1090,7 +1111,7 @@ function emitInlinedBlock(start, end, base, done, depth, windows, ownerLive: u64
 
             accumulator = -1;
             comparison = 0;
-            if ((op >= 2 && op <= 10) || op === 78 || op === 103 || powerOfTwoDivision(op) || immediateScalar(op)) {
+            if ((op >= 2 && op <= 10) || unsignedCoreOperation(op) || op === 103 || powerOfTwoDivision(op) || immediateScalar(op)) {
                 accumulator = a;
                 if (op === 9 || op === 109) { comparison = 0x85; }
                 if (op === 10 || op === 110) { comparison = 0x8d; }
@@ -1706,7 +1727,7 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
     else if (op === 43) { checkResourceStack(); }
     else if (op === 44) { resourceStackAvailable(a); }
     else if (floatCoreOperation(op)) { floatInstruction(op, a, b, c); }
-    else if (unsignedCoreOperation(op)) { unsignedInstruction(op, a, b, c, accumulator); }
+    else if (unsignedCoreOperation(op)) { unsignedInstruction(op, a, b, c, accumulator, index); }
     else if (signedCoreOperation(op)) { signedInstruction(op, a, b, c, accumulator); }
     else { memoryOperation(op, a, b); }
 }
@@ -7591,7 +7612,8 @@ function emitCoreRange(start, end, windows) {
         if (op !== 35) {
             accumulator = -1;
             comparison = 0;
-            if (memory[42] && ((op >= 2 && op <= 10) || powerOfTwoDivision(op) || immediateScalar(op))) {
+            if (memory[42] && ((op >= 2 && op <= 10) || unsignedCoreOperation(op)
+                || powerOfTwoDivision(op) || immediateScalar(op))) {
                 accumulator = a;
                 if (op === 9 || op === 109) { comparison = 0x85; } // jne after eq
                 if (op === 10 || op === 110) { comparison = 0x8d; } // jge after signed lt
@@ -7722,6 +7744,7 @@ function prepareReleaseCore(windows) {
     // the simplifier can erase a target capability check from emission.
     let index = 0;
     let unframedCalls = false;
+    let unsignedWidths = 0u64;
     // Inlined owners share their caller's apply frame. They need a scope
     // above every original lexical scope so an outer catch abandons them.
     memory[215] = 0;
@@ -7729,6 +7752,9 @@ function prepareReleaseCore(windows) {
         const at = coreRecord(index);
         const op = coreCell(at);
         if (op === 13) { unframedCalls = true; }
+        if (op >= 79 && op <= 87) {
+            unsignedWidths = u64Or(unsignedWidths, u64ShiftLeft(1u64, unsignedArithmeticWidth(op) / 8));
+        }
         const c = coreCell(at + 3);
         const a = coreCell(at + 1);
         let scope = 0;
@@ -7754,6 +7780,7 @@ function prepareReleaseCore(windows) {
         analyzeCoreLiveness();
         if (discardDeadCoreValues()) { analyzeCoreLiveness(); }
         markFlagBranches();
+        if (memory[207]) { analyzeUnsignedRanges(unsignedWidths); }
     }
     cacheCoreLeaves();
 }
