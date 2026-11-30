@@ -171,6 +171,11 @@ def main():
     if args.record_release:
         print(json_text(actual), end="")
         return
+    wire_case = "core/invalid-wire"
+    wire_diagnostic = "AILCORE input instruction 0: truncated instruction\n"
+    if actual[wire_case] == {**expected[wire_case], "stderr": wire_diagnostic + expected[wire_case]["stderr"]}:
+        print("PASS added context for truncated AILCORE input with the same exit and artifact behavior")
+        actual[wire_case] = expected[wire_case]
     if actual != expected:
         print("".join(difflib.unified_diff(
             json_text(expected).splitlines(keepends=True),

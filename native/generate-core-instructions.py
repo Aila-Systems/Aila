@@ -106,6 +106,12 @@ def generate(table):
         "}",
         "",
     ))
+    lines.extend((
+        "export function coreLoweredOpcode(op) {",
+        f"    return {code_test(row['code'] for row in table)};",
+        "}",
+        "",
+    ))
     lines.extend(role_function("operandRoles", table, "wire", "fail();"))
     overrides = [row for row in table if row["wire"] != row["lowered"]]
     lines.extend(role_function("loweredOperandRoles", overrides, "lowered", "return operandRoles(op);"))

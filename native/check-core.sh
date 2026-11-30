@@ -140,18 +140,18 @@ printf 'lit 0 4294967296\nhalt\n' > "$work/bad.aila"
 check_failure 'line 1: invalid Core token' compile "$work/bad.aila" "$work/bad.alc"
 
 printf 'AILCORE\001\002' > "$work/bad.alc"
-check_failure 'program rejected its input (fail)' link "$work/bad.alc" "$work/bad"
+check_failure 'AILCORE input instruction 0: truncated instruction' link "$work/bad.alc" "$work/bad"
 [ ! -e "$work/bad" ]
 printf 'AILCORE\001\013\000\000\000\001\000\000\000\000\000\000\000\000\000\000\000' > "$work/bad.alc"
-check_failure 'program rejected its input (fail)' exec "$work/bad.alc"
+check_failure 'AILCORE input instruction 0: invalid operands for serialized instruction' exec "$work/bad.alc"
 printf 'AILCORE\001\002\000\000\000\100\000\000\000\000\000\000\000\000\000\000\000' > "$work/bad.alc"
-check_failure 'program rejected its input (fail)' exec "$work/bad.alc"
+check_failure 'AILCORE input instruction 0: invalid operands for serialized instruction' exec "$work/bad.alc"
 printf 'AILCORE\001\041\000\000\000\000\000\000\000\001\000\000\000\071\000\000\000' > "$work/bad.alc"
 check_failure 'program rejected its input (fail)' link "$work/bad.alc" "$work/bad"
 
 # The lowered type placeholder has no serialized encoding.
 printf 'AILCORE\001\043\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' > "$work/internal.alc"
-check_failure 'program rejected its input (fail)' link "$work/internal.alc" "$work/internal"
+check_failure 'AILCORE input instruction 0: unknown or non-serialized opcode' link "$work/internal.alc" "$work/internal"
 [ ! -e "$work/internal" ]
 
 printf 'div 0 0 0\nhalt\n' > "$work/bad.aila"

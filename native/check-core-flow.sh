@@ -16,6 +16,20 @@ for invalid in target handler return endtry; do
     [ "$status" = 2 ]
     [ ! -s "$work/actual" ]
     grep -Fxq 'invalid lowered Core control flow' "$work/error"
+    grep -Eq '^Core graph instruction [0-9]+: .+' "$work/error"
+done
+
+for invalid in operand metadata unknown; do
+    status=0
+    "$work/flow" "$invalid" > "$work/actual" 2> "$work/error" || status=$?
+    [ "$status" = 2 ]
+    [ ! -s "$work/actual" ]
+    case "$invalid" in
+        operand) reason='invalid operands' ;;
+        metadata) reason='invalid ownership metadata' ;;
+        unknown) reason='unknown opcode' ;;
+    esac
+    grep -Fxq "lowered Core instruction 3: $reason" "$work/error"
 done
 
 "$compiler" --manifest-path compiler/aila.toml compiler/tests/core-flow-simplify.aila -o "$work/simplify"
