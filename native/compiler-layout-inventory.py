@@ -1,4 +1,4 @@
-"""List direct memory cells, arena selectors, and dispatched opcode literals."""
+"""List direct memory cells, arena selectors, opcode literals, and machine emission."""
 
 import bisect
 import re
@@ -10,6 +10,8 @@ ACCESS = re.compile(
     r"\b(memory)\s*\[|\b(arenaRead|arenaWrite|frontStorageIndex|frontCell|setFrontCell)\s*\("
 )
 OPCODE = re.compile(r"\b(?:op|opcode)\s*(===|!==|>=|<=|>|<)\s*(\d+)\b")
+MACHINE_EMISSION = re.compile(r"\b(emitByte|emitBytes|armWord|rvWord)\s*\(")
+ASM_MARKER = re.compile(r"^[ \t]*!#asm(?:[ \t]+([a-z0-9_]+))?[ \t]*$", re.M)
 PAIRS = {"(": ")", "[": "]", "{": "}"}
 
 
@@ -45,6 +47,16 @@ def accesses(source):
         yield match.start(), kind, " ".join(source[start:end].split())
     for match in OPCODE.finditer(source):
         yield match.start(), "opcode", f"{match[1]} {match[2]}"
+    for match in MACHINE_EMISSION.finditer(source):
+        start = match.end()
+        end = first_operand(source, start, ")")
+        yield match.start(), "machine-word", f"{match[1]} {' '.join(source[start:end].split())}"
+    inside_block = False
+    for match in ASM_MARKER.finditer(source):
+        if not inside_block:
+            position = source.index("!#", match.start(), match.end())
+            yield position, "asm-block", match[1] or "x86_64"
+        inside_block = not inside_block
 
 
 def main():

@@ -1,13 +1,13 @@
 # Стартовый `ailac-linux-x86_64`
 
-Стартовый ELF собран из пакета `compiler` с исходниками `.aila` и манифестом `aila.toml`. SHA-256 списка фактических входов `sources.sha256` составляет `b581ad6e956b433b13dd7ddba1ffcd2bafee514c6f54c2ab4d443c713bd628a8`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/aila.toml)
+Стартовый ELF собран из пакета `compiler` с исходниками `.aila` и манифестом `aila.toml`. SHA-256 списка фактических входов `sources.sha256` составляет `ccb60773c29c637ef3b29bfe436474dbfdf42351c99f07a82d00b027705bc6df`. Сборка сверяет `SHA256SUMS` перед запуском seed. [Манифест компилятора](../../compiler/aila.toml)
 
-Синтаксис `!#asm` появился в `af0c8de`. В этой ревизии исходники самого компилятора ещё читаются seed из `v0.1.0`. Собранный из неё переходный компилятор уже читает новые блоки x86-64. Чтобы воспроизвести переход, выполните команды из корня текущего репозитория.
+Синтаксис `!#asm` появился в `af0c8de` и расширен в `f9f20cc`. Исходники компилятора в `f9f20cc` читаются seed первого `asm`. Собранный из этой ревизии переходный компилятор читает расширенные блоки x86-64, AArch64 и RISC-V. Чтобы воспроизвести переход, выполните команды из корня текущего репозитория.
 
 ```sh
 mkdir -p target
 aila_transition=$(mktemp -d target/aila-asm-transition.XXXXXX)
-git archive af0c8de | tar -x -C "$aila_transition"
+git archive f9f20cc | tar -x -C "$aila_transition"
 (cd "$aila_transition" && sh bootstrap/build.sh target/transition)
 sh bootstrap/build.sh target/aila-asm-bootstrap "$aila_transition/target/transition/stage3/ailac"
 cmp target/aila-asm-bootstrap/stage3/ailac bootstrap/seed/ailac-linux-x86_64
