@@ -1,14 +1,14 @@
 import { appendExistingCollectionWord, collectionValueBase, collectionRoot, collectionSliceRoot,
-    collectionWordCell, liveBuffer, objectRead, objectWrite, ownedWordStorageBase, storeIndexedMapEntry,
+    collectionWordCell, liveBuffer, objectRead, objectWrite, ownedWordStorageBase, rememberListLength, storeIndexedMapEntry,
     wordStorageBaseCapacity, wordStorageCapacity, wordStorageCell, wordStorageCopyForward,
-    wordStorageDrop, wordStorageGrowInPlace, wordStorageNew, wordStoragePrefix, wordStorageRead, wordStorageShared,
-    wordStorageSlotCapacity, wordStorageSlotPrefix, wordStorageWrite } from "./buffers.ail";
+    wordStorageDrop, wordStorageListHighWater, wordStorageNew, wordStoragePrefix, wordStorageRead,
+    wordStorageSlotCapacity, wordStorageSlotGrowInPlace, wordStorageSlotPrefix, wordStorageSlotShared,
+    wordStorageWrite } from "./buffers.ail";
 import { readCell, recordBytesEqual, recordGet, recordInitialize, recordNew, storeCell } from "./records.ail";
 
 // The object owns a data buffer and, for hashed containers, an index buffer.
 // Slices share the data buffer. List writes detach a shared backing first.
 function count(object) { return objectRead(object, 0); }
-function limit(object) { return objectRead(object, 1); }
 function data(object) { return objectRead(object, 2); }
 function head(object) { return objectRead(object, 4); }
 function kind(object) { return objectRead(object, 5); }
@@ -41,28 +41,41 @@ function expandedCapacity(previous, required, maximum) {
     return capacity;
 }
 
-function replaceData(object, replacement) {
-    const previous = data(object);
-    objectWrite(object, 2, replacement);
-    if (previous) { wordStorageDrop(previous); }
-}
-
-function sequenceReserve(object, required) {
-    const maximum = limit(object);
+function reserveSequence(fields, required) {
+    const maximum = readCell(fields + 3);
     if (required > maximum) { throw -28; }
-    const previous = data(object);
-    let capacity = physicalCapacity(object);
-    if (required <= capacity && (!previous || !wordStorageShared(previous))) { return; }
+    const previous = readCell(fields + 6);
+    let slot = 0;
+    let capacity = 0;
+    if (previous) {
+        slot = liveBuffer(previous);
+        capacity = wordStorageSlotCapacity(slot);
+    }
+    if (required <= capacity && (!previous || !wordStorageSlotShared(slot))) { return previous; }
     const previousCapacity = capacity;
     if (required > capacity) {
         capacity = expandedCapacity(capacity, required, maximum);
-        // List data starts at zero. A ring may need reordering when its modulus changes.
-        if (previous && kind(object) === 3 && wordStorageGrowInPlace(previous, capacity)) { return; }
+        // A ring may need to reorder its elements when the modulus changes.
+        if (previous && readCell(fields + 15) === 3 && wordStorageSlotGrowInPlace(slot, capacity)) { return previous; }
+    } else if (previous) {
+        const remembered = wordStorageListHighWater(slot);
+        if (remembered) {
+            // Detaching a List follows its original growth policy. Its wider
+            // recycled block must not make this allocation larger.
+            let highWater = required;
+            if (remembered > highWater) { highWater = remembered; }
+            capacity = expandedCapacity(0, 1, maximum);
+            while (capacity < highWater) {
+                capacity = expandedCapacity(capacity, capacity + 1, maximum);
+            }
+        }
     }
-    const replacement = wordStorageNew(capacity);
-    const size = count(object);
+    let reuseLimit = 0;
+    if (!previous && readCell(fields + 15) === 3) { reuseLimit = maximum; }
+    const replacement = wordStorageNew(capacity, reuseLimit);
+    const size = readCell(fields);
     if (size) {
-        const start = head(object);
+        const start = readCell(fields + 12);
         let contiguous = size;
         if (size > previousCapacity - start) { contiguous = previousCapacity - start; }
         wordStorageCopyForward(previous, start, replacement, 0, contiguous);
@@ -70,8 +83,10 @@ function sequenceReserve(object, required) {
             wordStorageCopyForward(previous, 0, replacement, contiguous, size - contiguous);
         }
     }
-    replaceData(object, replacement);
-    objectWrite(object, 4, 0);
+    storeCell(fields + 6, replacement);
+    if (previous) { wordStorageDrop(previous); }
+    storeCell(fields + 12, 0);
+    return replacement;
 }
 
 function makeOption(found, value, nested) {
@@ -100,24 +115,27 @@ export function genericGetAt(object, index, nested) {
 export function genericSetAt(object, index, value) {
     const size = count(object);
     if (index < 0 || index >= size) { throw -34; }
-    sequenceReserve(object, size);
-    wordStorageWrite(data(object), physicalIndex(object, index), value);
+    const storage = reserveSequence(collectionValueBase(object), size);
+    wordStorageWrite(storage, physicalIndex(object, index), value);
 }
 
 export function genericAppend(object, value) {
     if (appendExistingCollectionWord(object, value)) { return; }
-    const size = count(object);
-    sequenceReserve(object, size + 1);
-    wordStorageWrite(data(object), physicalIndex(object, size), value);
-    objectWrite(object, 0, size + 1);
+    const fields = collectionValueBase(object);
+    const size = readCell(fields);
+    const storage = reserveSequence(fields, size + 1);
+    let offset = readCell(fields + 12) + size;
+    if (readCell(fields + 15) === 6) { offset = offset % wordStorageCapacity(storage); }
+    wordStorageWrite(storage, offset, value);
+    storeCell(fields, size + 1);
 }
 
 export function genericPushFront(object, value) {
     const size = count(object);
-    sequenceReserve(object, size + 1);
-    const capacity = physicalCapacity(object);
+    const storage = reserveSequence(collectionValueBase(object), size + 1);
+    const capacity = wordStorageCapacity(storage);
     const offset = (head(object) + capacity - 1) % capacity;
-    wordStorageWrite(data(object), offset, value);
+    wordStorageWrite(storage, offset, value);
     objectWrite(object, 4, offset);
     objectWrite(object, 0, size + 1);
 }
@@ -126,13 +144,13 @@ export function genericRemoveAt(object, index) {
     const size = count(object);
     if (index < 0 || index >= size) { throw -34; }
     const value = sequenceAt(object, index);
-    sequenceReserve(object, size);
-    const storage = data(object);
+    const storage = reserveSequence(collectionValueBase(object), size);
     while (index + 1 < size) {
         wordStorageWrite(storage, physicalIndex(object, index), sequenceAt(object, index + 1));
         index = index + 1;
     }
     wordStorageWrite(storage, physicalIndex(object, size - 1), 0);
+    rememberListLength(storage, size);
     objectWrite(object, 0, size - 1);
     return value;
 }
@@ -293,7 +311,7 @@ function ensureMapSpace(fields, required) {
     if (storage) { capacity = wordStorageCapacity(storage) / 3; }
     if (required > capacity) {
         capacity = expandedCapacity(capacity, required, maximum);
-        const replacement = wordStorageNew(capacity * 3);
+        const replacement = wordStorageNew(capacity * 3, 0);
         const length = readCell(fields) * 3;
         if (length) {
             wordStorageCopyForward(storage, 0, replacement, 0, length);
@@ -311,7 +329,7 @@ function ensureMapSpace(fields, required) {
             return;
         }
     }
-    const replacement = wordStorageNew(capacity * 2);
+    const replacement = wordStorageNew(capacity * 2, 0);
     fillBuckets(fields, replacement);
     storeCell(fields + 9, replacement);
     if (buckets) { wordStorageDrop(buckets); }
