@@ -67,6 +67,11 @@ for scale, size in (("short", 1), ("large", 4096)):
 for scale, size in (("short", 64), ("large", 4096)):
     CASES[f"buffer-grow-{scale}"] = Case("buffer-grow", size, 10_000, group="buffers")
     CASES[f"buffer-grow-written-{scale}"] = Case("buffer-grow-written", size, 10_000, group="buffers")
+for kernel in ("list-append", "list-access", "list-walk", "map-insert", "map-lookup", "map-remove-restore"):
+    for scale, size in (("short", 64), ("large", 4096)):
+        operations = size * 2 if kernel == "map-lookup" else size
+        initial_passes = 1 if kernel == "map-remove-restore" else 30
+        CASES[f"{kernel}-{scale}"] = Case(kernel, size, initial_passes, operations, "collections")
 
 OWNED_RESULT_REFERENCES = {
     "call-owned-result-ok": "call-owned-ok",
@@ -126,6 +131,9 @@ def build(output, ailangc, rustc, group):
     elif group == "buffers":
         ailang_source = HERE / "buffers.ail"
         rust_inputs = [HERE / "buffers.rs"]
+    elif group == "collections":
+        ailang_source = HERE / "collections.ail"
+        rust_inputs = [HERE / "collections.rs"]
     else:
         ailang_source = HERE / "main.ail"
         rust_inputs = [HERE / "reference.rs", HERE / "byte_kernels.rs", HERE / "memory.rs"]
@@ -268,6 +276,8 @@ def expected_pair(case, iterations, seed):
         return utf8_oracle(case, iterations, seed)
     if case.group == "methods":
         return methods_oracle(case.kernel, iterations, seed)
+    if case.group == "collections":
+        return collections_oracle(case, iterations, seed)
     if case.kernel in ("buffer-grow", "buffer-grow-written"):
         pattern = [case.size + ((seed + index * 17) & 255) for index in range(case.size)]
         if case.kernel == "buffer-grow-written":
@@ -281,6 +291,35 @@ def expected_pair(case, iterations, seed):
     if case.group == "buffers":
         return seed + iterations, seed + (iterations // 20 + 1), seed
     return None
+
+
+def collections_oracle(case, iterations, seed):
+    size = case.size
+    values = [(index * 73 + seed * 31) % 131072 - 65536 for index in range(size)]
+    data = seed
+    for index, value in enumerate(values):
+        data = (data * 257 + value + 65536) % 2147483647
+        for number in (index * 2, index * 2 + 1):
+            high = (number * 40503 + seed * 17) // 256 % 65536
+            low = (number * 97 + seed) % 65536
+            data = (data * 257 + (high << 32) + low) % 2147483647
+
+    if case.kernel in ("list-append", "map-insert"):
+        contributions = [size + values[(seed + index * 17) % size] for index in range(size)]
+        cycle = sum(contributions)
+
+        def digest(work):
+            rounds, extra = divmod(work, size)
+            return seed + rounds * cycle + sum(contributions[:extra])
+    else:
+        contribution = sum(values)
+        if case.kernel in ("map-lookup", "map-remove-restore"):
+            contribution += size * 4
+
+        def digest(work):
+            return seed + work * contribution
+
+    return digest(iterations), digest(iterations // 20 + 1), data
 
 
 def methods_oracle(kernel, iterations, seed):
