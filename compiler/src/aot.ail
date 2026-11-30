@@ -14,7 +14,7 @@ import { mapEntryStore, rangedMapLookupEntry } from "./map-loops.ail";
 import { consumingEntry, scopeBufferSlot } from "./ownership.ail";
 import { isBufferAllocator, isBufferByteAppender, isBufferByteReader, isBufferLengthReader, isBytesEqualityHelper } from "./core-byte-reader.ail";
 import { afterLoopScratch, boundedLoopIndex, boundedLoopLimit, byteLoopCall, byteLoopHandle, byteLoopHandleCopy, byteLoopIndexCopy, byteLoopSum,
-    loopArgumentSources, loopArgumentStart, loopHasArenaCalls, loopHasInlineCalls, loopInlineSaved, loopRegisterSlot,
+    loopArgumentSources, loopArgumentStart, loopDirectArena, loopHasInlineCalls, loopUsesArena, loopInlineSaved, loopRegisterSlot,
     loopWritesRegister, planLoopRegisters,
     rawLoopBase, rawLoopBaseSlot, rawLoopIndirect, rawLoopSum, rawLoopTargetBase, rawLoopTargetBaseSlot,
     rawLoopUpdateDelta, sequenceLoopReader, utf8LoopTotal } from "./core-loop.ail";
@@ -350,10 +350,10 @@ function loopTrap(error) {
     return memory[target];
 }
 
-function readValueCell(target, cell, cachedArena) {
+function readValueCell(target, cell, cachedArena, accumulator) {
     const mapped = label();
     const done = label();
-    loadRegister(0, cell);
+    if (cell !== accumulator) { loadRegister(0, cell); }
     if (cachedArena) {
         emitBytes(0xd8394c, 3); // cmp rax, r11
     } else {
@@ -470,6 +470,13 @@ function zeroExtendingMask(mask) {
 
 function scalarImmediate(op, target, source, value, accumulator, flagsOnly) {
     if (accumulator !== source) { loadRegister(0, source); }
+    if (op === 108 && (value === 2 || value === 4 || value === 8)) {
+        // A wrapping multiply by a small power of two needs only a shift.
+        if (value === 2) { emitBytes(0xe0d148, 3); } // shl rax, 1
+        else { emitBytes(0xe0c148, 3); emitByte(2 + (value === 8)); }
+        storeRegister(target);
+        return;
+    }
     if (op === 111 && value >= 0) {
         zeroExtendingMask(value);
         storeRegister(target);
@@ -1039,8 +1046,12 @@ function inlineValueCall(entry) {
 }
 
 function conditionalJump(slot, target, accumulator, comparison) {
-    if (accumulator === slot && comparison) {
+    if (accumulator === slot) {
         // setcc, movzx and the slot store preserve the original flags.
+        if (!comparison) {
+            emitBytes(0xc08548, 3); // test rax, rax
+            comparison = 0x84;
+        }
         branch(comparison, target);
         return;
     }
@@ -1127,8 +1138,8 @@ function emitInlinedBlock(start, end, base, done, depth, windows, ownerLive: u64
                     if (buffer >= 0) { buffer = inlineSlot(buffer); }
                 }
                 ownershipInstruction(op, a, b, c, windows, ownedInlineLive(index, ownerLive), buffer);
-            } else if (op === 33 && c === 57) { readValueCell(a, inlineSlot(1), true); }
-            else if (op === 33) { storeValueCell(a, inlineSlot(1), inlineSlot(2), true); }
+            } else if (op === 33 && c === 57) { readValueCell(a, b, true, accumulator); }
+            else if (op === 33) { storeValueCell(a, b, inlineSlot(2), true); }
             else if (index === compareOnly) {
                 if (immediateScalar(op)) { scalarImmediate(op, a, b, c, accumulator, true); }
                 else { binary(op, a, b, c, accumulator, true); }
@@ -1140,7 +1151,8 @@ function emitInlinedBlock(start, end, base, done, depth, windows, ownerLive: u64
 
             accumulator = -1;
             comparison = 0;
-            if ((op >= 2 && op <= 10) || unsignedCoreOperation(op) || op === 103 || powerOfTwoDivision(op) || immediateScalar(op)) {
+            if ((op >= 2 && op <= 10) || unsignedCoreOperation(op) || op === 103 || powerOfTwoDivision(op)
+                || immediateScalar(op) || (op === 33 && c === 57)) {
                 accumulator = a;
                 if (op === 9 || op === 109) { comparison = 0x85; }
                 if (op === 10 || op === 110) { comparison = 0x8d; }
@@ -1722,8 +1734,15 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
         }
         storeRegister(a);
     } else if (op === 33) {
-        if (c === 57) { readValueCell(a, 1, false); }
-        else if (c === 58) { storeValueCell(a, 1, 2, false); }
+        if (c === 57 || c === 58) {
+            const cachedArena = memory[196] && loopDirectArena();
+            if (c === 57) { readValueCell(a, b, cachedArena, accumulator); }
+            else {
+                let value = 2;
+                if (cachedArena) { value = loopOperand(value); }
+                storeValueCell(a, b, value, cachedArena);
+            }
+        }
         else if (c === 106) { call(compareBytesLabel()); storeRegister(a); }
         else if (c === 107) { call(findByteLabel()); storeRegister(a); }
         else { loadRegister(0, b); call(recordIoLabel()); storeRegister(a); }
@@ -7652,7 +7671,7 @@ function emitCoreRange(start, end, windows) {
             accumulator = -1;
             comparison = 0;
             if (memory[42] && ((op >= 2 && op <= 10) || unsignedCoreOperation(op)
-                || powerOfTwoDivision(op) || immediateScalar(op))) {
+                || powerOfTwoDivision(op) || immediateScalar(op) || (op === 33 && c === 57))) {
                 accumulator = a;
                 if (op === 9 || op === 109) { comparison = 0x85; } // jne after eq
                 if (op === 10 || op === 110) { comparison = 0x8d; } // jge after signed lt
@@ -7703,7 +7722,8 @@ function emitRegisterLoop(start, exit, windows) {
     bind(instructionLabel(start));
     memory[197] = start;
     memory[208] = 0;
-    memory[209] = loopHasInlineCalls() + loopHasArenaCalls();
+    memory[209] = 0;
+    if (loopHasInlineCalls()) { memory[209] = 1 + loopUsesArena(); }
     memory[211] = 0;
     const utf8Total = utf8LoopTotal();
     if (utf8Total) { emitUtf8SumLoop(start, exit, windows, utf8Total); return; }
@@ -7755,7 +7775,7 @@ function emitRegisterLoop(start, exit, windows) {
     memory[202] = 0;
     memory[203] = 0;
     memory[224] = 0; // cold integer range failure
-    if (memory[209] === 2 && !memory[211]) { loadArenaRegisters(); }
+    if (loopUsesArena() && !memory[211]) { loadArenaRegisters(); }
     bind(memory[199]);
     emitLoopBlocks(start, exit, windows);
     if (memory[201] || memory[202] || memory[203] || memory[224]) { jump(memory[200]); }
