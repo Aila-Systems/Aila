@@ -15,7 +15,7 @@ targets = (
 )
 diagnostics = (
     ("!#unknown\n!#unknown\n", "ASM001", 1, 1),
-    ("!#asm aarch64\n!#asm\n", "ASM002", 1, 7),
+    ("!#asm invalidcpu\n!#asm\n", "ASM002", 1, 7),
     ("function test() {\n    !#asm\n}\n", "ASM003", 2, 5),
     ("!#asm\n    nop\n!#asm\n", "ASM004", 2, 5),
     ("!#asm\n    xor r16d, eax\n!#asm\n", "ASM005", 2, 9),
@@ -43,6 +43,7 @@ def invoke(*arguments, status=0):
 with TemporaryDirectory(prefix="aila-asm-") as directory:
     work = Path(directory)
     source = root / "compiler/tests/asm-emission.aila"
+    other_targets = root / "compiler/tests/asm-targets.aila"
     invalid = work / "invalid.aila"
     overflow_line = next(
         line for line, text in enumerate(source.read_text().splitlines(), 1)
@@ -62,6 +63,9 @@ with TemporaryDirectory(prefix="aila-asm-") as directory:
         for profile in ((), ("--release",)):
             invoke(compiler, "--target", target, "--manifest-path", root / "compiler/aila.toml",
                    source, "-o", image, *profile)
+            other_image = image.with_name("asm-targets" + image.suffix)
+            invoke(compiler, "--target", target, "--manifest-path", root / "compiler/aila.toml",
+                   other_targets, "-o", other_image, *profile)
             if runner is None:
                 continue
             invoke(*runner, image)
@@ -69,5 +73,6 @@ with TemporaryDirectory(prefix="aila-asm-") as directory:
             assert not overflow.stdout
             expected = f"asm:{overflow_line}:17: ASM006 immediate out of range".encode()
             assert expected in overflow.stderr, overflow.stderr
+            invoke(*runner, other_image)
         print(f"{target}: diagnostics and debug/release builds PASS, "
               f"execution {'PASS' if runner is not None else 'NOT_RUN (no runner)'}")
