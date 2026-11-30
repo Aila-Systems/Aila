@@ -158,7 +158,7 @@ If that anonymous subscriber comes back and asks what works so far, I have a lis
 | A working utility and service | [Streaming CSV to JSON](examples/csv-json/README.md) · [SQLite-backed HTTP service](examples/sqlite-http/README.md) |
 | Building for another platform | `native/aila targets` · [Linux, Windows, and macOS support](tech_doc/BACKLOG-MULTIPLATFORM-BUILD.md) |
 
-[Language syntax](tech_doc/SYNTAX.md) · [Standard library](stdlib/README.md) · [Files and sockets](tech_doc/IO.md) · [Calling C and C++](tech_doc/FFI.md)
+[User guide](userdoc/en/README.md) · [Language syntax](tech_doc/SYNTAX.md) · [Standard library](stdlib/README.md) · [Files and sockets](tech_doc/IO.md) · [Calling C and C++](tech_doc/FFI.md)
 
 ## License
 

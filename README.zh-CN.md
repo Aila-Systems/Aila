@@ -158,7 +158,7 @@ First behavioral difference at event 2: 11:55 12:02 P2
 | 能运行的工具和服务 | [流式 CSV 转 JSON](examples/csv-json/README.md) · [基于 SQLite 的 HTTP 服务](examples/sqlite-http/README.md) |
 | 为其他平台构建应用 | `native/aila targets` · [Linux、Windows 和 macOS 支持](tech_doc/BACKLOG-MULTIPLATFORM-BUILD.md) |
 
-[语言语法](tech_doc/SYNTAX.md) · [标准库](stdlib/README.md) · [文件与套接字](tech_doc/IO.md) · [调用 C 和 C++](tech_doc/FFI.md)
+[用户指南](userdoc/zh-CN/README.md) · [语言语法](tech_doc/SYNTAX.md) · [标准库](stdlib/README.md) · [文件与套接字](tech_doc/IO.md) · [调用 C 和 C++](tech_doc/FFI.md)
 
 ## 许可证
 

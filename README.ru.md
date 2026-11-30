@@ -158,7 +158,7 @@ First behavioral difference at event 2: 11:55 12:02 P2
 | Утилита и сервис на Aila | [Потоковый CSV → JSON](examples/csv-json/README.md) · [HTTP-сервис с SQLite](examples/sqlite-http/README.md) |
 | Сборка для другой платформы | `native/aila targets` · [Возможности Linux, Windows и macOS](tech_doc/BACKLOG-MULTIPLATFORM-BUILD.md) |
 
-[Синтаксис языка](tech_doc/SYNTAX.md) · [Стандартная библиотека](stdlib/README.md) · [Файлы и сокеты](tech_doc/IO.md) · [Вызовы C и C++](tech_doc/FFI.md)
+[Руководство пользователя](userdoc/ru/README.md) · [Синтаксис языка](tech_doc/SYNTAX.md) · [Стандартная библиотека](stdlib/README.md) · [Файлы и сокеты](tech_doc/IO.md) · [Вызовы C и C++](tech_doc/FFI.md)
 
 ## Лицензия
 
