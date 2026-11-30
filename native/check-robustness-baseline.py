@@ -2,16 +2,28 @@
 
 import argparse
 import difflib
+import gzip
 import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = "0692d4a955bac5c5a4632a3d00e3b37e4e2393b0"
 EXPECTED = ROOT / "tech_doc/compiler-robustness/v0.1.0.json"
+FIXTURES = ROOT / "native/fixtures/robustness-v0.1.0.tar.gz"
+NATIVE_CASES = (
+    "unsigned", "signed-widths", "floats", "ownership", "release-call-frames",
+    "release-take-inline", "try", "state-permissions",
+)
+PACKET_FILES = ("position.aila", "position-regression.aila", "late-packet.trace")
+FIXTURE_PATHS = (
+    *(f"tests/native/{name}.aila" for name in NATIVE_CASES),
+    *(f"examples/packet/{name}" for name in PACKET_FILES),
+)
 EXIT_OK = 0
 
 
@@ -25,13 +37,21 @@ def require(result):
     return result.stdout
 
 
-def unpack_release(path):
+def archive_release(paths=()):
     git_root = Path(os.fsdecode(require(command(["git", "rev-parse", "--show-toplevel"])).strip()))
-    archive = require(command(["git", "archive", RELEASE], cwd=git_root))
+    return require(command(["git", "archive", RELEASE, *paths], cwd=git_root))
+
+
+def unpack_inputs(path, record_release):
     path.mkdir()
-    require(command(["tar", "-x", "-C", path], data=archive))
-    if not (path / "examples/packet/late-packet.trace").is_file():
-        raise RuntimeError(f"release corpus is missing from {RELEASE}")
+    if record_release:
+        archive = archive_release()
+        require(command(["tar", "-x", "-C", path], data=archive))
+    else:
+        require(command(["tar", "-xzf", FIXTURES, "-C", path]))
+    for fixture in FIXTURE_PATHS:
+        if not (path / fixture).is_file():
+            raise RuntimeError(f"release corpus is missing {fixture} from {RELEASE}")
 
 
 def normalize(data, paths):
@@ -77,10 +97,7 @@ def collect(repository, compiler, release, work, reference_core=None):
     cases = {
         "units": imports,
         "safe": safe,
-        **{name: release / f"tests/native/{name}.aila" for name in (
-            "unsigned", "signed-widths", "floats", "ownership", "release-call-frames",
-            "release-take-inline", "try", "state-permissions",
-        )},
+        **{name: release / f"tests/native/{name}.aila" for name in NATIVE_CASES},
     }
     for profile in ("debug", "release"):
         for name, path in cases.items():
@@ -132,9 +149,7 @@ def collect(repository, compiler, release, work, reference_core=None):
     results["core/previous-image"] = protected.read_bytes().decode("ascii")
 
     packet = release / "examples/packet"
-    baseline, regression, trace = (packet / name for name in (
-        "position.aila", "position-regression.aila", "late-packet.trace",
-    ))
+    baseline, regression, trace = (packet / name for name in PACKET_FILES)
     results["trace/replay"] = record(cli, "run", baseline, trace)
     results["trace/equal"] = record(cli, "compare", "--json", baseline, baseline, trace, json_stdout=True)
     results["trace/divergent"] = record(cli, "compare", "--json", baseline, regression, trace, json_stdout=True)
@@ -148,13 +163,19 @@ def json_text(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "target/native/ailac")
-    parser.add_argument("--record-release", action="store_true")
+    records = parser.add_mutually_exclusive_group()
+    records.add_argument("--record-release", action="store_true")
+    records.add_argument("--record-fixtures", action="store_true")
     args = parser.parse_args()
+    if args.record_fixtures:
+        with gzip.GzipFile(fileobj=sys.stdout.buffer, mode="wb", mtime=0) as stream:
+            stream.write(archive_release(FIXTURE_PATHS))
+        return
     expected = None if args.record_release else json.loads(EXPECTED.read_text())
     with TemporaryDirectory(prefix="aila-robustness-") as directory:
         root = Path(directory)
         release = root / "release"
-        unpack_release(release)
+        unpack_inputs(release, args.record_release)
         work = root / "cases"
         work.mkdir()
         if args.record_release:

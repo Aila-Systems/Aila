@@ -6,6 +6,8 @@
 
 ```sh
 mkdir -p target
+python3 native/check-robustness-baseline.py --record-fixtures > target/robustness-fixtures.tar.gz
+cmp target/robustness-fixtures.tar.gz native/fixtures/robustness-v0.1.0.tar.gz
 python3 native/check-robustness-baseline.py --record-release > target/robustness-release.json
 cmp target/robustness-release.json tech_doc/compiler-robustness/v0.1.0.json
 
@@ -14,7 +16,7 @@ python3 native/check-robustness-baseline.py --compiler target/native/ailac
 python3 native/compiler-layout-inventory.py > target/compiler-layout.tsv
 ```
 
-Драйвер извлекает старые входы из зафиксированной Git-ревизии. Тот же корпус компилируется обоими компиляторами в `debug` и `release`. Результат записывает статус, stdout и stderr. Для JSON сохраняются поля и значения, а пути временной директории заменяются префиксами `<case>`, `<release>` и `<repository>`. Проверка Core собирает исходник снова, сверяет байты и отдельно исполняет архивированную запись версии 1. Повреждённая запись проверяет сохранность уже опубликованного результата.
+Драйвер использует слепок входов из зафиксированной Git-ревизии. Проверка кандидата работает и в исходном архиве релиза. Повторная запись эталона и входов использует локальную историю Git. Тот же корпус компилируется обоими компиляторами в `debug` и `release`. Результат записывает статус, stdout и stderr. Для JSON сохраняются поля и значения, а пути временной директории заменяются префиксами `<case>`, `<release>` и `<repository>`. Проверка Core собирает исходник снова, сверяет байты и отдельно исполняет архивированную запись версии 1. Повреждённая запись проверяет сохранность уже опубликованного результата.
 
 Один GPS-пакетный пример проверяет воспроизведение, совпадение исходной версии с собой и расхождение с нарушением свойства. До запуска матрицы ROB-06 эталон `v0.1.0` фиксирует исполнение на Linux x86-64. Для Windows x86-64 интерфейс оракула свойств сообщает `TARGET006`. Наличие сборки macOS arm64 и нативного запуска учитывается отдельно. Для Linux AArch64 и RISC-V эмуляция зависит от наличия QEMU на стенде.
 
