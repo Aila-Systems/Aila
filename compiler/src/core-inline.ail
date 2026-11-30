@@ -2,7 +2,7 @@ import { arenaRead, arenaWrite, coreCell, coreRecord } from "./core.ail";
 import { coreBlockBranch, coreBlockCatch, coreBlockEnd, coreBlockEntry, coreBlockFallthrough, coreBlockReachable,
     coreLeafResult, coreUniqueFallthrough } from "./core-flow.ail";
 import { coreBlockLiveIn, coreCallLiveSlots, coreInstructionWrites } from "./core-liveness.ail";
-import { immediateScalar, powerOfTwoDivision } from "./core-operands.ail";
+import { bitwiseScalar, immediateScalar, powerOfTwoDivision } from "./core-operands.ail";
 
 function slotBit(slot) -> u64 { return u64ShiftLeft(1u64, slot); }
 function touches(slots: u64, slot) { return u64And(slots, slotBit(slot)) !== 0u64; }
@@ -122,7 +122,7 @@ export function bufferRelayInput(entry, call) {
     return 0;
 }
 
-function saveInlineMap(written: u64, saved: u64, incoming: u64, preferRegisters, inLoop, fixed: u64) {
+function saveInlineMap(written: u64, saved: u64, incoming: u64, preferRegisters, inLoop, fixed: u64, divides) {
     // Keep all original inputs available while copying them into fresh slots.
     const reserved = u64Or(u64Or(written, saved), u64Or(incoming, fixed));
     const conflicts = u64And(written, saved);
@@ -135,7 +135,8 @@ function saveInlineMap(written: u64, saved: u64, incoming: u64, preferRegisters,
     while (slot < 64) {
         let mapped = slot;
         const register = scratchRegister(allocated, inLoop);
-        if (preferRegisters && register && touches(used, slot)) {
+        // x86-64 division overwrites RDX along with the result in RAX.
+        if (preferRegisters && register && (!divides || register !== 2) && touches(used, slot)) {
             mapped = 0 - register;
             allocated = allocated + 1;
         } else if (touches(conflicts, slot)) {
@@ -150,14 +151,15 @@ function saveInlineMap(written: u64, saved: u64, incoming: u64, preferRegisters,
     return true;
 }
 
-// Clone a bounded forward graph of scalar instructions and private reads.
-// A negative end denotes a straight-line body that needs no arena registers.
-function planInlineWithRegisters(entry, saved: u64, loopMode, owned) {
+// Clone a local graph of scalar instructions and private reads. A negative
+// end denotes a straight-line body that needs no arena registers.
+function planInlineWithRegisters(entry, saved: u64, loopMode, owned, arenaLeaf) {
     if (saved === 0u64) { return 0; }
-    const limit = entry + 96;
+    const limit = entry + 96 + 32 * arenaLeaf;
     let written = 0u64;
     let readsArena = false;
     let straightLine = true;
+    let divides = false;
     let instructions = 0;
     let block = entry;
     let needed = entry;
@@ -168,7 +170,7 @@ function planInlineWithRegisters(entry, saved: u64, loopMode, owned) {
         if (end <= block || end > limit) { return 0; }
         if (coreBlockReachable(block)) {
             const branch = coreBlockBranch(block);
-            if (branch >= 0 && branch <= block) { return 0; }
+            if (branch >= 0 && branch <= block && (!arenaLeaf || branch < entry)) { return 0; }
             if (branch >= 0) { straightLine = false; }
             const next = coreBlockFallthrough(block);
             if (next < 0) {
@@ -183,20 +185,22 @@ function planInlineWithRegisters(entry, saved: u64, loopMode, owned) {
                 const op = coreCell(at);
                 const a = coreCell(at + 1);
                 if (op !== 35) { instructions = instructions + 1; }
+                const division = op === 7 || op === 8;
                 if ((op >= 2 && op <= 6) || op === 9 || op === 10 || op === 66 || op === 78 || op === 103
-                    || powerOfTwoDivision(op) || immediateScalar(op)) {
-                        written = u64Or(written, slotBit(a));
-                    } else if (owned && ((op === 36 && coreCell(at + 3) > 0) || (op === 37 && a > 0)
-                        || op === 38 || op === 39 || op === 114 || op === 7 || op === 8
-                        || (op === 19 && !coreCell(at + 3)))) {
-                        written = u64Or(written, coreInstructionWrites(index));
-                    } else if (op === 33 && coreCell(at + 3) === 57) {
-                        if (owned) { return 0; }
-                        readsArena = true;
-                        written = u64Or(written, slotBit(a));
-                    } else if (op === 19 && !coreCell(at + 2) && !coreCell(at + 3) && coreLeafResult(a)) {
-                        written = u64Or(written, 1u64);
-                    } else if (op !== 11 && op !== 12 && op !== 14 && op !== 27 && op !== 35) { return 0; }
+                    || powerOfTwoDivision(op) || immediateScalar(op)
+                    || (arenaLeaf && (bitwiseScalar(op) || division || op === 76 || op === 77))) {
+                    divides = divides || division;
+                    written = u64Or(written, slotBit(a));
+                } else if (owned && ((op === 36 && coreCell(at + 3) > 0) || (op === 37 && a > 0)
+                    || op === 38 || op === 39 || op === 114 || division || (op === 19 && !coreCell(at + 3)))) {
+                    written = u64Or(written, coreInstructionWrites(index));
+                } else if (op === 33 && coreCell(at + 3) === 57) {
+                    if (owned) { return 0; }
+                    readsArena = true;
+                    written = u64Or(written, slotBit(a));
+                } else if (!arenaLeaf && op === 19 && !coreCell(at + 2) && !coreCell(at + 3) && coreLeafResult(a)) {
+                    written = u64Or(written, 1u64);
+                } else if (op !== 11 && op !== 12 && op !== 14 && op !== 27 && op !== 35) { return 0; }
                 index = index + 1;
             }
         }
@@ -206,25 +210,29 @@ function planInlineWithRegisters(entry, saved: u64, loopMode, owned) {
     if (owned) {
         // Nested calls and resource helpers keep their ABI slots. Map the
         // inlined locals around the callers' live values, including catches.
-        if (u64ShiftRight(incoming, 9) !== 0u64 || !saveInlineMap(written, saved, incoming, false, false, 0x1feu64)) {
+        if (u64ShiftRight(incoming, 9) !== 0u64
+            || !saveInlineMap(written, saved, incoming, false, false, 0x1feu64, false)) {
             return 0;
         }
         return block;
     }
     if (!readsArena && (!straightLine || instructions > 8
         || coreCell(coreRecord(block - 1)) !== 14)) { return 0; }
-    if (!saveInlineMap(written, saved, incoming, !readsArena || block - entry >= 16, loopMode, 0u64)) { return 0; }
+    if (!saveInlineMap(written, saved, incoming, !readsArena || block - entry >= 16, loopMode, 0u64, divides)) { return 0; }
     if (!readsArena) { return 0 - block; }
     return block;
 }
 
-export function planInlineCall(entry, saved: u64) { return planInlineWithRegisters(entry, saved, false, false); }
+export function planInlineCall(entry, saved: u64) { return planInlineWithRegisters(entry, saved, false, false, false); }
+// The private lookup has a backedge and division, with no nested calls
+// or arena mutations. Keep the ordinary planner for other call sites.
+export function planArenaLeafCall(entry, saved: u64) { return planInlineWithRegisters(entry, saved, false, false, true); }
 export function planLoopInlineCall(entry, saved: u64, arena) {
     // The wider scratch set is available only when the whole loop leaves
     // R10 and R11 free of arena bounds.
-    return planInlineWithRegisters(entry, saved, 2 - arena, false);
+    return planInlineWithRegisters(entry, saved, 2 - arena, false, false);
 }
-export function planOwnedInlineCall(entry, saved: u64) { return planInlineWithRegisters(entry, saved, false, true); }
+export function planOwnedInlineCall(entry, saved: u64) { return planInlineWithRegisters(entry, saved, false, true, false); }
 
 export function ownedInlineLive(index, caller: u64) -> u64 {
     let live = coreCallLiveSlots(index);
