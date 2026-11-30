@@ -1,0 +1,165 @@
+import { arenaRead, arenaWrite, coreCell, coreRecord, ffiMode } from "./core.ail";
+import { buildCoreFlow, coreBlockEnd, coreBlockException, coreBlockFallthrough,
+    coreBlockReachable, coreUniqueFallthrough, resetCoreFlow, setInstruction } from "./core-flow.ail";
+import { analyzeCoreLiveSets, coreBlockLiveIn, coreInstructionReads, coreInstructionWrites } from "./core-liveness.ail";
+import { bitwiseScalar, pureScalarOperation } from "./core-operands.ail";
+import { findFunction, functionCell } from "./frontend.ail";
+import { initializedOwner, soleObjectScopeOwner } from "./ownership.ail";
+import { availableSlots, boxedCall, fieldSlot, intersects, slotBit, without } from "./scalar-records.ail";
+
+// Area 13 interleaves trace cells and scalar replacement sites. Borrowed
+// slices use 7 mod 8, with a header marking units with a candidate.
+function cell(at) { return (at + 1) * 8 + 7; }
+function site(at) { return arenaRead(13, cell(at)); }
+function setSite(at, value) { arenaWrite(13, cell(at), value); }
+
+export function rememberBorrowedSlice(at, source) {
+    setSite(-1, 1);
+    setSite(at, source);
+}
+
+export function rememberSliceReader(at, indexed) { setSite(at, -1 - indexed); }
+
+// Each plan is stamped with its constructor. Failed proofs leave Core alone.
+function planCell(limit, offset, field) { return cell(limit + 1 + offset * 2 + field); }
+
+function planReader(limit, first, at, kind) {
+    const offset = at - first;
+    arenaWrite(13, planCell(limit, offset, 0), first + 1);
+    arenaWrite(13, planCell(limit, offset, 1), kind);
+}
+
+function arithmetic(op) {
+    return pureScalarOperation(op) || bitwiseScalar(op) || op === 7 || op === 8
+        || (op >= 45 && op <= 66);
+}
+
+// Only a newly attached local slice from an immutable view is eligible.
+// Follow its aliases to the end of its owning scope along a linear path.
+function planSlice(first, block, limit, source) {
+    const next = first + 1;
+    if (!boxedCall(first) || coreBlockEnd(block) !== next || coreUniqueFallthrough(block) !== next) { return 0; }
+    const move = coreRecord(next);
+    const attach = coreRecord(next + 2);
+    const binding = coreCell(move + 1);
+    if (coreCell(move) !== 3 || coreCell(move + 2) !== 0 || coreCell(coreRecord(next + 1)) !== 35
+        || coreCell(attach) !== 36 || coreCell(attach + 1) !== binding || coreCell(attach + 2) !== 5
+        || coreBlockEnd(next) !== next + 3 || !initializedOwner(next + 2)) { return 0; }
+    const depth = coreCell(attach + 3);
+    const startMove = coreRecord(first - 2);
+    const endMove = coreRecord(first - 1);
+    if (coreCell(startMove) !== 3 || coreCell(startMove + 1) !== 2
+        || coreCell(endMove) !== 3 || coreCell(endMove + 1) !== 3) { return 0; }
+    const start = coreCell(startMove + 2);
+    const end = coreCell(endMove + 2);
+    if (start < 9 || end < 9 || start === binding || end === binding || source === binding) { return 0; }
+    let aliases = u64Or(slotBit(binding), 1u64);
+    // Removing the attach and adding an indexed-read argument change the
+    // contents of ABI slots. No remaining instruction may observe them.
+    let stale = coreInstructionWrites(next + 2);
+    let reserved = u64Or(0x1ffu64, u64Or(slotBit(source), slotBit(binding)));
+    reserved = u64Or(reserved, u64Or(slotBit(start), slotBit(end)));
+    block = next;
+    let at = next + 3;
+    let boundary = at;
+    while (at < limit && at - first < 192) {
+        if (at === boundary) {
+            if (coreUniqueFallthrough(block) !== at) { return 0; }
+            block = at;
+            boundary = coreBlockEnd(block);
+        }
+        const row = coreRecord(at);
+        const op = coreCell(row);
+        if (op === 37 && coreCell(row + 1) <= depth) {
+            if (coreBlockException(block) >= 0 || at + 1 !== boundary) { return 0; }
+            const live = coreBlockLiveIn(coreBlockFallthrough(block));
+            if (intersects(without(u64Or(stale, aliases), coreInstructionWrites(at)), live)) { return 0; }
+            const slots = availableSlots(u64Or(reserved, live), 1);
+            if (slots === 0u64) { return 0; }
+            arenaWrite(13, cell(limit), fieldSlot(slots, 0));
+            return at;
+        }
+
+        const reads = coreInstructionReads(at);
+        const writes = coreInstructionWrites(at);
+        if (intersects(writes, slotBit(source))) { return 0; }
+        reserved = u64Or(reserved, u64Or(reads, writes));
+        const aliasRead = intersects(reads, aliases);
+        if (boxedCall(at)) {
+            const kind = site(at);
+            if ((kind !== -1 && kind !== -2) || !intersects(aliases, 2u64)) { return 0; }
+            if (kind === -2) {
+                if (coreCell(coreRecord(at - 1)) !== 35 || intersects(stale, 6u64)
+                    || intersects(aliases, 4u64)) { return 0; }
+                stale = u64Or(stale, 8u64);
+                aliases = without(aliases, 8u64);
+            }
+            planReader(limit, first, at, kind);
+        } else if (!arithmetic(op) || (aliasRead && op !== 3) || intersects(stale, reads)) { return 0; }
+        stale = without(stale, writes);
+        aliases = without(aliases, writes);
+        if (aliasRead && op === 3) { aliases = u64Or(aliases, writes); }
+        at = at + 1;
+    }
+    return 0;
+}
+
+function makeEmpty(at) { setInstruction(coreRecord(at), 35, 0, 0, 0); }
+
+function replaceSlice(first, cleanup, limit, open, indexed) {
+    const length = arenaRead(13, cell(limit));
+    const start = coreCell(coreRecord(first - 2) + 2);
+    const end = coreCell(coreRecord(first - 1) + 2);
+    setInstruction(coreRecord(first), 19, open, 0, 0);
+    setInstruction(coreRecord(first + 2), 5, length, end, start);
+    makeEmpty(first + 3);
+    let at = first + 4;
+    while (at < cleanup) {
+        const offset = at - first;
+        if (arenaRead(13, planCell(limit, offset, 0)) === first + 1) {
+            if (arenaRead(13, planCell(limit, offset, 1)) === -1) {
+                setInstruction(coreRecord(at), 3, 0, length, 0);
+            } else {
+                setInstruction(coreRecord(at - 1), 3, 3, length, 0);
+                setInstruction(coreRecord(at), 19, indexed, 0, 0);
+            }
+        }
+        at = at + 1;
+    }
+    if (soleObjectScopeOwner(cleanup) === initializedOwner(first + 3)) {
+        if (!intersects(coreBlockLiveIn(cleanup + 1), coreInstructionWrites(cleanup))) { makeEmpty(cleanup); }
+    }
+}
+
+export function optimizeBorrowedSlices() {
+    if (!site(-1) || ffiMode()) { return; }
+    const open = findFunction(memory[88], 951808);
+    const indexed = findFunction(memory[88], 951840);
+    if (!open || !indexed) { return; }
+    const limit = memory[3];
+    let at = 0;
+    while (at < limit) {
+        if (coreCell(coreRecord(at)) === 13) { return; }
+        at = at + 1;
+    }
+    if (!coreBlockEnd(0)) { buildCoreFlow(); }
+    analyzeCoreLiveSets();
+    let changed = false;
+    let block = 0;
+    at = 0;
+    while (at < limit) {
+        while (at >= coreBlockEnd(block)) { block = coreBlockEnd(block); }
+        const source = site(at);
+        let cleanup = 0;
+        if (source > 0 && coreBlockReachable(block)) { cleanup = planSlice(at, block, limit, source); }
+        if (cleanup) {
+            replaceSlice(at, cleanup, limit, functionCell(open + 1), functionCell(indexed + 1));
+            changed = true;
+            at = cleanup;
+        } else { at = at + 1; }
+    }
+    if (changed) {
+        resetCoreFlow(limit);
+        buildCoreFlow();
+    }
+}

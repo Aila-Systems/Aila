@@ -53,6 +53,11 @@ cmp "$work/expected" "$work/actual"
 printf 'remainder loops ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+"$compiler" --release tests/native/release-borrowed-slices.ail -o "$work/borrowed-slices"
+"$work/borrowed-slices" > "$work/actual"
+printf 'borrowed slices ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 "$compiler" --release tests/native/release-take-inline.ail -o "$work/take-inline"
 "$work/take-inline" > "$work/actual"
 printf 'take inlining ok\n' > "$work/expected"
