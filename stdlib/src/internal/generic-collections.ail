@@ -1,5 +1,6 @@
-import { appendExistingCollectionWord, collectionValueBase, collectionRoot, collectionSliceRoot,
-    collectionWordCell, liveBuffer, objectRead, objectWrite, ownedWordStorageBase, rememberListLength, storeIndexedMapEntry,
+import { appendExistingCollectionWord, buildOwnedMapIndex, collectionValueBase, collectionRoot, collectionSliceRoot,
+    collectionWordCell, insertOwnedMapWord, liveBuffer, mapBucketIndex, objectRead, objectWrite, ownedWordStorageBase,
+    rebuildMapIndexInPlace, rememberListLength, scalarMapHash, storeIndexedMapEntry,
     wordStorageBaseCapacity, wordStorageCapacity, wordStorageCell, wordStorageCopyForward,
     wordStorageDrop, wordStorageListHighWater, wordStorageNew, wordStoragePrefix, wordStorageRead,
     wordStorageSlotCapacity, wordStorageSlotGrowInPlace, wordStorageSlotPrefix, wordStorageSlotShared,
@@ -215,10 +216,7 @@ function keyMatches(left, right, representation) {
 }
 
 function keyHash(key, representation) {
-    if (representation !== 2) {
-        const bits = u64FromBits(key);
-        return u64Bits(u64Xor(bits, u64ShiftRight(bits, 32))) * 0x9e3779b9;
-    }
+    if (representation !== 2) { return scalarMapHash(key); }
     let hash = 0;
     let index = 0;
     const length = readCell(key);
@@ -229,15 +227,9 @@ function keyHash(key, representation) {
     return hash;
 }
 
-function bucketIndex(hash, size) {
-    const index = hash % size;
-    if (index < 0) { return index + size; }
-    return index;
-}
-
 function bucketCell(entries, buckets, size, length, key, hash, representation) {
     if (size <= 0) { throw -2101; }
-    let index = bucketIndex(hash, size);
+    let index = mapBucketIndex(hash, size);
     while (true) {
         const cell = buckets + index * 2;
         const entry = readCell(cell);
@@ -262,31 +254,7 @@ function fillBuckets(fields, buckets) {
     const entries = wordStoragePrefix(storage, mapWords(length));
     const bucketBase = wordStoragePrefix(buckets, size);
     if (length && size <= 0) { throw -2101; }
-    let index = 0;
-    while (index < size) {
-        storeCell(bucketBase + index * 2, 0);
-        index = index + 1;
-    }
-    // The entry array already contains unique keys. Rebuild follows the
-    // same probe order as lookup and needs only the hash and an empty cell.
-    const mask = u64FromBits(size - 1);
-    const powerOfTwo = u64And(u64FromBits(size), mask) === 0u64;
-    index = 0;
-    while (index < length) {
-        const entry = entries + index * 6;
-        const hash = readCell(entry + 4);
-        let bucket = 0;
-        if (powerOfTwo) { bucket = i64(u64And(u64FromBits(hash), mask)); }
-        else { bucket = bucketIndex(hash, size); }
-        let cell = bucketBase + bucket * 2;
-        while (readCell(cell)) {
-            bucket = bucket + 1;
-            if (bucket === size) { bucket = 0; }
-            cell = bucketBase + bucket * 2;
-        }
-        storeCell(cell, index + 1);
-        index = index + 1;
-    }
+    buildOwnedMapIndex(entries, bucketBase, size, length);
 }
 
 // HashMap uses its spare head field for the base indices of owned storage.
@@ -307,33 +275,45 @@ function ensureMapSpace(fields, required) {
     // Either backing can change before a later allocation fails.
     if (cache) { storeCell(fields + 12, 0); }
     let storage = readCell(fields + 6);
+    let storageSlot = 0;
     let capacity = 0;
-    if (storage) { capacity = wordStorageCapacity(storage) / 3; }
+    if (storage) {
+        storageSlot = liveBuffer(storage);
+        capacity = wordStorageSlotCapacity(storageSlot) / 3;
+    }
     if (required > capacity) {
         capacity = expandedCapacity(capacity, required, maximum);
-        const replacement = wordStorageNew(capacity * 3, 0);
-        const length = readCell(fields) * 3;
-        if (length) {
-            wordStorageCopyForward(storage, 0, replacement, 0, length);
+        if (!storage || !wordStorageSlotGrowInPlace(storageSlot, capacity * 3)) {
+            const replacement = wordStorageNew(capacity * 3, 0);
+            const length = readCell(fields) * 3;
+            if (length) {
+                wordStorageCopyForward(storage, 0, replacement, 0, length);
+            }
+            storeCell(fields + 6, replacement);
+            if (storage) { wordStorageDrop(storage); }
+            storage = replacement;
         }
-        storeCell(fields + 6, replacement);
-        if (storage) { wordStorageDrop(storage); }
-        storage = replacement;
     }
     if (collection === 7) { return; }
     const buckets = readCell(fields + 9);
+    const nextSize = capacity * 2;
     if (buckets) {
-        const size = wordStorageCapacity(buckets);
+        const slot = liveBuffer(buckets);
+        const size = wordStorageSlotCapacity(slot);
         if (size >= required * 2) {
             if (cache) { rememberMapWriteRanges(fields, storage, capacity, buckets, size); }
             return;
         }
+        if (rebuildMapIndexInPlace(slot, storage, readCell(fields), nextSize)) {
+            if (cache) { rememberMapWriteRanges(fields, storage, capacity, buckets, nextSize); }
+            return;
+        }
     }
-    const replacement = wordStorageNew(capacity * 2, 0);
+    const replacement = wordStorageNew(nextSize, 0);
     fillBuckets(fields, replacement);
     storeCell(fields + 9, replacement);
     if (buckets) { wordStorageDrop(buckets); }
-    if (cache) { rememberMapWriteRanges(fields, storage, capacity, replacement, capacity * 2); }
+    if (cache) { rememberMapWriteRanges(fields, storage, capacity, replacement, nextSize); }
 }
 
 export function genericLowerBound(object, key) {
@@ -482,35 +462,9 @@ export function genericPut(object, key, value, nested) {
 function genericScalarPut(object, key, value) -> Option<i64> {
     const fields = collectionValueBase(object);
     const ranges = u64FromBits(readCell(fields + 12));
-    if (ranges !== 0u64) {
-        const length = readCell(fields);
-        const entries = i64(u64And(ranges, 0xffffffffu64));
-        const buckets = i64(u64ShiftRight(ranges, 32));
-        const size = wordStorageBaseCapacity(buckets);
-        if (length >= 0 && length < size / 2) {
-            const hash = keyHash(key, 0);
-            let bucket = bucketIndex(hash, size);
-            let cell = buckets + bucket * 2;
-            let entry = readCell(cell);
-            while (entry) {
-                if (entry < 0 || entry > length) { throw -2101; }
-                const offset = entries + (entry - 1) * 6;
-                if (readCell(offset) === key) {
-                    const previous = readCell(offset + 2);
-                    storeCell(offset + 2, value);
-                    return Option<i64>.Some(previous);
-                }
-                bucket = bucket + 1;
-                if (bucket === size) { bucket = 0; }
-                cell = buckets + bucket * 2;
-                entry = readCell(cell);
-            }
-            storeIndexedMapEntry(fields, cell, entries + length * 6, length + 1, key, value, hash);
-            return Option<i64>.None;
-        }
-    }
     let location = 0;
-    if (ranges === 0u64) { location = tryScalarMapPut(fields, key, value); }
+    if (ranges !== 0u64) { location = insertOwnedMapWord(fields, ranges, key, value); }
+    else { location = tryScalarMapPut(fields, key, value); }
     if (location < 0) { return Option<i64>.None; }
     if (!location) { location = mapLocation(object, key, MapLocation.Insertion); }
     if (location <= 0) {
@@ -531,7 +485,7 @@ function mapValueCellInRanges(ranges, key, nested, shape) {
     const buckets = i64(u64ShiftRight(u64FromBits(ranges), 32));
     const length = i64(u64And(u64FromBits(shape), 0xffffffffu64));
     const size = i64(u64ShiftRight(u64FromBits(shape), 32));
-    let bucket = bucketIndex(keyHash(key, 0), size);
+    let bucket = mapBucketIndex(scalarMapHash(key), size);
     while (true) {
         const entry = readCell(buckets + bucket * 2);
         if (!entry) { return 0; }
