@@ -6,7 +6,7 @@ import { buildCoreFlow, cacheCoreLeaves, coreBlockEnd, coreBlockReachable, coreL
 import { beginNativeWrites, mergeNativeWrites, nativeWriteEdge, nativeWrites, noteNativeWrites } from "./core-clobber.ail";
 import { mayScalarizeResults, optimizeScalarResults, scalarResultCall } from "./scalar-results.ail";
 import { analyzeCoreLiveness, branchOnlyComparison, coreBlockLiveIn, coreCallLiveSlots, coreFlagsOnly,
-    discardDeadCoreValues, markFlagBranches } from "./core-liveness.ail";
+    discardDeadCoreValues, markFlagBranches, throwValueChain } from "./core-liveness.ail";
 import { bufferRelayInput, forwardedArenaCall, inlineSlot, ownedInlineLive, planInlineCall, planLoopInlineCall,
     planOwnedInlineCall } from "./core-inline.ail";
 import { consumingEntry, scopeBufferSlot } from "./ownership.ail";
@@ -117,7 +117,8 @@ function copyBytePairVectorsLabel() { return 46; }
 function copyBytePairScalarLabel() { return 47; }
 function packedBufferReadLabel() { return 48; }
 function packedBufferAppendLabel() { return 49; }
-function runtimeLabelCount() { return 50; }
+function unwindBufferCleanupLabel() { return 50; }
+function runtimeLabelCount() { return 51; }
 function instructionLabel(index) { return runtimeLabelCount() + index; }
 
 function byteScale(index) {
@@ -288,7 +289,11 @@ function registerOperand(op, cpu, slot) {
 }
 
 function loadRegister(cpu, source) { registerOperand(0x8b, cpu, source); }
-function storeRegister(target) { registerOperand(0x89, 0, target); }
+// A result already in RAX needs neither a scratch register nor a Core slot.
+function accumulatorResult() { return -16; }
+function storeRegister(target) {
+    if (target !== accumulatorResult()) { registerOperand(0x89, 0, target); }
+}
 
 // Loop emission uses workspace cell 196 as its active flag, 197..198 for
 // the Core interval, 199..200 for native entry and exit, 201..203 for trap
@@ -1022,6 +1027,7 @@ function copyInlineInputs(entry) {
 function emitInlinedBlock(start, end, base, done, depth, windows, ownerLive: u64) {
     bind(base + start);
     const compareOnly = branchOnlyComparison(start, end - 1, false);
+    const throwChain = throwValueChain(start, end);
     let index = start;
     let accumulator = -1;
     let comparison = 0;
@@ -1070,7 +1076,11 @@ function emitInlinedBlock(start, end, base, done, depth, windows, ownerLive: u64
             else if (index === compareOnly) {
                 if (immediateScalar(op)) { scalarImmediate(op, a, b, c, accumulator, true); }
                 else { binary(op, a, b, c, accumulator, true); }
-            } else { coreInstruction(op, a, b, c, windows, index, accumulator, comparison); }
+            } else {
+                let target = a;
+                if (index >= throwChain && op !== 27) { target = accumulatorResult(); }
+                coreInstruction(op, target, b, c, windows, index, accumulator, comparison);
+            }
 
             accumulator = -1;
             comparison = 0;
@@ -1594,7 +1604,7 @@ function coreInstruction(op, a, b, c, windows, index, accumulator, comparison) {
     else if (op === 25) { beginTry(instructionLabel(a), b); }
     else if (op === 26) { endTry(); }
     else if (op === 27) {
-        loadRegister(0, a);
+        if (accumulator !== a) { loadRegister(0, a); }
         if (memory[196]) { spillLoopRegisters(); }
         call(raiseLabel());
         jump(uncaughtLabel());
@@ -3876,14 +3886,14 @@ function reusePrivateBufferHead(invalid) {
 // Scan the current thread's owners using the same frame and scope conditions
 // as dropResources. If another resource needs releasing, the portable scan
 // resumes on the list with the already-retired buffers removed.
-function bufferCleanupRuntime(invalid) {
+function bufferCleanupRuntime(entry, invalid, unwinding) {
     if (!memory[42] || !memory[110]) { return; }
     const scan = label();
     const outerFrame = label();
     const retire = label();
     const advance = label();
     const done = label();
-    bind(bufferCleanupLabel());
+    bind(entry);
     loadContext(11, valueArenaOffset() + 8);
     emitBytes(0x03ebc149, 4); // shr r11, 3
     emitBytes(0x08fb8349, 4); // cmp r11, 8 (room for the list head)
@@ -3907,19 +3917,24 @@ function bufferCleanupRuntime(invalid) {
     emitBytes(0xc1348d48, 4); // lea rsi, [rcx + rax*8]
     emitBytes(0x487e8b48, 4); // mov rdi, [rsi + 72] (next)
     emitBytes(0x304e8b4c, 4); // mov r9, [rsi + 48] (owner frame)
-    registerOperand(0x3b, 9, 1); // cmp r9, requested frame
+    if (unwinding) { emitBytes(0x4c3b4c, 3); emitBytes(0x0824, 2); } // cmp r9, [rsp + 8] (frame)
+    else { registerOperand(0x3b, 9, 1); }
     branch(0x85, outerFrame);
     emitBytes(0x38568b4c, 4); // mov r10, [rsi + 56] (owner scope)
-    registerOperand(0x3b, 10, 2); // cmp r10, first abandoned scope
+    if (unwinding) { emitBytes(0x543b4c, 3); emitBytes(0x1024, 2); } // cmp r10, [rsp + 16] (scope)
+    else { registerOperand(0x3b, 10, 2); }
     branch(0x8d, retire);
     jump(advance);
 
     bind(outerFrame);
-    registerOperand(0x83, 7, 3); emitByte(0); // cmp unwinding, 0
-    branch(0x84, advance);
+    if (!unwinding) {
+        registerOperand(0x83, 7, 3); emitByte(0); // cmp unwinding, 0
+        branch(0x84, advance);
+    }
     emitBytes(0xc9854d, 3); // test r9, r9 (owner frame)
     branch(0x84, advance);
-    loadRegister(10, 1);
+    if (unwinding) { emitBytes(0x548b4c, 3); emitBytes(0x0824, 2); } // mov r10, [rsp + 8] (frame)
+    else { loadRegister(10, 1); }
     emitBytes(0xd2854d, 3); // test r10, r10 (requested frame)
     branch(0x84, retire);
     emitBytes(0xd1394d, 3); // cmp r9, r10
@@ -4212,7 +4227,7 @@ function arenaRuntime(entry, done) {
     packPrivateBytes(invalid);
     findPrivateByte(findByteLabel(), invalid);
     ownedRequestRuntime(invalid);
-    bufferCleanupRuntime(invalid);
+    bufferCleanupRuntime(bufferCleanupLabel(), invalid, false);
     attachBufferRuntime(invalid);
     openPrivatePath(openBytes, bytesPath, 0xa0000, false); // O_RDONLY | O_CLOEXEC | O_NOFOLLOW
     openPrivatePath(appendBytes, bytesPath, 0xa0441, false); // O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW
@@ -5578,6 +5593,7 @@ function raiseRuntime(windows) {
     const worker = label();
     const main = label();
     const next = label();
+    const restored = label();
     const transfer = label();
     bind(raiseLabel()); // rax is the error. Return only for an uncaught error on main.
     loadContext(10, activeHandler());
@@ -5592,9 +5608,10 @@ function raiseRuntime(windows) {
     emitBytes(0x128b48, 3); // mov rdx, [rdx] (previous apply)
     emitBytes(0xd13949, 3);
     branch(0x85, next);
-    restoreApplySlots(transfer);
-    bind(transfer);
+    restoreApplySlots(restored);
+    bind(restored);
     saveContext(9, activeApply());
+    bind(transfer);
     storeRegister(0);
     emitBytes(0xd4894c, 3); // mov rsp, r10
     emitByte(0x59); // pop rcx (catch target)
@@ -5622,11 +5639,27 @@ function raiseRuntime(windows) {
 function unwindOwnedResources(caught, windows) {
     if (memory[110] === 0) { return; }
     const done = label();
+    const finish = label();
     loadContext(7, inResourceRuntime());
     emitBytes(0xff8548, 3); // test rdi, rdi
     branch(0x85, done);
     emitByte(0x50); // push error
     emitByte(0x51); // push catch address
+    if (memory[42]) {
+        // Keep the native request separate from the catch handler's Core slots.
+        if (caught) {
+            emitByte(0x56); // push rsi (scope)
+            emitBytes(0x5141, 2); // push r9 (frame)
+        } else {
+            emitBytes(0x016a, 2); // push scope 1
+            emitBytes(0x006a, 2); // push frame 0
+        }
+        call(unwindBufferCleanupLabel());
+        emitBytes(0x5941, 2); // pop r9 (frame)
+        emitByte(0x5e); // pop rsi (scope)
+        emitBytes(0xc085, 2); // test eax, eax
+        branch(0x84, finish);
+    }
     let reg = 1;
     while (reg <= 4) {
         loadRegister(0, reg);
@@ -5634,20 +5667,22 @@ function unwindOwnedResources(caught, windows) {
         reg = reg + 1;
     }
     if (caught) {
-        loadContext(0, activeApply()); storeRegister(1);
+        registerOperand(0x89, 9, 1); // apply pointer that was saved by beginTry
         saveContext(6, 16); // lexical scope saved by beginTry
+        movImmediate(0, 1);
     } else {
         movImmediate(0, 0); storeRegister(1);
         movImmediate(0, 1); storeRegister(2);
     }
-    movImmediate(0, 1); storeRegister(3);
-    cleanupResources(windows, 0u64);
+    storeRegister(3); // unwind flag
+    resourceRuntimeCall(memory[110], windows, 0u64);
     reg = 4;
     while (reg > 0) {
         emitByte(0x58);
         storeRegister(reg);
         reg = reg - 1;
     }
+    bind(finish);
     emitByte(0x59);
     emitByte(0x58);
     bind(done);
@@ -7149,7 +7184,7 @@ function winValueRuntime() {
     packPrivateBytes(invalid);
     findPrivateByte(findByteLabel(), invalid);
     ownedRequestRuntime(invalid);
-    bufferCleanupRuntime(invalid);
+    bufferCleanupRuntime(bufferCleanupLabel(), invalid, false);
     attachBufferRuntime(invalid);
     bind(values);
     contextAddress(7, valueArenaOffset());
@@ -7377,7 +7412,13 @@ function emitCoreRange(start, end, windows) {
     let accumulator = -1;
     let comparison = 0;
     let nextBlock = start;
+    let throwChain = end;
+    let throwBlock = start;
     while (index < end) {
+        if (memory[42] && !memory[196] && index === throwBlock) {
+            throwBlock = coreBlockEnd(index);
+            throwChain = throwValueChain(index, throwBlock);
+        }
         if (memory[216] && !memory[221] && index === nextBlock) {
             preserveLoopOffset(index);
             if (memory[216] === 1) { beginNativeBlock(index); }
@@ -7413,7 +7454,9 @@ function emitCoreRange(start, end, windows) {
             index = index + 1;
             continue;
         }
-        coreInstruction(op, a, b, c, windows, index, accumulator, comparison);
+        let target = a;
+        if (index >= throwChain && op !== 27 && op !== 35) { target = accumulatorResult(); }
+        coreInstruction(op, target, b, c, windows, index, accumulator, comparison);
         if (op !== 35) {
             accumulator = -1;
             comparison = 0;
@@ -7767,6 +7810,13 @@ function emitMachineCode(windows) {
     extendedOwnedRequestRuntime();
     copyAvx2BytePairs();
     packedBufferRuntime();
+    if (memory[42] && memory[110]) {
+        const invalid = label();
+        bufferCleanupRuntime(unwindBufferCleanupLabel(), invalid, true);
+        bind(invalid);
+        negativeResult(-22);
+        emitByte(0xc3);
+    }
 }
 
 function planNativeSnapshots(windows) {

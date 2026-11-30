@@ -27,7 +27,7 @@ grep -q '/src/internal/buffers\.ail$' "$work/dependency-paths"
 grep -q '/src/internal/records\.ail$' "$work/dependency-paths"
 
 cat > "$work/cleanup.ail" <<'AILANG'
-import { openRead } from "std/bytes";
+import { appendByte, openRead } from "std/bytes";
 import { fileOpen, fileClose } from "std/fs";
 copyBytes(1000, "packet.bin\0");
 const fd = fileOpen(1000);
@@ -35,12 +35,17 @@ if (fd < 0 || fileClose(fd) !== 0) { fail(); }
 try {
     const file = openRead(Bytes("packet.bin"));
     if (fileClose(fd) !== 0) { fail(); }
+    const buffer = Buffer.bytes(1);
+    appendByte(use buffer, 42);
     throw 79;
 } catch (error) { if (error !== 79) { fail(); } }
 AILANG
 "$compiler" "$work/cleanup.ail" -o "$work/cleanup"
 (cd "$work" && ./cleanup 2>cleanup.err)
 grep -Fxq 'error closing an owned file during cleanup' "$work/cleanup.err"
+"$compiler" --release "$work/cleanup.ail" -o "$work/cleanup-release"
+(cd "$work" && ./cleanup-release 2>cleanup-release.err)
+cmp "$work/cleanup.err" "$work/cleanup-release.err"
 
 cat > "$work/allocation.ail" <<'AILANG'
 import { byteLength, readBytes } from "std/bytes";
