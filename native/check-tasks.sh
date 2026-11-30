@@ -17,7 +17,7 @@ trusted-adapters = ["std/bytes"]
 TOML
 printf %s 'test content' > "$work/safe/file"
 cat > "$work/safe/src/worker.ail" <<'AILANG'
-import { appendBytes } from "std/bytes";
+import { appendBytes, setBufferByte } from "std/bytes";
 export function expand(take buffer: Buffer<Byte>, suffix: Bytes) -> Buffer<Byte> {
     appendBytes(use buffer, suffix);
     return give buffer;
@@ -26,6 +26,7 @@ export function expand(take buffer: Buffer<Byte>, suffix: Bytes) -> Buffer<Byte>
 export function fill(value: Bytes) -> Buffer<Byte> {
     const buffer = Buffer.bytes(64);
     appendBytes(use buffer, value);
+    setBufferByte(use buffer, 0, 90);
     return give buffer;
 }
 AILANG
@@ -77,7 +78,7 @@ const backing = Bytes("0123456789abcdef0123456789abcdef0123456789abcdef012345678
 match spawn fill(backing) {
     Started(task) {
         const output = join(give task);
-        if (freeze(give output) !== backing) { fail(); }
+        if (freeze(give output) !== Bytes("Z123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")) { fail(); }
     }
     NotStarted(code) { throw code; }
 }
