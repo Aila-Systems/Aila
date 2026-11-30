@@ -1213,6 +1213,40 @@ function sumLaneAddress(offset) {
     else { emitByte(0x8a); emitBytes(offset, 4); }
 }
 
+// Only reached with a checked packed range and at least one complete group.
+// Merge the two YMM accumulators into XMM0 and XMM2 for the shared tail.
+function emitAvx2CellUpdate(sse2Vector, reduce) {
+    const vector = label();
+    emitBytes(0xc0effdc5, 4); // vpxor ymm0, ymm0, ymm0
+    emitBytes(0xd2efedc5, 4); // vpxor ymm2, ymm2, ymm2
+    emitBytes(0x6ef9c1c4, 4); emitByte(0xd9); // vmovq xmm3, r9
+    emitBytes(0x597de2c4, 4); emitByte(0xdb); // vpbroadcastq ymm3, xmm3
+    bind(vector);
+    let lane = 0;
+    while (lane < 8) {
+        const offset = lane * 32;
+        emitBytes(0x6f7ec1c4, 4); // vmovdqu ymm1, [r10 + offset]
+        sumLaneAddress(offset);
+        if (lane % 2) { emitBytes(0xd1d4edc5, 4); } // vpaddq ymm2, ymm2, ymm1
+        else { emitBytes(0xc1d4fdc5, 4); } // vpaddq ymm0, ymm0, ymm1
+        emitBytes(0xcbd4f5c5, 4); // vpaddq ymm1, ymm1, ymm3
+        emitBytes(0x7f7ec1c4, 4); // vmovdqu [r10 + offset], ymm1
+        sumLaneAddress(offset);
+        lane = lane + 1;
+    }
+    emitBytes(0xc28149, 3); emitBytes(256, 4); // add r10, 32 cells
+    emitBytes(0x20ee8348, 4); // sub rsi, 32
+    emitBytes(0x20fe8348, 4); // cmp rsi, 32
+    branch(0x83, vector);
+    emitBytes(0xc2d4fdc5, 4); // vpaddq ymm0, ymm0, ymm2
+    emitBytes(0x397de3c4, 4); emitBytes(0x01c2, 2); // vextracti128 xmm2, ymm0, 1
+    emitBytes(0x77f8c5, 3); // vzeroupper
+    // The low lanes of XMM3 still contain the delta for a final SSE2 group.
+    emitBytes(0x10fe8348, 4); // cmp rsi, 16
+    branch(0x83, sse2Vector);
+    jump(reduce);
+}
+
 function emitCellSum(total, cellSize, delta) {
     const vector = label();
     const reduce = label();
@@ -1220,10 +1254,18 @@ function emitCellSum(total, cellSize, delta) {
     const done = label();
     emitBytes(0xd68948, 3); // mov rsi, rdx (exclusive limit)
     emitBytes(0xce2948, 3); // sub rsi, rcx (remaining cells)
+    if (delta) {
+        loadRegister(9, delta);
+        const sse2 = label();
+        emitBytes(0x20fe8348, 4); // cmp rsi, 32
+        branch(0x82, sse2);
+        branchWithoutAvx2(sse2);
+        emitAvx2CellUpdate(vector, reduce);
+        bind(sse2);
+    }
     emitBytes(0xc0570f, 3); // xorps xmm0, xmm0
     emitBytes(0xd2570f, 3); // xorps xmm2, xmm2
     if (delta) {
-        loadRegister(9, delta);
         emitBytes(0x6e0f4966, 4); emitByte(0xd9); // movq xmm3, r9
         emitBytes(0xdb6c0f66, 4); // punpcklqdq xmm3, xmm3
     }
@@ -1827,7 +1869,7 @@ function entry(allocationError, ffiInitializationError) {
         emitBytes(0xc78949, 3); // mov r15, rax (stdout cursor)
         emitBytes(0xc08949, 3); // mov r8, rax (stdout limit)
     }
-    detectByteCompareAvx2();
+    detectAvx2();
     jump(instructionLabel(0));
 }
 
@@ -2591,8 +2633,7 @@ function copyAvx2BytePairs() {
     emitBytes(0xf93c8d48, 4); // lea rdi, [rcx + rdi*8]
     emitBytes(0x08fa8348, 4); // cmp rdx, 8 pairs
     branch(0x82, scalar);
-    emitBytes(0x253c80, 3); emitBytes(bytePairsAvx2Address(), 4); emitByte(0); // cmp byte [feature], 0
-    branch(0x84, scalar);
+    branchWithoutAvx2(scalar);
     emitBytes(0xf73948, 3); // cmp rdi, rsi
     branch(0x86, start);
     // Forward overlap can read bytes written by the preceding group. A
@@ -2686,10 +2727,15 @@ function packPrivateBytes(invalid) {
     emitByte(0xc3);
 }
 
-function bytePairsAvx2Address() { return dataBase() + 1808; }
+function avx2FeatureAddress() { return dataBase() + 1808; }
+
+function branchWithoutAvx2(fallback) {
+    emitBytes(0x253c80, 3); emitBytes(avx2FeatureAddress(), 4); emitByte(0); // cmp byte [feature], 0
+    branch(0x84, fallback);
+}
 
 // The main thread publishes the feature once before any workers can start.
-function detectByteCompareAvx2() {
+function detectAvx2() {
     const done = label();
     emitByte(0x53); // push rbx (Core memory base)
     emitBytes(0xc031, 2); // xor eax, eax
@@ -2710,7 +2756,7 @@ function detectByteCompareAvx2() {
     emitBytes(0xc931, 2); // xor ecx, ecx (subleaf 0)
     emitBytes(0xa20f, 2); // cpuid
     emitBytes(0xc3f7, 2); emitBytes(0x20, 4); // test ebx, AVX2
-    emitBytes(0x2504950f, 4); emitBytes(bytePairsAvx2Address(), 4); // setne byte [feature]
+    emitBytes(0x2504950f, 4); emitBytes(avx2FeatureAddress(), 4); // setne byte [feature]
     bind(done);
     emitByte(0x5b); // pop rbx
 }
@@ -2720,8 +2766,7 @@ function compareAvx2BytePairs(fallback, mismatch) {
     const loop = label();
     emitBytes(0x08fa8348, 4); // cmp rdx, 8
     branch(0x82, fallback);
-    emitBytes(0x253c80, 3); emitBytes(bytePairsAvx2Address(), 4); emitByte(0); // cmp byte [feature], 0
-    branch(0x84, fallback);
+    branchWithoutAvx2(fallback);
     bind(loop);
     let vector = 0;
     while (vector < 4) {
@@ -6357,7 +6402,7 @@ function winInitialize(allocationError) {
     emitBytes(0xc08548, 3);
     branch(0x84, allocationError);
     saveContext(0, winBuffer());
-    detectByteCompareAvx2();
+    detectAvx2();
     jump(instructionLabel(0));
 }
 

@@ -38,6 +38,11 @@ cmp "$work/expected" "$work/actual"
 printf 'ABC\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+"$compiler" --release tests/native/release-update-loops.ail -o "$work/update-loops"
+"$work/update-loops" > "$work/actual"
+printf 'vector updates ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 "$compiler" --release tests/native/release-scalar-result.ail -o "$work/scalar-result"
 "$work/scalar-result" > "$work/actual"
 printf 'scalar results ok\n' > "$work/expected"
