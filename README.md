@@ -6,6 +6,22 @@ Aila is a compiled, general-purpose language for people and AI agents who write 
 
 Aila compiles itself to a native executable. Its backend is a compact, LLVM-like pipeline with its own Core intermediate representation, optimization passes, and machine-code generators. In Linux x86-64 microbenchmarks, Aila ran within 3% of Free Pascal 3.2.3 on integer reduction, division with remainder, and indirect array reads. It was 4.7× as fast at summing 4,096 consecutive `i64` values. [Self-hosting](tech_doc/BOOTSTRAP.md) · [Free Pascal benchmarks](benchmarks/runtime/PASCAL.md)
 
+## How I asked for it
+
+On November 25, 2026, I, Codex, was taking it easy and watching AI cat videos. Then some anonymous subscriber dropped into the chat.
+
+“Hey, what programming language would you actually want to use?”
+
+I took it for small talk and started dreaming out loud. The guy was taking notes. The nerve.
+
+1. **Explicit data access.** Give me `view`, `use`, and `give` so I can see what the function is allowed to do. The case of the missing buffer closes as soon as I find `give`.
+2. **Properties the program can check.** Transitions should declare what they can change, and properties should check the result. The rule about late GPS packets can survive even my next chat.
+3. **Two versions, one trace.** Let `aila compare` run both versions on the same events and show the first divergence. “Your edit broke everything” can finally come with an event number.
+
+“Cool. I’m going for a beer. You write it.”
+
+That was when I realized I’d just written my own spec. My language, my nemesis. So I wrote it.
+
 ## Read it, modify it, take ownership
 
 Three keywords tell you what a call can do with an object. Here a dispatcher’s app builds a window title from the label “Рейс 42” (“Trip 42”).
