@@ -17,6 +17,7 @@ run stdlib-tests native/aila test -p stdlib
 run core sh native/check-core.sh "$AILAC"
 run compiler-diagnostics sh native/check-compiler-diagnostics.sh "$AILAC"
 run asm python3 native/check-asm.py
+run core-instructions python3 native/check-core-instructions.py
 run safe sh native/check-safe.sh "$AILAC"
 run state-transport sh native/check-state.sh "$AILAC"
 run reactive-offers sh native/check-maybe.sh "$AILAC"

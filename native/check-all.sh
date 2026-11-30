@@ -15,6 +15,7 @@ native/aila test --workspace
 native/aila test --workspace --release
 sh native/check-format.sh
 python3 native/check-asm.py
+python3 native/check-core-instructions.py
 sh native/check.sh "$AILAC"
 sh native/check-netlink.sh "$AILAC"
 sh native/check-ffi.sh

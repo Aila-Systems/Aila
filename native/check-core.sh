@@ -149,6 +149,11 @@ check_failure 'program rejected its input (fail)' exec "$work/bad.alc"
 printf 'AILCORE\001\041\000\000\000\000\000\000\000\001\000\000\000\071\000\000\000' > "$work/bad.alc"
 check_failure 'program rejected its input (fail)' link "$work/bad.alc" "$work/bad"
 
+# The lowered type placeholder has no serialized encoding.
+printf 'AILCORE\001\043\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' > "$work/internal.alc"
+check_failure 'program rejected its input (fail)' link "$work/internal.alc" "$work/internal"
+[ ! -e "$work/internal" ]
+
 printf 'div 0 0 0\nhalt\n' > "$work/bad.aila"
 check_failure 'division by zero or overflow' run "$work/bad.aila"
 printf 'rem 0 0 0\nhalt\n' > "$work/bad.aila"
