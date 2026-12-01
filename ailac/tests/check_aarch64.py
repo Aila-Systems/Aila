@@ -1,0 +1,169 @@
+"""Compare scalar Linux ELF execution across the rewritten and reference backends."""
+
+import argparse
+import csv
+import os
+import shutil
+import struct
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from check_core import ROOT, expect, flow_fixture, run
+
+
+ARM = "aarch64-unknown-linux-gnu"
+X86 = "x86_64-unknown-linux-gnu"
+
+
+def check_elf(image):
+    data = image.read_bytes()
+    assert data[:7] == b"\x7fELF\x02\x01\x01", image
+    assert struct.unpack_from("<HH", data, 16) == (2, 183), image
+    for offset, permissions in ((64, 5), (120, 6)):
+        kind, flags, position, address, _, _, _, alignment = struct.unpack_from("<IIQQQQQQ", data, offset)
+        assert (kind, flags, alignment) == (1, permissions, 65536)
+        assert position % alignment == address % alignment == 0
+    assert image.stat().st_mode & 0o777 == 0o755, image
+    return data
+
+
+def check(compiler, runner, profile):
+    with TemporaryDirectory(prefix="ailac-aarch64-") as directory:
+        work = Path(directory)
+        seed = work / "seed"
+        shutil.copy2(ROOT.parent / "bootstrap/seed/ailac-linux-x86_64", seed)
+        (work / "stdlib").symlink_to(ROOT.parent / "stdlib")
+        flags = ("--release",) if profile == "release" else ()
+        source = work / "script.aila"
+        reference = work / "reference"
+        arm = work / "arm"
+        host = work / "host"
+        cases = (
+            ("recursive calls", """
+function fib(n) { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }
+function choose(a, b, c, d, e, f, g, h) { return a + b + c + d + e + f + g + h; }
+if (fib(11) !== 89 || choose(1,2,3,4,5,6,7,8) !== 36) { fail(); }
+write("calls");
+""", (), b"", 0, b"calls", b""),
+            ("binary echo", 'let b = read(); while (b >= 0) { memory[1048575] = b; write(memory[1048575]); b = read(); }',
+             (), bytes(range(256)) * 67, 0, bytes(range(256)) * 67, b""),
+            ("arguments", """
+if (argument(-1, -1) !== -1 || argument(2, 12) !== 0 || memory[12] !== 0) { fail(); }
+const length = argument(1, 1000);
+let offset = 0;
+while (offset < length) { write(memory[1000 + offset]); offset = offset + 1; }
+if (memory[1000 + length] !== 0) { fail(); }
+""", ("аргумент 🚀", ""), b"", 0, "аргумент 🚀".encode(), b""),
+            ("signed arithmetic and recovery", """
+const zero = read();
+const minimum = 2147483648 * 65536 * 65536;
+if (minimum >= 0 || minimum - 1 <= 0 || -65537 % 65536 !== -1 || -65537 / 65536 !== -1) { fail(); }
+try { write(9 / zero); fail(); } catch (reason) { if (reason !== -1005) { throw reason; } }
+try { write(minimum % -1); fail(); } catch (reason) { if (reason !== -1006) { throw reason; } }
+try { write(memory[-1]); fail(); } catch (reason) { if (reason !== -1004) { throw reason; } }
+write("errors");
+""", (), b"\0", 0, b"errors", b""),
+            ("checked integer widths", """
+const small = i8(read());
+const maximum = 18446744073709551615u64;
+const high = u64ShiftLeft(1u64, 63);
+if (small !== 127i8 || small / 5i8 !== 25i8 || small % 5i8 !== 2i8) { fail(); }
+if (i16(-112i8) * 2i16 !== -224i16 || u32(0xffffu16) + 1u32 !== 65536u32) { fail(); }
+if (maximum / high !== 1u64 || maximum % high !== 0x7fffffffffffffffu64 || maximum <= high) { fail(); }
+if (u64ShiftRight(maximum, 63) !== 1u64 || u64And(u64Or(64u64, 1u64), 255u64) !== 65u64) { fail(); }
+try { const overflow = small + 1i8; fail(); } catch (reason) { if (reason !== -34) { throw reason; } }
+try { const overflow = maximum + 1u64; fail(); } catch (reason) { if (reason !== -34) { throw reason; } }
+try { const overflow = maximum * 2u64; fail(); } catch (reason) { if (reason !== -34) { throw reason; } }
+try { const underflow = 0u64 - 1u64; fail(); } catch (reason) { if (reason !== -34) { throw reason; } }
+try { const invalid = u64ShiftLeft(1u64, -1); fail(); } catch (reason) { if (reason !== -34) { throw reason; } }
+write("integers");
+""", (), b"\x7f", 0, b"integers", b""),
+            ("atomic cells", """
+memory[1048575] = 65;
+write(atomicAdd(1048575, 1));
+write(atomicSwap(1048575, 67));
+write(memory[1048575]);
+try { atomicAdd(-1, 0); fail(); } catch (reason) { if (reason !== -1004) { throw reason; } }
+""", (), b"", 0, b"ABC", b""),
+            ("unwinding preserves caller slots and memory", """
+function inner() { memory[100] = 33; write("before"); throw -65537; }
+function bridge(x) { const extra = 100; return x + extra + inner(); }
+function recover(x) {
+    try { bridge(x); fail(); } catch (reason) { if (reason !== -65537) { throw reason; } return x; }
+    return 0;
+}
+write(recover(65)); write(memory[100]); writeError("handled\\n");
+""", (), b"", 0, b"beforeA!", b"handled\n"),
+            ("uncaught exception", 'write("discarded"); throw (-2147483648 * 65536 * 65536);',
+             (), b"", 2, b"", b"uncaught exception: -9223372036854775808\n"),
+            ("fail discards stdout", 'write("discarded"); fail();',
+             (), b"", 2, b"", b"program rejected its input (fail)\n"),
+            ("return stack guard", 'function descend(x) { return 1 + descend(x); } write(descend(7));',
+             (), b"", 2, b"", b"call stack overflow\n"),
+        )
+        for name, body, args, data, status, stdout, stderr in cases:
+            source.write_text(body)
+            expect(run(compiler, "source", "compile", source, arm, "--target", ARM), 0)
+            expect(run(compiler, source, "-o", host, "--target", X86, *flags), 0)
+            reference_command = (runner, reference)
+            if name == "atomic cells":
+                # The reference AArch64 emitter rejects atomic Core opcodes.
+                unavailable = run(seed, source, "-o", reference, "--target", ARM, *flags)
+                assert unavailable.returncode == 2 and b"TARGET006" in unavailable.stderr, unavailable
+                expect(run(seed, source, "-o", reference, "--target", X86, *flags), 0)
+                reference_command = (reference,)
+            else:
+                expect(run(seed, source, "-o", reference, "--target", ARM, *flags), 0)
+            check_elf(arm)
+            for command in ((runner, arm), (host,), reference_command):
+                outcome = run(*command, *args, input=data)
+                assert (outcome.returncode, outcome.stdout, outcome.stderr) == (status, stdout, stderr), (name, outcome)
+
+        payload = "abc" * 2500
+        source.write_text(f'if (read() === 1) {{ write("{payload}"); }} write("end");')
+        expect(run(compiler, source, "-o", arm, "--target", ARM, *flags), 0)
+        assert len(check_elf(arm)) > 65536
+        expect(run(runner, arm, input=b"\0"), 0, stdout=b"end")
+        expect(run(runner, arm, input=b"\1"), 0, stdout=payload.encode() + b"end")
+
+        with (ROOT / "spec/core.tsv").open(newline="") as spec:
+            catalog = list(csv.DictReader(spec, delimiter="\t"))
+        bytecode = work / "program.alc"
+        bytecode.write_bytes(flow_fixture(catalog,
+            ("lit", 63, 65), ("apply", 5), ("write", 63), ("write", 0), "halt",
+            ("lit", 63, 70), ("lit", 0, 66), "ret"))
+        expect(run(compiler, "core", "link", bytecode, arm, "--target", ARM), 0)
+        previous = check_elf(arm)
+        expect(run(compiler, "core", "link", bytecode, "-", "--target", ARM), 0, stdout=previous)
+        expect(run(runner, arm), 0, stdout=b"AB")
+        expect(run(compiler, "core", "link", bytecode, arm, "--target", "aarch64-apple-darwin"), 2,
+               b"TARGET002 compiler backend is unavailable for target 'aarch64-apple-darwin'")
+        bytecode.write_bytes(flow_fixture(catalog, ("spawn", 1), "halt"))
+        expect(run(compiler, "core", "link", bytecode, arm, "--target", ARM), 2,
+               b"AILCORE instruction 0: opcode unavailable in the Linux AArch64 backend")
+        assert arm.read_bytes() == previous
+
+        builder = work / "aila-build"
+        builder_manifest = ROOT.parent / "tools/build/aila.toml"
+        expect(run(compiler, "--package", "--manifest-path", builder_manifest, "-o", builder, *flags), 0)
+        package = work / "package"
+        units = package / "src"
+        units.mkdir(parents=True)
+        (package / "aila.toml").write_text('[package]\nname = "arm-scalar"\nversion = "1"\nmode = "safe"\n')
+        (units / "main.aila").write_text('write("arm package");\n')
+        environment = {**os.environ, "AILAC": str(compiler), "AILABUILD": str(builder)}
+        cli = ROOT.parent / "native/aila"
+        native = run(cli, "run", "--target", ARM, "--runner", runner, *flags, env=environment, cwd=package)
+        assert native.returncode == 0 and native.stdout == b"arm package", native
+        image = package / "target" / ARM / profile / "arm-scalar"
+        check_elf(image)
+        print(f"{profile}: AArch64 ELF, relocations, Core/source/package execution and atomic rejection PASS")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("runner", type=Path)
+    parser.add_argument("--profile", choices=("debug", "release"), default="debug")
+    args = parser.parse_args()
+    check(args.compiler.resolve(), args.runner.resolve(), args.profile)

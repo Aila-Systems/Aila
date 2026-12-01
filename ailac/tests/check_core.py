@@ -748,7 +748,7 @@ write(byte);
            f"{fixture}:1:46: construct is not supported by source compilation yet".encode())
     fixture.write_text("write(65);")
     expect(run(compiler, "source", "compile", fixture, image, "--target", "aarch64-apple-darwin"), 2,
-           b"ailac: source compilation currently supports Linux x86-64")
+           b"TARGET002 compiler backend is unavailable for target 'aarch64-apple-darwin'")
     for count in (80, 120):
         fixture.write_text("{ const x = 1; } " * count + "write(65);")
         expect(run(compiler, "source", "compile", fixture, image), 0)

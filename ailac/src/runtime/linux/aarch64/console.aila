@@ -1,0 +1,262 @@
+import { byteLength } from "std/bytes";
+import { Arithmetic, Condition, addOffset, arithmetic, branch, branchTo, call, compare, compareImmediate,
+    jumpRegister, labelAddress, load, loadByte, loadByteIndexed, move, moveImmediate, returnFromCall,
+    store, storeByte, storeByteIndexed, subtractOffset, subtractProduct, supervisorCall } from "../../../backend/aarch64/encode.aila";
+import { emitRaise } from "../../../backend/aarch64/frames.aila";
+import { argumentsRegister, callDepthRegister, handlerRegister, linkRegister, memoryRegister, snapshotRegister,
+    stackAlignment, stackFloorRegister, stackRegister, stateRegister } from "../../../backend/aarch64/registers.aila";
+import { CoreFault, CoreFaultDetail, coreFault, integerRangeError } from "../../../core/faults.aila";
+import { MachineCode } from "../../../machine/code.aila";
+import { RuntimeEntry, runtimeEntry } from "../entries.aila";
+import { coreMemoryOffset, errorTextEnd, ioScratch, outputCapacity, outputLength, outputPointer, stackFloor, stackTop } from "../layout.aila";
+
+function linuxRead() -> i64 { return 63; }
+function linuxWrite() -> i64 { return 64; }
+function linuxMap() -> i64 { return 222; }
+function linuxRemap() -> i64 { return 216; }
+function linuxGetPid() -> i64 { return 172; }
+function linuxExitGroup() -> i64 { return 94; }
+function interrupted() -> i64 { return -4; }
+
+function invokeLinux(use code: MachineCode, syscall: i64) {
+    moveImmediate(use code, 8, syscall);
+    supervisorCall(use code);
+}
+
+export function emitStart(use code: MachineCode, state: i64) {
+    labelAddress(use code, stateRegister(), state);
+    addOffset(use code, argumentsRegister(), stackRegister(), 0);
+    addOffset(use code, memoryRegister(), stateRegister(), coreMemoryOffset());
+    moveImmediate(use code, 9, stackFloor());
+    arithmetic(use code, Arithmetic.Add, stackFloorRegister(), stateRegister(), 9);
+    moveImmediate(use code, 9, stackTop() / stackAlignment() * stackAlignment());
+    arithmetic(use code, Arithmetic.Add, 9, stateRegister(), 9);
+    addOffset(use code, stackRegister(), 9, 0);
+    moveImmediate(use code, callDepthRegister(), 0);
+    moveImmediate(use code, snapshotRegister(), 0);
+    moveImmediate(use code, handlerRegister(), 0);
+}
+
+function emitRead(use code: MachineCode, entries: i64) {
+    const retry = runtimeEntry(entries, RuntimeEntry.Read);
+    const eof = (use code).newLabel();
+    (use code).bind(retry);
+    moveImmediate(use code, 0, 0); // stdin
+    addOffset(use code, 1, stateRegister(), ioScratch());
+    moveImmediate(use code, 2, 1);
+    invokeLinux(use code, linuxRead());
+    moveImmediate(use code, 9, interrupted());
+    compare(use code, 0, 9);
+    branch(use code, Condition.Equal, retry);
+    compareImmediate(use code, 0, 0);
+    branch(use code, Condition.Negative, runtimeEntry(entries, RuntimeEntry.InputFailure));
+    branch(use code, Condition.Equal, eof);
+    loadByte(use code, 0, stateRegister(), ioScratch());
+    returnFromCall(use code);
+    (use code).bind(eof);
+    moveImmediate(use code, 0, -1);
+    returnFromCall(use code);
+}
+
+function emitWriteAll(use code: MachineCode, entry: i64) {
+    const next = (use code).newLabel();
+    const done = (use code).newLabel();
+    const failed = (use code).newLabel();
+    (use code).bind(entry);
+    move(use code, 9, 0); // fd is needed after each syscall
+    moveImmediate(use code, 10, interrupted());
+    (use code).bind(next);
+    compareImmediate(use code, 2, 0);
+    branch(use code, Condition.Equal, done);
+    move(use code, 0, 9);
+    invokeLinux(use code, linuxWrite());
+    compare(use code, 0, 10);
+    branch(use code, Condition.Equal, next);
+    compareImmediate(use code, 0, 0);
+    branch(use code, Condition.LessOrEqual, failed);
+    arithmetic(use code, Arithmetic.Add, 1, 1, 0);
+    arithmetic(use code, Arithmetic.Subtract, 2, 2, 0);
+    branchTo(use code, next);
+    (use code).bind(failed);
+    moveImmediate(use code, 0, -5); // EIO, including a write that made no progress
+    returnFromCall(use code);
+    (use code).bind(done);
+    moveImmediate(use code, 0, 0);
+    returnFromCall(use code);
+}
+
+function emitDiagnostic(use code: MachineCode, entries: i64, writeAll: i64) {
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.Diag));
+    compareImmediate(use code, 0, 255);
+    branch(use code, Condition.UnsignedAbove, runtimeEntry(entries, RuntimeEntry.BadByte));
+    storeByte(use code, 0, stateRegister(), ioScratch());
+    move(use code, 13, linkRegister());
+    moveImmediate(use code, 0, 2); // stderr
+    addOffset(use code, 1, stateRegister(), ioScratch());
+    moveImmediate(use code, 2, 1);
+    call(use code, writeAll);
+    compareImmediate(use code, 0, 0);
+    branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.DiagnosticFailure));
+    jumpRegister(use code, 13);
+}
+
+function emitAppend(use code: MachineCode, entries: i64) {
+    const room = (use code).newLabel();
+    const allocate = (use code).newLabel();
+    const resized = (use code).newLabel();
+    const failed = runtimeEntry(entries, RuntimeEntry.BufferFailure);
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.Write));
+    compareImmediate(use code, 0, 255);
+    branch(use code, Condition.UnsignedAbove, runtimeEntry(entries, RuntimeEntry.BadByte));
+    move(use code, 9, 0);
+    load(use code, 10, stateRegister(), outputLength());
+    load(use code, 11, stateRegister(), outputCapacity());
+    compare(use code, 10, 11);
+    branch(use code, Condition.UnsignedBelow, room);
+    compareImmediate(use code, 11, 0);
+    branch(use code, Condition.Equal, allocate);
+
+    load(use code, 0, stateRegister(), outputPointer());
+    move(use code, 1, 11);
+    arithmetic(use code, Arithmetic.Add, 11, 11, 11);
+    compareImmediate(use code, 11, 0);
+    branch(use code, Condition.LessOrEqual, failed);
+    move(use code, 2, 11);
+    moveImmediate(use code, 3, 1); // MREMAP_MAYMOVE
+    invokeLinux(use code, linuxRemap());
+    branchTo(use code, resized);
+
+    (use code).bind(allocate);
+    const initialBytes = 4096;
+    moveImmediate(use code, 11, initialBytes);
+    moveImmediate(use code, 0, 0);
+    move(use code, 1, 11);
+    moveImmediate(use code, 2, 3); // PROT_READ | PROT_WRITE
+    moveImmediate(use code, 3, 34); // MAP_PRIVATE | MAP_ANONYMOUS
+    moveImmediate(use code, 4, -1);
+    moveImmediate(use code, 5, 0);
+    invokeLinux(use code, linuxMap());
+    (use code).bind(resized);
+    compareImmediate(use code, 0, 0);
+    branch(use code, Condition.Negative, failed);
+    store(use code, 0, stateRegister(), outputPointer());
+    store(use code, 11, stateRegister(), outputCapacity());
+
+    (use code).bind(room);
+    load(use code, 12, stateRegister(), outputPointer());
+    storeByteIndexed(use code, 9, 12, 10);
+    addOffset(use code, 10, 10, 1);
+    store(use code, 10, stateRegister(), outputLength());
+    returnFromCall(use code);
+}
+
+function putText(use code: MachineCode, label: i64, text: Bytes) {
+    (use code).bind(label);
+    (use code).putBytes(text);
+    while ((use code).size() % 4 !== 0) { (use code).putByte(0); }
+}
+
+function emitFault(use code: MachineCode, entry: i64, kind: CoreFault, raise: i64, report: i64) {
+    const fault: CoreFaultDetail = coreFault(kind);
+    const message = (use code).newLabel();
+    (use code).bind(entry);
+    moveImmediate(use code, 0, fault.value());
+    call(use code, raise);
+    labelAddress(use code, 1, message);
+    moveImmediate(use code, 2, byteLength(fault.message()));
+    branchTo(use code, report);
+    putText(use code, message, fault.message());
+}
+
+function emitThrow(use code: MachineCode, entry: i64, raise: i64, report: i64) {
+    const digit = (use code).newLabel();
+    const positiveDigit = (use code).newLabel();
+    const prepend = (use code).newLabel();
+    const prefix = Bytes("uncaught exception: ");
+    const prefixLabel = (use code).newLabel();
+    const copy = (use code).newLabel();
+    (use code).bind(entry);
+    call(use code, raise);
+    move(use code, 13, 0);
+    addOffset(use code, 11, stateRegister(), errorTextEnd() - 1);
+    moveImmediate(use code, 12, 10);
+    storeByte(use code, 12, 11, 0); // newline
+    (use code).bind(digit);
+    arithmetic(use code, Arithmetic.SignedDivide, 9, 0, 12);
+    subtractProduct(use code, 10, 9, 12, 0);
+    compareImmediate(use code, 10, 0);
+    branch(use code, Condition.GreaterOrEqual, positiveDigit);
+    arithmetic(use code, Arithmetic.Subtract, 10, 31, 10); // negate only the remainder
+    (use code).bind(positiveDigit);
+    addOffset(use code, 10, 10, 48);
+    subtractOffset(use code, 11, 11, 1);
+    storeByte(use code, 10, 11, 0);
+    move(use code, 0, 9);
+    compareImmediate(use code, 0, 0);
+    branch(use code, Condition.NotEqual, digit);
+    compareImmediate(use code, 13, 0);
+    branch(use code, Condition.GreaterOrEqual, prepend);
+    subtractOffset(use code, 11, 11, 1);
+    moveImmediate(use code, 10, 45); // '-'
+    storeByte(use code, 10, 11, 0);
+    (use code).bind(prepend);
+    subtractOffset(use code, 1, 11, byteLength(prefix));
+    labelAddress(use code, 12, prefixLabel);
+    moveImmediate(use code, 9, 0);
+    (use code).bind(copy);
+    loadByteIndexed(use code, 10, 12, 9);
+    storeByteIndexed(use code, 10, 1, 9);
+    addOffset(use code, 9, 9, 1);
+    compareImmediate(use code, 9, byteLength(prefix));
+    branch(use code, Condition.UnsignedBelow, copy);
+    addOffset(use code, 2, stateRegister(), errorTextEnd());
+    arithmetic(use code, Arithmetic.Subtract, 2, 2, 1);
+    branchTo(use code, report);
+    putText(use code, prefixLabel, prefix);
+}
+
+export function emitConsole(use code: MachineCode, entries: i64) {
+    const writeAll = (use code).newLabel();
+    const report = (use code).newLabel();
+    const raise = (use code).newLabel();
+    emitRead(use code, entries);
+    emitAppend(use code, entries);
+    emitDiagnostic(use code, entries, writeAll);
+    emitWriteAll(use code, writeAll);
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.ProcessId));
+    invokeLinux(use code, linuxGetPid());
+    returnFromCall(use code);
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.Halt));
+    moveImmediate(use code, 0, 1); // stdout
+    load(use code, 1, stateRegister(), outputPointer());
+    load(use code, 2, stateRegister(), outputLength());
+    call(use code, writeAll);
+    compareImmediate(use code, 0, 0);
+    branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.OutputFailure));
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.ProcessExit));
+    invokeLinux(use code, linuxExitGroup());
+    (use code).bind(report);
+    moveImmediate(use code, 0, 2);
+    call(use code, writeAll);
+    moveImmediate(use code, 0, 2);
+    branchTo(use code, runtimeEntry(entries, RuntimeEntry.ProcessExit));
+
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.Fail), CoreFault.Rejected, raise, report);
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.Fallthrough), CoreFault.Fallthrough, raise, report);
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.BadAddress), CoreFault.BadAddress, raise, report);
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.BadByte), CoreFault.BadByte, raise, report);
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.BadDivision), CoreFault.BadDivision, raise, report);
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.BadRemainder), CoreFault.BadRemainder, raise, report);
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.CallOverflow), CoreFault.CallOverflow, raise, report);
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.EmptyCallStack), CoreFault.EmptyCallStack, raise, report);
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.BadHandler), CoreFault.BadHandler, raise, report);
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.BufferFailure), CoreFault.BufferFailure, raise, report);
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.InputFailure), CoreFault.InputFailure, raise, report);
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.OutputFailure), CoreFault.OutputFailure, raise, report);
+    emitFault(use code, runtimeEntry(entries, RuntimeEntry.DiagnosticFailure), CoreFault.DiagnosticFailure, raise, report);
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.IntegerRange));
+    moveImmediate(use code, 0, integerRangeError());
+    branchTo(use code, runtimeEntry(entries, RuntimeEntry.Throw));
+    emitThrow(use code, runtimeEntry(entries, RuntimeEntry.Throw), raise, report);
+    emitRaise(use code, raise);
+}
