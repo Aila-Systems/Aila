@@ -203,11 +203,20 @@ reject_allocation() {
     [ "$status" = 2 ]
     [ ! -e "$work/limited" ]
     grep -Exq "$2" "$work/error"
+    printf 'previous build\n' > "$work/previous"
+    cp "$work/previous" "$work/limited"
+    status=0
+    (ulimit -v 50000; "$seed" "$1" -o "$work/limited") 2> "$work/error" || status=$?
+    [ "$status" = 2 ]
+    grep -Exq "$2" "$work/error"
+    cmp "$work/previous" "$work/limited"
+    rm -- "$work/limited"
 }
 
-# Short names make the repeated calls exercise the compiler tables. A single
-# long literal fills the text arena without producing many syntax nodes.
-reject_allocation "$work/script.aila" 'compiler arena [0-9]+ at cell [0-9]+: cannot grow the compiler work area'
+# Short names make the repeated calls exercise the compiler tables. The seed
+# with numbered arenas also includes the physical arena and cell in the message.
+reject_allocation "$work/script.aila" '(compiler arena [0-9]+ at cell [0-9]+: )?cannot grow the compiler work area'
+# A single long literal exercises source storage with few syntax nodes.
 {
     printf 'write("'
     head -c 6291456 /dev/zero | tr '\000' x
