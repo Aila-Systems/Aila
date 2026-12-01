@@ -5646,9 +5646,6 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     expect(run(compiler, "core", "link", fixture, program), 0)
     expect(run(compiler, "core", "link", fixture, "-"), 0, stdout=program.read_bytes())
     previous = program.read_bytes()
-    fixture.write_bytes(core(("spawn", 1), "halt"))
-    expect(run(compiler, "core", "link", fixture, program), 2,
-           b"AILCORE instruction 0: opcode unavailable in the Linux x86-64 backend")
     fixture.write_bytes(recorded_calls[:-1])
     expect(run(compiler, "core", "link", fixture, program), 2, b"AILCORE instruction 11: truncated instruction")
     assert program.read_bytes() == previous and stat.S_IMODE(program.stat().st_mode) == 0o755
@@ -5658,6 +5655,181 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     expect(run(compiler, "core", "link", fixture, obstacle), 2, b"ailac: cannot link the Linux x86-64 image")
     assert obstacle.is_dir() and not list(work.glob(".aila-tmp-*"))
     print(f"{profile}: {len(cases)} differential native executions, x86 bytes, ELF and publication PASS", flush=True)
+
+
+def check_native_tasks(profile, work, compiler, linker):
+    fixture = work / "tasks.alc"
+    image = work / "tasks"
+    reference = work / "reference-tasks"
+    worker_input = work / "worker input"
+    worker_input.write_bytes(b"F")
+    cases = (
+        ("concurrent argument snapshots and output in join order", b"""lit 1 65
+spawn worker
+mov 10 0
+lit 1 66
+spawn worker
+mov 11 0
+lit 1 88
+lit 12 100
+lit 13 0
+lit 14 2
+rule waiting
+atomadd 15 12 13
+lt 16 15 14
+jz 16 ready
+jmp waiting
+rule ready
+store 14 14
+join 20 11
+join 21 10
+write 20
+write 21
+write 1
+halt
+rule worker
+lit 30 100
+lit 31 1
+atomadd 32 30 31
+lit 33 2
+rule gate
+atomadd 32 33 34
+jz 32 gate
+write 1
+mov 0 1
+ret
+""", (0, b"BABAX", b"")),
+        ("zero-valued worker failure and consumed handle", b"""spawn worker
+mov 12 0
+try failed
+join 1 12
+endtry
+fail
+rule failed
+jz 0 consumed
+fail
+rule consumed
+try stale
+join 1 12
+endtry
+fail
+rule stale
+lit 1 87
+add 0 0 1
+write 0
+halt
+rule worker
+lit 1 88
+write 1
+lit 0 0
+throw 0
+""", (0, b"A", b"")),
+        ("worker cannot spawn another task", b"""spawn worker
+mov 12 0
+join 0 12
+write 0
+halt
+rule worker
+try caught
+spawn leaf
+endtry
+fail
+rule caught
+lit 1 1079
+add 0 0 1
+ret
+rule leaf
+ret
+""", (0, b"A", b"")),
+        ("worker argument paths and private redirected input", b"""lit 1 1
+lit 2 100
+spawn worker
+join 10 0
+read 10
+write 10
+halt
+rule worker
+argv 3 1 2
+input 2
+read 0
+write 0
+lit 1 87
+diag 1
+ret
+""", (0, b"FP", b"W")),
+        ("joins output across several buffer pages", b"""spawn worker
+mov 10 0
+lit 1 66
+lit 2 5000
+call repeat
+join 10 10
+halt
+rule worker
+lit 1 65
+lit 2 10000
+call repeat
+ret
+rule repeat
+lit 3 1
+rule next
+write 1
+sub 2 2 3
+jz 2 done
+jmp next
+rule done
+ret
+""", (0, b"B" * 5000 + b"A" * 10000, b"")),
+        ("main exits with an outstanding task", b"spawn worker\nhalt\nrule worker\nret\n",
+         (2, b"", b"main exited with unjoined tasks\n")),
+        ("fills and reuses the table", b"""lit 8 64
+lit 9 1
+lit 10 0
+rule filling
+spawn worker
+store 10 0
+add 10 10 9
+lt 11 10 8
+jz 11 full
+jmp filling
+rule full
+try refused
+spawn worker
+endtry
+fail
+rule refused
+lit 12 76
+add 0 0 12
+write 0
+lit 10 0
+rule collect
+load 13 10
+join 14 13
+add 10 10 9
+lt 11 10 8
+jz 11 reuse
+jmp collect
+rule reuse
+spawn worker
+mov 13 0
+join 14 13
+halt
+rule worker
+ret
+""", (0, b"A", b"")),
+    )
+    for name, assembly, expected in cases:
+        encoded = run(work / "core-assembler", input=assembly)
+        assert encoded.returncode == 0 and not encoded.stderr, (name, encoded)
+        fixture.write_bytes(encoded.stdout)
+        expect(run(compiler, "core", "link", fixture, image), 0)
+        old_image = run(linker, input=encoded.stdout)
+        assert old_image.returncode == 0 and not old_image.stderr, (name, old_image)
+        reference.write_bytes(old_image.stdout)
+        reference.chmod(0o755)
+        for executable in (reference, image):
+            observed = subprocess.run([executable, worker_input], input=b"P", capture_output=True, timeout=15)
+            assert (observed.returncode, observed.stdout, observed.stderr) == expected, (name, observed, expected)
+    print(f"{profile}: {len(cases)} differential Linux x86-64 Core task cases PASS", flush=True)
 
 
 def check_public_core(profile, work, compiler, *, target=(), runner=()):
@@ -5804,6 +5976,7 @@ def check_profile(profile, work, reference, linker, catalog):
     check_lowered(profile, work, catalog)
     check_storage(profile, work, compiler)
     check_native(profile, work, compiler, linker, catalog, historical)
+    check_native_tasks(profile, work, compiler, linker)
     check_public_core(profile, work, compiler)
     check_source(profile, work, compiler)
 

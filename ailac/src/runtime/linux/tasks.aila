@@ -1,0 +1,264 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, call, callRegister, copyByteString, copyWords,
+    jump, load, loadDword, movImmediate, movRegister, popRegister, pushRegister, returnFromCall, store, syscall } from "../../backend/x86-64/encode.aila";
+import { coreArgumentLimit, coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { X86Memory } from "../x86-64/memory.aila";
+import { linuxClose } from "./descriptors.aila";
+import { RuntimeEntry, runtimeEntry } from "./entries.aila";
+import { coreMemoryBase, initialArgumentsBase, inputDescriptor, outputCapacity, outputLength, outputPointer,
+    rawArenaCount, rawArenaRowBytes, rawArenaTable, recordArenaBase, recordArenaCapacity, stackBoundary, stackFloor } from "./layout.aila";
+import { interruptedSystemCall } from "./system_call.aila";
+import { liveTasks, nextTaskHandle, taskContextField, taskHandleField, taskRowBytes, taskTable, taskTableEnd, taskThreadField,
+    workerContext, workerFailed, workerMappingBytes, workerResult } from "./task_layout.aila";
+
+function linuxClone() -> i64 { return 56; }
+function linuxExitThread() -> i64 { return 60; }
+function linuxUnmap() -> i64 { return 11; }
+function linuxFutex() -> i64 { return 202; }
+// CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+// CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID.
+function threadCloneFlags() -> i64 { return 0x350f00; }
+function tryAgain() -> i64 { return -11; }
+function invalidTask() -> i64 { return -22; }
+
+function invoke(use code: MachineCode, service: i64) {
+    movImmediate(use code, Gpr.Rax, service);
+    syscall(use code);
+}
+
+export function emitRequireMainThread(use code: MachineCode, entries: i64) {
+    load(use code, Gpr.Rcx, Gpr.R15, workerContext());
+    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+    branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.TaskMainOnly));
+}
+
+function emitInitializeWorker(use code: MachineCode) {
+    // R9 is the fresh context, RBX is the task row, and the entry is on the stack.
+    store(use code, Gpr.Rbx, Gpr.R9, workerContext());
+    store(use code, Gpr.R12, Gpr.R9, coreMemoryBase());
+    load(use code, Gpr.Rcx, Gpr.R15, initialArgumentsBase());
+    store(use code, Gpr.Rcx, Gpr.R9, initialArgumentsBase());
+    address(use code, Gpr.Rcx, Gpr.R9, stackFloor());
+    store(use code, Gpr.Rcx, Gpr.R9, stackBoundary());
+    address(use code, Gpr.Rsi, Gpr.R15, coreSlotBytes());
+    address(use code, Gpr.Rdi, Gpr.R9, coreSlotBytes());
+    movImmediate(use code, Gpr.Rcx, coreArgumentLimit());
+    copyWords(use code);
+
+    address(use code, Gpr.Rsi, Gpr.R9, workerMappingBytes() - 2 * coreSlotBytes());
+    store(use code, Gpr.R9, Gpr.Rsi, 0);
+    load(use code, Gpr.Rax, Gpr.Rsp, 0);
+    store(use code, Gpr.Rax, Gpr.Rsi, coreSlotBytes());
+    address(use code, Gpr.Rdx, Gpr.Rbx, taskThreadField());
+    movRegister(use code, Gpr.R10, Gpr.Rdx);
+    movImmediate(use code, Gpr.R8, 0); // TLS is unused by freestanding Core.
+    movImmediate(use code, Gpr.Rdi, threadCloneFlags());
+}
+
+function emitSpawn(use code: MachineCode, entries: i64, view allocator: X86Memory, finish: i64) {
+    const search = (use code).newLabel();
+    const available = (use code).newLabel();
+    const child = (use code).newLabel();
+    const cloneFailed = (use code).newLabel();
+    const mapFailed = (use code).newLabel();
+    const raise = runtimeEntry(entries, RuntimeEntry.Throw);
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskSpawn));
+    emitRequireMainThread(use code, entries);
+    address(use code, Gpr.Rbx, Gpr.R15, taskTable());
+    address(use code, Gpr.R8, Gpr.R15, taskTableEnd());
+    (use code).bind(search);
+    load(use code, Gpr.Rcx, Gpr.Rbx, taskHandleField());
+    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+    branch(use code, Condition.Equal, available);
+    aluImmediate(use code, Alu.Add, Gpr.Rbx, taskRowBytes());
+    aluRegister(use code, Alu.Compare, Gpr.Rbx, Gpr.R8);
+    branch(use code, Condition.Below, search);
+    movImmediate(use code, Gpr.Rax, tryAgain());
+    jump(use code, raise);
+
+    (use code).bind(available);
+    pushRegister(use code, Gpr.Rax);
+    movImmediate(use code, Gpr.Rsi, workerMappingBytes());
+    (view allocator).allocate(use code);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, mapFailed);
+    movRegister(use code, Gpr.R9, Gpr.Rax);
+    store(use code, Gpr.R9, Gpr.Rbx, taskContextField());
+    emitInitializeWorker(use code);
+    invoke(use code, linuxClone());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, child);
+    branch(use code, Condition.Sign, cloneFailed);
+
+    aluImmediate(use code, Alu.Add, Gpr.Rsp, coreSlotBytes());
+    load(use code, Gpr.Rax, Gpr.R15, nextTaskHandle());
+    aluImmediate(use code, Alu.Add, Gpr.Rax, 1);
+    store(use code, Gpr.Rax, Gpr.R15, nextTaskHandle());
+    store(use code, Gpr.Rax, Gpr.Rbx, taskHandleField());
+    load(use code, Gpr.Rcx, Gpr.R15, liveTasks());
+    aluImmediate(use code, Alu.Add, Gpr.Rcx, 1);
+    store(use code, Gpr.Rcx, Gpr.R15, liveTasks());
+    returnFromCall(use code);
+
+    (use code).bind(cloneFailed);
+    pushRegister(use code, Gpr.Rax);
+    load(use code, Gpr.Rdi, Gpr.Rbx, taskContextField());
+    movImmediate(use code, Gpr.Rsi, workerMappingBytes());
+    invoke(use code, linuxUnmap());
+    popRegister(use code, Gpr.Rax);
+    (use code).bind(mapFailed);
+    aluImmediate(use code, Alu.Add, Gpr.Rsp, coreSlotBytes());
+    jump(use code, raise);
+
+    (use code).bind(child);
+    popRegister(use code, Gpr.R15);
+    popRegister(use code, Gpr.Rax);
+    movImmediate(use code, Gpr.R13, 1);
+    movImmediate(use code, Gpr.R14, 0);
+    movImmediate(use code, Gpr.Rbp, 0);
+    callRegister(use code, Gpr.Rax);
+    load(use code, Gpr.Rax, Gpr.R15, 0);
+    movImmediate(use code, Gpr.Rdx, 0);
+    jump(use code, finish);
+}
+
+function emitWorkerExit(use code: MachineCode, entries: i64, finish: i64) {
+    const exit = (use code).newLabel();
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskFailed));
+    movImmediate(use code, Gpr.Rdx, 1);
+    (use code).bind(finish);
+    store(use code, Gpr.Rax, Gpr.R15, workerResult());
+    store(use code, Gpr.Rdx, Gpr.R15, workerFailed());
+    load(use code, Gpr.Rdi, Gpr.R15, inputDescriptor());
+    aluImmediate(use code, Alu.Compare, Gpr.Rdi, 2);
+    branch(use code, Condition.BelowOrEqual, exit);
+    invoke(use code, linuxClose());
+    (use code).bind(exit);
+    movImmediate(use code, Gpr.Rdi, 0);
+    invoke(use code, linuxExitThread());
+    jump(use code, exit);
+}
+
+function emitAppendWorkerOutput(use code: MachineCode, entries: i64) {
+    const done = (use code).newLabel();
+    load(use code, Gpr.Rax, Gpr.Rbx, workerFailed());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotEqual, done);
+    load(use code, Gpr.Rax, Gpr.Rbx, outputLength());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, done);
+    load(use code, Gpr.Rcx, Gpr.R15, outputLength());
+    aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.Sign, runtimeEntry(entries, RuntimeEntry.BufferFailure));
+    pushRegister(use code, Gpr.R9); // task row; allocation may clobber it
+    call(use code, runtimeEntry(entries, RuntimeEntry.OutputReserve));
+    popRegister(use code, Gpr.R9);
+    load(use code, Gpr.Rsi, Gpr.Rbx, outputPointer());
+    load(use code, Gpr.Rdi, Gpr.R15, outputPointer());
+    load(use code, Gpr.R8, Gpr.R15, outputLength());
+    aluRegister(use code, Alu.Add, Gpr.Rdi, Gpr.R8);
+    load(use code, Gpr.Rcx, Gpr.Rbx, outputLength());
+    aluRegister(use code, Alu.Add, Gpr.R8, Gpr.Rcx);
+    copyByteString(use code);
+    store(use code, Gpr.R8, Gpr.R15, outputLength());
+    (use code).bind(done);
+}
+
+function emitUnmapWorkerArea(use code: MachineCode, base: i64, capacity: i64) {
+    const absent = (use code).newLabel();
+    load(use code, Gpr.Rsi, Gpr.Rbx, capacity);
+    aluRegister(use code, Alu.Test, Gpr.Rsi, Gpr.Rsi);
+    branch(use code, Condition.Equal, absent);
+    load(use code, Gpr.Rdi, Gpr.Rbx, base);
+    invoke(use code, linuxUnmap());
+    (use code).bind(absent);
+}
+
+function emitReleaseWorker(use code: MachineCode) {
+    const raw = (use code).newLabel();
+    const next = (use code).newLabel();
+    emitUnmapWorkerArea(use code, outputPointer(), outputCapacity());
+    emitUnmapWorkerArea(use code, recordArenaBase(), recordArenaCapacity());
+    address(use code, Gpr.R8, Gpr.Rbx, rawArenaTable());
+    address(use code, Gpr.R10, Gpr.R8, rawArenaCount() * rawArenaRowBytes());
+    (use code).bind(raw);
+    load(use code, Gpr.Rsi, Gpr.R8, coreSlotBytes());
+    aluRegister(use code, Alu.Test, Gpr.Rsi, Gpr.Rsi);
+    branch(use code, Condition.Equal, next);
+    load(use code, Gpr.Rdi, Gpr.R8, 0);
+    invoke(use code, linuxUnmap());
+    (use code).bind(next);
+    aluImmediate(use code, Alu.Add, Gpr.R8, rawArenaRowBytes());
+    aluRegister(use code, Alu.Compare, Gpr.R8, Gpr.R10);
+    branch(use code, Condition.Below, raw);
+    movRegister(use code, Gpr.Rdi, Gpr.Rbx);
+    movImmediate(use code, Gpr.Rsi, workerMappingBytes());
+    invoke(use code, linuxUnmap());
+    movImmediate(use code, Gpr.Rcx, 0);
+    store(use code, Gpr.Rcx, Gpr.R9, taskHandleField());
+    store(use code, Gpr.Rcx, Gpr.R9, taskContextField());
+    load(use code, Gpr.Rcx, Gpr.R15, liveTasks());
+    aluImmediate(use code, Alu.Subtract, Gpr.Rcx, 1);
+    store(use code, Gpr.Rcx, Gpr.R15, liveTasks());
+}
+
+function emitJoin(use code: MachineCode, entries: i64) {
+    const search = (use code).newLabel();
+    const invalid = (use code).newLabel();
+    const wait = (use code).newLabel();
+    const ready = (use code).newLabel();
+    const raise = runtimeEntry(entries, RuntimeEntry.Throw);
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskJoin));
+    emitRequireMainThread(use code, entries);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, invalid);
+    address(use code, Gpr.R9, Gpr.R15, taskTable());
+    address(use code, Gpr.R8, Gpr.R15, taskTableEnd());
+    (use code).bind(search);
+    load(use code, Gpr.Rcx, Gpr.R9, taskHandleField());
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.Equal, wait);
+    aluImmediate(use code, Alu.Add, Gpr.R9, taskRowBytes());
+    aluRegister(use code, Alu.Compare, Gpr.R9, Gpr.R8);
+    branch(use code, Condition.Below, search);
+    (use code).bind(invalid);
+    movImmediate(use code, Gpr.Rax, invalidTask());
+    jump(use code, raise);
+
+    (use code).bind(wait);
+    loadDword(use code, Gpr.Rdx, Gpr.R9, taskThreadField());
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.Equal, ready);
+    address(use code, Gpr.Rdi, Gpr.R9, taskThreadField());
+    movImmediate(use code, Gpr.Rsi, 0); // FUTEX_WAIT
+    movImmediate(use code, Gpr.R10, 0); // no timeout
+    invoke(use code, linuxFutex());
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, interruptedSystemCall());
+    branch(use code, Condition.Equal, wait);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, tryAgain());
+    branch(use code, Condition.Equal, wait);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotSign, wait);
+    jump(use code, raise);
+
+    (use code).bind(ready);
+    load(use code, Gpr.Rbx, Gpr.R9, taskContextField());
+    emitAppendWorkerOutput(use code, entries);
+    load(use code, Gpr.Rax, Gpr.Rbx, workerResult());
+    pushRegister(use code, Gpr.Rax);
+    load(use code, Gpr.Rax, Gpr.Rbx, workerFailed());
+    pushRegister(use code, Gpr.Rax);
+    emitReleaseWorker(use code);
+    popRegister(use code, Gpr.Rdx);
+    popRegister(use code, Gpr.Rax);
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.NotEqual, raise);
+    returnFromCall(use code);
+}
+
+export function emitTaskRuntime(use code: MachineCode, entries: i64, view allocator: X86Memory) {
+    const finish = (use code).newLabel();
+    emitSpawn(use code, entries, view allocator, finish);
+    emitWorkerExit(use code, entries, finish);
+    emitJoin(use code, entries);
+}

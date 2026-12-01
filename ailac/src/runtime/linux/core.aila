@@ -1,5 +1,6 @@
 import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, jump, load,
     loadByte, movImmediate, movRegister, returnFromCall, ripAddress, store, storeByte, syscall } from "../../backend/x86-64/encode.aila";
+import { byteLength } from "std/bytes";
 import { emitFaults } from "../x86-64/diagnostics.aila";
 import { X86Memory } from "../x86-64/memory.aila";
 import { RuntimeRequirements, emitValues } from "../x86-64/values.aila";
@@ -7,7 +8,7 @@ import { emitBufferedWrite } from "../x86-64/stdout.aila";
 import { emitRaise } from "../../backend/x86-64/frames.aila";
 import { CoreResourceHooks } from "../../core/resources.aila";
 import { MachineCode } from "../../machine/code.aila";
-import { inputDescriptor, ioScratch, outputLength, outputPointer, stackBoundary, stackFloor, stackTop } from "./layout.aila";
+import { coreMemoryBase, coreMemoryOffset, initialArgumentsBase, inputDescriptor, ioScratch, outputLength, outputPointer, stackBoundary, stackFloor, stackTop } from "./layout.aila";
 import { X86LinuxMemory } from "./mapping.aila";
 import { emitResourceRuntime } from "./resources.aila";
 import { emitArgument } from "./arguments.aila";
@@ -20,6 +21,8 @@ import { emitSocketRuntime, linuxSocketHandleBytes } from "./sockets.aila";
 import { emitCommandRuntime } from "./command_runtime.aila";
 import { RuntimeEntry, runtimeEntry, socketRuntimeEntry } from "./entries.aila";
 import { emitInputRedirect, emitOutputDestination, emitOutputRedirect, streamFaultTargets } from "./streams.aila";
+import { liveTasks, workerContext } from "./task_layout.aila";
+import { emitTaskRuntime } from "./tasks.aila";
 
 record StreamUsage { inputPaths: bool; outputPaths: bool; }
 
@@ -36,7 +39,9 @@ function invokeLinux(use code: MachineCode, service: i64) {
 
 export function emitRuntimePrologue(use code: MachineCode, entries: i64) {
     ripAddress(use code, Gpr.R15, runtimeEntry(entries, RuntimeEntry.State));
-    movRegister(use code, Gpr.R12, Gpr.Rsp); // process arguments retain the kernel stack address
+    store(use code, Gpr.Rsp, Gpr.R15, initialArgumentsBase());
+    address(use code, Gpr.R12, Gpr.R15, coreMemoryOffset());
+    store(use code, Gpr.R12, Gpr.R15, coreMemoryBase());
     address(use code, Gpr.Rsp, Gpr.R15, stackTop());
     address(use code, Gpr.Rax, Gpr.R15, stackFloor());
     store(use code, Gpr.Rax, Gpr.R15, stackBoundary());
@@ -84,12 +89,22 @@ function emitDiag(use code: MachineCode, entries: i64) {
     returnFromCall(use code);
 }
 
-function emitExit(use code: MachineCode, entries: i64, raise: i64, streams: StreamUsage) {
+function emitExit(use code: MachineCode, entries: i64, raise: i64, streams: StreamUsage, tasks: bool) {
     const flush = (use code).newLabel();
     const exit = (use code).newLabel();
     const writeFailed = (use code).newLabel();
     const report = (use code).newLabel();
     (use code).bind(runtimeEntry(entries, RuntimeEntry.Halt));
+    let unjoined = -1;
+    if (tasks) {
+        unjoined = (use code).newLabel();
+        load(use code, Gpr.Rax, Gpr.R15, workerContext());
+        aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+        branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.BadHandler));
+        load(use code, Gpr.Rax, Gpr.R15, liveTasks());
+        aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+        branch(use code, Condition.NotEqual, unjoined);
+    }
     movImmediate(use code, Gpr.Rbx, 0);
     if (streams.outputPaths) { emitOutputDestination(use code, runtimeEntry(entries, RuntimeEntry.OpenFailure)); }
     else { movImmediate(use code, Gpr.Rdi, 1); }
@@ -123,7 +138,17 @@ function emitExit(use code: MachineCode, entries: i64, raise: i64, streams: Stre
     movImmediate(use code, Gpr.Rbx, 2);
     jump(use code, flush);
 
-    emitFaults(use code, entries, raise, report, streams.inputPaths || streams.outputPaths);
+    if (tasks) {
+        const text = (use code).newLabel();
+        const message = Bytes("main exited with unjoined tasks\n");
+        (use code).bind(unjoined);
+        ripAddress(use code, Gpr.Rsi, text);
+        movImmediate(use code, Gpr.Rdx, byteLength(message));
+        jump(use code, report);
+        (use code).bind(text);
+        (use code).putBytes(message);
+    }
+    emitFaults(use code, entries, raise, report, streams.inputPaths || streams.outputPaths, tasks);
 }
 
 export function streamUsage(inputPaths: bool, outputPaths: bool) -> StreamUsage {
@@ -141,7 +166,11 @@ export function emitCoreRuntime(use code: MachineCode, entries: i64, view hooks:
         const faults = streamFaultTargets(runtimeEntry(entries, RuntimeEntry.BadAddress), runtimeEntry(entries, RuntimeEntry.BadByte),
             runtimeEntry(entries, RuntimeEntry.BadPath), runtimeEntry(entries, RuntimeEntry.OpenFailure));
         if (streams.inputPaths) { emitInputRedirect(use code, runtimeEntry(entries, RuntimeEntry.InputRedirect), path, faults); }
-        if (streams.outputPaths) { emitOutputRedirect(use code, runtimeEntry(entries, RuntimeEntry.OutputRedirect), path, faults); }
+        if (streams.outputPaths) {
+            let taskEntries = -1;
+            if (required.tasks()) { taskEntries = entries; }
+            emitOutputRedirect(use code, runtimeEntry(entries, RuntimeEntry.OutputRedirect), path, faults, taskEntries);
+        }
     }
     emitDiag(use code, entries);
     const allocator: X86Memory = new X86LinuxMemory();
@@ -150,7 +179,7 @@ export function emitCoreRuntime(use code: MachineCode, entries: i64, view hooks:
     (use code).bind(runtimeEntry(entries, RuntimeEntry.ProcessId));
     invokeLinux(use code, linuxGetPid());
     returnFromCall(use code);
-    emitExit(use code, entries, raise, streams);
+    emitExit(use code, entries, raise, streams, required.tasks());
     if (descriptors) {
         cleanup = runtimeEntry(entries, RuntimeEntry.ResourceCleanup);
         const machine: RuntimeMachine = linuxX86Machine();
@@ -178,5 +207,10 @@ export function emitCoreRuntime(use code: MachineCode, entries: i64, view hooks:
         const machine: RuntimeMachine = linuxX86Machine();
         emitCommandRuntime(use code, view machine, entries);
     }
-    emitRaise(use code, raise, cleanup);
+    let workerFailure = -1;
+    if (required.tasks()) {
+        emitTaskRuntime(use code, entries, view allocator);
+        workerFailure = runtimeEntry(entries, RuntimeEntry.TaskFailed);
+    }
+    emitRaise(use code, raise, cleanup, workerFailure);
 }
