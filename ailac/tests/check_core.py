@@ -353,6 +353,7 @@ def check_source(profile, work, compiler):
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
     check_package_dependencies(profile, work, compiler, flags)
+    check_catalog_dependencies(profile, work, compiler, flags)
     check_sdk_dependencies(profile, work, compiler, flags)
     check_object_syntax(profile, work, compiler, flags)
     check_value_syntax(profile, work, compiler, flags)
@@ -509,7 +510,7 @@ write(marker() + same());
     for extra, message in (
         ('[dependencies]\nmissing = { path = "../missing" }\n', b"cannot open dependency manifest"),
         ('[dependencies]\nrelease = { source = "../releases", version = "*" }\n',
-         b"manifest feature is not supported by this resolver yet"),
+         b"PKG036 cannot read dependency release catalog"),
         ('[dependencies]\ninvalid = { path = }\n', b"invalid manifest value"),
     ):
         manifest(app, "app", extra)
@@ -524,6 +525,126 @@ write(marker() + same());
         manifest(app, "app", extra)
         expect(command(main, app_manifest), 2, os.fsencode(app_manifest) + b":4:1: " + message)
     print(f"{profile}: local package manifest and source ordering, alias and containment rules PASS", flush=True)
+
+
+def check_catalog_dependencies(profile, work, compiler, flags):
+    root = work / f"catalog graph {profile}"
+    catalog, app = root / "release catalog", root / "app"
+
+    def package(base, name, version, body, filename="lib.aila", dependencies=""):
+        (base / "src").mkdir(parents=True, exist_ok=True)
+        manifest = base / "aila.toml"
+        manifest.write_text(f'[package]\nname = "{name}"\nversion = "{version}"\n{dependencies}')
+        unit = base / "src" / filename
+        unit.write_text(body)
+        return manifest, unit
+
+    def release(name, version):
+        return package(catalog / name / version, name, version, "export function marker() { return 65; }\n")
+
+    versions = (
+        "0.0.4", "0.0.5", "0.2.3", "0.2.9", "0.3.0", "1.2.0", "1.2.9", "1.9.9", "1.10.0", "2.0.0",
+        "1.99.0-rc.1", "1.099.0",
+    )
+    series = {version: release("series", version) for version in versions}
+    (catalog / "series/99.0.0").symlink_to("1.10.0", target_is_directory=True)
+    (catalog / "series/100.0.0").mkdir()
+    (catalog / "series/101.0.0").mkdir()
+    (catalog / "series/101.0.0/aila.toml").symlink_to("../1.10.0/aila.toml")
+    long = release("long", "9223372036854775809.2.0")
+    release("long", "9223372036854775808.99.0")
+    consumer = package(catalog / "compute/1.0.0", "compute", "1.0.0",
+                       'import { marker } from "series";\nexport function derived() { return marker(); }\n',
+                       dependencies='[dependencies]\nseries = { version = "^1.2", source = "../.." }\n')
+    local = package(root / "local", "local", "work", "export function localMarker() { return 65; }\n")
+
+    requirements = {
+        "stable": ("1.2", "1.10.0"), "exact": ("=1.10.0", "1.10.0"), "minor": ("~1.2", "1.2.9"),
+        "early": ("^0.2.3", "0.2.9"), "patch": ("0.0.4", "0.0.4"), "preOne": ("0.0", "0.0.5"), "any": ("*", "2.0.0"),
+    }
+    declarations = "[dependencies]\n" + "".join(
+        f'{alias} = {{ source = "../release catalog", package = "series", version = "{requirement}" }}\n'
+        for alias, (requirement, _) in requirements.items()
+    )
+    declarations += ('compute = { version = "1", source = "../release catalog" }\n'
+                     'long = { source = "../release catalog", version = "*" }\n'
+                     'local = { path = "../local" }\n')
+    imports = "".join(f'import {{ marker as {alias} }} from "{alias}";\n' for alias in requirements)
+    imports += ('import { derived } from "compute";\nimport { marker as long } from "long";\n'
+                'import { localMarker } from "local";\nwrite(stable() + derived() - localMarker());\n')
+    root_manifest, source = package(app, "catalog-app", "0.1.0", imports, "main.aila", declarations)
+    manifest_text = root_manifest.read_text()
+
+    def new(*options):
+        return run(compiler, "source", "dependencies", source, "--manifest-path", root_manifest, *options)
+
+    def reference(*options):
+        return run(work / "seed", *flags, "--dependencies", source, "--manifest-path", root_manifest, *options)
+
+    def verify(expected, *options):
+        output = b"\0".join(map(os.fsencode, expected)) + b"\0"
+        expect(new(*options), 0, stdout=output)
+        old = reference(*options)
+        assert old.returncode == 0 and not old.stderr, old
+        assert reference_inputs(old) == list(map(os.fsencode, expected)), old
+
+    roots = list(dict.fromkeys(series[chosen] for _, chosen in requirements.values())) + [consumer, long, local]
+    original = [root_manifest, *(manifest for manifest, _ in roots), source, *(unit for _, unit in roots)]
+    verify(original)
+
+    pins = root / "catalog-pins"
+    records = [(root_manifest, alias, catalog, "series", selection)
+               for alias, (_, selection) in requirements.items()]
+    records.extend(((root_manifest, "compute", catalog, "compute", "1.0.0"),
+                    (root_manifest, "long", catalog, "long", "9223372036854775809.2.0"),
+                    (consumer[0], "series", catalog, "series", "1.10.0")))
+    encoded = b"\0".join([b"AILA-PINS-1", *(os.fsencode(field) for row in records for field in row)]) + b"\0"
+    pins.write_bytes(encoded)
+    latest = release("series", "1.11.0")
+    chosen = [latest, *roots]
+    updated = [root_manifest, *(manifest for manifest, _ in chosen), source, *(unit for _, unit in chosen)]
+    verify(updated)
+    pin_options = ("--pin-file", pins, "--require-pins")
+    verify(original, *pin_options)
+    verify(original, "--pin-file", pins, "--target", "x86_64-pc-windows-msvc")
+    assert pins.read_bytes() == encoded and not (app / "aila.lock").exists()
+
+    def reject(code, message, *options, path=root_manifest, line=5):
+        prefix = os.fsencode(path) + f":{line}:1: ".encode()
+        expect(new(*options), 2, prefix + code.encode() + b" " + message)
+        old = reference(*options, "--diagnostics=json")
+        assert old.returncode == 2 and not old.stdout, old
+        assert json.loads(old.stderr.splitlines()[0])["code"] == code, old
+
+    for data in (encoded[:-1], encoded + encoded.split(b"\0", 1)[1]):
+        pins.write_bytes(data)
+        reject("PKG039", b"invalid package pin file", *pin_options, path=pins, line=1)
+    pins.write_bytes(b"AILA-PINS-1\0")
+    reject("PKG040", b"dependency has no compatible pinned release", *pin_options)
+    verify(updated, "--pin-file", pins)
+    pins.write_bytes(encoded)
+    selected_directory = series["1.10.0"][0].parent
+    withdrawn = selected_directory.with_name("withdrawn")
+    selected_directory.rename(withdrawn)
+    reject("PKG041", b"pinned release is missing or outside its catalog entry", *pin_options)
+    withdrawn.rename(selected_directory)
+
+    for requirement, code, message in (
+        ("01.2.0", "PKG035", b"invalid version requirement"),
+        ("=1.2", "PKG035", b"invalid version requirement"),
+        ("3", "PKG037", b"no release satisfies dependency version"),
+    ):
+        root_manifest.write_text(manifest_text.replace('version = "1.2"', f'version = "{requirement}"', 1))
+        reject(code, message)
+    root_manifest.write_text(manifest_text.replace('source = "../release catalog"', 'source = "../missing"', 1))
+    reject("PKG036", b"cannot read dependency release catalog")
+    root_manifest.write_text(manifest_text.replace('version = "1.2"', 'version = "1.2", path = "../local"', 1))
+    reject("PKG007", b"expected dependency with path or with version and source")
+    root_manifest.write_text(manifest_text)
+    relocated = latest[0]
+    relocated.write_text(relocated.read_text().replace('version = "1.11.0"', 'version = "1.12.0"'))
+    reject("PKG038", b"release manifest name or version differs from its catalog entry")
+    print(f"{profile}: catalog ordering, numeric version ranges, package pins and rejections match the reference PASS", flush=True)
 
 
 def check_sdk_dependencies(profile, work, compiler, flags):
