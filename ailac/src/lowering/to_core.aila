@@ -12,6 +12,7 @@ import { decodeSourceString } from "../syntax/literals.aila";
 import { SyntaxOperator } from "../syntax/operators.aila";
 import { SyntaxKind, SyntaxTree, enumDeclaration, functionDeclaration } from "../syntax/tree.aila";
 import { ScalarType, floatingType, integerWidth, unsignedType } from "../types/scalars.aila";
+import { SumKind, firstSumTag, isSumApplication, secondSumTag, sumHasPayload, sumIdentity } from "../types/sums.aila";
 import { truthMaybeTag, truthNoTag, truthYesTag } from "../types/truth.aila";
 import { CoreBranches } from "./branches.aila";
 
@@ -19,7 +20,7 @@ record LoopLabels { head: i64; exit: i64; handlers: i64; }
 
 class ScalarLowering {
     branches: CoreBranches;
-    functions: List<i64>;
+    functions: HashMap<i64, i64>;
     firstLocal: i64;
     overflow: i64;
     scopeDepth: i64;
@@ -27,11 +28,7 @@ class ScalarLowering {
 
     init(nodes: i64, base: i64) {
         const branches = new CoreBranches(nodes);
-        const functions = new List<i64> (nodes);
-        if (base > 0) {
-            let at = 0;
-            while (at < nodes) { (use functions).append(-1); at = at + 1; }
-        }
+        const functions = new HashMap<i64, i64> (nodes);
         self.branches = give branches;
         self.functions = give functions;
         self.firstLocal = base;
@@ -71,22 +68,29 @@ class ScalarLowering {
 
     public method localSlot(view self, index: i64) -> i64 { return self.firstLocal + index; }
 
-    public method declareFunction(use self, node: i64) {
+    public method declareFunction(use self, identity: i64) {
         const label = (use self.branches).newLabel();
-        (use self.functions).set(node, label);
+        (use self.functions).put(identity, label);
     }
 
-    public method hasFunction(view self, node: i64) -> bool {
-        return self.firstLocal > 0 && self.functions.at(node) >= 0;
+    public method hasFunction(view self, identity: i64) -> bool {
+        return self.functions.contains(identity);
     }
 
-    public method beginFunction(use self, view core: CoreProgram, node: i64) {
-        const label = self.functions.at(node);
+    method functionLabel(view self, identity: i64) -> i64 {
+        match self.functions.get(identity) {
+            Some(label) { return label; }
+            None { throw -22; }
+        }
+    }
+
+    public method beginFunction(use self, view core: CoreProgram, identity: i64) {
+        const label = self.functionLabel(identity);
         (use self.branches).bind(view core, label);
     }
 
-    public method invoke(use self, use core: CoreProgram, node: i64, first: i64, count: i64) {
-        const label = self.functions.at(node);
+    public method invoke(use self, use core: CoreProgram, identity: i64, first: i64, count: i64) {
+        const label = self.functionLabel(identity);
         (use self.branches).invoke(use core, label, first, count);
     }
 
@@ -206,9 +210,30 @@ function binaryOperation(operator: SyntaxOperator, kind: ScalarType) -> CoreOper
 }
 
 function recordDeclaration(view tree: SyntaxTree, view facts: ScalarFacts, node: i64) -> i64 {
-    const declaration = facts.typeDeclaration(node);
+    const declaration = facts.typeIdentity(node);
     if (declaration >= 0 && tree.kind(declaration) === SyntaxKind.Record) { return declaration; }
     return -1;
+}
+
+function compositeType(view tree: SyntaxTree, identity: i64) -> bool {
+    return isSumApplication(identity) || (identity >= 0 && tree.kind(identity) === SyntaxKind.Record);
+}
+
+function sumPayloadField(kind: SumKind) -> i64 {
+    if (kind === SumKind.Option) { return 0; }
+    return 1;
+}
+
+function resultTagField() -> i64 { return 0; }
+
+function readSumTag(use core: CoreProgram, kind: SumKind, handle: i64, destination: i64) {
+    if (kind === SumKind.Option) {
+        // None is the zero handle. Its comparison with zero yields its tag.
+        emit(use core, CoreOperation.Lit, destination, 0, 0);
+        emit(use core, CoreOperation.Eq, destination, handle, destination);
+    } else {
+        emit(use core, CoreOperation.RecordGet, destination, handle, resultTagField());
+    }
 }
 
 function lowerBinary(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
@@ -224,9 +249,9 @@ function lowerBinary(view file: SourceFile, view tree: SyntaxTree, view facts: S
         }
         const scratch = target + 1;
         lowerValue(view file, view tree, view facts, use lowering, use core, tree.third(node), scratch);
-        const declaration = recordDeclaration(view tree, view facts, tree.second(node));
-        if (declaration >= 0) {
-            (use lowering).invoke(use core, declaration, target, 2);
+        const identity = facts.typeIdentity(tree.second(node));
+        if (compositeType(view tree, identity)) {
+            (use lowering).invoke(use core, identity, target, 2);
             emit(use core, CoreOperation.Mov, target, coreResultSlot(), 0);
             if (operator === SyntaxOperator.NotEqual) { invert(use core, target, scratch); }
             return;
@@ -237,7 +262,7 @@ function lowerBinary(view file: SourceFile, view tree: SyntaxTree, view facts: S
         let kind = facts.representation(leftNode);
         // Named values compare as Core words. Extracting a u64 base from
         // a distinct type explicitly selects unsigned numeric comparison.
-        if (facts.typeDeclaration(leftNode) >= 0) { kind = ScalarType.I64; }
+        if (facts.typeIdentity(leftNode) >= 0) { kind = ScalarType.I64; }
         if (floatingType(kind)) {
             if (operator === SyntaxOperator.Greater || operator === SyntaxOperator.GreaterEqual) {
                 left = scratch;
@@ -363,6 +388,26 @@ function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: Sca
             }
     }
 
+function lowerVariant(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
+        const kind = facts.sumKind(facts.typeIdentity(node));
+        const tag = facts.literal(node);
+        if (!sumHasPayload(kind, tag)) {
+            emit(use core, CoreOperation.Lit, target, 0, 0);
+            return;
+        }
+        const field = sumPayloadField(kind);
+        const scratch = target + 1;
+        (use lowering).requireSlot(scratch, node);
+        emit(use core, CoreOperation.RecordAllocate, target, field + 1, 0);
+        if (kind === SumKind.Result) {
+            emit(use core, CoreOperation.Lit, scratch, tag, 0);
+            emit(use core, CoreOperation.RecordPut, target, scratch, resultTagField());
+        }
+        lowerValue(view file, view tree, view facts, use lowering, use core, tree.third(node), scratch);
+        emit(use core, CoreOperation.RecordPut, target, scratch, field);
+    }
+
 function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
         (use lowering).requireSlot(target, node);
@@ -382,7 +427,7 @@ function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
                 emit(use core, CoreOperation.Lit, target, field, 0);
             }
         } else if (kind === SyntaxKind.RecordValue) {
-            const declaration = facts.typeDeclaration(node);
+            const declaration = facts.typeIdentity(node);
             emit(use core, CoreOperation.RecordAllocate, target, facts.literal(declaration), 0);
             const scratch = target + 1;
             let initializer = tree.second(node);
@@ -391,6 +436,8 @@ function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
                 emit(use core, CoreOperation.RecordPut, target, scratch, facts.literal(initializer));
                 initializer = tree.next(initializer);
             }
+        } else if (kind === SyntaxKind.VariantValue) {
+            lowerVariant(view file, view tree, view facts, use lowering, use core, node, target);
         } else if (kind === SyntaxKind.Group || kind === SyntaxKind.Cast) {
             lowerValue(view file, view tree, view facts, use lowering, use core, tree.first(node), target);
         } else if (kind === SyntaxKind.Index) {
@@ -471,23 +518,47 @@ function lowerTry(view file: SourceFile, view tree: SyntaxTree, view facts: Scal
 
 function lowerMatch(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, locals: i64, loop: LoopLabels) {
-        lowerValue(view file, view tree, view facts, use lowering, use core, tree.first(node), locals);
+        const subject = tree.first(node);
+        const identity = facts.typeIdentity(subject);
+        lowerValue(view file, view tree, view facts, use lowering, use core, subject, locals);
         const done = (use lowering).label();
         let arm = tree.second(node);
-        while (tree.next(arm) >= 0) {
-            const next = (use lowering).label();
+        while (arm >= 0) {
+            const following = tree.next(arm);
             const pattern = tree.first(arm);
-            const scratch = locals + 1;
-            (use lowering).requireSlot(scratch, pattern);
-            branchIfDifferent(use lowering, use core, locals, scratch, facts.literal(pattern), next);
-            lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(arm), locals, loop);
-            (use lowering).jump(use core, done);
-            (use lowering).bind(view core, next);
-            arm = tree.next(arm);
+            let next = -1;
+            // Exhaustiveness leaves only one possible tag for the final arm.
+            if (following >= 0) {
+                next = (use lowering).label();
+                const scratch = locals + 1;
+                (use lowering).requireSlot(scratch, pattern);
+                const tag = facts.literal(pattern);
+                if (isSumApplication(identity)) {
+                    readSumTag(use core, facts.sumKind(identity), locals, scratch);
+                    if (tag === secondSumTag()) { (use lowering).jumpIfZero(use core, scratch, next); }
+                    else {
+                        const selected = (use lowering).label();
+                        (use lowering).jumpIfZero(use core, scratch, selected);
+                        (use lowering).jump(use core, next);
+                        (use lowering).bind(view core, selected);
+                    }
+                } else {
+                    branchIfDifferent(use lowering, use core, locals, scratch, tag, next);
+                }
+            }
+            let temporary = locals;
+            if (isSumApplication(identity) && tree.third(pattern) >= 0) {
+                const field = sumPayloadField(facts.sumKind(identity));
+                emit(use core, CoreOperation.RecordGet, locals, locals, field);
+                temporary = temporary + 1;
+            }
+            lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(arm), temporary, loop);
+            if (following >= 0) {
+                (use lowering).jump(use core, done);
+                (use lowering).bind(view core, next);
+            }
+            arm = following;
         }
-        // The checker proved coverage. With the earlier arms excluded,
-        // the final arm has the only remaining tag.
-        lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(arm), locals, loop);
         (use lowering).bind(view core, done);
     }
 
@@ -546,60 +617,112 @@ function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts
             }
     }
 
-function comparedRecord(view tree: SyntaxTree, view facts: ScalarFacts, node: i64) -> i64 {
+function comparedComposite(view tree: SyntaxTree, view facts: ScalarFacts, node: i64) -> i64 {
     if (tree.kind(node) !== SyntaxKind.Binary) { return -1; }
     const operator = facts.operator(node);
     if (operator !== SyntaxOperator.Equal && operator !== SyntaxOperator.NotEqual) { return -1; }
-    return recordDeclaration(view tree, view facts, tree.second(node));
+    const identity = facts.typeIdentity(tree.second(node));
+    if (compositeType(view tree, identity)) { return identity; }
+    return -1;
 }
 
 function usesResultSlot(view tree: SyntaxTree, view facts: ScalarFacts) -> bool {
     let node = 0;
     while (node < tree.count()) {
         const kind = tree.kind(node);
-        if (functionDeclaration(kind) || kind === SyntaxKind.Try || comparedRecord(view tree, view facts, node) >= 0) { return true; }
+        if (functionDeclaration(kind) || kind === SyntaxKind.Try || comparedComposite(view tree, view facts, node) !== -1) { return true; }
         node = node + 1;
     }
     return false;
 }
 
-function declareRecordEquality(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering, declaration: i64) {
-    if (lowering.hasFunction(declaration)) { return; }
-    (use lowering).declareFunction(declaration);
-    let field = tree.third(declaration);
+function declareCompositeEquality(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering, identity: i64) {
+    if (!compositeType(view tree, identity) || lowering.hasFunction(identity)) { return; }
+    (use lowering).declareFunction(identity);
+    if (isSumApplication(identity)) {
+        declareCompositeEquality(view tree, view facts, use lowering, facts.sumPayloadIdentity(identity, firstSumTag()));
+        if (facts.sumKind(identity) === SumKind.Result) {
+            declareCompositeEquality(view tree, view facts, use lowering, facts.sumPayloadIdentity(identity, secondSumTag()));
+        }
+        return;
+    }
+    let field = tree.third(identity);
     while (field >= 0) {
-        const nested = recordDeclaration(view tree, view facts, field);
-        if (nested >= 0) { declareRecordEquality(view tree, view facts, use lowering, nested); }
+        declareCompositeEquality(view tree, view facts, use lowering, facts.typeIdentity(field));
         field = tree.next(field);
     }
 }
 
-function lowerRecordEquality(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
-    use core: CoreProgram, declaration: i64) {
+function compareStoredFields(view tree: SyntaxTree, use lowering: ScalarLowering, use core: CoreProgram,
+    identity: i64, ordinal: i64) {
         const left = coreFirstArgumentSlot();
         const right = left + 1;
         const leftField = right + 1;
         const rightField = leftField + 1;
+        emit(use core, CoreOperation.RecordGet, leftField, left, ordinal);
+        emit(use core, CoreOperation.RecordGet, rightField, right, ordinal);
+        if (compositeType(view tree, identity)) {
+            (use lowering).invoke(use core, identity, leftField, 2);
+        } else {
+            // Embedded scalar values compare their complete stored bits.
+            emit(use core, CoreOperation.Eq, coreResultSlot(), leftField, rightField);
+        }
+    }
+
+function lowerRecordEquality(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
+    use core: CoreProgram, declaration: i64) {
         const result = coreResultSlot();
         const unequal = (use lowering).label();
         let field = tree.third(declaration);
         while (field >= 0) {
-            const ordinal = facts.literal(field);
-            emit(use core, CoreOperation.RecordGet, leftField, left, ordinal);
-            emit(use core, CoreOperation.RecordGet, rightField, right, ordinal);
-            const nested = recordDeclaration(view tree, view facts, field);
-            if (nested >= 0) {
-                (use lowering).invoke(use core, nested, leftField, 2);
-            } else {
-                // Records compare stored scalar representations, including
-                // floating-point sign bits and NaN payloads.
-                emit(use core, CoreOperation.Eq, result, leftField, rightField);
-            }
+            compareStoredFields(view tree, use lowering, use core, facts.typeIdentity(field), facts.literal(field));
             (use lowering).jumpIfZero(use core, result, unequal);
             field = tree.next(field);
         }
         emit(use core, CoreOperation.Lit, result, 1, 0);
         emit(use core, CoreOperation.Ret, 0, 0, 0);
+        (use lowering).bind(view core, unequal);
+        emit(use core, CoreOperation.Lit, result, 0, 0);
+        emit(use core, CoreOperation.Ret, 0, 0, 0);
+    }
+
+function lowerSumEquality(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
+    use core: CoreProgram, identity: i64) {
+        const left = coreFirstArgumentSlot();
+        const right = left + 1;
+        const result = coreResultSlot();
+        const kind = facts.sumKind(identity);
+        const field = sumPayloadField(kind);
+        const value = facts.sumPayloadIdentity(identity, firstSumTag());
+        const unequal = (use lowering).label();
+        if (kind === SumKind.Option) {
+            const leftEmpty = (use lowering).label();
+            (use lowering).jumpIfZero(use core, left, leftEmpty);
+            (use lowering).jumpIfZero(use core, right, unequal);
+            compareStoredFields(view tree, use lowering, use core, value, field);
+            emit(use core, CoreOperation.Ret, 0, 0, 0);
+            (use lowering).bind(view core, leftEmpty);
+            emit(use core, CoreOperation.Lit, result, 0, 0);
+            emit(use core, CoreOperation.Eq, result, right, result);
+            emit(use core, CoreOperation.Ret, 0, 0, 0);
+        } else {
+            const leftTag = right + 1;
+            const rightTag = leftTag + 1;
+            readSumTag(use core, kind, left, leftTag);
+            readSumTag(use core, kind, right, rightTag);
+            emit(use core, CoreOperation.Eq, result, leftTag, rightTag);
+            (use lowering).jumpIfZero(use core, result, unequal);
+            const failure = facts.sumPayloadIdentity(identity, secondSumTag());
+            if (value !== failure) {
+                const success = (use lowering).label();
+                (use lowering).jumpIfZero(use core, leftTag, success);
+                compareStoredFields(view tree, use lowering, use core, failure, field);
+                emit(use core, CoreOperation.Ret, 0, 0, 0);
+                (use lowering).bind(view core, success);
+            }
+            compareStoredFields(view tree, use lowering, use core, value, field);
+            emit(use core, CoreOperation.Ret, 0, 0, 0);
+        }
         (use lowering).bind(view core, unequal);
         emit(use core, CoreOperation.Lit, result, 0, 0);
         emit(use core, CoreOperation.Ret, 0, 0, 0);
@@ -615,8 +738,8 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
         try {
             let comparison = 0;
             while (comparison < tree.count()) {
-                const declaration = comparedRecord(view tree, view facts, comparison);
-                if (declaration >= 0) { declareRecordEquality(view tree, view facts, use lowering, declaration); }
+                const identity = comparedComposite(view tree, view facts, comparison);
+                if (identity !== -1) { declareCompositeEquality(view tree, view facts, use lowering, identity); }
                 comparison = comparison + 1;
             }
             while (unit < units.count()) {
@@ -650,6 +773,16 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                     node = tree.next(node);
                 }
                 unit = unit + 1;
+            }
+            let index = 0;
+            while (index < facts.sumCount()) {
+                const identity = sumIdentity(index);
+                if (lowering.hasFunction(identity)) {
+                    (use lowering).beginFunction(view core, identity);
+                    (use entries).append(core.instructionCount());
+                    lowerSumEquality(view tree, view facts, use lowering, use core, identity);
+                }
+                index = index + 1;
             }
             lowering.resolve(use core);
         } catch (error) {

@@ -434,6 +434,7 @@ def check_source(profile, work, compiler):
     check_enum_sources(profile, work, compiler, flags)
     check_truth_sources(profile, work, compiler, flags)
     check_record_sources(profile, work, compiler, flags)
+    check_sum_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -1258,6 +1259,164 @@ write(first.right.value);
         expect(run(compiler, "source", "compile", source, binary), 2, path_prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential record programs and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_sum_sources(profile, work, compiler, flags):
+    seed = work / "seed"
+    source = work / "sums.aila"
+    binary = work / "sums"
+    reference = work / "reference-sums"
+    (work / "sum-library.aila").write_text("""
+record Position { x: i64 }
+id Fault;
+export function sample(ok: bool, value: i64) -> Result<Option<Position>, Fault> {
+    if (ok) { return Result<Option<Position>, Fault>.Ok(Option<Position>.Some(Position { x: value })); }
+    return Result<Option<Position>, Fault>.Err(Fault(value));
+}
+export function recover(value: Result<Option<Position>, Fault>) -> i64 {
+    match value {
+        Err(fault) { return fault as i64; }
+        Ok(position) {
+            match position {
+                None { return 0; }
+                Some(point) { return point.x; }
+            }
+        }
+    }
+}
+""")
+    (work / "sum-other.aila").write_text("""
+id Fault;
+export function other() -> Option<Fault> { return Option<Fault>.None; }
+""")
+    (work / "sum-fault.aila").write_text("""
+id Fault;
+export function wanted() -> Option<Fault> { return Option<Fault>.None; }
+""")
+
+    cases = (
+        ("""function select(valid: bool) -> Option<i64> {
+    if (valid) { return Option<i64>.Some(65); }
+    return Option<i64>.None();
+}
+match select(true) {
+    None { fail(); }
+    Some(_) { write(_); }
+}
+match select(false) {
+    Some(value) { fail(); }
+    None { write(66); }
+}
+match select(true) {
+    Some(value) { let value = 67; write(value); }
+    None { fail(); }
+}
+""", b"ABC"),
+        ("""import { sample, recover } from "./sum-library.aila";
+const ok = sample(true, 65);
+const failure = sample(false, 66);
+if (ok === failure || ok !== sample(true, 65) || failure !== sample(false, 66)) { fail(); }
+write(recover(ok));
+write(recover(failure));
+write(recover(sample(true, 67)));
+""", b"ABC"),
+        ("""record Box { choice: Option<Result<i64, f64>> }
+const a = Box { choice: Option<Result<i64, f64>>.Some(Result<i64, f64>.Err(0.0)) };
+const b = Box { choice: Option<Result<i64, f64>>.Some(Result<i64, f64>.Err(-0.0)) };
+const c = Box { choice: Option<Result<i64, f64>>.Some(Result<i64, f64>.Ok(0)) };
+const empty = Box { choice: Option<Result<i64, f64>>.None };
+if (a === b || a === c || a === empty || empty === a || a !== a) { fail(); }
+if (empty !== Box { choice: Option<Result<i64, f64>>.None }) { fail(); }
+if (c !== Box { choice: Option<Result<i64, f64>>.Some(Result<i64, f64>.Ok(0)) }) { fail(); }
+write(65);
+""", b"A"),
+        ("""function next() -> Result<i64, u64> {
+    memory[0] = memory[0] + 1;
+    if (memory[0] === 1) { return Result<i64, u64>.Ok(65); }
+    if (memory[0] === 2) { return Result<i64, u64>.Err(66u64); }
+    return Result<i64, u64>.Ok(0);
+}
+while (true) {
+    try {
+        match next() {
+            Ok(value) { if (value === 0) { break; } write(value); continue; }
+            Err(error) { throw i64(error); }
+        }
+    } catch (reason) { write(reason); }
+}
+if (memory[0] !== 3) { fail(); }
+""", b"AB"),
+        ("""function rejected() -> i64 { write(65); throw 79; }
+let current = Option<i64>.Some(66);
+try { current = Option<i64>.Some(rejected()); fail(); }
+catch (reason) { if (reason !== 79) { fail(); } }
+match current {
+    Some(value) { write(value); }
+    None { fail(); }
+}
+const present = Option<Option<Truth3>>.Some(Option<Truth3>.None);
+if (present === Option<Option<Truth3>>.None) { fail(); }
+if (present !== Option<Option<Truth3>>.Some(Option<Truth3>.None)) { fail(); }
+match present { Some(value) { match value { Some(judgment) { fail(); } None { write(67); } } } None { fail(); } }
+""", b"ABC"),
+    )
+    for program, stdout in cases:
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(reference), 0, stdout=stdout)
+        expect(run(binary), 0, stdout=stdout)
+
+    # The rewrite preserves the inferred payload across this import. The
+    # reference needs a visible explicit type to select sum-pattern syntax.
+    source.write_text("""import { sample } from "./sum-library.aila";
+match sample(true, 65) {
+    Ok(maybe) { match maybe { Some(point) { write(point.x); } None { fail(); } } }
+    Err(error) { fail(); }
+}
+""")
+    reference_check = run(seed, *flags, "--check", source)
+    expect(reference_check, 2, os.fsencode(source) + b":3:5: ENUM001 expected a named variant of an enum 'Ok'")
+    expect(run(compiler, "source", "compile", source, binary), 0)
+    expect(run(binary), 0, stdout=b"A")
+
+    previous = binary.read_bytes()
+    errors = (
+        ("const value = Option<u8>.Some(^1);", "TYPE001 expected 'u8', found 'i64'"),
+        ("const value = Result<i64, u64>.Err(^1);", "TYPE001 expected 'u64', found 'i64'"),
+        ("const value = Option<i64>.^Empty;", "GEN002 unknown variant 'Empty'"),
+        ("function f(value: Option<i64>) {} f(^Option<u64>.Some(1u64));", "TYPE001 expected 'Option<i64>', found 'Option<u64>'"),
+        ("function f(value: Result<i64, u64>) {} f(^Result<i64, i64>.Err(2));",
+         "TYPE001 expected 'Result<i64, u64>', found 'Result<i64, i64>'"),
+        ("let value = Option<Option<i64>>.None; value = ^Option<Option<u64>>.None;",
+         "TYPE001 expected 'Option<Option<i64>>', found 'Option<Option<u64>>'"),
+        ("match Option<i64>.Some(65) { ^Err(value) {} None {} }", "GEN002 unknown variant 'Err'"),
+        ("match Option<i64>.Some(65) { Some(value) {} ^Option.None {} }", "GEN002 unknown variant 'Option'"),
+        ("match Option<i64>.Some(65) { Some(value) {} None^(value) {} }", "unexpected punctuation or end of input"),
+        ("match Option<i64>.Some(65) { Some(value) {} None^() {} }", "unexpected punctuation or end of input"),
+        ("match Option<i64>.Some(65) { Some ^{} None {} }", "unexpected punctuation or end of input"),
+        ("match Option<i64>.Some(65) ^{ Some(value) {} }", "ENUM003 missing match arm for variant 'None'"),
+        ("match Result<i64, i64>.Ok(65) ^{ Err(value) {} }", "ENUM003 missing match arm for variant 'Ok'"),
+        ("match Option<i64>.Some(65) { Some(v) {} Some^(a) {} None {} }", "ENUM002 duplicate enum variant or match arm 'Some'"),
+        ("match Option<i64>.Some(65) { Some(v) { ^v = 66; } None {} }", "cannot assign to const 'v'"),
+        ("match Option<i64>.Some(65) { Some(v) {} None {} } write(^v);", "unknown variable 'v'"),
+        ("if (^Option<i64>.None) {}", "TYPE001 expected 'i64', found 'Option<i64>'"),
+        ("if (^Option<i64>.None < Option<i64>.Some(65)) {}", "TYPE010 ordering requires numeric values 'Option<i64>'"),
+        ("const value = Option<i64>.Some(65) ^as i64;", "TYPE002 cannot expose 'i64' from 'Option<i64>'"),
+        ('import { wanted } from "./sum-fault.aila"; import { other } from "./sum-other.aila"; const bad = wanted() === ^other();',
+         "TYPE001 expected 'Option<Fault>', found 'Option<Fault>'"),
+    )
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        diagnostic = f"1:{len(before) + 1}: {message}".encode()
+        path_prefix = os.fsencode(source) + b":"
+        result = run(seed, *flags, "--check", source)
+        assert result.returncode == 2 and result.stdout == b"", result
+        assert result.stderr.splitlines()[0].removeprefix(path_prefix) == diagnostic, (marked, result.stderr)
+        expect(run(compiler, "source", "compile", source, binary), 2, path_prefix + diagnostic)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential Option/Result programs and {len(errors)} diagnostics PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):
@@ -2180,7 +2339,7 @@ while (attempt < 5) {
         ('record Reading schema "sensor" version 1 { value @^1i64: i64 }',
          b"TYPE009 expected a schema name, positive version or field number"),
         ("record Reading { value: i64 = ^0; }", b"SCHEMA001 expected a numeric default for a published field"),
-        ("const value = Result<i64, i64>.^Some(1);", b"GEN002 unknown variant"),
+        ("const value = Result<i64, i64>.^Some(1);", b"GEN002 unknown variant 'Some'"),
         ("const value = Result<i64^>.Ok(1);", b"unexpected punctuation or end of input"),
         ("const value = Option<i64^, i64>.Some(1);", b"unexpected punctuation or end of input"),
         ("type Sequence = ^i64;", b"expected 'distinct' in type declaration"),

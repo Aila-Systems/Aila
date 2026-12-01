@@ -1,4 +1,4 @@
-import { appendBytesRange, freeze } from "std/bytes";
+import { appendBytes, appendBytesRange, byteLength, freeze } from "std/bytes";
 import { decimalLiteralBits } from "std/float";
 import { String, decodeUtf8 } from "std/string";
 import { coreArgumentLimit } from "../core/slots.aila";
@@ -15,40 +15,45 @@ import { ScalarCall, ScalarFacts } from "./scalar_facts.aila";
 import { UnitSymbols, nameBytes } from "./unit_symbols.aila";
 import { ScalarType, floatingType, integerWidth, nonScalarBuiltinAt, scalarTypeAt, scalarTypeName, signedMagnitude, unsignedType, wordCompatible } from "../types/scalars.aila";
 import { truthDeclaration } from "../types/truth.aila";
+import { SumKind, firstSumTag, isSumApplication, secondSumTag, sumHasPayload, sumVariantName } from "../types/sums.aila";
 
-// A named type keeps its declaration identity even when it shares a
-// machine representation with its base type or a type from another unit.
-record ValueType { representation: ScalarType; declaration: i64; }
+// The identity distinguishes declarations and generic applications that
+// share the same machine representation.
+record ValueType { representation: ScalarType; identity: i64; }
 
 function primitiveType(kind: ScalarType) -> ValueType {
-    return ValueType { representation: kind, declaration: -1 };
+    return ValueType { representation: kind, identity: -1 };
 }
 
 function truthType() -> ValueType {
-    return ValueType { representation: ScalarType.I64, declaration: truthDeclaration() };
+    return ValueType { representation: ScalarType.I64, identity: truthDeclaration() };
 }
 
-function namedType(kind: ValueType) -> bool { return kind.declaration !== -1; }
+function namedType(kind: ValueType) -> bool { return kind.identity !== -1; }
 
 function isPrimitive(kind: ValueType, primitive: ScalarType) -> bool {
     return !namedType(kind) && kind.representation === primitive;
 }
 
 function sameType(left: ValueType, right: ValueType) -> bool {
-    return left.declaration === right.declaration && left.representation === right.representation;
+    return left.identity === right.identity && left.representation === right.representation;
 }
 
 function enumType(view tree: SyntaxTree, kind: ValueType) -> bool {
-    return kind.declaration === truthDeclaration() ||
-        (kind.declaration >= 0 && enumDeclaration(tree.kind(kind.declaration)));
+    return kind.identity === truthDeclaration() ||
+        (kind.identity >= 0 && enumDeclaration(tree.kind(kind.identity)));
 }
 
 function recordType(view tree: SyntaxTree, kind: ValueType) -> bool {
-    return kind.declaration >= 0 && tree.kind(kind.declaration) === SyntaxKind.Record;
+    return kind.identity >= 0 && tree.kind(kind.identity) === SyntaxKind.Record;
 }
 
 function typeOf(view facts: ScalarFacts, node: i64) -> ValueType {
-    return ValueType { representation: facts.representation(node), declaration: facts.typeDeclaration(node) };
+    return ValueType { representation: facts.representation(node), identity: facts.typeIdentity(node) };
+}
+
+function sumPayload(view facts: ScalarFacts, identity: i64, tag: i64) -> ValueType {
+    return ValueType { representation: facts.sumPayloadType(identity, tag), identity: facts.sumPayloadIdentity(identity, tag) };
 }
 
 function resolvedEnumType(view facts: ScalarFacts, declaration: i64) -> ValueType {
@@ -57,7 +62,7 @@ function resolvedEnumType(view facts: ScalarFacts, declaration: i64) -> ValueTyp
 }
 
 function setValueType(use facts: ScalarFacts, node: i64, kind: ValueType) {
-    (use facts).setType(node, kind.representation, kind.declaration);
+    (use facts).setType(node, kind.representation, kind.identity);
 }
 
 // Private value types become visible after their declaration in the unit.
@@ -165,12 +170,35 @@ class ScalarAnalysis {
     }
 
     public method typeName(view self, kind: ValueType) -> Bytes {
-        if (kind.declaration === truthDeclaration()) { return Bytes("Truth3"); }
+        if (kind.identity === truthDeclaration()) { return Bytes("Truth3"); }
         if (!namedType(kind)) { return scalarTypeName(kind.representation); }
-        match self.typeNames.get(kind.declaration) {
+        match self.typeNames.get(kind.identity) {
             Some(name) { return name; }
             None { throw -22; }
         }
+    }
+
+    public method nameSum(use self, identity: i64, kind: SumKind, value: ValueType, failure: ValueType) {
+        if (self.typeNames.contains(identity)) { return; }
+        let prefix = Bytes("Option<");
+        let tail = Bytes("");
+        const element = self.typeName(value);
+        const separator = Bytes(", ");
+        let size = byteLength(element) + 1;
+        if (kind === SumKind.Result) {
+            prefix = Bytes("Result<");
+            tail = self.typeName(failure);
+            size = size + byteLength(separator) + byteLength(tail);
+        }
+        const name = Buffer.bytes(size + byteLength(prefix));
+        appendBytes(use name, prefix);
+        appendBytes(use name, element);
+        if (kind === SumKind.Result) {
+            appendBytes(use name, separator);
+            appendBytes(use name, tail);
+        }
+        appendBytes(use name, Bytes(">"));
+        (use self).nameType(identity, freeze(give name));
     }
 
     public method reject(use self, issue: SourceIssue, start: i64, end: i64) {
@@ -506,7 +534,7 @@ function checkMember(view file: SourceFile, view units: SourceUnits, view tree: 
         const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, base);
         const dot = units.tokenStart(unit, name - 1);
         if (recordType(view tree, actual)) {
-            const field = findRecordField(view file, view units, use analysis, actual.declaration, name, dot);
+            const field = findRecordField(view file, view units, use analysis, actual.identity, name, dot);
             (use facts).setLiteral(node, facts.literal(field));
             return typeOf(view facts, field);
         }
@@ -553,6 +581,30 @@ function checkRecordValue(view file: SourceFile, view units: SourceUnits, view t
         return typeOf(view facts, declaration);
     }
 
+function appliedVariantTag(view file: SourceFile, view units: SourceUnits, use analysis: ScalarAnalysis,
+    kind: SumKind, token: i64) -> i64 {
+        const start = units.tokenStart(analysis.unit(), token);
+        const end = units.tokenEnd(analysis.unit(), token);
+        if (file.matches(start, end, sumVariantName(kind, firstSumTag()))) { return firstSumTag(); }
+        if (file.matches(start, end, sumVariantName(kind, secondSumTag()))) { return secondSumTag(); }
+        (use analysis).reject(SourceIssue.UnknownVariant, start, end);
+        return -1;
+    }
+
+function checkVariantValue(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+    use facts: ScalarFacts, node: i64) -> ValueType {
+        const applied = scalarAnnotation(view file, view units, view tree, use analysis, use facts, tree.first(node));
+        const kind = facts.sumKind(applied.identity);
+        const tag = appliedVariantTag(view file, view units, use analysis, kind, tree.second(node));
+        const payload = tree.third(node);
+        if (sumHasPayload(kind, tag)) {
+            const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, payload);
+            requireType(view units, view tree, use analysis, payload, sumPayload(view facts, applied.identity, tag), actual);
+        }
+        (use facts).setLiteral(node, tag);
+        return applied;
+    }
+
 function checkValue(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
     use facts: ScalarFacts, node: i64) -> ValueType {
         const kind = tree.kind(node);
@@ -567,9 +619,9 @@ function checkValue(view file: SourceFile, view units: SourceUnits, view tree: S
             valueType = primitiveType(checkReal(view file, view tree, use facts, node));
         } else if (kind === SyntaxKind.Cast) {
             const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, tree.first(node));
-            const target = scalarAnnotation(view file, view units, view tree, use analysis, view facts, tree.second(node));
-            if (actual.declaration < 0 || tree.kind(actual.declaration) !== SyntaxKind.DistinctType ||
-                !sameType(distinctBase(view tree, view facts, actual.declaration), target)) {
+            const target = scalarAnnotation(view file, view units, view tree, use analysis, use facts, tree.second(node));
+            if (actual.identity < 0 || tree.kind(actual.identity) !== SyntaxKind.DistinctType ||
+                !sameType(distinctBase(view tree, view facts, actual.identity), target)) {
                     const start = units.tokenStart(analysis.unit(), tree.third(node));
                     (use analysis).rejectType(SourceIssue.InvalidScalarCast, target, actual, start, tree.end(node));
                 }
@@ -584,6 +636,8 @@ function checkValue(view file: SourceFile, view units: SourceUnits, view tree: S
             valueType = checkMember(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.RecordValue) {
             valueType = checkRecordValue(view file, view units, view tree, use analysis, use facts, node);
+        } else if (kind === SyntaxKind.VariantValue) {
+            valueType = checkVariantValue(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.Call) {
             valueType = checkCall(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.Unary || kind === SyntaxKind.Binary) {
@@ -644,7 +698,7 @@ function checkOperator(view file: SourceFile, view units: SourceUnits, view tree
         else if (!namedType(right) && !wordCompatible(right.representation)) { expected = right; }
         requireType(view units, view tree, use analysis, first, expected, left);
         requireType(view units, view tree, use analysis, second, expected, right);
-        if ((enumType(view tree, expected) || recordType(view tree, expected)) &&
+        if ((enumType(view tree, expected) || recordType(view tree, expected) || isSumApplication(expected.identity)) &&
             operator !== SyntaxOperator.Equal && operator !== SyntaxOperator.NotEqual) {
                 const name = analysis.typeName(expected);
                 const start = diagnosticStart(view units, view tree, analysis.unit(), first);
@@ -664,13 +718,26 @@ function distinctBase(view tree: SyntaxTree, view facts: ScalarFacts, declaratio
 }
 
 function scalarAnnotation(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
-    view facts: ScalarFacts, annotation: i64) -> ValueType {
+    use facts: ScalarFacts, annotation: i64) -> ValueType {
         if (annotation < 0) { return primitiveType(ScalarType.I64); }
         const name = tree.first(annotation);
         const start = units.tokenStart(analysis.unit(), name);
         const end = units.tokenEnd(analysis.unit(), name);
-        if (tree.second(annotation) >= 0) {
-            rejectNode(use analysis, view tree, annotation, SourceIssue.UnsupportedScalarSource);
+        const parameter = tree.second(annotation);
+        if (parameter >= 0) {
+            let kind = SumKind.Option;
+            if (file.matches(start, end, Bytes("Result"))) { kind = SumKind.Result; }
+            else if (!file.matches(start, end, Bytes("Option"))) {
+                rejectNode(use analysis, view tree, annotation, SourceIssue.UnsupportedScalarSource);
+            }
+            const value = scalarAnnotation(view file, view units, view tree, use analysis, use facts, parameter);
+            let failure = primitiveType(ScalarType.Unknown);
+            if (kind === SumKind.Result) {
+                failure = scalarAnnotation(view file, view units, view tree, use analysis, use facts, tree.next(parameter));
+            }
+            const identity = (use facts).internSum(kind, value.representation, value.identity, failure.representation, failure.identity);
+            (use analysis).nameSum(identity, kind, value, failure);
+            return ValueType { representation: ScalarType.I64, identity: identity };
         }
         const kind = scalarTypeAt(view file, start, end);
         if (kind !== ScalarType.Unknown) { return primitiveType(kind); }
@@ -697,7 +764,7 @@ function checkDeclaration(view file: SourceFile, view units: SourceUnits, view t
             (use analysis).rejectDuplicate(tree.start(node), start, end);
         }
         const annotation = tree.third(node);
-        let declared = scalarAnnotation(view file, view units, view tree, use analysis, view facts, annotation);
+        let declared = scalarAnnotation(view file, view units, view tree, use analysis, use facts, annotation);
         if (annotation < 0 && (!isPrimitive(actual, ScalarType.Boolean) || tree.kind(node) === SyntaxKind.Const)) { declared = actual; }
         requireType(view units, view tree, use analysis, value, declared, actual);
         setValueType(use facts, node, declared);
@@ -737,7 +804,7 @@ function checkAssignment(view file: SourceFile, view units: SourceUnits, view tr
         const local = localReference(view file, view tree, use analysis, place);
         const declaration = analysis.declaration(local);
         const binding = tree.kind(declaration);
-        if (binding === SyntaxKind.Const || binding === SyntaxKind.Try) {
+        if (binding === SyntaxKind.Const || binding === SyntaxKind.Try || binding === SyntaxKind.Pattern) {
             rejectNode(use analysis, view tree, place, SourceIssue.AssignToConstant);
         }
         const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, value);
@@ -764,11 +831,62 @@ function patternEnum(view file: SourceFile, view units: SourceUnits, view tree: 
         return analysis.resolveEnum(view file, view tree, units.tokenStart(unit, name), units.tokenEnd(unit, name));
     }
 
+function checkSumMatch(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+    use facts: ScalarFacts, node: i64, identity: i64) {
+        const unit = analysis.unit();
+        const kind = facts.sumKind(identity);
+        const seen = new HashSet<i64> (2);
+        let arm = tree.second(node);
+        while (arm >= 0) {
+            const pattern = tree.first(arm);
+            const qualifier = tree.first(pattern);
+            if (qualifier >= 0) {
+                (use analysis).reject(SourceIssue.UnknownVariant, units.tokenStart(unit, qualifier), units.tokenEnd(unit, qualifier));
+            }
+            const token = tree.second(pattern);
+            const tag = appliedVariantTag(view file, view units, use analysis, kind, token);
+            const binding = tree.third(pattern);
+            const hasParens = tree.end(pattern) > units.tokenEnd(unit, token);
+            const takesPayload = sumHasPayload(kind, tag);
+            if (takesPayload !== hasParens) {
+                (use analysis).reject(SourceIssue.ExpectedToken, units.tokenStart(unit, token + 1), units.tokenEnd(unit, token + 1));
+            }
+            if (takesPayload && binding < 0) {
+                (use analysis).reject(SourceIssue.ExpectedName, units.tokenStart(unit, token + 2), units.tokenEnd(unit, token + 2));
+            }
+            if (!(use seen).add(tag)) {
+                (use analysis).rejectAt(SourceIssue.EnumDuplicateVariant, units.tokenStart(unit, token), units.tokenEnd(unit, token),
+                    units.tokenStart(unit, token + 1));
+            }
+            (use facts).setLiteral(pattern, tag);
+            const scope = analysis.locals();
+            if (takesPayload) {
+                const payload = sumPayload(view facts, identity, tag);
+                setValueType(use facts, pattern, payload);
+                (use analysis).declare(units.tokenStart(unit, binding), units.tokenEnd(unit, binding), pattern);
+            }
+            checkBlock(view file, view units, view tree, use analysis, use facts, tree.second(arm), analysis.locals());
+            (use analysis).restore(scope);
+            arm = tree.next(arm);
+        }
+        if (seen.length() < 2) {
+            let missing = firstSumTag();
+            if (seen.contains(firstSumTag())) { missing = secondSumTag(); }
+            const opening = tree.third(node);
+            const name = sumVariantName(kind, missing);
+            (use analysis).rejectSubject(SourceIssue.EnumMissingVariant, units.tokenStart(unit, opening), units.tokenEnd(unit, opening), name);
+        }
+    }
+
 function checkMatch(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
     use facts: ScalarFacts, node: i64) {
         const unit = analysis.unit();
         const subject = tree.first(node);
         const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, subject);
+        if (isSumApplication(actual.identity)) {
+            checkSumMatch(view file, view units, view tree, use analysis, use facts, node, actual.identity);
+            return;
+        }
         const first = tree.second(node);
         const firstPattern = tree.first(first);
         const declaration = patternEnum(view file, view units, view tree, view analysis, firstPattern);
@@ -788,7 +906,7 @@ function checkMatch(view file: SourceFile, view units: SourceUnits, view tree: S
                 (use analysis).reject(SourceIssue.EnumMixedPattern, units.tokenStart(unit, qualifier), units.tokenEnd(unit, qualifier));
             }
             const tag = variantTag(view file, view units, use analysis, patternType, variant);
-            if (tree.third(pattern) >= 0) {
+            if (tree.end(pattern) > units.tokenEnd(unit, variant)) {
                 (use analysis).reject(SourceIssue.ExpectedToken, units.tokenStart(unit, variant + 1), units.tokenEnd(unit, variant + 1));
             }
             if (!(use seen).add(tag)) {
@@ -858,12 +976,12 @@ function collectFunction(view file: SourceFile, view units: SourceUnits, view tr
         while (parameter >= 0) {
             if (count === coreArgumentLimit()) { rejectNode(use analysis, view tree, parameter, SourceIssue.ScalarArityLimit); }
             if (tree.third(parameter) >= 0) { rejectNode(use analysis, view tree, parameter, SourceIssue.UnsupportedScalarSource); }
-            const kind = scalarAnnotation(view file, view units, view tree, use analysis, view facts, tree.second(parameter));
+            const kind = scalarAnnotation(view file, view units, view tree, use analysis, use facts, tree.second(parameter));
             setValueType(use facts, parameter, kind);
             count = count + 1;
             parameter = tree.next(parameter);
         }
-        const result = scalarAnnotation(view file, view units, view tree, use analysis, view facts, tree.second(signature));
+        const result = scalarAnnotation(view file, view units, view tree, use analysis, use facts, tree.second(signature));
         setValueType(use facts, node, result);
         (use facts).setParameterCount(node, count);
     }
@@ -878,9 +996,9 @@ function collectDistinctType(view file: SourceFile, view units: SourceUnits, vie
         if (annotation >= 0 && tree.second(annotation) < 0 && nonScalarBuiltinAt(view file, tree.start(annotation), tree.end(annotation))) {
             (use analysis).reject(SourceIssue.InvalidDistinctBase, start, end);
         }
-        const base = scalarAnnotation(view file, view units, view tree, use analysis, view facts, annotation);
+        const base = scalarAnnotation(view file, view units, view tree, use analysis, use facts, annotation);
         if (base.representation === ScalarType.Boolean || floatingType(base.representation) ||
-            enumType(view tree, base) || recordType(view tree, base)) {
+            enumType(view tree, base) || recordType(view tree, base) || isSumApplication(base.identity)) {
                 (use analysis).reject(SourceIssue.InvalidDistinctBase, start, end);
             }
         if (annotation >= 0) { setValueType(use facts, annotation, base); }
@@ -935,7 +1053,7 @@ function collectRecord(view file: SourceFile, view units: SourceUnits, view tree
             if (!unique) {
                 (use analysis).reject(SourceIssue.DuplicateRecordField, units.tokenStart(unit, token), units.tokenEnd(unit, token));
             }
-            const kind = scalarAnnotation(view file, view units, view tree, use analysis, view facts, tree.second(field));
+            const kind = scalarAnnotation(view file, view units, view tree, use analysis, use facts, tree.second(field));
             setValueType(use facts, field, kind);
             (use facts).setLiteral(field, ordinal);
             (use analysis).appendRecordField(name, field);
