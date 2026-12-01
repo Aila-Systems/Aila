@@ -2,6 +2,7 @@ import { appendBytes, appendBytesRange, byteAt, byteLength, freeze, openRead } f
 import { Directory } from "std/directory";
 import { Path } from "std/path";
 import { SourceIssue, SourceReport, printPathLocation, printSourceError, printSourcePath } from "../diagnostics/source.aila";
+import { printNumber } from "../diagnostics/number.aila";
 import { GraphCycleKind, checkCycles } from "../package/cycles.aila";
 import { Generators, endsInSourceSuffix, generatedName, generatedUnitPath } from "../package/generators.aila";
 import { DependencyGraph } from "../package/graph.aila";
@@ -10,7 +11,7 @@ import { PackagePins, loadPins } from "../package/pins.aila";
 import { PackageDetails, packageRoot, resolvePackages } from "../package/resolver.aila";
 import { InstalledSdk, publicSdkSpecifier, sdkOwner, sdkSpecifier } from "../package/sdk.aila";
 import { SourceFile, SourcePosition, readSource } from "../source/files.aila";
-import { canonicalSourcePath, joinedPath, openSourceDirectory, pathInside, regularSourcePath } from "../source/host_paths.aila";
+import { canonicalSourcePath, hostExecutablePath, joinedPath, openSourceDirectory, pathInside, regularSourcePath } from "../source/host_paths.aila";
 import { SourceUnits } from "../source/units.aila";
 import { decodeSourceString } from "../syntax/literals.aila";
 import { SyntaxKind, SyntaxTree, unitDeclaration } from "../syntax/tree.aila";
@@ -23,13 +24,15 @@ export class SourceInputs {
     pinPath: Bytes;
     locked: bool;
     generatedPath: Bytes;
+    libraryEntry: bool;
 
-    init(entry: Bytes, manifest: Bytes, pins: Bytes, requirePins: bool, generated: Bytes) {
+    init(entry: Bytes, manifest: Bytes, pins: Bytes, requirePins: bool, generated: Bytes, library: bool) {
         self.entryPath = entry;
         self.manifestPath = manifest;
         self.pinPath = pins;
         self.locked = requirePins;
         self.generatedPath = generated;
+        self.libraryEntry = library;
     }
 
     public method entry(view self) -> Bytes { return self.entryPath; }
@@ -37,7 +40,10 @@ export class SourceInputs {
     public method pins(view self) -> Bytes { return self.pinPath; }
     public method requirePins(view self) -> bool { return self.locked; }
     public method generated(view self) -> Bytes { return self.generatedPath; }
+    public method library(view self) -> bool { return self.libraryEntry; }
 }
+
+export enum SourceListing { None, Paths, CompilerPaths, DependencyPlan }
 
 function relativePath(path: Bytes) -> bool {
     const size = byteLength(path);
@@ -70,10 +76,15 @@ function addImport(use graph: DependencyGraph, view packages: DependencyGraph, u
             path = generatedUnitPath(generators.root(), owner, output);
         } else if (sdkSpecifier(requested)) {
             if (!publicSdkSpecifier(requested)) { return errorAtNode(view file, view tree, literal, SourceIssue.InvalidSdkImport); }
+            const locating = sdk.root() === Bytes("");
             try { (use sdk).locate(); }
             catch (error) {
                 if (error === -38) { throw error; }
                 return errorAtNode(view file, view tree, literal, SourceIssue.MissingSdk);
+            }
+            if (locating) {
+                (use graph).observeLookup(sdk.lookupDirectory(), sdk.root());
+                (use graph).observeLookup(joinedPath(sdk.root(), Bytes("aila.toml")), sdk.manifest());
             }
             targetOwner = sdkOwner();
             path = sdk.unitPath(requested);
@@ -99,6 +110,7 @@ function addImport(use graph: DependencyGraph, view packages: DependencyGraph, u
         if ((generated && canonical !== path) || (!generated && byteLength(root) > 0 && !pathInside(root, canonical))) {
             return errorAtNode(view file, view tree, literal, SourceIssue.PackageEscape);
         }
+        (use graph).observeLookup(path, canonical);
         const destination = (use graph).intern(canonical, targetOwner);
         if (destination < 0) { return errorAtNode(view file, view tree, literal, SourceIssue.ConflictingOwner); }
         const position: SourcePosition = file.position(tree.start(tree.first(node)));
@@ -171,6 +183,43 @@ function writeInputs(view graph: DependencyGraph) {
     }
 }
 
+function writeLookups(view graph: DependencyGraph) {
+    let index = 0;
+    while (index < graph.lookupCount()) {
+        const destination = graph.lookupDestination(index);
+        write("path\0");
+        printSourcePath(graph.lookupPath(index), false);
+        write(0);
+        printNumber(byteLength(destination), false);
+        write(0);
+        printSourcePath(destination, false);
+        write(0);
+        index = index + 1;
+    }
+}
+
+function emitListing(listing: SourceListing, view packages: DependencyGraph, view sdk: InstalledSdk,
+    view graph: DependencyGraph, generated: Bytes) {
+    let compiler = Bytes("");
+    if (listing !== SourceListing.Paths) { compiler = hostExecutablePath(); }
+    if (listing === SourceListing.DependencyPlan) {
+        write("AILDEP");
+        write(1);
+        write(0);
+        if (generated === Bytes("")) { write("none"); }
+        else { printSourcePath(generated, false); }
+        write(0);
+        writeLookups(view packages);
+        writeLookups(view graph);
+        write("files\0");
+    }
+    if (compiler !== Bytes("")) { printSourcePath(compiler, false); write(0); }
+    writeInputs(view packages);
+    const sdkManifest = sdk.manifest();
+    if (byteLength(sdkManifest) > 0) { printSourcePath(sdkManifest, false); write(0); }
+    writeInputs(view graph);
+}
+
 function configureGeneratedDirectory(use generators: Generators, path: Bytes, manifest: Bytes) -> bool {
     if (path === Bytes("")) { return true; }
     try {
@@ -186,50 +235,97 @@ function configureGeneratedDirectory(use generators: Generators, path: Bytes, ma
     }
 }
 
-export function resolveSourceGraph(view inputs: SourceInputs, view target: TargetDescriptor, use graph: DependencyGraph,
-    use syntax: SyntaxTree, use units: SourceUnits) -> bool {
+function containsPath(view graph: DependencyGraph, path: Bytes) -> bool {
+    let index = 0;
+    while (index < graph.count()) {
+        if (graph.path(index) === path) { return true; }
+        index = index + 1;
+    }
+    return false;
+}
+
+export class SourceResolution {
+    packages: DependencyGraph;
+    sdk: InstalledSdk;
+    generated: Bytes;
+    pinFile: Bytes;
+    listing: SourceListing;
+
+    init(listing: SourceListing) {
         const packages = new DependencyGraph();
+        const sdk = new InstalledSdk();
+        self.packages = give packages;
+        self.sdk = give sdk;
+        self.generated = Bytes("");
+        self.pinFile = Bytes("");
+        self.listing = listing;
+    }
+
+    public method resolve(use self, view inputs: SourceInputs, view target: TargetDescriptor, use graph: DependencyGraph,
+        use syntax: SyntaxTree, use units: SourceUnits) -> bool io {
         const generators = new Generators();
         const pins = new PackagePins(inputs.requirePins());
-        if (inputs.pins() !== Bytes("") && !loadPins(inputs.pins(), use pins, false)) { return false; }
+        if (self.listing === SourceListing.DependencyPlan) {
+            (use graph).keepPathLookups();
+            (use self.packages).keepPathLookups();
+        }
+        if (inputs.pins() !== Bytes("")) {
+            if (!loadPins(inputs.pins(), use pins, false)) { return false; }
+            self.pinFile = canonicalSourcePath(inputs.pins());
+        }
         let owner = -1;
         if (inputs.manifest() !== Bytes("")) {
             const details = new PackageDetails();
-            (use packages).intern(regularSourcePath(inputs.manifest()), -1);
-            if (!resolvePackages(use packages, use details, use generators, view pins, false)) { return false; }
-            (use graph).setSafeMode(packages.usesSafeMode());
-            (use graph).trustCommand(packages.allowsCommand());
+            const manifest = regularSourcePath(inputs.manifest());
+            (use self.packages).observeLookup(inputs.manifest(), manifest);
+            (use self.packages).intern(manifest, -1);
+            if (!resolvePackages(use self.packages, use details, use generators, view pins, false)) { return false; }
+            (use graph).setSafeMode(self.packages.usesSafeMode());
+            (use graph).trustCommand(self.packages.allowsCommand());
             owner = 0;
         }
         let diagnosticPath = inputs.entry();
-        if (owner >= 0) { diagnosticPath = packages.path(owner); }
+        if (owner >= 0) { diagnosticPath = self.packages.path(owner); }
         if (!configureGeneratedDirectory(use generators, inputs.generated(), diagnosticPath)) { return false; }
+        self.generated = generators.root();
         const root = regularSourcePath(inputs.entry());
-        if (owner >= 0 && !pathInside(packageRoot(view packages, owner), root)) {
-            printSourcePath(packages.path(owner), true);
+        if (owner >= 0 && !pathInside(packageRoot(view self.packages, owner), root)) {
+            printSourcePath(self.packages.path(owner), true);
             writeError(":1:1: entry source escapes its package directory\n");
             return false;
         }
-        const sdk = new InstalledSdk();
+        (use graph).observeLookup(inputs.entry(), root);
         (use graph).intern(root, owner);
         let unit = 0;
         while (unit < graph.count()) {
-            if (!discoverUnit(use graph, view packages, use sdk, view generators, unit, view target, use syntax, use units)) { return false; }
+            if (!discoverUnit(use graph, view self.packages, use self.sdk, view generators, unit, view target, use syntax, use units)) { return false; }
             unit = unit + 1;
         }
-        if (!checkCycles(view graph, GraphCycleKind.UnitImport, false)) { return false; }
-        if (!units.retaining()) {
-            writeInputs(view packages);
-            const sdkManifest = sdk.manifest();
-            if (byteLength(sdkManifest) > 0) { printSourcePath(sdkManifest, false); write(0); }
-            writeInputs(view graph);
-        }
-        return true;
+        return checkCycles(view graph, GraphCycleKind.UnitImport, false);
     }
+
+    public method aliasesOutput(view self, view graph: DependencyGraph, output: Bytes) -> bool io {
+        if (output === Bytes("-") || output === Bytes("")) { return false; }
+        let path = Bytes("");
+        try { path = canonicalSourcePath(output); }
+        catch (error) {
+            if (error === -2) { return false; }
+            throw error;
+        }
+        return path === self.pinFile || path === self.sdk.manifest() || containsPath(view self.packages, path) || containsPath(view graph, path);
+    }
+
+    public method writeListing(view self, view graph: DependencyGraph) io {
+        emitListing(self.listing, view self.packages, view self.sdk, view graph, self.generated);
+    }
+}
 
 export function writeDependencies(view inputs: SourceInputs, view target: TargetDescriptor) -> bool {
     const graph = new DependencyGraph();
     const syntax = new SyntaxTree(0);
     const units = new SourceUnits(false);
-    return resolveSourceGraph(view inputs, view target, use graph, use syntax, use units);
+    const resolution = new SourceResolution(SourceListing.Paths);
+    if (!(use resolution).resolve(view inputs, view target, use graph, use syntax, use units)) { return false; }
+    resolution.writeListing(view graph);
+    return true;
 }

@@ -1,0 +1,187 @@
+import { Arguments } from "std/cli";
+import { appendByte, appendBytes, byteAt, byteLength, freeze } from "std/bytes";
+import { exitWithStatus } from "std/command";
+import { packageProblem } from "../diagnostics/package.aila";
+import { printSourcePath } from "../diagnostics/source.aila";
+import { PackageScope, locateScope } from "../package/scope.aila";
+import { compileSource } from "../pipeline/compile_source.aila";
+import { SourceInputs, SourceListing } from "../pipeline/dependencies.aila";
+import { joinedPath, regularSourcePath } from "../source/host_paths.aila";
+import { TargetDescriptor, selectTarget } from "../targets/descriptor.aila";
+
+enum BuildAction { Emit, Check, Dependencies, Plan }
+
+export function takesBuildArgument(flag: Bytes) -> bool {
+    return flag === Bytes("--target") || flag === Bytes("--require-target") || flag === Bytes("-o") ||
+        flag === Bytes("--manifest-path") || flag === Bytes("--pin-file") || flag === Bytes("--generated-dir");
+}
+
+function mainIsMissing(path: Bytes) -> bool {
+    try { regularSourcePath(path); }
+    catch (error) {
+        if (error === -2) { return true; }
+        throw error;
+    }
+    return false;
+}
+
+class BuildRequest {
+    action: BuildAction;
+    entry: Bytes;
+    output: Bytes;
+    manifest: Bytes;
+    pins: Bytes;
+    generated: Bytes;
+    target: Bytes;
+    capability: Bytes;
+    packageEntry: bool;
+    library: bool;
+    locked: bool;
+    json: bool;
+    release: bool;
+    timings: bool;
+
+    init() {
+        self.action = BuildAction.Emit;
+        self.entry = Bytes("");
+        self.output = Bytes("");
+        self.manifest = Bytes("");
+        self.pins = Bytes("");
+        self.generated = Bytes("");
+        self.target = Bytes("");
+        self.capability = Bytes("");
+        self.packageEntry = false;
+        self.library = false;
+        self.locked = false;
+        self.json = false;
+        self.release = false;
+        self.timings = false;
+    }
+
+    method readArgument(use self, flag: Bytes, value: Bytes) -> bool {
+        if (value === Bytes("")) { return false; }
+        if (flag === Bytes("-o") && self.output === Bytes("")) { self.output = value; }
+        else if (flag === Bytes("--manifest-path") && self.manifest === Bytes("")) { self.manifest = value; }
+        else if (flag === Bytes("--pin-file") && self.pins === Bytes("")) { self.pins = value; }
+        else if (flag === Bytes("--generated-dir") && self.generated === Bytes("")) { self.generated = value; }
+        else if (flag === Bytes("--target") && self.target === Bytes("")) { self.target = value; }
+        else if (flag === Bytes("--require-target") && self.capability === Bytes("")) { self.capability = value; }
+        else { return false; }
+        return true;
+    }
+
+    method readFlag(use self, flag: Bytes) -> bool {
+        if (flag === Bytes("--check") && self.action === BuildAction.Emit) { self.action = BuildAction.Check; }
+        else if (flag === Bytes("--dependencies") && self.action === BuildAction.Emit) { self.action = BuildAction.Dependencies; }
+        else if (flag === Bytes("--dependency-plan") && self.action === BuildAction.Emit) { self.action = BuildAction.Plan; }
+        else if (flag === Bytes("--package") && !self.packageEntry) { self.packageEntry = true; }
+        else if (flag === Bytes("--library") && !self.library) { self.library = true; }
+        else if (flag === Bytes("--require-pins") && !self.locked) { self.locked = true; }
+        else if (flag === Bytes("--diagnostics=json") && !self.json) { self.json = true; }
+        else if (flag === Bytes("--release") && !self.release) { self.release = true; }
+        else if (flag === Bytes("--timings") && !self.timings) { self.timings = true; }
+        else if (flag !== Bytes("") && byteAt(flag, 0) !== 45 && self.entry === Bytes("")) { self.entry = flag; }
+        else { return false; }
+        return true;
+    }
+
+    method valid(view self) -> bool {
+        const emitting = self.action === BuildAction.Emit;
+        const hasEntry = self.entry !== Bytes("");
+        const hasPackage = self.packageEntry || self.manifest !== Bytes("");
+        if (self.capability !== Bytes("")) {
+            return self.target !== Bytes("") && emitting && !hasEntry && !hasPackage && self.output === Bytes("") &&
+                self.pins === Bytes("") && self.generated === Bytes("") && !self.library && !self.locked && !self.release && !self.timings &&
+                (self.capability === Bytes("known") || self.capability === Bytes("analysis") || self.capability === Bytes("backend"));
+        }
+        return emitting === (self.output !== Bytes("")) && (hasEntry || hasPackage) &&
+            !(hasEntry && self.packageEntry) && (!self.library || (!hasEntry && hasPackage && !emitting)) &&
+            (self.generated === Bytes("") || hasPackage) && (!self.locked || self.pins !== Bytes(""));
+    }
+
+    public method parse(use self, view args: Arguments) -> bool io {
+        let valid = true;
+        let index = 1;
+        while (true) {
+            const arg = args.get(index);
+            if (!arg.present()) { break; }
+            const flag = arg.bytes();
+            if (takesBuildArgument(flag)) {
+                index = index + 1;
+                const value = args.get(index);
+                if (!value.present() || !(use self).readArgument(flag, value.bytes())) { valid = false; }
+            } else if (!(use self).readFlag(flag)) { valid = false; }
+            index = index + 1;
+        }
+        return valid && self.valid();
+    }
+
+    public method usage(view self) io {
+        if (self.json) {
+            packageProblem(true, Bytes(""), 0, 0, Bytes("CLI001"), Bytes("invalid compiler arguments"), false);
+            return;
+        }
+        writeError("usage: ailac SOURCE -o OUTPUT\n");
+        writeError("       ailac SOURCE --check|--dependencies|--dependency-plan\n");
+        writeError("       ailac --package [--manifest-path FILE] [--library] --check\n");
+        writeError("       ailac --target TRIPLE --require-target known|analysis|backend\n");
+    }
+
+    method targetError(view self, code: Bytes, text: Bytes, target: Bytes) -> bool io {
+        const message = Buffer.bytes(byteLength(text) + byteLength(target) + 3);
+        appendBytes(use message, text);
+        appendBytes(use message, Bytes(" '"));
+        appendBytes(use message, target);
+        appendByte(use message, 39);
+        return packageProblem(self.json, Bytes(""), 0, 0, code, freeze(give message), true);
+    }
+
+    public method execute(view self) -> bool io {
+        let name = self.target;
+        if (name === Bytes("")) { name = Bytes("native"); }
+        const target: TargetDescriptor = selectTarget(name);
+        if (!target.known()) { return self.targetError(Bytes("TARGET001"), Bytes("unknown target"), name); }
+        const probe = self.capability !== Bytes("");
+        if ((self.capability === Bytes("backend") || (!probe && self.action === BuildAction.Emit)) && !target.hasBackend()) {
+            return self.targetError(Bytes("TARGET002"), Bytes("compiler backend is unavailable for target"), name);
+        }
+        if (probe) { printSourcePath(target.triple(), false); write(0); return true; }
+        let entry = self.entry;
+        let manifest = self.manifest;
+        let library: bool = self.library;
+        if (entry === Bytes("")) {
+            const scope: PackageScope = locateScope(manifest, false, false, self.json);
+            if (scope.path() === Bytes("")) { return false; }
+            if (manifest === Bytes("")) { manifest = scope.path(); }
+            entry = joinedPath(scope.root(), Bytes("src/main.aila"));
+            if (library || (self.action !== BuildAction.Emit && mainIsMissing(entry))) {
+                entry = joinedPath(scope.root(), Bytes("src/lib.aila"));
+                library = true;
+            }
+        }
+        const inputs = new SourceInputs(entry, manifest, self.pins, self.locked, self.generated, library);
+        let listing = SourceListing.None;
+        if (self.action === BuildAction.Dependencies) { listing = SourceListing.CompilerPaths; }
+        if (self.action === BuildAction.Plan) { listing = SourceListing.DependencyPlan; }
+        return compileSource(view inputs, view target, self.output, listing);
+    }
+
+    public method reject(view self) io { if (self.json) { exitWithStatus(2); } else { fail(); } }
+
+    public method pathError(view self, error: i64) io {
+        if (error === -38) {
+            packageProblem(self.json, self.entry, 0, 0, Bytes("CLI003"), Bytes("source path resolution is unavailable on this host"), true);
+        } else {
+            packageProblem(self.json, self.entry, 0, 0, Bytes("CLI003"), Bytes("cannot read compiler inputs or write the requested output"), true);
+        }
+    }
+}
+
+export function runBuildCommand(view args: Arguments) {
+    const request = new BuildRequest();
+    if (!(use request).parse(view args)) { request.usage(); request.reject(); return; }
+    let valid = false;
+    try { valid = request.execute(); }
+    catch (error) { request.pathError(error); }
+    if (!valid) { request.reject(); }
+}

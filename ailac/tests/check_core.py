@@ -3163,7 +3163,7 @@ write(forward(64)); write(later(64)); write(first(66)); write(step());
     expect(compile_unit(output="-"), 0, stdout=image.read_bytes())
     original_input = core.read_bytes()
     expect(compile_unit(output=symlink), 2,
-           os.fsencode(symlink) + b": compiler output refers to a source unit")
+           os.fsencode(symlink) + b": compiler output refers to an input file")
     assert symlink.is_symlink() and core.read_bytes() == original_input
     previous = image.read_bytes()
 
@@ -3221,6 +3221,12 @@ write(forward(64)); write(later(64)); write(first(66)); write(step());
                         '[dependencies]\nlibrary = { source = "releases", version = "1" }\n')
     main.write_text('import { byte } from "library";\nwrite(byte());\n')
     verify(b"B", "--manifest-path", manifest)
+    dependency_manifest = catalog / "library/1.1.0/aila.toml"
+    for protected in (manifest, dependency_manifest):
+        original = protected.read_bytes()
+        expect(compile_unit("--manifest-path", manifest, output=protected), 2,
+               os.fsencode(protected) + b": compiler output refers to an input file")
+        assert protected.read_bytes() == original
     pins = project / "pins"
     pins.write_bytes(b"\0".join(map(os.fsencode, ("AILA-PINS-1", manifest, "library", catalog, "library", "1.0.0"))) + b"\0")
     verify(b"A", "--manifest-path", manifest, "--pin-file", pins, "--require-pins")

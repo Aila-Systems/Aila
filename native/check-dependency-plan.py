@@ -112,12 +112,27 @@ with TemporaryDirectory(prefix="aila plan cache данные ") as temporary:
     library_plan = output / "debug/.probe.library-dependency-plan"
     assert library_plan.read_bytes().startswith(b"AILDEP\x01\0")
 
-    library.write_text("const invalid = ;\n")
-    build(expected_status=2)
-    assert image.read_bytes() == good
+    for invalid in ("const invalid = ;\n", 'export function invalid() -> u8 { return true; }\n'):
+        library.write_text(invalid)
+        build(expected_status=2)
+        assert image.read_bytes() == good
 
     library.unlink()
     assert "dependencies" in build()
     assert not library_plan.exists()
     assert "dependencies" not in build()
-print("Validated plans avoid dependency parsing and recover from retargeted imports and corrupt caches.")
+
+    manifest.write_text(manifest.read_text() + '\n[generate.dynamic]\ntool = "src/produce.aila"\noutput = "dynamic.aila"\n')
+    (source / "main.aila").write_text('import { value } from "generated/dynamic.aila";\nwrite(value());\n')
+    generator = source / "produce.aila"
+    for value in (65, 66):
+        unit = f"export function value() {{ return {value}; }}\n"
+        generator.write_text(f"write({json.dumps(unit)});\n")
+        assert "dependencies" in build()
+        assert subprocess.check_output([image], timeout=10) == bytes([value])
+        inode = image.stat().st_ino
+        warm = build()
+        assert "validate-dependency-plan" in warm and "dependencies" not in warm
+        assert image.stat().st_ino == inode
+
+print("Validated plans reuse generated units and recover from retargeted imports, invalid libraries and corrupt caches.")
