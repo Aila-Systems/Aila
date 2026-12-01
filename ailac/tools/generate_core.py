@@ -37,6 +37,7 @@ OPERANDS = {
     "buffer-operation": "BufferOperation",
     "file-operation": "FileOperation",
     "socket-operation": "SocketOperation",
+    "sequence-operation": "SequenceOperation",
 }
 TRANSFERS = {
     "next": "Next",

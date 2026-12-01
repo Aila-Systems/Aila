@@ -33,6 +33,7 @@ LOWERED_VALUES = {
     "buffer-operation": 0,
     "file-operation": 0,
     "socket-operation": 0,
+    "sequence-operation": 0,
 }
 
 
@@ -308,6 +309,9 @@ def check_lowered(profile, work, catalog):
         (("socket_call", 0, 1, -1), b"invalid operands"),
         (("socket_call", 0, 1, 20), b"invalid operands"),
         (("socket_call", 0, 61, 13), b"invalid operands"),
+        (("sequence_call", 0, 1, -1), b"invalid operands"),
+        (("sequence_call", 0, 1, 10), b"invalid operands"),
+        (("sequence_call", 0, 62, 4), b"invalid operands"),
         (("resource_call", 2), b"target outside the instruction stream"),
         (("invoke", 0, 0, 0), b"invalid operands"),
         (("invoke", 0, 1, -1), b"invalid operands"),
@@ -419,14 +423,17 @@ def check_native_invocation(profile, work, verifier, opcodes):
     print(f"{profile}: overlapping Core argument window and framed unwind PASS", flush=True)
 
 
-def check_storage(profile, work):
+def check_storage(profile, work, compiler):
     image = work / "core-storage"
     flags = ("--release",) if profile == "release" else ()
     build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
                 ROOT / "tests/core_storage.aila", "-o", image)
     assert build.returncode == 0, (build.args, build.stderr)
     expect(run(image), 0)
-    print(f"{profile}: four Core storage segments and exhaustion PASS", flush=True)
+    expect(run(compiler, "source", "compile", ROOT / "tests/core_storage.aila", image,
+               "--manifest-path", ROOT / "aila.toml"), 0)
+    expect(run(image), 0)
+    print(f"{profile}: four Core storage segments and exhaustion with both compilers PASS", flush=True)
 
 
 def check_elf(image):
@@ -518,6 +525,7 @@ def check_source(profile, work, compiler):
     check_buffer_sources(profile, work, compiler, flags)
     check_file_sources(profile, work, compiler, flags)
     check_socket_sources(profile, work, compiler, flags)
+    check_sequence_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -2347,6 +2355,123 @@ write(65);
     print(f"{profile}: {len(cases)} differential socket programs, loopback traffic and descriptor cleanup PASS", flush=True)
 
 
+def check_sequence_sources(profile, work, compiler, flags):
+    seed = work / "seed"
+    source = work / "sequences.aila"
+    reference = work / "reference-sequences"
+    binary = work / "sequence-values"
+    (work / "sequence-library.aila").write_text('''export function buildList() -> List<i64> {
+    const values = new List<i64>(3);
+    (use values).append(65);
+    return give values;
+}
+export function first(view values: List<i64>) -> i64 { return values.at(0); }
+''')
+    cases = (
+        '''import { buildList, first } from "./sequence-library.aila";
+const values: List<i64> = buildList();
+if (first(view values) !== 65 || values.length() !== 1) { fail(); }
+if ((use values).append(9) !== 0 || (use values).set(1, -12) !== 0) { fail(); }
+if ((use values).removeAt(0) !== 65 || values.at(0) !== -12) { fail(); }
+const present: Option<i64> = values.get(0);
+match present { Some(value) { if (value !== -12) { fail(); } } None { fail(); } }
+const absent: Option<i64> = values.get(-1);
+match absent { Some(value) { fail(); } None {} }
+const last: Option<i64> = (use values).pop();
+match last { Some(value) { if (value !== -12) { fail(); } } None { fail(); } }
+const empty: Option<i64> = (use values).pop();
+match empty { Some(value) { fail(); } None {} }
+if ((use values).clear() !== 0 || values.length() !== 0) { fail(); }
+write(65);
+''',
+        '''function snapshot() -> Slice<u64> {
+    const values = new List<u64>(1431655764);
+    let index = 0;
+    while (index < 8192) { (use values).append(u64(index)); index = index + 1; }
+    const old = values.slice(100, 8000);
+    (use values).set(102, 99u64);
+    if (values.at(102) !== 99u64) { fail(); }
+    if ((use values).removeAt(103) !== 103u64 || values.at(103) !== 104u64) { fail(); }
+    (use values).clear();
+    if ((use values).append(0xffffffffffffffffu64) !== 0 || values.at(0) !== 0xffffffffffffffffu64) { fail(); }
+    return give old;
+}
+const frozen: Slice<u64> = snapshot();
+if (frozen.length() !== 7900 || frozen.at(2) !== 102u64 || frozen.at(3) !== 103u64 || frozen.at(7899) !== 7999u64) { fail(); }
+const inner = frozen.slice(2, 4);
+if (inner.length() !== 2 || inner.at(0) !== 102u64 || inner.at(1) !== 103u64) { fail(); }
+const empty = inner.slice(2, 2);
+if (empty.length() !== 0) { fail(); }
+try { const bad = inner.slice(1, 3); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+write(65);
+''',
+        '''record Observation { topic: Bytes; reading: f32; valid: Truth3; }
+const values = new List<Observation>(1);
+const observation = Observation { topic: Bytes("A"), reading: 0.5f32, valid: Truth3.Yes };
+(use values).append(observation);
+try { (use values).append(observation); fail(); } catch (reason) { if (reason !== -28) { fail(); } }
+try { (use values).set(-1, observation); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+try { (use values).removeAt(1); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+try { const missing = values.at(1); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+if (values.length() !== 1 || values.at(0) !== observation) { fail(); }
+const previous = values.slice(0, 1);
+const last: Option<Observation> = (use values).pop();
+match last { Some(value) { if (value !== observation) { fail(); } } None { fail(); } }
+const other = Observation { topic: Bytes("B"), reading: 0.25f32, valid: Truth3.Maybe };
+(use values).append(other);
+if (previous.at(0) !== observation || values.at(0) !== other) { fail(); }
+const nested = new List<Option<Observation>>(3);
+(use nested).append(last);
+if (nested.at(0) !== Option<Observation>.Some(observation)) { fail(); }
+write(65);
+''',
+        '''const empty = new List<bool>(0);
+try { (use empty).append(false); fail(); } catch (reason) { if (reason !== -28) { fail(); } }
+try { const bad = new List<i64>(-1); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+try { const bad = new List<i64>(1431655765); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+const last = empty.slice(0, 0);
+if (last.length() !== 0) { fail(); }
+write(65);
+''',
+    )
+    for program in cases:
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        for executable in (reference, binary):
+            expect(run(executable), 0, stdout=b"A")
+    errors = (
+        ("const a = new List<i64>(3); a^.append(1);", "OOP019 argument mode must match view, use or take 'append'"),
+        ("const a = new List<i64>(3); write(65 + (use a)^.length());",
+         "OOP019 argument mode must match view, use or take 'length'"),
+        ("const a = new List<i64>(3); (use a).append(^1u8);", "TYPE001 expected 'i64', found 'u8'"),
+        ("const a = new List<i64>(3); (use a)^.append();", "wrong number of arguments 'append'"),
+        ("const a = ^new List<Slice<i64>>(4);", "GEN001 generic elements require a scalar or immutable snapshot, found 'Slice<i64>'"),
+        ("const a = new List<i64>(1); const s = a.slice(0, 0); (use s)^.clear();", "OOP014 unknown object method 'clear'"),
+        ("function put(view a: List<i64>) { (^use a).append(1); }", "OOP013 a view cannot mutate or transfer the object 'a'"),
+        ("function sink(take a: List<i64>) {} const a = new List<i64>(3); sink(give a); write(^a.length());",
+         "OWN007 resource is not live on every path to this operation 'a'"),
+        ("function consume(view list: List<u64>) {} const a = new List<i64>(3); consume(^view a);",
+         "TYPE001 expected 'List<u64>', found 'List<i64>'"),
+        ("const a = new List<i64>(^3u64);", "TYPE001 expected 'i64', found 'u64'"),
+        ("const a = ^new List<i64>();", "wrong number of arguments 'List'"),
+        ("const a = new List<i64^,u64>(3);", "unexpected punctuation or end of input"),
+        ("const a = ^new List(3);", "OOP001 expected a class 'List'"),
+    )
+    previous = binary.read_bytes()
+    prefix = os.fsencode(source) + b":"
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        diagnostic = f"1:{len(before) + 1}: {message}".encode()
+        result = run(seed, *flags, "--check", source)
+        assert result.returncode == 2 and result.stdout == b"", result
+        assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
+        expect(run(compiler, "source", "compile", source, binary), 2, prefix + diagnostic)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential List/Slice programs and {len(errors)} diagnostics PASS", flush=True)
+
+
 def check_source_handlers(profile, work, compiler, flags):
     source = work / "handlers.aila"
     binary = work / "handlers"
@@ -3664,7 +3789,7 @@ def check_profile(profile, work, reference, linker, catalog):
     print(f"{profile}: {serialized} wire opcodes, {rejected} operand rejections and byte-identical roundtrips PASS", flush=True)
     check_flow(profile, work, compiler, catalog)
     check_lowered(profile, work, catalog)
-    check_storage(profile, work)
+    check_storage(profile, work, compiler)
     check_native(profile, work, compiler, linker, catalog, historical)
     check_source(profile, work, compiler)
 
