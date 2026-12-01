@@ -403,10 +403,10 @@ def check_lowered(profile, work, catalog):
         (("socket_call", 0, 1, 20), b"invalid operands"),
         (("socket_call", 0, 61, 13), b"invalid operands"),
         (("sequence_call", 0, 1, -1), b"invalid operands"),
-        (("sequence_call", 0, 1, 10), b"invalid operands"),
+        (("sequence_call", 0, 1, 2**31 - 1), b"invalid operands"),
         (("sequence_call", 0, 62, 4), b"invalid operands"),
         (("table_call", 0, 1, -1), b"invalid operands"),
-        (("table_call", 0, 1, 12), b"invalid operands"),
+        (("table_call", 0, 1, 2**31 - 1), b"invalid operands"),
         (("table_call", 0, 62, 5), b"invalid operands"),
         (("bytes_call", 0, 1, -1), b"invalid operands"),
         (("bytes_call", 0, 1, 4), b"invalid operands"),
@@ -422,6 +422,9 @@ def check_lowered(profile, work, catalog):
         (("invoke", 0, 1, 9), b"invalid operands"),
         (("invoke", 0, 63, 2), b"invalid operands"),
         (("invoke", 2, 1, 1), b"target outside the instruction stream"),
+        (("spawn", 0, 0, 1), b"invalid operands"),
+        (("spawn", 0, 1, 9), b"invalid operands"),
+        (("spawn", 0, 63, 2), b"invalid operands"),
         (("record_allocate", 0, -1), b"invalid operands"),
         (("record_get", 0, 1, 2**31), b"invalid operands"),
         (("record_put", 0, 64, 0), b"invalid operands"),
@@ -435,6 +438,15 @@ def check_lowered(profile, work, catalog):
         expect(run(verifier, *lower_arguments(opcodes, "halt", instruction)), 2, b"lowered Core instruction 1: " + issue)
     expect(run(verifier, "41", "0", "0", "0"), 2, b"lowered Core instruction 0: unknown opcode")
     print(f"{profile}: {len(catalog)} lowered opcodes and {len(failures) + 1} lowered rejections PASS", flush=True)
+    _, task = lower_sections(
+        opcodes,
+        ("main", ("lit", 1, 90), ("lit", 62, 41), ("lit", 63, 24), ("spawn", "worker", 62, 2),
+         ("join", 0, 0), ("write", 0), ("write", 1), "halt"),
+        ("worker", ("add", 0, 1, 2), "ret"),
+    )
+    task_image = work / "lowered-task-window"
+    expect(run(verifier, "--link", X86_TARGET, task_image, "-1", "-1", "-1", *task), 0)
+    expect(run(task_image), 0, stdout=b"AZ")
     check_lowered_native(profile, work, verifier, opcodes)
     check_native_invocation(profile, work, verifier, opcodes)
     check_native_records(profile, work, verifier, opcodes)
@@ -786,6 +798,7 @@ def check_source(profile, work, compiler):
     check_source_compilation(profile, work, compiler, flags)
     check_compiled_units(profile, work, compiler, flags)
     check_source_handlers(profile, work, compiler, flags)
+    check_source_tasks(profile, work, compiler, flags)
     check_integer_sources(profile, work, compiler, flags)
     if profile == "release":
         check_compact_calls(work, compiler)
@@ -4283,6 +4296,106 @@ match hash.get(equalKey) { None { fail(); } Some(value) { write(value); } }
         expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential SortedMap programs and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_source_tasks(profile, work, compiler, flags):
+    threaded = ROOT.parent / "tests/native/threads.aila"
+    source = work / "source-tasks.aila"
+    worker = work / "source-tasks-worker.aila"
+    image = work / "source-tasks"
+    seed = work / "seed"
+    safe = work / "safe-source-tasks"
+    safe.mkdir(exist_ok=True)
+    safe_manifest = safe / "aila.toml"
+    safe_manifest.write_text('[package]\nname = "safe-source-tasks"\nversion = "0.1.0"\nmode = "safe"\n')
+    inputs = (work / "task A", work / "task B")
+    for path, byte in zip(inputs, b"AB"):
+        path.write_bytes(bytes((byte,)))
+
+    def execute(path, expected, *arguments):
+        for tool in (seed, compiler):
+            expect(run(tool, *flags, path, "-o", image), 0)
+            result = run(image, *arguments)
+            assert (result.returncode, result.stdout, result.stderr) == expected, result
+
+    execute(threaded, (0, b"B" * 5000 + b"\n" + b"A" * 5000 + b"\nthreads ok\n", b""), *inputs)
+    worker.write_text("export function combine(left, right) { return left * 10 + right; }\n")
+    source.write_text("""\
+import { combine as worker } from "./source-tasks-worker.aila";
+import { processId } from "std/process";
+
+function mark(value) {
+    memory[42] = memory[42] * 10 + value;
+    return value;
+}
+function refused() { throw 37; }
+function workerCannotSpawn(value) {
+    const saved = value + 2;
+    try { spawn worker(value, 1); fail(); }
+    catch (error) { if (error !== -1014) { fail(); } }
+    return saved;
+}
+function checked(a, b, c, d, e, f, g, h) {
+    try { spawn worker(mark(1), refused()); fail(); }
+    catch (error) { if (error !== 37 || memory[42] !== 1) { fail(); } }
+    const result = join(spawn worker(mark(6), join(spawn worker(0, mark(5)))));
+    if (result !== 65 || memory[42] !== 165 || a + b + c + d + e + f + g + h !== 36) { fail(); }
+    return result;
+}
+if (join(spawn processId()) !== processId()) { fail(); }
+if (join(spawn workerCannotSpawn(40)) !== 42) { fail(); }
+write(checked(1, 2, 3, 4, 5, 6, 7, 8));
+""")
+    execute(source, (0, b"A", b""))
+
+    source.write_text("function worker() { throw 19; } join(spawn worker());")
+    execute(source, (2, b"", b"uncaught exception: 19\n"))
+    source.write_text("function worker() { return 1; } spawn worker();")
+    execute(source, (2, b"", b"main exited with unjoined tasks\n"))
+
+    errors = (
+        ("spawn worker;", "AIL023", 13, ()),
+        ("spawn missing();", "AIL011", 1, ()),
+        ("spawn write(65);", "AIL003", 7, ()),
+        ("join();", "AIL012", 1, ()),
+        ("join(1i8);", "TYPE001", 6, ()),
+        ("join(1);", "SAFE001", 1, ("--manifest-path", safe_manifest)),
+        ("function f() {} spawn f();", "SAFE001", 17, ("--manifest-path", safe_manifest)),
+        ("function f() -> i8 { return 1i8; } spawn f();", "AIL044", 36, ()),
+        ('function f(v: Bytes) {} spawn f(Bytes("a"));', "TYPE012", 25, ()),
+        ("const b = Buffer.bytes(1); join(give b);", "TASK003", 33, ()),
+        ("const b = Buffer.bytes(1); join(use b);", "OWN002", 33, ()),
+        (
+            "function f(take v: Buffer<Byte>) { return 0; } const b = Buffer.bytes(1); join(spawn f(give b));",
+            "OWN002", 88, (),
+        ),
+    )
+    for text, code, column, options in errors:
+        path = safe / "main.aila" if options else source
+        path.write_text(text)
+        for tool in (seed, compiler):
+            result = run(tool, *flags, *options, "--check", "--diagnostics=json", path)
+            assert result.returncode == 2 and not result.stdout, result
+            diagnostic = json.loads(result.stderr)
+            assert diagnostic["code"] == code and diagnostic["path"] == str(path), (text, diagnostic)
+            assert diagnostic["range"]["start"] == {"line": 1, "column": column}, (text, diagnostic)
+
+    source.write_text("function worker() { return 65; } write(join(spawn worker()));")
+    previous = b"previous executable"
+    image.write_bytes(previous)
+    for target, code in (
+        ("aarch64-unknown-linux-gnu", "TARGET006"),
+        ("riscv64-unknown-linux-gnu", "TARGET006"),
+        ("x86_64-pc-windows-msvc", "TARGET006"),
+        ("aarch64-apple-darwin", "TARGET002"),
+    ):
+        for tool in (seed, compiler):
+            expect(run(tool, *flags, "--target", target, "--check", source), 0)
+        result = run(compiler, *flags, "--target", target, "--diagnostics=json", source, "-o", image)
+        assert result.returncode == 2 and not result.stdout, result
+        assert json.loads(result.stderr)["code"] == code, result
+        assert image.read_bytes() == previous, result
+    print(f"{profile}: raw source tasks, argument staging, {len(errors)} diagnostics and 4 unavailable backends PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):
