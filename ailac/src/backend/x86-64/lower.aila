@@ -1,0 +1,157 @@
+import { u64FromWords } from "std/u64";
+import { CoreOperation, instructionOperation } from "../../core/instructions.aila";
+import { CoreOperandField, CoreProgram } from "../../core/program.aila";
+import { coreMemoryCells, coreSlotCount } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { RuntimeEntry, emitCoreRuntime, emitRuntimePrologue, reserveRuntimeEntries, runtimeEntry } from "../../runtime/linux/core.aila";
+import { callDepthLimit, coreMemoryOffset, coreSlotBytes, snapshotBytes } from "../../runtime/linux/layout.aila";
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, call, copyWords, divideSigned, jump, load,
+    loadWordIndexed, movImmediate, movRegister, multiply, returnFromCall, setAccumulatorByte, store, storeWordIndexed } from "./encode.aila";
+
+export function coreLinuxX86CodeCapacity(instructions: i64) -> i64 {
+    // The longest lowering is the framed call with slot save and restore.
+    const instructionsBytes = instructions * 96;
+    const runtimeBytes = 4096;
+    return instructionsBytes + runtimeBytes;
+}
+
+function readSlot(use code: MachineCode, destination: Gpr, slot: i64) {
+    load(use code, destination, Gpr.R15, slot * coreSlotBytes());
+}
+
+function writeSlot(use code: MachineCode, source: Gpr, slot: i64) {
+    store(use code, source, Gpr.R15, slot * coreSlotBytes());
+}
+
+function emitCall(use code: MachineCode, target: i64, save: bool, entries: i64) {
+    aluImmediate(use code, Alu.Compare, Gpr.R13, callDepthLimit());
+    branch(use code, Condition.AboveOrEqual, runtimeEntry(entries, RuntimeEntry.CallOverflow));
+    if (save) {
+        aluImmediate(use code, Alu.Subtract, Gpr.Rsp, snapshotBytes());
+        address(use code, Gpr.Rsi, Gpr.R15, coreSlotBytes());
+        movRegister(use code, Gpr.Rdi, Gpr.Rsp);
+        movImmediate(use code, Gpr.Rcx, coreSlotCount() - 1);
+        copyWords(use code);
+    }
+    aluImmediate(use code, Alu.Add, Gpr.R13, 1);
+    call(use code, target);
+    if (save) {
+        movRegister(use code, Gpr.Rsi, Gpr.Rsp);
+        address(use code, Gpr.Rdi, Gpr.R15, coreSlotBytes());
+        movImmediate(use code, Gpr.Rcx, coreSlotCount() - 1);
+        copyWords(use code);
+        aluImmediate(use code, Alu.Add, Gpr.Rsp, snapshotBytes());
+    }
+}
+
+function emitReturn(use code: MachineCode, entries: i64) {
+    aluRegister(use code, Alu.Test, Gpr.R13, Gpr.R13);
+    branch(use code, Condition.Equal, runtimeEntry(entries, RuntimeEntry.EmptyCallStack));
+    aluImmediate(use code, Alu.Subtract, Gpr.R13, 1);
+    returnFromCall(use code);
+}
+
+function emitDivision(use code: MachineCode, destination: i64, remainder: bool, entries: i64) {
+    let problem = RuntimeEntry.BadDivision;
+    if (remainder) { problem = RuntimeEntry.BadRemainder; }
+    const invalid = runtimeEntry(entries, problem);
+    const divide = (use code).newLabel();
+    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+    branch(use code, Condition.Equal, invalid);
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, -1);
+    branch(use code, Condition.NotEqual, divide);
+    movImmediate(use code, Gpr.Rdx, -9223372036854775807i64 - 1);
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rdx);
+    branch(use code, Condition.Equal, invalid);
+    (use code).bind(divide);
+    divideSigned(use code, Gpr.Rcx);
+    if (remainder) { writeSlot(use code, Gpr.Rdx, destination); }
+    else { writeSlot(use code, Gpr.Rax, destination); }
+}
+
+function emitBinary(use code: MachineCode, operation: CoreOperation, destination: i64, left: i64, right: i64, entries: i64) -> bool {
+    if (operation !== CoreOperation.Add && operation !== CoreOperation.Sub && operation !== CoreOperation.Mul &&
+        operation !== CoreOperation.Div && operation !== CoreOperation.Rem && operation !== CoreOperation.Eq &&
+        operation !== CoreOperation.Lt) { return false; }
+    readSlot(use code, Gpr.Rax, left);
+    readSlot(use code, Gpr.Rcx, right);
+    if (operation === CoreOperation.Div || operation === CoreOperation.Rem) {
+        emitDivision(use code, destination, operation === CoreOperation.Rem, entries);
+        return true;
+    }
+    if (operation === CoreOperation.Add) { aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.Rcx); }
+    else if (operation === CoreOperation.Sub) { aluRegister(use code, Alu.Subtract, Gpr.Rax, Gpr.Rcx); }
+    else if (operation === CoreOperation.Mul) { multiply(use code, Gpr.Rax, Gpr.Rcx); }
+    else {
+        aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+        movImmediate(use code, Gpr.Rax, 0); // preserve comparison flags
+        if (operation === CoreOperation.Eq) { setAccumulatorByte(use code, Condition.Equal); }
+        else { setAccumulatorByte(use code, Condition.Less); }
+    }
+    writeSlot(use code, Gpr.Rax, destination);
+    return true;
+}
+
+function emitMemory(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, entries: i64) {
+    let indexSlot = first;
+    if (operation === CoreOperation.Load) { indexSlot = second; }
+    readSlot(use code, Gpr.Rcx, indexSlot);
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, coreMemoryCells());
+    branch(use code, Condition.AboveOrEqual, runtimeEntry(entries, RuntimeEntry.BadAddress));
+    if (operation === CoreOperation.Load) {
+        loadWordIndexed(use code, Gpr.Rax, Gpr.R15, Gpr.Rcx, coreMemoryOffset());
+        writeSlot(use code, Gpr.Rax, first);
+    } else {
+        readSlot(use code, Gpr.Rax, second);
+        storeWordIndexed(use code, Gpr.Rax, Gpr.R15, Gpr.Rcx, coreMemoryOffset());
+    }
+}
+
+function emitInstruction(use code: MachineCode, view program: CoreProgram, instruction: i64, entries: i64) -> bool {
+    const operation = instructionOperation(program.opcode(instruction));
+    const first = program.operand(instruction, CoreOperandField.First);
+    const second = program.operand(instruction, CoreOperandField.Second);
+    const third = program.operand(instruction, CoreOperandField.Third);
+    if (operation === CoreOperation.Halt) { jump(use code, runtimeEntry(entries, RuntimeEntry.Halt)); }
+    else if (operation === CoreOperation.Fail) { jump(use code, runtimeEntry(entries, RuntimeEntry.Fail)); }
+    else if (operation === CoreOperation.Lit || operation === CoreOperation.Lit64) {
+        let value = second;
+        if (operation === CoreOperation.Lit64) { value = u64Bits(u64FromWords(third, second)); }
+        movImmediate(use code, Gpr.Rax, value);
+        writeSlot(use code, Gpr.Rax, first);
+    } else if (operation === CoreOperation.Mov) {
+        readSlot(use code, Gpr.Rax, second);
+        writeSlot(use code, Gpr.Rax, first);
+    } else if (operation === CoreOperation.Jmp) { jump(use code, first); }
+    else if (operation === CoreOperation.Jz) {
+        readSlot(use code, Gpr.Rax, first);
+        aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+        branch(use code, Condition.Equal, second);
+    } else if (operation === CoreOperation.Call || operation === CoreOperation.Apply) {
+        emitCall(use code, first, operation === CoreOperation.Apply, entries);
+    } else if (operation === CoreOperation.Ret) { emitReturn(use code, entries); }
+    else if (operation === CoreOperation.Load || operation === CoreOperation.Store) {
+        emitMemory(use code, operation, first, second, entries);
+    } else if (operation === CoreOperation.Read) {
+        call(use code, runtimeEntry(entries, RuntimeEntry.Read));
+        writeSlot(use code, Gpr.Rax, first);
+    } else if (operation === CoreOperation.Write || operation === CoreOperation.Diag) {
+        readSlot(use code, Gpr.Rax, first);
+        if (operation === CoreOperation.Write) { call(use code, runtimeEntry(entries, RuntimeEntry.Write)); }
+        else { call(use code, runtimeEntry(entries, RuntimeEntry.Diag)); }
+    } else { return emitBinary(use code, operation, first, second, third, entries); }
+    return true;
+}
+
+export function lowerCoreLinuxX86(use code: MachineCode, view program: CoreProgram, entries: i64) -> i64 {
+    emitRuntimePrologue(use code, entries);
+    let instruction = 0;
+    while (instruction < program.instructionCount()) {
+        (use code).bind(instruction);
+        if (!emitInstruction(use code, view program, instruction, entries)) { return instruction; }
+        instruction = instruction + 1;
+    }
+    jump(use code, runtimeEntry(entries, RuntimeEntry.Fallthrough));
+    emitCoreRuntime(use code, entries);
+    return -1;
+}

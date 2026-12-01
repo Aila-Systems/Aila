@@ -4,6 +4,7 @@ import csv
 import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 from pathlib import Path
@@ -56,6 +57,14 @@ def reference_program(work):
     assert result.returncode == 0, (result.args, result.stderr)
     bytecode.write_bytes(result.stdout)
     return bytecode
+
+
+def reference_linker(work):
+    linker = work / "core-linker"
+    manifest = REFERENCE / "tools/core-linker/aila.toml"
+    build = run(work / "seed", "--package", "--manifest-path", manifest, "-o", linker)
+    assert build.returncode == 0, (build.args, build.stderr)
+    return linker
 
 
 def flow_fixture(catalog, *instructions):
@@ -181,7 +190,104 @@ def check_storage(profile, work):
     print(f"{profile}: four Core storage segments and exhaustion PASS", flush=True)
 
 
-def check_profile(profile, work, reference, catalog):
+def check_elf(image):
+    assert image[:7] == b"\x7fELF\x02\x01\x01"
+    assert struct.unpack_from("<HHI", image, 16) == (2, 62, 1)
+    entry, table = struct.unpack_from("<QQ", image, 24)
+    header_bytes, program_bytes, segments = struct.unpack_from("<HHH", image, 52)
+    assert (header_bytes, program_bytes, segments) == (64, 56, 3)
+    rx, rw, stack = [struct.unpack_from("<II6Q", image, table + segment * program_bytes) for segment in range(3)]
+    assert rx[:2] == (1, 5) and rw[:2] == (1, 6) and stack[:2] == (0x6474e551, 6)
+    assert rx[2] == 0 and rx[3] <= entry < rx[3] + rx[5] and rx[5] == rx[6]
+    assert rw[2] == len(image) and rw[3] == rx[3] + rw[2] and rw[5] == 0 and rw[6] > 8 * 1024 * 1024
+    assert rw[2] % rw[7] == 0 and rx[5] <= rw[2]
+    prologue = entry - rx[3]
+    assert image[prologue:prologue + 3] == b"\x4c\x8d\x3d"
+    displacement, = struct.unpack_from("<i", image, prologue + 3)
+    assert entry + 7 + displacement == rw[3]
+
+
+def check_native(profile, work, compiler, linker, catalog):
+    flags = ("--release",) if profile == "release" else ()
+    encoder = work / "x86-encoding"
+    build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
+                ROOT / "tests/x86_encoding.aila", "-o", encoder)
+    assert build.returncode == 0, (build.args, build.stderr)
+    encoded = bytes.fromhex("49b8 ffffffffffffffff 488b8424 f8ffffff 4f8b8ce7 00020000 0f84 05000000 e9 dbffffff c3")
+    expect(run(encoder), 0, stdout=encoded)
+
+    def core(*instructions):
+        return flow_fixture(catalog, *instructions)
+
+    reference_snapshot = REFERENCE / "tech_doc/compiler-robustness/v0.1.0.json"
+    recorded_calls = bytes.fromhex(json.loads(reference_snapshot.read_text())["core/wire-v1"])
+    assembled_echo = run(work / "core-assembler", input=(REFERENCE / "examples/core/echo.aila").read_bytes())
+    assert assembled_echo.returncode == 0, assembled_echo.stderr
+    echo_data = bytes(range(256)) * 67
+    cases = (
+        ("echo and output growth", assembled_echo.stdout, echo_data, (0, echo_data, b"")),
+        ("historical calls", recorded_calls, b"", (0, b"BBC", b"")),
+        ("nested calls", core(("lit", 63, 65), ("lit", 1, 66), ("apply", 6), ("write", 63), ("write", 0), "halt",
+                             ("lit", 63, 67), ("call", 9), "ret", ("mov", 0, 63), "ret"), b"", (0, b"AC", b"")),
+        ("signed arithmetic", core(("lit64", 1, 2**32 - 7, 2**32 - 1), ("lit", 2, 3), ("lit", 5, 48),
+                                    ("div", 3, 1, 2), ("rem", 4, 1, 2), ("mul", 8, 3, 4), ("lt", 9, 1, 2),
+                                    ("eq", 10, 3, 4), ("add", 3, 3, 5), ("add", 4, 4, 5), ("sub", 8, 5, 8),
+                                    ("add", 9, 9, 5), ("add", 10, 10, 5),
+                                    ("write", 3), ("write", 4), ("write", 8), ("write", 9), ("write", 10), "halt"),
+         b"", (0, b"./.10", b"")),
+        ("memory and zero initialization", core(("lit", 1, 1048575), ("load", 0, 1), ("lit", 2, 65),
+                                                 ("add", 0, 0, 2), ("store", 1, 0), ("load", 0, 1), ("write", 0), "halt"),
+         b"", (0, b"A", b"")),
+        ("long forward relocation", core(("jmp", 12001), *([("lit", 1, 1)] * 12000),
+                                         ("lit", 1, 65), ("write", 1), "halt"), b"", (0, b"A", b"")),
+        ("fallthrough", core(("lit", 0, 65)), b"", (2, b"", b"execution reached the end without halt\n")),
+        ("uncommitted stdout", core(("lit", 1, 65), ("write", 1), ("diag", 1), "fail"), b"",
+         (2, b"", b"Aprogram rejected its input (fail)\n")),
+        ("invalid write", core(("lit", 1, 256), ("write", 1), "halt"), b"", (2, b"", b"write expects a byte in 0..256\n")),
+        ("division by zero", core(("div", 0, 0, 0), "halt"), b"", (2, b"", b"division by zero or overflow\n")),
+        ("remainder overflow", core(("lit64", 1, 0, 2**31), ("lit64", 2, 2**32 - 1, 2**32 - 1), ("rem", 0, 1, 2), "halt"),
+         b"", (2, b"", b"remainder by zero or overflow\n")),
+        ("negative index", core(("lit64", 1, 2**32 - 1, 2**32 - 1), ("load", 0, 1), "halt"), b"",
+         (2, b"", b"memory address out of range\n")),
+        ("empty call stack", core("ret"), b"", (2, b"", b"return with an empty call stack\n")),
+        ("call stack overflow", core(("apply", 0), "halt"), b"", (2, b"", b"call stack overflow\n")),
+    )
+    fixture = work / "native.alc"
+    program = work / "native"
+    reference_image = work / "reference-image"
+    for name, bytecode, input_data, expected in cases:
+        fixture.write_bytes(bytecode)
+        expect(run(compiler, "core", "link", fixture, program), 0)
+        assert stat.S_IMODE(program.stat().st_mode) == 0o755
+        check_elf(program.read_bytes())
+        old_image = run(linker, input=bytecode)
+        assert old_image.returncode == 0, (name, old_image.stderr)
+        reference_image.write_bytes(old_image.stdout)
+        reference_image.chmod(0o755)
+        for image in (program, reference_image):
+            output = run(image, input=input_data)
+            observed = output.returncode, output.stdout, output.stderr
+            assert observed == expected, (name, image, observed, expected)
+
+    fixture.write_bytes(recorded_calls)
+    expect(run(compiler, "core", "link", fixture, program), 0)
+    expect(run(compiler, "core", "link", fixture, "-"), 0, stdout=program.read_bytes())
+    previous = program.read_bytes()
+    fixture.write_bytes(core(("try", 1), "halt"))
+    expect(run(compiler, "core", "link", fixture, program), 2,
+           b"AILCORE instruction 0: opcode unavailable in the Linux x86-64 backend")
+    fixture.write_bytes(recorded_calls[:-1])
+    expect(run(compiler, "core", "link", fixture, program), 2, b"AILCORE instruction 11: truncated instruction")
+    assert program.read_bytes() == previous and stat.S_IMODE(program.stat().st_mode) == 0o755
+    fixture.write_bytes(recorded_calls)
+    obstacle = work / "existing-directory"
+    obstacle.mkdir(exist_ok=True)
+    expect(run(compiler, "core", "link", fixture, obstacle), 2, b"ailac: cannot link the Linux x86-64 image")
+    assert obstacle.is_dir() and not list(work.glob(".aila-tmp-*"))
+    print(f"{profile}: {len(cases)} differential native executions, x86 bytes, ELF and publication PASS", flush=True)
+
+
+def check_profile(profile, work, reference, linker, catalog):
     build = run("sh", ROOT / "bootstrap/build.sh", profile)
     assert build.returncode == 0, (build.args, build.stderr)
     compiler = ROOT / "target" / profile / "ailac"
@@ -250,6 +356,7 @@ def check_profile(profile, work, reference, catalog):
     check_flow(profile, work, compiler, catalog)
     check_lowered(profile, work, catalog)
     check_storage(profile, work)
+    check_native(profile, work, compiler, linker, catalog)
 
 
 if __name__ == "__main__":
@@ -258,5 +365,6 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="ailac-core-check-") as directory:
         work = Path(directory)
         reference = reference_program(work)
+        linker = reference_linker(work)
         for profile in ("debug", "release"):
-            check_profile(profile, work, reference, catalog)
+            check_profile(profile, work, reference, linker, catalog)
