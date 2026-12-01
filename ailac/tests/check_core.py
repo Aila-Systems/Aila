@@ -5647,7 +5647,7 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     expect(run(compiler, "core", "link", fixture, "-"), 0, stdout=program.read_bytes())
     previous = program.read_bytes()
     fixture.write_bytes(recorded_calls[:-1])
-    expect(run(compiler, "core", "link", fixture, program), 2, b"AILCORE instruction 11: truncated instruction")
+    expect(run(compiler, "core", "link", fixture, program), 2, b"AILCORE input instruction 11: truncated instruction")
     assert program.read_bytes() == previous and stat.S_IMODE(program.stat().st_mode) == 0o755
     fixture.write_bytes(recorded_calls)
     obstacle = work / "existing-directory"
@@ -5853,7 +5853,7 @@ def check_public_core(profile, work, compiler, *, target=(), runner=()):
     expect(run(*cli, "link", "-", "-", *target, input=assembled.stdout, env=env), 0, stdout=expected_image)
     expect(run(compiler, "core", "roundtrip", "-", input=assembled.stdout), 0, stdout=assembled.stdout)
     instruction = (len(assembled.stdout) - len(HEADER)) // struct.calcsize("<IIII") - 1
-    diagnostic = f"AILCORE instruction {instruction}: truncated instruction".encode()
+    diagnostic = f"AILCORE input instruction {instruction}: truncated instruction".encode()
     inode = image.stat().st_ino
     expect(run(*cli, "link", "-", image, *target, input=assembled.stdout[:-1], env=env), 2, diagnostic)
     assert image.stat().st_ino == inode and image.read_bytes() == expected_image
@@ -5915,16 +5915,20 @@ def check_profile(profile, work, reference, linker, catalog):
     expect(run(compiler, "core", "roundtrip", reference), 0, stdout=data)
     fixture = work / "invalid.alc"
     cases = (
-        (b"", b"AILCORE: truncated header"),
-        (HEADER, b"AILCORE: empty instruction stream"),
-        (b"BADCORE" + data[7:], b"AILCORE: invalid signature"),
-        (data[:7] + b"\x02" + data[8:], b"AILCORE: unsupported version"),
-        (data[:-1], b"AILCORE instruction 3: truncated instruction"),
-        (HEADER + struct.pack("<IIII", 2, 64, 65, 0), b"AILCORE instruction 0: invalid operands"),
-        (data + struct.pack("<IIII", 16, 0, 1, 0), b"AILCORE instruction 4: invalid operands"),
-        (HEADER + struct.pack("<IIII", 35, 0, 0, 0), b"AILCORE instruction 0: unknown or non-serialized opcode"),
-        (HEADER + struct.pack("<IIII", 2**32 - 1, 0, 0, 0), b"AILCORE instruction 0: unknown or non-serialized opcode"),
-        (HEADER + struct.pack("<IIII", 11, 1, 0, 0), b"AILCORE instruction 0: target outside the instruction stream"),
+        (b"", b"AILCORE input: invalid signature"),
+        (HEADER[:3], b"AILCORE input: invalid signature"),
+        (HEADER[:-1], b"AILCORE input: expected format version 1"),
+        (HEADER, b"AILCORE input: empty instruction stream"),
+        (b"BADCORE" + data[7:], b"AILCORE input: invalid signature"),
+        (data[:7] + b"\x02" + data[8:], b"AILCORE input: expected format version 1"),
+        (data[:-1], b"AILCORE input instruction 3: truncated instruction"),
+        (HEADER + b"\x02", b"AILCORE input instruction 0: truncated instruction"),
+        (HEADER + struct.pack("<I", 35), b"AILCORE input instruction 0: unknown or non-serialized opcode"),
+        (HEADER + struct.pack("<IIII", 2, 64, 65, 0), b"AILCORE input instruction 0: invalid operands for serialized instruction"),
+        (data + struct.pack("<IIII", 16, 0, 1, 0), b"AILCORE input instruction 4: invalid operands for serialized instruction"),
+        (HEADER + struct.pack("<IIII", 35, 0, 0, 0), b"AILCORE input instruction 0: unknown or non-serialized opcode"),
+        (HEADER + struct.pack("<IIII", 2**32 - 1, 0, 0, 0), b"AILCORE input instruction 0: unknown or non-serialized opcode"),
+        (HEADER + struct.pack("<IIII", 11, 1, 0, 0), b"AILCORE input instruction 0: invalid operands for serialized instruction"),
     )
     for contents, message in cases:
         fixture.write_bytes(contents)
@@ -5941,7 +5945,7 @@ def check_profile(profile, work, reference, linker, catalog):
         roles = [row[field] for field in FIELDS]
         if not any(roles):
             fixture.write_bytes(HEADER + struct.pack("<IIII", opcode, 0, 0, 0))
-            expect(run(compiler, "core", "check", fixture), 2, b"AILCORE instruction 0: unknown or non-serialized opcode")
+            expect(run(compiler, "core", "check", fixture), 2, b"AILCORE input instruction 0: unknown or non-serialized opcode")
             continue
         serialized += 1
         words = [VALID_WORDS[role] for role in roles]
@@ -5952,8 +5956,7 @@ def check_profile(profile, work, reference, linker, catalog):
             damaged = words.copy()
             damaged[index] = INVALID_WORDS[role]
             fixture.write_bytes(HEADER + struct.pack("<IIII", opcode, *damaged))
-            reason = b"target outside the instruction stream" if role == "target" else b"invalid operands"
-            expect(run(compiler, "core", "check", fixture), 2, b"AILCORE instruction 0: " + reason)
+            expect(run(compiler, "core", "check", fixture), 2, b"AILCORE input instruction 0: invalid operands for serialized instruction")
             rejected += 1
     records = instructions * 27
     corpus = HEADER + b"".join(records)
@@ -5964,7 +5967,7 @@ def check_profile(profile, work, reference, linker, catalog):
     fixture.write_bytes(forward_jump)
     expect(run(compiler, "core", "roundtrip", fixture), 0, stdout=forward_jump)
     fixture.write_bytes(corpus + struct.pack("<IIII", 11, len(records) + 1, 0, 0))
-    diagnostic = f"AILCORE instruction {len(records)}: target outside the instruction stream".encode()
+    diagnostic = f"AILCORE input instruction {len(records)}: invalid operands for serialized instruction".encode()
     expect(run(compiler, "core", "roundtrip", fixture), 2, diagnostic)
 
     snapshot = ROOT.parent / "tech_doc/compiler-robustness/release-observations.json"
