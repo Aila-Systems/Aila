@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from shlex import quote
 
-from check_core import ROOT, expect, run
+from check_core import ROOT, check_source_json, expect, run
 
 
 X86 = "x86_64-unknown-linux-gnu"
@@ -95,6 +95,7 @@ def check_self_host(profile, work, compiler, runner, flags, triple, check_image,
     assert image == check_image(rebuilt), f"{triple} first self-hosted image differs from the cross image"
     compile_package((runner, rebuilt), manifest, repeated, triple, flags, work)
     assert image == check_image(repeated), f"{triple} second self-hosted image differs from the cross image"
+    check_source_json(work, (runner, repeated))
 
     project = work / "self-host app эхо"
     (project / "src").mkdir(parents=True)

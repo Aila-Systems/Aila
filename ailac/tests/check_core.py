@@ -628,6 +628,102 @@ def check_elf(image):
     assert entry + 7 + displacement == rw[3]
 
 
+def source_json(result):
+    assert result.returncode == 2 and not result.stdout, result
+    records = result.stderr.splitlines()
+    assert len(records) == 1 and result.stderr.endswith(b"\n"), result
+    record = json.loads(records[0])
+    assert record["severity"] == "error", record
+    return record
+
+
+def check_source_json(work, command, *, seed=None):
+    source = work / "исходник 🚀.aila"
+    draft = work / "diagnostic-image"
+    explicit = ("--target", "x86_64-unknown-linux-gnu")
+    json_flag = "--diagnostics=json"
+
+    def report(*arguments):
+        return source_json(run(*command, *arguments, json_flag, cwd=work))
+
+    def basename(path):
+        return path.replace("\\", "/").rsplit("/", 1)[-1]
+
+    source.write_bytes(b"/* UTF-8 */\r\nfunction f() {\r\n")
+    eof = report("source", "check", source.name, *explicit)
+    point = {"line": 3, "column": 1}
+    assert eof == {
+        "severity": "error",
+        "code": "AIL002",
+        "path": source.name,
+        "range": {"start": point, "end": point},
+        "message": "unexpected punctuation or end of input",
+        "target": explicit[1],
+    }, eof
+    if seed is not None:
+        old = source_json(run(seed, "--check", source, *explicit, json_flag, cwd=work))
+        old["path"] = basename(old["path"])
+        assert eof == old, (eof, old)
+
+    source.write_bytes('write("ё🚀"); #[if target=linux]\r\n'.encode())
+    conditional = report("source", "check", source.name, *explicit)
+    assert conditional["code"] == "CFG004" and conditional["target"] == explicit[1], conditional
+    assert conditional["range"] == {
+        "start": {"line": 1, "column": 14}, "end": {"line": 1, "column": 16},
+    }, conditional
+
+    module = work / "diagnostic-module.aila"
+    module.write_text("export function f() { return missing; }\n")
+    source.write_text('import { f } from "./diagnostic-module.aila";\nf();\n')
+    draft.write_bytes(b"previous artifact")
+    unresolved = report(source.name, "-o", draft.name, *explicit)
+    assert basename(unresolved["path"]) == module.name, unresolved
+    assert unresolved["code"] == "AIL007" and unresolved["message"] == "unknown variable 'missing'", unresolved
+    assert draft.read_bytes() == b"previous artifact"
+    if seed is not None:
+        old = source_json(run(seed, "--check", source, *explicit, json_flag, cwd=work))
+        old["path"] = basename(old["path"])
+        unresolved["path"] = basename(unresolved["path"])
+        assert unresolved == old, (unresolved, old)
+
+    source.write_text(
+        "class Item {\n"
+        "    value: i64;\n"
+        "    init(value: i64) { self.value = value; }\n"
+        "    public method read(view self) -> i64 { return self.value; }\n"
+        "}\n"
+        "function consume(take item: Item) { item.read(); }\n"
+        "const item = new Item(42);\n"
+        "consume(give item);\n"
+        "write(item.read());\n")
+    ownership = report("--check", source.name)
+    assert ownership["code"] == "OWN007" and ownership["message"].endswith("'item'"), ownership
+    note, = ownership["related"]
+    assert note == {
+        "path": ownership["path"], "message": "resource transferred here",
+        "range": {"start": {"line": 8, "column": 9}, "end": {"line": 8, "column": 10}},
+    }, ownership
+
+    source.write_text("write(65);\n")
+    original = source.read_bytes()
+    alias = report(source.name, "-o", source.name)
+    assert alias["code"] == "CLI002" and source.read_bytes() == original, alias
+    expect(run(*command, "--check", source.name, json_flag, cwd=work), 0)
+
+    manifest = work / "diagnostics.toml"
+    manifest.write_text('[package]\nname = "fixture"\nversion = "1"\nunknown = "value"\n')
+    invalid = report(source.name, "--check", "--manifest-path", manifest.name)
+    assert invalid["code"].startswith("PKG") and basename(invalid["path"]) == manifest.name, invalid
+
+    missing = report("source", "check", "missing-input.aila")
+    assert missing == {
+        "severity": "error", "code": "CLI003", "path": "missing-input.aila", "range": None,
+        "message": "ailac: cannot inspect the source file",
+    }, missing
+    print("source JSON: lexical range, conditional target, imported diagnostic, ownership note, publication and manifest PASS",
+          flush=True)
+
+
 def check_source(profile, work, compiler):
     helper = work / "source-syntax"
     flags = ("--release",) if profile == "release" else ()
@@ -683,6 +779,7 @@ def check_source(profile, work, compiler):
     expect(run(compiler, "source", "check", source), 2,
            f"{source}:1:1: statement is not supported by this compiler yet".encode())
     print(f"{profile}: {len(positive)} source accepts, {len(negative)} matching diagnostic locations, syntax tree and UTF-8 PASS", flush=True)
+    check_source_json(work, (compiler,), seed=work / "seed")
     check_source_compilation(profile, work, compiler, flags)
     check_compiled_units(profile, work, compiler, flags)
     check_source_handlers(profile, work, compiler, flags)

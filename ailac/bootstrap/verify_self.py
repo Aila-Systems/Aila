@@ -78,6 +78,18 @@ write("self-hosted\n");
     if program.stat().st_ino != inode:
         raise RuntimeError("repeated package build replaced the executable")
     subprocess.run([cli, "test", *options], env=environment, cwd=package, check=True)
+    original = source.read_bytes()
+    try:
+        source.write_text("const number: i8 = true;\n")
+        diagnostic = subprocess.run([cli, "check", "--diagnostics=json", *options],
+                                    env=environment, cwd=package, capture_output=True)
+        if diagnostic.returncode != 2 or diagnostic.stdout or len(diagnostic.stderr.splitlines()) != 1:
+            raise RuntimeError(f"unexpected aila check diagnostic output: {diagnostic!r}")
+        report = json.loads(diagnostic.stderr)
+        if report["code"] != "TYPE001" or Path(report["path"]) != source:
+            raise RuntimeError(f"unexpected aila check diagnostic: {report!r}")
+    finally:
+        source.write_bytes(original)
 
 
 def verify_workspace(compiler, builder, work, profile):
