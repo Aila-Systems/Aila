@@ -2794,6 +2794,23 @@ def check_raw_process(profile, work, compiler, flags, *, target=(), runner=()):
         expect(run(*command, "replace", env=environment, cwd=scratch), 11, stdout=b"replacement")
         assert not list(scratch.iterdir())
     print(f"{profile}: raw process capture, exec, redirection, timeout and wait match the reference PASS", flush=True)
+    check_raw_process_runtime(profile, work, compiler, flags, target=target, runner=runner)
+
+
+def check_raw_process_runtime(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    fixture = work / "raw-process-runtime"
+    fixture.mkdir()
+    child = fixture / f"child probe{suffix}"
+    driver = fixture / f"raw-process{suffix}"
+    # QEMU user-mode parents can exec a host binary without binfmt registration.
+    host = target if suffix == ".exe" else ()
+    expect(run(compiler, ROOT / "tests/command_child.aila", "-o", child, *host, *flags), 0)
+    expect(run(compiler, ROOT / "tests/raw_process_runtime.aila", "-o", driver, *target, *flags), 0)
+    invocation = (*runner, driver, "./" + child.name)
+    expect(run(*invocation, cwd=fixture), 0, stdout=b"A")
+    expect(run(*invocation, "replace", cwd=fixture), 7, stdout=b"capture")
+    assert set(fixture.iterdir()) == {driver, child}, fixture
+    print(f"{profile}: raw capture, exec, redirected diagnostics and timed process groups PASS", flush=True)
 
 
 def check_raw_arenas(profile, work, compiler, flags, *, target=(), runner=()):

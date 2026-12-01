@@ -1,9 +1,9 @@
 import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, fillWords, jump, load,
-    loadDword, movImmediate, movRegister, popRegister, pushRegister, ripAddress, store,
+    call, loadDword, loadHalfword, movImmediate, movRegister, popRegister, pushRegister, returnFromCall, ripAddress, store,
     storeDword } from "../../backend/x86-64/encode.aila";
 import { coreSlotBytes } from "../../core/slots.aila";
 import { MachineCode } from "../../machine/code.aila";
-import { commandDirectory, commandInheritsEnvironment } from "../linux/layout.aila";
+import { commandDirectory, commandInheritsEnvironment, descriptorAuxiliary } from "../linux/layout.aila";
 import { exitStatusSignalBase, signalKill } from "../linux/process_flags.aila";
 import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, emitHeapFree,
     winStackArgument, winStackImmediate, zeroExtendDword } from "./abi.aila";
@@ -11,10 +11,14 @@ import { emitWindowsCommandEnvironment } from "./command_environment.aila";
 import { emitWindowsCommandStrings } from "./command_strings.aila";
 import { emitMappedFileError } from "./errors.aila";
 import { emitCloseHandle, emitClosePreservingStatus, emitDuplicateHandle, fileOpenExisting, fileReadAccess,
-    fileShareAll } from "./file_api.aila";
-import { commandAttributeSize, commandProcessInfo, commandProcessInfoBytes, commandSortedEnvironment,
+    fileShareAll, fileWriteAccess } from "./file_api.aila";
+import { commandAttributeSize, commandLaunchMode, commandProcessInfo, commandProcessInfoBytes, commandSortedEnvironment,
     commandStartup, commandStartupBytes, commandWideDirectory, commandWideExecutable,
-    commandWideLine, originalInput, processHeap } from "./layout.aila";
+    commandWideLine, originalInput, processHeap, standardError, standardOutput } from "./layout.aila";
+
+export function isolateChildJob() -> i64 { return 1; }
+export function searchExecutablePath() -> i64 { return 2; }
+export function killChildJobOnClose() -> i64 { return 4; }
 
 function startupFlags() -> i64 { return commandStartup() + 60; } // STARTUPINFO.dwFlags
 function startupInput() -> i64 { return commandStartup() + 80; }
@@ -37,12 +41,13 @@ function emitInitializeStartup(use code: MachineCode) {
     storeDword(use code, Gpr.Rax, Gpr.R15, startupFlags());
 }
 
-function emitOpenNullInput(use code: MachineCode, view api: WindowsApi, failed: i64) {
+// RDX contains GENERIC_READ or GENERIC_WRITE. The returned NUL handle can
+// appear in the explicit inheritance list just like a duplicated handle.
+function emitOpenNullStream(use code: MachineCode, view api: WindowsApi, entry: i64) {
     const name = (use code).newLabel();
     const security = (use code).newLabel();
-    const done = (use code).newLabel();
+    (use code).bind(entry);
     ripAddress(use code, Gpr.Rcx, name);
-    movImmediate(use code, Gpr.Rdx, fileReadAccess());
     movImmediate(use code, Gpr.R8, fileShareAll());
     ripAddress(use code, Gpr.R9, security);
     beginWinCall(use code);
@@ -50,10 +55,7 @@ function emitOpenNullInput(use code: MachineCode, view api: WindowsApi, failed: 
     winStackImmediate(use code, 5, 0);
     winStackImmediate(use code, 6, 0);
     callPreparedWin(use code, api.slot(WinFunction.CreateFile));
-    aluImmediate(use code, Alu.Compare, Gpr.Rax, -1);
-    branch(use code, Condition.Equal, failed);
-    store(use code, Gpr.Rax, Gpr.R15, startupInput());
-    jump(use code, done);
+    returnFromCall(use code);
     (use code).bind(name);
     (use code).putInteger(78, 2); // NUL device
     (use code).putInteger(85, 2);
@@ -63,34 +65,57 @@ function emitOpenNullInput(use code: MachineCode, view api: WindowsApi, failed: 
     (use code).putInteger(24, 8); // SECURITY_ATTRIBUTES.nLength and padding
     (use code).putInteger(0, 8); // default security descriptor
     (use code).putInteger(1, 8); // inheritable handle
-    (use code).bind(done);
 }
 
-// Only these three duplicates are included in the child's inheritance list.
-// RBX and RSI hold the caller's original output and error write ends.
-function emitStartupStreams(use code: MachineCode, view api: WindowsApi, failed: i64, windowsError: i64) {
-    const nullInput = (use code).newLabel();
-    const output = (use code).newLabel();
-    load(use code, Gpr.Rdi, Gpr.R15, originalInput());
-    aluRegister(use code, Alu.Test, Gpr.Rdi, Gpr.Rdi);
-    branch(use code, Condition.Equal, nullInput);
+record StartupStream { fallback: i64; destination: i64; access: i64; }
+record StartupErrors { failed: i64; windowsError: i64; openNull: i64; }
+
+function emitStartupStream(use code: MachineCode, view api: WindowsApi, stream: StartupStream, errors: StartupErrors) {
+    const duplicate = (use code).newLabel();
+    const noHandle = (use code).newLabel();
+    const openNull = (use code).newLabel();
+    const done = (use code).newLabel();
+    pushRegister(use code, Gpr.Rdi);
     aluImmediate(use code, Alu.Compare, Gpr.Rdi, -1);
-    branch(use code, Condition.Equal, nullInput);
-    emitDuplicateHandle(use code, view api, startupInput(), true);
-    branch(use code, Condition.NotEqual, output);
+    branch(use code, Condition.NotEqual, duplicate);
+    load(use code, Gpr.Rdi, Gpr.R15, stream.fallback);
+    aluRegister(use code, Alu.Test, Gpr.Rdi, Gpr.Rdi);
+    branch(use code, Condition.Equal, noHandle);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdi, -1);
+    branch(use code, Condition.Equal, noHandle);
+    (use code).bind(duplicate);
+    emitDuplicateHandle(use code, view api, stream.destination, true);
+    popRegister(use code, Gpr.Rcx);
+    branch(use code, Condition.NotEqual, done);
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, -1);
+    branch(use code, Condition.NotEqual, errors.failed);
     callWin(use code, api.slot(WinFunction.LastError));
     zeroExtendDword(use code, Gpr.Rax);
     aluImmediate(use code, Alu.Compare, Gpr.Rax, 6); // ERROR_INVALID_HANDLE
-    branch(use code, Condition.NotEqual, windowsError);
-    (use code).bind(nullInput);
-    emitOpenNullInput(use code, view api, failed);
-    (use code).bind(output);
+    branch(use code, Condition.NotEqual, errors.windowsError);
+    jump(use code, openNull);
+    (use code).bind(noHandle);
+    popRegister(use code, Gpr.Rcx);
+    (use code).bind(openNull);
+    movImmediate(use code, Gpr.Rdx, stream.access);
+    call(use code, errors.openNull);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, -1);
+    branch(use code, Condition.Equal, errors.failed);
+    store(use code, Gpr.Rax, Gpr.R15, stream.destination);
+    (use code).bind(done);
+}
+
+// RBX and RSI hold the original outputs or the inherited-stream sentinel.
+function emitStartupStreams(use code: MachineCode, view api: WindowsApi, errors: StartupErrors) {
+    movImmediate(use code, Gpr.Rdi, -1);
+    emitStartupStream(use code, view api,
+        StartupStream { fallback: originalInput(), destination: startupInput(), access: fileReadAccess() }, errors);
     movRegister(use code, Gpr.Rdi, Gpr.Rbx);
-    emitDuplicateHandle(use code, view api, startupOutput(), true);
-    branch(use code, Condition.Equal, failed);
+    emitStartupStream(use code, view api,
+        StartupStream { fallback: standardOutput(), destination: startupOutput(), access: fileWriteAccess() }, errors);
     movRegister(use code, Gpr.Rdi, Gpr.Rsi);
-    emitDuplicateHandle(use code, view api, startupError(), true);
-    branch(use code, Condition.Equal, failed);
+    emitStartupStream(use code, view api,
+        StartupStream { fallback: standardError(), destination: startupError(), access: fileWriteAccess() }, errors);
 }
 
 function emitAttributeList(use code: MachineCode, view api: WindowsApi, failed: i64, exhausted: i64) {
@@ -132,16 +157,73 @@ function emitAttributeList(use code: MachineCode, view api: WindowsApi, failed: 
     branch(use code, Condition.Equal, failed);
 }
 
+// The raw process ABI historically searches for a bare module name. Paths
+// with an explicit directory keep the separately encoded application name.
+function emitApplicationName(use code: MachineCode) {
+    const scan = (use code).newLabel();
+    const bare = (use code).newLabel();
+    const explicit = (use code).newLabel();
+    address(use code, Gpr.Rcx, Gpr.R15, commandWideExecutable());
+    load(use code, Gpr.Rax, Gpr.R15, commandLaunchMode());
+    aluImmediate(use code, Alu.And, Gpr.Rax, searchExecutablePath());
+    branch(use code, Condition.Equal, explicit);
+    movRegister(use code, Gpr.R8, Gpr.Rcx);
+    (use code).bind(scan);
+    loadHalfword(use code, Gpr.Rax, Gpr.R8, 0);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, bare);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 47); // '/'
+    branch(use code, Condition.Equal, explicit);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 92); // '\'
+    branch(use code, Condition.Equal, explicit);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 58); // ':'
+    branch(use code, Condition.Equal, explicit);
+    aluImmediate(use code, Alu.Add, Gpr.R8, 2);
+    jump(use code, scan);
+    (use code).bind(bare);
+    movImmediate(use code, Gpr.Rcx, 0);
+    (use code).bind(explicit);
+}
+
+function emitConfigureJob(use code: MachineCode, view api: WindowsApi, failed: i64) {
+    const ready = (use code).newLabel();
+    const info = descriptorAuxiliary();
+    const infoBytes = 144; // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    load(use code, Gpr.Rax, Gpr.R15, commandLaunchMode());
+    aluImmediate(use code, Alu.And, Gpr.Rax, killChildJobOnClose());
+    branch(use code, Condition.Equal, ready);
+    address(use code, Gpr.Rdi, Gpr.R15, info);
+    movImmediate(use code, Gpr.Rcx, infoBytes / coreSlotBytes());
+    movImmediate(use code, Gpr.Rax, 0);
+    fillWords(use code);
+    movImmediate(use code, Gpr.Rax, 0x2000); // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    storeDword(use code, Gpr.Rax, Gpr.R15, info + 16); // BasicLimitInformation.LimitFlags
+    movRegister(use code, Gpr.Rcx, Gpr.R12);
+    movImmediate(use code, Gpr.Rdx, 9); // JobObjectExtendedLimitInformation
+    address(use code, Gpr.R8, Gpr.R15, info);
+    movImmediate(use code, Gpr.R9, infoBytes);
+    callWin(use code, api.slot(WinFunction.ConfigureJob));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+    (use code).bind(ready);
+}
+
 function emitCreateProcess(use code: MachineCode, view api: WindowsApi, failed: i64) {
     const environment = (use code).newLabel();
     const directory = (use code).newLabel();
-    address(use code, Gpr.Rcx, Gpr.R15, commandWideExecutable());
+    emitApplicationName(use code);
     address(use code, Gpr.Rdx, Gpr.R15, commandWideLine());
     movImmediate(use code, Gpr.R8, 0); // process and thread security
     movImmediate(use code, Gpr.R9, 0);
     beginWinCall(use code);
     winStackImmediate(use code, 4, 1); // inherit only the explicit handle list
-    winStackImmediate(use code, 5, 0x80404); // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
+    const flagsReady = (use code).newLabel();
+    movImmediate(use code, Gpr.Rax, 0x80400); // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
+    aluRegister(use code, Alu.Test, Gpr.R12, Gpr.R12);
+    branch(use code, Condition.Equal, flagsReady);
+    aluImmediate(use code, Alu.Or, Gpr.Rax, 4); // CREATE_SUSPENDED
+    (use code).bind(flagsReady);
+    winStackArgument(use code, 5, Gpr.Rax);
     load(use code, Gpr.Rax, Gpr.R15, commandInheritsEnvironment());
     aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
     movImmediate(use code, Gpr.Rax, 0);
@@ -234,9 +316,8 @@ function emitLaunchError(use code: MachineCode) {
     (use code).bind(done);
 }
 
-// RAX/RDX supply stdout/stderr. Success returns the pid in RAX, with the
-// retained process and job handles in R8/R9. The startup pipe stays private
-// to the parent: CreateProcess reports launch errors synchronously.
+// RAX/RDX supply stdout/stderr. RSI selects a job and bare-name lookup.
+// Return the pid in RAX, process handle in R8 and optional job handle in R9.
 export function emitWindowsLaunch(use code: MachineCode, view api: WindowsApi) {
     const failed = (use code).newLabel();
     const windowsError = (use code).newLabel();
@@ -244,6 +325,9 @@ export function emitWindowsLaunch(use code: MachineCode, view api: WindowsApi) {
     const exhausted = (use code).newLabel();
     const cleanup = (use code).newLabel();
     const releaseJob = (use code).newLabel();
+    const start = (use code).newLabel();
+    const running = (use code).newLabel();
+    const openNull = (use code).newLabel();
     const done = (use code).newLabel();
     pushRegister(use code, Gpr.Rdi);
     pushRegister(use code, Gpr.Rsi);
@@ -251,6 +335,7 @@ export function emitWindowsLaunch(use code: MachineCode, view api: WindowsApi) {
     pushRegister(use code, Gpr.R12);
     pushRegister(use code, Gpr.R13);
     pushRegister(use code, Gpr.R14);
+    store(use code, Gpr.Rsi, Gpr.R15, commandLaunchMode());
     movRegister(use code, Gpr.Rbx, Gpr.Rax);
     movRegister(use code, Gpr.Rsi, Gpr.Rdx);
     emitWindowsCommandStrings(use code, view api);
@@ -263,16 +348,24 @@ export function emitWindowsLaunch(use code: MachineCode, view api: WindowsApi) {
     movImmediate(use code, Gpr.R13, 0); // attribute allocation
     movImmediate(use code, Gpr.R14, 0); // initialized attributes
     emitInitializeStartup(use code);
-    emitStartupStreams(use code, view api, failed, windowsError);
+    emitStartupStreams(use code, view api, StartupErrors { failed: failed, windowsError: windowsError, openNull: openNull });
     emitAttributeList(use code, view api, failed, exhausted);
+    load(use code, Gpr.Rax, Gpr.R15, commandLaunchMode());
+    aluImmediate(use code, Alu.And, Gpr.Rax, isolateChildJob());
+    branch(use code, Condition.Equal, start);
     movImmediate(use code, Gpr.Rcx, 0);
     movImmediate(use code, Gpr.Rdx, 0);
     callWin(use code, api.slot(WinFunction.CreateJob));
     aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
     branch(use code, Condition.Equal, failed);
     movRegister(use code, Gpr.R12, Gpr.Rax);
+    emitConfigureJob(use code, view api, failed);
+    (use code).bind(start);
     emitCreateProcess(use code, view api, failed);
+    aluRegister(use code, Alu.Test, Gpr.R12, Gpr.R12);
+    branch(use code, Condition.Equal, running);
     emitResumeChild(use code, view api, failedSuspended);
+    (use code).bind(running);
     emitCloseStartupHandle(use code, view api, threadHandle());
     movImmediate(use code, Gpr.Rax, 0);
     jump(use code, cleanup);
@@ -308,6 +401,8 @@ export function emitWindowsLaunch(use code: MachineCode, view api: WindowsApi) {
     branch(use code, Condition.Equal, done);
     movRegister(use code, Gpr.Rdi, Gpr.R12);
     emitClosePreservingStatus(use code, api.slot(WinFunction.CloseHandle));
+    jump(use code, done);
+    emitOpenNullStream(use code, view api, openNull);
     (use code).bind(done);
     popRegister(use code, Gpr.R14);
     popRegister(use code, Gpr.R13);

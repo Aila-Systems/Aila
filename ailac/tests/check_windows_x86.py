@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import json
 import shutil
 import struct
 from pathlib import Path
@@ -10,7 +11,7 @@ from tempfile import TemporaryDirectory
 from check_core import (
     ROOT, build_lowered_verifier, check_command_children_sources, check_command_transfers, check_directory_entry_sources, check_file_sources,
     check_float_sources, check_native_command_pipe, check_native_file_streams, check_owned_resource_diagnostics,
-    check_raw_file_runtime, check_raw_stream_calls, check_socket_sources, expect, flow_fixture, run,
+    check_raw_file_runtime, check_raw_process_runtime, check_raw_stream_calls, check_socket_sources, expect, flow_fixture, run,
 )
 from native_scalar_cases import SCALAR_CASES
 from native_sdk import check_self_host, compile_package
@@ -227,6 +228,13 @@ memory[301] = output;
 memory[302] = 4096;
 const size = linuxIo(102, 300);
 if (size <= 1 || memory[output + size - 1] !== 0 || linuxIo(41, output, 4096, 0) <= 1) { throw -206; }
+memory[output] = 123;
+copyBytes(input, "путь 🚀\0");
+if (linuxIo(40, input, output, 4096) !== -22) { throw -208; }
+copyBytes(input, "alias\0");
+if (linuxIo(40, input, output, 4096) !== -95) { throw -209; }
+copyBytes(input, "missing\0");
+if (linuxIo(40, input, output, 4096) !== -2 || memory[output] !== 123) { throw -210; }
 write(65);
 ''', encoding="utf-8")
     image = directory / "paths.exe"
@@ -237,22 +245,43 @@ write(65);
 
 
 def check_builder_scaffold(profile, work, compiler, runner, flags):
-    manifest = ROOT.parent / "tools/build/aila.toml"
+    tools = ROOT.parent / "tools"
+    installed = work / "ailac.exe"
+    shutil.copy2(compiler, installed)
     builder = work / "aila-build.exe"
-    compile_package((runner, compiler), manifest, builder, WINDOWS, flags, work)
+    compile_package((runner, installed), tools / "build/aila.toml", builder, WINDOWS, flags, work)
     check_pe(builder)
-    invocation = (runner, builder, compiler.name, "new")
-    expect(run(*invocation, "scaffold", cwd=work), 0)
-    expect(run(*invocation, "library", "--lib", cwd=work), 0)
-    expect(run(*invocation, "scaffold", cwd=work), 2, b"create project directory failed, errno 17")
+    cli = work / "aila.exe"
+    compile_package((runner, installed), tools / "cli/aila.toml", cli, WINDOWS, flags, work)
+    check_pe(cli)
+    invocation = (runner, cli)
+    expect(run(*invocation, "new", "scaffold", cwd=work), 0)
+    expect(run(*invocation, "new", "library", "--lib", cwd=work), 0)
+    expect(run(*invocation, "new", "scaffold", cwd=work), 2, b"create project directory failed, errno 17")
     source = work / "library/src/lib.aila"
     assert source.read_bytes() == b"export function answer() { return 42; }\n"
-    application = work / "scaffold/aila.toml"
+    project = work / "scaffold"
+    application = project / "aila.toml"
     assert application.read_bytes() == b'[package]\nname = "scaffold"\nversion = "0.1.0"\n'
-    image = work / "scaffold.exe"
-    compile_package((runner, compiler), application, image, WINDOWS, flags, work)
-    expect(run(runner, image, cwd=work), 0, stdout=b"Hello, Aila!\n")
-    print(f"{profile}: self-hosted Windows compiler builds a builder that creates a runnable app and a library PASS",
+    planned = run(*invocation, "plan", *flags, cwd=project)
+    assert planned.returncode == 0 and not planned.stderr, planned
+    plan = json.loads(planned.stdout)
+    assert plan["host"] == plan["target"] == WINDOWS and plan["profile"] == profile, plan
+    assert [step["kind"] for step in plan["steps"]] == ["compile", "publish"], plan
+    target = project / "target"
+    assert not target.exists()
+    expect(run(*invocation, "check", *flags, cwd=project), 0)
+    built = run(*invocation, "build", *flags, cwd=project)
+    assert built.returncode == 0 and not built.stdout and built.stderr.startswith(b"rebuild: "), built
+    check_pe(target / profile / "scaffold.exe")
+    expect(run(*invocation, "run", *flags, cwd=project), 0, stdout=b"Hello, Aila!\n")
+    tests = project / "tests"
+    tests.mkdir()
+    (tests / "smoke.aila").write_text("if (40 + 2 !== 42) { fail(); }\n")
+    tested = run(*invocation, "test", *flags, cwd=project)
+    expect(tested, 0, b"PASS smoke.aila")
+    assert tested.stderr.splitlines()[-1] == b"1 passed, 0 failed", tested
+    print(f"{profile}: self-hosted Windows SDK creates, plans, checks, builds, runs and tests a package PASS",
           flush=True)
 
 
@@ -311,6 +340,7 @@ def check(compiler, runner, profile, *, self_host=False):
         check_host_paths(profile, work, compiler, runner, flags)
         check_raw_file_runtime(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         check_raw_stream_calls(work, compiler, target=target, runner=(runner,), suffix=".exe")
+        check_raw_process_runtime(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         if self_host:
             host = work / "self-host"
             sdk = ROOT.parent / "stdlib"

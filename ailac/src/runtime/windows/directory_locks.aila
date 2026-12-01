@@ -1,0 +1,133 @@
+import { byteAt, byteLength } from "std/bytes";
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, call, copyByteString, jump, loadDword,
+    movImmediate, movRegister, returnFromCall, ripAddress, shiftByCl, storeHalfword } from "../../backend/x86-64/encode.aila";
+import { RawHostService } from "../../core/raw_host.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { descriptorAuxiliary } from "../linux/layout.aila";
+import { RawHostRoutes } from "../linux/raw_routes.aila";
+import { WinFunction, WindowsApi, callWin, zeroExtendDword } from "./abi.aila";
+import { emitFileError } from "./errors.aila";
+import { emitClosePreservingStatus, emitCloseHandle } from "./file_api.aila";
+import { directoryAttribute, infoIndexHigh, infoIndexLow, infoVolumeSerial } from "./file_metadata.aila";
+import { metadataScratch } from "./layout.aila";
+
+// Append one DWORD as eight lowercase UTF-16 hex digits. RDI advances
+// to the next name character and RDX retains the input word.
+function emitHexWord(use code: MachineCode, entry: i64) {
+    const digit = (use code).newLabel();
+    const decimal = (use code).newLabel();
+    const put = (use code).newLabel();
+    (use code).bind(entry);
+    movImmediate(use code, Gpr.Rcx, 28);
+    (use code).bind(digit);
+    movRegister(use code, Gpr.Rax, Gpr.Rdx);
+    shiftByCl(use code, Gpr.Rax, true);
+    aluImmediate(use code, Alu.And, Gpr.Rax, 15);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 10);
+    branch(use code, Condition.Below, decimal);
+    aluImmediate(use code, Alu.Add, Gpr.Rax, 87); // 'a' minus 10
+    jump(use code, put);
+    (use code).bind(decimal);
+    aluImmediate(use code, Alu.Add, Gpr.Rax, 48); // '0'
+    (use code).bind(put);
+    storeHalfword(use code, Gpr.Rax, Gpr.Rdi, 0);
+    aluImmediate(use code, Alu.Add, Gpr.Rdi, 2);
+    aluImmediate(use code, Alu.Subtract, Gpr.Rcx, 4);
+    branch(use code, Condition.NotSign, digit);
+    returnFromCall(use code);
+}
+
+export function emitWindowsDirectoryLocks(use code: MachineCode, view api: WindowsApi, use routes: RawHostRoutes) {
+    const name = (use code).newLabel();
+    const hex = (use code).newLabel();
+    const invalid = (use code).newLabel();
+    const failed = (use code).newLabel();
+    const directory = (use code).newLabel();
+    const acquired = (use code).newLabel();
+    const released = (use code).newLabel();
+    const prefix = Bytes("Global\\Aila-package-");
+    const buffer = descriptorAuxiliary();
+    (use routes).bind(use code, RawHostService.LockDirectory);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, 1);
+    branch(use code, Condition.Less, invalid);
+    movRegister(use code, Gpr.Rcx, Gpr.Rdx);
+    address(use code, Gpr.Rdx, Gpr.R15, metadataScratch());
+    callWin(use code, api.slot(WinFunction.FileIdentity));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+    loadDword(use code, Gpr.Rax, Gpr.R15, metadataScratch());
+    aluImmediate(use code, Alu.And, Gpr.Rax, directoryAttribute());
+    branch(use code, Condition.NotEqual, directory);
+    movImmediate(use code, Gpr.Rax, -20);
+    returnFromCall(use code);
+    (use code).bind(directory);
+
+    // Keep the seed's mutex name so both compilers serialize on the same
+    // volume and file identity, even after a directory rename.
+    address(use code, Gpr.Rdi, Gpr.R15, buffer);
+    ripAddress(use code, Gpr.Rsi, name);
+    movImmediate(use code, Gpr.Rcx, 2 * byteLength(prefix));
+    copyByteString(use code);
+    loadDword(use code, Gpr.Rdx, Gpr.R15, metadataScratch() + infoVolumeSerial());
+    call(use code, hex);
+    movImmediate(use code, Gpr.Rax, 45); // '-'
+    storeHalfword(use code, Gpr.Rax, Gpr.Rdi, 0);
+    aluImmediate(use code, Alu.Add, Gpr.Rdi, 2);
+    loadDword(use code, Gpr.Rdx, Gpr.R15, metadataScratch() + infoIndexHigh());
+    call(use code, hex);
+    loadDword(use code, Gpr.Rdx, Gpr.R15, metadataScratch() + infoIndexLow());
+    call(use code, hex);
+    movImmediate(use code, Gpr.Rax, 0);
+    storeHalfword(use code, Gpr.Rax, Gpr.Rdi, 0);
+
+    movImmediate(use code, Gpr.Rcx, 0);
+    movImmediate(use code, Gpr.Rdx, 0); // wait explicitly even for a newly created mutex
+    address(use code, Gpr.R8, Gpr.R15, buffer);
+    callWin(use code, api.slot(WinFunction.CreateMutex));
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    movRegister(use code, Gpr.Rcx, Gpr.Rax);
+    movImmediate(use code, Gpr.Rdx, -1); // INFINITE
+    callWin(use code, api.slot(WinFunction.WaitObject));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, acquired); // WAIT_OBJECT_0
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 128); // WAIT_ABANDONED
+    branch(use code, Condition.Equal, acquired);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    emitClosePreservingStatus(use code, api.slot(WinFunction.CloseHandle));
+    returnFromCall(use code);
+    (use code).bind(acquired);
+    movRegister(use code, Gpr.Rax, Gpr.Rdi);
+    returnFromCall(use code);
+
+    (use routes).bind(use code, RawHostService.UnlockDirectory);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, 1);
+    branch(use code, Condition.Less, invalid);
+    movRegister(use code, Gpr.Rdi, Gpr.Rdx);
+    movRegister(use code, Gpr.Rcx, Gpr.Rdx);
+    callWin(use code, api.slot(WinFunction.ReleaseMutex));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.NotEqual, released);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    emitClosePreservingStatus(use code, api.slot(WinFunction.CloseHandle));
+    returnFromCall(use code);
+    (use code).bind(released);
+    emitCloseHandle(use code, api.slot(WinFunction.CloseHandle));
+    branch(use code, Condition.Equal, failed);
+    movImmediate(use code, Gpr.Rax, 0);
+    returnFromCall(use code);
+    (use code).bind(invalid);
+    movImmediate(use code, Gpr.Rax, -9);
+    returnFromCall(use code);
+    (use code).bind(failed);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    returnFromCall(use code);
+    emitHexWord(use code, hex);
+    (use code).bind(name);
+    let index = 0;
+    while (index < byteLength(prefix)) {
+        (use code).putInteger(byteAt(prefix, index), 2);
+        index = index + 1;
+    }
+}
