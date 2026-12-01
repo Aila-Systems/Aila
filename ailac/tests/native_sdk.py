@@ -72,27 +72,28 @@ def check_workspace(profile, work, compiler, runner, flags, builder, triple, che
     print(f"{profile}: {triple}-built aila-build plans and builds a workspace with two jobs PASS", flush=True)
 
 
+def compile_package(prefix, source, output, target, flags, work):
+    # A PE program launched through Wine receives the argument strings
+    # unchanged. Relative paths work on both sides of the host boundary.
+    result = subprocess.run(
+        [*prefix, "--package", "--manifest-path", os.path.relpath(source, work),
+         "--target", target, "-o", os.path.relpath(output, work), *flags],
+        cwd=work, capture_output=True, timeout=600,
+    )
+    expect(result, 0)
+
+
 def check_self_host(profile, work, compiler, runner, flags, triple, check_image, *, executable_suffix=""):
     manifest = ROOT / "aila.toml"
     initial = work / f"cross-ailac{executable_suffix}"
     rebuilt = work / f"rebuilt-ailac{executable_suffix}"
     repeated = work / f"repeated-ailac{executable_suffix}"
 
-    def compile_package(prefix, source, output, target):
-        # A PE program launched through Wine receives the argument strings
-        # unchanged. Relative paths work on both sides of the host boundary.
-        result = subprocess.run(
-            [*prefix, "--package", "--manifest-path", os.path.relpath(source, work),
-             "--target", target, "-o", os.path.relpath(output, work), *flags],
-            cwd=work, capture_output=True, timeout=600,
-        )
-        expect(result, 0)
-
-    compile_package((compiler,), manifest, initial, triple)
+    compile_package((compiler,), manifest, initial, triple, flags, work)
     image = check_image(initial)
-    compile_package((runner, initial), manifest, rebuilt, triple)
+    compile_package((runner, initial), manifest, rebuilt, triple, flags, work)
     assert image == check_image(rebuilt), f"{triple} first self-hosted image differs from the cross image"
-    compile_package((runner, rebuilt), manifest, repeated, triple)
+    compile_package((runner, rebuilt), manifest, repeated, triple, flags, work)
     assert image == check_image(repeated), f"{triple} second self-hosted image differs from the cross image"
 
     project = work / "self-host app эхо"
@@ -111,10 +112,11 @@ def check_self_host(profile, work, compiler, runner, flags, triple, check_image,
     for target, prefix in ((triple, (runner,)), (X86, ())):
         suffix = executable_suffix if target == triple else ""
         output = work / f"self-host-app-{target}{suffix}"
-        compile_package((runner, repeated), package, output, target)
+        compile_package((runner, repeated), package, output, target, flags, work)
         if target == triple:
             check_image(output)
         expect(run(*prefix, output), 0, stdout=b"A")
     checksum = hashlib.sha256(image).hexdigest()
     print(f"{profile}: {triple} cross and self-hosted stages match ({len(image)} bytes, SHA-256 {checksum})", flush=True)
     print(f"{profile}: {triple} compiler builds an independent SDK package for its own target and x86-64 PASS", flush=True)
+    return repeated

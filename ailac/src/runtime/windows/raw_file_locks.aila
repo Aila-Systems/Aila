@@ -1,0 +1,115 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, jump, load, movImmediate,
+    movRegister, popRegister, pushRegister, store } from "../../backend/x86-64/encode.aila";
+import { coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { descriptorAuxiliary } from "../linux/layout.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, emitHeapFree,
+    winStackArgument, winStackImmediate, zeroExtendDword } from "./abi.aila";
+import { emitMappedFileError } from "./errors.aila";
+import { processHeap, rawLockedFiles } from "./layout.aila";
+
+// RDI is the native handle. Return its list link in RAX, and its node or
+// null in RDX. A new lock can be published after LockFileEx succeeds.
+function emitFindLock(use code: MachineCode) {
+    const scan = (use code).newLabel();
+    const found = (use code).newLabel();
+    address(use code, Gpr.Rax, Gpr.R15, rawLockedFiles());
+    (use code).bind(scan);
+    load(use code, Gpr.Rdx, Gpr.Rax, 0);
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.Equal, found);
+    load(use code, Gpr.Rcx, Gpr.Rdx, coreSlotBytes());
+    aluRegister(use code, Alu.Compare, Gpr.Rcx, Gpr.Rdi);
+    branch(use code, Condition.Equal, found);
+    movRegister(use code, Gpr.Rax, Gpr.Rdx);
+    jump(use code, scan);
+    (use code).bind(found);
+}
+
+function emitLockRange(use code: MachineCode, view api: WindowsApi, wait: bool) {
+    const overlapped = descriptorAuxiliary();
+    let flags = 3; // LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+    if (wait) { flags = 2; }
+    movImmediate(use code, Gpr.Rax, 0);
+    let offset = 0;
+    while (offset < 32) { // OVERLAPPED
+        store(use code, Gpr.Rax, Gpr.R15, overlapped + offset);
+        offset = offset + coreSlotBytes();
+    }
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movImmediate(use code, Gpr.Rdx, flags);
+    movImmediate(use code, Gpr.R8, 0);
+    movImmediate(use code, Gpr.R9, 0xffffffffi64);
+    beginWinCall(use code);
+    winStackImmediate(use code, 4, 0x7fffffffi64);
+    address(use code, Gpr.Rax, Gpr.R15, overlapped);
+    winStackArgument(use code, 5, Gpr.Rax);
+    callPreparedWin(use code, api.slot(WinFunction.FileLock));
+    zeroExtendDword(use code, Gpr.Rax);
+}
+
+// flock is idempotent on a held descriptor. Avoid trying to lock a range
+// twice in Win32, where an exclusive lock conflicts even on the same handle.
+export function emitWindowsRawLock(use code: MachineCode, view api: WindowsApi, wait: bool) {
+    const success = (use code).newLabel();
+    const publish = (use code).newLabel();
+    const mapped = (use code).newLabel();
+    const discard = (use code).newLabel();
+    const exhausted = (use code).newLabel();
+    const restore = (use code).newLabel();
+    const done = (use code).newLabel();
+    emitFindLock(use code);
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.NotEqual, success);
+    pushRegister(use code, Gpr.R12);
+    load(use code, Gpr.Rcx, Gpr.R15, processHeap());
+    movImmediate(use code, Gpr.Rdx, 0);
+    movImmediate(use code, Gpr.R8, 2 * coreSlotBytes());
+    callWin(use code, api.slot(WinFunction.HeapAllocate));
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, exhausted);
+    movRegister(use code, Gpr.R12, Gpr.Rax);
+    emitLockRange(use code, view api, wait);
+    branch(use code, Condition.NotEqual, publish);
+    callWin(use code, api.slot(WinFunction.LastError));
+    zeroExtendDword(use code, Gpr.Rax);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 33); // ERROR_LOCK_VIOLATION
+    branch(use code, Condition.NotEqual, mapped);
+    movImmediate(use code, Gpr.Rax, -11);
+    jump(use code, discard);
+    (use code).bind(mapped);
+    emitMappedFileError(use code, false, false);
+    (use code).bind(discard);
+    pushRegister(use code, Gpr.Rax);
+    movRegister(use code, Gpr.R8, Gpr.R12);
+    emitHeapFree(use code, view api);
+    popRegister(use code, Gpr.Rax);
+    jump(use code, restore);
+    (use code).bind(exhausted);
+    movImmediate(use code, Gpr.Rax, -12);
+    (use code).bind(restore);
+    popRegister(use code, Gpr.R12);
+    jump(use code, done);
+    (use code).bind(publish);
+    load(use code, Gpr.Rcx, Gpr.R15, rawLockedFiles());
+    store(use code, Gpr.Rcx, Gpr.R12, 0);
+    store(use code, Gpr.Rdi, Gpr.R12, coreSlotBytes());
+    store(use code, Gpr.R12, Gpr.R15, rawLockedFiles());
+    popRegister(use code, Gpr.R12);
+    (use code).bind(success);
+    movImmediate(use code, Gpr.Rax, 0);
+    (use code).bind(done);
+}
+
+export function emitWindowsForgetRawLock(use code: MachineCode, view api: WindowsApi) {
+    const done = (use code).newLabel();
+    emitFindLock(use code);
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.Equal, done);
+    load(use code, Gpr.Rcx, Gpr.Rdx, 0);
+    store(use code, Gpr.Rcx, Gpr.Rax, 0);
+    movRegister(use code, Gpr.R8, Gpr.Rdx);
+    emitHeapFree(use code, view api);
+    (use code).bind(done);
+    movImmediate(use code, Gpr.Rax, 0);
+}

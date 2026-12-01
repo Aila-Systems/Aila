@@ -10,10 +10,10 @@ from tempfile import TemporaryDirectory
 from check_core import (
     ROOT, build_lowered_verifier, check_command_children_sources, check_command_transfers, check_directory_entry_sources, check_file_sources,
     check_float_sources, check_native_command_pipe, check_native_file_streams, check_owned_resource_diagnostics,
-    check_socket_sources, expect, flow_fixture, run,
+    check_raw_file_runtime, check_raw_stream_calls, check_socket_sources, expect, flow_fixture, run,
 )
 from native_scalar_cases import SCALAR_CASES
-from native_sdk import check_self_host
+from native_sdk import check_self_host, compile_package
 
 
 WINDOWS = "x86_64-pc-windows-msvc"
@@ -236,6 +236,26 @@ write(65);
           flush=True)
 
 
+def check_builder_scaffold(profile, work, compiler, runner, flags):
+    manifest = ROOT.parent / "tools/build/aila.toml"
+    builder = work / "aila-build.exe"
+    compile_package((runner, compiler), manifest, builder, WINDOWS, flags, work)
+    check_pe(builder)
+    invocation = (runner, builder, compiler.name, "new")
+    expect(run(*invocation, "scaffold", cwd=work), 0)
+    expect(run(*invocation, "library", "--lib", cwd=work), 0)
+    expect(run(*invocation, "scaffold", cwd=work), 2, b"create project directory failed, errno 17")
+    source = work / "library/src/lib.aila"
+    assert source.read_bytes() == b"export function answer() { return 42; }\n"
+    application = work / "scaffold/aila.toml"
+    assert application.read_bytes() == b'[package]\nname = "scaffold"\nversion = "0.1.0"\n'
+    image = work / "scaffold.exe"
+    compile_package((runner, compiler), application, image, WINDOWS, flags, work)
+    expect(run(runner, image, cwd=work), 0, stdout=b"Hello, Aila!\n")
+    print(f"{profile}: self-hosted Windows compiler builds a builder that creates a runnable app and a library PASS",
+          flush=True)
+
+
 def check(compiler, runner, profile, *, self_host=False):
     flags = ("--release",) if profile == "release" else ()
     target = ("--target", WINDOWS)
@@ -289,12 +309,15 @@ def check(compiler, runner, profile, *, self_host=False):
         check_native_command_pipe(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
         check_owned_resource_diagnostics(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
         check_host_paths(profile, work, compiler, runner, flags)
+        check_raw_file_runtime(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
+        check_raw_stream_calls(work, compiler, target=target, runner=(runner,), suffix=".exe")
         if self_host:
             host = work / "self-host"
             sdk = ROOT.parent / "stdlib"
             shutil.copytree(sdk / "src", host / "stdlib" / "src")
             shutil.copy2(sdk / "aila.toml", host / "stdlib")
-            check_self_host(profile, host, compiler, runner, flags, WINDOWS, check_pe, executable_suffix=".exe")
+            native = check_self_host(profile, host, compiler, runner, flags, WINDOWS, check_pe, executable_suffix=".exe")
+            check_builder_scaffold(profile, host, native, runner, flags)
 
 
 if __name__ == "__main__":

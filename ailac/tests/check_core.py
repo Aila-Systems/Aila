@@ -2717,6 +2717,33 @@ write("new payload");
     print(f"{profile}: redirected streams, binary data, path faults, descriptor reuse and output preservation PASS", flush=True)
 
 
+def check_raw_file_runtime(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    directory = work / "raw-file-runtime"
+    directory.mkdir()
+    image = directory / f"raw-file-runtime{suffix}"
+    source = ROOT / "tests/raw_file_runtime.aila"
+    expect(run(compiler, source, "-o", image, *target, *flags), 0)
+    expect(run(*runner, image, cwd=directory), 0, stdout=b"A")
+    assert list(directory.iterdir()) == [image], directory
+    print(f"{profile}: raw directory creation, locked files, binary I/O, metadata and removal PASS", flush=True)
+
+
+def check_raw_stream_calls(work, compiler, *, target=(), runner=(), suffix=""):
+    # Historical AILCORE keeps one entry with a memory frame and one with
+    # positional arguments supplied in slots 1..3.
+    with (ROOT / "spec/core.tsv").open(newline="") as catalog:
+        rows = list(csv.DictReader(catalog, delimiter="\t"))
+    bytecode = work / "raw-streams.alc"
+    image = work / f"raw-streams{suffix}"
+    bytecode.write_bytes(flow_fixture(rows,
+        ("lit", 4, 6), ("lit", 1, 1), ("lit", 2, 100), ("lit", 3, 1), ("lit", 5, 65),
+        ("store", 2, 5), ("ioargs", 0, 4), ("lit", 6, 105),
+        ("store", 6, 1), ("lit", 7, 106), ("store", 7, 2), ("lit", 7, 107), ("store", 7, 3),
+        ("lit", 5, 66), ("store", 2, 5), ("io", 0, 4, 6), "halt"))
+    expect(run(compiler, "core", "link", bytecode, image, *target), 0)
+    expect(run(*runner, image), 0, stdout=b"AB")
+
+
 def check_raw_files(profile, work, compiler, flags, *, target=(), runner=()):
     source = ROOT / "tests/raw_files.aila"
     reference = work / "reference-raw-files"
@@ -2740,18 +2767,7 @@ def check_raw_files(profile, work, compiler, flags, *, target=(), runner=()):
            os.fsencode(forbidden) + b":1:16: SAFE001 raw operation is unavailable in safe mode 'linuxIo'")
     assert image.read_bytes() == previous
 
-    # Historical AILCORE keeps one entry with a memory frame and one with
-    # positional arguments supplied in slots 1..3.
-    with (ROOT / "spec/core.tsv").open(newline="") as catalog:
-        rows = list(csv.DictReader(catalog, delimiter="\t"))
-    bytecode = work / "raw-files.alc"
-    bytecode.write_bytes(flow_fixture(rows,
-        ("lit", 4, 6), ("lit", 1, 1), ("lit", 2, 100), ("lit", 3, 1), ("lit", 5, 65),
-        ("store", 2, 5), ("ioargs", 0, 4), ("lit", 6, 105),
-        ("store", 6, 1), ("lit", 7, 106), ("store", 7, 2), ("lit", 7, 107), ("store", 7, 3),
-        ("lit", 5, 66), ("store", 2, 5), ("io", 0, 4, 6), "halt"))
-    expect(run(compiler, "core", "link", bytecode, image, *target), 0)
-    expect(run(*runner, image), 0, stdout=b"AB")
+    check_raw_stream_calls(work, compiler, target=target, runner=runner)
 
     termination = work / "raw-exit.aila"
     termination.write_text('write("pending output"); writeError("before exit\\n"); linuxIo(16, 23, 0, 0);\n')
@@ -2760,6 +2776,7 @@ def check_raw_files(profile, work, compiler, flags, *, target=(), runner=()):
     for artifact in (reference, image):
         expect(run(*runner, artifact), 23, b"before exit")
     print(f"{profile}: raw filesystem, cell boundaries, safe rejection and historical AILCORE calls PASS", flush=True)
+    check_raw_file_runtime(profile, work, compiler, flags, target=target, runner=runner)
 
 
 def check_raw_process(profile, work, compiler, flags, *, target=(), runner=()):
