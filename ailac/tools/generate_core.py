@@ -58,6 +58,14 @@ TRANSFERS = {
 }
 LABEL_TRANSFERS = {"jump", "branch", "call", "apply", "open-handler", "spawn", "resource-call"}
 OWNERSHIP = {"none": "None", "attach": "Attach", "detach": "Detach", "cleanup": "Cleanup"}
+SLOT_EFFECTS = {
+    "opaque": ("Opaque", None),
+    "none": ("None", ()),
+    "read-first": ("ReadFirst", (0,)),
+    "write-first": ("WriteFirst", (0,)),
+    "unary": ("Unary", (0, 1)),
+    "binary": ("Binary", (0, 1, 2)),
+}
 
 
 def load_roles(row, fields):
@@ -75,7 +83,7 @@ def load_catalog():
     names = set()
     with SPEC.open(newline="") as source:
         rows = csv.DictReader(source, delimiter="\t")
-        if rows.fieldnames != ["opcode", "name", *FIELDS, *LOWERED_FIELDS, "transfer", "may-raise", "ownership"]:
+        if rows.fieldnames != ["opcode", "name", *FIELDS, *LOWERED_FIELDS, "transfer", "may-raise", "ownership", "slot-effect"]:
             raise ValueError(f"unexpected columns in {SPEC}")
         for row in rows:
             opcode, name = int(row["opcode"]), row["name"]
@@ -84,6 +92,7 @@ def load_catalog():
             transfer = row["transfer"]
             may_raise = row["may-raise"]
             ownership = row["ownership"]
+            slot_effect = row["slot-effect"]
             if not 0 <= opcode < 2**32 or opcode in codes:
                 raise ValueError(f"invalid or repeated opcode {opcode}")
             if not re.fullmatch(r"[a-z][a-z0-9_]*", name) or name in names:
@@ -97,9 +106,19 @@ def load_catalog():
                 raise ValueError(f"invalid exception effect for {name}: {may_raise}")
             if ownership not in OWNERSHIP or (ownership != "none" and wire):
                 raise ValueError(f"invalid ownership effect for {name}: {ownership}")
+            if slot_effect not in SLOT_EFFECTS:
+                raise ValueError(f"invalid slot effect for {name}: {slot_effect}")
+            if slot_effect != "opaque" and (may_raise != "no" or ownership != "none"):
+                raise ValueError(f"slot effects must account for exceptional and ownership edges for {name}")
+            if slot_effect in {"write-first", "unary", "binary"} and transfer != "next":
+                raise ValueError(f"removable instruction changes control flow: {name}")
+            expected_slots = SLOT_EFFECTS[slot_effect][1]
+            actual_slots = tuple(i for i, role in enumerate(lowered) if role == "slot")
+            if expected_slots is not None and actual_slots != expected_slots:
+                raise ValueError(f"slot effect disagrees with operand layout for {name}")
             codes.add(opcode)
             names.add(name)
-            catalog.append((opcode, name, wire, lowered, transfer, may_raise == "yes", ownership))
+            catalog.append((opcode, name, wire, lowered, transfer, may_raise == "yes", ownership, slot_effect))
     return catalog
 
 
@@ -128,7 +147,7 @@ def operand_lookup(name, layouts):
 
 def generate_operand_catalog(catalog):
     wire_roles, lowered_roles = defaultdict(list), defaultdict(list)
-    for opcode, _, wire, lowered, _, _, _ in catalog:
+    for opcode, _, wire, lowered, *_ in catalog:
         if wire:
             wire_roles[wire].append(opcode)
         lowered_roles[lowered].append(opcode)
@@ -159,12 +178,14 @@ def generate_instructions(catalog):
     by_transfer = defaultdict(list)
     by_target = defaultdict(list)
     by_ownership = defaultdict(list)
+    by_slot_effect = defaultdict(list)
     operations = []
     may_raise = []
-    for opcode, name, _, shape, transfer, raises, ownership in catalog:
+    for opcode, name, _, shape, transfer, raises, ownership, slot_effect in catalog:
         operations.append((opcode, "".join(part.capitalize() for part in name.split("_"))))
         by_transfer[transfer].append(opcode)
         by_ownership[ownership].append(opcode)
+        by_slot_effect[slot_effect].append(opcode)
         if "target" in shape:
             by_target[FIELDS[shape.index("target")]].append(opcode)
         if raises:
@@ -177,6 +198,7 @@ def generate_instructions(catalog):
         "",
         f"export enum CoreTransfer {{ Unknown, {', '.join(TRANSFERS.values())} }}",
         f"export enum CoreOwnership {{ {', '.join(OWNERSHIP.values())} }}",
+        f"export enum CoreSlotEffect {{ {', '.join(name for name, _ in SLOT_EFFECTS.values())} }}",
         "export enum CoreOperation {",
         "    Unknown,",
     ]
@@ -203,6 +225,11 @@ def generate_instructions(catalog):
         if effect != "none" and by_ownership[effect]:
             lines.append(f"    if ({opcode_test(by_ownership[effect])}) {{ return CoreOwnership.{name}; }}")
     lines.extend(("    return CoreOwnership.None;", "}", ""))
+    lines.append("export function instructionSlotEffect(opcode: u32) -> CoreSlotEffect {")
+    for effect, (name, _) in SLOT_EFFECTS.items():
+        if effect != "opaque" and by_slot_effect[effect]:
+            lines.append(f"    if ({opcode_test(by_slot_effect[effect])}) {{ return CoreSlotEffect.{name}; }}")
+    lines.extend(("    return CoreSlotEffect.Opaque;", "}", ""))
     lines.append("export function instructionTargetField(opcode: u32) -> CoreOperandField {")
     for field in FIELDS:
         if by_target[field]:

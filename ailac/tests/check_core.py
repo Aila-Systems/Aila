@@ -304,6 +304,28 @@ def check_owned_resource_diagnostics(profile, work, verifier, opcodes, *, target
     print(f"{profile}: cleanup errors preserve caught and uncaught exceptions without retrying close PASS", flush=True)
 
 
+def check_dead_slots(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    cases = (
+        ((("lit", 1, 5), ("lit", 2, 42), ("jmp", 5), ("mov", 3, 1), ("jmp", 5),
+          ("lit", 2, 43), ("jz", 3, 3), ("lit", 63, 99), ("process_exit", 2)), b"1\n7\n", 43, ()),
+        ((("try", 6, 0), ("lit", 63, 99), ("lit", 1, 7), ("lit", 2, 0),
+          ("div", 1, 1, 2), "halt", ("lit", 2, 42), ("process_exit", 63)), b"6\n", 99, ()),
+        ((("lit", 63, 40), ("lit", 2, 7), ("call", 4), ("process_exit", 63), ("lit", 63, 42), "ret"), b"", 42, ()),
+        ((("lit", 63, 7), ("mov", 2, 63), ("add", 2, 63, 2), ("process_exit", 0)), b"0\n1\n2\n", 0, ()),
+        ((("try", 4, 0), ("call", 5), "endtry", "halt", ("process_exit", 63), ("lit", 63, 42)), b"", 42, ()),
+        ((("lit", 1, 1), ("lit", 2, 0), ("argv", 3, 1, 2), ("out", 2), ("try", 7, 0),
+          ("lit", 63, 42), "halt", ("process_exit", 63)), b"", 42, ("absent/output",)),
+    )
+    image = work / f"slot-liveness{suffix}"
+    for instructions, removed, status, args in cases:
+        arguments = lower_arguments(opcodes, *instructions)
+        expect(run(verifier, "--optimize", *arguments), 0, stdout=removed)
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image, *args, cwd=work), status)
+    print(f"{target}: liveness across loop edges, exceptions and calls, and removal of dead chains PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
@@ -378,6 +400,8 @@ def check_lowered(profile, work, catalog):
     check_lowered_native(profile, work, verifier, opcodes)
     check_native_invocation(profile, work, verifier, opcodes)
     check_native_records(profile, work, verifier, opcodes)
+    if profile == "release":
+        check_dead_slots(work, verifier, opcodes)
     check_owned_resource_diagnostics(profile, work, verifier, opcodes)
     check_native_bytes(profile, work, verifier, opcodes)
     check_native_buffer(profile, work, verifier, opcodes)
