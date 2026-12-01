@@ -347,6 +347,7 @@ def check_source(profile, work, compiler):
     check_dependencies(profile, work, compiler, flags)
     check_package_dependencies(profile, work, compiler, flags)
     check_sdk_dependencies(profile, work, compiler, flags)
+    check_object_syntax(profile, work, compiler, flags)
 
 
 def check_dependencies(profile, work, compiler, flags):
@@ -572,6 +573,84 @@ def check_sdk_dependencies(profile, work, compiler, flags):
     expect(run(launch, "source", "dependencies", source), 2,
            os.fsencode(library) + b":1:24: import escapes its package directory")
     print(f"{profile}: installed SDK import ordering, executable location and path checks PASS", flush=True)
+
+
+def check_object_syntax(profile, work, compiler, flags):
+    root = work / f"object syntax {profile}"
+    root.mkdir()
+    unit = root / "pages.aila"
+    source = root / "app.aila"
+    declarations = '''export protocol Measure {
+    method size(view self) -> i64 io;
+}
+
+export open class Page {
+    width: i64;
+    init(width: i64) { self.width = width; }
+    public virtual method size(view self) -> i64 io { return self.width; }
+    public method resize(use self, width: i64) { self.width = width; }
+}
+
+export class WidePage extends Page {
+    init(width: i64) { super.init(width); }
+    public override method size(view self) -> i64 io { return super.size(); }
+}
+impl Measure for Page;
+#[if target=linux]
+function tag() -> i64 { return 65; }
+#[else]
+function tag() -> i64 { return 66; }
+#[endif]
+'''
+    unit.write_text(declarations)
+    source.write_text('''import { Measure, WidePage } from "./pages.aila";
+const page = new WidePage(8,);
+(use page).resize(65);
+const measure: Measure = give page;
+memory[123] = measure.size();
+write(memory[123]);
+''')
+    expected = b"\0".join(map(os.fsencode, (source, unit))) + b"\0"
+    for target in ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"):
+        opts = ("--target", target)
+        expect(run(compiler, "source", "check", unit, *opts), 0)
+        expect(run(compiler, "source", "dependencies", source, *opts), 0, stdout=expected)
+        reference = run(work / "seed", *flags, "--dependencies", source, *opts)
+        assert reference.returncode == 0 and not reference.stderr, reference
+        local = [path for path in reference.stdout.split(b"\0") if path.startswith(os.fsencode(root) + b"/")]
+        assert b"\0".join(local) + b"\0" == expected, reference
+    app = root / "native"
+    build = run(work / "seed", *flags, source, "-o", app)
+    assert build.returncode == 0, build
+    expect(run(app), 0, stdout=b"A")
+
+    sdk = ROOT.parent / "stdlib"
+    source.write_text('import { BitMask } from "std/bits";\nconst mask = new BitMask(65);\nwrite(mask.bits());\n')
+    explicit = (sdk / "aila.toml", source, sdk / "src/bits.aila", sdk / "src/int.aila")
+    expected = b"\0".join(map(os.fsencode, explicit)) + b"\0"
+    expect(run(compiler, "source", "dependencies", source), 0, stdout=expected)
+    reference = run(work / "seed", *flags, "--dependencies", source)
+    assert reference.returncode == 0 and not reference.stderr, reference
+    assert reference.stdout.split(b"\0", 1)[1].startswith(expected), reference
+    assert os.fsencode(sdk / "src/internal/buffers.aila") in reference.stdout.split(b"\0"), reference
+
+    invalid = root / "invalid.aila"
+    for marked, message in (
+        ("class Page { method size(^self) {} }", b"OOP011 expected a view, use or take self receiver"),
+        ("class Page { init() {} ^width: i64; }", b"OOP018 fields precede constructors and methods"),
+        ("protocol Measure { method size(view self) -> i64 ^{} }", b"unexpected punctuation or end of input"),
+        ("class Page { init(value: i64) { self.^= value; } }", b"expected identifier"),
+        ("class Page { ^#[if target=linux] method size(view self) {} #[endif] }",
+         b"CFG005 conditional branches must contain complete statements or declarations"),
+    ):
+        prefix, suffix = marked.split("^")
+        invalid.write_text(prefix + suffix)
+        path_prefix = os.fsencode(invalid) + b":"
+        diagnostic = f"1:{len(prefix) + 1}: ".encode() + message
+        expect(run(compiler, "source", "check", invalid), 2, path_prefix + diagnostic)
+        reference = run(work / "seed", *flags, "--check", invalid)
+        assert reference.returncode == 2 and reference.stderr.splitlines()[0].removeprefix(path_prefix).startswith(diagnostic), reference
+    print(f"{profile}: object syntax, two target selections and explicit std/bits imports PASS", flush=True)
 
 
 def check_import_syntax(profile, work, compiler, flags):
