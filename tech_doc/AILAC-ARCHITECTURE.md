@@ -34,7 +34,7 @@ AILCORE v1 ↔ кодек ──────────────────
 | --- | --- | --- |
 | `main.aila`, `driver/command.aila`, `pipeline/check_core.aila` | Точка входа, разбор команды и порядок проверки Core. Только драйвер решает, как вывести диагностику пользователю. | Работает для начального среза |
 | `io/read_chunk.aila`, `diagnostics/core.aila` | Чтение ограниченной записи, структурированный результат и показ ошибки. | Работает для начального среза |
-| `core/slots.aila`, `codec/ailcore/v1.aila` | Допустимые слоты Core, чтение заголовка и проверка операндов. Номера инструкций и порядок байтов принадлежат формату. | Работает для начального среза |
+| `core/slots.aila`, `core/program.aila`, `codec/ailcore/{catalog,decode,verify,encode}.aila` | Модель потока инструкций, допустимые слоты Core, чтение и запись заголовка и записей, проверка ролей. Номера инструкций и порядок байтов принадлежат формату. [Схема](../ailac/spec/ailcore.tsv) | Работает для сериализуемых инструкций |
 | `source/files.aila`, `source/span.aila`, `package/manifest.aila`, `package/graph.aila` | Идентификаторы файлов, координаты, входы сборки и граф импортов. | Запланировано |
 | `syntax/token.aila`, `syntax/lexer.aila`, `syntax/parser.aila`, `syntax/tree.aila`, `syntax/macros.aila` | Токены, грамматика, дерево и границы раскрытия макросов. | Запланировано |
 | `semantics/names.aila`, `semantics/types.aila`, `semantics/ownership.aila`, `semantics/effects.aila`, `semantics/rules.aila` | Разрешение имён, типы, владение, эффекты, правила и свойства. | Запланировано |
