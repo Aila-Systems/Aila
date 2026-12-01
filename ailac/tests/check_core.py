@@ -381,6 +381,7 @@ def check_lowered(profile, work, catalog):
     check_owned_resource_diagnostics(profile, work, verifier, opcodes)
     check_native_bytes(profile, work, verifier, opcodes)
     check_native_buffer(profile, work, verifier, opcodes)
+    check_native_command_pipe(profile, work, verifier, opcodes)
 
 
 def check_native_bytes(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=()):
@@ -478,6 +479,37 @@ def check_native_file_streams(profile, work, verifier, opcodes, *, target, runne
     expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
     expect(run(*runner, image, input=b"\x00\xff"), 0, stdout=b"A\x00\xff")
     print(f"{profile}: typed standard streams preserve binary bytes PASS", flush=True)
+
+
+def check_native_command_pipe(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    pipe, nonblocking, close, poll = 0, 2, 3, 8
+    allocate, append, write_buffer, read_pipe, write_stdout = 0, 5, 7, 31, 14
+    file_slot, buffer_slot, descriptor_field = 10, 11, 7
+    image = work / f"native-command-pipe{suffix}"
+    _, arguments = lower_sections(opcodes, (
+        "main", ("lit", 17, 0),
+        ("command_call", 0, 0, pipe), ("lit64", 18, 0, 1),
+        ("div", 1, 0, 18), ("rem", 2, 0, 18),
+        ("command_call", 14, 1, nonblocking), ("eq", 14, 14, 17), ("jz", 14, "bad"),
+        # Adapt the write end to the typed writer at the Core boundary.
+        ("record_allocate", file_slot, descriptor_field + 1), ("lit", 14, -2),
+        ("record_put", file_slot, 14, 0), ("record_put", file_slot, 2, descriptor_field),
+        ("lit", 16, 1), ("buffer_call", buffer_slot, 16, allocate),
+        ("lit", 12, 65), ("buffer_call", 14, buffer_slot, append),
+        ("lit", 12, 0), ("lit", 13, 1), ("file_call", 14, file_slot, write_buffer),
+        ("lit", 15, 1), ("eq", 14, 14, 15), ("jz", 14, "bad"),
+        # The writer remains open, so poll must report available data.
+        ("mov", 20, 1), ("lit", 21, -1), ("lit", 22, -1), ("lit", 23, 0),
+        ("command_call", 24, 20, poll), ("eq", 24, 24, 15), ("jz", 24, "bad"),
+        ("mov", 30, 1), ("buffer_call", 31, 16, allocate), ("lit", 32, 1),
+        ("file_call", 14, 30, read_pipe), ("eq", 14, 14, 15), ("jz", 14, "bad"),
+        ("command_call", 14, 2, close), ("eq", 14, 14, 17), ("jz", 14, "bad"),
+        ("command_call", 14, 1, close), ("eq", 14, 14, 17), ("jz", 14, "bad"),
+        ("lit", 32, 0), ("lit", 33, 1), ("file_call", 14, 31, write_stdout), "halt",
+    ), ("bad", "fail"))
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image), 0, stdout=b"A")
+    print(f"{profile}: poll detects data before writer closes and the pipe preserves it PASS", flush=True)
 
 
 def check_native_invocation(profile, work, verifier, opcodes):
@@ -3222,6 +3254,63 @@ write(65);
     check_directory_entry_sources(profile, work, compiler, flags, target=target, runner=runner)
 
 
+def check_command_transfers(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    sdk = work / "command-transfer-sdk"
+    shutil.copytree(ROOT.parent / "stdlib/src", sdk / "stdlib/src")
+    shutil.copy2(ROOT.parent / "stdlib/aila.toml", sdk / "stdlib/aila.toml")
+    shutil.copy2(work / "seed", sdk / "seed")
+    shutil.copy2(compiler, sdk / "ailac")
+    (sdk / "stdlib/src/command-transfers.aila").write_text('''
+export { hostCommandPipe, hostDuplicateCommandFd, hostNonblockingCommandFd, hostCloseCommandFd,
+    hostCommandClock, hostCommandPause, hostWaitCommandPipes, hostPrepareCommand } from "./internal/command_host.aila";
+export { ownedFileDescriptor, readCommandPipe } from "./internal/buffers.aila";
+''')
+    source = work / "command-transfers.aila"
+    reference = work / "reference-command-transfers"
+    binary = work / f"command-transfers{suffix}"
+    source.write_text(r'''
+import { appendByte, bufferLength, close, freeze, openRead } from "std/bytes";
+import { hostCommandPipe, hostDuplicateCommandFd, hostNonblockingCommandFd, hostCloseCommandFd,
+    hostCommandClock, hostCommandPause, hostWaitCommandPipes, hostPrepareCommand,
+    ownedFileDescriptor, readCommandPipe } from "std/command-transfers";
+
+if (hostPrepareCommand(Bytes("tool\0two words\0\0"), Bytes("KEY=значение\0"), false, Bytes(".")) !== 0) { fail(); }
+const pair = hostCommandPipe();
+if (pair < 0) { throw pair; }
+const reader = pair / 4294967296i64;
+const writer = pair % 4294967296i64;
+const duplicate = hostDuplicateCommandFd(reader);
+if (duplicate < 3 || duplicate === reader || duplicate === writer || hostDuplicateCommandFd(-1) !== -9) { fail(); }
+if (hostCloseCommandFd(reader) !== 0 || hostNonblockingCommandFd(duplicate) !== 0) { fail(); }
+const before = hostCommandClock();
+if (before < 0 || hostCommandPause(1) !== 0 || hostWaitCommandPipes(duplicate, -1, -1, 10) !== 0) { fail(); }
+const after = hostCommandClock();
+if (after - before < 10) { fail(); }
+
+const data = Buffer.bytes(8);
+appendByte(use data, 90);
+try { readCommandPipe(duplicate, use data, 4); fail(); }
+catch (reason) { if (reason !== -11) { throw reason; } }
+if (bufferLength(use data) !== 1 || hostCloseCommandFd(writer) !== 0 ||
+    hostWaitCommandPipes(duplicate, -1, -1, 1000) !== 1) { fail(); }
+if (readCommandPipe(duplicate, use data, 4) !== 0 || bufferLength(use data) !== 1 ||
+    hostCloseCommandFd(duplicate) !== 0) { fail(); }
+try { readCommandPipe(duplicate, use data, 4); fail(); }
+catch (reason) { if (reason !== -9) { throw reason; } }
+
+const input = openRead(Bytes("command-input"));
+if (readCommandPipe(ownedFileDescriptor(use input), use data, 4) !== 2 ||
+    freeze(give data) !== Bytes("ZAB") || close(give input) !== 0) { fail(); }
+write(65);
+''')
+    (work / "command-input").write_bytes(b"AB")
+    expect(run(sdk / "seed", *flags, source, "-o", reference), 0)
+    expect(run(sdk / "ailac", "source", "compile", source, binary, *target), 0)
+    for image, prefix in ((reference, ()), (binary, runner)):
+        expect(run(*prefix, image, cwd=work), 0, stdout=b"A")
+    print(f"{profile}: command preparation, descriptor duplication, timeout, empty pipe and EOF PASS", flush=True)
+
+
 def check_command_sources(profile, work, compiler, flags, *, target=(), runner=()):
     from shlex import quote
 
@@ -3275,6 +3364,7 @@ if (!result.started() || result.error() || result.exitCode() !== 0 ||
     for image in ((reference,), (*runner, program)):
         expect(run(*image, env=environment), 0)
     print(f"{profile}: child-capture launch, streams, environment, timeout, cleanup and safe grant PASS", flush=True)
+    check_command_transfers(profile, work, compiler, flags, target=target, runner=runner)
 
 
 def check_socket_sources(profile, work, compiler, flags, *, target=(), runner=(), descriptor_limit=True, suffix=""):

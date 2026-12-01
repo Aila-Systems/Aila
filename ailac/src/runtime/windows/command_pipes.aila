@@ -1,0 +1,224 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, divideUnsigned, jump,
+    load, loadDword, loadWordIndexed, movImmediate, movRegister, multiply, popRegister, pushRegister,
+    store, storeDword } from "../../backend/x86-64/encode.aila";
+import { coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { millisecondsPerSecond, nanosecondsPerMillisecond } from "../linux/command_pipes.aila";
+import { monotonicClock } from "../linux/process_flags.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, winStackArgument,
+    winStackImmediate, zeroExtendDword } from "./abi.aila";
+import { emitFileError } from "./errors.aila";
+import { emitCloseHandle } from "./file_api.aila";
+import { commandPipeRead, commandPipeStatus, commandPipeWrite } from "./layout.aila";
+
+function commandDescriptorLimit() -> i64 { return 2147483647; } // signed descriptor in the shared pipe ABI
+
+function emitClosePipe(use code: MachineCode, view api: WindowsApi, offset: i64) {
+    pushRegister(use code, Gpr.Rdi);
+    load(use code, Gpr.Rdi, Gpr.R15, offset);
+    emitCloseHandle(use code, api.slot(WinFunction.CloseHandle));
+    popRegister(use code, Gpr.Rdi);
+}
+
+// The shared emitter packs two signed 32-bit descriptors into one word.
+// Acquire native handles into separate slots, then check both before publishing.
+export function emitWindowsCommandPipe(use code: MachineCode, view api: WindowsApi) {
+    const opened = (use code).newLabel();
+    const overflow = (use code).newLabel();
+    const done = (use code).newLabel();
+    pushRegister(use code, Gpr.R9); // preserved by the shared pipe service
+    address(use code, Gpr.Rcx, Gpr.R15, commandPipeRead());
+    address(use code, Gpr.Rdx, Gpr.R15, commandPipeWrite());
+    movImmediate(use code, Gpr.R8, 0); // noninheritable handles
+    movImmediate(use code, Gpr.R9, 0); // OS-selected buffer size
+    callWin(use code, api.slot(WinFunction.CreatePipe));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.NotEqual, opened);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, done);
+    (use code).bind(opened);
+    load(use code, Gpr.Rax, Gpr.R15, commandPipeRead());
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, commandDescriptorLimit());
+    branch(use code, Condition.Above, overflow);
+    load(use code, Gpr.Rdx, Gpr.R15, commandPipeWrite());
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, commandDescriptorLimit());
+    branch(use code, Condition.Above, overflow);
+    storeDword(use code, Gpr.Rax, Gpr.Rdi, 0);
+    storeDword(use code, Gpr.Rdx, Gpr.Rdi, 4);
+    movImmediate(use code, Gpr.Rax, 0);
+    jump(use code, done);
+    (use code).bind(overflow);
+    emitClosePipe(use code, view api, commandPipeRead());
+    emitClosePipe(use code, view api, commandPipeWrite());
+    movImmediate(use code, Gpr.Rax, -24);
+    (use code).bind(done);
+    popRegister(use code, Gpr.R9);
+}
+
+export function emitWindowsCommandDuplicate(use code: MachineCode, view api: WindowsApi) {
+    const acquired = (use code).newLabel();
+    const invalid = (use code).newLabel();
+    const done = (use code).newLabel();
+    // Reject invalid descriptors before passing them to an API that accepts
+    // negative pseudo-handles as valid objects.
+    aluImmediate(use code, Alu.Compare, Gpr.Rdi, commandDescriptorLimit());
+    branch(use code, Condition.Above, invalid);
+    movImmediate(use code, Gpr.Rcx, -1); // current process pseudo-handle
+    movRegister(use code, Gpr.Rdx, Gpr.Rdi);
+    movRegister(use code, Gpr.R8, Gpr.Rcx);
+    address(use code, Gpr.R9, Gpr.R15, commandPipeRead());
+    beginWinCall(use code);
+    winStackImmediate(use code, 4, 0); // access copied from the original
+    winStackImmediate(use code, 5, 0); // noninheritable
+    winStackImmediate(use code, 6, 2); // DUPLICATE_SAME_ACCESS
+    callPreparedWin(use code, api.slot(WinFunction.DuplicateHandle));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.NotEqual, acquired);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, done);
+    (use code).bind(acquired);
+    load(use code, Gpr.Rax, Gpr.R15, commandPipeRead());
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, commandDescriptorLimit());
+    branch(use code, Condition.BelowOrEqual, done);
+    emitClosePipe(use code, view api, commandPipeRead());
+    movImmediate(use code, Gpr.Rax, -24);
+    jump(use code, done);
+    (use code).bind(invalid);
+    movImmediate(use code, Gpr.Rax, -9);
+    (use code).bind(done);
+}
+
+export function emitWindowsCommandNonblocking(use code: MachineCode, view api: WindowsApi) {
+    const ready = (use code).newLabel();
+    const done = (use code).newLabel();
+    movImmediate(use code, Gpr.Rax, 1); // PIPE_NOWAIT with byte read mode
+    storeDword(use code, Gpr.Rax, Gpr.R15, commandPipeStatus());
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    address(use code, Gpr.Rdx, Gpr.R15, commandPipeStatus());
+    movImmediate(use code, Gpr.R8, 0); // no remote collection settings
+    movImmediate(use code, Gpr.R9, 0);
+    callWin(use code, api.slot(WinFunction.PipeMode));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.NotEqual, ready);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, done);
+    (use code).bind(ready);
+    movImmediate(use code, Gpr.Rax, 0);
+    (use code).bind(done);
+}
+
+// Normalize the monotonic Windows clock to the shared timespec ABI.
+export function emitWindowsClock(use code: MachineCode, view api: WindowsApi) {
+    const compatible = (use code).newLabel();
+    const done = (use code).newLabel();
+    aluImmediate(use code, Alu.Compare, Gpr.Rdi, monotonicClock());
+    branch(use code, Condition.Equal, compatible);
+    movImmediate(use code, Gpr.Rax, -22);
+    jump(use code, done);
+    (use code).bind(compatible);
+    callWin(use code, api.slot(WinFunction.TickCount));
+    movImmediate(use code, Gpr.Rcx, millisecondsPerSecond());
+    divideUnsigned(use code, Gpr.Rcx);
+    store(use code, Gpr.Rax, Gpr.Rsi, 0);
+    movImmediate(use code, Gpr.Rcx, nanosecondsPerMillisecond());
+    multiply(use code, Gpr.Rdx, Gpr.Rcx);
+    store(use code, Gpr.Rdx, Gpr.Rsi, coreSlotBytes());
+    movImmediate(use code, Gpr.Rax, 0);
+    (use code).bind(done);
+}
+
+function emitWaitMillis(use code: MachineCode) {
+    const infinite = (use code).newLabel();
+    const done = (use code).newLabel();
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.Equal, infinite);
+    load(use code, Gpr.R13, Gpr.Rdx, 0);
+    load(use code, Gpr.Rax, Gpr.Rdx, coreSlotBytes());
+    movImmediate(use code, Gpr.Rcx, millisecondsPerSecond());
+    multiply(use code, Gpr.R13, Gpr.Rcx);
+    movImmediate(use code, Gpr.Rcx, nanosecondsPerMillisecond());
+    divideUnsigned(use code, Gpr.Rcx);
+    aluRegister(use code, Alu.Add, Gpr.R13, Gpr.Rax);
+    jump(use code, done);
+    (use code).bind(infinite);
+    movImmediate(use code, Gpr.R13, -1);
+    (use code).bind(done);
+}
+
+function emitPeekPipe(use code: MachineCode, view api: WindowsApi) {
+    // RCX is the handle. Only query the number of immediately readable bytes.
+    movImmediate(use code, Gpr.Rdx, 0);
+    movImmediate(use code, Gpr.R8, 0);
+    movImmediate(use code, Gpr.R9, 0);
+    beginWinCall(use code);
+    address(use code, Gpr.Rax, Gpr.R15, commandPipeStatus());
+    winStackArgument(use code, 4, Gpr.Rax);
+    winStackImmediate(use code, 5, 0);
+    callPreparedWin(use code, api.slot(WinFunction.PeekPipe));
+    zeroExtendDword(use code, Gpr.Rax);
+}
+
+// RDI/RSI are a shared pollfd array and its count. RDX is a timespec or null.
+// Anonymous pipes support peeking, but do not expose a waitable data-ready event.
+export function emitWindowsCommandPoll(use code: MachineCode, view api: WindowsApi) {
+    const pause = (use code).newLabel();
+    const scan = (use code).newLabel();
+    const next = (use code).newLabel();
+    const ready = (use code).newLabel();
+    const advance = (use code).newLabel();
+    const scanned = (use code).newLabel();
+    const sleep = (use code).newLabel();
+    const result = (use code).newLabel();
+    pushRegister(use code, Gpr.Rbx);
+    pushRegister(use code, Gpr.R12);
+    pushRegister(use code, Gpr.R13);
+    pushRegister(use code, Gpr.R14);
+    emitWaitMillis(use code);
+    aluRegister(use code, Alu.Test, Gpr.Rsi, Gpr.Rsi);
+    branch(use code, Condition.Equal, pause);
+    callWin(use code, api.slot(WinFunction.TickCount));
+    movRegister(use code, Gpr.R12, Gpr.Rax);
+    (use code).bind(scan);
+    movImmediate(use code, Gpr.Rbx, 0);
+    movImmediate(use code, Gpr.R14, 0);
+    (use code).bind(next);
+    aluRegister(use code, Alu.Compare, Gpr.R14, Gpr.Rsi);
+    branch(use code, Condition.Equal, scanned);
+    loadWordIndexed(use code, Gpr.Rcx, Gpr.Rdi, Gpr.R14, 0);
+    zeroExtendDword(use code, Gpr.Rcx);
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, commandDescriptorLimit());
+    branch(use code, Condition.Above, advance); // negative pollfd is unused
+    emitPeekPipe(use code, view api);
+    branch(use code, Condition.Equal, ready); // EOF or error is observed by the reader
+    loadDword(use code, Gpr.Rax, Gpr.R15, commandPipeStatus());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, advance);
+    (use code).bind(ready);
+    aluImmediate(use code, Alu.Add, Gpr.Rbx, 1);
+    (use code).bind(advance);
+    aluImmediate(use code, Alu.Add, Gpr.R14, 1);
+    jump(use code, next);
+    (use code).bind(scanned);
+    aluRegister(use code, Alu.Test, Gpr.Rbx, Gpr.Rbx);
+    branch(use code, Condition.NotEqual, result);
+    aluImmediate(use code, Alu.Compare, Gpr.R13, -1);
+    branch(use code, Condition.Equal, sleep);
+    callWin(use code, api.slot(WinFunction.TickCount));
+    aluRegister(use code, Alu.Subtract, Gpr.Rax, Gpr.R12);
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.R13);
+    branch(use code, Condition.AboveOrEqual, result);
+    (use code).bind(sleep);
+    movImmediate(use code, Gpr.Rcx, 1);
+    callWin(use code, api.slot(WinFunction.Sleep));
+    jump(use code, scan);
+    (use code).bind(pause);
+    movRegister(use code, Gpr.Rcx, Gpr.R13);
+    callWin(use code, api.slot(WinFunction.Sleep));
+    movImmediate(use code, Gpr.Rbx, 0);
+    (use code).bind(result);
+    movRegister(use code, Gpr.Rax, Gpr.Rbx);
+    popRegister(use code, Gpr.R14);
+    popRegister(use code, Gpr.R13);
+    popRegister(use code, Gpr.R12);
+    popRegister(use code, Gpr.Rbx);
+}
