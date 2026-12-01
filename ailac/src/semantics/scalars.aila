@@ -1,4 +1,5 @@
 import { appendBytes, appendBytesRange, byteLength, freeze } from "std/bytes";
+import { bytesArgumentCount, bytesFromCellsOperation } from "../core/byte_operations.aila";
 import { decimalLiteralBits } from "std/float";
 import { String, decodeUtf8 } from "std/string";
 import { bufferAllocateOperation, bufferAppendBytesOperation, bufferAppendRangeOperation, bufferArgumentCount,
@@ -24,7 +25,7 @@ import { ClassCatalog } from "./classes.aila";
 import { EnumCatalog } from "./enums.aila";
 import { NameBindings } from "./names.aila";
 import { RecordCatalog } from "./records.aila";
-import { ObjectAccess, ScalarCall, ScalarFacts, nativeWindowCall } from "./scalar_facts.aila";
+import { ObjectAccess, ScalarCall, ScalarFacts, nativeWindowCall, rawMemoryCall } from "./scalar_facts.aila";
 import { UnitSymbols, nameBytes } from "./unit_symbols.aila";
 import { ScalarType, floatingType, integerWidth, nonScalarBuiltinAt, scalarTypeAt, scalarTypeName, signedMagnitude, unsignedType, wordCompatible } from "../types/scalars.aila";
 import { SequenceKind, sequenceType } from "../types/sequences.aila";
@@ -108,6 +109,7 @@ class ScalarAnalysis {
     currentConstructor: bool;
     resultType: ValueType;
     unitId: i64;
+    safeMode: bool;
     issue: SourceIssue;
     start: i64;
     end: i64;
@@ -135,6 +137,7 @@ class ScalarAnalysis {
         self.currentConstructor = false;
         self.resultType = primitiveType(ScalarType.I64);
         self.unitId = 0;
+        self.safeMode = false;
         self.issue = SourceIssue.None;
         self.start = 0;
         self.end = 0;
@@ -145,6 +148,8 @@ class ScalarAnalysis {
     }
 
     public method unit(view self) -> i64 { return self.unitId; }
+    public method usesSafeMode(view self) -> bool { return self.safeMode; }
+    public method setSafeMode(use self, active: bool) { self.safeMode = active; }
     public method enterUnit(use self, unit: i64) {
         self.unitId = unit;
         self.currentClass = -1;
@@ -650,6 +655,10 @@ function intrinsic(view file: SourceFile, view tree: SyntaxTree, name: i64) -> S
     if (file.matches(start, end, Bytes("write"))) { return ScalarCall.Write; }
     if (file.matches(start, end, Bytes("writeError"))) { return ScalarCall.WriteError; }
     if (file.matches(start, end, Bytes("fail"))) { return ScalarCall.Fail; }
+    if (file.matches(start, end, Bytes("atomicAdd"))) { return ScalarCall.AtomicAdd; }
+    if (file.matches(start, end, Bytes("atomicSwap"))) { return ScalarCall.AtomicSwap; }
+    if (file.matches(start, end, Bytes("argument"))) { return ScalarCall.Argument; }
+    if (file.matches(start, end, Bytes("copyBytes"))) { return ScalarCall.CopyBytes; }
     if (file.matches(start, end, Bytes("f32FromBits"))) { return ScalarCall.FromF32Bits; }
     if (file.matches(start, end, Bytes("f64FromBits"))) { return ScalarCall.FromF64Bits; }
     if (file.matches(start, end, Bytes("f32Bits"))) { return ScalarCall.ToF32Bits; }
@@ -714,6 +723,16 @@ function checkCall(view file: SourceFile, view units: SourceUnits, view tree: Sy
         }
         if (tree.kind(callee) !== SyntaxKind.Name) { rejectNode(use analysis, view tree, callee, SourceIssue.UnsupportedScalarSource); }
         let kind = intrinsic(view file, view tree, callee);
+        if (analysis.usesSafeMode() && rawMemoryCall(kind)) { rejectNode(use analysis, view tree, callee, SourceIssue.RawOperation); }
+        if (kind === ScalarCall.CopyBytes) {
+            const first = tree.second(node);
+            if (first < 0) { rejectNode(use analysis, view tree, callee, SourceIssue.WrongScalarArity); }
+            const literal = tree.next(first);
+            if (literal < 0 || tree.next(literal) >= 0) { rejectNode(use analysis, view tree, callee, SourceIssue.WrongScalarArity); }
+            if (tree.kind(ungroup(view tree, literal)) !== SyntaxKind.String) {
+                rejectNode(use analysis, view tree, literal, SourceIssue.CopyBytesLiteral);
+            }
+        }
         let declaration = -1;
         if (kind === ScalarCall.UserFunction) {
             declaration = analysis.findDefinition(view file, tree.start(callee), tree.end(callee));
@@ -738,11 +757,19 @@ function checkCall(view file: SourceFile, view units: SourceUnits, view tree: Sy
         let expected = 1;
         if (kind === ScalarCall.Read || kind === ScalarCall.Fail) { expected = 0; }
         else if (kind === ScalarCall.BitAnd || kind === ScalarCall.BitOr || kind === ScalarCall.BitXor ||
-            kind === ScalarCall.ShiftLeft || kind === ScalarCall.ShiftRight) { expected = 2; }
+            kind === ScalarCall.ShiftLeft || kind === ScalarCall.ShiftRight || rawMemoryCall(kind)) { expected = 2; }
         if (count !== expected) { rejectNode(use analysis, view tree, callee, SourceIssue.WrongScalarArity); }
         if (expected === 0) { return primitiveType(ScalarType.I64); }
         const first = tree.second(node);
         const actual = typeOf(view facts, first);
+        if (rawMemoryCall(kind)) {
+            requireType(view units, view tree, use analysis, view facts, first, primitiveType(ScalarType.I64), actual);
+            if (kind !== ScalarCall.CopyBytes) {
+                const second = tree.next(first);
+                requireType(view units, view tree, use analysis, view facts, second, primitiveType(ScalarType.I64), typeOf(view facts, second));
+            }
+            return primitiveType(ScalarType.I64);
+        }
         if (kind === ScalarCall.BytesLiteral) {
             const literal = ungroup(view tree, first);
             if (tree.kind(literal) !== SyntaxKind.String) { rejectNode(use analysis, view tree, first, SourceIssue.BytesConstructorLiteral); }
@@ -1800,17 +1827,25 @@ function checkNativeSignature(view tree: SyntaxTree, view facts: ScalarFacts, us
     if (operation === ScalarCall.FileCall) { checkFileSignature(view tree, view facts, use analysis, declaration); return; }
     if (operation === ScalarCall.SocketCall) { checkSocketSignature(view tree, view facts, use analysis, declaration); return; }
     let expected = 1;
+    let resultType = ScalarType.I64;
+    let firstType = ScalarType.ByteString;
     if (operation === ScalarCall.BytesAt) { expected = 2; }
+    if (operation === ScalarCall.BytesCall) {
+        const selector = facts.operationSelector(declaration);
+        expected = bytesArgumentCount(selector);
+        if (selector === bytesFromCellsOperation()) { resultType = ScalarType.ByteString; firstType = ScalarType.I64; }
+    }
     const first = tree.first(tree.second(declaration));
-    if (facts.parameterCount(declaration) !== expected || !isPrimitive(typeOf(view facts, declaration), ScalarType.I64) ||
-        !isPrimitive(typeOf(view facts, first), ScalarType.ByteString) || facts.access(first) !== ObjectAccess.Value) {
+    if (facts.parameterCount(declaration) !== expected || !isPrimitive(typeOf(view facts, declaration), resultType) ||
+        !isPrimitive(typeOf(view facts, first), firstType) || facts.access(first) !== ObjectAccess.Value) {
             rejectNode(use analysis, view tree, declaration, SourceIssue.UnsupportedScalarSource);
         }
-    if (expected === 2) {
-        const index = tree.next(first);
-        if (!isPrimitive(typeOf(view facts, index), ScalarType.I64) || facts.access(index) !== ObjectAccess.Value) {
+    let parameter = tree.next(first);
+    while (parameter >= 0) {
+        if (!isPrimitive(typeOf(view facts, parameter), ScalarType.I64) || facts.access(parameter) !== ObjectAccess.Value) {
             rejectNode(use analysis, view tree, declaration, SourceIssue.UnsupportedScalarSource);
         }
+        parameter = tree.next(parameter);
     }
 }
 
@@ -2088,8 +2123,9 @@ function checkClassBodies(view file: SourceFile, view units: SourceUnits, view t
         (use analysis).setClassContext(-1, false);
     }
 
-function loadUnitScope(view units: SourceUnits, view symbols: UnitSymbols, use analysis: ScalarAnalysis, unit: i64) {
+function loadUnitScope(view graph: DependencyGraph, view units: SourceUnits, view symbols: UnitSymbols, use analysis: ScalarAnalysis, unit: i64) {
     (use analysis).enterUnit(unit);
+    (use analysis).setSafeMode(graph.usesSafeMode() && graph.owner(unit) !== sdkOwner());
     let at = symbols.start(unit);
     while (at < symbols.end(unit)) {
         const name = symbols.localNameToken(at);
@@ -2123,7 +2159,7 @@ export function checkScalarProgram(view graph: DependencyGraph, view units: Sour
             }
             unit = 0;
             while (unit < units.count()) {
-                loadUnitScope(view units, view symbols, use analysis, unit);
+                loadUnitScope(view graph, view units, view symbols, use analysis, unit);
                 const source: SourceFile = units.source(unit);
                 let child = tree.first(units.root(unit));
                 while (child >= 0) {
@@ -2148,7 +2184,7 @@ export function checkScalarProgram(view graph: DependencyGraph, view units: Sour
             unit = 0;
             while (unit < units.count()) {
                 if (!facts.usesNativeUnit(unit)) { unit = unit + 1; continue; }
-                loadUnitScope(view units, view symbols, use analysis, unit);
+                loadUnitScope(view graph, view units, view symbols, use analysis, unit);
                 const source: SourceFile = units.source(unit);
                 let child = tree.first(units.root(unit));
                 while (child >= 0) {
@@ -2162,7 +2198,7 @@ export function checkScalarProgram(view graph: DependencyGraph, view units: Sour
             unit = 0;
             while (unit < units.count()) {
                 if (!facts.usesNativeUnit(unit)) { unit = unit + 1; continue; }
-                loadUnitScope(view units, view symbols, use analysis, unit);
+                loadUnitScope(view graph, view units, view symbols, use analysis, unit);
                 const source: SourceFile = units.source(unit);
                 const root = units.root(unit);
                 let child = tree.first(root);

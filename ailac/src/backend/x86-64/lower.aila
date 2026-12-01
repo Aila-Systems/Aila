@@ -1,19 +1,20 @@
 import { u64FromWords } from "std/u64";
 import { bufferArgumentCount } from "../../core/buffer_operations.aila";
+import { bytesArgumentCount } from "../../core/byte_operations.aila";
 import { fileArgumentCount } from "../../core/file_operations.aila";
 import { CoreOperation, instructionOperation } from "../../core/instructions.aila";
 import { CoreOperandField, CoreProgram } from "../../core/program.aila";
 import { CoreResourceHooks } from "../../core/resources.aila";
 import { sequenceArgumentCount } from "../../core/sequence_operations.aila";
-import { coreMemoryCells } from "../../core/slots.aila";
 import { socketArgumentCount } from "../../core/socket_operations.aila";
 import { tableArgumentCount } from "../../core/table_operations.aila";
 import { MachineCode } from "../../machine/code.aila";
-import { RuntimeEntry, bufferRuntimeEntry, emitCoreRuntime, emitRuntimePrologue, fileRuntimeEntry,
+import { guardCellIndex } from "../../runtime/linux/cells.aila";
+import { RuntimeEntry, bufferRuntimeEntry, byteRuntimeEntry, emitCoreRuntime, emitRuntimePrologue, fileRuntimeEntry,
     runtimeEntry, runtimeRequirements, sequenceRuntimeEntry, socketRuntimeEntry, tableRuntimeEntry } from "../../runtime/linux/core.aila";
 import { coreMemoryOffset, stackBoundary } from "../../runtime/linux/layout.aila";
 import { guardResourceStack } from "../../runtime/linux/resources.aila";
-import { Alu, Condition, Gpr, aluImmediate, aluRegister, branch, call, jump,
+import { Alu, Condition, Gpr, aluImmediate, aluRegister, branch, call, exchangeWordIndexed, fetchAddWordIndexed, jump,
     loadWordIndexed, movImmediate, movRegister, multiply, ripAddress, setAccumulatorByte, storeWordIndexed } from "./encode.aila";
 import { emitFloat } from "./floats.aila";
 import { emitCoreCall, emitCoreReturn, emitEnterHandler, emitLeaveHandler } from "./frames.aila";
@@ -50,12 +51,15 @@ function emitBinary(use code: MachineCode, operation: CoreOperation, destination
     return true;
 }
 
+function emitCheckedCell(use code: MachineCode, indexSlot: i64, entries: i64) {
+    readSlot(use code, Gpr.Rcx, indexSlot);
+    guardCellIndex(use code, Gpr.Rcx, runtimeEntry(entries, RuntimeEntry.BadAddress));
+}
+
 function emitMemory(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, entries: i64) {
     let indexSlot = first;
     if (operation === CoreOperation.Load) { indexSlot = second; }
-    readSlot(use code, Gpr.Rcx, indexSlot);
-    aluImmediate(use code, Alu.Compare, Gpr.Rcx, coreMemoryCells());
-    branch(use code, Condition.AboveOrEqual, runtimeEntry(entries, RuntimeEntry.BadAddress));
+    emitCheckedCell(use code, indexSlot, entries);
     if (operation === CoreOperation.Load) {
         loadWordIndexed(use code, Gpr.Rax, Gpr.R15, Gpr.Rcx, coreMemoryOffset());
         writeSlot(use code, Gpr.Rax, first);
@@ -63,6 +67,17 @@ function emitMemory(use code: MachineCode, operation: CoreOperation, first: i64,
         readSlot(use code, Gpr.Rax, second);
         storeWordIndexed(use code, Gpr.Rax, Gpr.R15, Gpr.Rcx, coreMemoryOffset());
     }
+}
+
+function emitAtomic(use code: MachineCode, operation: CoreOperation, result: i64, index: i64, value: i64, entries: i64) {
+    emitCheckedCell(use code, index, entries);
+    readSlot(use code, Gpr.Rax, value);
+    if (operation === CoreOperation.Atomadd) {
+        fetchAddWordIndexed(use code, Gpr.Rax, Gpr.R15, Gpr.Rcx, coreMemoryOffset());
+    } else {
+        exchangeWordIndexed(use code, Gpr.Rax, Gpr.R15, Gpr.Rcx, coreMemoryOffset());
+    }
+    writeSlot(use code, Gpr.Rax, result);
 }
 
 function emitResourceInstruction(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, third: i64, entries: i64) -> bool {
@@ -164,6 +179,13 @@ function emitInstruction(use code: MachineCode, view program: CoreProgram, instr
         jump(use code, runtimeEntry(entries, RuntimeEntry.Throw));
     } else if (operation === CoreOperation.Load || operation === CoreOperation.Store) {
         emitMemory(use code, operation, first, second, entries);
+    } else if (operation === CoreOperation.Atomadd || operation === CoreOperation.Atomswap) {
+        emitAtomic(use code, operation, first, second, third, entries);
+    } else if (operation === CoreOperation.Argv) {
+        readSlot(use code, Gpr.Rax, second);
+        readSlot(use code, Gpr.Rdx, third);
+        call(use code, runtimeEntry(entries, RuntimeEntry.Argument));
+        writeSlot(use code, Gpr.Rax, first);
     } else if (operation === CoreOperation.RecordAllocate) {
         movImmediate(use code, Gpr.Rax, second);
         call(use code, runtimeEntry(entries, RuntimeEntry.RecordAllocate));
@@ -190,6 +212,8 @@ function emitInstruction(use code: MachineCode, view program: CoreProgram, instr
         emitNativeWindow(use code, first, second, sequenceArgumentCount(third), sequenceRuntimeEntry(entries, third));
     } else if (operation === CoreOperation.TableCall) {
         emitNativeWindow(use code, first, second, tableArgumentCount(third), tableRuntimeEntry(entries, third));
+    } else if (operation === CoreOperation.BytesCall) {
+        emitNativeWindow(use code, first, second, bytesArgumentCount(third), byteRuntimeEntry(entries, third));
     } else if (operation === CoreOperation.AdoptResource && descriptors) {
         readSlot(use code, Gpr.Rax, first);
         readSlot(use code, Gpr.Rdx, second);
@@ -219,6 +243,7 @@ export function lowerCoreLinuxX86(use code: MachineCode, view program: CoreProgr
     let sockets: bool = false;
     let sequences: bool = false;
     let tables: bool = false;
+    let byteSpans: bool = false;
     while (instruction < program.instructionCount() && !(files && sockets)) {
         const operation = instructionOperation(program.opcode(instruction));
         if (operation === CoreOperation.FileCall) { files = true; }
@@ -236,11 +261,12 @@ export function lowerCoreLinuxX86(use code: MachineCode, view program: CoreProgr
         if (operation === CoreOperation.BufferCall) { buffers = true; }
         if (operation === CoreOperation.SequenceCall) { sequences = true; }
         if (operation === CoreOperation.TableCall) { tables = true; }
+        if (operation === CoreOperation.BytesCall) { byteSpans = true; }
         if (!emitInstruction(use code, view program, instruction, entries, hooks.enabled(), files || sockets, operation)) { return instruction; }
         instruction = instruction + 1;
     }
     jump(use code, runtimeEntry(entries, RuntimeEntry.Fallthrough));
-    const required = runtimeRequirements(records, bytes, buffers, files, sockets, sequences, tables);
+    const required = runtimeRequirements(records, bytes, buffers, files, sockets, sequences, tables, byteSpans);
     emitCoreRuntime(use code, entries, view hooks, required);
     return -1;
 }

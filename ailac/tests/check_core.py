@@ -35,6 +35,7 @@ LOWERED_VALUES = {
     "socket-operation": 0,
     "sequence-operation": 0,
     "table-operation": 0,
+    "bytes-operation": 0,
 }
 
 
@@ -279,6 +280,7 @@ def check_lowered(profile, work, catalog):
 
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     rows = [(row["name"], *[LOWERED_VALUES[row[f"lowered-{field}"]] for field in FIELDS]) for row in catalog]
+    rows = [(name, first, 61 if name == "bytes_call" else second, third) for name, first, second, third in rows]
     expect(run(verifier, *lower_arguments(opcodes, "halt", *rows)), 0, stdout=b"attach\ncleanup\ndetach\n")
     signed_operand = ("add_immediate", 0, 1, -(2**31))
     expect(run(verifier, *lower_arguments(opcodes, "halt", signed_operand, *(["halt"] * 2048))), 0)
@@ -316,6 +318,9 @@ def check_lowered(profile, work, catalog):
         (("table_call", 0, 1, -1), b"invalid operands"),
         (("table_call", 0, 1, 12), b"invalid operands"),
         (("table_call", 0, 62, 5), b"invalid operands"),
+        (("bytes_call", 0, 1, -1), b"invalid operands"),
+        (("bytes_call", 0, 1, 2), b"invalid operands"),
+        (("bytes_call", 0, 62, 0), b"invalid operands"),
         (("resource_call", 2), b"target outside the instruction stream"),
         (("invoke", 0, 0, 0), b"invalid operands"),
         (("invoke", 0, 1, -1), b"invalid operands"),
@@ -526,6 +531,7 @@ def check_source(profile, work, compiler):
     check_protocol_sources(profile, work, compiler, flags)
     check_object_ownership(profile, work, compiler, flags)
     check_byte_sources(profile, work, compiler, flags)
+    check_argument_sources(profile, work, compiler, flags)
     check_buffer_sources(profile, work, compiler, flags)
     check_file_sources(profile, work, compiler, flags)
     check_socket_sources(profile, work, compiler, flags)
@@ -2018,6 +2024,110 @@ write(byteAt(65));
         expect(run(compiler, "source", "compile", source, binary), 2, prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential byte value programs and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_argument_sources(profile, work, compiler, flags):
+    source = work / "arguments.aila"
+    binary = work / "arguments"
+    reference = work / "reference-arguments"
+    seed = work / "seed"
+    source.write_text(r'''
+import { bytesFromCells as snapshot, findByte } from "std/bytes";
+
+function first() -> i64 { write(65); return 12; }
+function second() -> i64 { write(66); return 1; }
+memory[12] = 9223372036854775807i64;
+if (atomicAdd(first(), second()) !== 9223372036854775807i64) { fail(); }
+if (atomicSwap(12, 73) !== -9223372036854775808i64 || memory[12] !== 73) { fail(); }
+try { atomicAdd(-1, 1); fail(); } catch (reason) { if (reason !== -1004) { fail(); } }
+try { atomicSwap(1048576, 1); fail(); } catch (reason) { if (reason !== -1004) { fail(); } }
+
+if (argument(0, 500) <= 0 || argument(-1, 1048576) !== -1 || argument(99, -1) !== -1) { fail(); }
+try { argument(1, -1); fail(); } catch (reason) { if (reason !== -1004) { fail(); } }
+const count = argument(1, 100);
+if (count !== 3 || snapshot(100, count) !== Bytes("Bé") || memory[103] !== 0) { fail(); }
+try { argument(1, 1048575); fail(); } catch (reason) { if (reason !== -1004) { fail(); } }
+if (memory[1048575] !== 66 || argument(2, 1048575) !== 0 || memory[1048575] !== 0) { fail(); }
+
+if (copyBytes(-1, "") !== 0 || copyBytes(20, ("\0é")) !== 3) { fail(); }
+if (snapshot(20, 3) !== Bytes("\0é") || snapshot(1048576, 0) !== Bytes("")) { fail(); }
+try { copyBytes(1048575, "BC"); fail(); } catch (reason) { if (reason !== -1004) { fail(); } }
+if (memory[1048575] !== 66) { fail(); }
+memory[23] = 256;
+try { snapshot(20, 4); fail(); } catch (reason) { if (reason !== -22) { fail(); } }
+try { snapshot(1048575, 2); fail(); } catch (reason) { if (reason !== -2101) { fail(); } }
+try { snapshot(-1, 0); fail(); } catch (reason) { if (reason !== -2101) { fail(); } }
+try { snapshot(20, -1); fail(); } catch (reason) { if (reason !== -2101) { fail(); } }
+
+const bytes = snapshot(20, 3);
+if (findByte(bytes, 195, 1) !== 1 || findByte(bytes, 0, 1) !== -1 || findByte(bytes, 169, 3) !== -1) { fail(); }
+try { findByte(bytes, 256, -1); fail(); } catch (reason) { if (reason !== -22) { fail(); } }
+try { findByte(bytes, 169, -1); fail(); } catch (reason) { if (reason !== -2101) { fail(); } }
+try { findByte(bytes, 169, 4); fail(); } catch (reason) { if (reason !== -2101) { fail(); } }
+write(67);
+''')
+    expect(run(seed, *flags, source, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", source, binary), 0)
+    for image in (reference, binary):
+        expect(run(image, "Bé", ""), 0, stdout=b"ABC")
+
+    source.write_text("copyBytes(0, missing);\n")
+    diagnostic = b"1:14: copyBytes expects a string literal"
+    seed_result = run(seed, *flags, "--check", source)
+    assert seed_result.returncode == 2 and seed_result.stderr.splitlines()[0].endswith(diagnostic), seed_result
+    expect(run(compiler, "source", "compile", source, binary), 2, os.fsencode(source) + b":" + diagnostic)
+
+    spans = ROOT.parent / "stdlib/tests/byte-spans.aila"
+    expect(run(seed, *flags, spans, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", spans, binary), 0)
+    for image in (reference, binary):
+        expect(run(image), 0)
+
+    package = work / "safe-cli"
+    (package / "src").mkdir(parents=True)
+    manifest = package / "aila.toml"
+    manifest.write_text('[package]\nname = "safe-cli"\nversion = "1.0.0"\nmode = "safe"\n')
+    source = package / "src/main.aila"
+    source.write_text('''
+import { Arguments, ArgumentCursor, ArgumentSource } from "std/cli";
+
+const source: ArgumentSource = new Arguments();
+const cursor = new ArgumentCursor(give source, 1);
+const option = (use cursor).next();
+if (!option.isOption() || option.name() !== Bytes("--path") || option.index() !== 1) { fail(); }
+if ((use cursor).requiredValue(view option) !== Bytes("two words")) { fail(); }
+const empty = (use cursor).next();
+if (!empty.present() || empty.isOption() || empty.name() !== Bytes("")) { fail(); }
+const positional = (use cursor).next();
+if (positional.isOption() || positional.name() !== Bytes("-h") || positional.index() !== 4) { fail(); }
+const utf8 = (use cursor).next();
+const end = (use cursor).next();
+if (utf8.name() !== Bytes("é") || end.present()) { fail(); }
+write(65);
+''')
+    expect(run(seed, *flags, "--package", "--manifest-path", manifest, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", source, binary, "--manifest-path", manifest), 0)
+    for image in (reference, binary):
+        expect(run(image, "--path=two words", "", "--", "-h", "é"), 0, stdout=b"A")
+
+    previous = binary.read_bytes()
+    errors = (
+        ("^atomicAdd(0, 1);", "SAFE001 raw operation is unavailable in safe mode 'atomicAdd'"),
+        ("^atomicSwap(0, 1);", "SAFE001 raw operation is unavailable in safe mode 'atomicSwap'"),
+        ("^argument(0, 0);", "SAFE001 raw operation is unavailable in safe mode 'argument'"),
+        ('^copyBytes(0, "A");', "SAFE001 raw operation is unavailable in safe mode 'copyBytes'"),
+        ('import { ^bytesFromCells as snapshot } from "std/bytes";',
+         "SAFE002 standard library export has no safe interface 'bytesFromCells'"),
+    )
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        diagnostic = os.fsencode(source) + f":1:{len(before) + 1}: {message}".encode()
+        expect(run(seed, *flags, "--package", "--manifest-path", manifest, "--check"), 2, diagnostic)
+        expect(run(compiler, "source", "compile", source, binary, "--manifest-path", manifest), 2, diagnostic)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: atomic cells, argument boundaries, SDK byte spans, safe std/cli and {len(errors)} safe diagnostics PASS",
+          flush=True)
 
 
 def check_buffer_sources(profile, work, compiler, flags):
@@ -3727,6 +3837,11 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     cases = (
         ("echo and output growth", assembled_echo.stdout, echo_data, (0, echo_data, b"")),
         ("historical calls", recorded_calls, b"", (0, b"BBC", b"")),
+        ("historical atomic cells and argc boundary",
+         core(("lit", 1, 12), ("lit", 2, 65), ("store", 1, 2), ("lit", 3, 1),
+              ("atomadd", 0, 1, 3), ("write", 0), ("atomswap", 0, 1, 2), ("write", 0),
+              ("lit", 1, 99), ("argv", 0, 1, 2), ("lit", 1, 68), ("add", 0, 0, 1), ("write", 0), "halt"),
+         b"", (0, b"ABC", b"")),
         ("nested calls", core(("lit", 63, 65), ("lit", 1, 66), ("apply", 6), ("write", 63), ("write", 0), "halt",
                              ("lit", 63, 67), ("call", 9), "ret", ("mov", 0, 63), "ret"), b"", (0, b"AC", b"")),
         ("signed arithmetic", core(("lit64", 1, 2**32 - 7, 2**32 - 1), ("lit", 2, 3), ("lit", 5, 48),
