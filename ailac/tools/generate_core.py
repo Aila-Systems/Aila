@@ -33,6 +33,7 @@ OPERANDS = {
     "division-shift": "DivisionShift",
     "argument-count": "ArgumentCount",
     "result-tag": "ResultTag",
+    "record-layout": "RecordLayout",
 }
 TRANSFERS = {
     "next": "Next",

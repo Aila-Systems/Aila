@@ -29,6 +29,7 @@ LOWERED_VALUES = {
     "division-shift": 62,
     "argument-count": 1,
     "result-tag": 1,
+    "record-layout": 1,
 }
 
 
@@ -226,6 +227,44 @@ def check_lowered_native(profile, work, verifier, opcodes):
     print(f"{profile}: {len(cases)} native lowered resource scenarios and rejected helper entry PASS", flush=True)
 
 
+def check_native_records(profile, work, verifier, opcodes):
+    import resource
+
+    image = work / "lowered-records"
+    reads = (
+        ("main", ("record_allocate", 1, 1), ("lit", 2, 65), ("record_put", 1, 2, 0),
+         ("record_allocate", 3, 1100), ("record_get", 2, 1, 0), ("write", 2), "halt"),
+    )
+    _, arguments = lower_sections(opcodes, *reads)
+    expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(image), 0, stdout=b"A")
+
+    cases = (
+        ("unallocated", ("record_get", 3, 2, 0), -22),
+        ("misaligned", ("record_get", 3, 2, 0), -22),
+        ("wrong record width", ("record_put", 1, 2, 1), -22),
+        ("allocation failure", ("record_allocate", 4, 2**31 - 1), -12),
+    )
+    for name, failing, status in cases:
+        setup = [("record_allocate", 1, 1), ("lit", 3, 65), ("record_put", 1, 3, 0)]
+        if name == "misaligned":
+            setup.extend((("lit", 2, 1), ("add", 2, 1, 2)))
+        # A second live record keeps the first record's invalid field within the
+        # mapping, so the test specifically checks the per-record width.
+        if name == "wrong record width":
+            setup.append(("record_allocate", 4, 1))
+        sections = (
+            ("main", *setup, ("try", "catch", 0), failing, "endtry", "fail"),
+            ("catch", ("lit", 2, 66 - status), ("add", 0, 0, 2), ("write", 0),
+             ("record_get", 3, 1, 0), ("write", 3), "halt"),
+        )
+        _, arguments = lower_sections(opcodes, *sections)
+        expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+        limit = 128 * 1024 * 1024
+        expect(run(image, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"BA")
+    print(f"{profile}: native record growth and {len(cases)} checked failure paths PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     verifier = work / "verify-lowered"
     flags = ("--release",) if profile == "release" else ()
@@ -266,6 +305,9 @@ def check_lowered(profile, work, catalog):
         (("invoke", 0, 1, 9), b"invalid operands"),
         (("invoke", 0, 63, 2), b"invalid operands"),
         (("invoke", 2, 1, 1), b"target outside the instruction stream"),
+        (("record_allocate", 0, -1), b"invalid operands"),
+        (("record_get", 0, 1, 2**31), b"invalid operands"),
+        (("record_put", 0, 64, 0), b"invalid operands"),
     )
     for instruction, issue in failures:
         expect(run(verifier, *lower_arguments(opcodes, "halt", instruction)), 2, b"lowered Core instruction 1: " + issue)
@@ -273,6 +315,7 @@ def check_lowered(profile, work, catalog):
     print(f"{profile}: {len(catalog)} lowered opcodes and {len(failures) + 1} lowered rejections PASS", flush=True)
     check_lowered_native(profile, work, verifier, opcodes)
     check_native_invocation(profile, work, verifier, opcodes)
+    check_native_records(profile, work, verifier, opcodes)
 
 
 def check_native_invocation(profile, work, verifier, opcodes):
@@ -390,6 +433,7 @@ def check_source(profile, work, compiler):
     check_distinct_sources(profile, work, compiler, flags)
     check_enum_sources(profile, work, compiler, flags)
     check_truth_sources(profile, work, compiler, flags)
+    check_record_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -568,7 +612,7 @@ write(byte);
         expect(run(work / "seed", *flags, "--check", fixture), 2, location)
         assert image.read_bytes() == previous
 
-    fixture.write_text("record Unsupported { field: i64; }")
+    fixture.write_text("class Unsupported { field: i64; }")
     expect(run(compiler, "source", "compile", fixture, image), 2,
            f"{fixture}:1:1: construct is not supported by source compilation yet".encode())
     fixture.write_text("write(65);")
@@ -1097,6 +1141,123 @@ match not (Truth3.No and Truth3.Maybe or Truth3.No) {
         expect(run(compiler, "source", "compile", source, binary), 2, os.fsencode(source) + b":" + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: all {len(checks)} Truth3 cases, short circuits and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_record_sources(profile, work, compiler, flags):
+    seed = work / "seed"
+    source = work / "records.aila"
+    binary = work / "records"
+    reference = work / "reference-records"
+    (work / "record-library.aila").write_text("""
+record Point { x: i64 }
+record Position { point: Point }
+export function position(x) -> Position { return Position { point: Point { x: x } }; }
+""")
+    (work / "record-other.aila").write_text("""
+record Point { x: i64 }
+record Position { point: Point }
+export function other(x) -> Position { return Position { point: Point { x: x } }; }
+""")
+    cases = (
+        ("""id Instant;
+enum Flag { Active, Stale }
+record Point { x: i64, y: i64 }
+record Position schema "transport.position" version 1 {
+    time @3: Instant
+    point @1: Point
+    flag @4: Flag
+}
+function make(time, x, flag: Flag) -> Position {
+    return Position { flag: flag, point: Point { y: x + 1, x: x }, time: Instant(time) };
+}
+let current = make(1, 65, Flag.Active);
+const original = current;
+current = make(2, 66, Flag.Stale);
+if (original !== make(1, 65, Flag.Active) || current === original || current === make(2, 66, Flag.Active)) {
+    fail();
+}
+if ((current.time as i64) !== 2 || original.point.y !== 66 || current.point.y !== 67) { fail(); }
+match current.flag { Flag.Stale { write(original.point.x); } Flag.Active { fail(); } }
+write(current.point.x);
+""", b"AB"),
+        ("""import { position } from "./record-library.aila";
+const first = position(65);
+if (position(65) !== first || position(66) === first) { fail(); }
+write(first.point.x);
+""", b"A"),
+        ("""record Pair { first: i64, second: i64 }
+function observed(value) -> i64 { write(value); return value; }
+function rejectField() -> i64 { throw 75; }
+let pair = Pair { second: observed(65), first: observed(66) };
+const snapshot = pair;
+try {
+    pair = Pair { first: observed(67), second: rejectField() };
+    fail();
+} catch (reason) { if (reason !== 75) { fail(); } }
+if (pair !== snapshot) { fail(); }
+write(pair.second + 3);
+""", b"ABCD"),
+        ("""record Empty {}
+record FloatFields { first: f32, second: f64 }
+const a = FloatFields { first: 1.0f32, second: 0.0 };
+const b = FloatFields { first: 1.0f32, second: -0.0 };
+if (a === b || a !== FloatFields { first: 1.0f32, second: 0.0 }) { fail(); }
+if (0.0 !== -0.0) { fail(); }
+if (Empty {} !== Empty {}) { fail(); }
+write(65);
+""", b"A"),
+        ("""record Node { value: i64 }
+record Pair { left: Node, right: Node }
+const first = Pair { left: Node { value: 65 }, right: Node { value: 66 } };
+let entry = first;
+let index = 0;
+while (index < 3000) {
+    entry = Pair { left: Node { value: index }, right: Node { value: index + 1 } };
+    index = index + 1;
+}
+if (entry.left.value !== 2999 || entry.right.value !== 3000) { fail(); }
+write(first.left.value);
+write(first.right.value);
+""", b"AB"),
+    )
+    for program, stdout in cases:
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(reference), 0, stdout=stdout)
+        expect(run(binary), 0, stdout=stdout)
+
+    previous = binary.read_bytes()
+    errors = (
+        ("record A { n:i64, ^n:i64 }", "TYPE006 duplicate record field or field number 'n'"),
+        ('record A schema "a" version 1 { n @1:i64, ^m @0x1:i64 }', "TYPE006 duplicate record field or field number 'm'"),
+        ('record A schema "a" version 1 { n @1:i64 } record ^B schema "a" version 0x1 { n @2:i64 }',
+         "TYPE008 duplicate schema version 'a'"),
+        ("record A { n:^A }", "unknown value type 'A'"),
+        ("const value = ^A { n: 1 }; record A { n:i64 }", "TYPE004 expected a record with named fields 'A'"),
+        ("record A { n:i64 } const value = A { ^wrong: 2 };", "TYPE005 unknown record field 'wrong'"),
+        ("record A { n:i64 } const value = A { n: 2, ^n: 3 };", "TYPE006 duplicate record field or field number 'n'"),
+        ("record A { n:i64 } const value = ^A {};", "TYPE007 missing record field 'n'"),
+        ("record A { n:i64 } const value = A { n: ^2u64 };", "TYPE001 expected 'i64', found 'u64'"),
+        ("record A { n:i64 } const value = (A { n: 2 })^.other;", "TYPE005 unknown record field 'other'"),
+        ("record A { n:i64 } let value = A { n: 2 }; value^.n = 3;", "expected a variable or memory cell on the left of '='"),
+        ("record A { n:i64 } const value = ^A(2);", "TYPE004 expected a record with named fields 'A'"),
+        ("record A { n:i64 } const value = A { n: 2 } ^as i64;", "TYPE002 cannot expose 'i64' from 'A'"),
+        ("record A { n:i64 } const value = ^A { n: 2 } < A { n: 3 };", "TYPE010 ordering requires numeric values 'A'"),
+        ('import { position } from "./record-library.aila"; import { other } from "./record-other.aila"; const bad = position(1) === ^other(1);',
+         "TYPE001 expected 'Position', found 'Position'"),
+    )
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        diagnostic = f"1:{len(before) + 1}: {message}".encode()
+        path_prefix = os.fsencode(source) + b":"
+        result = run(seed, *flags, "--check", source)
+        assert result.returncode == 2 and result.stdout == b"", result
+        assert result.stderr.splitlines()[0].removeprefix(path_prefix) == diagnostic, (marked, result.stderr)
+        expect(run(compiler, "source", "compile", source, binary), 2, path_prefix + diagnostic)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential record programs and {len(errors)} diagnostics PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):
