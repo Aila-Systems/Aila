@@ -386,6 +386,7 @@ def check_source(profile, work, compiler):
     check_compiled_units(profile, work, compiler, flags)
     check_source_handlers(profile, work, compiler, flags)
     check_integer_sources(profile, work, compiler, flags)
+    check_float_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -698,6 +699,87 @@ try { const bad = u64ShiftLeft(1u64, -1); fail(); } catch (code) { write(code + 
         expect(run(seed, *flags, "--check", source), 2, location)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential integer source programs and {len(errors)} diagnostic locations PASS", flush=True)
+
+
+
+def check_float_sources(profile, work, compiler, flags):
+    import ctypes
+    from decimal import Decimal, localcontext
+    from random import Random
+
+    seed = work / "seed"
+    source = work / "floating.aila"
+    binary = work / "floating"
+    reference = work / "reference-floating"
+
+    def compile_and_run(path, stdout):
+        expect(run(compiler, "source", "compile", path, binary), 0)
+        expect(run(seed, *flags, path, "-o", reference), 0)
+        for artifact in (binary, reference):
+            expect(run(artifact), 0, stdout=stdout)
+
+    compile_and_run(REFERENCE / "tests/native/floats.aila", b"float ok\n")
+    library = work / "float-library.aila"
+    library.write_text("export function scaled(value: f32) -> f64 { return f64(value) * 2.0; }\n")
+    source.write_text('import { scaled } from "./float-library.aila";\n'
+                      'let value = 0001.50f32; value = value + f32(1u8);\n'
+                      'if (scaled(value) !== 5.0 || f64(-20i16) !== -20.0) { fail(); }\n'
+                      'if (f32Bits(f32FromBits(true)) !== 1) { fail(); }\n'
+                      'if (f64Bits(-0.0) !== -9223372036854775808i64) { fail(); }\n')
+    compile_and_run(source, b"")
+
+    c = ctypes.CDLL(None)
+    c.strtof.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+    c.strtof.restype = ctypes.c_float
+    rng = Random(745)
+    decimals = ["0e1000000000000", "1e1000000000000", "-1e-1000000000000",
+                "1.000000059604644775390625", "1.000000059604644775390626"]
+    with localcontext() as context:
+        context.prec = 1300
+        for exponent in (150, 1075):
+            midpoint = format(Decimal(2) ** -exponent, "f")
+            decimals.extend((midpoint, midpoint + "0" * 800 + "1"))
+    for _ in range(96):
+        length = rng.randint(1, 100)
+        digits = str(rng.randrange(1, 10)) + "".join(str(rng.randrange(10)) for _ in range(length - 1))
+        decimals.append(f"{digits}e{rng.randint(-360, 330) - length}")
+
+    checks = []
+    for token in decimals:
+        encoded = token.encode("ascii")
+        single, = struct.unpack("<I", struct.pack("<f", c.strtof(encoded, None)))
+        double, = struct.unpack("<q", struct.pack("<d", float(token)))
+        checks.append(f"if (f32Bits({token}f32) !== {single}) {{ fail(); }}")
+        checks.append(f"if (f64Bits({token}f64) !== {double}i64) {{ fail(); }}")
+    source.write_text("\n".join(checks) + "\n")
+    compile_and_run(source, b"")
+
+    previous = binary.read_bytes()
+    errors = (
+        ("const value = 1.0f32 + ^1.0;", "TYPE001 expected 'f32', found 'f64'"),
+        ("const value = ^1u8 + 1f32;", "TYPE001 expected 'f32', found 'u8'"),
+        ("const value = 1.0 + ^1;", "TYPE001 expected 'f64', found 'i64'"),
+        ("if (^1.0f32) { fail(); }", "TYPE001 expected 'i64', found 'f32'"),
+        ("const value = 1.0 ^as i64;", "TYPE002 cannot expose 'i64' from 'f64'"),
+        ("const value = 1.0 ^% 1.0;", "FLOAT001 remainder is unavailable for floating-point values"),
+        ("const value = later() ^% later(); function later() -> f64 { return 1.0; }",
+         "FLOAT001 remainder is unavailable for floating-point values"),
+        ("const value = f32(^1u64);", "FLOAT002 expected i64, f32 or f64 for numeric conversion"),
+        ("const value = f64(^true);", "FLOAT002 expected i64, f32 or f64 for numeric conversion"),
+        ("const value = i64(^1.0);", "UINT001 expected a signed or unsigned integer, found 'f64'"),
+        ("const value = f32Bits(^1.0);", "TYPE001 expected 'f32', found 'f64'"),
+        ("const value = f32FromBits(^1u8);", "TYPE001 expected 'i64', found 'u8'"),
+        ("const value = ^1.0e+;", "invalid token"),
+        ("function f(value:f32) {} f(^1f64);", "TYPE001 expected 'f32', found 'f64'"),
+    )
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        location = f"1:{len(before) + 1}: {message}".encode()
+        expect(run(compiler, "source", "compile", source, binary), 2, os.fsencode(source) + b":" + location)
+        expect(run(seed, *flags, "--check", source), 2, location)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: float programs, {len(checks)} independently rounded literals and {len(errors)} diagnostics PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):
@@ -1817,6 +1899,21 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
                                     ("add", 9, 9, 5), ("add", 10, 10, 5),
                                     ("write", 3), ("write", 4), ("write", 8), ("write", 9), ("write", 10), "halt"),
          b"", (0, b"./.10", b"")),
+        ("raw binary32 ignores unused top bits",
+         core(word(1, 0xDEADBEEF3F800000), ("f32neg", 0, 1), word(2, 0xBF800000),
+              ("eq", 0, 0, 2), ("write", 0), ("f32add", 0, 1, 1), word(2, 0x40000000),
+              ("eq", 0, 0, 2), ("write", 0), "halt"), b"", (0, b"\1\1", b"")),
+        ("raw binary32 signaling NaN payload and unordered comparison",
+         core(word(1, 0x7F812345), ("f32eq", 0, 1, 1), ("write", 0),
+              ("f32lt", 0, 1, 1), ("write", 0), ("f32le", 0, 1, 1), ("write", 0),
+              ("f32neg", 0, 1), word(2, 0xFF812345), ("eq", 0, 0, 2), ("write", 0), "halt"),
+         b"", (0, b"\0\0\0\1", b"")),
+        ("raw binary64 division by negative zero",
+         core(word(1, 0x3FF0000000000000), word(2, 0x8000000000000000), ("f64div", 0, 1, 2),
+              word(3, 0xFFF0000000000000), ("eq", 0, 0, 3), ("write", 0), "halt"), b"", (0, b"\1", b"")),
+        ("raw bits32 zero extends",
+         core(word(1, 0xFEDCBAFF87654321), ("bits32", 0, 1), word(2, 0x87654321),
+              ("eq", 0, 0, 2), ("write", 0), "halt"), b"", (0, b"\1", b"")),
         ("raw signed range applies to the result", core(word(1, 256), word(2, -191),
                                                        ("i8add", 3, 1, 2), ("write", 3), "halt"), b"", (0, b"A", b"")),
         ("raw signed multiplication checks the wrapped word", core(word(1, 2**48), ("i8mul", 3, 1, 1),
