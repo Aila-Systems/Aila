@@ -355,6 +355,7 @@ def check_source(profile, work, compiler):
     check_dependencies(profile, work, compiler, flags)
     check_package_dependencies(profile, work, compiler, flags)
     check_catalog_dependencies(profile, work, compiler, flags)
+    check_generated_dependencies(profile, work, compiler, flags)
     check_sdk_dependencies(profile, work, compiler, flags)
     check_object_syntax(profile, work, compiler, flags)
     check_value_syntax(profile, work, compiler, flags)
@@ -712,6 +713,115 @@ def check_builder_lock(profile, work, compiler, package, workspace, release_sour
             release_source.write_bytes(original)
         expect(run(checker, compiler, manifest, scope, "1"), 0)
     print(f"{profile}: builder writes byte-identical locks and rejects changed releases in package and workspace PASS", flush=True)
+
+
+def check_generated_dependencies(profile, work, compiler, flags):
+    root = work / f"generated graph {profile}"
+    app, dependency, stage = (root / name for name in ("app", "rules", "stage with spaces"))
+    for package in (app, dependency):
+        (package / "src").mkdir(parents=True)
+    for owner in ("1", "2"):
+        (stage / owner).mkdir(parents=True)
+    args = ["two words", "", *map(str, range(17))]
+    inputs = ["policy.txt", "extra.txt"]
+    app_manifest = app / "aila.toml"
+    text = ('[package]\nname = "app"\nversion = "1"\n[dependencies]\npolicy = { path = "../rules" }\n'
+            '[generate.policy]\ntool = "src/generate.aila"\noutput = "policy.aila"\n'
+            f'args = {json.dumps(args)}\ninputs = {json.dumps(inputs)}\ntarget-input = true\n')
+    app_manifest.write_text(text)
+    rules_manifest = dependency / "aila.toml"
+    rules_manifest.write_text('[package]\nname = "rules"\nversion = "1"\n'
+                              '[generate.policy]\noutput = "policy.aila"\ntool = "src/generate.aila"\n'
+                              '[generate.extra]\ntool = "src/generate.aila"\noutput = "extra.aila"\nargs = []\ninputs = []\n')
+    (app / inputs[0]).write_bytes(b"X")
+    (app / inputs[1]).write_bytes(b"Z")
+
+    seed = work / "seed"
+    target = "x86_64-unknown-linux-gnu"
+    root_tool = app / "src/generate.aila"
+    root_tool.write_text('''if (argument(1, 1000) !== 9 || argument(2, 2000) !== 0 ||
+    argument(20, 3000) < 1 || argument(22, 4000) !== 8 || argument(23, 5000) < 1) { fail(); }
+inputFrom(3000);
+if (read() !== 88) { fail(); }
+write("export function value() { return 65; }\\n");
+''')
+    rules_tool = dependency / "src/generate.aila"
+    rules_tool.write_text('write("export function value() { return 66; }\\n");\n')
+    generated = (stage / "1/policy.aila", stage / "2/policy.aila")
+    for tool, manifest, output, arguments in (
+        (root_tool, app_manifest, generated[0], (*args, *(app / item for item in inputs), "--target", target)),
+        (rules_tool, rules_manifest, generated[1], ()),
+    ):
+        executable = output.parent / "generator"
+        expect(run(seed, *flags, "--manifest-path", manifest, tool, "-o", executable), 0)
+        produced = run(executable, *arguments, cwd=manifest.parent)
+        assert produced.returncode == 0 and not produced.stderr and produced.stdout, produced
+        output.write_bytes(produced.stdout)
+
+    main = app / "src/main.aila"
+    original = ('import { value } from "generated/policy.aila";\n'
+                'import { answer } from "policy";\nwrite(value()); write(answer());\n')
+    main.write_text(original)
+    library = dependency / "src/lib.aila"
+    library.write_text('import { value } from "generated/policy.aila";\nexport function answer() { return value(); }\n')
+    scope = ("--manifest-path", app_manifest)
+    previous_info = run(seed, "--package-info", *scope)
+    assert previous_info.returncode == 0 and not previous_info.stderr, previous_info
+    fields = previous_info.stdout.split(b"\0")
+    assert fields[6:13] == [os.fsencode(app_manifest), os.fsencode(app), b"1", b"policy",
+                            os.fsencode(root_tool), b"policy.aila", b"@target"], fields
+    assert fields[13:16] == [str(len(args)).encode(), b"two words", b""], fields
+    expect(run(compiler, *scope, "--diagnostics=json", "--package-info"), 0, stdout=previous_info.stdout)
+    previous_plan = run(seed, "--lock-plan", *scope)
+    assert previous_plan.returncode == 0 and not previous_plan.stderr, previous_plan
+    expect(run(compiler, "--lock-plan", *scope), 0, stdout=previous_plan.stdout)
+
+    def dependencies(*options):
+        return run(compiler, "source", "dependencies", main, *scope, *options)
+
+    def reference(*options):
+        return run(seed, *flags, "--dependencies", main, *scope, *options)
+
+    paths = (app_manifest, rules_manifest, main, generated[0], library, generated[1])
+    expected = b"\0".join(map(os.fsencode, paths)) + b"\0"
+    for selected in (target, "x86_64-pc-windows-msvc"):
+        options = ("--generated-dir", stage, "--target", selected)
+        expect(dependencies(*options), 0, stdout=expected)
+        old = reference(*options)
+        assert old.returncode == 0 and not old.stderr and reference_inputs(old) == list(map(os.fsencode, paths)), old
+    executable = root / "application"
+    expect(run(seed, *flags, main, *scope, "--generated-dir", stage, "-o", executable), 0)
+    expect(run(executable), 0, stdout=b"AB")
+
+    def invalid_source(code, message, *options):
+        expect(dependencies(*options), 2, os.fsencode(main) + b":1:23: " + message)
+        old = reference("--diagnostics=json", *options)
+        assert old.returncode == 2 and not old.stdout and json.loads(old.stderr)["code"] == code, old
+
+    invalid_source("AIL037", b"generated unit requires aila build or check")
+    main.write_text(original.replace("generated/policy.aila", "generated/extra.aila"))
+    invalid_source("AIL036", b"undeclared generated unit", "--generated-dir", stage)
+    main.write_text(original)
+    saved = generated[0].with_name("saved.aila")
+    generated[0].rename(saved)
+    invalid_source("AIL032", b"cannot open imported source", "--generated-dir", stage)
+    generated[0].symlink_to(saved.name)
+    invalid_source("AIL033", b"import escapes its package directory", "--generated-dir", stage)
+    generated[0].unlink()
+    saved.rename(generated[0])
+
+    for edited, code in (
+        (text.replace('output = "policy.aila"', 'output = "path/policy.aila"'), "PKG017"),
+        (text.replace('"policy.txt"', '"../rules/src/generate.aila"'), "PKG018"),
+        (text + '\n[generate.repeat]\ntool = "src/generate.aila"\noutput = "policy.aila"\n', "PKG003"),
+        (text + '\n[generate.policy]\n', "PKG003"),
+    ):
+        app_manifest.write_text(edited)
+        for binary in (compiler, seed):
+            rejected = run(binary, "--package-info", "--diagnostics=json", *scope)
+            assert rejected.returncode == 2 and not rejected.stdout, rejected
+            assert json.loads(rejected.stderr)["code"] == code, rejected
+    print(f"{profile}: generator metadata, owner slots and generated import boundaries match the reference PASS", flush=True)
 
 
 def check_sdk_dependencies(profile, work, compiler, flags):

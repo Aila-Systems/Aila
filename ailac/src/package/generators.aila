@@ -1,0 +1,157 @@
+import { appendBytesRange, byteAt, byteLength, freeze } from "std/bytes";
+import { Path } from "std/path";
+import { String, StringBuilder } from "std/string";
+import { packageProblem } from "../diagnostics/package.aila";
+import { joinedPath, pathInside, regularSourcePath } from "../source/host_paths.aila";
+import { GeneratorDeclaration, GeneratorStrings, packGeneratorStrings } from "./generator_manifest.aila";
+import { DependencyGraph } from "./graph.aila";
+import { packageNameByte } from "./manifest_cursor.aila";
+
+record GeneratorRow {
+    owner: i64, line: i64, column: i64, name: Bytes, tool: Bytes, output: Bytes,
+    arguments: Bytes, inputs: Bytes, targetInput: bool
+}
+
+export function generatedName(specifier: Bytes) -> Bytes {
+    const prefix = Bytes("generated/");
+    const start = byteLength(prefix);
+    const length = byteLength(specifier) - start;
+    if (length <= 0) { return Bytes(""); }
+    let index = 0;
+    while (index < start) {
+        if (byteAt(specifier, index) !== byteAt(prefix, index)) { return Bytes(""); }
+        index = index + 1;
+    }
+    const name = Buffer.bytes(length);
+    appendBytesRange(use name, specifier, start, length);
+    return freeze(give name);
+}
+
+export class GeneratorStep {
+    row: GeneratorRow;
+    init(row: GeneratorRow) { self.row = row; }
+    public method owner(view self) -> i64 { return self.row.owner; }
+    public method name(view self) -> Bytes { return self.row.name; }
+    public method tool(view self) -> Bytes { return self.row.tool; }
+    public method output(view self) -> Bytes { return self.row.output; }
+    public method arguments(view self) -> Bytes { return self.row.arguments; }
+    public method inputs(view self) -> Bytes { return self.row.inputs; }
+    public method targetInput(view self) -> bool { return self.row.targetInput; }
+}
+
+export function endsInSourceSuffix(path: Bytes) -> bool {
+    const suffix = Bytes(".aila");
+    const start = byteLength(path) - byteLength(suffix);
+    if (start <= 0) { return false; }
+    let index = 0;
+    while (index < byteLength(suffix)) {
+        if (byteAt(path, start + index) !== byteAt(suffix, index)) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function outputName(path: Bytes) -> bool {
+    if (byteLength(path) > 128 || !endsInSourceSuffix(path)) { return false; }
+    let index = 0;
+    while (index < byteLength(path)) {
+        const byte = byteAt(path, index);
+        if (!packageNameByte(byte) && byte !== 46) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function checkedInput(root: Bytes, relative: Bytes) -> Bytes {
+    if (relative === Bytes("") || byteAt(relative, 0) === 47) { return Bytes(""); }
+    try {
+        const path = regularSourcePath(joinedPath(root, relative));
+        if (pathInside(root, path)) { return path; }
+    } catch (error) {
+        if (error === -38) { throw error; }
+    }
+    return Bytes("");
+}
+
+function checkedInputs(root: Bytes, declared: Bytes) -> Bytes {
+    const values = new GeneratorStrings(declared);
+    if (values.atEnd()) { return Bytes("\0"); }
+    const list = new List<Bytes> (values.count());
+    while (!values.atEnd()) {
+        const path = checkedInput(root, (use values).next());
+        if (path === Bytes("")) { return Bytes(""); }
+        (use list).append(path);
+    }
+    return packGeneratorStrings(view list);
+}
+
+export class Generators {
+    rows: List<GeneratorRow>;
+    directory: Bytes;
+
+    init() {
+        const rows = new List<GeneratorRow> (1073741824i64);
+        self.rows = give rows;
+        self.directory = Bytes("");
+    }
+
+    public method count(view self) -> i64 { return self.rows.length(); }
+    public method step(view self, index: i64) -> GeneratorStep { return new GeneratorStep(self.rows.at(index)); }
+    public method setDirectory(use self, path: Bytes) { self.directory = path; }
+    public method root(view self) -> Bytes { return self.directory; }
+
+    public method append(use self, owner: i64, line: i64, column: i64, view declaration: GeneratorDeclaration) {
+        (use self.rows).append(GeneratorRow { owner: owner, line: line, column: column, name: declaration.name(),
+            tool: declaration.tool(), output: declaration.output(), arguments: declaration.arguments(),
+            inputs: declaration.inputs(), targetInput: declaration.targetInput() });
+    }
+
+    method hasOutputBefore(view self, owner: i64, output: Bytes, limit: i64) -> bool {
+        let index = 0;
+        while (index < limit) {
+            const row: GeneratorRow = self.rows.at(index);
+            if (row.owner === owner && row.output === output) { return true; }
+            index = index + 1;
+        }
+        return false;
+    }
+
+    public method declares(view self, owner: i64, output: Bytes) -> bool {
+        return self.hasOutputBefore(owner, output, self.rows.length());
+    }
+
+    public method validate(use self, view graph: DependencyGraph, json: bool) -> bool io {
+        let index = 0;
+        while (index < self.rows.length()) {
+            const row: GeneratorRow = self.rows.at(index);
+            const manifestPath = graph.path(row.owner);
+            if (!endsInSourceSuffix(row.tool) || !outputName(row.output)) {
+                return packageProblem(json, manifestPath, row.line, row.column, Bytes("PKG017"),
+                    Bytes("generator requires a tool and an output filename ending in .aila"), true);
+            }
+            if (self.hasOutputBefore(row.owner, row.output, index)) {
+                return packageProblem(json, manifestPath, row.line, row.column, Bytes("PKG003"),
+                    Bytes("duplicate generator output"), true);
+            }
+            const path = new Path(manifestPath);
+            const parent: Path = path.parent();
+            const tool = checkedInput(parent.bytes(), row.tool);
+            const inputs = checkedInputs(parent.bytes(), row.inputs);
+            if (tool === Bytes("") || inputs === Bytes("")) {
+                return packageProblem(json, manifestPath, row.line, row.column, Bytes("PKG018"),
+                    Bytes("generator inputs and tool must be regular files with package-relative paths"), true);
+            }
+            (use self.rows).set(index, GeneratorRow { owner: row.owner, line: row.line, column: row.column,
+                name: row.name, tool: tool, output: row.output, arguments: row.arguments, inputs: inputs, targetInput: row.targetInput });
+            index = index + 1;
+        }
+        return true;
+    }
+}
+
+export function generatedUnitPath(root: Bytes, owner: i64, output: Bytes) -> Bytes {
+    const digits = new StringBuilder(20);
+    (use digits).appendI64(owner + 1);
+    const slot: String = (give digits).finish();
+    return joinedPath(joinedPath(root, slot.toBytes()), output);
+}
