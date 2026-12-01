@@ -3,6 +3,7 @@
 import argparse
 import filecmp
 import hashlib
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -100,9 +101,21 @@ def verify_workspace(compiler, builder, work, profile):
     options = ["--manifest-path", manifest, "--target", target]
     if profile == "release":
         options.append("--release")
+    report = subprocess.run([cli, "tree", "--json", "--manifest-path", manifest], env=environment, cwd=work,
+                            capture_output=True, check=True)
+    graph = json.loads(report.stdout)
+    if report.stderr or graph["roots"] != [1, 2] or [item["name"] for item in graph["packages"]] != ["scaffold", "self-host-probe"]:
+        raise RuntimeError(f"workspace graph differs: {report.stdout!r} {report.stderr!r}")
+    planned = subprocess.run([cli, "plan", "--workspace", *options], env=environment, cwd=work, capture_output=True, check=True)
+    plans = [json.loads(line) for line in planned.stdout.splitlines()]
+    output = work / "shared output"
+    if (planned.stderr or [plan["manifest"] for plan in plans] != [str(package_manifest), str(work / "independent/aila.toml")]
+            or any(plan["profile"] != profile or plan["target"] != target for plan in plans)
+            or [step["kind"] for step in plans[0]["steps"]] != ["generator-build", "generator-run"] * 2 + ["compile", "publish"]
+            or output.exists() or (work / "aila.lock").exists()):
+        raise RuntimeError(f"workspace build plans differ: {planned.stdout!r} {planned.stderr!r}")
     subprocess.run([cli, "check", "-p", "scaffold", "--jobs", "2", *options], env=environment, cwd=work, check=True)
     subprocess.run([cli, "build", "--workspace", "--jobs", "2", *options], env=environment, cwd=work, check=True)
-    output = work / "shared output"
     program = output / "scaffold" / target / profile / "scaffold"
     if subprocess.check_output([program]) != b"AB" or not (output / "self-host-probe" / target / profile / "self-host-probe").is_file():
         raise RuntimeError("parallel workspace build did not publish both expected programs")
@@ -132,7 +145,7 @@ def verify(profile):
         print(f"sha256 {checksum}")
         print("rebuilt builder creates a runnable project PASS")
         print("independent package PASS")
-        print("parallel workspace and generated units PASS")
+        print("workspace graph, plans, parallel builds and generated units PASS")
 
 
 if __name__ == "__main__":

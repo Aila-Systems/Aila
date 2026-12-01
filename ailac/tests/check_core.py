@@ -3508,7 +3508,7 @@ write(marker() + same());
 
 
 def check_catalog_dependencies(profile, work, compiler, flags):
-    root = work / f"catalog graph {profile}"
+    root = work / f'catalog graph "данные" {profile}'
     catalog, app = root / "release catalog", root / "app"
 
     def package(base, name, version, body, filename="lib.aila", dependencies=""):
@@ -3574,6 +3574,16 @@ def check_catalog_dependencies(profile, work, compiler, flags):
         expect(run(compiler, *options, "--lock-plan", cwd=cwd), 0, stdout=old.stdout)
         return old.stdout
 
+    def verify_tree(*options, cwd=app):
+        reports = []
+        for output in ((), ("--json",)):
+            args = ("--package-tree", *options, *output)
+            old = run(work / "seed", *args, cwd=cwd)
+            assert old.returncode == 0 and not old.stderr, old
+            expect(run(compiler, *args, cwd=cwd), 0, stdout=old.stdout)
+            reports.append(old.stdout)
+        return reports[0], json.loads(reports[1])
+
     roots = list(dict.fromkeys(series[chosen] for _, chosen in requirements.values())) + [consumer, long, local]
     original = [root_manifest, *(manifest for manifest, _ in roots), source, *(unit for _, unit in roots)]
     verify(original)
@@ -3583,12 +3593,30 @@ def check_catalog_dependencies(profile, work, compiler, flags):
     workspace_arguments = ("--workspace", "--manifest-path", workspace)
     workspace_plan = verify_plan(*workspace_arguments)
     assert workspace_plan == verify_plan("--manifest-path", workspace) == verify_plan("--workspace")
+    text_tree, graph_report = verify_tree()
+    text_workspace, workspace_graph = verify_tree(*workspace_arguments)
+    assert workspace_graph == verify_tree(cwd=root)[1] == verify_tree("--workspace")[1]
+    assert graph_report["workspace"] is None and graph_report["roots"] == [1]
+    assert workspace_graph["roots"] == [1, 2]
+    assert workspace_graph["workspace"] == {"manifest": str(workspace), "target_dir": str(root / "shared build")}
+    assert b"  exact -> series v1.10.0 (" in text_tree and b") (*)\n" in text_tree
+    assert text_workspace.splitlines()[-1].endswith(b") (*)")
+    first = graph_report["dependencies"][0]
+    assert first["source"] == {"kind": "catalog", "directory": str(catalog), "declared": "../release catalog"}
+    assert first["requirement"] == "1.2"
+    assert first["declaration"] == {
+        "path": str(root_manifest),
+        "range": {"start": {"line": 5, "column": 1}, "end": {"line": 5, "column": 7}},
+    }
+    for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+                   "x86_64-pc-windows-msvc", "aarch64-apple-darwin"):
+        assert graph_report == verify_tree("--target", target)[1]
     workspace_text = workspace.read_text()
     for setting, output in (("shared build", root / "shared build"), (None, root / "target"),
                             (str(root / "absolute output"), root / "absolute output")):
         text = workspace_text.split("target-dir", 1)[0]
         if setting is not None:
-            text += f"target-dir = {json.dumps(setting)}\n"
+            text += f"target-dir = {json.dumps(setting, ensure_ascii=False)}\n"
         workspace.write_text(text)
         expected = b"\0".join((os.fsencode(output), b"catalog-app", os.fsencode(root_manifest), b"local", os.fsencode(local[0]))) + b"\0"
         expect(run(work / "seed", "--workspace-info", "--manifest-path", workspace), 0, stdout=expected)
@@ -3613,11 +3641,27 @@ def check_catalog_dependencies(profile, work, compiler, flags):
     updated = [root_manifest, *(manifest for manifest, _ in chosen), source, *(unit for _, unit in chosen)]
     verify(updated)
     pin_options = ("--pin-file", pins, "--require-pins")
+    assert next(item["version"] for item in verify_tree()[1]["packages"] if item["name"] == "series") == "1.11.0"
+    assert graph_report == verify_tree(*pin_options)[1]
+    assert workspace_graph == verify_tree(*workspace_arguments, *pin_options)[1]
     verify(original, *pin_options)
     verify(original, "--pin-file", pins, "--target", "x86_64-pc-windows-msvc")
     assert pins.read_bytes() == encoded and not (app / "aila.lock").exists()
     assert verify_plan("--manifest-path", root_manifest, *pin_options).startswith(b"AILA-LOCK-PLAN-1\0package\0")
     assert verify_plan(*workspace_arguments, *pin_options) == workspace_plan
+
+    for options, code in (
+        (("--workspace", "--manifest-path", root_manifest), "WORK001"),
+        (("--target", "unknown-target"), "TARGET001"),
+        (("--pin-file", root / "missing pin", "--require-pins"), "PKG039"),
+    ):
+        args = ("--package-tree", "--diagnostics=json", "--json", *options)
+        for binary in (work / "seed", compiler):
+            rejected = run(binary, *args, cwd=app)
+            assert rejected.returncode == 2 and not rejected.stdout, rejected
+            assert json.loads(rejected.stderr)["code"] == code, rejected
+    rejected = run(compiler, "--package-tree", "--json", "--workspace", "--manifest-path", root_manifest)
+    assert rejected.returncode == 2 and not rejected.stdout and b"WORK001" in rejected.stderr, rejected
 
     def reject(code, message, *options, path=root_manifest, line=5):
         prefix = os.fsencode(path) + f":{line}:1: ".encode()
@@ -3678,8 +3722,11 @@ def check_catalog_dependencies(profile, work, compiler, flags):
         invalid = run(binary, "--workspace-info", "--manifest-path", workspace, "--diagnostics=json")
         assert invalid.returncode == 2 and not invalid.stdout, invalid
         assert json.loads(invalid.stderr)["code"] == "PKG011", invalid
+        invalid = run(binary, "--package-tree", "--json", "--diagnostics=json", *workspace_arguments)
+        assert invalid.returncode == 2 and not invalid.stdout, invalid
+        assert json.loads(invalid.stderr)["code"] == "PKG011", invalid
     assert cycle.exists()
-    print(f"{profile}: catalog ordering, numeric version ranges, package pins and rejections match the reference PASS", flush=True)
+    print(f"{profile}: package trees, catalog ordering, numeric version ranges, pins and rejections match the reference PASS", flush=True)
 
 
 def check_builder_lock(profile, work, compiler, package, workspace, release_source):
