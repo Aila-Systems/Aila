@@ -13,9 +13,9 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build_with(compiler, source, output, manifest):
+def build_with(compiler, source, output, manifest, flags):
     subprocess.run([compiler, "source", "compile", source, output,
-                    "--manifest-path", manifest], check=True)
+                    "--manifest-path", manifest, *flags], check=True)
 
 
 def verify_project_scaffold(compiler, work, profile):
@@ -140,8 +140,9 @@ def verify(profile):
         source = ROOT / "src/main.aila"
         rebuilt = work / "rebuilt"
         repeated = work / "repeated"
-        build_with(initial, source, rebuilt, manifest)
-        build_with(rebuilt, source, repeated, manifest)
+        flags = ("--release",) if profile == "release" else ()
+        build_with(initial, source, rebuilt, manifest, flags)
+        build_with(rebuilt, source, repeated, manifest, flags)
         if not filecmp.cmp(rebuilt, repeated, shallow=False):
             raise RuntimeError("rebuilt and repeated compiler images differ")
         builder = verify_project_scaffold(repeated, work, profile)

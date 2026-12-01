@@ -626,6 +626,8 @@ def check_source(profile, work, compiler):
     check_compiled_units(profile, work, compiler, flags)
     check_source_handlers(profile, work, compiler, flags)
     check_integer_sources(profile, work, compiler, flags)
+    if profile == "release":
+        check_signed_power_division(work, compiler)
     check_float_sources(profile, work, compiler, flags)
     check_distinct_sources(profile, work, compiler, flags)
     check_enum_sources(profile, work, compiler, flags)
@@ -963,6 +965,58 @@ try { const bad = u64ShiftLeft(1u64, -1); fail(); } catch (code) { write(code + 
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential integer source programs and {len(errors)} diagnostic locations PASS", flush=True)
 
+
+
+def check_signed_power_division(work, compiler, *, target=(), runner=(), suffix=""):
+    source = work / "power-division.aila"
+    debug = work / f"power-debug{suffix}"
+    release = work / f"power-release{suffix}"
+    explicit = work / f"power-explicit{suffix}"
+    minimum = -(1 << 63)
+    values = (minimum, minimum + 1, -(1 << 62) - 1, -(1 << 62), -17, -16, -15, -1,
+              0, 1, 15, 16, 17, 1 << 62, -minimum - 1)
+    shifts = range(1, 63)
+    statements = [f"emit(value / {1 << shift}i64); emit(value % {1 << shift}i64);" for shift in shifts]
+    invocations = [f"sample(u64Bits({n & ((1 << 64) - 1)}u64));" for n in values]
+    source.write_text(r'''
+function emit(value) {
+    let shift = 0;
+    while (shift < 64) {
+        write(i64(u64And(u64ShiftRight(u64FromBits(value), shift), 255u64)));
+        shift = shift + 8;
+    }
+}
+function sample(value) {
+''' + "\n".join(statements) + "}\n" + "\n".join(invocations) + r'''
+const minimum = u64Bits(9223372036854775808u64);
+const choice = read();
+let divisor = 8;
+if (choice === 0) { divisor = 3; }
+emit(minimum / divisor);
+emit(minimum % divisor);
+const zero = read();
+try { emit(minimum / zero); fail(); } catch (reason) { emit(reason); }
+try { emit(minimum % -1); fail(); } catch (reason) { emit(reason); }
+if (i8(-128) / 2i8 !== -64i8) { fail(); }
+''')
+    expect(run(compiler, source, "-o", debug, *target), 0)
+    expect(run(compiler, source, "-o", release, "--release", *target), 0)
+    expect(run(compiler, "source", "compile", source, explicit, "--release", *target), 0)
+    assert release.read_bytes() != debug.read_bytes(), "release emitted no strength reduction"
+    assert release.read_bytes() == explicit.read_bytes(), "source compile and the build driver differ"
+
+    def pair(number, divisor):
+        quotient = abs(number) // divisor
+        if number < 0:
+            quotient = -quotient
+        return struct.pack("<qq", quotient, number - quotient * divisor)
+
+    shared = b"".join(pair(number, 1 << shift) for number in values for shift in shifts)
+    faults = struct.pack("<qq", -1005, -1006)
+    for choice, divisor in ((0, 3), (1, 8)):
+        for image in (debug, release):
+            expect(run(*runner, image, input=bytes((choice, 0))), 0, stdout=shared + pair(minimum, divisor) + faults)
+    print(f"release: signed quotient and remainder match for {len(shifts) * len(values)} pairs, joins and faults PASS", flush=True)
 
 
 def check_float_sources(profile, work, compiler, flags, *, target=(), runner=()):

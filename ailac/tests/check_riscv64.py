@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 
 from check_core import (
     ROOT, check_command_sources, check_directory_sources, check_file_sources, check_raw_arenas,
+    check_signed_power_division,
     check_raw_files, check_raw_process, check_socket_sources,
     check_stream_paths, check_value_runtime, expect, flow_fixture, run,
 )
@@ -68,6 +69,9 @@ def check(compiler, runner, profile, *, self_host=False):
             for command in ((runner, binary), (reference,)):
                 outcome = run(*command, *args, input=data)
                 assert (outcome.returncode, outcome.stdout, outcome.stderr) == (status, stdout, stderr), (name, outcome)
+
+        if profile == "release":
+            check_signed_power_division(work, compiler, target=("--target", RISCV), runner=(runner,))
 
         payload = "abc" * 2500
         source.write_text(f'if (read() === 1) {{ write("{payload}"); }} write("end");')
