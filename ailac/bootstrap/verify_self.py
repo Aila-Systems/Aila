@@ -88,8 +88,16 @@ def verify_workspace(compiler, builder, work, profile):
     sources = scaffold / "src"
     configuration = package_manifest.read_text()
     for name, value in (("left", 65), ("right", 66)):
-        configuration += f'\n[generate.{name}]\ntool = "src/{name}.aila"\noutput = "{name}.aila"\n'
-        (sources / f"{name}.aila").write_text(f'write("export function {name}() {{ return {value}; }}\\n");\n')
+        configuration += (f'\n[generate.{name}]\ntool = "src/{name}.aila"\n'
+                          f'inputs = ["{name} value"]\noutput = "{name}.aila"\n')
+        (scaffold / f"{name} value").write_text(str(value))
+        (sources / f"{name}.aila").write_text(
+            'if (argument(1, 1000) < 1) { fail(); }\n'
+            'inputFrom(1000);\n'
+            f'write("export function {name}() {{ return ");\n'
+            'let value = read();\n'
+            'while (value >= 0) { write(value); value = read(); }\n'
+            'write("; }\\n");\n')
     package_manifest.write_text(configuration)
     (sources / "main.aila").write_text('import { left } from "generated/left.aila";\n'
                                       'import { right } from "generated/right.aila";\n'

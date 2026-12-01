@@ -5,7 +5,7 @@ import { CoreFault, CoreFaultDetail, coreFault, integerRangeError } from "../../
 import { CoreResourceHooks } from "../../core/resources.aila";
 import { MachineCode } from "../../machine/code.aila";
 import { byteLength } from "std/bytes";
-import { errorTextEnd, ioScratch, outputCapacity, outputLength, outputPointer, stackBoundary, stackFloor, stackTop } from "./layout.aila";
+import { errorTextEnd, inputDescriptor, ioScratch, outputCapacity, outputLength, outputPointer, stackBoundary, stackFloor, stackTop } from "./layout.aila";
 import { growMapping, initialMappingBytes, mapPrivateWritable } from "./mapping.aila";
 import { emitResourceRuntime } from "./resources.aila";
 import { emitRecordRuntime } from "./records.aila";
@@ -29,12 +29,15 @@ import { emitUtf8Runtime } from "./utf8.aila";
 import { emitCommandPrepare } from "./command_arguments.aila";
 import { emitCommandChildren } from "./command_child.aila";
 import { emitCommandPipes } from "./command_pipes.aila";
+import { emitInputRedirect, emitOutputDestination, emitOutputRedirect, streamFaultTargets } from "./streams.aila";
 
 export enum RuntimeEntry { State, Halt, Fail, Fallthrough, BadByte, BadAddress, BadDivision, BadRemainder,
     EmptyCallStack, CallOverflow, Read, Write, Diag, InputFailure, OutputFailure, BufferFailure, BadHandler,
     DiagnosticFailure, Throw, ResourceAttach, ResourceDetach, ResourceCleanup, ResourceInvoke, IntegerRange,
     RecordAllocate, RecordPut, RecordGet, BytesLength, BytesAt, BytesEqual, ResourceAdopt, BufferSpan, Argument, ProcessExit,
-    ProcessId }
+    InputRedirect, OutputRedirect, CellPath, BadPath, OpenFailure, ProcessId }
+
+record StreamUsage { inputPaths: bool; outputPaths: bool; }
 
 export function runtimeEntry(first: i64, entry: RuntimeEntry) -> i64 {
     if (entry === RuntimeEntry.State) { return first; }
@@ -71,7 +74,12 @@ export function runtimeEntry(first: i64, entry: RuntimeEntry) -> i64 {
     if (entry === RuntimeEntry.BufferSpan) { return first + 31; }
     if (entry === RuntimeEntry.Argument) { return first + 32; }
     if (entry === RuntimeEntry.ProcessExit) { return first + 33; }
-    return first + 34;
+    if (entry === RuntimeEntry.InputRedirect) { return first + 34; }
+    if (entry === RuntimeEntry.OutputRedirect) { return first + 35; }
+    if (entry === RuntimeEntry.CellPath) { return first + 36; }
+    if (entry === RuntimeEntry.BadPath) { return first + 37; }
+    if (entry === RuntimeEntry.OpenFailure) { return first + 38; }
+    return first + 39;
 }
 
 export function reserveRuntimeEntries(use code: MachineCode) -> i64 {
@@ -138,11 +146,12 @@ export function emitRuntimePrologue(use code: MachineCode, entries: i64) {
     movImmediate(use code, Gpr.Rbp, 0); // exception handler chain
 }
 
-function emitRead(use code: MachineCode, entries: i64) {
+function emitRead(use code: MachineCode, entries: i64, redirected: bool) {
     const retry = runtimeEntry(entries, RuntimeEntry.Read);
     const eof = (use code).newLabel();
     (use code).bind(retry);
-    movImmediate(use code, Gpr.Rdi, 0);
+    if (redirected) { load(use code, Gpr.Rdi, Gpr.R15, inputDescriptor()); }
+    else { movImmediate(use code, Gpr.Rdi, 0); }
     address(use code, Gpr.Rsi, Gpr.R15, ioScratch());
     movImmediate(use code, Gpr.Rdx, 1);
     invokeLinux(use code, linuxRead());
@@ -282,14 +291,15 @@ function emitThrow(use code: MachineCode, entry: i64, raise: i64, report: i64) {
     (use code).putBytes(prefix);
 }
 
-function emitExit(use code: MachineCode, entries: i64, raise: i64) {
+function emitExit(use code: MachineCode, entries: i64, raise: i64, streams: StreamUsage) {
     const flush = (use code).newLabel();
     const exit = (use code).newLabel();
     const writeFailed = (use code).newLabel();
     const report = (use code).newLabel();
     (use code).bind(runtimeEntry(entries, RuntimeEntry.Halt));
     movImmediate(use code, Gpr.Rbx, 0);
-    movImmediate(use code, Gpr.Rdi, 1);
+    if (streams.outputPaths) { emitOutputDestination(use code, runtimeEntry(entries, RuntimeEntry.OpenFailure)); }
+    else { movImmediate(use code, Gpr.Rdi, 1); }
     load(use code, Gpr.Rsi, Gpr.R15, outputPointer());
     load(use code, Gpr.Rdx, Gpr.R15, outputLength());
 
@@ -333,6 +343,10 @@ function emitExit(use code: MachineCode, entries: i64, raise: i64) {
     emitError(use code, entries, RuntimeEntry.BufferFailure, raise, report, CoreFault.BufferFailure);
     emitError(use code, entries, RuntimeEntry.BadHandler, raise, report, CoreFault.BadHandler);
     emitError(use code, entries, RuntimeEntry.DiagnosticFailure, raise, report, CoreFault.DiagnosticFailure);
+    if (streams.inputPaths || streams.outputPaths) {
+        emitError(use code, entries, RuntimeEntry.BadPath, raise, report, CoreFault.BadPath);
+        emitError(use code, entries, RuntimeEntry.OpenFailure, raise, report, CoreFault.OpenFailure);
+    }
     const throwEntry = runtimeEntry(entries, RuntimeEntry.Throw);
     (use code).bind(runtimeEntry(entries, RuntimeEntry.IntegerRange));
     movImmediate(use code, Gpr.Rax, integerRangeError());
@@ -343,6 +357,10 @@ function emitExit(use code: MachineCode, entries: i64, raise: i64) {
 record RuntimeRequirements { records: bool; bytes: bool; buffers: bool; files: bool; sockets: bool;
     sequences: bool; tables: bool; byteSpans: bool; }
 
+export function streamUsage(inputPaths: bool, outputPaths: bool) -> StreamUsage {
+    return StreamUsage { inputPaths: inputPaths, outputPaths: outputPaths };
+}
+
 export function runtimeRequirements(records: bool, bytes: bool, buffers: bool, files: bool, sockets: bool,
     sequences: bool, tables: bool, byteSpans: bool) -> RuntimeRequirements {
     return RuntimeRequirements { records: records, bytes: bytes, buffers: buffers, files: files, sockets: sockets,
@@ -350,7 +368,7 @@ export function runtimeRequirements(records: bool, bytes: bool, buffers: bool, f
 }
 
 export function emitCoreRuntime(use code: MachineCode, entries: i64, view hooks: CoreResourceHooks,
-    required: RuntimeRequirements, text: bool, directories: bool, commands: bool) {
+    required: RuntimeRequirements, text: bool, directories: bool, commands: bool, streams: StreamUsage) {
     const raise = (use code).newLabel();
     const descriptors = required.files || required.sockets;
     let scanUtf8 = -1;
@@ -360,14 +378,21 @@ export function emitCoreRuntime(use code: MachineCode, entries: i64, view hooks:
         decodeUtf8 = (use code).newLabel();
     }
     let cleanup = -1;
-    emitRead(use code, entries);
+    emitRead(use code, entries, streams.inputPaths);
+    if (streams.inputPaths || streams.outputPaths) {
+        const path = runtimeEntry(entries, RuntimeEntry.CellPath);
+        const faults = streamFaultTargets(runtimeEntry(entries, RuntimeEntry.BadAddress), runtimeEntry(entries, RuntimeEntry.BadByte),
+            runtimeEntry(entries, RuntimeEntry.BadPath), runtimeEntry(entries, RuntimeEntry.OpenFailure));
+        if (streams.inputPaths) { emitInputRedirect(use code, runtimeEntry(entries, RuntimeEntry.InputRedirect), path, faults); }
+        if (streams.outputPaths) { emitOutputRedirect(use code, runtimeEntry(entries, RuntimeEntry.OutputRedirect), path, faults); }
+    }
     emitDiag(use code, entries);
     emitWrite(use code, entries);
     emitArgument(use code, runtimeEntry(entries, RuntimeEntry.Argument), runtimeEntry(entries, RuntimeEntry.BadAddress));
     (use code).bind(runtimeEntry(entries, RuntimeEntry.ProcessId));
     invokeLinux(use code, linuxGetPid());
     returnFromCall(use code);
-    emitExit(use code, entries, raise);
+    emitExit(use code, entries, raise, streams);
     if (descriptors) {
         cleanup = runtimeEntry(entries, RuntimeEntry.ResourceCleanup);
         emitOwnedResources(use code, runtimeEntry(entries, RuntimeEntry.ResourceAttach), runtimeEntry(entries, RuntimeEntry.ResourceDetach),

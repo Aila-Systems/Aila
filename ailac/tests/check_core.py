@@ -556,6 +556,7 @@ def check_source(profile, work, compiler):
     check_text_sources(profile, work, compiler, flags)
     check_buffer_sources(profile, work, compiler, flags)
     check_file_sources(profile, work, compiler, flags)
+    check_stream_paths(profile, work, compiler, flags)
     check_raw_files(profile, work, compiler, flags)
     check_raw_process(profile, work, compiler, flags)
     check_raw_arenas(profile, work, compiler, flags)
@@ -2433,6 +2434,108 @@ write(65);
     print(f"{profile}: {len(cases)} differential file programs, file contents and descriptor cleanup PASS", flush=True)
 
 
+def check_stream_paths(profile, work, compiler, flags):
+    import resource
+
+    directory = work / "stream paths"
+    directory.mkdir()
+    source = directory / "main.aila"
+    reference = directory / "reference"
+    image = directory / "native"
+    artifacts = (reference, image)
+    first = directory / "первый input"
+    second = directory / "второй input"
+    previous = directory / "previous output"
+    output = directory / "новый output"
+    missing = directory / "missing file"
+    first.write_bytes(b"AB")
+    second.write_bytes(bytes(range(256)) * 37)
+    previous.write_bytes(b"untouched")
+
+    def build(body):
+        source.write_text(body)
+        expect(run(work / "seed", *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, image), 0)
+
+    def limit_descriptors():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (12, 12))
+
+    build(r"""
+if (argument(1, 1000) < 1 || argument(2, 6000) < 1 || argument(3, 11000) < 1 ||
+    argument(4, 16000) < 1 || argument(5, 21000) < 1) { fail(); }
+if (read() !== 83 || inputFrom(1000) !== 0 || read() !== 65) { fail(); }
+try { inputFrom(21000); fail(); } catch (reason) { if (reason !== -1013) { throw reason; } }
+if (read() !== 66 || read() !== -1) { fail(); }
+let attempt = 0;
+while (attempt < 40) {
+    inputFrom(1000);
+    if (read() !== 65) { fail(); }
+    attempt = attempt + 1;
+}
+inputFrom(6000);
+if (outputTo(11000) !== 0) { fail(); }
+write(255);
+outputTo(16000);
+memory[16000] = 0; // the selected path has already been copied
+let current = read();
+while (current >= 0) { write(current); current = read(); }
+if (argument(6, 21000) >= 0) { fail(); }
+""")
+    paths = (first, second, previous, output, missing)
+    payload = b"\xff" + second.read_bytes()
+    for artifact in artifacts:
+        expect(run(artifact, *paths, "reject", input=b"S", preexec_fn=limit_descriptors), 2, b"program rejected its input (fail)")
+        assert not output.exists()
+        expect(run(artifact, *paths, input=b"S", preexec_fn=limit_descriptors, umask=0o027), 0)
+        assert output.read_bytes() == payload and stat.S_IMODE(output.stat().st_mode) == 0o750
+        assert previous.read_bytes() == b"untouched"
+        expect(run(artifact, *paths, "reject", input=b"S", preexec_fn=limit_descriptors), 2, b"program rejected its input (fail)")
+        assert output.read_bytes() == payload
+        output.unlink()
+
+    build(r"""
+memory[1048575] = 65;
+try { inputFrom(1048575); fail(); } catch (reason) { if (reason !== -1004) { throw reason; } }
+memory[1] = -1;
+try { inputFrom(1); fail(); } catch (reason) { if (reason !== -1008) { throw reason; } }
+try { outputTo(2); fail(); } catch (reason) { if (reason !== -1012) { throw reason; } }
+let i = 0;
+while (i < 4096) { memory[10000 + i] = 65; i = i + 1; }
+try { outputTo(10000); fail(); } catch (reason) { if (reason !== -1012) { throw reason; } }
+memory[14095] = 0;
+if (outputTo(10000) !== 0) { fail(); }
+if (argument(1, 1000) < 1) { fail(); }
+outputTo(1000);
+""")
+    for artifact in artifacts:
+        expect(run(artifact, missing / "uncreatable"), 2, b"cannot open file")
+        expect(run(artifact, output), 0)
+        assert output.is_file() and not output.read_bytes()
+        output.unlink()
+
+    # A rejected output path used to overwrite the previous name during copying.
+    build(r"""
+if (argument(1, 1000) < 1) { fail(); }
+outputTo(1000);
+try { outputTo(6000); fail(); } catch (reason) { if (reason !== -1012) { throw reason; } }
+write("new payload");
+""")
+    expect(run(reference, previous), 0, stdout=b"new payload")
+    assert previous.read_bytes() == b"untouched"
+    expect(run(image, previous), 0)
+    assert previous.read_bytes() == b"new payload"
+
+    manifest = directory / "aila.toml"
+    manifest.write_text('[package]\nname = "stream-paths"\nversion = "1"\nmode = "safe"\n')
+    earlier = image.read_bytes()
+    for name in ("inputFrom", "outputTo"):
+        source.write_text(f"{name}(0);\n")
+        expect(run(compiler, "source", "compile", source, image, "--manifest-path", manifest), 2,
+               os.fsencode(source) + f":1:1: SAFE001 raw operation is unavailable in safe mode '{name}'".encode())
+    assert image.read_bytes() == earlier
+    print(f"{profile}: redirected streams, binary data, path faults, descriptor reuse and output preservation PASS", flush=True)
+
+
 def check_raw_files(profile, work, compiler, flags):
     source = ROOT / "tests/raw_files.aila"
     reference = work / "reference-raw-files"
@@ -4249,6 +4352,11 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     echo_data = bytes(range(256)) * 67
     cases = (
         ("echo and output growth", assembled_echo.stdout, echo_data, (0, echo_data, b"")),
+        ("historical empty input path", core(("lit", 1, 0), ("input", 1), "halt"),
+         b"", (2, b"", b"empty file path or path too long\n")),
+        ("historical invalid output path cell",
+         core(("lit", 1, 3), ("lit", 2, 256), ("store", 1, 2), ("out", 1), "halt"),
+         b"", (2, b"", b"write expects a byte in 0..256\n")),
         ("historical calls", recorded_calls, b"", (0, b"BBC", b"")),
         ("historical atomic cells and argc boundary",
          core(("lit", 1, 12), ("lit", 2, 65), ("store", 1, 2), ("lit", 3, 1),
