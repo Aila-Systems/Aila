@@ -4595,8 +4595,13 @@ if __name__ == "__main__":
     with (ROOT / "spec/core.tsv").open(newline="") as source:
         catalog = list(csv.DictReader(source, delimiter="\t"))
     with TemporaryDirectory(prefix="ailac-core-check-") as directory:
-        work = Path(directory)
-        reference = reference_program(work)
-        linker = reference_linker(work)
+        fixtures = Path(directory)
+        reference = reference_program(fixtures)
+        linker = reference_linker(fixtures)
         for profile in ("debug", "release"):
+            work = fixtures / profile
+            work.mkdir()
+            shutil.copy2(fixtures / "seed", work / "seed")
+            shutil.copy2(fixtures / "core-assembler", work / "core-assembler")
+            (work / "stdlib").symlink_to(REFERENCE / "stdlib", target_is_directory=True)
             check_profile(profile, work, reference, linker, catalog)

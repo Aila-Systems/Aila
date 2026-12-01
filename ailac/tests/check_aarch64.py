@@ -1,4 +1,4 @@
-"""Compare scalar Linux ELF execution across the rewritten and reference backends."""
+"""Exercise AArch64 Linux executables and the Aila build tool under QEMU."""
 
 import argparse
 import csv
@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import struct
+from shlex import quote
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -66,6 +67,37 @@ def check_arm_builder(profile, work, compiler, runner, flags, manifest):
     expect(tested, 0, b"PASS smoke.aila")
     assert tested.stderr.splitlines()[-1] == b"1 passed, 0 failed", tested
     print(f"{profile}: AArch64-built aila-build creates, plans, checks, runs and tests a package PASS", flush=True)
+    check_arm_workspace(profile, work, compiler, runner, flags, builder)
+
+
+def check_arm_workspace(profile, work, compiler, runner, flags, builder):
+    # Keep recursive builder launches inside QEMU when the host lacks binfmt registration.
+    launcher = work / "arm-builder-launcher"
+    launcher.write_text(f'#!/bin/sh\nexec {quote(str(runner))} -0 "$0" {quote(str(builder))} "$@"\n')
+    launcher.chmod(0o755)
+    workspace = work / "arm-workspace"
+    members = {"alpha": 65, "beta": 66}
+    for name, value in members.items():
+        package = workspace / name
+        (package / "src").mkdir(parents=True)
+        (package / "aila.toml").write_text(f'[package]\nname = "{name}"\nversion = "1.0.0"\nmode = "safe"\n')
+        (package / "src/main.aila").write_text(f"write({value});\n")
+    (workspace / "aila.toml").write_text('[workspace]\nmembers = ["alpha", "beta"]\ntarget-dir = "output"\n')
+    target = ("--workspace", "--target", ARM, *flags)
+    plan = run(launcher, compiler, "plan", *target, cwd=workspace)
+    assert plan.returncode == 0 and not plan.stderr, plan
+    plans = [json.loads(line) for line in plan.stdout.splitlines()]
+    assert [Path(item["manifest"]).parent.name for item in plans] == list(members), plans
+    assert all(item["target"] == ARM and item["profile"] == profile for item in plans), plans
+    output = workspace / "output"
+    assert not output.exists()
+    result = run(launcher, compiler, "build", *target, "--jobs", "2", cwd=workspace)
+    assert result.returncode == 0 and not result.stdout, result
+    for name, value in members.items():
+        image = output / name / ARM / profile / name
+        check_elf(image)
+        expect(run(runner, image), 0, stdout=bytes([value]))
+    print(f"{profile}: AArch64-built aila-build plans and builds a workspace with two jobs PASS", flush=True)
 
 
 def check(compiler, runner, profile):
