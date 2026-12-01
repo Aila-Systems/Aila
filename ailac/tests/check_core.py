@@ -3920,6 +3920,77 @@ const last = empty.slice(0, 0);
 if (last.length() !== 0) { fail(); }
 write(65);
 ''',
+        '''function first(view queue: Deque<i64>) -> i64 { return queue.at(0); }
+function enqueue(use queue: Deque<i64>, value: i64) { (use queue).pushBack(value); }
+const queue = new Deque<i64>(13);
+let index = 0;
+while (index < 8) { enqueue(use queue, index); index = index + 1; }
+let expected = 0;
+while (expected < 5) {
+    const front = (use queue).popFront();
+    match front { Some(value) { if (value !== expected) { fail(); } } None { fail(); } }
+    expected = expected + 1;
+}
+while (index < 13) { (use queue).pushBack(index); index = index + 1; }
+if ((use queue).pushFront(-2) !== 0 || first(view queue) !== -2 || queue.length() !== 9) { fail(); }
+index = 1;
+while (index < 9) { if (queue.at(index) !== index + 4) { fail(); } index = index + 1; }
+if ((use queue).set(2, -4) !== 0 || (use queue).removeAt(0) !== -2) { fail(); }
+match queue.get(1) { Some(value) { if (value !== -4) { fail(); } } None { fail(); } }
+const back = (use queue).popBack();
+match back { Some(value) { if (value !== 12) { fail(); } } None { fail(); } }
+const front = (use queue).popFront();
+match front { Some(value) { if (value !== 5) { fail(); } } None { fail(); } }
+if (queue.length() !== 6 || first(view queue) !== -4 || queue.at(5) !== 11) { fail(); }
+if ((use queue).clear() !== 0 || queue.length() !== 0) { fail(); }
+const cleared = (use queue).popBack();
+match cleared { None {} Some(value) { fail(); } }
+(use queue).pushFront(67);
+(use queue).pushBack(41);
+if (queue.length() !== 2 || queue.at(0) !== 67 || queue.at(1) !== 41) { fail(); }
+write(65);
+''',
+        '''record Reading { label: Bytes; sequence: u32; }
+const queue = new Deque<Option<Reading>>(1);
+const reading = Reading { label: Bytes("A"), sequence: 0xffffffffu32 };
+const saved = Option<Reading>.Some(reading);
+(use queue).pushFront(saved);
+try { (use queue).pushBack(saved); fail(); } catch (reason) { if (reason !== -28) { fail(); } }
+try { (use queue).pushFront(saved); fail(); } catch (reason) { if (reason !== -28) { fail(); } }
+try { (use queue).set(-1, saved); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+try { const missing = queue.at(1); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+try { (use queue).removeAt(1); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+match queue.get(-1) { None {} Some(value) { fail(); } }
+if (queue.length() !== 1 || queue.at(0) !== saved) { fail(); }
+const back = (use queue).popBack();
+match back { Some(value) { if (value !== saved) { fail(); } } None { fail(); } }
+const front = (use queue).popFront();
+match front { None {} Some(value) { fail(); } }
+const empty = new Deque<bool>(0);
+try { (use empty).pushBack(false); fail(); } catch (reason) { if (reason !== -28) { fail(); } }
+try { const bad = new Deque<bool>(-1); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+try { const bad = new Deque<bool>(1431655765); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+match empty.get(0) { None {} Some(value) { fail(); } }
+write(65);
+''',
+        '''const queue = new Deque<u64>(1431655764);
+let index = 0;
+while (index < 4096) { (use queue).pushBack(u64(index)); index = index + 1; }
+let expected = 0;
+while (expected < 4093) {
+    const front = (use queue).popFront();
+    match front { Some(value) { if (value !== u64(expected)) { fail(); } } None { fail(); } }
+    expected = expected + 1;
+}
+while (index < 16384) { (use queue).pushBack(u64(index)); index = index + 1; }
+if (queue.length() !== index - expected) { fail(); }
+let position = 0;
+while (position < queue.length()) {
+    if (queue.at(position) !== u64(expected + position)) { fail(); }
+    position = position + 1;
+}
+write(65);
+''',
     )
     for program in cases:
         source.write_text(program)
@@ -3944,6 +4015,10 @@ write(65);
         ("const a = ^new List<i64>();", "wrong number of arguments 'List'"),
         ("const a = new List<i64^,u64>(3);", "unexpected punctuation or end of input"),
         ("const a = ^new List(3);", "OOP001 expected a class 'List'"),
+        ("const a = new Deque<i64>(3); a^.pushBack(1);", "OOP019 argument mode must match view, use or take 'pushBack'"),
+        ("const a = new Deque<i64>(3); (use a).pushFront(^1u8);", "TYPE001 expected 'i64', found 'u8'"),
+        ("const a = new Deque<i64>(3); a^.slice(0, 1);", "OOP014 unknown object method 'slice'"),
+        ("const a = ^new Deque<List<i64>>(4);", "GEN001 generic elements require a scalar or immutable snapshot, found 'List<i64>'"),
     )
     previous = binary.read_bytes()
     prefix = os.fsencode(source) + b":"
@@ -3956,7 +4031,7 @@ write(65);
         assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
         expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic)
         assert binary.read_bytes() == previous
-    print(f"{profile}: {len(cases)} differential List/Slice programs and {len(errors)} diagnostics PASS", flush=True)
+    print(f"{profile}: {len(cases)} differential List/Slice/Deque programs and {len(errors)} diagnostics PASS", flush=True)
 
 
 def check_table_sources(profile, work, compiler, flags, *, target=(), runner=()):

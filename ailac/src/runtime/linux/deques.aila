@@ -1,0 +1,280 @@
+import { collectionMaximumLength } from "../../core/collection_layout.aila";
+import { recordHeaderBytes } from "../../core/record_values.aila";
+import { dequeMarker, sequenceFields, sequenceLengthOffset, sequenceLimitOffset, sequenceStartOffset,
+    sequenceStorageOffset, sequenceTagOffset } from "../../core/sequence_layout.aila";
+import { dequeAt, dequeClear, dequeGet, dequeLength, dequePopBack, dequePopFront, dequePushBack, dequePushFront,
+    dequeRemoveAt, dequeSet } from "../../core/sequence_operations.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { RuntimeCondition, RuntimeMachine, RuntimeRegister, emitArenaAddress } from "./runtime_machine.aila";
+
+record DequeRoutines { span: i64; reserve: i64; allocate: i64; some: i64; bounds: i64; full: i64; }
+
+function returnZero(use code: MachineCode, view machine: RuntimeMachine) {
+    (view machine).immediate(use code, RuntimeRegister.Value, 0);
+    (view machine).returnToCaller(use code);
+}
+
+// Value enters as a handle and returns as the descriptor address. Owner
+// points at the ring cells. Next, Temporary and Frame are length, head and
+// capacity. Argument, Scope and Parent remain available to callers.
+function emitSpan(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    const empty = (use code).newLabel();
+    (view machine).recordAddress(use code, invalid);
+    (view machine).compareImmediate(use code, RuntimeRegister.Count, sequenceFields());
+    (view machine).branch(use code, RuntimeCondition.NotEqual, invalid);
+    (view machine).load(use code, RuntimeRegister.Count, RuntimeRegister.Value, sequenceTagOffset());
+    (view machine).compareImmediate(use code, RuntimeRegister.Count, dequeMarker());
+    (view machine).branch(use code, RuntimeCondition.NotEqual, invalid);
+    (view machine).load(use code, RuntimeRegister.Owner, RuntimeRegister.Value, sequenceStorageOffset());
+    (view machine).test(use code, RuntimeRegister.Owner);
+    (view machine).branch(use code, RuntimeCondition.Equal, empty);
+
+    (view machine).push(use code, RuntimeRegister.Value);
+    (view machine).move(use code, RuntimeRegister.Value, RuntimeRegister.Owner);
+    (view machine).recordAddress(use code, invalid);
+    (view machine).address(use code, RuntimeRegister.Owner, RuntimeRegister.Value, recordHeaderBytes());
+    (view machine).move(use code, RuntimeRegister.Frame, RuntimeRegister.Count);
+    (view machine).pop(use code, RuntimeRegister.Value);
+    (view machine).load(use code, RuntimeRegister.Count, RuntimeRegister.Value, sequenceLimitOffset());
+    (view machine).compareImmediate(use code, RuntimeRegister.Count, collectionMaximumLength());
+    (view machine).branch(use code, RuntimeCondition.Above, invalid);
+    (view machine).compare(use code, RuntimeRegister.Frame, RuntimeRegister.Count);
+    (view machine).branch(use code, RuntimeCondition.Above, invalid);
+    (view machine).load(use code, RuntimeRegister.Next, RuntimeRegister.Value, sequenceLengthOffset());
+    (view machine).compare(use code, RuntimeRegister.Next, RuntimeRegister.Frame);
+    (view machine).branch(use code, RuntimeCondition.Above, invalid);
+    (view machine).load(use code, RuntimeRegister.Temporary, RuntimeRegister.Value, sequenceStartOffset());
+    (view machine).compare(use code, RuntimeRegister.Temporary, RuntimeRegister.Frame);
+    (view machine).branch(use code, RuntimeCondition.AtLeast, invalid);
+    (view machine).returnToCaller(use code);
+
+    (use code).bind(empty);
+    (view machine).load(use code, RuntimeRegister.Count, RuntimeRegister.Value, sequenceLimitOffset());
+    (view machine).compareImmediate(use code, RuntimeRegister.Count, collectionMaximumLength());
+    (view machine).branch(use code, RuntimeCondition.Above, invalid);
+    (view machine).load(use code, RuntimeRegister.Next, RuntimeRegister.Value, sequenceLengthOffset());
+    (view machine).load(use code, RuntimeRegister.Temporary, RuntimeRegister.Value, sequenceStartOffset());
+    (view machine).move(use code, RuntimeRegister.Count, RuntimeRegister.Next);
+    (view machine).testEither(use code, RuntimeRegister.Count, RuntimeRegister.Temporary);
+    (view machine).branch(use code, RuntimeCondition.NotEqual, invalid);
+    (view machine).immediate(use code, RuntimeRegister.Frame, 0);
+    (view machine).returnToCaller(use code);
+}
+
+// The index is below twice the capacity, so one subtraction wraps it.
+function emitWrap(use code: MachineCode, view machine: RuntimeMachine, index: RuntimeRegister) {
+    const wrapped = (use code).newLabel();
+    (view machine).compare(use code, index, RuntimeRegister.Frame);
+    (view machine).branch(use code, RuntimeCondition.Below, wrapped);
+    (view machine).subtract(use code, index, RuntimeRegister.Frame);
+    (use code).bind(wrapped);
+}
+
+function emitAdvance(use code: MachineCode, view machine: RuntimeMachine, index: RuntimeRegister) {
+    (view machine).addImmediate(use code, index, 1);
+    emitWrap(use code, view machine, index);
+}
+
+function emitIndex(use code: MachineCode, view machine: RuntimeMachine) {
+    (view machine).add(use code, RuntimeRegister.Argument, RuntimeRegister.Temporary);
+    emitWrap(use code, view machine, RuntimeRegister.Argument);
+}
+
+// Ensure one free cell and return the span. On growth, walk the old ring in
+// logical order and publish the replacement only after allocation and copying.
+function emitReserve(use code: MachineCode, view machine: RuntimeMachine, routines: DequeRoutines) {
+    const ready = (use code).newLabel();
+    const growth = (use code).newLabel();
+    const capped = (use code).newLabel();
+    const copy = (use code).newLabel();
+    const copied = (use code).newLabel();
+    (view machine).push(use code, RuntimeRegister.Value);
+    (view machine).call(use code, routines.span);
+    (view machine).load(use code, RuntimeRegister.Count, RuntimeRegister.Value, sequenceLimitOffset());
+    (view machine).compare(use code, RuntimeRegister.Next, RuntimeRegister.Count);
+    (view machine).branch(use code, RuntimeCondition.AtLeast, routines.full);
+    (view machine).compare(use code, RuntimeRegister.Next, RuntimeRegister.Frame);
+    (view machine).branch(use code, RuntimeCondition.Below, ready);
+
+    (view machine).add(use code, RuntimeRegister.Frame, RuntimeRegister.Frame);
+    (view machine).compareImmediate(use code, RuntimeRegister.Frame, 8);
+    (view machine).branch(use code, RuntimeCondition.AtLeast, growth);
+    (view machine).immediate(use code, RuntimeRegister.Frame, 8);
+    (use code).bind(growth);
+    (view machine).compare(use code, RuntimeRegister.Frame, RuntimeRegister.Count);
+    (view machine).branch(use code, RuntimeCondition.AtMost, capped);
+    (view machine).move(use code, RuntimeRegister.Frame, RuntimeRegister.Count);
+    (use code).bind(capped);
+
+    (view machine).push(use code, RuntimeRegister.Frame);
+    (view machine).move(use code, RuntimeRegister.Value, RuntimeRegister.Frame);
+    (view machine).call(use code, routines.allocate);
+    (view machine).move(use code, RuntimeRegister.Argument, RuntimeRegister.Value);
+    (view machine).peek(use code, RuntimeRegister.Value, 1);
+    (view machine).call(use code, routines.span);
+    emitArenaAddress(use code, view machine, RuntimeRegister.Scope, RuntimeRegister.Argument);
+    (view machine).addImmediate(use code, RuntimeRegister.Scope, recordHeaderBytes());
+    (view machine).immediate(use code, RuntimeRegister.Parent, 0);
+    (use code).bind(copy);
+    (view machine).compare(use code, RuntimeRegister.Parent, RuntimeRegister.Next);
+    (view machine).branch(use code, RuntimeCondition.Equal, copied);
+    (view machine).loadCellAt(use code, RuntimeRegister.Count, RuntimeRegister.Owner, RuntimeRegister.Temporary);
+    (view machine).storeCellAt(use code, RuntimeRegister.Count, RuntimeRegister.Scope, RuntimeRegister.Parent);
+    emitAdvance(use code, view machine, RuntimeRegister.Temporary);
+    (view machine).addImmediate(use code, RuntimeRegister.Parent, 1);
+    (view machine).jump(use code, copy);
+    (use code).bind(copied);
+    (view machine).move(use code, RuntimeRegister.Owner, RuntimeRegister.Scope);
+    (view machine).immediate(use code, RuntimeRegister.Temporary, 0);
+    (view machine).store(use code, RuntimeRegister.Temporary, RuntimeRegister.Value, sequenceStartOffset());
+    (view machine).store(use code, RuntimeRegister.Argument, RuntimeRegister.Value, sequenceStorageOffset());
+    (view machine).pop(use code, RuntimeRegister.Frame);
+    (use code).bind(ready);
+    (view machine).discard(use code, 1);
+    (view machine).returnToCaller(use code);
+}
+
+function emitElement(use code: MachineCode, view machine: RuntimeMachine, routines: DequeRoutines, optional: bool) {
+    let absent = routines.bounds;
+    if (optional) { absent = (use code).newLabel(); }
+    (view machine).call(use code, routines.span);
+    (view machine).compare(use code, RuntimeRegister.Argument, RuntimeRegister.Next);
+    (view machine).branch(use code, RuntimeCondition.AtLeast, absent);
+    emitIndex(use code, view machine);
+    (view machine).loadCellAt(use code, RuntimeRegister.Value, RuntimeRegister.Owner, RuntimeRegister.Argument);
+    if (optional) {
+        (view machine).jump(use code, routines.some);
+        (use code).bind(absent);
+        returnZero(use code, view machine);
+    } else { (view machine).returnToCaller(use code); }
+}
+
+function emitPush(use code: MachineCode, view machine: RuntimeMachine, routines: DequeRoutines, front: bool) {
+    (view machine).push(use code, RuntimeRegister.Argument);
+    (view machine).call(use code, routines.reserve);
+    (view machine).pop(use code, RuntimeRegister.Scope);
+    if (front) {
+        const previous = (use code).newLabel();
+        (view machine).test(use code, RuntimeRegister.Temporary);
+        (view machine).branch(use code, RuntimeCondition.NotEqual, previous);
+        (view machine).move(use code, RuntimeRegister.Temporary, RuntimeRegister.Frame);
+        (use code).bind(previous);
+        (view machine).subtractImmediate(use code, RuntimeRegister.Temporary, 1);
+        (view machine).store(use code, RuntimeRegister.Temporary, RuntimeRegister.Value, sequenceStartOffset());
+        (view machine).move(use code, RuntimeRegister.Argument, RuntimeRegister.Temporary);
+    } else {
+        (view machine).move(use code, RuntimeRegister.Argument, RuntimeRegister.Next);
+        emitIndex(use code, view machine);
+    }
+    (view machine).storeCellAt(use code, RuntimeRegister.Scope, RuntimeRegister.Owner, RuntimeRegister.Argument);
+    (view machine).addImmediate(use code, RuntimeRegister.Next, 1);
+    (view machine).store(use code, RuntimeRegister.Next, RuntimeRegister.Value, sequenceLengthOffset());
+    returnZero(use code, view machine);
+}
+
+function emitPop(use code: MachineCode, view machine: RuntimeMachine, routines: DequeRoutines, front: bool) {
+    const empty = (use code).newLabel();
+    (view machine).push(use code, RuntimeRegister.Value);
+    (view machine).call(use code, routines.span);
+    (view machine).test(use code, RuntimeRegister.Next);
+    (view machine).branch(use code, RuntimeCondition.Equal, empty);
+    if (front) { (view machine).move(use code, RuntimeRegister.Argument, RuntimeRegister.Temporary); }
+    else {
+        (view machine).move(use code, RuntimeRegister.Argument, RuntimeRegister.Next);
+        (view machine).subtractImmediate(use code, RuntimeRegister.Argument, 1);
+        emitIndex(use code, view machine);
+    }
+    // Allocate the result first. The arena can move, so recover the span by handle.
+    (view machine).push(use code, RuntimeRegister.Argument);
+    (view machine).loadCellAt(use code, RuntimeRegister.Value, RuntimeRegister.Owner, RuntimeRegister.Argument);
+    (view machine).call(use code, routines.some);
+    (view machine).move(use code, RuntimeRegister.Scope, RuntimeRegister.Value);
+    (view machine).pop(use code, RuntimeRegister.Argument);
+    (view machine).pop(use code, RuntimeRegister.Value);
+    (view machine).call(use code, routines.span);
+    (view machine).immediate(use code, RuntimeRegister.Count, 0);
+    (view machine).storeCellAt(use code, RuntimeRegister.Count, RuntimeRegister.Owner, RuntimeRegister.Argument);
+    if (front) {
+        emitAdvance(use code, view machine, RuntimeRegister.Temporary);
+        (view machine).store(use code, RuntimeRegister.Temporary, RuntimeRegister.Value, sequenceStartOffset());
+    }
+    (view machine).subtractImmediate(use code, RuntimeRegister.Next, 1);
+    (view machine).store(use code, RuntimeRegister.Next, RuntimeRegister.Value, sequenceLengthOffset());
+    (view machine).move(use code, RuntimeRegister.Value, RuntimeRegister.Scope);
+    (view machine).returnToCaller(use code);
+
+    (use code).bind(empty);
+    (view machine).discard(use code, 1);
+    returnZero(use code, view machine);
+}
+
+function emitRemoveAt(use code: MachineCode, view machine: RuntimeMachine, routines: DequeRoutines) {
+    const shift = (use code).newLabel();
+    const removed = (use code).newLabel();
+    (view machine).call(use code, routines.span);
+    (view machine).compare(use code, RuntimeRegister.Argument, RuntimeRegister.Next);
+    (view machine).branch(use code, RuntimeCondition.AtLeast, routines.bounds);
+    (view machine).subtractImmediate(use code, RuntimeRegister.Next, 1);
+    (view machine).move(use code, RuntimeRegister.Parent, RuntimeRegister.Next);
+    (view machine).subtract(use code, RuntimeRegister.Parent, RuntimeRegister.Argument);
+    emitIndex(use code, view machine);
+    (view machine).loadCellAt(use code, RuntimeRegister.Scope, RuntimeRegister.Owner, RuntimeRegister.Argument);
+    (use code).bind(shift);
+    (view machine).test(use code, RuntimeRegister.Parent);
+    (view machine).branch(use code, RuntimeCondition.Equal, removed);
+    (view machine).move(use code, RuntimeRegister.Temporary, RuntimeRegister.Argument);
+    emitAdvance(use code, view machine, RuntimeRegister.Temporary);
+    (view machine).loadCellAt(use code, RuntimeRegister.Count, RuntimeRegister.Owner, RuntimeRegister.Temporary);
+    (view machine).storeCellAt(use code, RuntimeRegister.Count, RuntimeRegister.Owner, RuntimeRegister.Argument);
+    (view machine).move(use code, RuntimeRegister.Argument, RuntimeRegister.Temporary);
+    (view machine).subtractImmediate(use code, RuntimeRegister.Parent, 1);
+    (view machine).jump(use code, shift);
+    (use code).bind(removed);
+    (view machine).immediate(use code, RuntimeRegister.Count, 0);
+    (view machine).storeCellAt(use code, RuntimeRegister.Count, RuntimeRegister.Owner, RuntimeRegister.Argument);
+    (view machine).store(use code, RuntimeRegister.Next, RuntimeRegister.Value, sequenceLengthOffset());
+    (view machine).move(use code, RuntimeRegister.Value, RuntimeRegister.Scope);
+    (view machine).returnToCaller(use code);
+}
+
+export function emitDequeRuntime(use code: MachineCode, view machine: RuntimeMachine, first: i64, allocate: i64,
+    some: i64, bounds: i64, full: i64, invalid: i64) {
+        const routines = DequeRoutines { span: (use code).newLabel(), reserve: (use code).newLabel(),
+            allocate: allocate, some: some, bounds: bounds, full: full };
+        (use code).bind(routines.span);
+        emitSpan(use code, view machine, invalid);
+        (use code).bind(routines.reserve);
+        emitReserve(use code, view machine, routines);
+
+        (use code).bind(first + dequeLength());
+        (view machine).call(use code, routines.span);
+        (view machine).move(use code, RuntimeRegister.Value, RuntimeRegister.Next);
+        (view machine).returnToCaller(use code);
+        (use code).bind(first + dequeAt());
+        emitElement(use code, view machine, routines, false);
+        (use code).bind(first + dequeGet());
+        emitElement(use code, view machine, routines, true);
+        (use code).bind(first + dequeSet());
+        (view machine).call(use code, routines.span);
+        (view machine).compare(use code, RuntimeRegister.Argument, RuntimeRegister.Next);
+        (view machine).branch(use code, RuntimeCondition.AtLeast, bounds);
+        emitIndex(use code, view machine);
+        (view machine).storeCellAt(use code, RuntimeRegister.Scope, RuntimeRegister.Owner, RuntimeRegister.Argument);
+        returnZero(use code, view machine);
+        (use code).bind(first + dequePushFront());
+        emitPush(use code, view machine, routines, true);
+        (use code).bind(first + dequePushBack());
+        emitPush(use code, view machine, routines, false);
+        (use code).bind(first + dequePopFront());
+        emitPop(use code, view machine, routines, true);
+        (use code).bind(first + dequePopBack());
+        emitPop(use code, view machine, routines, false);
+        (use code).bind(first + dequeRemoveAt());
+        emitRemoveAt(use code, view machine, routines);
+        (use code).bind(first + dequeClear());
+        (view machine).call(use code, routines.span);
+        (view machine).immediate(use code, RuntimeRegister.Argument, 0);
+        (view machine).store(use code, RuntimeRegister.Argument, RuntimeRegister.Value, sequenceStartOffset());
+        (view machine).store(use code, RuntimeRegister.Argument, RuntimeRegister.Value, sequenceLengthOffset());
+        returnZero(use code, view machine);
+    }
