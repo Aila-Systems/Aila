@@ -1,4 +1,4 @@
-"""Source programs shared by the Linux native backend checks."""
+"""Source programs shared by the native backend checks."""
 
 SCALAR_CASES = (
     ("recursive calls", """

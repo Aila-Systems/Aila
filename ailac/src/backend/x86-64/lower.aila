@@ -12,8 +12,13 @@ import { sequenceArgumentCount } from "../../core/sequence_operations.aila";
 import { socketArgumentCount } from "../../core/socket_operations.aila";
 import { tableArgumentCount } from "../../core/table_operations.aila";
 import { MachineCode } from "../../machine/code.aila";
+import { WindowsApi } from "../../runtime/windows/abi.aila";
+import { emitWindowsConsole, emitWindowsStart } from "../../runtime/windows/console.aila";
+import { X86WindowsMemory } from "../../runtime/windows/memory.aila";
+import { X86Memory } from "../../runtime/x86-64/memory.aila";
+import { RuntimeRequirements, emitValues } from "../../runtime/x86-64/values.aila";
 import { guardCellIndex } from "../../runtime/linux/cells.aila";
-import { emitCoreRuntime, emitRuntimePrologue, runtimeRequirements, streamUsage } from "../../runtime/linux/core.aila";
+import { emitCoreRuntime, emitRuntimePrologue, streamUsage } from "../../runtime/linux/core.aila";
 import { RuntimeEntry, bufferRuntimeEntry, byteRuntimeEntry, commandRuntimeEntry, fileRuntimeEntry,
     rawHostRuntimeEntry, runtimeEntry, sequenceRuntimeEntry, socketRuntimeEntry, tableRuntimeEntry } from "../../runtime/linux/entries.aila";
 import { coreMemoryOffset, stackBoundary } from "../../runtime/linux/layout.aila";
@@ -268,8 +273,31 @@ function emitInstruction(use code: MachineCode, view program: CoreProgram, instr
     return true;
 }
 
-export function lowerCoreLinuxX86(use code: MachineCode, view program: CoreProgram, entries: i64, view hooks: CoreResourceHooks) -> i64 {
-    emitRuntimePrologue(use code, entries);
+record CoreUsage {
+    unsupported: i64;
+    records: bool;
+    bytes: bool;
+    buffers: bool;
+    files: bool;
+    sockets: bool;
+    sequences: bool;
+    tables: bool;
+    byteSpans: bool;
+    text: bool;
+    directories: bool;
+    commands: bool;
+    rawHost: bool;
+    inputPaths: bool;
+    outputPaths: bool;
+}
+
+function hostOperation(operation: CoreOperation) -> bool {
+    return operation === CoreOperation.FileCall || operation === CoreOperation.SocketCall ||
+        operation === CoreOperation.CommandCall || operation === CoreOperation.RawHostCall ||
+        operation === CoreOperation.Io || operation === CoreOperation.Ioargs;
+}
+
+function emitCoreInstructions(use code: MachineCode, view program: CoreProgram, entries: i64, resources: bool, linux: bool) -> CoreUsage {
     let instruction = 0;
     let records: bool = false;
     let bytes: bool = false;
@@ -292,9 +320,15 @@ export function lowerCoreLinuxX86(use code: MachineCode, view program: CoreProgr
         instruction = instruction + 1;
     }
     instruction = 0;
+    let unsupported = -1;
     while (instruction < program.instructionCount()) {
         (use code).bind(instruction);
         const operation = instructionOperation(program.opcode(instruction));
+        if (!linux && (hostOperation(operation) ||
+            ((operation === CoreOperation.Call || operation === CoreOperation.Apply) && program.operand(instruction, CoreOperandField.Second) !== 0))) {
+            unsupported = instruction;
+            break;
+        }
         if (recordValueOperation(operation)) {
             records = true;
         }
@@ -318,19 +352,48 @@ export function lowerCoreLinuxX86(use code: MachineCode, view program: CoreProgr
             byteSpans = true;
             if (program.operand(instruction, CoreOperandField.Third) === bytesUtf8ErrorOperation()) { text = true; }
         }
-        if (!emitInstruction(use code, view program, instruction, entries, hooks.enabled(), files || sockets, operation)) { return instruction; }
+        if (!emitInstruction(use code, view program, instruction, entries, resources, files || sockets, operation)) {
+            unsupported = instruction;
+            break;
+        }
         instruction = instruction + 1;
     }
-    jump(use code, runtimeEntry(entries, RuntimeEntry.Fallthrough));
-    const required = runtimeRequirements(records, bytes, buffers, files, sockets, sequences, tables, byteSpans);
-    const streams = streamUsage(inputPaths, outputPaths);
-    emitCoreRuntime(use code, entries, view hooks, required, text, directories, commands, streams);
-    const cellPath = runtimeEntry(entries, RuntimeEntry.CellPath);
-    if (inputPaths || outputPaths) { emitCellPath(use code, cellPath); }
-    if (rawHost) {
+    if (unsupported < 0) { jump(use code, runtimeEntry(entries, RuntimeEntry.Fallthrough)); }
+    return CoreUsage { unsupported: unsupported, records: records, bytes: bytes, buffers: buffers, files: files,
+        sockets: sockets, sequences: sequences, tables: tables, byteSpans: byteSpans,
+        text: text, directories: directories, commands: commands, rawHost: rawHost, inputPaths: inputPaths, outputPaths: outputPaths };
+}
+
+function valueRequirements(usage: CoreUsage) -> RuntimeRequirements {
+    const required = new RuntimeRequirements();
+    (use required).useValues(usage.records, usage.bytes, usage.buffers, usage.sequences, usage.tables, usage.byteSpans);
+    (use required).useDescriptors(usage.files, usage.sockets);
+    return give required;
+}
+
+export function lowerCoreLinuxX86(use code: MachineCode, view program: CoreProgram, entries: i64, view hooks: CoreResourceHooks) -> i64 {
+    emitRuntimePrologue(use code, entries);
+    const usage: CoreUsage = emitCoreInstructions(use code, view program, entries, hooks.enabled(), true);
+    if (usage.unsupported >= 0) { return usage.unsupported; }
+    const streams = streamUsage(usage.inputPaths, usage.outputPaths);
+    const required = valueRequirements(usage);
+    emitCoreRuntime(use code, entries, view hooks, view required, usage.text, usage.directories, usage.commands, streams);
+    if (usage.inputPaths || usage.outputPaths) { emitCellPath(use code, runtimeEntry(entries, RuntimeEntry.CellPath)); }
+    if (usage.rawHost) {
         const machine: RuntimeMachine = new X86RuntimeMachine();
         const abi = x86FileKernelAbi();
         emitRawServices(use code, view machine, view abi, entries);
     }
+    return -1;
+}
+
+export function lowerCoreWindowsX86(use code: MachineCode, view program: CoreProgram, entries: i64, view api: WindowsApi) -> i64 {
+    emitWindowsStart(use code, entries, view api);
+    const usage: CoreUsage = emitCoreInstructions(use code, view program, entries, false, false);
+    if (usage.unsupported >= 0) { return usage.unsupported; }
+    const allocator: X86Memory = new X86WindowsMemory(view api);
+    emitWindowsConsole(use code, entries, view api, view allocator, usage.inputPaths, usage.outputPaths);
+    const required = valueRequirements(usage);
+    emitValues(use code, entries, view required, usage.text, view allocator);
     return -1;
 }

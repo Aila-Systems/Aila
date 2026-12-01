@@ -1,0 +1,161 @@
+import { peStackReserve } from "../../artifact/pe.aila";
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, call, jump, load, loadByte,
+    movImmediate, movRegister, popRegister, pushRegister, returnFromCall, ripAddress, store, storeByte } from "../../backend/x86-64/encode.aila";
+import { emitRaise } from "../../backend/x86-64/frames.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { RuntimeEntry, runtimeEntry } from "../linux/entries.aila";
+import { inputDescriptor, ioScratch, outputLength, outputPointer, stackBoundary } from "../linux/layout.aila";
+import { emitFaults } from "../x86-64/diagnostics.aila";
+import { X86Memory } from "../x86-64/memory.aila";
+import { emitBufferedWrite } from "../x86-64/stdout.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, winStackArgument, zeroExtendDword } from "./abi.aila";
+import { emitWindowsArguments } from "./arguments.aila";
+import { processHeap, standardError, standardOutput, transferCount } from "./layout.aila";
+import { emitWindowsOutputDestination, emitWindowsStreams } from "./streams.aila";
+
+function emitHandle(use code: MachineCode, view api: WindowsApi, kind: i64, slot: i64) {
+    movImmediate(use code, Gpr.Rcx, kind);
+    callWin(use code, api.slot(WinFunction.StandardHandle));
+    store(use code, Gpr.Rax, Gpr.R15, slot);
+}
+
+export function emitWindowsStart(use code: MachineCode, entries: i64, view api: WindowsApi) {
+    ripAddress(use code, Gpr.R15, runtimeEntry(entries, RuntimeEntry.State));
+    // Keep Core frames on the operating system stack, with room for Win32
+    // calls and their guard pages below Core's own lower boundary.
+    address(use code, Gpr.Rax, Gpr.Rsp, 0 - peStackReserve() / 2);
+    store(use code, Gpr.Rax, Gpr.R15, stackBoundary());
+    movImmediate(use code, Gpr.R13, 0);
+    movImmediate(use code, Gpr.R14, 0);
+    movImmediate(use code, Gpr.Rbp, 0);
+    emitHandle(use code, view api, -10, inputDescriptor());
+    emitHandle(use code, view api, -11, standardOutput());
+    emitHandle(use code, view api, -12, standardError());
+    callWin(use code, api.slot(WinFunction.ProcessHeap));
+    store(use code, Gpr.Rax, Gpr.R15, processHeap());
+}
+
+function emitTransfer(use code: MachineCode, slot: i64) {
+    address(use code, Gpr.R9, Gpr.R15, transferCount());
+    movImmediate(use code, Gpr.Rax, 0);
+    store(use code, Gpr.Rax, Gpr.R9, 0);
+    beginWinCall(use code);
+    winStackArgument(use code, 4, Gpr.Rax); // synchronous I/O
+    callPreparedWin(use code, slot);
+    zeroExtendDword(use code, Gpr.Rax);
+}
+
+function emitRead(use code: MachineCode, entries: i64, view api: WindowsApi) {
+    const received = (use code).newLabel();
+    const eof = (use code).newLabel();
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.Read));
+    load(use code, Gpr.Rcx, Gpr.R15, inputDescriptor());
+    address(use code, Gpr.Rdx, Gpr.R15, ioScratch());
+    movImmediate(use code, Gpr.R8, 1);
+    emitTransfer(use code, api.slot(WinFunction.ReadFile));
+    branch(use code, Condition.NotEqual, received);
+    callWin(use code, api.slot(WinFunction.LastError));
+    zeroExtendDword(use code, Gpr.Rax);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 109); // ERROR_BROKEN_PIPE
+    branch(use code, Condition.Equal, eof);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 38); // ERROR_HANDLE_EOF
+    branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.InputFailure));
+    (use code).bind(eof);
+    movImmediate(use code, Gpr.Rax, -1);
+    returnFromCall(use code);
+    (use code).bind(received);
+    load(use code, Gpr.Rax, Gpr.R15, transferCount());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, eof);
+    loadByte(use code, Gpr.Rax, Gpr.R15, ioScratch());
+    returnFromCall(use code);
+}
+
+// RDI is the Win32 handle, RSI is the buffer and RDX is its remaining size.
+// The wrapper preserves all three inputs and returns a positive count or zero.
+function emitWriteChunk(use code: MachineCode, entry: i64, view api: WindowsApi) {
+    const sized = (use code).newLabel();
+    const done = (use code).newLabel();
+    (use code).bind(entry);
+    pushRegister(use code, Gpr.Rdx);
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movRegister(use code, Gpr.R8, Gpr.Rdx);
+    movImmediate(use code, Gpr.Rax, 0xffffffffi64); // WriteFile takes a DWORD count
+    aluRegister(use code, Alu.Compare, Gpr.R8, Gpr.Rax);
+    branch(use code, Condition.BelowOrEqual, sized);
+    movRegister(use code, Gpr.R8, Gpr.Rax);
+    (use code).bind(sized);
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    emitTransfer(use code, api.slot(WinFunction.WriteFile));
+    branch(use code, Condition.Equal, done);
+    load(use code, Gpr.Rax, Gpr.R15, transferCount());
+    (use code).bind(done);
+    popRegister(use code, Gpr.Rdx);
+    returnFromCall(use code);
+}
+
+function emitDiag(use code: MachineCode, entries: i64, writeChunk: i64) {
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.Diag));
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 255);
+    branch(use code, Condition.Above, runtimeEntry(entries, RuntimeEntry.BadByte));
+    storeByte(use code, Gpr.Rax, Gpr.R15, ioScratch());
+    load(use code, Gpr.Rdi, Gpr.R15, standardError());
+    address(use code, Gpr.Rsi, Gpr.R15, ioScratch());
+    movImmediate(use code, Gpr.Rdx, 1);
+    call(use code, writeChunk);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 1);
+    branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.DiagnosticFailure));
+    returnFromCall(use code);
+}
+
+function emitExit(use code: MachineCode, entries: i64, view api: WindowsApi, raise: i64, writeChunk: i64, inputPaths: bool, outputPaths: bool) {
+    const flush = (use code).newLabel();
+    const exit = (use code).newLabel();
+    const failed = (use code).newLabel();
+    const report = (use code).newLabel();
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.Halt));
+    movImmediate(use code, Gpr.Rbx, 0);
+    if (outputPaths) { emitWindowsOutputDestination(use code, view api, runtimeEntry(entries, RuntimeEntry.OpenFailure)); }
+    else { load(use code, Gpr.Rdi, Gpr.R15, standardOutput()); }
+    load(use code, Gpr.Rsi, Gpr.R15, outputPointer());
+    load(use code, Gpr.Rdx, Gpr.R15, outputLength());
+    (use code).bind(flush);
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.Equal, exit);
+    call(use code, writeChunk);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+    aluRegister(use code, Alu.Add, Gpr.Rsi, Gpr.Rax);
+    aluRegister(use code, Alu.Subtract, Gpr.Rdx, Gpr.Rax);
+    jump(use code, flush);
+    (use code).bind(failed);
+    aluRegister(use code, Alu.Test, Gpr.Rbx, Gpr.Rbx);
+    branch(use code, Condition.Equal, runtimeEntry(entries, RuntimeEntry.OutputFailure));
+    (use code).bind(exit);
+    movRegister(use code, Gpr.Rdi, Gpr.Rbx);
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.ProcessExit));
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    callWin(use code, api.slot(WinFunction.ExitProcess));
+    (use code).bind(report);
+    load(use code, Gpr.Rdi, Gpr.R15, standardError());
+    movImmediate(use code, Gpr.Rbx, 2);
+    jump(use code, flush);
+    emitFaults(use code, entries, raise, report, inputPaths || outputPaths);
+}
+
+export function emitWindowsConsole(use code: MachineCode, entries: i64, view api: WindowsApi, view allocator: X86Memory, inputPaths: bool, outputPaths: bool) {
+    const raise = (use code).newLabel();
+    const writeChunk = (use code).newLabel();
+    emitRead(use code, entries, view api);
+    emitWindowsStreams(use code, entries, view api, inputPaths, outputPaths);
+    emitWriteChunk(use code, writeChunk, view api);
+    emitDiag(use code, entries, writeChunk);
+    emitBufferedWrite(use code, entries, view allocator);
+    emitWindowsArguments(use code, entries, view api);
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.ProcessId));
+    callWin(use code, api.slot(WinFunction.ProcessId));
+    zeroExtendDword(use code, Gpr.Rax);
+    returnFromCall(use code);
+    emitExit(use code, entries, view api, raise, writeChunk, inputPaths, outputPaths);
+    emitRaise(use code, raise, -1);
+}

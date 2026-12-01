@@ -1,0 +1,97 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, copyByteString, load, movImmediate,
+    movRegister, returnFromCall, store } from "../../backend/x86-64/encode.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { RuntimeEntry, runtimeEntry } from "../linux/entries.aila";
+import { descriptorScratch, inputDescriptor } from "../linux/layout.aila";
+import { emitCellPath } from "../linux/raw_cells.aila";
+import { stageStreamPath } from "../x86-64/stream_path.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, winStackArgument, zeroExtendDword } from "./abi.aila";
+import { ownsInput, standardOutput, wideOutputPath, widePathScratch, widePathUnits } from "./layout.aila";
+
+function stageWidePath(use code: MachineCode, entries: i64, view api: WindowsApi) {
+    const badPath = runtimeEntry(entries, RuntimeEntry.BadPath);
+    stageStreamPath(use code, runtimeEntry(entries, RuntimeEntry.CellPath), runtimeEntry(entries, RuntimeEntry.BadAddress),
+        runtimeEntry(entries, RuntimeEntry.BadByte), badPath);
+    movImmediate(use code, Gpr.Rcx, 65001); // CP_UTF8
+    movImmediate(use code, Gpr.Rdx, 8); // MB_ERR_INVALID_CHARS
+    address(use code, Gpr.R8, Gpr.R15, descriptorScratch());
+    movImmediate(use code, Gpr.R9, -1); // include the terminating NUL
+    beginWinCall(use code);
+    address(use code, Gpr.Rax, Gpr.R15, widePathScratch());
+    winStackArgument(use code, 4, Gpr.Rax);
+    movImmediate(use code, Gpr.Rax, widePathUnits());
+    winStackArgument(use code, 5, Gpr.Rax);
+    callPreparedWin(use code, api.slot(WinFunction.Utf8ToWide));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, badPath);
+}
+
+function openStream(use code: MachineCode, view api: WindowsApi, path: i64, writeMode: bool, failed: i64) {
+    address(use code, Gpr.Rcx, Gpr.R15, path);
+    let access = 0x80000000i64; // GENERIC_READ
+    let disposition = 3; // OPEN_EXISTING
+    if (writeMode) {
+        access = 0x40000000; // GENERIC_WRITE
+        disposition = 2; // CREATE_ALWAYS
+    }
+    movImmediate(use code, Gpr.Rdx, access);
+    movImmediate(use code, Gpr.R8, 7); // share read, write and delete
+    movImmediate(use code, Gpr.R9, 0); // default security attributes
+    beginWinCall(use code);
+    movImmediate(use code, Gpr.Rax, disposition);
+    winStackArgument(use code, 4, Gpr.Rax);
+    movImmediate(use code, Gpr.Rax, 0x80); // FILE_ATTRIBUTE_NORMAL
+    winStackArgument(use code, 5, Gpr.Rax);
+    movImmediate(use code, Gpr.Rax, 0);
+    winStackArgument(use code, 6, Gpr.Rax);
+    callPreparedWin(use code, api.slot(WinFunction.CreateFile));
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, -1); // INVALID_HANDLE_VALUE
+    branch(use code, Condition.Equal, failed);
+}
+
+function emitInputRedirect(use code: MachineCode, entries: i64, view api: WindowsApi) {
+    const opened = (use code).newLabel();
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.InputRedirect));
+    stageWidePath(use code, entries, view api);
+    openStream(use code, view api, widePathScratch(), false, runtimeEntry(entries, RuntimeEntry.OpenFailure));
+    movRegister(use code, Gpr.Rbx, Gpr.Rax);
+    load(use code, Gpr.Rcx, Gpr.R15, ownsInput());
+    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+    branch(use code, Condition.Equal, opened);
+    load(use code, Gpr.Rcx, Gpr.R15, inputDescriptor());
+    callWin(use code, api.slot(WinFunction.CloseHandle));
+    (use code).bind(opened);
+    store(use code, Gpr.Rbx, Gpr.R15, inputDescriptor());
+    movImmediate(use code, Gpr.Rcx, 1);
+    store(use code, Gpr.Rcx, Gpr.R15, ownsInput());
+    returnFromCall(use code);
+}
+
+function emitOutputRedirect(use code: MachineCode, entries: i64, view api: WindowsApi) {
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.OutputRedirect));
+    stageWidePath(use code, entries, view api);
+    // Conversion finishes before switching the pending destination.
+    address(use code, Gpr.Rdi, Gpr.R15, wideOutputPath());
+    address(use code, Gpr.Rsi, Gpr.R15, widePathScratch());
+    movRegister(use code, Gpr.Rcx, Gpr.Rax);
+    aluRegister(use code, Alu.Add, Gpr.Rcx, Gpr.Rcx);
+    copyByteString(use code);
+    returnFromCall(use code);
+}
+
+export function emitWindowsStreams(use code: MachineCode, entries: i64, view api: WindowsApi, inputPaths: bool, outputPaths: bool) {
+    if (inputPaths || outputPaths) { emitCellPath(use code, runtimeEntry(entries, RuntimeEntry.CellPath)); }
+    if (inputPaths) { emitInputRedirect(use code, entries, view api); }
+    if (outputPaths) { emitOutputRedirect(use code, entries, view api); }
+}
+
+export function emitWindowsOutputDestination(use code: MachineCode, view api: WindowsApi, failed: i64) {
+    const ready = (use code).newLabel();
+    load(use code, Gpr.Rdi, Gpr.R15, standardOutput());
+    load(use code, Gpr.Rax, Gpr.R15, wideOutputPath());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, ready);
+    openStream(use code, view api, wideOutputPath(), true, failed);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    (use code).bind(ready);
+}

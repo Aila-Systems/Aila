@@ -1,0 +1,139 @@
+import { BinaryWriter } from "std/binary";
+import { appendBytes, bufferLength } from "std/bytes";
+import { Transfer, Writer, writeAll } from "std/stream";
+import { MachineCode } from "../machine/code.aila";
+import { PeImports, bindPeImports, encodePeImports, padPeBuffer } from "./pe_imports.aila";
+
+function sectionAlignment() -> i64 { return 4096; }
+function dosHeaderSize() -> i64 { return 64; }
+function fileAlignment() -> i64 { return 512; }
+function directoryCount() -> i64 { return 16; }
+function optionalHeaderSize() -> i64 { return 112 + directoryCount() * 8; }
+function imageBase() -> i64 { return 0x140000000i64; }
+function imageConsoleSubsystem() -> u16 { return 3u16; }
+export function peStackReserve() -> i64 { return 64 * 1024 * 1024; }
+
+function aligned(value: i64, alignment: i64) -> i64 {
+    return (value + alignment - 1) / alignment * alignment;
+}
+
+record PeLayout {
+    textSize: i64;
+    textFileSize: i64;
+    importsRva: i64;
+    importsSize: i64;
+    importsFileOffset: i64;
+    importsFileSize: i64;
+    stateRva: i64;
+    stateSize: i64;
+    imageSize: i64;
+}
+
+function textRva() -> i64 { return sectionAlignment(); }
+
+function layout(codeSize: i64, importsSize: i64, stateSize: i64) -> PeLayout {
+    const textFileSize = aligned(codeSize, fileAlignment());
+    const importsRva = aligned(textRva() + codeSize, sectionAlignment());
+    const importsFileSize = aligned(importsSize, fileAlignment());
+    const stateRva = aligned(importsRva + importsSize, sectionAlignment());
+    const imageSize = aligned(stateRva + stateSize, sectionAlignment());
+    // RIP-relative references and the PE32+ image both use this limit.
+    if (imageSize >= 2147483648i64) { throw -34; }
+    return PeLayout { textSize: codeSize, textFileSize: textFileSize, importsRva: importsRva, importsSize: importsSize,
+        importsFileOffset: fileAlignment() + textFileSize, importsFileSize: importsFileSize, stateRva: stateRva,
+        stateSize: stateSize, imageSize: imageSize };
+}
+
+export function preparePeImage(use code: MachineCode, view imports: PeImports, state: i64, stateSize: i64) {
+    const place: PeLayout = layout((use code).size(), imports.size(), stateSize);
+    bindPeImports(use code, view imports, place.importsRva - textRva());
+    (use code).bindAt(state, place.stateRva - textRva());
+    (use code).resolveAt(imageBase() + textRva());
+}
+
+function directory(use buffer: Buffer<Byte>, view writer: BinaryWriter, rva: i64, size: i64) {
+    writer.writeU32(use buffer, u32(rva));
+    writer.writeU32(use buffer, u32(size));
+}
+
+function headers(use buffer: Buffer<Byte>, view writer: BinaryWriter, place: PeLayout, view imports: PeImports) {
+    appendBytes(use buffer, Bytes("MZ"));
+    padPeBuffer(use buffer, dosHeaderSize() - 4); // e_lfanew
+    writer.writeU32(use buffer, u32(dosHeaderSize()));
+    appendBytes(use buffer, Bytes("PE\0\0"));
+    writer.writeU16(use buffer, 0x8664u16); // AMD64
+    writer.writeU16(use buffer, 3u16); // .text, .idata, .bss
+    padPeBuffer(use buffer, bufferLength(use buffer) + 12); // zero time stamp and COFF symbols
+    writer.writeU16(use buffer, u16(optionalHeaderSize()));
+    writer.writeU16(use buffer, 0x23u16); // executable, large address aware, fixed base
+
+    writer.writeU16(use buffer, 0x20bu16); // PE32+
+    writer.writeU16(use buffer, 0u16); // linker version
+    writer.writeU32(use buffer, u32(place.textFileSize));
+    writer.writeU32(use buffer, u32(place.importsFileSize));
+    writer.writeU32(use buffer, u32(aligned(place.stateSize, fileAlignment())));
+    writer.writeU32(use buffer, u32(textRva())); // entry point
+    writer.writeU32(use buffer, u32(textRva())); // base of code
+    writer.writeI64(use buffer, imageBase());
+    writer.writeU32(use buffer, u32(sectionAlignment()));
+    writer.writeU32(use buffer, u32(fileAlignment()));
+    writer.writeU32(use buffer, 6u32); // OS version 6.0
+    writer.writeU32(use buffer, 0u32); // image version
+    writer.writeU32(use buffer, 6u32); // subsystem version 6.0
+    writer.writeU32(use buffer, 0u32); // reserved
+    writer.writeU32(use buffer, u32(place.imageSize));
+    writer.writeU32(use buffer, u32(fileAlignment()));
+    writer.writeU32(use buffer, 0u32); // optional checksum
+    writer.writeU16(use buffer, imageConsoleSubsystem());
+    writer.writeU16(use buffer, 0x100u16); // NX compatible
+    writer.writeI64(use buffer, peStackReserve());
+    writer.writeI64(use buffer, sectionAlignment()); // initial stack commit
+    writer.writeI64(use buffer, 1024 * 1024); // heap reserve
+    writer.writeI64(use buffer, sectionAlignment()); // initial heap commit
+    writer.writeU32(use buffer, 0u32); // loader flags
+    writer.writeU32(use buffer, u32(directoryCount()));
+
+    let index = 0;
+    while (index < directoryCount()) {
+        if (index === 1) { directory(use buffer, view writer, place.importsRva, imports.directorySize()); }
+        else if (index === 12) { directory(use buffer, view writer, place.importsRva + imports.addressOffset(), imports.tableSize()); }
+        else { directory(use buffer, view writer, 0, 0); }
+        index = index + 1;
+    }
+}
+
+function section(use buffer: Buffer<Byte>, view writer: BinaryWriter, name: Bytes, size: i64, rva: i64, fileSize: i64, fileOffset: i64, flags: u32) {
+    appendBytes(use buffer, name);
+    writer.writeU32(use buffer, u32(size));
+    writer.writeU32(use buffer, u32(rva));
+    writer.writeU32(use buffer, u32(fileSize));
+    writer.writeU32(use buffer, u32(fileOffset));
+    padPeBuffer(use buffer, bufferLength(use buffer) + 12); // no COFF relocations or line numbers
+    writer.writeU32(use buffer, flags);
+}
+
+function sendBuffer(use output: Writer, use buffer: Buffer<Byte>) {
+    const length = bufferLength(use buffer);
+    const result: Transfer = writeAll(use output, use buffer, 0, length);
+    if (result.error() !== 0) { throw result.error(); }
+}
+
+export function writePeExecutable(use code: MachineCode, use output: Writer, view imports: PeImports, stateSize: i64) {
+    const place: PeLayout = layout((use code).size(), imports.size(), stateSize);
+    const writer = new BinaryWriter(true);
+    const header = Buffer.bytes(fileAlignment());
+    headers(use header, view writer, place, view imports);
+    section(use header, view writer, Bytes(".text\0\0\0"), place.textSize, textRva(), place.textFileSize, fileAlignment(), 0x60000020u32);
+    section(use header, view writer, Bytes(".idata\0\0"), place.importsSize, place.importsRva, place.importsFileSize, place.importsFileOffset, 0xc0000040u32);
+    section(use header, view writer, Bytes(".bss\0\0\0\0"), place.stateSize, place.stateRva, 0, 0, 0xc0000080u32);
+    padPeBuffer(use header, fileAlignment());
+    sendBuffer(use output, use header);
+    (use code).writeTo(use output);
+    const padding = Buffer.bytes(place.textFileSize - place.textSize);
+    padPeBuffer(use padding, place.textFileSize - place.textSize);
+    sendBuffer(use output, use padding);
+    const names = Buffer.bytes(place.importsFileSize);
+    encodePeImports(use names, view writer, view imports, place.importsRva);
+    padPeBuffer(use names, place.importsFileSize);
+    sendBuffer(use output, use names);
+}

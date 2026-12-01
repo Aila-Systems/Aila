@@ -1,0 +1,168 @@
+import { BinaryWriter } from "std/binary";
+import { appendByte, appendBytes, bufferLength, byteLength } from "std/bytes";
+import { MachineCode, maximumCodeBytes } from "../machine/code.aila";
+
+function descriptorBytes() -> i64 { return 20; }
+function thunkBytes() -> i64 { return 8; }
+function hintBytes() -> i64 { return 2; }
+
+function alignUp(value: i64, alignment: i64) -> i64 {
+    return (value + alignment - 1) / alignment * alignment;
+}
+
+export function padPeBuffer(use bytes: Buffer<Byte>, size: i64) {
+    let count = size - bufferLength(use bytes);
+    if (count < 0) { throw -22; }
+    while (count > 0) {
+        appendByte(use bytes, 0);
+        count = count - 1;
+    }
+}
+
+record ImportSymbol { library: i64; name: Bytes; slot: i64; }
+
+export class PeImports {
+    libraries: List<Bytes>;
+    symbols: List<ImportSymbol>;
+
+    init() {
+        const libraries = new List<Bytes> (maximumCodeBytes() / descriptorBytes());
+        const symbols = new List<ImportSymbol> (maximumCodeBytes() / (2 * thunkBytes()));
+        self.libraries = give libraries;
+        self.symbols = give symbols;
+    }
+
+    public method symbol(use self, use code: MachineCode, library: Bytes, name: Bytes) -> i64 {
+        let group = 0;
+        while (group < self.libraries.length() && self.libraries.at(group) !== library) { group = group + 1; }
+        if (group === self.libraries.length()) { (use self.libraries).append(library); }
+        let index = 0;
+        while (index < self.symbols.length()) {
+            const previous: ImportSymbol = self.symbols.at(index);
+            if (previous.library === group && previous.name === name) { return previous.slot; }
+            index = index + 1;
+        }
+        const label = (use code).newLabel();
+        (use self.symbols).append(ImportSymbol { library: group, name: name, slot: label });
+        return label;
+    }
+
+    public method libraryCount(view self) -> i64 { return self.libraries.length(); }
+    public method library(view self, index: i64) -> Bytes { return self.libraries.at(index); }
+    public method symbolCount(view self) -> i64 { return self.symbols.length(); }
+    public method at(view self, index: i64) -> ImportSymbol { return self.symbols.at(index); }
+    public method directorySize(view self) -> i64 { return (self.libraryCount() + 1) * descriptorBytes(); }
+    public method lookupOffset(view self) -> i64 { return alignUp(self.directorySize(), thunkBytes()); }
+    public method tableSize(view self) -> i64 { return (self.symbolCount() + self.libraryCount()) * thunkBytes(); }
+    public method addressOffset(view self) -> i64 { return self.lookupOffset() + self.tableSize(); }
+
+    public method namesOffset(view self) -> i64 { return self.addressOffset() + self.tableSize(); }
+
+    public method firstHint(view self) -> i64 {
+        let length = self.namesOffset();
+        let group = 0;
+        while (group < self.libraryCount()) {
+            length = length + byteLength(self.library(group)) + 1;
+            group = group + 1;
+        }
+        return alignUp(length, 2);
+    }
+
+    public method size(view self) -> i64 {
+        let length = self.firstHint();
+        let index = 0;
+        while (index < self.symbolCount()) {
+            const entry: ImportSymbol = self.at(index);
+            length = length + alignUp(hintBytes() + byteLength(entry.name) + 1, 2);
+            index = index + 1;
+        }
+        return length;
+    }
+}
+
+function writeDescriptors(use output: Buffer<Byte>, view writer: BinaryWriter, view imports: PeImports, rva: i64) {
+    let group = 0;
+    let offset = 0;
+    let name = imports.namesOffset();
+    while (group < imports.libraryCount()) {
+        writer.writeU32(use output, u32(rva + imports.lookupOffset() + offset));
+        writer.writeU32(use output, 0u32); // time stamp
+        writer.writeU32(use output, 0u32); // forwarder chain
+        writer.writeU32(use output, u32(rva + name));
+        writer.writeU32(use output, u32(rva + imports.addressOffset() + offset));
+        let index = 0;
+        while (index < imports.symbolCount()) {
+            const entry: ImportSymbol = imports.at(index);
+            if (entry.library === group) { offset = offset + thunkBytes(); }
+            index = index + 1;
+        }
+        offset = offset + thunkBytes(); // zero terminating this DLL's table
+        name = name + byteLength(imports.library(group)) + 1;
+        group = group + 1;
+    }
+    padPeBuffer(use output, imports.lookupOffset());
+}
+
+function writeThunks(use output: Buffer<Byte>, view writer: BinaryWriter, view imports: PeImports, rva: i64) {
+    let group = 0;
+    let hint = imports.firstHint();
+    while (group < imports.libraryCount()) {
+        let index = 0;
+        while (index < imports.symbolCount()) {
+            const entry: ImportSymbol = imports.at(index);
+            if (entry.library === group) {
+                writer.writeI64(use output, rva + hint);
+                hint = hint + alignUp(hintBytes() + byteLength(entry.name) + 1, 2);
+            }
+            index = index + 1;
+        }
+        writer.writeI64(use output, 0);
+        group = group + 1;
+    }
+}
+
+export function bindPeImports(use code: MachineCode, view imports: PeImports, codeRelativeImports: i64) {
+    let offset = codeRelativeImports + imports.addressOffset();
+    let group = 0;
+    while (group < imports.libraryCount()) {
+        let index = 0;
+        while (index < imports.symbolCount()) {
+            const entry: ImportSymbol = imports.at(index);
+            if (entry.library === group) {
+                (use code).bindAt(entry.slot, offset);
+                offset = offset + thunkBytes();
+            }
+            index = index + 1;
+        }
+        offset = offset + thunkBytes();
+        group = group + 1;
+    }
+}
+
+export function encodePeImports(use output: Buffer<Byte>, view writer: BinaryWriter, view imports: PeImports, rva: i64) {
+    writeDescriptors(use output, view writer, view imports, rva);
+    writeThunks(use output, view writer, view imports, rva);
+    writeThunks(use output, view writer, view imports, rva);
+    let group = 0;
+    while (group < imports.libraryCount()) {
+        appendBytes(use output, imports.library(group));
+        appendByte(use output, 0);
+        group = group + 1;
+    }
+    padPeBuffer(use output, imports.firstHint());
+    group = 0;
+    while (group < imports.libraryCount()) {
+        let index = 0;
+        while (index < imports.symbolCount()) {
+            const entry: ImportSymbol = imports.at(index);
+            if (entry.library === group) {
+                writer.writeU16(use output, 0u16);
+                appendBytes(use output, entry.name);
+                appendByte(use output, 0);
+                if (bufferLength(use output) % 2 !== 0) { appendByte(use output, 0); }
+            }
+            index = index + 1;
+        }
+        group = group + 1;
+    }
+}
