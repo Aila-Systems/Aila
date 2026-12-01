@@ -283,6 +283,27 @@ def build_lowered_verifier(work, flags):
     return verifier
 
 
+def check_owned_resource_diagnostics(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=()):
+    marker, descriptor_field, file_kind, write_token = -2, 7, 2, 29
+    setup = (("record_allocate", 1, descriptor_field + 1), ("lit", 2, marker), ("record_put", 1, 2, 0),
+             ("lit", 2, 2**31 - 1), ("record_put", 1, 2, descriptor_field), ("file_call", 4, 1, write_token))
+    diagnostic = b"error closing an owned file during cleanup\n"
+    cases = (
+        ((("main", *setup, ("track_resource", 1, file_kind, 1), ("lit", 5, -7), ("throw", 5)),),
+         (2, b"", diagnostic + b"uncaught exception: -7\n")),
+        ((("main", *setup, ("try", "caught", 2), ("track_resource", 1, file_kind, 2), ("lit", 5, 65), ("throw", 5)),
+          ("caught", ("release_scope", 1), ("write", 0), "halt")),
+         (0, b"A", diagnostic)),
+    )
+    image = work / "owned-resource-diagnostics"
+    for sections, expected in cases:
+        _, arguments = lower_sections(opcodes, *sections)
+        expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+        result = run(*runner, image)
+        assert (result.returncode, result.stdout, result.stderr) == expected, result
+    print(f"{profile}: cleanup errors preserve caught and uncaught exceptions without retrying close PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
@@ -357,6 +378,7 @@ def check_lowered(profile, work, catalog):
     check_lowered_native(profile, work, verifier, opcodes)
     check_native_invocation(profile, work, verifier, opcodes)
     check_native_records(profile, work, verifier, opcodes)
+    check_owned_resource_diagnostics(profile, work, verifier, opcodes)
     check_native_bytes(profile, work, verifier, opcodes)
     check_native_buffer(profile, work, verifier, opcodes)
 
@@ -2343,7 +2365,7 @@ write((use counter).item());
     print(f"{profile}: {len(cases)} differential buffer programs and {len(errors)} diagnostics PASS", flush=True)
 
 
-def check_file_sources(profile, work, compiler, flags):
+def check_file_sources(profile, work, compiler, flags, *, target=(), runner=(), buffered=True):
     import resource
 
     source = work / "file-values.aila"
@@ -2390,6 +2412,23 @@ try { readInto(use file, use buffer, 2); fail(); } catch (reason) { if (reason !
 if (readInto(use file, use buffer, 1) !== 1 || close(give file) !== 0) { fail(); }
 write(65);
 ''', b"A", None),
+    )
+    scalar_cases = (
+        ('''import { openRead, openReadFollowing, openAppend, openCreate, writeBytes, fileByteLength, sync, close } from "std/bytes";
+const output = openCreate(Bytes("output"));
+if (writeBytes(use output, Bytes("xABy"), 1, 2) !== 2 || writeBytes(use output, Bytes(""), 0, 0) !== 0) { fail(); }
+try { writeBytes(use output, Bytes("A"), -1, 1); fail(); } catch (reason) { if (reason !== -2101) { fail(); } }
+try { writeBytes(use output, Bytes("A"), 0, 2); fail(); } catch (reason) { if (reason !== -2101) { fail(); } }
+if (sync(use output) !== 0 || close(give output) !== 0) { fail(); }
+try { const duplicate = openCreate(Bytes("output")); fail(); } catch (reason) { if (reason !== -17) { fail(); } }
+const tail = openAppend(Bytes("output"));
+if (writeBytes(use tail, Bytes("C"), 0, 1) !== 1 || close(give tail) !== 0) { fail(); }
+try { const bad = openRead(Bytes("in\\0put")); fail(); } catch (reason) { if (reason !== -22) { fail(); } }
+try { const link = openRead(Bytes("link")); fail(); } catch (reason) { if (reason !== -40) { fail(); } }
+const input = openReadFollowing(Bytes("link"));
+if (fileByteLength(use input) !== 6u64 || close(give input) !== 0) { fail(); }
+write(65);
+''', b"A", b"ABC"),
         ('''import { openRead, fileByteLength } from "std/bytes";
 class Holder {
     source: File;
@@ -2419,16 +2458,18 @@ while (index < 64) {
 write(65);
 ''', b"A", None),
     )
+    cases = (cases if buffered else ()) + scalar_cases
     for index, (program, stdout, output) in enumerate(cases):
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
-        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(compiler, "source", "compile", source, binary, *target), 0)
         for executable in (reference, binary):
             directory = work / f"{profile}-{executable.name}-files-{index}"
             directory.mkdir()
             (directory / "input").write_bytes(b"parent")
             (directory / "link").symlink_to("input")
-            expect(run(executable, cwd=directory,
+            command = (executable,) if executable == reference else (*runner, executable)
+            expect(run(*command, cwd=directory,
                        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))), 0, stdout=stdout)
             assert (directory / "input").read_bytes() == b"parent"
             if output is None:

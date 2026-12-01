@@ -1,5 +1,6 @@
 import { u64FromWords } from "std/u64";
 import { bytesValueOperation } from "../../core/byte_values.aila";
+import { fileArgumentCount } from "../../core/file_operations.aila";
 import { CoreOperation, instructionOperation } from "../../core/instructions.aila";
 import { CoreOperandField, CoreProgram } from "../../core/program.aila";
 import { recordValueOperation } from "../../core/record_values.aila";
@@ -9,15 +10,19 @@ import { emitArgument } from "../../runtime/linux/aarch64/arguments.aila";
 import { emitBytes } from "../../runtime/linux/aarch64/bytes.aila";
 import { emitCellPath } from "../../runtime/linux/aarch64/cells.aila";
 import { emitConsole, emitStart } from "../../runtime/linux/aarch64/console.aila";
+import { emitFiles, supportsFileOperation } from "../../runtime/linux/aarch64/files.aila";
 import { emitRawHost } from "../../runtime/linux/aarch64/raw_host.aila";
 import { emitRecords } from "../../runtime/linux/aarch64/records.aila";
-import { RuntimeEntry, runtimeEntry } from "../../runtime/linux/entries.aila";
+import { ArmResourceMachine } from "../../runtime/linux/aarch64/resource_machine.aila";
+import { RuntimeEntry, fileRuntimeEntry, runtimeEntry } from "../../runtime/linux/entries.aila";
+import { emitOwnedResources } from "../../runtime/linux/owned_resources.aila";
+import { ResourceMachine } from "../../runtime/linux/resource_machine.aila";
 import { Arithmetic, Condition, arithmetic, branch, branchTo, call, compare, compareImmediate,
     cellAddress, loadCell, loadExclusive, move, moveImmediate, setCondition, storeCell, storeExclusive } from "./encode.aila";
 import { emitCall, emitEnterHandler, emitLeaveHandler, emitReturn } from "./frames.aila";
 import { emitFloat } from "./floats.aila";
 import { emitDivision, emitTypedInteger } from "./integers.aila";
-import { memoryRegister } from "./registers.aila";
+import { memoryRegister, snapshotRegister } from "./registers.aila";
 import { readSlot, writeSlot } from "./slots.aila";
 
 export function coreLinuxArmCodeCapacity(instructions: i64) -> i64 {
@@ -107,8 +112,42 @@ function emitBytesInstruction(use code: MachineCode, operation: CoreOperation, f
     writeSlot(use code, 0, first);
 }
 
+function emitFileInstruction(use code: MachineCode, result: i64, first: i64, operation: i64, entries: i64) {
+    const count = fileArgumentCount(operation);
+    let index = 0;
+    while (index < count) {
+        readSlot(use code, index, first + index);
+        index = index + 1;
+    }
+    call(use code, fileRuntimeEntry(entries, operation));
+    writeSlot(use code, 0, result);
+}
+
+function emitResourceInstruction(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, third: i64, entries: i64) -> bool {
+    if (operation === CoreOperation.TrackResource) {
+        readSlot(use code, 0, first);
+        moveImmediate(use code, 1, second);
+        moveImmediate(use code, 2, third);
+        call(use code, runtimeEntry(entries, RuntimeEntry.ResourceAttach));
+    } else if (operation === CoreOperation.ReleaseResource) {
+        readSlot(use code, 0, first);
+        moveImmediate(use code, 1, second);
+        call(use code, runtimeEntry(entries, RuntimeEntry.ResourceDetach));
+    } else if (operation === CoreOperation.AdoptResource) {
+        readSlot(use code, 0, first);
+        readSlot(use code, 1, second);
+        call(use code, runtimeEntry(entries, RuntimeEntry.ResourceAdopt));
+    } else if (operation === CoreOperation.ReleaseScope) {
+        move(use code, 0, snapshotRegister());
+        moveImmediate(use code, 1, first);
+        moveImmediate(use code, 3, 0); // retain younger frames
+        call(use code, runtimeEntry(entries, RuntimeEntry.ResourceCleanup));
+    } else { return false; }
+    return true;
+}
+
 function emitInstruction(use code: MachineCode, view program: CoreProgram, instruction: i64, entries: i64,
-    operation: CoreOperation, rawDirect: i64, rawFrame: i64) -> bool {
+    operation: CoreOperation, rawDirect: i64, rawFrame: i64, files: bool) -> bool {
     const first = program.operand(instruction, CoreOperandField.First);
     const second = program.operand(instruction, CoreOperandField.Second);
     const third = program.operand(instruction, CoreOperandField.Third);
@@ -138,7 +177,7 @@ function emitInstruction(use code: MachineCode, view program: CoreProgram, instr
         emitCall(use code, first, operation === CoreOperation.Apply, 0, 0, overflow);
     } else if (operation === CoreOperation.Ret) {
         emitReturn(use code, runtimeEntry(entries, RuntimeEntry.EmptyCallStack), badHandler);
-    } else if (operation === CoreOperation.Try) { emitEnterHandler(use code, first, overflow); }
+    } else if (operation === CoreOperation.Try) { emitEnterHandler(use code, first, second, overflow); }
     else if (operation === CoreOperation.Endtry) { emitLeaveHandler(use code, badHandler); }
     else if (operation === CoreOperation.Throw) {
         readSlot(use code, 0, first);
@@ -172,6 +211,9 @@ function emitInstruction(use code: MachineCode, view program: CoreProgram, instr
         emitRecordInstruction(use code, operation, first, second, third, entries);
     } else if (bytesValueOperation(operation)) {
         emitBytesInstruction(use code, operation, first, second, third, entries);
+    } else if (operation === CoreOperation.FileCall) {
+        if (!supportsFileOperation(third)) { return false; }
+        emitFileInstruction(use code, first, second, third, entries);
     } else if (operation === CoreOperation.RawHostCall) {
         readSlot(use code, 0, second);
         readSlot(use code, 1, second + 1);
@@ -195,7 +237,8 @@ function emitInstruction(use code: MachineCode, view program: CoreProgram, instr
         writeSlot(use code, 0, first);
     } else if (!emitBinary(use code, operation, first, second, third, entries)) {
         return emitTypedInteger(use code, operation, first, second, third, entries) ||
-            emitFloat(use code, operation, first, second, third);
+            emitFloat(use code, operation, first, second, third) ||
+            (files && emitResourceInstruction(use code, operation, first, second, third, entries));
     }
     return true;
 }
@@ -205,6 +248,12 @@ export function lowerCoreLinuxArm(use code: MachineCode, view program: CoreProgr
     const rawFrame = (use code).newLabel();
     emitStart(use code, runtimeEntry(entries, RuntimeEntry.State));
     let index = 0;
+    let files: bool = false;
+    while (index < program.instructionCount() && !files) {
+        files = instructionOperation(program.opcode(index)) === CoreOperation.FileCall;
+        index = index + 1;
+    }
+    index = 0;
     let records: bool = false;
     let bytes: bool = false;
     let rawHost: bool = false;
@@ -220,14 +269,23 @@ export function lowerCoreLinuxArm(use code: MachineCode, view program: CoreProgr
         if (bytesValueOperation(operation)) { bytes = true; }
         if (operation === CoreOperation.Input) { inputPaths = true; }
         if (operation === CoreOperation.Out) { outputPaths = true; }
-        if (!emitInstruction(use code, view program, index, entries, operation, rawDirect, rawFrame)) { return index; }
+        if (!emitInstruction(use code, view program, index, entries, operation, rawDirect, rawFrame, files)) { return index; }
         index = index + 1;
     }
     branchTo(use code, runtimeEntry(entries, RuntimeEntry.Fallthrough));
-    emitConsole(use code, entries, inputPaths, outputPaths);
+    let cleanup = -1;
+    if (files) { cleanup = runtimeEntry(entries, RuntimeEntry.ResourceCleanup); }
+    emitConsole(use code, entries, inputPaths, outputPaths, cleanup);
     emitArgument(use code, runtimeEntry(entries, RuntimeEntry.Argument), runtimeEntry(entries, RuntimeEntry.BadAddress));
     if (rawHost || inputPaths || outputPaths) { emitCellPath(use code, runtimeEntry(entries, RuntimeEntry.CellPath)); }
-    if (records) { emitRecords(use code, entries); }
+    if (records || files) { emitRecords(use code, entries); }
+    if (files) {
+        const machine: ResourceMachine = new ArmResourceMachine();
+        emitOwnedResources(use code, view machine, runtimeEntry(entries, RuntimeEntry.ResourceAttach),
+            runtimeEntry(entries, RuntimeEntry.ResourceDetach), runtimeEntry(entries, RuntimeEntry.ResourceAdopt), cleanup,
+            runtimeEntry(entries, RuntimeEntry.Throw));
+        emitFiles(use code, entries);
+    }
     if (bytes) { emitBytes(use code, entries); }
     if (rawHost) { emitRawHost(use code, entries, rawDirect, rawFrame); }
     return -1;

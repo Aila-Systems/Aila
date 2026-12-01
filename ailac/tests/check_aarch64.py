@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_core import (
-    ROOT, build_lowered_verifier, check_byte_sources, check_float_sources, check_native_bytes, check_native_records, check_raw_arenas,
+    ROOT, build_lowered_verifier, check_byte_sources, check_file_sources, check_float_sources, check_native_bytes, check_native_records, check_owned_resource_diagnostics, check_raw_arenas,
     check_raw_files, check_raw_process, check_record_sources, check_stream_paths, expect, flow_fixture, run,
 )
 
@@ -37,6 +37,7 @@ def check_value_runtime(profile, work, compiler, runner, flags, catalog):
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     check_native_records(profile, work, verifier, opcodes, target=ARM, runner=(runner,))
     check_native_bytes(profile, work, verifier, opcodes, target=ARM, runner=(runner,))
+    check_owned_resource_diagnostics(profile, work, verifier, opcodes, target=ARM, runner=(runner,))
     for check_sources in (check_float_sources, check_record_sources, check_byte_sources):
         check_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
 
@@ -236,6 +237,7 @@ write(recover(65)); write(memory[100]); writeError("handled\\n");
         check_stream_paths(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,),
                            reference_retains_output=True)
         check_value_runtime(profile, work, compiler, runner, flags, catalog)
+        check_file_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,), buffered=False)
         check_arm_builder(profile, work, compiler, runner, flags, builder_manifest)
         print(f"{profile}: AArch64 ELF, relocations, Core/source/package execution and atomic rejection PASS")
 

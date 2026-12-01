@@ -1,0 +1,187 @@
+import { Arithmetic, Condition, addOffset, arithmetic, branch, branchTo, compare, compareImmediate,
+    load, loadByteIndexed, move, moveImmediate, returnFromCall, store, storeByteIndexed } from "../../../backend/aarch64/encode.aila";
+import { callNative, popNative, pushNative } from "../../../backend/aarch64/native_stack.aila";
+import { stateRegister } from "../../../backend/aarch64/registers.aila";
+import { badDescriptor, bytesBoundsError, invalidResourceError, recordAccessError } from "../../../core/faults.aila";
+import { fileCloseBorrowedOperation, fileCloseOperation, fileDescriptorOperation, fileLengthOperation, fileOpenCreateOperation,
+    fileOpenReadOperation, fileOpensPath, fileSyncOperation, fileWriteBytesOperation, fileWriteTokenOperation } from "../../../core/file_operations.aila";
+import { descriptorField, fileResourceFields, resourceFieldOffset, resourceFileMarker, resourceTagField,
+    retiredResourceMarker } from "../../../core/resource_layout.aila";
+import { coreFileKind } from "../../../core/resources.aila";
+import { MachineCode } from "../../../machine/code.aila";
+import { RuntimeEntry, fileRuntimeEntry, runtimeEntry } from "../entries.aila";
+import { currentDirectoryDescriptor, maximumFileWriteBytes, ownerReadWriteMode, typedFileOpenFlags } from "../file_flags.aila";
+import { descriptorScratch, descriptorScratchBytes, recordArenaBase } from "../layout.aila";
+import { invokeLinuxRetry, linuxFstat, linuxFsync, linuxOpenAt, linuxWrite, noFollow, statSizeOffset, stateAddress } from "./abi.aila";
+import { emitByteSpan } from "./bytes.aila";
+import { emitCloseDescriptor } from "./descriptors.aila";
+import { emitRecordAddress } from "./records.aila";
+
+export function supportsFileOperation(operation: i64) -> bool {
+    return fileOpensPath(operation) || operation === fileWriteBytesOperation() || operation === fileSyncOperation() ||
+        operation === fileLengthOperation() || operation === fileDescriptorOperation() || operation === fileCloseOperation() ||
+        operation === fileCloseBorrowedOperation() || operation === fileWriteTokenOperation();
+}
+
+record FileRoutines { checked: i64; descriptor: i64; invalid: i64; badBytes: i64; bounds: i64; closed: i64; raise: i64; }
+
+function checkStatus(use code: MachineCode, raise: i64) {
+    compareImmediate(use code, 0, 0);
+    branch(use code, Condition.Negative, raise);
+}
+
+function emitFilePath(use code: MachineCode, invalid: i64) {
+    const copy = (use code).newLabel();
+    emitByteSpan(use code, invalid);
+    compareImmediate(use code, 3, 1);
+    branch(use code, Condition.UnsignedBelow, invalid);
+    compareImmediate(use code, 3, descriptorScratchBytes() - 1);
+    branch(use code, Condition.UnsignedAbove, invalid);
+    stateAddress(use code, 6, descriptorScratch());
+    moveImmediate(use code, 7, 0);
+    (use code).bind(copy);
+    loadByteIndexed(use code, 4, 0, 7);
+    compareImmediate(use code, 4, 0);
+    branch(use code, Condition.Equal, invalid);
+    storeByteIndexed(use code, 4, 6, 7);
+    addOffset(use code, 7, 7, 1);
+    compare(use code, 7, 3);
+    branch(use code, Condition.UnsignedBelow, copy);
+    storeByteIndexed(use code, 31, 6, 7);
+}
+
+function emitOpen(use code: MachineCode, entries: i64, routines: FileRoutines) {
+    const open = (use code).newLabel();
+    let op = fileOpenReadOperation();
+    while (op <= fileOpenCreateOperation()) {
+        (use code).bind(fileRuntimeEntry(entries, op));
+        moveImmediate(use code, 2, typedFileOpenFlags(op, noFollow()));
+        branchTo(use code, open);
+        op = op + 1;
+    }
+    (use code).bind(open);
+    emitFilePath(use code, routines.badBytes);
+    // Allocate before open so an arena failure cannot leak an acquired descriptor.
+    pushNative(use code, 2);
+    moveImmediate(use code, 0, fileResourceFields());
+    callNative(use code, runtimeEntry(entries, RuntimeEntry.RecordAllocate));
+    popNative(use code, 2);
+    move(use code, 13, 0);
+    moveImmediate(use code, 0, currentDirectoryDescriptor());
+    stateAddress(use code, 1, descriptorScratch());
+    moveImmediate(use code, 3, ownerReadWriteMode());
+    invokeLinuxRetry(use code, linuxOpenAt());
+    checkStatus(use code, routines.raise);
+    load(use code, 4, stateRegister(), recordArenaBase());
+    arithmetic(use code, Arithmetic.Add, 4, 4, 13);
+    moveImmediate(use code, 5, resourceFileMarker());
+    store(use code, 5, 4, resourceFieldOffset(resourceTagField()));
+    store(use code, 0, 4, resourceFieldOffset(descriptorField()));
+    move(use code, 0, 13);
+    returnFromCall(use code);
+}
+
+function emitWriteBytes(use code: MachineCode, routines: FileRoutines) {
+    const ready = (use code).newLabel();
+    const empty = (use code).newLabel();
+    move(use code, 12, 3);
+    callNative(use code, routines.descriptor);
+    move(use code, 13, 0);
+    move(use code, 0, 1);
+    emitByteSpan(use code, routines.badBytes);
+    compare(use code, 2, 3);
+    branch(use code, Condition.UnsignedAbove, routines.bounds);
+    arithmetic(use code, Arithmetic.Subtract, 3, 3, 2);
+    compare(use code, 12, 3);
+    branch(use code, Condition.UnsignedAbove, routines.bounds);
+    compareImmediate(use code, 12, 0);
+    branch(use code, Condition.Equal, empty);
+    arithmetic(use code, Arithmetic.Add, 1, 0, 2);
+    move(use code, 0, 13);
+    move(use code, 2, 12);
+    compareImmediate(use code, 2, maximumFileWriteBytes());
+    branch(use code, Condition.UnsignedBelowOrEqual, ready);
+    moveImmediate(use code, 2, maximumFileWriteBytes());
+    (use code).bind(ready);
+    invokeLinuxRetry(use code, linuxWrite());
+    checkStatus(use code, routines.raise);
+    returnFromCall(use code);
+    (use code).bind(empty);
+    moveImmediate(use code, 0, 0);
+    returnFromCall(use code);
+}
+
+function emitCloseOwner(use code: MachineCode, entries: i64, checked: i64, consume: bool) {
+    move(use code, 13, 0);
+    callNative(use code, checked);
+    if (consume) {
+        move(use code, 9, 0);
+        move(use code, 0, 13);
+        moveImmediate(use code, 1, coreFileKind());
+        callNative(use code, runtimeEntry(entries, RuntimeEntry.ResourceDetach));
+        moveImmediate(use code, 4, retiredResourceMarker());
+        store(use code, 4, 9, resourceFieldOffset(resourceTagField()));
+        move(use code, 0, 9);
+    }
+    move(use code, 9, 0);
+    emitCloseDescriptor(use code, 9);
+    returnFromCall(use code);
+}
+
+function emitFileError(use code: MachineCode, entry: i64, error: i64, raise: i64) {
+    (use code).bind(entry);
+    moveImmediate(use code, 0, error);
+    branchTo(use code, raise);
+}
+
+export function emitFiles(use code: MachineCode, entries: i64) {
+    const raise = runtimeEntry(entries, RuntimeEntry.Throw);
+    const routines = FileRoutines { checked: (use code).newLabel(), descriptor: (use code).newLabel(),
+        invalid: (use code).newLabel(), badBytes: (use code).newLabel(), bounds: (use code).newLabel(),
+        closed: (use code).newLabel(), raise: raise };
+    (use code).bind(routines.checked);
+    emitRecordAddress(use code, routines.invalid);
+    compareImmediate(use code, 3, fileResourceFields());
+    branch(use code, Condition.NotEqual, routines.invalid);
+    load(use code, 4, 0, resourceFieldOffset(resourceTagField()));
+    moveImmediate(use code, 5, resourceFileMarker());
+    compare(use code, 4, 5);
+    branch(use code, Condition.NotEqual, routines.invalid);
+    returnFromCall(use code);
+    (use code).bind(routines.descriptor);
+    callNative(use code, routines.checked);
+    load(use code, 0, 0, resourceFieldOffset(descriptorField()));
+    checkStatus(use code, routines.closed);
+    returnFromCall(use code);
+    emitOpen(use code, entries, routines);
+    (use code).bind(fileRuntimeEntry(entries, fileWriteBytesOperation()));
+    emitWriteBytes(use code, routines);
+    (use code).bind(fileRuntimeEntry(entries, fileSyncOperation()));
+    callNative(use code, routines.descriptor);
+    invokeLinuxRetry(use code, linuxFsync());
+    checkStatus(use code, raise);
+    returnFromCall(use code);
+    (use code).bind(fileRuntimeEntry(entries, fileLengthOperation()));
+    callNative(use code, routines.descriptor);
+    stateAddress(use code, 1, descriptorScratch());
+    invokeLinuxRetry(use code, linuxFstat());
+    checkStatus(use code, raise);
+    load(use code, 0, 1, statSizeOffset());
+    checkStatus(use code, raise);
+    returnFromCall(use code);
+    (use code).bind(fileRuntimeEntry(entries, fileDescriptorOperation()));
+    branchTo(use code, routines.descriptor);
+    (use code).bind(fileRuntimeEntry(entries, fileWriteTokenOperation()));
+    move(use code, 13, 0);
+    callNative(use code, routines.checked);
+    move(use code, 0, 13);
+    returnFromCall(use code);
+    (use code).bind(fileRuntimeEntry(entries, fileCloseOperation()));
+    emitCloseOwner(use code, entries, routines.checked, true);
+    (use code).bind(fileRuntimeEntry(entries, fileCloseBorrowedOperation()));
+    emitCloseOwner(use code, entries, routines.checked, false);
+    emitFileError(use code, routines.invalid, invalidResourceError(), raise);
+    emitFileError(use code, routines.badBytes, recordAccessError(), raise);
+    emitFileError(use code, routines.bounds, bytesBoundsError(), raise);
+    emitFileError(use code, routines.closed, badDescriptor(), raise);
+}
