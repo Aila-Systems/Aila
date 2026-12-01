@@ -1,0 +1,336 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, copyByteString, jump,
+    load, loadDword, movImmediate, movRegister, popRegister, pushRegister, shiftByCl, store,
+    storeDword } from "../../backend/x86-64/encode.aila";
+import { coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, emitUtf8Conversion,
+    winStackArgument, winStackImmediate, zeroExtendDword } from "./abi.aila";
+import { emitFileError, emitNativeFileStatus } from "./errors.aila";
+import { directoryAttribute, emitWindowsFileAttributes, reparseAttribute } from "./file_metadata.aila";
+import { directoryReaders, nativeIoStatus, processHeap, utf8ConversionScratch } from "./layout.aila";
+
+// Each handle owns unread records from one query. Keeping them until delivery
+// allows a smaller output buffer to be retried without advancing the cursor.
+function readerNext() -> i64 { return 0; }
+function readerHandle() -> i64 { return readerNext() + coreSlotBytes(); }
+function readerOffset() -> i64 { return readerHandle() + coreSlotBytes(); }
+function readerLimit() -> i64 { return readerOffset() + coreSlotBytes(); }
+function readerPosition() -> i64 { return readerLimit() + coreSlotBytes(); }
+function readerBlock() -> i64 { return readerPosition() + coreSlotBytes(); }
+
+// FILE_ID_FULL_DIR_INFORMATION, including the longest counted UTF-16 name.
+function nativeNext() -> i64 { return 0; }
+function nativeAttributes() -> i64 { return 56; }
+function nativeNameBytes() -> i64 { return 60; }
+function nativeId() -> i64 { return 72; }
+function nativeName() -> i64 { return 80; }
+function nativeBlockBytes() -> i64 { return (nativeName() + 2 * 32767 + 7) / 8 * 8; }
+function fileIdFullDirectoryInformation() -> i64 { return 38; }
+function noMoreFiles() -> i64 { return 0x80000006i64; }
+function noSuchFile() -> i64 { return 0xc000000fi64; }
+function bufferOverflow() -> i64 { return 0x80000005i64; }
+
+// Packed directory record consumed by std/directory, matching getdents64.
+function recordInode() -> i64 { return 0; }
+function recordPosition() -> i64 { return 8; }
+function recordLength() -> i64 { return 16; }
+function recordName() -> i64 { return 19; }
+function recordAlignment() -> i64 { return 8; }
+function maxRecordBytes() -> i64 { return 65528; } // largest aligned uint16 length
+function directoryKind() -> i64 { return 4; } // DT_DIR
+function fileKind() -> i64 { return 8; } // DT_REG
+function linkKind() -> i64 { return 10; } // DT_LNK
+
+// RDI identifies the handle. RAX names the link that points to the reader
+// (or to null), and RDX is the reader itself.
+function emitFindReader(use code: MachineCode) {
+    const next = (use code).newLabel();
+    const found = (use code).newLabel();
+    address(use code, Gpr.Rax, Gpr.R15, directoryReaders());
+    (use code).bind(next);
+    load(use code, Gpr.Rdx, Gpr.Rax, 0);
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.Equal, found);
+    load(use code, Gpr.Rcx, Gpr.Rdx, readerHandle());
+    aluRegister(use code, Alu.Compare, Gpr.Rcx, Gpr.Rdi);
+    branch(use code, Condition.Equal, found);
+    address(use code, Gpr.Rax, Gpr.Rdx, readerNext());
+    jump(use code, next);
+    (use code).bind(found);
+}
+
+export function emitReleaseDirectoryReader(use code: MachineCode, view api: WindowsApi) {
+    const done = (use code).newLabel();
+    emitFindReader(use code);
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.Equal, done);
+    load(use code, Gpr.Rcx, Gpr.Rdx, readerNext());
+    store(use code, Gpr.Rcx, Gpr.Rax, 0);
+    movRegister(use code, Gpr.R8, Gpr.Rdx);
+    movImmediate(use code, Gpr.Rdx, 0); // heap flags
+    load(use code, Gpr.Rcx, Gpr.R15, processHeap());
+    callWin(use code, api.slot(WinFunction.HeapFree));
+    (use code).bind(done);
+}
+
+// Acquire the reader before issuing the native query, so an allocation failure
+// leaves the handle's directory position unchanged.
+function emitEnsureReader(use code: MachineCode, view api: WindowsApi, failed: i64) {
+    const ready = (use code).newLabel();
+    const notDirectory = (use code).newLabel();
+    const exhausted = (use code).newLabel();
+    emitFindReader(use code);
+    movRegister(use code, Gpr.R12, Gpr.Rdx);
+    aluRegister(use code, Alu.Test, Gpr.R12, Gpr.R12);
+    branch(use code, Condition.NotEqual, ready);
+    emitWindowsFileAttributes(use code, view api);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, failed);
+    aluImmediate(use code, Alu.And, Gpr.Rax, directoryAttribute());
+    branch(use code, Condition.Equal, notDirectory);
+    load(use code, Gpr.Rcx, Gpr.R15, processHeap());
+    movImmediate(use code, Gpr.Rdx, 0); // initialize only the cursor header
+    movImmediate(use code, Gpr.R8, readerBlock() + nativeBlockBytes());
+    callWin(use code, api.slot(WinFunction.HeapAllocate));
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, exhausted);
+    movRegister(use code, Gpr.R12, Gpr.Rax);
+    load(use code, Gpr.Rcx, Gpr.R15, directoryReaders());
+    store(use code, Gpr.Rcx, Gpr.R12, readerNext());
+    store(use code, Gpr.Rdi, Gpr.R12, readerHandle());
+    movImmediate(use code, Gpr.Rcx, 0);
+    store(use code, Gpr.Rcx, Gpr.R12, readerOffset());
+    store(use code, Gpr.Rcx, Gpr.R12, readerLimit());
+    store(use code, Gpr.Rcx, Gpr.R12, readerPosition());
+    store(use code, Gpr.R12, Gpr.R15, directoryReaders());
+    jump(use code, ready);
+    (use code).bind(notDirectory);
+    movImmediate(use code, Gpr.Rax, -20);
+    jump(use code, failed);
+    (use code).bind(exhausted);
+    movImmediate(use code, Gpr.Rax, -12);
+    jump(use code, failed);
+    (use code).bind(ready);
+}
+
+function emitQueryDirectory(use code: MachineCode, view api: WindowsApi, finished: i64, badRecord: i64, failed: i64) {
+    const acquired = (use code).newLabel();
+    const tooLong = (use code).newLabel();
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movImmediate(use code, Gpr.Rdx, 0); // Event
+    movImmediate(use code, Gpr.R8, 0); // ApcRoutine
+    movImmediate(use code, Gpr.R9, 0); // ApcContext
+    beginWinCall(use code);
+    address(use code, Gpr.Rax, Gpr.R15, nativeIoStatus());
+    winStackArgument(use code, 4, Gpr.Rax);
+    address(use code, Gpr.Rax, Gpr.R12, readerBlock());
+    winStackArgument(use code, 5, Gpr.Rax);
+    winStackImmediate(use code, 6, nativeBlockBytes());
+    winStackImmediate(use code, 7, fileIdFullDirectoryInformation());
+    winStackImmediate(use code, 8, 0); // ReturnSingleEntry
+    winStackImmediate(use code, 9, 0); // FileName filter
+    winStackImmediate(use code, 10, 0); // RestartScan
+    callPreparedWin(use code, api.slot(WinFunction.NativeQueryDirectory));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, acquired);
+    movImmediate(use code, Gpr.Rcx, noMoreFiles());
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.Equal, finished);
+    movImmediate(use code, Gpr.Rcx, noSuchFile());
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.Equal, finished);
+    movImmediate(use code, Gpr.Rcx, bufferOverflow());
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.Equal, tooLong);
+    emitNativeFileStatus(use code, view api);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, failed);
+    jump(use code, badRecord);
+    (use code).bind(tooLong);
+    movImmediate(use code, Gpr.Rax, -36);
+    jump(use code, failed);
+    (use code).bind(acquired);
+    load(use code, Gpr.Rax, Gpr.R15, nativeIoStatus() + coreSlotBytes()); // Information
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, nativeBlockBytes());
+    branch(use code, Condition.Above, badRecord);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, tooLong);
+    store(use code, Gpr.Rax, Gpr.R12, readerLimit());
+    movImmediate(use code, Gpr.Rax, 0);
+    store(use code, Gpr.Rax, Gpr.R12, readerOffset());
+}
+
+// RDX points at the current record. The cursor always stays within the bytes
+// reported in IO_STATUS_BLOCK, including when a record is deferred for space.
+function emitCurrentRecord(use code: MachineCode) {
+    load(use code, Gpr.Rdx, Gpr.R12, readerOffset());
+    aluRegister(use code, Alu.Add, Gpr.Rdx, Gpr.R12);
+    aluImmediate(use code, Alu.Add, Gpr.Rdx, readerBlock());
+}
+
+function emitDirectoryName(use code: MachineCode, view api: WindowsApi, badRecord: i64, failed: i64) {
+    const convert = (use code).newLabel();
+    const converted = (use code).newLabel();
+    load(use code, Gpr.R10, Gpr.R12, readerLimit());
+    load(use code, Gpr.Rax, Gpr.R12, readerOffset());
+    aluRegister(use code, Alu.Subtract, Gpr.R10, Gpr.Rax);
+    aluImmediate(use code, Alu.Compare, Gpr.R10, nativeName());
+    branch(use code, Condition.Below, badRecord);
+    emitCurrentRecord(use code);
+    loadDword(use code, Gpr.R9, Gpr.Rdx, nativeNameBytes());
+    aluRegister(use code, Alu.Test, Gpr.R9, Gpr.R9);
+    branch(use code, Condition.Equal, badRecord);
+    movRegister(use code, Gpr.Rcx, Gpr.R9);
+    aluImmediate(use code, Alu.And, Gpr.Rcx, 1);
+    branch(use code, Condition.NotEqual, badRecord);
+    movRegister(use code, Gpr.Rcx, Gpr.R9);
+    aluImmediate(use code, Alu.Add, Gpr.Rcx, nativeName());
+    aluRegister(use code, Alu.Compare, Gpr.Rcx, Gpr.R10);
+    branch(use code, Condition.Above, badRecord);
+    loadDword(use code, Gpr.Rax, Gpr.Rdx, nativeNext());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, convert);
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.Below, badRecord);
+    movRegister(use code, Gpr.Rcx, Gpr.Rax);
+    aluImmediate(use code, Alu.And, Gpr.Rcx, 7);
+    branch(use code, Condition.NotEqual, badRecord);
+    aluImmediate(use code, Alu.Add, Gpr.Rax, nativeName());
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.R10);
+    branch(use code, Condition.Above, badRecord);
+
+    (use code).bind(convert);
+    movImmediate(use code, Gpr.Rcx, 1);
+    shiftByCl(use code, Gpr.R9, true); // UTF-16 bytes to code units
+    address(use code, Gpr.R8, Gpr.Rdx, nativeName());
+    emitUtf8Conversion(use code, view api);
+    branch(use code, Condition.NotEqual, converted);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, failed);
+    (use code).bind(converted);
+}
+
+function emitRecordKind(use code: MachineCode) {
+    const link = (use code).newLabel();
+    const directory = (use code).newLabel();
+    const done = (use code).newLabel();
+    loadDword(use code, Gpr.Rax, Gpr.Rdx, nativeAttributes());
+    movImmediate(use code, Gpr.Rcx, reparseAttribute());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.NotEqual, link);
+    aluImmediate(use code, Alu.And, Gpr.Rax, directoryAttribute());
+    branch(use code, Condition.NotEqual, directory);
+    movImmediate(use code, Gpr.Rax, fileKind());
+    jump(use code, done);
+    (use code).bind(directory);
+    movImmediate(use code, Gpr.Rax, directoryKind());
+    jump(use code, done);
+    (use code).bind(link);
+    movImmediate(use code, Gpr.Rax, linkKind());
+    (use code).bind(done);
+}
+
+// RAX holds the UTF-8 length. Commit cursor and output together after checking
+// that the entire record fits. A partial buffer is never written.
+function emitPackDirectoryRecord(use code: MachineCode, small: i64, tooLong: i64) {
+    const last = (use code).newLabel();
+    const advance = (use code).newLabel();
+    movRegister(use code, Gpr.R11, Gpr.Rax);
+    movRegister(use code, Gpr.R9, Gpr.Rax);
+    aluImmediate(use code, Alu.Add, Gpr.R9, recordName() + recordAlignment()); // terminator and round up
+    aluImmediate(use code, Alu.And, Gpr.R9, 0 - recordAlignment());
+    aluImmediate(use code, Alu.Compare, Gpr.R9, maxRecordBytes());
+    branch(use code, Condition.Above, tooLong);
+    movRegister(use code, Gpr.Rax, Gpr.R13);
+    aluRegister(use code, Alu.Subtract, Gpr.Rax, Gpr.R14);
+    aluRegister(use code, Alu.Compare, Gpr.R9, Gpr.Rax);
+    branch(use code, Condition.Above, small);
+    movRegister(use code, Gpr.R10, Gpr.Rsi);
+    aluRegister(use code, Alu.Add, Gpr.R10, Gpr.R14);
+    movRegister(use code, Gpr.Rax, Gpr.R10);
+    aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.R9);
+    movImmediate(use code, Gpr.Rcx, 0);
+    store(use code, Gpr.Rcx, Gpr.Rax, 0 - recordAlignment()); // terminator and padding
+    emitCurrentRecord(use code);
+    load(use code, Gpr.Rax, Gpr.Rdx, nativeId());
+    store(use code, Gpr.Rax, Gpr.R10, recordInode());
+    load(use code, Gpr.Rax, Gpr.R12, readerPosition());
+    aluImmediate(use code, Alu.Add, Gpr.Rax, 1);
+    store(use code, Gpr.Rax, Gpr.R12, readerPosition());
+    store(use code, Gpr.Rax, Gpr.R10, recordPosition());
+    emitRecordKind(use code);
+    movImmediate(use code, Gpr.Rcx, 16);
+    shiftByCl(use code, Gpr.Rax, false);
+    aluRegister(use code, Alu.Or, Gpr.Rax, Gpr.R9);
+    storeDword(use code, Gpr.Rax, Gpr.R10, recordLength());
+    pushRegister(use code, Gpr.Rdi);
+    pushRegister(use code, Gpr.Rsi);
+    movRegister(use code, Gpr.Rcx, Gpr.R11);
+    address(use code, Gpr.Rdi, Gpr.R10, recordName());
+    address(use code, Gpr.Rsi, Gpr.R15, utf8ConversionScratch());
+    copyByteString(use code);
+    popRegister(use code, Gpr.Rsi);
+    popRegister(use code, Gpr.Rdi);
+    aluRegister(use code, Alu.Add, Gpr.R14, Gpr.R9);
+
+    loadDword(use code, Gpr.Rax, Gpr.Rdx, nativeNext());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, last);
+    load(use code, Gpr.Rcx, Gpr.R12, readerOffset());
+    aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.Rcx);
+    jump(use code, advance);
+    (use code).bind(last);
+    load(use code, Gpr.Rax, Gpr.R12, readerLimit());
+    (use code).bind(advance);
+    store(use code, Gpr.Rax, Gpr.R12, readerOffset());
+}
+
+// RDI/RSI/RDX hold the handle, output pointer and capacity. R8 (buffer length)
+// and RBX (buffer owner) still belong to the shared file runtime.
+export function emitWindowsReadDirectory(use code: MachineCode, view api: WindowsApi) {
+    const next = (use code).newLabel();
+    const pending = (use code).newLabel();
+    const small = (use code).newLabel();
+    const tooLong = (use code).newLabel();
+    const badRecord = (use code).newLabel();
+    const failed = (use code).newLabel();
+    const finished = (use code).newLabel();
+    const done = (use code).newLabel();
+    pushRegister(use code, Gpr.R8);
+    pushRegister(use code, Gpr.R12);
+    pushRegister(use code, Gpr.R13);
+    pushRegister(use code, Gpr.R14);
+    movRegister(use code, Gpr.R13, Gpr.Rdx);
+    movImmediate(use code, Gpr.R14, 0);
+    emitEnsureReader(use code, view api, failed);
+    (use code).bind(next);
+    aluRegister(use code, Alu.Compare, Gpr.R14, Gpr.R13);
+    branch(use code, Condition.Equal, finished);
+    load(use code, Gpr.Rax, Gpr.R12, readerOffset());
+    load(use code, Gpr.Rcx, Gpr.R12, readerLimit());
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.Below, pending);
+    emitQueryDirectory(use code, view api, finished, badRecord, failed);
+    (use code).bind(pending);
+    emitDirectoryName(use code, view api, badRecord, failed);
+    emitPackDirectoryRecord(use code, small, tooLong);
+    jump(use code, next);
+    (use code).bind(small);
+    movImmediate(use code, Gpr.Rax, -22);
+    jump(use code, failed);
+    (use code).bind(tooLong);
+    movImmediate(use code, Gpr.Rax, -36);
+    jump(use code, failed);
+    (use code).bind(badRecord);
+    movImmediate(use code, Gpr.Rax, -74);
+    (use code).bind(failed);
+    aluRegister(use code, Alu.Test, Gpr.R14, Gpr.R14);
+    branch(use code, Condition.Equal, done);
+    (use code).bind(finished);
+    movRegister(use code, Gpr.Rax, Gpr.R14);
+    (use code).bind(done);
+    popRegister(use code, Gpr.R14);
+    popRegister(use code, Gpr.R13);
+    popRegister(use code, Gpr.R12);
+    popRegister(use code, Gpr.R8);
+}

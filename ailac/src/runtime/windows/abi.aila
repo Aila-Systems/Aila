@@ -1,11 +1,12 @@
 import { PeImports } from "../../artifact/pe_imports.aila";
-import { Alu, Gpr, aluImmediate, aluRegister, callRegister, load, movImmediate, movRegister, ripAddress,
+import { Alu, Gpr, address, aluImmediate, aluRegister, callRegister, load, movImmediate, movRegister, ripAddress,
     store } from "../../backend/x86-64/encode.aila";
 import { collectionMaximumLength } from "../../core/collection_layout.aila";
 import { MachineCode } from "../../machine/code.aila";
+import { utf8ConversionCapacity, utf8ConversionScratch } from "./layout.aila";
 
 export enum WinFunction { StandardHandle, ReadFile, WriteFile, LastError, ProcessId, ExitProcess,
-    ProcessHeap, HeapAllocate, HeapGrow, CommandLine, SplitCommandLine, WideToUtf8, Utf8ToWide, CreateFile, CloseHandle, FileType, FileInformation, FileSize, FlushFile, SetFilePointer, ReopenFile, FileIdentity, NativeOpen, NativeError, NativeSetFile, NativeSetSecurity,
+    ProcessHeap, HeapAllocate, HeapGrow, CommandLine, SplitCommandLine, WideToUtf8, Utf8ToWide, CreateFile, CloseHandle, FileType, FileInformation, FileSize, FlushFile, SetFilePointer, FileIdentity, NativeOpen, NativeError, NativeSetFile, NativeSetSecurity, NativeQueryDirectory, HeapFree,
     OpenProcessToken, TokenInformation, InitializeAcl, AddAllowedAce, InitSecurity, SetSecurityDacl, SetSecurityControl,
     GetSecurityInfo, AddDeniedAce, EqualSid, GetAce, LocalFree,
     SocketStartup, SocketCleanup, SocketLastError, SocketOpen, SocketClose, SocketControl,
@@ -39,18 +40,23 @@ export class WindowsApi {
         (use slots).put(WinFunction.FileSize, (use imports).symbol(use code, kernel, Bytes("GetFileSizeEx")));
         (use slots).put(WinFunction.FlushFile, (use imports).symbol(use code, kernel, Bytes("FlushFileBuffers")));
         (use slots).put(WinFunction.SetFilePointer, (use imports).symbol(use code, kernel, Bytes("SetFilePointerEx")));
-        (use slots).put(WinFunction.ReopenFile, (use imports).symbol(use code, kernel, Bytes("ReOpenFile")));
         self.slots = give slots;
         self.socketErrorEntry = -1;
+    }
+
+    public method registerNativeFile(use self, use code: MachineCode, use imports: PeImports) {
+        const native = Bytes("NTDLL.dll");
+        (use self.slots).put(WinFunction.NativeOpen, (use imports).symbol(use code, native, Bytes("NtCreateFile")));
+        (use self.slots).put(WinFunction.NativeError, (use imports).symbol(use code, native, Bytes("RtlNtStatusToDosError")));
     }
 
     public method registerDirectoryServices(use self, use code: MachineCode, use imports: PeImports) {
         (use self.slots).put(WinFunction.FileIdentity, (use imports).symbol(use code, Bytes("KERNEL32.dll"), Bytes("GetFileInformationByHandle")));
         const native = Bytes("NTDLL.dll");
-        (use self.slots).put(WinFunction.NativeOpen, (use imports).symbol(use code, native, Bytes("NtCreateFile")));
-        (use self.slots).put(WinFunction.NativeError, (use imports).symbol(use code, native, Bytes("RtlNtStatusToDosError")));
         (use self.slots).put(WinFunction.NativeSetFile, (use imports).symbol(use code, native, Bytes("NtSetInformationFile")));
         (use self.slots).put(WinFunction.NativeSetSecurity, (use imports).symbol(use code, native, Bytes("NtSetSecurityObject")));
+        (use self.slots).put(WinFunction.NativeQueryDirectory, (use imports).symbol(use code, native, Bytes("NtQueryDirectoryFile")));
+        (use self.slots).put(WinFunction.HeapFree, (use imports).symbol(use code, Bytes("KERNEL32.dll"), Bytes("HeapFree")));
         const security = Bytes("ADVAPI32.dll");
         (use self.slots).put(WinFunction.OpenProcessToken, (use imports).symbol(use code, security, Bytes("OpenProcessToken")));
         (use self.slots).put(WinFunction.TokenInformation, (use imports).symbol(use code, security, Bytes("GetTokenInformation")));
@@ -90,6 +96,15 @@ export class WindowsApi {
             (use imports).symbol(use code, Bytes("KERNEL32.dll"), Bytes("SetHandleInformation")));
     }
 
+    public method hasDirectoryServices(view self) -> bool {
+        const registered: Option<i64> = self.slots.get(WinFunction.NativeQueryDirectory);
+        match registered {
+            Some(label) { return true; }
+            None { return false; }
+        }
+        return false;
+    }
+
     public method socketError(view self) -> i64 { return self.socketErrorEntry; }
 
     public method slot(view self, procedure: WinFunction) -> i64 {
@@ -121,6 +136,11 @@ export function winStackArgument(use code: MachineCode, index: i64, source: Gpr)
     store(use code, source, Gpr.Rsp, shadowBytes() + (index - 4) * 8);
 }
 
+export function winStackImmediate(use code: MachineCode, index: i64, value: i64) {
+    movImmediate(use code, Gpr.Rax, value);
+    winStackArgument(use code, index, Gpr.Rax);
+}
+
 export function callPreparedWin(use code: MachineCode, slot: i64) {
     ripAddress(use code, Gpr.R10, slot);
     load(use code, Gpr.R10, Gpr.R10, 0);
@@ -136,4 +156,19 @@ export function callWin(use code: MachineCode, slot: i64) {
 export function zeroExtendDword(use code: MachineCode, target: Gpr) {
     movImmediate(use code, Gpr.R10, 0xffffffffi64);
     aluRegister(use code, Alu.And, target, Gpr.R10);
+}
+
+// R8 is the input pointer and R9 is its length in UTF-16 code units (-1
+// includes the terminator). RAX returns the converted length, or zero on error.
+export function emitUtf8Conversion(use code: MachineCode, view api: WindowsApi) {
+    movImmediate(use code, Gpr.Rcx, 65001); // CP_UTF8
+    movImmediate(use code, Gpr.Rdx, 0x80); // WC_ERR_INVALID_CHARS
+    beginWinCall(use code);
+    address(use code, Gpr.Rax, Gpr.R15, utf8ConversionScratch());
+    winStackArgument(use code, 4, Gpr.Rax);
+    winStackImmediate(use code, 5, utf8ConversionCapacity());
+    winStackImmediate(use code, 6, 0); // DefaultChar
+    winStackImmediate(use code, 7, 0); // UsedDefaultChar
+    callPreparedWin(use code, api.slot(WinFunction.WideToUtf8));
+    zeroExtendDword(use code, Gpr.Rax);
 }

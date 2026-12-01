@@ -2794,10 +2794,9 @@ def check_directory_entry_sources(profile, work, compiler, flags, *, target=(), 
     shutil.copy2(ROOT.parent / "stdlib/aila.toml", sdk / "stdlib/aila.toml")
     shutil.copy2(work / "seed", sdk / "seed")
     shutil.copy2(compiler, sdk / "ailac")
-    # Exercise trusted SDK lowering independently of directory iteration and
-    # the complete Directory protocol implementation.
+    # Expose trusted file primitives to the two differential programs.
     (sdk / "stdlib/src/directory-lookup.aila").write_text('''
-export { openDirectoryAt, openScopedDirectoryAt, directoryEntryMode, createEntryAt,
+export { openDirectoryAt, openScopedDirectoryAt, directoryEntryMode, createEntryAt, readDirectoryInto,
     makeDirectoryAt, removeDirectoryAt, renameEntryAt, unlinkEntryAt } from "./internal/buffers.aila";
 export { entryMetadataSnapshot, fileMetadataSnapshot, ownedFileMode, setOwnedFileMode } from "./internal/directory_io.aila";
 ''')
@@ -2944,6 +2943,177 @@ write(65);
                 if child.poll() is None:
                     child.kill()
     print(f"{profile}: held directory lookup, metadata, atomic replacement, permissions and removal PASS", flush=True)
+    check_directory_iteration(profile, work, sdk, flags, target, runner, suffix, native_link)
+
+
+def check_directory_iteration(profile, work, sdk, flags, target, runner, suffix, native_link):
+    import select
+    import struct
+
+    source = work / "directory-iteration.aila"
+    reference = work / "reference-directory-iteration"
+    binary = work / f"directory-iteration{suffix}"
+    source.write_text(r'''
+import { appendByte, appendBytes, bufferByteAt, bufferLength, clearBuffer, close, openRead } from "std/bytes";
+import { AtomicWrite, Directory } from "std/directory";
+import { EntryName } from "std/path";
+import { Writer } from "std/stream";
+import { openScopedDirectoryAt, readDirectoryInto } from "std/directory-lookup";
+
+function emitBlock(use data: Buffer<Byte>, count: i64) {
+    write(count % 256);
+    write(count / 256);
+    let at = 0;
+    while (at < count) {
+        write(bufferByteAt(use data, at));
+        at = at + 1;
+    }
+    clearBuffer(use data);
+}
+
+function drain(use handle: File, use data: Buffer<Byte>) {
+    while (true) {
+        const count = readDirectoryInto(use handle, use data, 4096);
+        emitBlock(use data, count);
+        if (count === 0) { return; }
+    }
+}
+
+class Publish {
+    init() {}
+
+    public method run(use self, take destination: Writer) io {
+        const data = Buffer.bytes(3);
+        appendBytes(use data, Bytes("new"));
+        if ((use destination).write(use data, 0, 3) !== 3) { fail(); }
+    }
+}
+impl AtomicWrite for Publish;
+
+const output = openRead(Bytes("output"));
+const publication = new Directory(give output);
+const published = new EntryName(Bytes("published"));
+const task = new Publish();
+const durability = (use publication).atomicWritePermissions(view published, use task, 493); // 0755
+if (durability !== 0) { throw durability; }
+
+const root = openRead(Bytes("scan"));
+const regular = openRead(Bytes("scan/plain"));
+const data = Buffer.bytes(4096);
+try { readDirectoryInto(use regular, use data, 24); fail(); }
+catch (reason) { if (reason !== -20) { throw reason; } }
+if (close(give regular) !== 0) { fail(); }
+appendByte(use data, 90);
+if (readDirectoryInto(use root, use data, 0) !== 0) { fail(); }
+try { readDirectoryInto(use root, use data, 1); fail(); }
+catch (reason) { if (reason !== -22) { throw reason; } }
+if (bufferLength(use data) !== 1 || bufferByteAt(use data, 0) !== 90) { fail(); }
+clearBuffer(use data);
+
+const abandoned = openScopedDirectoryAt(use root, Bytes("."));
+if (readDirectoryInto(use abandoned, use data, 24) !== 24 || close(give abandoned) !== 0) { fail(); }
+clearBuffer(use data);
+try {
+    const unwound = openScopedDirectoryAt(use root, Bytes("."));
+    if (readDirectoryInto(use unwound, use data, 24) !== 24) { fail(); }
+    throw -29;
+} catch (reason) { if (reason !== -29) { throw reason; } }
+clearBuffer(use data);
+const another = openScopedDirectoryAt(use root, Bytes("."));
+const first = readDirectoryInto(use root, use data, 24);
+if (first !== 24) { fail(); }
+emitBlock(use data, first);
+writeError("scan\n");
+if (read() !== 65) { fail(); }
+
+drain(use root, use data);
+drain(use another, use data);
+if (readDirectoryInto(use root, use data, 4096) !== 0 ||
+    readDirectoryInto(use another, use data, 4096) !== 0 || close(give another) !== 0) { fail(); }
+
+const held = openScopedDirectoryAt(use root, Bytes("."));
+const directory = new Directory(give held);
+let files = 0;
+let children = 0;
+let links = 0;
+while (true) {
+    const item = (use directory).next();
+    if (!item.present()) { break; }
+    if (item.regularFile()) { files = files + 1; }
+    else if (item.directory()) { children = children + 1; }
+    else if (item.symbolicLink()) { links = links + 1; }
+    else { fail(); }
+}
+if (files !== 1102 || children !== 1 || links !== 1 || close(give root) !== 0) { fail(); }
+write(65);
+''')
+    expect(run(sdk / "seed", *flags, source, "-o", reference), 0)
+    expect(run(sdk / "ailac", "source", "compile", source, binary, *target), 0)
+    file_names = ["plain", "данные-文-🚀"] + [f"entry-{index:04d}-{36 * 'x'}" for index in range(1100)]
+    expected = {name: 8 for name in file_names}
+    expected.update({".": 4, "..": 4, "child": 4, "link": 10})
+
+    def read_scan(payload, offset, expected_names):
+        entries = {}
+        while True:
+            assert offset + 2 <= len(payload)
+            count = int.from_bytes(payload[offset:offset + 2], "little")
+            offset += 2
+            if count == 0:
+                assert entries == expected_names, (
+                    len(entries), len(expected_names), sorted(expected_names.keys() - entries.keys())[:5]
+                )
+                return offset
+            end = offset + count
+            assert end <= len(payload) and count <= 4096
+            while offset < end:
+                assert end - offset >= 20
+                _, _, size, kind = struct.unpack_from("<QqHB", payload, offset)
+                assert 20 <= size <= end - offset and size % 8 == 0
+                name, separator, _ = payload[offset + 19:offset + size].partition(b"\0")
+                assert name and separator
+                name = name.decode("utf-8")
+                assert name not in entries, name
+                entries[name] = kind
+                offset += size
+
+    for image, prefix in ((reference, ()), (binary, runner)):
+        fixture = work / f"{image.name}-scan"
+        fixture.mkdir()
+        output = fixture / "output"
+        output.mkdir()
+        (output / "published").write_bytes(b"old")
+        root = fixture / "scan"
+        root.mkdir()
+        (root / "child").mkdir()
+        for name in file_names:
+            (root / name).touch()
+        if image == binary and native_link is not None:
+            native_link(root)
+        else:
+            (root / "link").symlink_to("child", target_is_directory=True)
+        with subprocess.Popen((*prefix, image), cwd=fixture, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as child:
+            try:
+                ready, _, _ = select.select([child.stderr], [], [], 40)
+                assert ready, (image, "directory iteration handshake timed out")
+                line = child.stderr.readline()
+                assert line == b"scan\n", (image, line)
+                root.rename(fixture / "moved")
+                root.mkdir()
+                (root / "impostor").touch()
+                stdout, stderr = child.communicate(b"A", timeout=40)
+                assert (child.returncode, stderr) == (0, b""), (image, child.returncode, stderr)
+                second = read_scan(stdout, 0, expected)
+                done = read_scan(stdout, second, expected)
+                assert stdout[done:] == b"A"
+                assert sorted(path.name for path in output.iterdir()) == ["published"]
+                published = output / "published"
+                assert published.read_bytes() == b"new" and published.stat().st_mode & 0o111 == 0o111
+            finally:
+                if child.poll() is None:
+                    child.kill()
+    print(f"{profile}: directory record framing, small-buffer retry, independent cursors, Unicode across batches and durable publication PASS", flush=True)
 
 
 def check_directory_sources(profile, work, compiler, flags, *, target=(), runner=()):
