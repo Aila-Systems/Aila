@@ -34,6 +34,7 @@ LOWERED_VALUES = {
     "file-operation": 0,
     "socket-operation": 0,
     "sequence-operation": 0,
+    "table-operation": 0,
 }
 
 
@@ -312,6 +313,9 @@ def check_lowered(profile, work, catalog):
         (("sequence_call", 0, 1, -1), b"invalid operands"),
         (("sequence_call", 0, 1, 10), b"invalid operands"),
         (("sequence_call", 0, 62, 4), b"invalid operands"),
+        (("table_call", 0, 1, -1), b"invalid operands"),
+        (("table_call", 0, 1, 12), b"invalid operands"),
+        (("table_call", 0, 62, 5), b"invalid operands"),
         (("resource_call", 2), b"target outside the instruction stream"),
         (("invoke", 0, 0, 0), b"invalid operands"),
         (("invoke", 0, 1, -1), b"invalid operands"),
@@ -526,6 +530,7 @@ def check_source(profile, work, compiler):
     check_file_sources(profile, work, compiler, flags)
     check_socket_sources(profile, work, compiler, flags)
     check_sequence_sources(profile, work, compiler, flags)
+    check_table_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -2470,6 +2475,147 @@ write(65);
         expect(run(compiler, "source", "compile", source, binary), 2, prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential List/Slice programs and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_table_sources(profile, work, compiler, flags):
+    import resource
+
+    seed = work / "seed"
+    source = work / "tables.aila"
+    reference = work / "reference-tables"
+    binary = work / "table-values"
+    (work / "table-library.aila").write_text('''export function buildMap() -> HashMap<i64, Bytes> {
+    const table = new HashMap<i64, Bytes>(3);
+    (use table).put(7, Bytes("first"));
+    return give table;
+}
+export function entries(view values: HashMap<i64, Bytes>) -> i64 { return values.length(); }
+''')
+    cases = (
+        ('''const map = new HashMap<Bytes, i64>(2);
+const first: Option<i64> = (use map).put(Bytes("B"), 65);
+match first { Some(value) { fail(); } None {} }
+(use map).put(Bytes("A"), 66);
+const replaced: Option<i64> = (use map).put(Bytes("B"), 67);
+match replaced { Some(value) { write(value); } None { fail(); } }
+try { (use map).put(Bytes("C"), 66); fail(); } catch (reason) { write(94 + reason); }
+if (map.keyAt(0) !== Bytes("B") || map.keyAt(1) !== Bytes("A")) { fail(); }
+const removed: Option<i64> = (use map).remove(Bytes("B"));
+match removed { Some(value) { write(value); } None { fail(); } }
+(use map).put(Bytes("B"), 68);
+if (map.keyAt(0) !== Bytes("A") || map.valueAt(1) !== 68 || !map.contains(Bytes("B"))) { fail(); }
+match replaced { Some(value) { if (value !== 65) { fail(); } } None { fail(); } }
+const missing: Option<i64> = (use map).remove(Bytes("missing"));
+match missing { Some(value) { fail(); } None {} }
+write(68);
+''', b"ABCD"),
+        ('''import { buildMap, entries } from "./table-library.aila";
+const imported: HashMap<i64, Bytes> = buildMap();
+if (entries(view imported) !== 1 || imported.valueAt(0) !== Bytes("first")) { fail(); }
+const map = new HashMap<i64, i64>(1431655764);
+let index = 0;
+while (index < 8192) {
+    (use map).put(index * 65536, 0 - index);
+    index = index + 1;
+}
+index = 0;
+while (index < 8192) {
+    const item: Option<i64> = map.get(index * 65536);
+    match item { Some(value) { if (value !== 0 - index) { fail(); } } None { fail(); } }
+    if (map.keyAt(index) !== index * 65536 || map.contains(index * 65536 + 1)) { fail(); }
+    index = index + 1;
+}
+const removed: Option<i64> = (use map).remove(4096 * 65536);
+match removed { Some(value) { if (value !== -4096) { fail(); } } None { fail(); } }
+if (map.length() !== 8191 || map.keyAt(4096) !== 4097 * 65536 || map.contains(4096 * 65536)) { fail(); }
+(use map).put(4096 * 65536, 65);
+if (map.valueAt(8191) !== 65 || map.keyAt(8191) !== 4096 * 65536) { fail(); }
+if ((use map).clear() !== 0 || map.length() !== 0 || map.contains(0)) { fail(); }
+(use map).put(-1, 65);
+if (map.keyAt(0) !== -1 || map.valueAt(0) !== 65 || imported.length() !== 1) { fail(); }
+write(65);
+''', b"A"),
+        ('''id Device;
+enum State { Active, Idle }
+record Observation { state: State; label: Bytes; count: u64; }
+const records = new HashMap<Device, Observation>(5);
+const key = Device(-7);
+const sample = Observation { state: State.Active, label: Bytes("x"), count: 0xffffffffffffffffu64 };
+(use records).put(key, sample);
+const saved: Option<Observation> = records.get(key);
+const other = Observation { state: State.Idle, label: Bytes("y"), count: 0u64 };
+(use records).put(key, other);
+match saved { Some(value) { if (value !== sample) { fail(); } } None { fail(); } }
+if (records.keyAt(0) !== key || records.valueAt(0) !== other) { fail(); }
+const flags = new HashSet<bool>(2);
+if (!(use flags).add(false) || !(use flags).add(true) || !flags.contains(false)) { fail(); }
+const states = new HashSet<State>(4);
+if (!(use states).add(State.Active) || !(use states).add(State.Idle) || states.keyAt(1) !== State.Idle) { fail(); }
+const lengths = new HashMap<u64, u8>(2);
+(use lengths).put(0xffffffffffffffffu64, 65u8);
+(use lengths).put(0u64, 0u8);
+if (lengths.valueAt(0) !== 65u8 || lengths.keyAt(0) !== 0xffffffffffffffffu64) { fail(); }
+write(65);
+''', b"A"),
+        ('''const set = new HashSet<Bytes>(3);
+if (!(use set).add(Bytes("Aa")) || !(use set).add(Bytes("BB")) || !(use set).add(Bytes(""))) { fail(); }
+if ((use set).add(Bytes("Aa")) || !set.contains(Bytes("BB"))) { fail(); }
+try { (use set).add(Bytes("full")); fail(); } catch (reason) { if (reason !== -28) { fail(); } }
+try { const missing = set.keyAt(-1); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+if (!(use set).remove(Bytes("Aa")) || (use set).remove(Bytes("Aa")) || set.contains(Bytes("Aa"))) { fail(); }
+if (set.keyAt(0) !== Bytes("BB") || !(use set).add(Bytes("Aa")) || set.keyAt(2) !== Bytes("Aa")) { fail(); }
+(use set).clear();
+if (set.length() !== 0 || set.contains(Bytes("")) || !(use set).add(Bytes(""))) { fail(); }
+const empty = new HashMap<i64, i64>(0);
+try { (use empty).put(0, 0); fail(); } catch (reason) { if (reason !== -28) { fail(); } }
+try { const bad = new HashSet<Bytes>(-1); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+try { const bad = new HashMap<Bytes, i64>(1431655765); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+write(65);
+''', b"A"),
+    )
+    for program, output in cases:
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        for executable in (reference, binary):
+            expect(run(executable), 0, stdout=output)
+
+    errors = (
+        ("const a = ^new HashMap<f32,i64>(0);", "GEN004 collection keys require integers, enums or Bytes, found 'f32'"),
+        ("const a = ^new HashSet<Result<i64,i64>>(0);", "GEN004 collection keys require integers, enums or Bytes, found 'Result<i64, i64>'"),
+        ("const a=new HashSet<i64>(1); a^.remove(0);", "OOP019 argument mode must match view, use or take 'remove'"),
+        ("const a=new HashSet<i64>(1); const n=a^.get(0);", "OOP014 unknown object method 'get'"),
+        ("const a=new HashMap<i64^>(0);", "unexpected punctuation or end of input"),
+        ("const a=new HashSet<i64^,i64>(0);", "unexpected punctuation or end of input"),
+        ("const a=^new HashMap(0);", "OOP001 expected a class 'HashMap'"),
+        ("const a=^new HashSet<i64>();", "wrong number of arguments 'HashSet'"),
+    )
+    previous = binary.read_bytes()
+    prefix = os.fsencode(source) + b":"
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        diagnostic = f"1:{len(before) + 1}: {message}".encode()
+        result = run(seed, *flags, "--check", source)
+        assert result.returncode == 2 and result.stdout == b"", result
+        assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
+        expect(run(compiler, "source", "compile", source, binary), 2, prefix + diagnostic)
+        assert binary.read_bytes() == previous
+    source.write_text('''const map = new HashMap<i64, i64>(1048576);
+let count = 0;
+try { while (count < 1048576) { (use map).put(count, count + 1); count = count + 1; } fail(); }
+catch (reason) { if (reason !== -12) { fail(); } }
+if (count < 32 || map.length() !== count || map.keyAt(0) !== 0 || map.valueAt(count - 1) !== count || map.contains(count)) { fail(); }
+const removed: Option<i64> = (use map).remove(count - 1);
+match removed { Some(value) { if (value !== count) { fail(); } } None { fail(); } }
+(use map).put(-1, 65);
+if (map.keyAt(count - 1) !== -1 || map.valueAt(count - 1) !== 65 || map.length() !== count) { fail(); }
+write(65);
+''')
+    expect(run(compiler, "source", "compile", source, binary), 0)
+    limit = 64 * 1024 * 1024
+    expect(run(binary, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"A")
+    print(f"{profile}: {len(cases)} differential HashMap/HashSet programs, {len(errors)} diagnostics and rejected growth PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):
