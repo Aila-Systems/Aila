@@ -241,7 +241,7 @@ trusted-adapters = ["std/bytes"]
 
 ## Генератор ELF на Aila
 
-[Пакет ассемблера Core](../tools/core-assembler/aila.toml) разбирает текстовые инструкции, разрешает имена правил и пишет записи `.alc`. [Пакет компоновщика](../tools/core-linker/aila.toml) проверяет записи и генерирует ELF64 для x86-64. Оба импортируют общий [бэкенд компилятора](../compiler/src/lib.aila).
+[Пакет ассемблера Core](../tools/core-assembler/aila.toml) разбирает текстовые инструкции, разрешает метки и пишет записи `.alc` через [модель и кодек нового ailac](../ailac/src/lib.aila). Форматтер использует те же правила разбора. Команда `ailac core link` читает записи через новый кодек. [Пакет компоновщика](../tools/core-linker/aila.toml), которым пока пользуется `native/aila core link`, импортирует [прежний бэкенд](../compiler/src/lib.aila).
 
 ```sh
 native/aila core compile examples/core/echo.aila target/native/echo.alc
