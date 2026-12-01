@@ -1,0 +1,327 @@
+import { Alu, Condition, Gpr, aluImmediate, aluRegister, branch, call, copyByteString, jump, load,
+    loadByteIndexed, movImmediate, movRegister, popRegister, pushRegister, returnFromCall, shiftByCl,
+    store, storeByteIndexed } from "../../backend/x86-64/encode.aila";
+import { bufferAllocateOperation, bufferAppendByteOperation, bufferAppendBytesOperation, bufferAppendI64Operation,
+    bufferAppendRangeOperation, bufferAtOperation, bufferClearOperation, bufferFreezeOperation, bufferGrowOperation,
+    bufferHistoryOperation, bufferLengthOperation, bufferReadI64Operation, bufferRemainingOperation, bufferSetByteOperation,
+    bufferSetI64Operation, bufferSliceOperation, bufferTruncateOperation, maximumBufferBytes } from "../../core/buffer_operations.aila";
+import { bytesLengthOffset, bytesPayloadField, bytesPayloadOffset } from "../../core/byte_values.aila";
+import { bytesBoundsError, invalidResourceError, recordAccessError } from "../../core/faults.aila";
+import { coreSlotBytes, coreSlotShift } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { emitByteSpan } from "./bytes.aila";
+import { recordArenaBase } from "./layout.aila";
+import { emitRecordAddress } from "./records.aila";
+
+// A buffer is a stable descriptor. Its backing is a packed byte record that
+// can move independently and can become an immutable Bytes value at freeze.
+function descriptorMarker() -> i64 { return -1; }
+function markerOffset() -> i64 { return coreSlotBytes(); }
+function capacityOffset() -> i64 { return markerOffset() + coreSlotBytes(); }
+function backingOffset() -> i64 { return capacityOffset() + coreSlotBytes(); }
+function descriptorFields() -> i64 { return backingOffset() / coreSlotBytes(); }
+function lengthBeforePayload() -> i64 { return bytesLengthOffset() - bytesPayloadOffset(); }
+
+record BufferRoutines { span: i64; payload: i64; bounds: i64; invalidByte: i64; invalidBuffer: i64; invalidBytes: i64; }
+
+function emitCapacityCheck(use code: MachineCode, value: Gpr, bounds: i64) {
+    movImmediate(use code, Gpr.R9, maximumBufferBytes());
+    aluRegister(use code, Alu.Compare, value, Gpr.R9);
+    branch(use code, Condition.Above, bounds);
+}
+
+function emitAddressFromOffset(use code: MachineCode, destination: Gpr, handle: Gpr, offset: i64) {
+    load(use code, destination, Gpr.R15, recordArenaBase());
+    aluRegister(use code, Alu.Add, destination, handle);
+    if (offset > 0) { aluImmediate(use code, Alu.Add, destination, offset); }
+}
+
+// RAX changes from a buffer handle to its data pointer. R8 and R11 return
+// length and capacity. RBX identifies the descriptor until the next allocation.
+function emitSpan(use code: MachineCode, invalid: i64) {
+    emitRecordAddress(use code, invalid);
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, descriptorFields());
+    branch(use code, Condition.NotEqual, invalid);
+    load(use code, Gpr.R8, Gpr.Rax, markerOffset());
+    aluImmediate(use code, Alu.Compare, Gpr.R8, descriptorMarker());
+    branch(use code, Condition.NotEqual, invalid);
+    movRegister(use code, Gpr.Rbx, Gpr.Rax);
+    load(use code, Gpr.R11, Gpr.Rax, capacityOffset());
+    emitCapacityCheck(use code, Gpr.R11, invalid);
+    load(use code, Gpr.Rax, Gpr.Rbx, backingOffset());
+    emitByteSpan(use code, invalid);
+    aluRegister(use code, Alu.Compare, Gpr.R11, Gpr.R10);
+    branch(use code, Condition.Above, invalid);
+    aluRegister(use code, Alu.Compare, Gpr.R8, Gpr.R11);
+    branch(use code, Condition.Above, invalid);
+    returnFromCall(use code);
+}
+
+// Input capacity has already passed bounds validation. The result is an
+// arena offset. Raw pointers cannot be carried across this routine.
+function emitAllocatePayload(use code: MachineCode, allocate: i64) {
+    aluImmediate(use code, Alu.Add, Gpr.Rax, coreSlotBytes() - 1);
+    movImmediate(use code, Gpr.Rcx, coreSlotShift());
+    shiftByCl(use code, Gpr.Rax, true);
+    aluImmediate(use code, Alu.Add, Gpr.Rax, bytesPayloadField());
+    call(use code, allocate);
+    emitAddressFromOffset(use code, Gpr.Rcx, Gpr.Rax, 0);
+    movImmediate(use code, Gpr.R8, 0);
+    store(use code, Gpr.R8, Gpr.Rcx, bytesLengthOffset());
+    returnFromCall(use code);
+}
+
+function emitAllocateBuffer(use code: MachineCode, routines: BufferRoutines, allocate: i64) {
+    emitCapacityCheck(use code, Gpr.Rax, routines.bounds);
+    pushRegister(use code, Gpr.Rax);
+    call(use code, routines.payload);
+    pushRegister(use code, Gpr.Rax);
+    movImmediate(use code, Gpr.Rax, descriptorFields());
+    call(use code, allocate);
+    popRegister(use code, Gpr.Rdx);
+    popRegister(use code, Gpr.Rsi);
+    emitAddressFromOffset(use code, Gpr.Rcx, Gpr.Rax, 0);
+    movImmediate(use code, Gpr.R8, descriptorMarker());
+    store(use code, Gpr.R8, Gpr.Rcx, markerOffset());
+    store(use code, Gpr.Rsi, Gpr.Rcx, capacityOffset());
+    store(use code, Gpr.Rdx, Gpr.Rcx, backingOffset());
+    returnFromCall(use code);
+}
+
+function emitGrowBuffer(use code: MachineCode, routines: BufferRoutines) {
+    const unchanged = (use code).newLabel();
+    pushRegister(use code, Gpr.Rax);
+    pushRegister(use code, Gpr.Rdx);
+    call(use code, routines.span);
+    emitCapacityCheck(use code, Gpr.Rdx, routines.bounds);
+    aluRegister(use code, Alu.Compare, Gpr.Rdx, Gpr.R11);
+    branch(use code, Condition.BelowOrEqual, unchanged);
+    load(use code, Gpr.R9, Gpr.Rbx, backingOffset());
+    pushRegister(use code, Gpr.R9);
+    pushRegister(use code, Gpr.R8);
+    movRegister(use code, Gpr.Rax, Gpr.Rdx);
+    call(use code, routines.payload);
+    movRegister(use code, Gpr.R9, Gpr.Rax);
+    popRegister(use code, Gpr.Rcx);
+    popRegister(use code, Gpr.R10);
+    popRegister(use code, Gpr.Rdx);
+    popRegister(use code, Gpr.Rax);
+    emitAddressFromOffset(use code, Gpr.Rsi, Gpr.R10, bytesPayloadOffset());
+    emitAddressFromOffset(use code, Gpr.Rdi, Gpr.R9, bytesPayloadOffset());
+    store(use code, Gpr.Rcx, Gpr.Rdi, lengthBeforePayload());
+    copyByteString(use code);
+    emitAddressFromOffset(use code, Gpr.Rbx, Gpr.Rax, 0);
+    store(use code, Gpr.Rdx, Gpr.Rbx, capacityOffset());
+    store(use code, Gpr.R9, Gpr.Rbx, backingOffset());
+    returnFromCall(use code);
+    (use code).bind(unchanged);
+    popRegister(use code, Gpr.Rdx);
+    popRegister(use code, Gpr.Rax);
+    returnFromCall(use code);
+}
+
+function emitRangeCheck(use code: MachineCode, length: Gpr, start: Gpr, count: Gpr, bounds: i64) {
+    aluRegister(use code, Alu.Compare, start, length);
+    branch(use code, Condition.Above, bounds);
+    aluRegister(use code, Alu.Subtract, length, start);
+    aluRegister(use code, Alu.Compare, count, length);
+    branch(use code, Condition.Above, bounds);
+}
+
+function emitSlice(use code: MachineCode, routines: BufferRoutines) {
+    call(use code, routines.span);
+    emitRangeCheck(use code, Gpr.R8, Gpr.Rdx, Gpr.Rsi, routines.bounds);
+    load(use code, Gpr.R9, Gpr.Rbx, backingOffset());
+    aluRegister(use code, Alu.Add, Gpr.R9, Gpr.Rdx);
+    pushRegister(use code, Gpr.R9);
+    pushRegister(use code, Gpr.Rsi);
+    movRegister(use code, Gpr.Rax, Gpr.Rsi);
+    call(use code, routines.payload);
+    popRegister(use code, Gpr.Rcx);
+    popRegister(use code, Gpr.R10);
+    emitAddressFromOffset(use code, Gpr.Rsi, Gpr.R10, bytesPayloadOffset());
+    emitAddressFromOffset(use code, Gpr.Rdi, Gpr.Rax, bytesPayloadOffset());
+    store(use code, Gpr.Rcx, Gpr.Rdi, lengthBeforePayload());
+    copyByteString(use code);
+    returnFromCall(use code);
+}
+
+function emitReturnZero(use code: MachineCode) {
+    movImmediate(use code, Gpr.Rax, 0);
+    returnFromCall(use code);
+}
+
+function emitAppendSize(use code: MachineCode, count: Gpr, bounds: i64) {
+    aluRegister(use code, Alu.Subtract, Gpr.R11, Gpr.R8);
+    aluRegister(use code, Alu.Compare, count, Gpr.R11);
+    branch(use code, Condition.Above, bounds);
+}
+
+function emitAppendBytes(use code: MachineCode, routines: BufferRoutines, first: i64) {
+    const append = (use code).newLabel();
+    const sliced = (use code).newLabel();
+    (use code).bind(first + bufferAppendRangeOperation());
+    aluImmediate(use code, Alu.Compare, Gpr.Rdi, 0);
+    branch(use code, Condition.Less, routines.bounds);
+    jump(use code, append);
+    (use code).bind(first + bufferAppendBytesOperation());
+    movImmediate(use code, Gpr.Rsi, 0);
+    movImmediate(use code, Gpr.Rdi, -1); // Whole source, chosen by the other entry point.
+    (use code).bind(append);
+    call(use code, routines.span);
+    movRegister(use code, Gpr.Rbx, Gpr.Rax);
+    pushRegister(use code, Gpr.R8);
+    movRegister(use code, Gpr.Rax, Gpr.Rdx);
+    emitByteSpan(use code, routines.invalidBytes);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdi, -1);
+    branch(use code, Condition.NotEqual, sliced);
+    movRegister(use code, Gpr.Rdi, Gpr.R8);
+    (use code).bind(sliced);
+    emitRangeCheck(use code, Gpr.R8, Gpr.Rsi, Gpr.Rdi, routines.bounds);
+    aluRegister(use code, Alu.Add, Gpr.Rsi, Gpr.Rax);
+    popRegister(use code, Gpr.R8);
+    emitAppendSize(use code, Gpr.Rdi, routines.bounds);
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movRegister(use code, Gpr.Rdi, Gpr.Rbx);
+    aluRegister(use code, Alu.Add, Gpr.Rdi, Gpr.R8);
+    aluRegister(use code, Alu.Add, Gpr.R8, Gpr.Rcx);
+    store(use code, Gpr.R8, Gpr.Rbx, lengthBeforePayload());
+    copyByteString(use code);
+    emitReturnZero(use code);
+}
+
+function emitHistory(use code: MachineCode, routines: BufferRoutines) {
+    call(use code, routines.span);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, 1);
+    branch(use code, Condition.Below, routines.bounds);
+    aluRegister(use code, Alu.Compare, Gpr.Rdx, Gpr.R8);
+    branch(use code, Condition.Above, routines.bounds);
+    emitAppendSize(use code, Gpr.Rsi, routines.bounds);
+    movRegister(use code, Gpr.Rcx, Gpr.Rsi);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    aluRegister(use code, Alu.Add, Gpr.Rdi, Gpr.R8);
+    movRegister(use code, Gpr.Rsi, Gpr.Rdi);
+    aluRegister(use code, Alu.Subtract, Gpr.Rsi, Gpr.Rdx);
+    aluRegister(use code, Alu.Add, Gpr.R8, Gpr.Rcx);
+    store(use code, Gpr.R8, Gpr.Rax, lengthBeforePayload());
+    copyByteString(use code); // Forward overlap repeats the previous bytes.
+    emitReturnZero(use code);
+}
+
+function emitByteCheck(use code: MachineCode, value: Gpr, invalid: i64) {
+    aluImmediate(use code, Alu.Compare, value, 255);
+    branch(use code, Condition.Above, invalid);
+}
+
+function emitAccessCheck(use code: MachineCode, width: i64, bounds: i64) {
+    aluImmediate(use code, Alu.Subtract, Gpr.R8, width);
+    branch(use code, Condition.Below, bounds);
+    aluRegister(use code, Alu.Compare, Gpr.Rdx, Gpr.R8);
+    branch(use code, Condition.Above, bounds);
+}
+
+function emitFixedAccess(use code: MachineCode, routines: BufferRoutines, first: i64) {
+    const word = coreSlotBytes();
+    (use code).bind(first + bufferAtOperation());
+    call(use code, routines.span);
+    emitAccessCheck(use code, 1, routines.bounds);
+    loadByteIndexed(use code, Gpr.Rax, Gpr.Rax, Gpr.Rdx);
+    returnFromCall(use code);
+    (use code).bind(first + bufferSetByteOperation());
+    emitByteCheck(use code, Gpr.Rsi, routines.invalidByte);
+    call(use code, routines.span);
+    emitAccessCheck(use code, 1, routines.bounds);
+    storeByteIndexed(use code, Gpr.Rsi, Gpr.Rax, Gpr.Rdx);
+    emitReturnZero(use code);
+    (use code).bind(first + bufferReadI64Operation());
+    call(use code, routines.span);
+    emitAccessCheck(use code, word, routines.bounds);
+    aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.Rdx);
+    load(use code, Gpr.Rax, Gpr.Rax, 0);
+    returnFromCall(use code);
+    (use code).bind(first + bufferSetI64Operation());
+    call(use code, routines.span);
+    emitAccessCheck(use code, word, routines.bounds);
+    aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.Rdx);
+    store(use code, Gpr.Rsi, Gpr.Rax, 0);
+    emitReturnZero(use code);
+}
+
+function emitAppendWord(use code: MachineCode, routines: BufferRoutines, width: i64) {
+    call(use code, routines.span);
+    movImmediate(use code, Gpr.Rcx, width);
+    emitAppendSize(use code, Gpr.Rcx, routines.bounds);
+    if (width === 1) { storeByteIndexed(use code, Gpr.Rdx, Gpr.Rax, Gpr.R8); }
+    else {
+        movRegister(use code, Gpr.R9, Gpr.Rax);
+        aluRegister(use code, Alu.Add, Gpr.R9, Gpr.R8);
+        store(use code, Gpr.Rdx, Gpr.R9, 0);
+    }
+    aluImmediate(use code, Alu.Add, Gpr.R8, width);
+    store(use code, Gpr.R8, Gpr.Rax, lengthBeforePayload());
+    emitReturnZero(use code);
+}
+
+function emitLengths(use code: MachineCode, routines: BufferRoutines, first: i64) {
+    (use code).bind(first + bufferLengthOperation());
+    call(use code, routines.span);
+    movRegister(use code, Gpr.Rax, Gpr.R8);
+    returnFromCall(use code);
+    (use code).bind(first + bufferRemainingOperation());
+    call(use code, routines.span);
+    aluRegister(use code, Alu.Subtract, Gpr.R11, Gpr.R8);
+    movRegister(use code, Gpr.Rax, Gpr.R11);
+    returnFromCall(use code);
+    (use code).bind(first + bufferClearOperation());
+    call(use code, routines.span);
+    movImmediate(use code, Gpr.Rdx, 0);
+    store(use code, Gpr.Rdx, Gpr.Rax, lengthBeforePayload());
+    emitReturnZero(use code);
+    (use code).bind(first + bufferTruncateOperation());
+    call(use code, routines.span);
+    aluRegister(use code, Alu.Compare, Gpr.Rdx, Gpr.R8);
+    branch(use code, Condition.Above, routines.bounds);
+    store(use code, Gpr.Rdx, Gpr.Rax, lengthBeforePayload());
+    emitReturnZero(use code);
+}
+
+function emitError(use code: MachineCode, entry: i64, error: i64, raise: i64) {
+    (use code).bind(entry);
+    movImmediate(use code, Gpr.Rax, error);
+    jump(use code, raise);
+}
+
+export function emitBufferRuntime(use code: MachineCode, first: i64, allocate: i64, raise: i64) {
+    const routines = BufferRoutines { span: (use code).newLabel(), payload: (use code).newLabel(), bounds: (use code).newLabel(),
+        invalidByte: (use code).newLabel(), invalidBuffer: (use code).newLabel(), invalidBytes: (use code).newLabel() };
+    (use code).bind(routines.span);
+    emitSpan(use code, routines.invalidBuffer);
+    (use code).bind(routines.payload);
+    emitAllocatePayload(use code, allocate);
+    (use code).bind(first + bufferAllocateOperation());
+    emitAllocateBuffer(use code, routines, allocate);
+    (use code).bind(first + bufferGrowOperation());
+    emitGrowBuffer(use code, routines);
+    (use code).bind(first + bufferFreezeOperation());
+    call(use code, routines.span);
+    load(use code, Gpr.Rax, Gpr.Rbx, backingOffset());
+    movImmediate(use code, Gpr.R8, 0);
+    store(use code, Gpr.R8, Gpr.Rbx, backingOffset());
+    returnFromCall(use code);
+    (use code).bind(first + bufferSliceOperation());
+    emitSlice(use code, routines);
+    (use code).bind(first + bufferHistoryOperation());
+    emitHistory(use code, routines);
+    (use code).bind(first + bufferAppendByteOperation());
+    emitByteCheck(use code, Gpr.Rdx, routines.invalidByte);
+    emitAppendWord(use code, routines, 1);
+    (use code).bind(first + bufferAppendI64Operation());
+    emitAppendWord(use code, routines, coreSlotBytes());
+    emitLengths(use code, routines, first);
+    emitFixedAccess(use code, routines, first);
+    emitAppendBytes(use code, routines, first);
+    emitError(use code, routines.bounds, bytesBoundsError(), raise);
+    emitError(use code, routines.invalidByte, recordAccessError(), raise);
+    emitError(use code, routines.invalidBuffer, invalidResourceError(), raise);
+    emitError(use code, routines.invalidBytes, recordAccessError(), raise);
+}

@@ -34,6 +34,7 @@ OPERANDS = {
     "argument-count": "ArgumentCount",
     "result-tag": "ResultTag",
     "record-layout": "RecordLayout",
+    "buffer-operation": "BufferOperation",
 }
 TRANSFERS = {
     "next": "Next",

@@ -30,6 +30,7 @@ LOWERED_VALUES = {
     "argument-count": 1,
     "result-tag": 1,
     "record-layout": 1,
+    "buffer-operation": 0,
 }
 
 
@@ -310,6 +311,9 @@ def check_lowered(profile, work, catalog):
         (("record_put", 0, 64, 0), b"invalid operands"),
         (("bytes_length", 0, 1, 1), b"invalid operands"),
         (("bytes_at", 0, 1, 64), b"invalid operands"),
+        (("buffer_call", 0, 1, -1), b"invalid operands"),
+        (("buffer_call", 0, 1, 17), b"invalid operands"),
+        (("buffer_call", 0, 61, 11), b"invalid operands"),
     )
     for instruction, issue in failures:
         expect(run(verifier, *lower_arguments(opcodes, "halt", instruction)), 2, b"lowered Core instruction 1: " + issue)
@@ -319,6 +323,7 @@ def check_lowered(profile, work, catalog):
     check_native_invocation(profile, work, verifier, opcodes)
     check_native_records(profile, work, verifier, opcodes)
     check_native_bytes(profile, work, verifier, opcodes)
+    check_native_buffer(profile, work, verifier, opcodes)
 
 
 def check_native_bytes(profile, work, verifier, opcodes):
@@ -341,6 +346,44 @@ def check_native_bytes(profile, work, verifier, opcodes):
         expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
         expect(run(image), 0, stdout=b"A")
     print(f"{profile}: {len(cases)} checked byte span failure paths PASS", flush=True)
+
+
+def check_native_buffer(profile, work, verifier, opcodes):
+    import resource
+
+    allocate, length, at, append, freeze, grow = 0, 1, 3, 5, 7, 8
+    image = work / "native-buffer"
+    setup = (("lit", 4, 1), ("buffer_call", 2, 4, allocate), ("lit", 3, 65),
+             ("buffer_call", 1, 2, append))
+    sections = (
+        ("main", *setup, ("buffer_call", 4, 2, freeze),
+         ("try", "catch", 0), ("buffer_call", 1, 2, length), "endtry", "fail"),
+        ("catch", ("lit", 3, 2168), ("add", 0, 0, 3), ("bytes_length", 1, 4),
+         ("lit", 3, 0), ("bytes_at", 1, 4, 3), ("write", 1), ("write", 0), "halt"),
+    )
+    _, arguments = lower_sections(opcodes, *sections)
+    expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(image), 0, stdout=b"AB")
+    sections = (
+        ("main", ("record_allocate", 2, 2), ("lit", 3, 0),
+         ("try", "catch", 0), ("buffer_call", 1, 2, at), "endtry", "fail"),
+        ("catch", ("lit", 3, 2167), ("add", 0, 0, 3), ("write", 0), "halt"),
+    )
+    _, arguments = lower_sections(opcodes, *sections)
+    expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(image), 0, stdout=b"A")
+    for capacity, status in ((-1, -2101), (1024**3, -12)):
+        sections = (
+            ("main", *setup, ("lit", 3, capacity),
+             ("try", "catch", 0), ("buffer_call", 5, 2, grow), "endtry", "fail"),
+            ("catch", ("lit", 6, 66 - status), ("add", 0, 0, 6), ("lit", 3, 0),
+             ("buffer_call", 1, 2, at), ("write", 1), ("write", 0), "halt"),
+        )
+        _, arguments = lower_sections(opcodes, *sections)
+        expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+        limit = 128 * 1024 * 1024
+        expect(run(image, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"AB")
+    print(f"{profile}: native buffer checks handles and preserves data on rejected growth PASS", flush=True)
 
 
 def check_native_invocation(profile, work, verifier, opcodes):
@@ -464,6 +507,7 @@ def check_source(profile, work, compiler):
     check_protocol_sources(profile, work, compiler, flags)
     check_object_ownership(profile, work, compiler, flags)
     check_byte_sources(profile, work, compiler, flags)
+    check_buffer_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -1951,6 +1995,113 @@ write(byteAt(65));
         expect(run(compiler, "source", "compile", source, binary), 2, prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential byte value programs and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_buffer_sources(profile, work, compiler, flags):
+    source = work / "buffer-values.aila"
+    binary = work / "buffer-values"
+    reference = work / "reference-buffer-values"
+    seed = work / "seed"
+    (work / "buffer-facade.aila").write_text(
+        'export { appendByte as push, growBuffer as grow, freeze as snapshot, byteAt } from "std/bytes";\n'
+    )
+    cases = (
+        ('''import { push, grow, snapshot, byteAt } from "./buffer-facade.aila";
+function retain(take value: Buffer<Byte>) -> Buffer<Byte> { return give value; }
+let b = Buffer.bytes(1);
+push(use b, 65);
+b = grow(give b, 16384);
+push(use b, 66);
+const c = retain(give b);
+const text = snapshot(give c);
+write(byteAt(text, 0));
+write(byteAt(text, 1));
+''', b"AB"),
+        ('''import { appendBytes, appendBytesRange, appendBufferHistory, bufferBytes, setBufferByte,
+    bufferByteAt, bufferLength, clearBuffer, freeze, byteLength } from "std/bytes";
+const b = Buffer.bytes(8);
+appendBytesRange(use b, Bytes("xABy"), 1, 2);
+appendBufferHistory(use b, 2, 6);
+if (bufferLength(use b) === 8 && bufferBytes(use b, 0, 8) === Bytes("ABABABAB")) { write(65); }
+const prefix = bufferBytes(use b, 1, 2);
+setBufferByte(use b, 1, 67);
+if (prefix === Bytes("BA")) { write(66); }
+write(bufferByteAt(use b, 1));
+clearBuffer(use b);
+appendBytes(use b, Bytes("D"));
+write(byteLength(freeze(give b)) + 67);
+''', b"ABCD"),
+        ('''import { appendBytes, appendBufferHistory, bufferBytes, setBufferByte, byteAt, byteLength } from "std/bytes";
+const b = Buffer.bytes(4096);
+appendBytes(use b, Bytes("AB"));
+appendBufferHistory(use b, 2, 4094);
+const part = bufferBytes(use b, 1, 4094);
+setBufferByte(use b, 1, 90);
+if (byteLength(part) === 4094) { write(byteAt(part, 4093)); }
+write(byteAt(part, 0));
+''', b"AB"),
+        ('''import { appendBytes, bufferI64, setBufferI64, bufferByteAt } from "std/bytes";
+const b = Buffer.bytes(9);
+const word = 0x4847464544434241i64;
+appendBytes(use b, Bytes("ABCDEFGHI"));
+setBufferI64(use b, 1, word);
+write(bufferByteAt(use b, 8));
+if (bufferI64(use b, 1) === word) { write(65); }
+''', b"HA"),
+        ('''import { appendByte, appendBytesRange, setBufferByte, bufferByteAt, bufferBytes, freeze, byteLength } from "std/bytes";
+try { const negative = Buffer.bytes(-1); } catch (reason) { write(reason + 2166); }
+try { const large = Buffer.bytes(4294967296i64); } catch (reason) { write(reason + 2167); }
+const b = Buffer.bytes(1);
+appendByte(use b, 88);
+try { appendByte(use b, 65); } catch (reason) { write(reason + 2168); }
+try { setBufferByte(use b, 9, 256); } catch (reason) { write(reason + 90); }
+try { appendBytesRange(use b, Bytes("A"), 2, 0); } catch (reason) { write(reason + 2170); }
+try { bufferByteAt(use b, -1); } catch (reason) { write(reason + 2171); }
+try { bufferBytes(use b, 1, 1); } catch (reason) { write(reason + 2172); }
+if (byteLength(bufferBytes(use b, 1, 0)) === 0 && freeze(give b) === Bytes("X")) { write(72); }
+''', b"ABCDEFGH"),
+        ('''import { appendByte, bufferByteAt } from "std/bytes";
+class Counter {
+    data: Buffer<Byte>;
+    init() { self.data = Buffer.bytes(1); }
+    public method put(use self, byte: i64) { appendByte(use self.data, byte); }
+    public method item(use self) -> i64 { return bufferByteAt(use self.data, 0); }
+}
+const counter = new Counter();
+(use counter).put(65);
+write((use counter).item());
+''', b"A"),
+    )
+    for program, stdout in cases:
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(reference), 0, stdout=stdout)
+        expect(run(binary), 0, stdout=stdout)
+
+    errors = (
+        ("function f(use x: Buffer<^i64>) {}", "OWN009 expected Buffer<Byte>"),
+        ("function f(^view b: Buffer<Byte>) {}", "OOP012 view requires an object 'b'"),
+        ("record Item { ^data: Buffer<Byte> }", "OWN012 a record field must be a value 'data'"),
+        ("function f() -> ^Option<Buffer<Byte>> { return Option<Buffer<Byte>>.None; }",
+         "GEN001 generic elements require a scalar or immutable snapshot, found 'Buffer'"),
+        ("const b = Buffer.bytes(0); const c = ^b;", "OWN001 a resource needs use or give and an owner for each result 'Buffer'"),
+        ('import { freeze, bufferLength } from "std/bytes"; const b = Buffer.bytes(0);'
+         ' const bytes = freeze(give b); write(bufferLength(^use b));',
+         "OWN007 resource is not live on every path to this operation 'b'"),
+    )
+    previous = binary.read_bytes()
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        diagnostic = f"1:{len(before) + 1}: {message}".encode()
+        prefix = os.fsencode(source) + b":"
+        result = run(seed, *flags, "--check", source)
+        assert result.returncode == 2 and result.stdout == b"", result
+        assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
+        expect(run(compiler, "source", "compile", source, binary), 2, prefix + diagnostic)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential buffer programs and {len(errors)} diagnostics PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):
