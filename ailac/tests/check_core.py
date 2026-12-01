@@ -811,6 +811,7 @@ def check_source(profile, work, compiler):
     check_socket_sources(profile, work, compiler, flags)
     check_sequence_sources(profile, work, compiler, flags)
     check_table_sources(profile, work, compiler, flags)
+    check_ordered_table_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -4177,6 +4178,110 @@ write(65);
     print(f"{profile}: {len(cases)} differential HashMap/HashSet programs, {len(errors)} diagnostics and rejected growth PASS", flush=True)
 
 
+def check_ordered_table_sources(profile, work, compiler, flags, *, target=(), runner=()):
+    seed = work / "seed"
+    source = work / "ordered-tables.aila"
+    reference = work / "reference-ordered-tables"
+    binary = work / "ordered-table-values"
+    cases = (
+        '''function first(view map: SortedMap<i64, u64>) -> i64 { return map.keyAt(0); }
+const map = new SortedMap<i64, u64>(1025);
+const minimum = -9223372036854775808i64;
+if (map.lowerBound(minimum) !== 0 || map.contains(0)) { fail(); }
+let index = 1024;
+while (index > 0) { (use map).put(index * 2 - 1024, u64(index)); index = index - 1; }
+const absent = (use map).put(minimum, 0xffffffffffffffffu64);
+match absent { None {} Some(value) { fail(); } }
+if (map.length() !== 1025 || first(view map) !== minimum || map.keyAt(1024) !== 1024) { fail(); }
+if (map.lowerBound(minimum) !== 0 || map.lowerBound(minimum + 1) !== 1 || map.lowerBound(1025) !== 1025) { fail(); }
+if (map.lowerBound(-1021) !== 2 || map.lowerBound(0) !== 512 || map.contains(-1021)) { fail(); }
+try { (use map).put(1, 0u64); fail(); } catch (reason) { if (reason !== -28) { fail(); } }
+try { const missing = map.keyAt(-1); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+try { const missing = map.valueAt(1025); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+const replaced = (use map).put(0, 0u64);
+match replaced { None { fail(); } Some(value) { if (value !== 512u64) { fail(); } } }
+const removed = (use map).remove(0);
+match removed { None { fail(); } Some(value) { if (value !== 0u64) { fail(); } } }
+if (map.length() !== 1024 || map.keyAt(512) !== 2 || map.valueAt(512) !== 513u64) { fail(); }
+const missing = (use map).remove(0);
+match missing { None {} Some(value) { fail(); } }
+if ((use map).clear() !== 0 || map.length() !== 0 || map.lowerBound(minimum) !== 0) { fail(); }
+(use map).put(65, 1u64);
+if (map.length() !== 1 || map.keyAt(0) !== 65 || map.valueAt(0) !== 1u64) { fail(); }
+write(65);
+''',
+        '''type Stamp = distinct u64;
+const map = new SortedMap<Stamp, i64>(4);
+const high = Stamp(0x8000000000000000u64);
+const greatest = Stamp(0xffffffffffffffffu64);
+const middle = Stamp(0x7fffffffffffffffu64);
+(use map).put(greatest, 3);
+(use map).put(high, 2);
+(use map).put(Stamp(0u64), 0);
+(use map).put(middle, 1);
+if (map.keyAt(1) !== middle || map.keyAt(2) !== high || map.lowerBound(Stamp(0x8000000000000001u64)) !== 3) { fail(); }
+match map.get(greatest) { None { fail(); } Some(value) { if (value !== 3) { fail(); } } }
+const flags = new SortedMap<bool, i64>(2);
+(use flags).put(true, 1);
+(use flags).put(false, 0);
+if (flags.keyAt(0) || !flags.keyAt(1) || flags.lowerBound(true) !== 1) { fail(); }
+const empty = new SortedMap<i64, i64>(0);
+try { (use empty).put(0, 0); fail(); } catch (reason) { if (reason !== -28) { fail(); } }
+try { const bad = new SortedMap<i64, i64>(-1); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+try { const bad = new SortedMap<i64, i64>(1431655765); fail(); } catch (reason) { if (reason !== -34) { fail(); } }
+write(65);
+''',
+        '''import { appendByte, freeze } from "std/bytes";
+record Reading { text: Bytes; sequence: u32; }
+const map = new SortedMap<Bytes, Reading>(5);
+const hash = new HashMap<Bytes, i64>(1);
+const reading = Reading { text: Bytes("open"), sequence: 0xffffffffu32 };
+(use hash).put(Bytes("aa"), 65);
+(use map).put(Bytes("Я"), reading);
+(use map).put(Bytes("b"), reading);
+(use map).put(Bytes("aa"), reading);
+(use map).put(Bytes("a"), reading);
+(use map).put(Bytes(""), reading);
+if (map.keyAt(0) !== Bytes("") || map.keyAt(4) !== Bytes("Я") || map.lowerBound(Bytes("ab")) !== 3) { fail(); }
+const bytes = Buffer.bytes(2);
+appendByte(use bytes, 97);
+appendByte(use bytes, 97);
+const equalKey = freeze(give bytes);
+const previous = (use map).put(equalKey, Reading { text: Bytes("closed"), sequence: 7u32 });
+match previous { None { fail(); } Some(value) { if (value !== reading) { fail(); } } }
+if (map.length() !== 5 || !map.contains(equalKey) || map.lowerBound(equalKey) !== 2) { fail(); }
+const removed = (use map).remove(equalKey);
+match removed { None { fail(); } Some(value) { if (value.sequence !== 7u32) { fail(); } } }
+if (map.length() !== 4 || map.keyAt(2) !== Bytes("b") || map.contains(equalKey)) { fail(); }
+match hash.get(equalKey) { None { fail(); } Some(value) { write(value); } }
+''',
+    )
+    for program in cases:
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary, *target), 0)
+        for executable in ((reference,), (*runner, binary)):
+            expect(run(*executable), 0, stdout=b"A")
+    errors = (
+        ("const a = ^new SortedMap<f32,i64>(0);", "GEN004 collection keys require integers, enums or Bytes, found 'f32'"),
+        ("const a=new SortedMap<Bytes,i64>(1); a^.remove(Bytes(\"x\"));", "OOP019 argument mode must match view, use or take 'remove'"),
+        ("const a=new HashMap<i64,i64>(1); const n=a^.lowerBound(0);", "OOP014 unknown object method 'lowerBound'"),
+        ("const a=new SortedMap<Bytes,i64>(1); const n=a.lowerBound(^0);", "TYPE001 expected 'Bytes', found 'i64'"),
+    )
+    previous = binary.read_bytes()
+    prefix = os.fsencode(source) + b":"
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        diagnostic = f"1:{len(before) + 1}: {message}".encode()
+        result = run(seed, *flags, "--check", source)
+        assert result.returncode == 2 and result.stdout == b"", result
+        assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential SortedMap programs and {len(errors)} diagnostics PASS", flush=True)
+
+
 def check_source_handlers(profile, work, compiler, flags):
     source = work / "handlers.aila"
     binary = work / "handlers"
@@ -5565,7 +5670,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_native_command(profile, work, verifier, opcodes, target=target, runner=runner)
     check_argument_sources(profile, work, compiler, flags, target=("--target", target), runner=runner, typed=False)
     checks = (check_float_sources, check_record_sources, check_byte_sources, check_immutable_utf8,
-              check_buffer_sources, check_sequence_sources, check_table_sources, check_text_sources)
+              check_buffer_sources, check_sequence_sources, check_table_sources, check_ordered_table_sources, check_text_sources)
     for check_sources in checks:
         check_sources(profile, work, compiler, flags, target=("--target", target), runner=runner)
 
