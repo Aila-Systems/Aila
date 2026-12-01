@@ -2761,15 +2761,15 @@ write(linuxIo(57, 0, 1023, 0));
     print(f"{profile}: raw arena bounds, rounded growth, isolation and allocation failure match the reference PASS", flush=True)
 
 
-def check_directory_sources(profile, work, compiler, flags):
+def check_directory_sources(profile, work, compiler, flags, *, target=(), runner=()):
     seed = work / "seed"
     reference = work / "reference-directories"
     binary = work / "directories"
     suite = ROOT.parent / "stdlib/tests/directory.aila"
     expect(run(seed, *flags, suite, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", suite, binary), 0)
-    for image in (reference, binary):
-        expect(run(image, cwd=ROOT.parent / "stdlib"), 0)
+    expect(run(compiler, "source", "compile", suite, binary, *target), 0)
+    for image, prefix in ((reference, ()), (binary, runner)):
+        expect(run(*prefix, image, cwd=ROOT.parent / "stdlib"), 0)
 
     source = work / "directory-operations.aila"
     source.write_text('''
@@ -2853,13 +2853,13 @@ catch (reason) { if (reason !== 0) { fail(); } }
 write(65);
 ''')
     expect(run(seed, *flags, source, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", source, binary), 0)
-    for image in (reference, binary):
+    expect(run(compiler, "source", "compile", source, binary, *target), 0)
+    for image, prefix in ((reference, ()), (binary, runner)):
         folder = work / (image.name + "-sandbox")
         folder.mkdir()
         (folder / "published").write_bytes(b"original")
         (folder / "link").symlink_to("published")
-        expect(run(image, cwd=folder), 0, stdout=b"A")
+        expect(run(*prefix, image, cwd=folder), 0, stdout=b"A")
         assert sorted(path.name for path in folder.iterdir()) == ["moved"]
         assert (folder / "moved").read_bytes() == b"new"
         assert stat.S_IMODE((folder / "moved").stat().st_mode) == 0o640
