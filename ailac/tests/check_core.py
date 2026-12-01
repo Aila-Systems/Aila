@@ -5660,6 +5660,42 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     print(f"{profile}: {len(cases)} differential native executions, x86 bytes, ELF and publication PASS", flush=True)
 
 
+def check_public_core(profile, work, compiler, *, target=(), runner=()):
+    example = ROOT.parent / "examples/core/echo.aila"
+    assembly = example.read_bytes() + b"\nhalt\n" * 513
+    assembled = run(work / "core-assembler", input=assembly)
+    assert assembled.returncode == 0 and not assembled.stderr, assembled
+    bytecode = work / "core input.alc"
+    bytecode.write_bytes(assembled.stdout)
+    image = work / "core output"
+    payload = bytes(range(256)) * 67
+    example_input = work / "user data"
+    example_input.write_bytes(payload)
+    cli = (ROOT.parent / "native/aila", "core")
+    # Linking and execution of serialized Core must work without the builder.
+    env = {**os.environ, "AILAC": str(compiler), "AILABUILD": str(work / "absent-builder")}
+    expect(run(*cli, "link", bytecode, image, *target, env=env), 0)
+    expect(run(*runner, image, input=payload), 0, stdout=payload)
+    assert stat.S_IMODE(image.stat().st_mode) == 0o755
+    expected_image = image.read_bytes()
+    expect(run(*cli, "link", "-", "-", *target, input=assembled.stdout, env=env), 0, stdout=expected_image)
+    expect(run(compiler, "core", "roundtrip", "-", input=assembled.stdout), 0, stdout=assembled.stdout)
+    instruction = (len(assembled.stdout) - len(HEADER)) // struct.calcsize("<IIII") - 1
+    diagnostic = f"AILCORE instruction {instruction}: truncated instruction".encode()
+    inode = image.stat().st_ino
+    expect(run(*cli, "link", "-", image, *target, input=assembled.stdout[:-1], env=env), 2, diagnostic)
+    assert image.stat().st_ino == inode and image.read_bytes() == expected_image
+    expect(run(*cli, "link", "-", "-", *target, input=assembled.stdout[:-1], env=env), 2, diagnostic)
+    if not target:
+        expect(run(*cli, "exec", bytecode, "-", input=payload, env=env), 0, stdout=payload)
+        expect(run(*cli, "exec", "-", example_input, input=assembled.stdout, env=env), 0, stdout=payload)
+        builder = work / "rebuilt-core-builder"
+        expect(run(compiler, "--package", "--manifest-path", ROOT.parent / "tools/build/aila.toml", "-o", builder), 0)
+        env["AILABUILD"] = str(builder)
+        expect(run(*cli, "run", example, "-", input=payload, env=env), 0, stdout=payload)
+    print(f"{profile}: public Core link, binary streams and atomic failure PASS", flush=True)
+
+
 def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runner):
     verifier = build_lowered_verifier(work, flags)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
@@ -5768,6 +5804,7 @@ def check_profile(profile, work, reference, linker, catalog):
     check_lowered(profile, work, catalog)
     check_storage(profile, work, compiler)
     check_native(profile, work, compiler, linker, catalog, historical)
+    check_public_core(profile, work, compiler)
     check_source(profile, work, compiler)
 
 
