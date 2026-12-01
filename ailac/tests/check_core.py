@@ -3167,7 +3167,7 @@ write(65);
     print(f"{profile}: {len(cases)} differential List/Slice programs and {len(errors)} diagnostics PASS", flush=True)
 
 
-def check_table_sources(profile, work, compiler, flags):
+def check_table_sources(profile, work, compiler, flags, *, target=(), runner=()):
     import resource
 
     seed = work / "seed"
@@ -3266,9 +3266,9 @@ write(65);
     for program, output in cases:
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
-        expect(run(compiler, "source", "compile", source, binary), 0)
-        for executable in (reference, binary):
-            expect(run(executable), 0, stdout=output)
+        expect(run(compiler, "source", "compile", source, binary, *target), 0)
+        for executable in ((reference,), (*runner, binary)):
+            expect(run(*executable), 0, stdout=output)
 
     errors = (
         ("const a = ^new HashMap<f32,i64>(0);", "GEN004 collection keys require integers, enums or Bytes, found 'f32'"),
@@ -3289,11 +3289,12 @@ write(65);
         result = run(seed, *flags, "--check", source)
         assert result.returncode == 2 and result.stdout == b"", result
         assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
-        expect(run(compiler, "source", "compile", source, binary), 2, prefix + diagnostic)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic)
         assert binary.read_bytes() == previous
-    source.write_text('''const map = new HashMap<i64, i64>(1048576);
+    source.write_text('''const capacity = 8388608;
+const map = new HashMap<i64, i64>(capacity);
 let count = 0;
-try { while (count < 1048576) { (use map).put(count, count + 1); count = count + 1; } fail(); }
+try { while (count < capacity) { (use map).put(count, count + 1); count = count + 1; } fail(); }
 catch (reason) { if (reason !== -12) { fail(); } }
 if (count < 32 || map.length() !== count || map.keyAt(0) !== 0 || map.valueAt(count - 1) !== count || map.contains(count)) { fail(); }
 const removed: Option<i64> = (use map).remove(count - 1);
@@ -3302,9 +3303,10 @@ match removed { Some(value) { if (value !== count) { fail(); } } None { fail(); 
 if (map.keyAt(count - 1) !== -1 || map.valueAt(count - 1) !== 65 || map.length() !== count) { fail(); }
 write(65);
 ''')
-    expect(run(compiler, "source", "compile", source, binary), 0)
-    limit = 64 * 1024 * 1024
-    expect(run(binary, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"A")
+    expect(run(compiler, "source", "compile", source, binary, *target), 0)
+    # QEMU reserves address space for itself as well as the guest ELF.
+    limit = (512 if runner else 64) * 1024 * 1024
+    expect(run(*runner, binary, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"A")
     print(f"{profile}: {len(cases)} differential HashMap/HashSet programs, {len(errors)} diagnostics and rejected growth PASS", flush=True)
 
 

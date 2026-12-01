@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from check_core import (
     ROOT, build_lowered_verifier, check_argument_sources, check_buffer_sources, check_byte_sources, check_file_sources, check_float_sources,
     check_immutable_utf8, check_native_buffer, check_native_bytes, check_native_records, check_owned_resource_diagnostics, check_raw_arenas,
-    check_raw_files, check_raw_process, check_record_sources, check_sequence_sources, check_socket_sources, check_stream_paths, check_text_sources, expect, flow_fixture, run,
+    check_raw_files, check_raw_process, check_record_sources, check_sequence_sources, check_socket_sources, check_stream_paths, check_table_sources, check_text_sources, expect, flow_fixture, run,
 )
 
 
@@ -42,7 +42,7 @@ def check_value_runtime(profile, work, compiler, runner, flags, catalog):
     check_owned_resource_diagnostics(profile, work, verifier, opcodes, target=ARM, runner=(runner,))
     check_argument_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,), typed=False)
     checks = (check_float_sources, check_record_sources, check_byte_sources, check_immutable_utf8,
-              check_buffer_sources, check_sequence_sources, check_text_sources)
+              check_buffer_sources, check_sequence_sources, check_table_sources, check_text_sources)
     for check_sources in checks:
         check_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
 
