@@ -558,6 +558,7 @@ def check_source(profile, work, compiler):
     check_file_sources(profile, work, compiler, flags)
     check_raw_files(profile, work, compiler, flags)
     check_raw_process(profile, work, compiler, flags)
+    check_raw_arenas(profile, work, compiler, flags)
     check_directory_sources(profile, work, compiler, flags)
     check_command_sources(profile, work, compiler, flags)
     check_socket_sources(profile, work, compiler, flags)
@@ -2493,6 +2494,37 @@ def check_raw_process(profile, work, compiler, flags):
     print(f"{profile}: raw process capture, exec, redirection, timeout and wait match the reference PASS", flush=True)
 
 
+def check_raw_arenas(profile, work, compiler, flags):
+    import resource
+
+    source = work / "raw-arenas.aila"
+    source.write_text('''
+if (linuxIo(56, 0, 0, 0) !== 0 || linuxIo(57, 0, 0, 0) !== -22 ||
+    linuxIo(56, 15, 1, 0) !== -22 || linuxIo(56, -1, 1, 0) !== -22 ||
+    linuxIo(56, 0, -1, 0) !== -22 || linuxIo(56, 0, 1152921504606846465i64, 0) !== -22) { fail(); }
+if (linuxIo(56, 0, 1, 0) !== 0 || linuxIo(58, 0, 511, -7) !== 0 ||
+    linuxIo(57, 0, -1, 0) !== -22 || linuxIo(58, 0, 512, 0) !== -22 || linuxIo(57, 14, 0, 0) !== -22) { fail(); }
+if (linuxIo(56, 14, 1, 0) !== 0 || linuxIo(57, 14, 511, 0) !== 0 || linuxIo(58, 14, 511, 65) !== 0 ||
+    linuxIo(56, 0, 513, 0) !== 0 || linuxIo(57, 0, 512, 0) !== 0 || linuxIo(57, 0, 511, 0) !== -7 ||
+    linuxIo(56, 0, 1, 0) !== 0 || linuxIo(58, 0, 1023, 66) !== 0 || linuxIo(57, 0, 1024, 0) !== -22) { fail(); }
+if (linuxIo(56, 0, 32 * 1024 * 1024, 0) !== -12 || linuxIo(57, 0, 1023, 0) !== 66 ||
+    linuxIo(57, 0, 1024, 0) !== -22) { fail(); }
+memory[100] = 14;
+memory[101] = 511;
+memory[102] = 0;
+write(linuxIo(57, 100));
+write(linuxIo(57, 0, 1023, 0));
+''')
+    reference = work / "reference-raw-arenas"
+    image = work / "native-raw-arenas"
+    expect(run(work / "seed", *flags, source, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", source, image), 0)
+    limit = 96 * 1024 * 1024
+    for artifact in (reference, image):
+        expect(run(artifact, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"AB")
+    print(f"{profile}: raw arena bounds, rounded growth, isolation and allocation failure match the reference PASS", flush=True)
+
+
 def check_directory_sources(profile, work, compiler, flags):
     seed = work / "seed"
     reference = work / "reference-directories"
@@ -3551,6 +3583,18 @@ def check_catalog_dependencies(profile, work, compiler, flags):
     workspace_arguments = ("--workspace", "--manifest-path", workspace)
     workspace_plan = verify_plan(*workspace_arguments)
     assert workspace_plan == verify_plan("--manifest-path", workspace) == verify_plan("--workspace")
+    workspace_text = workspace.read_text()
+    for setting, output in (("shared build", root / "shared build"), (None, root / "target"),
+                            (str(root / "absolute output"), root / "absolute output")):
+        text = workspace_text.split("target-dir", 1)[0]
+        if setting is not None:
+            text += f"target-dir = {json.dumps(setting)}\n"
+        workspace.write_text(text)
+        expected = b"\0".join((os.fsencode(output), b"catalog-app", os.fsencode(root_manifest), b"local", os.fsencode(local[0]))) + b"\0"
+        expect(run(work / "seed", "--workspace-info", "--manifest-path", workspace), 0, stdout=expected)
+        expect(run(compiler, "--workspace-info", "--manifest-path", workspace), 0, stdout=expected)
+        expect(run(compiler, "--workspace-info", cwd=app), 0, stdout=expected)
+    workspace.write_text(workspace_text)
     for manifest, directory, switches in ((root_manifest, app, ()), (workspace, root, ("--workspace",))):
         expected = b"\0".join(map(os.fsencode, (manifest, directory))) + b"\0"
         expect(run(compiler, "--diagnostics=json", *switches, "--package-location", cwd=app), 0, stdout=expected)
@@ -3630,6 +3674,10 @@ def check_catalog_dependencies(profile, work, compiler, flags):
     assert issue["code"] == "PKG011" and issue["path"] == str(peer), result
     old = run(work / "seed", "--diagnostics=json", "--lock-plan", *workspace_arguments)
     assert old.returncode == 2 and not old.stdout and json.loads(old.stderr)["code"] == "PKG011", old
+    for binary in (work / "seed", compiler):
+        invalid = run(binary, "--workspace-info", "--manifest-path", workspace, "--diagnostics=json")
+        assert invalid.returncode == 2 and not invalid.stdout, invalid
+        assert json.loads(invalid.stderr)["code"] == "PKG011", invalid
     assert cycle.exists()
     print(f"{profile}: catalog ordering, numeric version ranges, package pins and rejections match the reference PASS", flush=True)
 

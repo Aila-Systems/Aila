@@ -79,6 +79,36 @@ write("self-hosted\n");
     subprocess.run([cli, "test", *options], env=environment, cwd=package, check=True)
 
 
+def verify_workspace(compiler, builder, work, profile):
+    manifest = work / "aila.toml"
+    manifest.write_text('[workspace]\nmembers = ["scaffold", "independent"]\ntarget-dir = "shared output"\n')
+    scaffold = work / "scaffold"
+    package_manifest = scaffold / "aila.toml"
+    sources = scaffold / "src"
+    configuration = package_manifest.read_text()
+    for name, value in (("left", 65), ("right", 66)):
+        configuration += f'\n[generate.{name}]\ntool = "src/{name}.aila"\noutput = "{name}.aila"\n'
+        (sources / f"{name}.aila").write_text(f'write("export function {name}() {{ return {value}; }}\\n");\n')
+    package_manifest.write_text(configuration)
+    (sources / "main.aila").write_text('import { left } from "generated/left.aila";\n'
+                                      'import { right } from "generated/right.aila";\n'
+                                      'write(left()); write(right());\n')
+
+    environment = {**os.environ, "AILAC": str(compiler), "AILABUILD": str(builder)}
+    cli = ROOT.parent / "native/aila"
+    target = "x86_64-unknown-linux-gnu"
+    options = ["--manifest-path", manifest, "--target", target]
+    if profile == "release":
+        options.append("--release")
+    subprocess.run([cli, "check", "-p", "scaffold", "--jobs", "2", *options], env=environment, cwd=work, check=True)
+    subprocess.run([cli, "build", "--workspace", "--jobs", "2", *options], env=environment, cwd=work, check=True)
+    output = work / "shared output"
+    program = output / "scaffold" / target / profile / "scaffold"
+    if subprocess.check_output([program]) != b"AB" or not (output / "self-host-probe" / target / profile / "self-host-probe").is_file():
+        raise RuntimeError("parallel workspace build did not publish both expected programs")
+    subprocess.run([cli, "test", "--workspace", *options], env=environment, cwd=work, check=True)
+
+
 def verify(profile):
     built = subprocess.check_output(["sh", ROOT / "bootstrap/build.sh", profile], text=True)
     initial = Path(built.strip())
@@ -95,12 +125,14 @@ def verify(profile):
             raise RuntimeError("rebuilt and repeated compiler images differ")
         builder = verify_project_scaffold(repeated, work, profile)
         verify_independent_package(repeated, builder, work, profile)
+        verify_workspace(repeated, builder, work, profile)
         with repeated.open("rb") as image:
             checksum = hashlib.file_digest(image, "sha256").hexdigest()
         print(f"{profile}: stage 2 and stage 3 match ({repeated.stat().st_size} bytes)")
         print(f"sha256 {checksum}")
         print("rebuilt builder creates a runnable project PASS")
         print("independent package PASS")
+        print("parallel workspace and generated units PASS")
 
 
 if __name__ == "__main__":
