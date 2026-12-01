@@ -1,66 +1,101 @@
-import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, call, callRegister, copyByteString, copyWords,
-    jump, load, loadDword, movImmediate, movRegister, popRegister, pushRegister, returnFromCall, store, syscall } from "../../backend/x86-64/encode.aila";
-import { coreFirstArgumentSlot, coreSlotBytes } from "../../core/slots.aila";
+import { CoreFault, CoreFaultDetail, coreFault } from "../../core/faults.aila";
+import { coreArgumentLimit, coreFirstArgumentSlot, coreSlotBytes } from "../../core/slots.aila";
 import { MachineCode } from "../../machine/code.aila";
-import { X86Memory } from "../x86-64/memory.aila";
-import { linuxClose } from "./descriptors.aila";
 import { RuntimeEntry, runtimeEntry } from "./entries.aila";
 import { coreMemoryBase, initialArgumentsBase, inputDescriptor, outputCapacity, outputLength, outputPointer,
     rawArenaCount, rawArenaRowBytes, rawArenaTable, recordArenaBase, recordArenaCapacity, stackBoundary, stackFloor } from "./layout.aila";
+import { mapPrivateAnonymous, mapReadWrite } from "./mapping_flags.aila";
+import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./runtime_machine.aila";
+import { LinuxSystemCall } from "./syscall_numbers.aila";
 import { interruptedSystemCall } from "./system_call.aila";
+import { LinuxTaskAbi } from "./task_abi.aila";
 import { liveTasks, nextTaskHandle, taskContextField, taskHandleField, taskRowBytes, taskTable, taskTableEnd, taskThreadField,
     workerContext, workerFailed, workerMappingBytes, workerResult } from "./task_layout.aila";
 
-function linuxClone() -> i64 { return 56; }
-function linuxExitThread() -> i64 { return 60; }
-function linuxUnmap() -> i64 { return 11; }
-function linuxFutex() -> i64 { return 202; }
 // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
 // CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID.
 function threadCloneFlags() -> i64 { return 0x350f00; }
 function tryAgain() -> i64 { return -11; }
 function invalidTask() -> i64 { return -22; }
 
-// TaskSpawn saves its entry address, argument pointer and argument count.
-function savedSpawnArguments() -> i64 { return coreSlotBytes(); }
-function savedSpawnArgumentCount() -> i64 { return savedSpawnArguments() + coreSlotBytes(); }
-function savedSpawnBytes() -> i64 { return savedSpawnArgumentCount() + coreSlotBytes(); }
-
-function invoke(use code: MachineCode, service: i64) {
-    movImmediate(use code, Gpr.Rax, service);
-    syscall(use code);
+export function emitTaskArguments(use code: MachineCode, view machine: RuntimeMachine, first: i64, count: i64) {
+    let source = first;
+    let length = count;
+    if (source === 0) { source = coreFirstArgumentSlot(); length = coreArgumentLimit(); }
+    (view machine).address(use code, Register.Argument, Register.State, source * coreSlotBytes());
+    (view machine).immediate(use code, Register.Frame, length);
 }
 
-export function emitRequireMainThread(use code: MachineCode, entries: i64) {
-    load(use code, Gpr.Rcx, Gpr.R15, workerContext());
-    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
-    branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.TaskMainOnly));
+export function emitRequireMainThread(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
+    (view machine).load(use code, Register.Count, Register.State, workerContext());
+    (view machine).test(use code, Register.Count);
+    (view machine).branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.TaskMainOnly));
 }
 
-function emitInitializeWorker(use code: MachineCode) {
-    // R9 is the fresh context, RBX is the task row, and the entry is on the stack.
-    store(use code, Gpr.Rbx, Gpr.R9, workerContext());
-    store(use code, Gpr.R12, Gpr.R9, coreMemoryBase());
-    load(use code, Gpr.Rcx, Gpr.R15, initialArgumentsBase());
-    store(use code, Gpr.Rcx, Gpr.R9, initialArgumentsBase());
-    address(use code, Gpr.Rcx, Gpr.R9, stackFloor());
-    store(use code, Gpr.Rcx, Gpr.R9, stackBoundary());
-    load(use code, Gpr.Rsi, Gpr.Rsp, savedSpawnArguments());
-    address(use code, Gpr.Rdi, Gpr.R9, coreFirstArgumentSlot() * coreSlotBytes());
-    load(use code, Gpr.Rcx, Gpr.Rsp, savedSpawnArgumentCount());
-    copyWords(use code);
-
-    address(use code, Gpr.Rsi, Gpr.R9, workerMappingBytes() - 2 * coreSlotBytes());
-    store(use code, Gpr.R9, Gpr.Rsi, 0);
-    load(use code, Gpr.Rax, Gpr.Rsp, 0);
-    store(use code, Gpr.Rax, Gpr.Rsi, coreSlotBytes());
-    address(use code, Gpr.Rdx, Gpr.Rbx, taskThreadField());
-    movRegister(use code, Gpr.R10, Gpr.Rdx);
-    movImmediate(use code, Gpr.R8, 0); // TLS is unused by freestanding Core.
-    movImmediate(use code, Gpr.Rdi, threadCloneFlags());
+export function emitTaskHaltCheck(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
+    const ready = (use code).newLabel();
+    const diagnostic = (use code).newLabel();
+    const exit = (use code).newLabel();
+    (view machine).load(use code, Register.Count, Register.State, workerContext());
+    (view machine).test(use code, Register.Count);
+    (view machine).branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.BadHandler));
+    (view machine).load(use code, Register.Count, Register.State, liveTasks());
+    (view machine).test(use code, Register.Count);
+    (view machine).branch(use code, Condition.Equal, ready);
+    (view machine).call(use code, diagnostic);
+    (use code).bind(exit);
+    (view machine).immediate(use code, Register.Parent, 2);
+    (view machine).systemCall(use code, LinuxSystemCall.ExitGroup);
+    (view machine).jump(use code, exit);
+    (use code).bind(diagnostic);
+    (view machine).writeDiagnostic(use code, Bytes("main exited with unjoined tasks\n"));
+    (use code).bind(ready);
 }
 
-function emitSpawn(use code: MachineCode, entries: i64, view allocator: X86Memory, finish: i64) {
+export function emitUncaughtTaskExit(use code: MachineCode, view machine: RuntimeMachine, entries: i64, uncaught: i64) {
+    (use code).bind(uncaught);
+    (view machine).load(use code, Register.Count, Register.State, workerContext());
+    (view machine).test(use code, Register.Count);
+    (view machine).branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.TaskFailed));
+    (view machine).returnToCaller(use code);
+}
+
+// Owner holds the parent row, Next the fresh worker context. The caller
+// stacked the worker entry, the argument pointer and the argument count.
+function emitInitializeWorker(use code: MachineCode, view machine: RuntimeMachine) {
+    (view machine).store(use code, Register.Owner, Register.Next, workerContext());
+    (view machine).load(use code, Register.Count, Register.State, coreMemoryBase());
+    (view machine).store(use code, Register.Count, Register.Next, coreMemoryBase());
+    (view machine).load(use code, Register.Count, Register.State, initialArgumentsBase());
+    (view machine).store(use code, Register.Count, Register.Next, initialArgumentsBase());
+    (view machine).address(use code, Register.Count, Register.Next, stackFloor());
+    (view machine).store(use code, Register.Count, Register.Next, stackBoundary());
+    (view machine).peek(use code, Register.Scope, 1);
+    (view machine).address(use code, Register.Parent, Register.Next, coreFirstArgumentSlot() * coreSlotBytes());
+    (view machine).peek(use code, Register.Count, 2);
+    (view machine).copyCellsForward(use code);
+
+    (view machine).address(use code, Register.Scope, Register.Next, workerMappingBytes() - 2 * coreSlotBytes());
+    (view machine).store(use code, Register.Next, Register.Scope, 0);
+    (view machine).peek(use code, Register.Value, 0);
+    (view machine).store(use code, Register.Value, Register.Scope, coreSlotBytes());
+    (view machine).address(use code, Register.Argument, Register.Owner, taskThreadField());
+    (view machine).move(use code, Register.Frame, Register.Argument);
+    (view machine).immediate(use code, Register.Next, 0); // TLS is unused by freestanding Core.
+    (view machine).immediate(use code, Register.Parent, threadCloneFlags());
+}
+
+function emitMapWorker(use code: MachineCode, view machine: RuntimeMachine) {
+    (view machine).immediate(use code, Register.Parent, 0);
+    (view machine).immediate(use code, Register.Scope, workerMappingBytes());
+    (view machine).immediate(use code, Register.Argument, mapReadWrite());
+    (view machine).immediate(use code, Register.Frame, mapPrivateAnonymous());
+    (view machine).immediate(use code, Register.Next, -1);
+    (view machine).immediate(use code, Register.Temporary, 0);
+    (view machine).systemCall(use code, LinuxSystemCall.Map);
+}
+
+function emitSpawn(use code: MachineCode, view machine: RuntimeMachine, view abi: LinuxTaskAbi, entries: i64, finish: i64) {
     const search = (use code).newLabel();
     const available = (use code).newLabel();
     const child = (use code).newLabel();
@@ -68,204 +103,205 @@ function emitSpawn(use code: MachineCode, entries: i64, view allocator: X86Memor
     const mapFailed = (use code).newLabel();
     const raise = runtimeEntry(entries, RuntimeEntry.Throw);
     (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskSpawn));
-    emitRequireMainThread(use code, entries);
-    address(use code, Gpr.Rbx, Gpr.R15, taskTable());
-    address(use code, Gpr.R8, Gpr.R15, taskTableEnd());
+    emitRequireMainThread(use code, view machine, entries);
+    (view machine).address(use code, Register.Owner, Register.State, taskTable());
+    (view machine).address(use code, Register.Next, Register.State, taskTableEnd());
     (use code).bind(search);
-    load(use code, Gpr.Rcx, Gpr.Rbx, taskHandleField());
-    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
-    branch(use code, Condition.Equal, available);
-    aluImmediate(use code, Alu.Add, Gpr.Rbx, taskRowBytes());
-    aluRegister(use code, Alu.Compare, Gpr.Rbx, Gpr.R8);
-    branch(use code, Condition.Below, search);
-    movImmediate(use code, Gpr.Rax, tryAgain());
-    jump(use code, raise);
+    (view machine).load(use code, Register.Count, Register.Owner, taskHandleField());
+    (view machine).test(use code, Register.Count);
+    (view machine).branch(use code, Condition.Equal, available);
+    (view machine).addImmediate(use code, Register.Owner, taskRowBytes());
+    (view machine).compare(use code, Register.Owner, Register.Next);
+    (view machine).branch(use code, Condition.Below, search);
+    (view machine).immediate(use code, Register.Value, tryAgain());
+    (view machine).jump(use code, raise);
 
     (use code).bind(available);
-    pushRegister(use code, Gpr.R10);
-    pushRegister(use code, Gpr.Rdx);
-    pushRegister(use code, Gpr.Rax);
-    movImmediate(use code, Gpr.Rsi, workerMappingBytes());
-    (view allocator).allocate(use code);
-    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
-    branch(use code, Condition.Sign, mapFailed);
-    movRegister(use code, Gpr.R9, Gpr.Rax);
-    store(use code, Gpr.R9, Gpr.Rbx, taskContextField());
-    emitInitializeWorker(use code);
-    invoke(use code, linuxClone());
-    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
-    branch(use code, Condition.Equal, child);
-    branch(use code, Condition.Sign, cloneFailed);
+    (view machine).push(use code, Register.Frame);
+    (view machine).push(use code, Register.Argument);
+    (view machine).push(use code, Register.Value);
+    emitMapWorker(use code, view machine);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, mapFailed);
+    (view machine).move(use code, Register.Next, Register.Value);
+    (view machine).store(use code, Register.Next, Register.Owner, taskContextField());
+    emitInitializeWorker(use code, view machine);
+    (view machine).systemCall(use code, LinuxSystemCall.CloneThread);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Equal, child);
+    (view machine).branch(use code, Condition.Negative, cloneFailed);
 
-    aluImmediate(use code, Alu.Add, Gpr.Rsp, savedSpawnBytes());
-    load(use code, Gpr.Rax, Gpr.R15, nextTaskHandle());
-    aluImmediate(use code, Alu.Add, Gpr.Rax, 1);
-    store(use code, Gpr.Rax, Gpr.R15, nextTaskHandle());
-    store(use code, Gpr.Rax, Gpr.Rbx, taskHandleField());
-    load(use code, Gpr.Rcx, Gpr.R15, liveTasks());
-    aluImmediate(use code, Alu.Add, Gpr.Rcx, 1);
-    store(use code, Gpr.Rcx, Gpr.R15, liveTasks());
-    returnFromCall(use code);
+    (view machine).discard(use code, 3);
+    (view machine).load(use code, Register.Value, Register.State, nextTaskHandle());
+    (view machine).addImmediate(use code, Register.Value, 1);
+    (view machine).store(use code, Register.Value, Register.State, nextTaskHandle());
+    (view machine).store(use code, Register.Value, Register.Owner, taskHandleField());
+    (view machine).load(use code, Register.Count, Register.State, liveTasks());
+    (view machine).addImmediate(use code, Register.Count, 1);
+    (view machine).store(use code, Register.Count, Register.State, liveTasks());
+    (view machine).returnToCaller(use code);
 
     (use code).bind(cloneFailed);
-    pushRegister(use code, Gpr.Rax);
-    load(use code, Gpr.Rdi, Gpr.Rbx, taskContextField());
-    movImmediate(use code, Gpr.Rsi, workerMappingBytes());
-    invoke(use code, linuxUnmap());
-    popRegister(use code, Gpr.Rax);
+    (view machine).push(use code, Register.Value);
+    (view machine).load(use code, Register.Parent, Register.Owner, taskContextField());
+    (view machine).immediate(use code, Register.Scope, workerMappingBytes());
+    (view machine).systemCall(use code, LinuxSystemCall.Unmap);
+    (view machine).immediate(use code, Register.Count, 0);
+    (view machine).store(use code, Register.Count, Register.Owner, taskContextField());
+    (view machine).pop(use code, Register.Value);
     (use code).bind(mapFailed);
-    aluImmediate(use code, Alu.Add, Gpr.Rsp, savedSpawnBytes());
-    jump(use code, raise);
+    (view machine).discard(use code, 3);
+    (view machine).jump(use code, raise);
 
     (use code).bind(child);
-    popRegister(use code, Gpr.R15);
-    popRegister(use code, Gpr.Rax);
-    movImmediate(use code, Gpr.R13, 1);
-    movImmediate(use code, Gpr.R14, 0);
-    movImmediate(use code, Gpr.Rbp, 0);
-    callRegister(use code, Gpr.Rax);
-    load(use code, Gpr.Rax, Gpr.R15, 0);
-    movImmediate(use code, Gpr.Rdx, 0);
-    jump(use code, finish);
+    (view abi).runWorker(use code);
+    (view machine).load(use code, Register.Value, Register.State, 0);
+    (view machine).immediate(use code, Register.Argument, 0);
+    (view machine).jump(use code, finish);
 }
 
-function emitWorkerExit(use code: MachineCode, entries: i64, finish: i64) {
+function emitWorkerExit(use code: MachineCode, view machine: RuntimeMachine, entries: i64, finish: i64) {
     const exit = (use code).newLabel();
     (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskFailed));
-    movImmediate(use code, Gpr.Rdx, 1);
+    (view machine).immediate(use code, Register.Argument, 1);
     (use code).bind(finish);
-    store(use code, Gpr.Rax, Gpr.R15, workerResult());
-    store(use code, Gpr.Rdx, Gpr.R15, workerFailed());
-    load(use code, Gpr.Rdi, Gpr.R15, inputDescriptor());
-    aluImmediate(use code, Alu.Compare, Gpr.Rdi, 2);
-    branch(use code, Condition.BelowOrEqual, exit);
-    invoke(use code, linuxClose());
+    (view machine).store(use code, Register.Value, Register.State, workerResult());
+    (view machine).store(use code, Register.Argument, Register.State, workerFailed());
+    (view machine).load(use code, Register.Parent, Register.State, inputDescriptor());
+    (view machine).compareImmediate(use code, Register.Parent, 2);
+    (view machine).branch(use code, Condition.AtMost, exit);
+    (view machine).systemCall(use code, LinuxSystemCall.Close);
     (use code).bind(exit);
-    movImmediate(use code, Gpr.Rdi, 0);
-    invoke(use code, linuxExitThread());
-    jump(use code, exit);
+    (view machine).immediate(use code, Register.Parent, 0);
+    (view machine).systemCall(use code, LinuxSystemCall.Exit);
+    (view machine).jump(use code, exit);
 }
 
-function emitAppendWorkerOutput(use code: MachineCode, entries: i64) {
+// The context pointer is saved on the stack while growing the parent's buffer.
+function emitAppendWorkerOutput(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
     const done = (use code).newLabel();
-    load(use code, Gpr.Rax, Gpr.Rbx, workerFailed());
-    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
-    branch(use code, Condition.NotEqual, done);
-    load(use code, Gpr.Rax, Gpr.Rbx, outputLength());
-    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
-    branch(use code, Condition.Equal, done);
-    load(use code, Gpr.Rcx, Gpr.R15, outputLength());
-    aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.Rcx);
-    branch(use code, Condition.Sign, runtimeEntry(entries, RuntimeEntry.BufferFailure));
-    pushRegister(use code, Gpr.R9); // task row; allocation may clobber it
-    call(use code, runtimeEntry(entries, RuntimeEntry.OutputReserve));
-    popRegister(use code, Gpr.R9);
-    load(use code, Gpr.Rsi, Gpr.Rbx, outputPointer());
-    load(use code, Gpr.Rdi, Gpr.R15, outputPointer());
-    load(use code, Gpr.R8, Gpr.R15, outputLength());
-    aluRegister(use code, Alu.Add, Gpr.Rdi, Gpr.R8);
-    load(use code, Gpr.Rcx, Gpr.Rbx, outputLength());
-    aluRegister(use code, Alu.Add, Gpr.R8, Gpr.Rcx);
-    copyByteString(use code);
-    store(use code, Gpr.R8, Gpr.R15, outputLength());
+    (view machine).load(use code, Register.Value, Register.Temporary, workerFailed());
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.NotEqual, done);
+    (view machine).load(use code, Register.Value, Register.Temporary, outputLength());
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Equal, done);
+    (view machine).load(use code, Register.Count, Register.State, outputLength());
+    (view machine).add(use code, Register.Value, Register.Count);
+    (view machine).call(use code, runtimeEntry(entries, RuntimeEntry.OutputReserve));
+    (view machine).peek(use code, Register.Temporary, 0);
+    (view machine).load(use code, Register.Scope, Register.Temporary, outputPointer());
+    (view machine).load(use code, Register.Parent, Register.State, outputPointer());
+    (view machine).load(use code, Register.Next, Register.State, outputLength());
+    (view machine).add(use code, Register.Parent, Register.Next);
+    (view machine).load(use code, Register.Count, Register.Temporary, outputLength());
+    (view machine).add(use code, Register.Next, Register.Count);
+    (view machine).copyBytesForward(use code);
+    (view machine).store(use code, Register.Next, Register.State, outputLength());
     (use code).bind(done);
 }
 
-function emitUnmapWorkerArea(use code: MachineCode, base: i64, capacity: i64) {
+function emitUnmapWorkerArea(use code: MachineCode, view machine: RuntimeMachine, base: i64, capacity: i64) {
     const absent = (use code).newLabel();
-    load(use code, Gpr.Rsi, Gpr.Rbx, capacity);
-    aluRegister(use code, Alu.Test, Gpr.Rsi, Gpr.Rsi);
-    branch(use code, Condition.Equal, absent);
-    load(use code, Gpr.Rdi, Gpr.Rbx, base);
-    invoke(use code, linuxUnmap());
+    (view machine).load(use code, Register.Scope, Register.Temporary, capacity);
+    (view machine).test(use code, Register.Scope);
+    (view machine).branch(use code, Condition.Equal, absent);
+    (view machine).load(use code, Register.Parent, Register.Temporary, base);
+    (view machine).systemCall(use code, LinuxSystemCall.Unmap);
     (use code).bind(absent);
 }
 
-function emitReleaseWorker(use code: MachineCode) {
+function emitReleaseWorker(use code: MachineCode, view machine: RuntimeMachine) {
     const raw = (use code).newLabel();
     const next = (use code).newLabel();
-    emitUnmapWorkerArea(use code, outputPointer(), outputCapacity());
-    emitUnmapWorkerArea(use code, recordArenaBase(), recordArenaCapacity());
-    address(use code, Gpr.R8, Gpr.Rbx, rawArenaTable());
-    address(use code, Gpr.R10, Gpr.R8, rawArenaCount() * rawArenaRowBytes());
+    emitUnmapWorkerArea(use code, view machine, outputPointer(), outputCapacity());
+    emitUnmapWorkerArea(use code, view machine, recordArenaBase(), recordArenaCapacity());
+    (view machine).address(use code, Register.Next, Register.Temporary, rawArenaTable());
+    (view machine).address(use code, Register.Frame, Register.Next, rawArenaCount() * rawArenaRowBytes());
     (use code).bind(raw);
-    load(use code, Gpr.Rsi, Gpr.R8, coreSlotBytes());
-    aluRegister(use code, Alu.Test, Gpr.Rsi, Gpr.Rsi);
-    branch(use code, Condition.Equal, next);
-    load(use code, Gpr.Rdi, Gpr.R8, 0);
-    invoke(use code, linuxUnmap());
+    (view machine).load(use code, Register.Scope, Register.Next, coreSlotBytes());
+    (view machine).test(use code, Register.Scope);
+    (view machine).branch(use code, Condition.Equal, next);
+    (view machine).load(use code, Register.Parent, Register.Next, 0);
+    (view machine).systemCall(use code, LinuxSystemCall.Unmap);
     (use code).bind(next);
-    aluImmediate(use code, Alu.Add, Gpr.R8, rawArenaRowBytes());
-    aluRegister(use code, Alu.Compare, Gpr.R8, Gpr.R10);
-    branch(use code, Condition.Below, raw);
-    movRegister(use code, Gpr.Rdi, Gpr.Rbx);
-    movImmediate(use code, Gpr.Rsi, workerMappingBytes());
-    invoke(use code, linuxUnmap());
-    movImmediate(use code, Gpr.Rcx, 0);
-    store(use code, Gpr.Rcx, Gpr.R9, taskHandleField());
-    store(use code, Gpr.Rcx, Gpr.R9, taskContextField());
-    load(use code, Gpr.Rcx, Gpr.R15, liveTasks());
-    aluImmediate(use code, Alu.Subtract, Gpr.Rcx, 1);
-    store(use code, Gpr.Rcx, Gpr.R15, liveTasks());
+    (view machine).addImmediate(use code, Register.Next, rawArenaRowBytes());
+    (view machine).compare(use code, Register.Next, Register.Frame);
+    (view machine).branch(use code, Condition.Below, raw);
+    (view machine).move(use code, Register.Parent, Register.Temporary);
+    (view machine).immediate(use code, Register.Scope, workerMappingBytes());
+    (view machine).systemCall(use code, LinuxSystemCall.Unmap);
+    (view machine).immediate(use code, Register.Count, 0);
+    (view machine).store(use code, Register.Count, Register.Owner, taskHandleField());
+    (view machine).store(use code, Register.Count, Register.Owner, taskContextField());
+    (view machine).load(use code, Register.Count, Register.State, liveTasks());
+    (view machine).subtractImmediate(use code, Register.Count, 1);
+    (view machine).store(use code, Register.Count, Register.State, liveTasks());
 }
 
-function emitJoin(use code: MachineCode, entries: i64) {
+function emitJoin(use code: MachineCode, view machine: RuntimeMachine, view abi: LinuxTaskAbi, entries: i64) {
     const search = (use code).newLabel();
     const invalid = (use code).newLabel();
     const wait = (use code).newLabel();
     const ready = (use code).newLabel();
     const raise = runtimeEntry(entries, RuntimeEntry.Throw);
     (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskJoin));
-    emitRequireMainThread(use code, entries);
-    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
-    branch(use code, Condition.Equal, invalid);
-    address(use code, Gpr.R9, Gpr.R15, taskTable());
-    address(use code, Gpr.R8, Gpr.R15, taskTableEnd());
+    emitRequireMainThread(use code, view machine, entries);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Equal, invalid);
+    (view machine).address(use code, Register.Owner, Register.State, taskTable());
+    (view machine).address(use code, Register.Next, Register.State, taskTableEnd());
     (use code).bind(search);
-    load(use code, Gpr.Rcx, Gpr.R9, taskHandleField());
-    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
-    branch(use code, Condition.Equal, wait);
-    aluImmediate(use code, Alu.Add, Gpr.R9, taskRowBytes());
-    aluRegister(use code, Alu.Compare, Gpr.R9, Gpr.R8);
-    branch(use code, Condition.Below, search);
+    (view machine).load(use code, Register.Count, Register.Owner, taskHandleField());
+    (view machine).compare(use code, Register.Value, Register.Count);
+    (view machine).branch(use code, Condition.Equal, wait);
+    (view machine).addImmediate(use code, Register.Owner, taskRowBytes());
+    (view machine).compare(use code, Register.Owner, Register.Next);
+    (view machine).branch(use code, Condition.Below, search);
     (use code).bind(invalid);
-    movImmediate(use code, Gpr.Rax, invalidTask());
-    jump(use code, raise);
+    (view machine).immediate(use code, Register.Value, invalidTask());
+    (view machine).jump(use code, raise);
 
     (use code).bind(wait);
-    loadDword(use code, Gpr.Rdx, Gpr.R9, taskThreadField());
-    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
-    branch(use code, Condition.Equal, ready);
-    address(use code, Gpr.Rdi, Gpr.R9, taskThreadField());
-    movImmediate(use code, Gpr.Rsi, 0); // FUTEX_WAIT
-    movImmediate(use code, Gpr.R10, 0); // no timeout
-    invoke(use code, linuxFutex());
-    aluImmediate(use code, Alu.Compare, Gpr.Rax, interruptedSystemCall());
-    branch(use code, Condition.Equal, wait);
-    aluImmediate(use code, Alu.Compare, Gpr.Rax, tryAgain());
-    branch(use code, Condition.Equal, wait);
-    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
-    branch(use code, Condition.NotSign, wait);
-    jump(use code, raise);
+    (view machine).address(use code, Register.Parent, Register.Owner, taskThreadField());
+    (view abi).loadThreadId(use code);
+    (view machine).test(use code, Register.Argument);
+    (view machine).branch(use code, Condition.Equal, ready);
+    (view machine).immediate(use code, Register.Scope, 0); // FUTEX_WAIT
+    (view machine).immediate(use code, Register.Frame, 0); // no timeout
+    (view machine).systemCall(use code, LinuxSystemCall.Futex);
+    (view machine).compareImmediate(use code, Register.Value, interruptedSystemCall());
+    (view machine).branch(use code, Condition.Equal, wait);
+    (view machine).compareImmediate(use code, Register.Value, tryAgain());
+    (view machine).branch(use code, Condition.Equal, wait);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Nonnegative, wait);
+    (view machine).jump(use code, raise);
 
     (use code).bind(ready);
-    load(use code, Gpr.Rbx, Gpr.R9, taskContextField());
-    emitAppendWorkerOutput(use code, entries);
-    load(use code, Gpr.Rax, Gpr.Rbx, workerResult());
-    pushRegister(use code, Gpr.Rax);
-    load(use code, Gpr.Rax, Gpr.Rbx, workerFailed());
-    pushRegister(use code, Gpr.Rax);
-    emitReleaseWorker(use code);
-    popRegister(use code, Gpr.Rdx);
-    popRegister(use code, Gpr.Rax);
-    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
-    branch(use code, Condition.NotEqual, raise);
-    returnFromCall(use code);
+    (view machine).load(use code, Register.Temporary, Register.Owner, taskContextField());
+    (view machine).push(use code, Register.Temporary);
+    emitAppendWorkerOutput(use code, view machine, entries);
+    (view machine).pop(use code, Register.Temporary);
+    (view machine).load(use code, Register.Value, Register.Temporary, workerResult());
+    (view machine).push(use code, Register.Value);
+    (view machine).load(use code, Register.Value, Register.Temporary, workerFailed());
+    (view machine).push(use code, Register.Value);
+    emitReleaseWorker(use code, view machine);
+    (view machine).pop(use code, Register.Argument);
+    (view machine).pop(use code, Register.Value);
+    (view machine).test(use code, Register.Argument);
+    (view machine).branch(use code, Condition.NotEqual, raise);
+    (view machine).returnToCaller(use code);
 }
 
-export function emitTaskRuntime(use code: MachineCode, entries: i64, view allocator: X86Memory) {
+export function emitTaskRuntime(use code: MachineCode, view machine: RuntimeMachine, view abi: LinuxTaskAbi, entries: i64) {
     const finish = (use code).newLabel();
-    emitSpawn(use code, entries, view allocator, finish);
-    emitWorkerExit(use code, entries, finish);
-    emitJoin(use code, entries);
+    emitSpawn(use code, view machine, view abi, entries, finish);
+    emitWorkerExit(use code, view machine, entries, finish);
+    emitJoin(use code, view machine, view abi, entries);
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskMainOnly));
+    const fault: CoreFaultDetail = coreFault(CoreFault.MainThreadOnly);
+    (view machine).immediate(use code, Register.Value, fault.value());
+    (view machine).jump(use code, runtimeEntry(entries, RuntimeEntry.Throw));
 }

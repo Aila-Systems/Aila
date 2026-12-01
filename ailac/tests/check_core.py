@@ -4298,7 +4298,7 @@ match hash.get(equalKey) { None { fail(); } Some(value) { write(value); } }
     print(f"{profile}: {len(cases)} differential SortedMap programs and {len(errors)} diagnostics PASS", flush=True)
 
 
-def check_source_tasks(profile, work, compiler, flags):
+def check_source_tasks(profile, work, compiler, flags, *, target=(), runner=()):
     threaded = ROOT.parent / "tests/native/threads.aila"
     source = work / "source-tasks.aila"
     worker = work / "source-tasks-worker.aila"
@@ -4313,9 +4313,9 @@ def check_source_tasks(profile, work, compiler, flags):
         path.write_bytes(bytes((byte,)))
 
     def execute(path, expected, *arguments):
-        for tool in (seed, compiler):
-            expect(run(tool, *flags, path, "-o", image), 0)
-            result = run(image, *arguments)
+        for tool, target_args, prefix in ((seed, (), ()), (compiler, target, runner)):
+            expect(run(tool, *target_args, *flags, path, "-o", image), 0)
+            result = run(*prefix, image, *arguments)
             assert (result.returncode, result.stdout, result.stderr) == expected, result
 
     execute(threaded, (0, b"B" * 5000 + b"\n" + b"A" * 5000 + b"\nthreads ok\n", b""), *inputs)
@@ -4383,19 +4383,17 @@ write(checked(1, 2, 3, 4, 5, 6, 7, 8));
     source.write_text("function worker() { return 65; } write(join(spawn worker()));")
     previous = b"previous executable"
     image.write_bytes(previous)
-    for target, code in (
-        ("aarch64-unknown-linux-gnu", "TARGET006"),
-        ("riscv64-unknown-linux-gnu", "TARGET006"),
+    for unavailable, code in (
         ("x86_64-pc-windows-msvc", "TARGET006"),
         ("aarch64-apple-darwin", "TARGET002"),
     ):
         for tool in (seed, compiler):
-            expect(run(tool, *flags, "--target", target, "--check", source), 0)
-        result = run(compiler, *flags, "--target", target, "--diagnostics=json", source, "-o", image)
+            expect(run(tool, *flags, "--target", unavailable, "--check", source), 0)
+        result = run(compiler, *flags, "--target", unavailable, "--diagnostics=json", source, "-o", image)
         assert result.returncode == 2 and not result.stdout, result
         assert json.loads(result.stderr)["code"] == code, result
         assert image.read_bytes() == previous, result
-    print(f"{profile}: raw source tasks, argument staging, {len(errors)} diagnostics and 4 unavailable backends PASS", flush=True)
+    print(f"{profile} {target[-1] if target else X86_TARGET}: raw source tasks, staged arguments and {len(errors)} diagnostics PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):
@@ -5773,7 +5771,7 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     print(f"{profile}: {len(cases)} differential native executions, x86 bytes, ELF and publication PASS", flush=True)
 
 
-def check_native_tasks(profile, work, compiler, linker):
+def check_native_tasks(profile, work, compiler, linker, *, target=(), runner=()):
     fixture = work / "tasks.alc"
     image = work / "tasks"
     reference = work / "reference-tasks"
@@ -5857,6 +5855,37 @@ ret
 rule leaf
 ret
 """, (0, b"A", b"")),
+        ("worker cannot redirect process output", b"""spawn worker
+try error
+join 10 0
+endtry
+fail
+rule error
+lit 1 1079
+add 0 0 1
+write 0
+halt
+rule worker
+out 1
+ret
+""", (0, b"A", b"")),
+        ("worker memory fault reaches the parent handler", b"""spawn worker
+try error
+join 10 0
+endtry
+fail
+rule error
+lit 1 1069
+add 0 0 1
+write 0
+halt
+rule worker
+lit 1 88
+write 1
+lit 1 1048576
+load 2 1
+ret
+""", (0, b"A", b"")),
         ("worker argument paths and private redirected input", b"""lit 1 1
 lit 2 100
 spawn worker
@@ -5937,15 +5966,15 @@ ret
         encoded = run(work / "core-assembler", input=assembly)
         assert encoded.returncode == 0 and not encoded.stderr, (name, encoded)
         fixture.write_bytes(encoded.stdout)
-        expect(run(compiler, "core", "link", fixture, image), 0)
+        expect(run(compiler, "core", "link", fixture, image, *target), 0)
         old_image = run(linker, input=encoded.stdout)
         assert old_image.returncode == 0 and not old_image.stderr, (name, old_image)
         reference.write_bytes(old_image.stdout)
         reference.chmod(0o755)
-        for executable in (reference, image):
-            observed = subprocess.run([executable, worker_input], input=b"P", capture_output=True, timeout=15)
+        for executable in ((reference,), (*runner, image)):
+            observed = subprocess.run([*executable, worker_input], input=b"P", capture_output=True, timeout=15)
             assert (observed.returncode, observed.stdout, observed.stderr) == expected, (name, observed, expected)
-    print(f"{profile}: {len(cases)} differential Linux x86-64 Core task cases PASS", flush=True)
+    print(f"{profile} {target[-1] if target else X86_TARGET}: {len(cases)} differential Core task cases PASS", flush=True)
 
 
 def check_public_core(profile, work, compiler, *, target=(), runner=()):

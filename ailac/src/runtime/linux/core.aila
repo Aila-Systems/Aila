@@ -1,10 +1,9 @@
 import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, jump, load,
     loadByte, movImmediate, movRegister, returnFromCall, ripAddress, store, storeByte, syscall } from "../../backend/x86-64/encode.aila";
-import { byteLength } from "std/bytes";
 import { emitFaults } from "../x86-64/diagnostics.aila";
 import { X86Memory } from "../x86-64/memory.aila";
 import { RuntimeRequirements, emitValues } from "../x86-64/values.aila";
-import { emitBufferedWrite } from "../x86-64/stdout.aila";
+import { emitLinuxBufferedWrite } from "./output_buffer.aila";
 import { emitRaise } from "../../backend/x86-64/frames.aila";
 import { CoreResourceHooks } from "../../core/resources.aila";
 import { MachineCode } from "../../machine/code.aila";
@@ -22,8 +21,9 @@ import { emitCommandRuntime } from "./command_runtime.aila";
 import { RuntimeEntry, runtimeEntry, socketRuntimeEntry } from "./entries.aila";
 import { emitInputRedirect, emitOutputDestination, emitOutputRedirect, streamFaultTargets } from "./streams.aila";
 import { emitStartStack } from "./start_stack.aila";
-import { liveTasks, workerContext } from "./task_layout.aila";
-import { emitTaskRuntime } from "./tasks.aila";
+import { LinuxTaskAbi } from "./task_abi.aila";
+import { emitTaskHaltCheck, emitTaskRuntime, emitUncaughtTaskExit } from "./tasks.aila";
+import { X86TaskAbi } from "./x86_task_abi.aila";
 
 record StreamUsage { inputPaths: bool; outputPaths: bool; }
 
@@ -90,22 +90,13 @@ function emitDiag(use code: MachineCode, entries: i64) {
     returnFromCall(use code);
 }
 
-function emitExit(use code: MachineCode, entries: i64, raise: i64, streams: StreamUsage, tasks: bool) {
+function emitExit(use code: MachineCode, entries: i64, raise: i64, streams: StreamUsage, tasks: bool, view machine: RuntimeMachine) {
     const flush = (use code).newLabel();
     const exit = (use code).newLabel();
     const writeFailed = (use code).newLabel();
     const report = (use code).newLabel();
     (use code).bind(runtimeEntry(entries, RuntimeEntry.Halt));
-    let unjoined = -1;
-    if (tasks) {
-        unjoined = (use code).newLabel();
-        load(use code, Gpr.Rax, Gpr.R15, workerContext());
-        aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
-        branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.BadHandler));
-        load(use code, Gpr.Rax, Gpr.R15, liveTasks());
-        aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
-        branch(use code, Condition.NotEqual, unjoined);
-    }
+    if (tasks) { emitTaskHaltCheck(use code, view machine, entries); }
     movImmediate(use code, Gpr.Rbx, 0);
     if (streams.outputPaths) { emitOutputDestination(use code, runtimeEntry(entries, RuntimeEntry.OpenFailure)); }
     else { movImmediate(use code, Gpr.Rdi, 1); }
@@ -139,17 +130,7 @@ function emitExit(use code: MachineCode, entries: i64, raise: i64, streams: Stre
     movImmediate(use code, Gpr.Rbx, 2);
     jump(use code, flush);
 
-    if (tasks) {
-        const text = (use code).newLabel();
-        const message = Bytes("main exited with unjoined tasks\n");
-        (use code).bind(unjoined);
-        ripAddress(use code, Gpr.Rsi, text);
-        movImmediate(use code, Gpr.Rdx, byteLength(message));
-        jump(use code, report);
-        (use code).bind(text);
-        (use code).putBytes(message);
-    }
-    emitFaults(use code, entries, raise, report, streams.inputPaths || streams.outputPaths, tasks);
+    emitFaults(use code, entries, raise, report, streams.inputPaths || streams.outputPaths);
 }
 
 export function streamUsage(inputPaths: bool, outputPaths: bool) -> StreamUsage {
@@ -161,6 +142,7 @@ export function emitCoreRuntime(use code: MachineCode, entries: i64, view hooks:
     const raise = (use code).newLabel();
     const descriptors = required.files() || required.sockets();
     let cleanup = -1;
+    const machine: RuntimeMachine = linuxX86Machine();
     emitRead(use code, entries, streams.inputPaths);
     if (streams.inputPaths || streams.outputPaths) {
         const path = runtimeEntry(entries, RuntimeEntry.CellPath);
@@ -170,20 +152,19 @@ export function emitCoreRuntime(use code: MachineCode, entries: i64, view hooks:
         if (streams.outputPaths) {
             let taskEntries = -1;
             if (required.tasks()) { taskEntries = entries; }
-            emitOutputRedirect(use code, runtimeEntry(entries, RuntimeEntry.OutputRedirect), path, faults, taskEntries);
+            emitOutputRedirect(use code, view machine, runtimeEntry(entries, RuntimeEntry.OutputRedirect), path, faults, taskEntries);
         }
     }
     emitDiag(use code, entries);
     const allocator: X86Memory = new X86LinuxMemory();
-    emitBufferedWrite(use code, entries, view allocator);
+    emitLinuxBufferedWrite(use code, view machine, entries);
     emitArgument(use code, runtimeEntry(entries, RuntimeEntry.Argument), runtimeEntry(entries, RuntimeEntry.BadAddress));
     (use code).bind(runtimeEntry(entries, RuntimeEntry.ProcessId));
     invokeLinux(use code, linuxGetPid());
     returnFromCall(use code);
-    emitExit(use code, entries, raise, streams, required.tasks());
+    emitExit(use code, entries, raise, streams, required.tasks(), view machine);
     if (descriptors) {
         cleanup = runtimeEntry(entries, RuntimeEntry.ResourceCleanup);
-        const machine: RuntimeMachine = linuxX86Machine();
         emitOwnedResources(use code, view machine, runtimeEntry(entries, RuntimeEntry.ResourceAttach), runtimeEntry(entries, RuntimeEntry.ResourceDetach),
             runtimeEntry(entries, RuntimeEntry.ResourceAdopt), cleanup, runtimeEntry(entries, RuntimeEntry.Throw));
     } else if (hooks.enabled()) {
@@ -194,24 +175,23 @@ export function emitCoreRuntime(use code: MachineCode, entries: i64, view hooks:
     }
     emitValues(use code, entries, view required, text, view allocator);
     if (required.files()) {
-        const machine: RuntimeMachine = linuxX86Machine();
         const abi = x86FileKernelAbi();
         emitFileRuntime(use code, view machine, view abi, entries, directories);
     }
     if (required.sockets()) {
-        const machine: RuntimeMachine = linuxX86Machine();
         emitSocketRuntime(use code, view machine, socketRuntimeEntry(entries, 0), runtimeEntry(entries, RuntimeEntry.RecordAllocate),
             runtimeEntry(entries, RuntimeEntry.BufferSpan), runtimeEntry(entries, RuntimeEntry.ResourceDetach),
             runtimeEntry(entries, RuntimeEntry.Throw), linuxSocketHandleBytes());
     }
     if (commands) {
-        const machine: RuntimeMachine = linuxX86Machine();
         emitCommandRuntime(use code, view machine, entries);
     }
-    let workerFailure = -1;
+    let uncaught = -1;
     if (required.tasks()) {
-        emitTaskRuntime(use code, entries, view allocator);
-        workerFailure = runtimeEntry(entries, RuntimeEntry.TaskFailed);
+        const taskAbi: LinuxTaskAbi = new X86TaskAbi();
+        emitTaskRuntime(use code, view machine, view taskAbi, entries);
+        uncaught = (use code).newLabel();
     }
-    emitRaise(use code, raise, cleanup, workerFailure);
+    emitRaise(use code, raise, cleanup, uncaught);
+    if (uncaught >= 0) { emitUncaughtTaskExit(use code, view machine, entries, uncaught); }
 }

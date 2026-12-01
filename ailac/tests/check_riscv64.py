@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from check_core import (
     ROOT, check_command_sources, check_directory_sources, check_file_sources, check_raw_arenas,
     check_compact_calls, check_signed_power_division,
-    check_raw_files, check_raw_process, check_socket_sources,
+    check_raw_files, check_raw_process, check_socket_sources, check_source_tasks,
     check_stream_paths, check_value_runtime, expect, flow_fixture, run,
 )
 from native_scalar_cases import SCALAR_CASES
@@ -44,10 +44,14 @@ def check_wire(work, compiler, runner, catalog):
     previous = check_elf(binary)
     expect(run(compiler, "core", "link", fixture, "-", "--target", RISCV), 0, stdout=previous)
     expect(run(runner, binary), 0, stdout=b"AB")
-    fixture.write_bytes(flow_fixture(catalog, ("spawn", 1), "halt"))
+    fixture.write_bytes(flow_fixture(catalog, ("spawn", 2), "halt"))
     expect(run(compiler, "core", "link", fixture, binary, "--target", RISCV), 2,
-           b"AILCORE instruction 0: opcode unavailable in the Linux RISC-V backend")
+           b"AILCORE input instruction 0: invalid operands for serialized instruction")
     assert check_elf(binary) == previous
+    fixture.write_bytes(flow_fixture(catalog, ("spawn", 4), ("join", 0, 0), ("write", 0), "halt",
+                                     ("lit", 0, 65), "ret"))
+    expect(run(compiler, "core", "link", fixture, binary, "--target", RISCV), 0)
+    expect(run(runner, binary), 0, stdout=b"A")
 
 
 def check(compiler, runner, profile, *, self_host=False):
@@ -83,6 +87,7 @@ def check(compiler, runner, profile, *, self_host=False):
         with (ROOT / "spec/core.tsv").open(newline="") as spec:
             catalog = list(csv.DictReader(spec, delimiter="\t"))
         check_wire(work, compiler, runner, catalog)
+        check_source_tasks(profile, work, compiler, flags, target=target, runner=(runner,))
         check_value_runtime(profile, work, compiler, flags, catalog, target=RISCV, runner=(runner,))
         checks = (check_raw_files, check_raw_process, check_raw_arenas, check_file_sources,
                   check_directory_sources, check_socket_sources, check_command_sources)

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from check_core import (
     ROOT, check_command_sources, check_directory_sources, check_file_sources, check_raw_arenas,
     check_compact_calls, check_signed_power_division,
-    check_raw_files, check_raw_process, check_socket_sources, check_stream_paths, check_value_runtime,
+    check_raw_files, check_raw_process, check_socket_sources, check_source_tasks, check_stream_paths, check_value_runtime,
     expect, flow_fixture, run,
 )
 from native_scalar_cases import SCALAR_CASES
@@ -86,10 +86,15 @@ def check(compiler, runner, profile, *, self_host=False):
         expect(run(runner, arm), 0, stdout=b"AB")
         expect(run(compiler, "core", "link", bytecode, arm, "--target", "aarch64-apple-darwin"), 2,
                b"TARGET002 compiler backend is unavailable for target 'aarch64-apple-darwin'")
-        bytecode.write_bytes(flow_fixture(catalog, ("spawn", 1), "halt"))
+        bytecode.write_bytes(flow_fixture(catalog, ("spawn", 2), "halt"))
         expect(run(compiler, "core", "link", bytecode, arm, "--target", ARM), 2,
-               b"AILCORE instruction 0: opcode unavailable in the Linux AArch64 backend")
+               b"AILCORE input instruction 0: invalid operands for serialized instruction")
         assert arm.read_bytes() == previous
+        bytecode.write_bytes(flow_fixture(catalog, ("spawn", 4), ("join", 0, 0), ("write", 0), "halt",
+                                          ("lit", 0, 65), "ret"))
+        expect(run(compiler, "core", "link", bytecode, arm, "--target", ARM), 0)
+        expect(run(runner, arm), 0, stdout=b"A")
+        check_source_tasks(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
 
         builder = work / "aila-build"
         builder_manifest = ROOT.parent / "tools/build/aila.toml"
