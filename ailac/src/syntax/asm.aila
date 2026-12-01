@@ -1,0 +1,121 @@
+import { SourceIssue } from "../diagnostics/source.aila";
+import { SourceFile } from "../source/files.aila";
+import { asmCall, asmSameLine, asmSite, generatedAsmWord, readAsmExpression, requireAsmLineEnd,
+    takeAsmPunctuation } from "./asm_expansion.aila";
+import { expandX86Asm } from "./asm_x86.aila";
+import { ParseCursor, tokenMatches } from "./cursor.aila";
+import { SourceTokens, TokenKind } from "./token.aila";
+import { SyntaxKind, SyntaxTree } from "./tree.aila";
+
+enum AsmTarget { X86, Arm, Riscv }
+
+function isMarker(view file: SourceFile, view tokens: SourceTokens, marker: i64) -> bool {
+    return tokens.end(marker) === tokens.start(marker + 1) &&
+        tokenMatches(view file, view tokens, marker + 1, Bytes("asm"));
+}
+
+function numberedRegister(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor, arm: bool) -> i64 {
+    const token = cursor.index();
+    if (tokens.kind(token) !== TokenKind.Name || !asmSameLine(view file, view tokens, token - 1, token)) {
+        (use cursor).reject(SourceIssue.InvalidAsmOperand);
+    }
+    if (arm && tokenMatches(view file, view tokens, token, Bytes("xzr"))) { (use cursor).advance(); return 31; }
+    const start = tokens.start(token);
+    const end = tokens.end(token);
+    if (end - start < 2 || end - start > 3 || file.at(start) !== 120) {
+        (use cursor).reject(SourceIssue.InvalidAsmOperand);
+    }
+    let value = 0;
+    let at = start + 1;
+    while (at < end) {
+        const digit = file.at(at) - 48;
+        if (digit < 0 || digit > 9) { (use cursor).reject(SourceIssue.InvalidAsmOperand); }
+        value = value * 10 + digit;
+        at = at + 1;
+    }
+    if (value > 31 || (arm && value === 31)) { (use cursor).reject(SourceIssue.InvalidAsmOperand); }
+    (use cursor).advance();
+    return value;
+}
+
+function expandWordAsm(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor, use tree: SyntaxTree, arm: bool) -> i64 {
+    const token = cursor.index();
+    const site = asmSite(view tokens, token);
+    if (tokenMatches(view file, view tokens, token, Bytes("ret"))) {
+        (use cursor).advance();
+        requireAsmLineEnd(view file, view tokens, use cursor);
+        let name = Bytes("rvRet");
+        if (arm) { name = Bytes("armRet"); }
+        return asmCall(use tree, view site, name, -1);
+    }
+    if ((arm && tokenMatches(view file, view tokens, token, Bytes("mov"))) ||
+        (!arm && tokenMatches(view file, view tokens, token, Bytes("mv")))) {
+            (use cursor).advance();
+            const destination = numberedRegister(view file, view tokens, use cursor, arm);
+            takeAsmPunctuation(view file, view tokens, use cursor, Bytes(","));
+            const source = numberedRegister(view file, view tokens, use cursor, arm);
+            requireAsmLineEnd(view file, view tokens, use cursor);
+            const first = generatedAsmWord(use tree, view site, destination);
+            const second = generatedAsmWord(use tree, view site, source);
+            (use tree).link(first, second);
+            let name = Bytes("rvMove");
+            if (arm) { name = Bytes("armMove"); }
+            return asmCall(use tree, view site, name, first);
+        }
+    const call = (arm && tokenMatches(view file, view tokens, token, Bytes("bl"))) ||
+        (!arm && tokenMatches(view file, view tokens, token, Bytes("call")));
+    const jump = (arm && tokenMatches(view file, view tokens, token, Bytes("b"))) ||
+        (!arm && tokenMatches(view file, view tokens, token, Bytes("j")));
+    if (!call && !jump) { (use cursor).reject(SourceIssue.UnknownAsmInstruction); }
+    (use cursor).advance();
+    if (!asmSameLine(view file, view tokens, token, cursor.index())) { (use cursor).reject(SourceIssue.InvalidAsmOperand); }
+    const destination = readAsmExpression(view file, view tokens, use cursor, use tree);
+    requireAsmLineEnd(view file, view tokens, use cursor);
+    let name = Bytes("rvJump");
+    if (arm && call) { name = Bytes("armCall"); }
+    else if (arm) { name = Bytes("armJump"); }
+    else if (call) { name = Bytes("rvCall"); }
+    return asmCall(use tree, view site, name, destination);
+}
+
+function expandInstruction(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor, use tree: SyntaxTree,
+    target: AsmTarget) -> i64 {
+        if (target === AsmTarget.X86) { return expandX86Asm(view file, view tokens, use cursor, use tree); }
+        return expandWordAsm(view file, view tokens, use cursor, use tree, target === AsmTarget.Arm);
+    }
+
+export function parseAsmBlock(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor, use tree: SyntaxTree) -> i64 {
+    const opener = cursor.index();
+    if (!isMarker(view file, view tokens, opener)) { (use cursor).reject(SourceIssue.UnknownMacro); }
+    (use cursor).advance();
+    (use cursor).advance();
+    let target = AsmTarget.X86;
+    const header = cursor.index();
+    if (asmSameLine(view file, view tokens, header - 1, header)) {
+        if (tokenMatches(view file, view tokens, header, Bytes("aarch64"))) { target = AsmTarget.Arm; }
+        else if (tokenMatches(view file, view tokens, header, Bytes("riscv64"))) { target = AsmTarget.Riscv; }
+        else if (!tokenMatches(view file, view tokens, header, Bytes("x86_64"))) { (use cursor).reject(SourceIssue.UnknownAsmTarget); }
+        (use cursor).advance();
+        requireAsmLineEnd(view file, view tokens, use cursor);
+    }
+    let first = -1;
+    let last = -1;
+    while (true) {
+        const token = cursor.index();
+        const kind = tokens.kind(token);
+        if (kind === TokenKind.Macro && isMarker(view file, view tokens, token)) {
+            (use cursor).advance();
+            (use cursor).advance();
+            requireAsmLineEnd(view file, view tokens, use cursor);
+            return (use tree).add(SyntaxKind.Block, tokens.start(opener), tokens.end(token + 1), first, -1, -1);
+        }
+        if (kind === TokenKind.End || kind === TokenKind.Macro || tokenMatches(view file, view tokens, token, Bytes("}"))) {
+            (use cursor).rejectAt(SourceIssue.UnclosedAsm, opener);
+        }
+        const instruction = expandInstruction(view file, view tokens, use cursor, use tree, target);
+        if (first < 0) { first = instruction; }
+        else { (use tree).link(last, instruction); }
+        last = instruction;
+        while (tree.next(last) >= 0) { last = tree.next(last); }
+    }
+}

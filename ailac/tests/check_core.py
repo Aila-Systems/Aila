@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from check_asm import check_asm
+
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = Path(os.environ.get("AILA_REFERENCE_ROOT", ROOT.parent)).resolve()
@@ -777,8 +779,9 @@ def check_source(profile, work, compiler):
     expect(run(compiler, "source", "check", source), 2, f"{source}:2:8: invalid UTF-8".encode())
     source.write_bytes(b"!#asm x86_64\nret\n!#asm")
     expect(run(compiler, "source", "check", source), 2,
-           f"{source}:1:1: statement is not supported by this compiler yet".encode())
+           f"{source}:2:1: ASM004 unsupported instruction for this asm target".encode())
     print(f"{profile}: {len(positive)} source accepts, {len(negative)} matching diagnostic locations, syntax tree and UTF-8 PASS", flush=True)
+    check_asm(profile, work, compiler, work / "seed")
     check_source_json(work, (compiler,), seed=work / "seed")
     check_source_compilation(profile, work, compiler, flags)
     check_compiled_units(profile, work, compiler, flags)
