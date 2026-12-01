@@ -9,10 +9,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_core import (
-    ROOT, build_lowered_verifier, check_command_children_sources, check_command_transfers, check_dead_slots,
+    ROOT, build_lowered_verifier, check_command_children_sources, check_command_transfers, check_compact_call_frames, check_dead_slots,
     check_directory_entry_sources, check_file_sources, check_float_sources, check_native_command_pipe,
     check_native_file_streams, check_owned_resource_diagnostics,
-    check_signed_power_division,
+    check_compact_calls, check_signed_power_division,
     check_raw_file_runtime, check_raw_process_runtime, check_raw_stream_calls, check_socket_sources, expect, flow_fixture, run,
 )
 from native_scalar_cases import SCALAR_CASES
@@ -317,6 +317,7 @@ def check(compiler, runner, profile, *, self_host=False):
         print(f"{profile}: Unicode stream paths, replacement, binary data and preserved output PASS", flush=True)
         check_float_sources(profile, work, compiler, flags, target=target, runner=(runner,))
         if profile == "release":
+            check_compact_calls(work, compiler, target=target, runner=(runner,), suffix=".exe")
             check_signed_power_division(work, compiler, target=target, runner=(runner,), suffix=".exe")
         # A Unix symlink on Wine's Z: drive is exposed as an ordinary file.
         # Have Win32 create a reparse point so both open policies are tested.
@@ -339,6 +340,7 @@ def check(compiler, runner, profile, *, self_host=False):
         verifier = build_lowered_verifier(work, flags)
         opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
         if profile == "release":
+            check_compact_call_frames(work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
             check_dead_slots(work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
         check_native_file_streams(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
         check_native_command_pipe(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")

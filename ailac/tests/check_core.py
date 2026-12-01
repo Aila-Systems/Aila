@@ -326,6 +326,42 @@ def check_dead_slots(work, verifier, opcodes, *, target=X86_TARGET, runner=(), s
     print(f"{target}: liveness across loop edges, exceptions and calls, and removal of dead chains PASS", flush=True)
 
 
+def check_compact_call_frames(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    cases = (
+        (
+            (("main", ("lit", 1, 42), ("lit", 2, 65536), ("try", "recover", 0), ("call", "recur"), "endtry", "halt"),
+             ("recover", ("process_exit", 1)),
+             ("recur", ("lit", 3, 1), ("sub", 2, 2, 3), ("jz", 2, "arguments"), ("call", "recur"), "ret"),
+             ("arguments", ("lit", 4, 99)),
+             ("invoke", ("invoke", "leaf", 4, 1), "ret"),
+             ("leaf", ("mov", 0, 1), "ret")),
+            ("recur", "leaf"), 2, 42,
+        ),
+        (
+            (("main", ("lit", 1, 40), ("lit", 62, 5), ("lit", 63, 7)),
+             ("invoke", ("invoke", "leaf", 62, 2), ("add", 0, 0, 63), ("add", 0, 0, 1), ("process_exit", 0)),
+             ("leaf", ("add", 0, 1, 2), ("lit", 63, 99), "ret")),
+            ("leaf",), -(1 << 63) + 2, 59,
+        ),
+        (
+            (("invoke", ("invoke", "leaf", 1, 0), ("process_exit", 0)),
+             ("leaf", ("lit", 0, 29), ("lit", 5, 99), "ret")),
+            ("leaf",), 0, 29,
+        ),
+    )
+    image = work / f"compact-call-frames{suffix}"
+    for sections, entries, mask, status in cases:
+        labels, instructions = lower_sections(opcodes, *sections)
+        arguments = [*instructions]
+        for entry in entries:
+            arguments.extend(("--entry", str(labels[entry])))
+        expect(run(verifier, "--optimize", *arguments), 0, stdout=f"compact {labels['invoke']} {mask}\n".encode())
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image), status)
+    print(f"{target}: compact masks preserve high slots, allow an empty frame and respect the depth guard PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
@@ -401,6 +437,7 @@ def check_lowered(profile, work, catalog):
     check_native_invocation(profile, work, verifier, opcodes)
     check_native_records(profile, work, verifier, opcodes)
     if profile == "release":
+        check_compact_call_frames(work, verifier, opcodes)
         check_dead_slots(work, verifier, opcodes)
     check_owned_resource_diagnostics(profile, work, verifier, opcodes)
     check_native_bytes(profile, work, verifier, opcodes)
@@ -651,6 +688,7 @@ def check_source(profile, work, compiler):
     check_source_handlers(profile, work, compiler, flags)
     check_integer_sources(profile, work, compiler, flags)
     if profile == "release":
+        check_compact_calls(work, compiler)
         check_signed_power_division(work, compiler)
     check_float_sources(profile, work, compiler, flags)
     check_distinct_sources(profile, work, compiler, flags)
@@ -989,6 +1027,55 @@ try { const bad = u64ShiftLeft(1u64, -1); fail(); } catch (code) { write(code + 
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential integer source programs and {len(errors)} diagnostic locations PASS", flush=True)
 
+
+
+def check_compact_calls(work, compiler, *, target=(), runner=(), suffix=""):
+    source = work / "compact-calls.aila"
+    source.write_text(r'''
+function combine(a, b, c, d, e, f, g, h) {
+    a = a + 20;
+    b = b + 30;
+    return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h;
+}
+
+function iterate(value, count) {
+    while (count > 0) {
+        value = value * 2 + 3;
+        count = count - 1;
+    }
+    return value;
+}
+
+function nested(value) {
+    const first = combine(value, 2, 3, 4, 5, 6, 7, 8);
+    return first + iterate(value, 3);
+}
+
+function dividing(value, divisor) { return value / divisor; }
+
+const marker = read();
+const value = read();
+const live = value * 23;
+const combined = combine(1, 2, 3, 4, 5, 6, 7, 8);
+if (combined !== 284 || marker !== 65 || value !== 5 || live !== 115) { fail(); }
+if (nested(value) !== 349 || iterate(value, 0) !== 5) { fail(); }
+try {
+    if (iterate(value, 3) !== 61) { fail(); }
+    dividing(50, read());
+    fail();
+} catch (reason) {
+    if (reason !== -1005 || marker !== 65 || value !== 5 || live !== 115 || combined !== 284) { throw reason; }
+}
+write(65);
+''')
+    images = []
+    for profile, flags in (("debug", ()), ("release", ("--release",))):
+        image = work / f"compact-calls-{profile}{suffix}"
+        expect(run(compiler, source, "-o", image, *flags, *target), 0)
+        expect(run(*runner, image, input=b"A\x05\0"), 0, stdout=b"A")
+        images.append(image.read_bytes())
+    assert images[0] != images[1]
+    print("release: overlapping arguments, leaf branches, live slots and nonleaf unwind PASS", flush=True)
 
 
 def check_signed_power_division(work, compiler, *, target=(), runner=(), suffix=""):
