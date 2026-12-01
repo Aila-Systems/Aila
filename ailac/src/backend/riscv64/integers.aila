@@ -1,0 +1,108 @@
+import { CoreOperation } from "../../core/instructions.aila";
+import { IntegerAction, integerAction, operationWidth, unsignedArithmetic } from "../../core/integer_operations.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { RuntimeEntry, runtimeEntry } from "../../runtime/linux/entries.aila";
+import { signedMagnitude, unsignedMaximum } from "../../types/scalars.aila";
+import { Arithmetic, Condition, arithmetic, branchRegisters, move, moveImmediate, zeroExtend32 } from "./encode.aila";
+import { zeroRegister } from "./registers.aila";
+import { readSlot, writeSlot } from "./slots.aila";
+
+function boundSigned(use code: MachineCode, width: i64, invalid: i64) {
+    const magnitude = u64Bits(signedMagnitude(width));
+    moveImmediate(use code, 12, 0 - magnitude);
+    branchRegisters(use code, Condition.Less, 10, 12, invalid);
+    moveImmediate(use code, 12, magnitude - 1);
+    branchRegisters(use code, Condition.Greater, 10, 12, invalid);
+}
+
+function boundUnsigned(use code: MachineCode, width: i64, invalid: i64) {
+    moveImmediate(use code, 12, u64Bits(unsignedMaximum(width)));
+    branchRegisters(use code, Condition.UnsignedAbove, 10, 12, invalid);
+}
+
+// A0 and A1 are operands. Core traps on invalid division even though the ISA
+// defines a result for zero divisors and signed overflow.
+export function emitDivision(use code: MachineCode, remainder: bool, unsigned: bool, entries: i64) {
+    let kind = RuntimeEntry.BadDivision;
+    if (remainder) { kind = RuntimeEntry.BadRemainder; }
+    const fault = runtimeEntry(entries, kind);
+    branchRegisters(use code, Condition.Equal, 11, zeroRegister(), fault);
+    let operation = Arithmetic.UnsignedDivide;
+    if (remainder) { operation = Arithmetic.UnsignedRemainder; }
+    if (!unsigned) {
+        const safe = (use code).newLabel();
+        moveImmediate(use code, 12, -1);
+        branchRegisters(use code, Condition.NotEqual, 11, 12, safe);
+        moveImmediate(use code, 12, u64Bits(signedMagnitude(64)));
+        branchRegisters(use code, Condition.Equal, 10, 12, fault);
+        (use code).bind(safe);
+        operation = Arithmetic.SignedDivide;
+        if (remainder) { operation = Arithmetic.SignedRemainder; }
+    }
+    arithmetic(use code, operation, 10, 10, 11);
+}
+
+function emitTypedArithmetic(use code: MachineCode, action: IntegerAction, operation: CoreOperation, entries: i64) {
+    const unsigned = unsignedArithmetic(operation);
+    const width = operationWidth(operation);
+    const range = runtimeEntry(entries, RuntimeEntry.IntegerRange);
+    if (action === IntegerAction.Divide || action === IntegerAction.Remainder) {
+        emitDivision(use code, action === IntegerAction.Remainder, unsigned, entries);
+    } else if (action === IntegerAction.Multiply) {
+        if (unsigned) {
+            arithmetic(use code, Arithmetic.MultiplyHighUnsigned, 12, 10, 11);
+            branchRegisters(use code, Condition.NotEqual, 12, zeroRegister(), range);
+        }
+        arithmetic(use code, Arithmetic.Multiply, 10, 10, 11);
+    } else if (unsigned && action === IntegerAction.Add) {
+        arithmetic(use code, Arithmetic.Add, 12, 10, 11);
+        branchRegisters(use code, Condition.UnsignedBelow, 12, 10, range);
+        move(use code, 10, 12);
+    } else if (action === IntegerAction.Subtract) {
+        if (unsigned) { branchRegisters(use code, Condition.UnsignedBelow, 10, 11, range); }
+        arithmetic(use code, Arithmetic.Subtract, 10, 10, 11);
+    } else {
+        arithmetic(use code, Arithmetic.Add, 10, 10, 11);
+    }
+    if (width < 64) {
+        if (unsigned) { boundUnsigned(use code, width, range); }
+        else { boundSigned(use code, width, range); }
+    }
+}
+
+export function emitTypedInteger(use code: MachineCode, operation: CoreOperation, first: i64, second: i64,
+    third: i64, entries: i64) -> bool {
+        const range = runtimeEntry(entries, RuntimeEntry.IntegerRange);
+        if (operation === CoreOperation.Ibound || operation === CoreOperation.Ubound || operation === CoreOperation.Bits32) {
+            readSlot(use code, 10, second);
+            if (operation === CoreOperation.Bits32) { zeroExtend32(use code, 10, 10); }
+            else if (operation === CoreOperation.Ibound) { boundSigned(use code, third, range); }
+            else if (third === 64) { branchRegisters(use code, Condition.Less, 10, zeroRegister(), range); }
+            else { boundUnsigned(use code, third, range); }
+            writeSlot(use code, 10, first);
+            return true;
+        }
+        const action = integerAction(operation);
+        const bitwise = operation === CoreOperation.Uand || operation === CoreOperation.Uor || operation === CoreOperation.Uxor;
+        const shift = operation === CoreOperation.Ushl || operation === CoreOperation.Ushr;
+        const comparison = operation === CoreOperation.Ult;
+        if (action === IntegerAction.None && !bitwise && !shift && !comparison) { return false; }
+        readSlot(use code, 10, second);
+        readSlot(use code, 11, third);
+        if (action !== IntegerAction.None) { emitTypedArithmetic(use code, action, operation, entries); }
+        else {
+            let instruction = Arithmetic.Xor;
+            if (operation === CoreOperation.Uand) { instruction = Arithmetic.And; }
+            else if (operation === CoreOperation.Uor) { instruction = Arithmetic.Or; }
+            else if (comparison) { instruction = Arithmetic.UnsignedLess; }
+            else if (shift) {
+                moveImmediate(use code, 12, 64);
+                branchRegisters(use code, Condition.UnsignedAboveOrEqual, 11, 12, range);
+                instruction = Arithmetic.ShiftLeft;
+                if (operation === CoreOperation.Ushr) { instruction = Arithmetic.ShiftRight; }
+            }
+            arithmetic(use code, instruction, 10, 10, 11);
+        }
+        writeSlot(use code, 10, first);
+        return true;
+    }

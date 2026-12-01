@@ -4646,6 +4646,44 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     print(f"{profile}: {len(cases)} differential native executions, x86 bytes, ELF and publication PASS", flush=True)
 
 
+def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runner):
+    verifier = build_lowered_verifier(work, flags)
+    opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
+    check_native_records(profile, work, verifier, opcodes, target=target, runner=runner)
+    check_native_bytes(profile, work, verifier, opcodes, target=target, runner=runner)
+    check_native_buffer(profile, work, verifier, opcodes, target=target, runner=runner)
+    check_owned_resource_diagnostics(profile, work, verifier, opcodes, target=target, runner=runner)
+    check_native_command(profile, work, verifier, opcodes, target=target, runner=runner)
+    check_argument_sources(profile, work, compiler, flags, target=("--target", target), runner=runner, typed=False)
+    checks = (check_float_sources, check_record_sources, check_byte_sources, check_immutable_utf8,
+              check_buffer_sources, check_sequence_sources, check_table_sources, check_text_sources)
+    for check_sources in checks:
+        check_sources(profile, work, compiler, flags, target=("--target", target), runner=runner)
+
+
+def check_native_command(profile, work, verifier, opcodes, *, target, runner):
+    pipe, duplicate, nonblocking, close, clock = range(5)
+    image = work / "native-command"
+    sections = (
+        ("main", ("lit", 7, 0), ("command_call", 1, 0, clock), ("lt", 6, 1, 7),
+         ("jz", 6, "open-pipe"), "fail"),
+        ("open-pipe", ("command_call", 1, 0, pipe), ("lt", 6, 1, 7),
+         ("jz", 6, "unpack"), "fail"),
+        ("unpack", ("lit", 7, 2**32), ("udiv", 2, 1, 7), ("urem", 3, 1, 7),
+         ("command_call", 4, 2, duplicate), ("lit", 7, 3), ("lt", 6, 4, 7),
+         ("jz", 6, "nonblocking"), "fail"),
+        ("nonblocking", ("command_call", 1, 4, nonblocking),
+         ("command_call", 2, 2, close), ("command_call", 3, 3, close),
+         ("command_call", 4, 4, close), ("add", 1, 1, 2), ("add", 1, 1, 3), ("add", 1, 1, 4),
+         ("jz", 1, "success"), "fail"),
+        ("success", ("lit", 1, 65), ("write", 1), "halt"),
+    )
+    _, arguments = lower_sections(opcodes, *sections)
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image), 0, stdout=b"A")
+    print(f"{profile}: native command clock, pipe and descriptor control PASS", flush=True)
+
+
 def check_profile(profile, work, reference, linker, catalog):
     build = run("sh", ROOT / "bootstrap/build.sh", profile)
     assert build.returncode == 0, (build.args, build.stderr)

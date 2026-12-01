@@ -1,0 +1,327 @@
+import { u64FromWords } from "std/u64";
+import { bufferArgumentCount, bufferTextOperation } from "../../core/buffer_operations.aila";
+import { bytesArgumentCount, bytesUtf8ErrorOperation } from "../../core/byte_operations.aila";
+import { bytesValueOperation } from "../../core/byte_values.aila";
+import { commandArgumentCount } from "../../core/command_operations.aila";
+import { fileArgumentCount, fileNeedsDirectoryRuntime } from "../../core/file_operations.aila";
+import { CoreOperation, instructionOperation } from "../../core/instructions.aila";
+import { CoreOperandField, CoreProgram } from "../../core/program.aila";
+import { recordValueOperation } from "../../core/record_values.aila";
+import { sequenceArgumentCount } from "../../core/sequence_operations.aila";
+import { socketArgumentCount } from "../../core/socket_operations.aila";
+import { tableArgumentCount } from "../../core/table_operations.aila";
+import { coreMemoryCells } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { RuntimeEntry, bufferRuntimeEntry, byteRuntimeEntry, commandRuntimeEntry, fileRuntimeEntry,
+    runtimeEntry, sequenceRuntimeEntry, socketRuntimeEntry, tableRuntimeEntry } from "../../runtime/linux/entries.aila";
+import { emitBufferRuntime } from "../../runtime/linux/buffers.aila";
+import { emitCommandRuntime } from "../../runtime/linux/command_runtime.aila";
+import { riscvFileKernelAbi } from "../../runtime/linux/file_abi.aila";
+import { emitFileRuntime } from "../../runtime/linux/files.aila";
+import { emitOwnedResources } from "../../runtime/linux/owned_resources.aila";
+import { RuntimeMachine, RuntimeRegister } from "../../runtime/linux/runtime_machine.aila";
+import { emitSequenceRuntime } from "../../runtime/linux/sequences.aila";
+import { emitSocketRuntime } from "../../runtime/linux/sockets.aila";
+import { emitTableRuntime } from "../../runtime/linux/tables.aila";
+import { emitUtf8Runtime } from "../../runtime/linux/utf8.aila";
+import { emitByteSpans } from "../../runtime/linux/riscv64/byte_spans.aila";
+import { emitBytes } from "../../runtime/linux/riscv64/bytes.aila";
+import { emitRecords } from "../../runtime/linux/riscv64/records.aila";
+import { RiscvRuntimeMachine, riscvRegister } from "../../runtime/linux/riscv64/runtime_machine.aila";
+import { emitArgument } from "../../runtime/linux/riscv64/arguments.aila";
+import { emitCellPath } from "../../runtime/linux/riscv64/cells.aila";
+import { emitConsole, emitStart } from "../../runtime/linux/riscv64/console.aila";
+import { Arithmetic, Condition, arithmetic, atomicCell, branchRegisters, branchTo, call,
+    cellAddress, equalValue, loadCell, move, moveImmediate, storeCell } from "./encode.aila";
+import { emitFloat } from "./floats.aila";
+import { emitCall, emitEnterHandler, emitLeaveHandler, emitReturn } from "./frames.aila";
+import { emitDivision, emitTypedInteger } from "./integers.aila";
+import { memoryRegister, snapshotRegister, zeroRegister } from "./registers.aila";
+import { readSlot, writeSlot } from "./slots.aila";
+
+export function coreLinuxRiscvCodeCapacity(instructions: i64) -> i64 { return instructions * 256 + 8192; }
+
+function emitBinary(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, third: i64,
+    entries: i64) -> bool {
+        if (operation !== CoreOperation.Add && operation !== CoreOperation.Sub && operation !== CoreOperation.Mul &&
+            operation !== CoreOperation.Div && operation !== CoreOperation.Rem && operation !== CoreOperation.Eq &&
+            operation !== CoreOperation.Lt) { return false; }
+        readSlot(use code, 10, second);
+        readSlot(use code, 11, third);
+        if (operation === CoreOperation.Add) { arithmetic(use code, Arithmetic.Add, 10, 10, 11); }
+        else if (operation === CoreOperation.Sub) { arithmetic(use code, Arithmetic.Subtract, 10, 10, 11); }
+        else if (operation === CoreOperation.Mul) { arithmetic(use code, Arithmetic.Multiply, 10, 10, 11); }
+        else if (operation === CoreOperation.Div || operation === CoreOperation.Rem) {
+            emitDivision(use code, operation === CoreOperation.Rem, false, entries);
+        } else if (operation === CoreOperation.Eq) { equalValue(use code, 10, 10, 11); }
+        else { arithmetic(use code, Arithmetic.SignedLess, 10, 10, 11); }
+        writeSlot(use code, 10, first);
+        return true;
+    }
+
+function readMemoryIndex(use code: MachineCode, register: i64, slot: i64, entries: i64) {
+    readSlot(use code, register, slot);
+    moveImmediate(use code, 12, coreMemoryCells());
+    branchRegisters(use code, Condition.UnsignedAboveOrEqual, register, 12, runtimeEntry(entries, RuntimeEntry.BadAddress));
+}
+
+function emitMemory(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, entries: i64) {
+    if (operation === CoreOperation.Load) {
+        readMemoryIndex(use code, 11, second, entries);
+        loadCell(use code, 10, memoryRegister(), 11);
+        writeSlot(use code, 10, first);
+    } else {
+        readMemoryIndex(use code, 11, first, entries);
+        readSlot(use code, 10, second);
+        storeCell(use code, 10, memoryRegister(), 11);
+    }
+}
+
+function emitAtomic(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, third: i64, entries: i64) {
+    readMemoryIndex(use code, 11, second, entries);
+    cellAddress(use code, 12, memoryRegister(), 11);
+    readSlot(use code, 11, third);
+    atomicCell(use code, 10, 12, 11, operation === CoreOperation.Atomswap);
+    writeSlot(use code, 10, first);
+}
+
+function emitRecordInstruction(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, third: i64, entries: i64) {
+    if (operation === CoreOperation.RecordAllocate) {
+        moveImmediate(use code, 10, second);
+        call(use code, runtimeEntry(entries, RuntimeEntry.RecordAllocate));
+    } else if (operation === CoreOperation.RecordPut) {
+        readSlot(use code, 10, first);
+        moveImmediate(use code, 11, third);
+        readSlot(use code, 12, second);
+        call(use code, runtimeEntry(entries, RuntimeEntry.RecordPut));
+        return;
+    } else {
+        readSlot(use code, 10, second);
+        moveImmediate(use code, 11, third);
+        call(use code, runtimeEntry(entries, RuntimeEntry.RecordGet));
+    }
+    writeSlot(use code, 10, first);
+}
+
+function emitBytesInstruction(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, third: i64, entries: i64) {
+    let target = RuntimeEntry.BytesLength;
+    if (operation === CoreOperation.BytesAt) { target = RuntimeEntry.BytesAt; }
+    else if (operation === CoreOperation.BytesEqual) { target = RuntimeEntry.BytesEqual; }
+    readSlot(use code, 10, second);
+    if (operation !== CoreOperation.BytesLength) { readSlot(use code, 11, third); }
+    call(use code, runtimeEntry(entries, target));
+    writeSlot(use code, 10, first);
+}
+
+function emitNativeWindow(use code: MachineCode, result: i64, first: i64, count: i64, entry: i64) {
+    let index = 0;
+    while (index < count) {
+        readSlot(use code, 10 + index, first + index);
+        index = index + 1;
+    }
+    call(use code, entry);
+    writeSlot(use code, 10, result);
+}
+
+function emitRuntimeWindow(use code: MachineCode, result: i64, first: i64, count: i64, entry: i64) {
+    if (count > 0) { readSlot(use code, riscvRegister(RuntimeRegister.Value), first); }
+    if (count > 1) { readSlot(use code, riscvRegister(RuntimeRegister.Argument), first + 1); }
+    if (count > 2) { readSlot(use code, riscvRegister(RuntimeRegister.Scope), first + 2); }
+    if (count > 3) { readSlot(use code, riscvRegister(RuntimeRegister.Parent), first + 3); }
+    call(use code, entry);
+    writeSlot(use code, riscvRegister(RuntimeRegister.Value), result);
+}
+
+function emitResourceInstruction(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, third: i64, entries: i64) -> bool {
+    if (operation === CoreOperation.TrackResource) {
+        readSlot(use code, 10, first);
+        moveImmediate(use code, 11, second);
+        moveImmediate(use code, 12, third);
+        call(use code, runtimeEntry(entries, RuntimeEntry.ResourceAttach));
+    } else if (operation === CoreOperation.ReleaseResource) {
+        readSlot(use code, 10, first);
+        moveImmediate(use code, 11, second);
+        call(use code, runtimeEntry(entries, RuntimeEntry.ResourceDetach));
+    } else if (operation === CoreOperation.AdoptResource) {
+        readSlot(use code, 10, first);
+        readSlot(use code, 11, second);
+        call(use code, runtimeEntry(entries, RuntimeEntry.ResourceAdopt));
+    } else if (operation === CoreOperation.ReleaseScope) {
+        move(use code, 10, snapshotRegister());
+        moveImmediate(use code, 11, first);
+        moveImmediate(use code, 13, 0); // retain younger frames
+        call(use code, runtimeEntry(entries, RuntimeEntry.ResourceCleanup));
+    } else { return false; }
+    return true;
+}
+
+function emitInstruction(use code: MachineCode, view program: CoreProgram, instruction: i64, entries: i64,
+    operation: CoreOperation, descriptors: bool) -> bool {
+        const first = program.operand(instruction, CoreOperandField.First);
+        const second = program.operand(instruction, CoreOperandField.Second);
+        const third = program.operand(instruction, CoreOperandField.Third);
+        const overflow = runtimeEntry(entries, RuntimeEntry.CallOverflow);
+        const badHandler = runtimeEntry(entries, RuntimeEntry.BadHandler);
+        if (operation === CoreOperation.Halt) { branchTo(use code, runtimeEntry(entries, RuntimeEntry.Halt)); }
+        else if (operation === CoreOperation.Fail) { branchTo(use code, runtimeEntry(entries, RuntimeEntry.Fail)); }
+        else if (operation === CoreOperation.ProcessExit) {
+            readSlot(use code, 10, first);
+            branchTo(use code, runtimeEntry(entries, RuntimeEntry.ProcessExit));
+        } else if (operation === CoreOperation.Lit || operation === CoreOperation.Lit64) {
+            let value = second;
+            if (operation === CoreOperation.Lit64) { value = u64Bits(u64FromWords(third, second)); }
+            moveImmediate(use code, 10, value);
+            writeSlot(use code, 10, first);
+        } else if (operation === CoreOperation.Mov) {
+            if (first !== second) { readSlot(use code, 10, second); writeSlot(use code, 10, first); }
+        } else if (operation === CoreOperation.Jmp) { branchTo(use code, first); }
+        else if (operation === CoreOperation.Jz) {
+            readSlot(use code, 10, first);
+            branchRegisters(use code, Condition.Equal, 10, zeroRegister(), second);
+        } else if (operation === CoreOperation.Invoke) {
+            emitCall(use code, first, true, second, third, overflow);
+        } else if (operation === CoreOperation.Call || operation === CoreOperation.Apply) {
+            if (second !== 0 || third !== 0) { return false; }
+            emitCall(use code, first, operation === CoreOperation.Apply, 0, 0, overflow);
+        } else if (operation === CoreOperation.Ret) {
+            emitReturn(use code, runtimeEntry(entries, RuntimeEntry.EmptyCallStack), badHandler);
+        } else if (operation === CoreOperation.Try) { emitEnterHandler(use code, first, second, overflow); }
+        else if (operation === CoreOperation.Endtry) { emitLeaveHandler(use code, badHandler); }
+        else if (operation === CoreOperation.Throw) {
+            readSlot(use code, 10, first);
+            branchTo(use code, runtimeEntry(entries, RuntimeEntry.Throw));
+        } else if (operation === CoreOperation.Load || operation === CoreOperation.Store) {
+            emitMemory(use code, operation, first, second, entries);
+        } else if (operation === CoreOperation.Atomadd || operation === CoreOperation.Atomswap) {
+            emitAtomic(use code, operation, first, second, third, entries);
+        } else if (operation === CoreOperation.ProcessId || operation === CoreOperation.Read) {
+            let entry = RuntimeEntry.Read;
+            if (operation === CoreOperation.ProcessId) { entry = RuntimeEntry.ProcessId; }
+            call(use code, runtimeEntry(entries, entry));
+            writeSlot(use code, 10, first);
+        } else if (operation === CoreOperation.Input || operation === CoreOperation.Out) {
+            readSlot(use code, 10, first);
+            let entry = RuntimeEntry.InputRedirect;
+            if (operation === CoreOperation.Out) { entry = RuntimeEntry.OutputRedirect; }
+            call(use code, runtimeEntry(entries, entry));
+        } else if (operation === CoreOperation.Write || operation === CoreOperation.Diag) {
+            readSlot(use code, 10, first);
+            let entry = RuntimeEntry.Write;
+            if (operation === CoreOperation.Diag) { entry = RuntimeEntry.Diag; }
+            call(use code, runtimeEntry(entries, entry));
+        } else if (operation === CoreOperation.Argv) {
+            readSlot(use code, 10, second);
+            readSlot(use code, 11, third);
+            call(use code, runtimeEntry(entries, RuntimeEntry.Argument));
+            writeSlot(use code, 10, first);
+        } else if (recordValueOperation(operation)) {
+            emitRecordInstruction(use code, operation, first, second, third, entries);
+        } else if (bytesValueOperation(operation)) {
+            emitBytesInstruction(use code, operation, first, second, third, entries);
+        } else if (operation === CoreOperation.CommandCall) {
+            emitRuntimeWindow(use code, first, second, commandArgumentCount(third), commandRuntimeEntry(entries, third));
+        } else if (operation === CoreOperation.FileCall) {
+            emitRuntimeWindow(use code, first, second, fileArgumentCount(third), fileRuntimeEntry(entries, third));
+        } else if (operation === CoreOperation.BufferCall) {
+            emitRuntimeWindow(use code, first, second, bufferArgumentCount(third), bufferRuntimeEntry(entries, third));
+        } else if (operation === CoreOperation.SequenceCall) {
+            emitRuntimeWindow(use code, first, second, sequenceArgumentCount(third), sequenceRuntimeEntry(entries, third));
+        } else if (operation === CoreOperation.TableCall) {
+            emitRuntimeWindow(use code, first, second, tableArgumentCount(third), tableRuntimeEntry(entries, third));
+        } else if (operation === CoreOperation.SocketCall) {
+            emitRuntimeWindow(use code, first, second, socketArgumentCount(third), socketRuntimeEntry(entries, third));
+        } else if (operation === CoreOperation.BytesCall) {
+            emitNativeWindow(use code, first, second, bytesArgumentCount(third), byteRuntimeEntry(entries, third));
+        } else {
+            return emitBinary(use code, operation, first, second, third, entries) ||
+                emitTypedInteger(use code, operation, first, second, third, entries) ||
+                emitFloat(use code, operation, first, second, third) ||
+                (descriptors && emitResourceInstruction(use code, operation, first, second, third, entries));
+        }
+        return true;
+    }
+
+export function lowerCoreLinuxRiscv(use code: MachineCode, view program: CoreProgram, entries: i64) -> i64 {
+    emitStart(use code, runtimeEntry(entries, RuntimeEntry.State));
+    let index = 0;
+    let files: bool = false;
+    let sockets: bool = false;
+    while (index < program.instructionCount() && !(files && sockets)) {
+        const operation = instructionOperation(program.opcode(index));
+        if (operation === CoreOperation.FileCall) { files = true; }
+        if (operation === CoreOperation.SocketCall) { sockets = true; }
+        index = index + 1;
+    }
+    const descriptors = files || sockets;
+    index = 0;
+    let records: bool = false;
+    let bytes: bool = false;
+    let byteSpans: bool = false;
+    let buffers: bool = false;
+    let sequences: bool = false;
+    let tables: bool = false;
+    let utf8: bool = false;
+    let directories: bool = false;
+    let commands: bool = false;
+    let inputPaths: bool = false;
+    let outputPaths: bool = false;
+    while (index < program.instructionCount()) {
+        (use code).bind(index);
+        const operation = instructionOperation(program.opcode(index));
+        const selector = program.operand(index, CoreOperandField.Third);
+        if (recordValueOperation(operation)) { records = true; }
+        if (bytesValueOperation(operation)) { bytes = true; }
+        if (operation === CoreOperation.BufferCall) {
+            buffers = true;
+            if (bufferTextOperation(selector)) { utf8 = true; }
+        }
+        if (operation === CoreOperation.BytesCall) {
+            byteSpans = true;
+            if (selector === bytesUtf8ErrorOperation()) { utf8 = true; }
+        }
+        if (operation === CoreOperation.SequenceCall) { sequences = true; }
+        if (operation === CoreOperation.TableCall) { tables = true; }
+        if (operation === CoreOperation.FileCall && fileNeedsDirectoryRuntime(selector)) { directories = true; }
+        if (operation === CoreOperation.CommandCall) { commands = true; }
+        if (operation === CoreOperation.Input) { inputPaths = true; }
+        if (operation === CoreOperation.Out) { outputPaths = true; }
+        if (!emitInstruction(use code, view program, index, entries, operation, descriptors)) { return index; }
+        index = index + 1;
+    }
+    branchTo(use code, runtimeEntry(entries, RuntimeEntry.Fallthrough));
+    const machine: RuntimeMachine = new RiscvRuntimeMachine();
+    const allocate = runtimeEntry(entries, RuntimeEntry.RecordAllocate);
+    const detach = runtimeEntry(entries, RuntimeEntry.ResourceDetach);
+    const raise = runtimeEntry(entries, RuntimeEntry.Throw);
+    const buffer = runtimeEntry(entries, RuntimeEntry.BufferSpan);
+    let cleanup = -1;
+    if (descriptors) { cleanup = runtimeEntry(entries, RuntimeEntry.ResourceCleanup); }
+    emitConsole(use code, entries, inputPaths, outputPaths, cleanup);
+    emitArgument(use code, runtimeEntry(entries, RuntimeEntry.Argument), runtimeEntry(entries, RuntimeEntry.BadAddress));
+    if (inputPaths || outputPaths) { emitCellPath(use code, runtimeEntry(entries, RuntimeEntry.CellPath)); }
+    if (records || descriptors || byteSpans || buffers || sequences || tables) { emitRecords(use code, entries); }
+    if (descriptors) {
+        emitOwnedResources(use code, view machine, runtimeEntry(entries, RuntimeEntry.ResourceAttach), detach,
+            runtimeEntry(entries, RuntimeEntry.ResourceAdopt), cleanup, raise);
+    }
+    if (files) {
+        const abi = riscvFileKernelAbi();
+        emitFileRuntime(use code, view machine, view abi, entries, directories);
+    }
+    if (bytes || tables) { emitBytes(use code, entries); }
+    let scanner = -1;
+    let decoder = -1;
+    if (utf8) { scanner = (use code).newLabel(); decoder = (use code).newLabel(); }
+    if (buffers || descriptors) {
+        emitBufferRuntime(use code, view machine, bufferRuntimeEntry(entries, 0), allocate, raise, buffer, scanner, decoder);
+    }
+    if (sockets) { emitSocketRuntime(use code, view machine, socketRuntimeEntry(entries, 0), allocate, buffer, detach, raise); }
+    if (sequences) { emitSequenceRuntime(use code, view machine, sequenceRuntimeEntry(entries, 0), allocate, raise); }
+    if (tables) { emitTableRuntime(use code, view machine, tableRuntimeEntry(entries, 0), allocate,
+        runtimeEntry(entries, RuntimeEntry.BytesEqual), raise);
+    }
+    if (byteSpans) { emitByteSpans(use code, entries, scanner); }
+    if (utf8) { emitUtf8Runtime(use code, view machine, scanner, decoder); }
+    if (commands) { emitCommandRuntime(use code, view machine, entries); }
+    return -1;
+}

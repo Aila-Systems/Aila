@@ -1,0 +1,150 @@
+import { coreCallDepthLimit, coreFirstArgumentSlot, coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { handlerBytes, handlerDepthOffset, handlerScopeOffset, handlerSnapshotOffset, handlerTargetOffset,
+    previousHandlerOffset, previousSnapshotOffset, slotsSaved, snapshotBytes } from "../frame_layout.aila";
+import { Condition, addOffset, branch, branchTo, call, compare, compareImmediate, jumpRegister, labelAddress,
+    load, loadCell, move, moveImmediate, returnFromCall, store, storeCell, subtractOffset } from "./encode.aila";
+import { callNative, popNative, pushNative } from "./native_stack.aila";
+import { callDepthRegister, handlerRegister, snapshotRegister, stackAlignment, stackFloorRegister, stackRegister, stateRegister } from "./registers.aila";
+
+function guardStack(use code: MachineCode, overflow: i64) {
+    addOffset(use code, 5, stackRegister(), 0);
+    compare(use code, 5, stackFloorRegister());
+    branch(use code, Condition.UnsignedBelow, overflow);
+}
+
+// T1 and T2 hold the source and destination bases.
+function copySnapshot(use code: MachineCode) {
+    const copy = (use code).newLabel();
+    moveImmediate(use code, 5, 0);
+    (use code).bind(copy);
+    loadCell(use code, 28, 6, 5);
+    storeCell(use code, 28, 7, 5);
+    addOffset(use code, 5, 5, 1);
+    compareImmediate(use code, 5, slotsSaved());
+    branch(use code, Condition.UnsignedBelow, copy);
+}
+
+function restoreSnapshot(use code: MachineCode, source: i64) {
+    move(use code, 6, source);
+    addOffset(use code, 7, stateRegister(), coreSlotBytes());
+    copySnapshot(use code);
+}
+
+export function emitCall(use code: MachineCode, target: i64, save: bool, argumentStart: i64, argumentCount: i64, overflow: i64) {
+    compareImmediate(use code, callDepthRegister(), coreCallDepthLimit());
+    branch(use code, Condition.UnsignedAboveOrEqual, overflow);
+    guardStack(use code, overflow);
+    if (save) {
+        subtractOffset(use code, stackRegister(), stackRegister(), snapshotBytes());
+        store(use code, snapshotRegister(), stackRegister(), previousSnapshotOffset());
+        addOffset(use code, snapshotRegister(), stackRegister(), 0);
+        addOffset(use code, 6, stateRegister(), coreSlotBytes());
+        move(use code, 7, snapshotRegister());
+        copySnapshot(use code);
+        let index = 0;
+        const incoming = coreFirstArgumentSlot();
+        while (index < argumentCount) {
+            load(use code, 5, snapshotRegister(), (argumentStart + index - incoming) * coreSlotBytes());
+            store(use code, 5, stateRegister(), (incoming + index) * coreSlotBytes());
+            index = index + 1;
+        }
+    }
+
+    // Core return addresses live on the stack across native calls.
+    const resume = (use code).newLabel();
+    labelAddress(use code, 5, resume);
+    subtractOffset(use code, stackRegister(), stackRegister(), stackAlignment());
+    store(use code, 5, stackRegister(), 0);
+    addOffset(use code, callDepthRegister(), callDepthRegister(), 1);
+    branchTo(use code, target);
+    (use code).bind(resume);
+    if (save) {
+        restoreSnapshot(use code, snapshotRegister());
+        load(use code, snapshotRegister(), stackRegister(), previousSnapshotOffset());
+        addOffset(use code, stackRegister(), stackRegister(), snapshotBytes());
+    }
+}
+
+export function emitReturn(use code: MachineCode, empty: i64, badHandler: i64) {
+    const ready = (use code).newLabel();
+    compareImmediate(use code, callDepthRegister(), 0);
+    branch(use code, Condition.Equal, empty);
+    compareImmediate(use code, handlerRegister(), 0);
+    branch(use code, Condition.Equal, ready);
+    load(use code, 5, handlerRegister(), handlerDepthOffset());
+    compare(use code, callDepthRegister(), 5);
+    branch(use code, Condition.Equal, badHandler);
+    (use code).bind(ready);
+    subtractOffset(use code, callDepthRegister(), callDepthRegister(), 1);
+    load(use code, 5, stackRegister(), 0);
+    addOffset(use code, stackRegister(), stackRegister(), stackAlignment());
+    jumpRegister(use code, 5);
+}
+
+export function emitEnterHandler(use code: MachineCode, target: i64, scope: i64, overflow: i64) {
+    guardStack(use code, overflow);
+    subtractOffset(use code, stackRegister(), stackRegister(), handlerBytes(stackAlignment()));
+    labelAddress(use code, 5, target);
+    store(use code, 5, stackRegister(), handlerTargetOffset());
+    store(use code, callDepthRegister(), stackRegister(), handlerDepthOffset());
+    store(use code, snapshotRegister(), stackRegister(), handlerSnapshotOffset());
+    store(use code, handlerRegister(), stackRegister(), previousHandlerOffset());
+    moveImmediate(use code, 5, scope);
+    store(use code, 5, stackRegister(), handlerScopeOffset());
+    addOffset(use code, handlerRegister(), stackRegister(), 0);
+}
+
+function popHandler(use code: MachineCode) {
+    load(use code, handlerRegister(), stackRegister(), previousHandlerOffset());
+    addOffset(use code, stackRegister(), stackRegister(), handlerBytes(stackAlignment()));
+}
+
+export function emitLeaveHandler(use code: MachineCode, badHandler: i64) {
+    addOffset(use code, 5, stackRegister(), 0);
+    compare(use code, 5, handlerRegister());
+    branch(use code, Condition.NotEqual, badHandler);
+    popHandler(use code);
+}
+
+// A0 holds the exception. Restore only the oldest discarded snapshot.
+export function emitRaise(use code: MachineCode, entry: i64, cleanup: i64) {
+    const uncaught = (use code).newLabel();
+    const search = (use code).newLabel();
+    const transfer = (use code).newLabel();
+    (use code).bind(entry);
+    compareImmediate(use code, handlerRegister(), 0);
+    branch(use code, Condition.Equal, uncaught);
+    load(use code, 29, handlerRegister(), handlerSnapshotOffset());
+    compare(use code, snapshotRegister(), 29);
+    branch(use code, Condition.Equal, transfer);
+    (use code).bind(search);
+    move(use code, 6, snapshotRegister());
+    load(use code, snapshotRegister(), snapshotRegister(), previousSnapshotOffset());
+    compare(use code, snapshotRegister(), 29);
+    branch(use code, Condition.NotEqual, search);
+    restoreSnapshot(use code, 6);
+    (use code).bind(transfer);
+    store(use code, 10, stateRegister(), 0);
+    if (cleanup >= 0) {
+        move(use code, 10, snapshotRegister());
+        load(use code, 11, handlerRegister(), handlerScopeOffset());
+        moveImmediate(use code, 13, 1); // include frames being unwound
+        call(use code, cleanup);
+    }
+    load(use code, 5, handlerRegister(), handlerTargetOffset());
+    load(use code, callDepthRegister(), handlerRegister(), handlerDepthOffset());
+    addOffset(use code, stackRegister(), handlerRegister(), 0);
+    popHandler(use code);
+    jumpRegister(use code, 5);
+    (use code).bind(uncaught);
+    if (cleanup >= 0) {
+        pushNative(use code, 10);
+        moveImmediate(use code, 10, 0);
+        moveImmediate(use code, 11, 1);
+        moveImmediate(use code, 13, 1);
+        callNative(use code, cleanup);
+        popNative(use code, 10);
+    }
+    returnFromCall(use code);
+}
