@@ -557,6 +557,7 @@ def check_source(profile, work, compiler):
     check_buffer_sources(profile, work, compiler, flags)
     check_file_sources(profile, work, compiler, flags)
     check_raw_files(profile, work, compiler, flags)
+    check_raw_process(profile, work, compiler, flags)
     check_directory_sources(profile, work, compiler, flags)
     check_command_sources(profile, work, compiler, flags)
     check_socket_sources(profile, work, compiler, flags)
@@ -2474,6 +2475,22 @@ def check_raw_files(profile, work, compiler, flags):
     for artifact in (reference, image):
         expect(run(artifact), 23, b"before exit")
     print(f"{profile}: raw filesystem, cell boundaries, safe rejection and historical AILCORE calls PASS", flush=True)
+
+
+def check_raw_process(profile, work, compiler, flags):
+    source = ROOT / "tests/raw_process.aila"
+    reference = work / "reference-raw-process"
+    image = work / "native-raw-process"
+    expect(run(work / "seed", *flags, source, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", source, image), 0)
+    environment = {**os.environ, "AILA_RAW_TEST": "héllo"}
+    for artifact in (reference, image):
+        scratch = work / f"{artifact.name}-work"
+        scratch.mkdir(exist_ok=True)
+        expect(run(artifact, env=environment, cwd=scratch), 0, stdout=b"raw process ok\n")
+        expect(run(artifact, "replace", env=environment, cwd=scratch), 11, stdout=b"replacement")
+        assert not list(scratch.iterdir())
+    print(f"{profile}: raw process capture, exec, redirection, timeout and wait match the reference PASS", flush=True)
 
 
 def check_directory_sources(profile, work, compiler, flags):
