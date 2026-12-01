@@ -300,6 +300,7 @@ def check_source(profile, work, compiler):
         b"let counter: i64 = 65; while (counter < 67) { write(counter); counter = counter + 1; }",
         b"const x = 2 + 3 * 4 - 1; if (x === 13 && !false) { write(65); } else if (x != 0) { write(66); }",
         b"const low = -9223372036854775808i64; const high = 0xffffffffffffffffu64; const radius = 4.5e+2f32;",
+        b"try { try { throw -1; } catch (inner) { throw inner; } } catch (outer) { write(65 - outer); }",
         "/* строка */\nlet\u202fcounter = 66;\r\n// подсказка\r\nwrite('кот\\n');\r\nwrite(counter);".encode(),
         b"/* " + b"." * 4091 + b"*/",
         b"/* " + b"." * 16384 + b"*/\nwrite(65);",
@@ -319,6 +320,8 @@ def check_source(profile, work, compiler):
         (b"write(^'bad\\q');", b"invalid token"),
         (b"\n ^/* missing", b"invalid token"),
         (b"write(1 ^& 2);", b"invalid token"),
+        (b"try { write(65); } ^write(66);", b"expected 'catch' after 'try' block"),
+        (b"throw ^;", b"expected expression"),
         ("write('кот'); ^@".encode(), b"expected expression"),
     )
     for marked, message in negative:
@@ -343,6 +346,7 @@ def check_source(profile, work, compiler):
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
     check_package_dependencies(profile, work, compiler, flags)
+    check_sdk_dependencies(profile, work, compiler, flags)
 
 
 def check_dependencies(profile, work, compiler, flags):
@@ -503,6 +507,71 @@ write(marker() + same());
     manifest(app, "app", 'name = "also-app"\n')
     expect(command(main, app_manifest), 2, os.fsencode(app_manifest) + b":4:1: duplicate manifest key or section")
     print(f"{profile}: local package manifest and source ordering, alias and containment rules PASS", flush=True)
+
+
+def check_sdk_dependencies(profile, work, compiler, flags):
+    root = work / f"sdk graph {profile}"
+    root.mkdir()
+    sdk = ROOT.parent / "stdlib"
+    module = sdk / "src/int.aila"
+    app_manifest = root / "aila.toml"
+    app_manifest.write_text('[package]\nname = "sdk-user"\nversion = "1"\n')
+    source = root / "main.aila"
+    source.write_text('import { checkedAddI64 } from "std/int";\nwrite(checkedAddI64(60, 5));\n')
+
+    def paths(*values):
+        return b"\0".join(map(os.fsencode, values)) + b"\0"
+
+    for target in ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin"):
+        options = ("--target", target, "--manifest-path", app_manifest)
+        expected = paths(app_manifest, sdk / "aila.toml", source, module)
+        expect(run(compiler, "source", "dependencies", source, *options), 0, stdout=expected)
+        reference = run(work / "seed", *flags, "--dependencies", source, *options)
+        assert reference.returncode == 0 and not reference.stderr, reference
+        assert reference.stdout.split(b"\0", 1)[1] == expected, reference
+
+    installed = root / "bin"
+    installed.mkdir()
+    binary = installed / "ailac"
+    shutil.copy2(compiler, binary)
+    launch = root / "launch"
+    launch.symlink_to(binary)
+    expect(run(launch, "source", "dependencies", source), 2,
+           os.fsencode(source) + b":1:31: cannot locate the installed standard library")
+    (installed / "stdlib").symlink_to(sdk, target_is_directory=True)
+    expect(run(launch, "source", "dependencies", source), 0,
+           stdout=paths(sdk / "aila.toml", source, module))
+
+    for specifier, diagnostic in (
+        ("std/", b"invalid standard library import"),
+        ("std/internal/buffers", b"invalid standard library import"),
+        ("std//int", b"invalid standard library import"),
+        ("std/int/../int", b"invalid standard library import"),
+        ("std/int.aila", b"invalid standard library import"),
+        ("std/unavailable-test-module", b"cannot open imported source"),
+    ):
+        source.write_text(f'import {{ marker }} from "{specifier}";\n')
+        expect(run(launch, "source", "dependencies", source), 2, os.fsencode(source) + b":1:24: " + diagnostic)
+
+    (installed / "stdlib").unlink()
+    isolated_sdk = root / "sdk"
+    nested = isolated_sdk / "src/nested"
+    nested.mkdir(parents=True)
+    (isolated_sdk / "aila.toml").write_text('[package]\nname = "stdlib"\nversion = "1"\n')
+    (installed / "stdlib").symlink_to(isolated_sdk, target_is_directory=True)
+    library = nested / "facade.aila"
+    unit = nested.parent / "leaf.aila"
+    library.write_text('export { marker } from "../leaf.aila";\n')
+    unit.write_text('export function marker() { return 65; }\n')
+    source.write_text('import { marker } from "std/nested/facade";\nwrite(marker());\n')
+    expect(run(launch, "source", "dependencies", source), 0,
+           stdout=paths(isolated_sdk / "aila.toml", source, library, unit))
+    outside = root / "outside.aila"
+    unit.rename(outside)
+    unit.symlink_to(outside)
+    expect(run(launch, "source", "dependencies", source), 2,
+           os.fsencode(library) + b":1:24: import escapes its package directory")
+    print(f"{profile}: installed SDK import ordering, executable location and path checks PASS", flush=True)
 
 
 def check_import_syntax(profile, work, compiler, flags):

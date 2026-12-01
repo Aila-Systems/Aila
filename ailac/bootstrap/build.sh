@@ -35,5 +35,8 @@ fi
 set -- --package --manifest-path "$root/aila.toml" -o "$work/ailac"
 if [ "$profile" = release ]; then set -- "$@" --release; fi
 "$compiler" "$@"
+if [ ! -e "$destination/stdlib" ] && [ ! -L "$destination/stdlib" ]; then
+    ln -s "$repository/stdlib" "$destination/stdlib"
+fi
 mv -f -- "$work/ailac" "$destination/ailac"
 printf '%s\n' "$destination/ailac"

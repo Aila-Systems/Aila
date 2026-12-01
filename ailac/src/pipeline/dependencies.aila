@@ -5,6 +5,7 @@ import { checkCycles } from "../package/cycles.aila";
 import { DependencyGraph } from "../package/graph.aila";
 import { packageRoot, resolveLocalPackages } from "../package/local_graph.aila";
 import { packageIdentifier } from "../package/manifest.aila";
+import { InstalledSdk, publicSdkSpecifier, sdkOwner, sdkSpecifier } from "../package/sdk.aila";
 import { SourceFile, SourcePosition, readSource } from "../source/files.aila";
 import { joinedPath, pathInside, regularSourcePath } from "../source/host_paths.aila";
 import { decodeSourceString } from "../syntax/literals.aila";
@@ -36,7 +37,7 @@ function errorAtNode(view file: SourceFile, view tree: SyntaxTree, node: i64, is
     return false;
 }
 
-function addImport(use graph: DependencyGraph, view packages: DependencyGraph,
+function addImport(use graph: DependencyGraph, view packages: DependencyGraph, use sdk: InstalledSdk,
     owner: i64, view file: SourceFile, parent: Bytes, view tree: SyntaxTree, node: i64) -> bool {
         const literal = tree.second(node);
         const requested = decodeSourceString(view file, tree.start(literal), tree.end(literal));
@@ -45,6 +46,15 @@ function addImport(use graph: DependencyGraph, view packages: DependencyGraph,
         if (relativePath(requested)) {
             if (!sourceSuffix(requested)) { return errorAtNode(view file, view tree, literal, SourceIssue.InvalidImportPath); }
             path = joinedPath(parent, requested);
+        } else if (sdkSpecifier(requested)) {
+            if (!publicSdkSpecifier(requested)) { return errorAtNode(view file, view tree, literal, SourceIssue.InvalidSdkImport); }
+            try { (use sdk).locate(); }
+            catch (error) {
+                if (error === -38) { throw error; }
+                return errorAtNode(view file, view tree, literal, SourceIssue.MissingSdk);
+            }
+            targetOwner = sdkOwner();
+            path = sdk.unitPath(requested);
         } else {
             if (byteLength(requested) > 0 && byteAt(requested, 0) === 47) {
                 return errorAtNode(view file, view tree, literal, SourceIssue.InvalidImportPath);
@@ -61,7 +71,10 @@ function addImport(use graph: DependencyGraph, view packages: DependencyGraph,
             if (error === -38) { throw error; }
             return errorAtNode(view file, view tree, literal, SourceIssue.UnresolvedSource);
         }
-        if (targetOwner >= 0 && !pathInside(packageRoot(view packages, targetOwner), canonical)) {
+        let root = Bytes("");
+        if (targetOwner >= 0) { root = packageRoot(view packages, targetOwner); }
+        else if (targetOwner === sdkOwner()) { root = sdk.root(); }
+        if (byteLength(root) > 0 && !pathInside(root, canonical)) {
             return errorAtNode(view file, view tree, literal, SourceIssue.PackageEscape);
         }
         const destination = (use graph).intern(canonical, targetOwner);
@@ -71,30 +84,31 @@ function addImport(use graph: DependencyGraph, view packages: DependencyGraph,
         return true;
     }
 
-function discoverUnit(use graph: DependencyGraph, view packages: DependencyGraph, unit: i64, view target: TargetDescriptor) -> bool {
-    const canonical = graph.path(unit);
-    const owner = graph.owner(unit);
-    if (owner >= 0) { (use graph).describe(unit, canonical, packages.recursiveUnits(owner)); }
-    const file = openRead(canonical);
-    const source: SourceFile = readSource(use file, canonical);
-    const tree = new SyntaxTree(source.length() + 1);
-    const report: SourceReport = parseUnit(view source, view target, use tree);
-    if (!report.valid()) { printSourceError(view source, view report); return false; }
-    const path = new Path(canonical);
-    const parent: Path = path.parent();
-    let node = tree.first(tree.count() - 1);
-    while (node >= 0) {
-        const kind = tree.kind(node);
-        if (kind === SyntaxKind.Import || kind === SyntaxKind.Reexport) {
-            if (!addImport(use graph, view packages, owner, view source, parent.bytes(), view tree, node)) { return false; }
-        } else if (unit !== 0 && kind !== SyntaxKind.Function && kind !== SyntaxKind.ExportedFunction) {
-            return errorAtNode(view source, view tree, node, SourceIssue.ImportedStatement);
+function discoverUnit(use graph: DependencyGraph, view packages: DependencyGraph, use sdk: InstalledSdk,
+    unit: i64, view target: TargetDescriptor) -> bool {
+        const canonical = graph.path(unit);
+        const owner = graph.owner(unit);
+        if (owner >= 0) { (use graph).describe(unit, canonical, packages.recursiveUnits(owner)); }
+        const file = openRead(canonical);
+        const source: SourceFile = readSource(use file, canonical);
+        const tree = new SyntaxTree(source.length() + 1);
+        const report: SourceReport = parseUnit(view source, view target, use tree);
+        if (!report.valid()) { printSourceError(view source, view report); return false; }
+        const path = new Path(canonical);
+        const parent: Path = path.parent();
+        let node = tree.first(tree.count() - 1);
+        while (node >= 0) {
+            const kind = tree.kind(node);
+            if (kind === SyntaxKind.Import || kind === SyntaxKind.Reexport) {
+                if (!addImport(use graph, view packages, use sdk, owner, view source, parent.bytes(), view tree, node)) { return false; }
+            } else if (unit !== 0 && kind !== SyntaxKind.Function && kind !== SyntaxKind.ExportedFunction) {
+                return errorAtNode(view source, view tree, node, SourceIssue.ImportedStatement);
+            }
+            node = tree.next(node);
         }
-        node = tree.next(node);
+        (use graph).finishUnit();
+        return true;
     }
-    (use graph).finishUnit();
-    return true;
-}
 
 function writeInputs(view graph: DependencyGraph) {
     let index = 0;
@@ -119,14 +133,17 @@ export function writeDependencies(entry: Bytes, manifest: Bytes, view target: Ta
         return false;
     }
     const graph = new DependencyGraph();
+    const sdk = new InstalledSdk();
     (use graph).intern(root, owner);
     let unit = 0;
     while (unit < graph.count()) {
-        if (!discoverUnit(use graph, view packages, unit, view target)) { return false; }
+        if (!discoverUnit(use graph, view packages, use sdk, unit, view target)) { return false; }
         unit = unit + 1;
     }
     if (!checkCycles(view graph, Bytes("unit import"))) { return false; }
     writeInputs(view packages);
+    const sdkManifest = sdk.manifest();
+    if (byteLength(sdkManifest) > 0) { printSourcePath(sdkManifest, false); write(0); }
     writeInputs(view graph);
     return true;
 }
