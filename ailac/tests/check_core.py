@@ -340,6 +340,53 @@ def check_source(profile, work, compiler):
            f"{source}:1:1: statement is not supported by this compiler yet".encode())
     print(f"{profile}: {len(positive)} source accepts, {len(negative)} matching diagnostic locations, syntax tree and UTF-8 PASS", flush=True)
     check_conditionals(profile, work, compiler, flags)
+    check_import_syntax(profile, work, compiler, flags)
+
+
+def check_import_syntax(profile, work, compiler, flags):
+    source = work / "import-syntax.aila"
+    dependency = work / "numbers.aila"
+    facade = work / "facade.aila"
+    dependency.write_text("export function total(value: i64) -> i64 { return 42 + value; }\nexport function marker() { return 65; }\n")
+    facade.write_text("export { total as sum, marker } from './numbers.aila';\n")
+    source.write_text('''#[if target=windows]
+import { total as chosen } from './numbers.aila';
+#[else]
+import { sum as chosen, marker } from "./facade.aila";
+#[endif]
+function value(base, offset: i64,) -> i64 { return chosen(base) + offset; }
+write(value(1, 2));
+''')
+    host = "x86_64-unknown-linux-gnu"
+    for path in (dependency, facade, source):
+        for target in (host, "x86_64-pc-windows-msvc"):
+            expect(run(compiler, "source", "check", path, "--target", target), 0)
+            expect(run(work / "seed", *flags, "--check", path, "--target", target), 0)
+
+    failures = (
+        (b"import { ^} from './numbers.aila';", b"expected identifier"),
+        (b"import { total as ^} from './numbers.aila';", b"expected identifier"),
+        (b"import { total, ^} from './numbers.aila';", b"expected identifier"),
+        (b"import { ^while } from './numbers.aila';", b"expected identifier"),
+        (b"import { total ^marker } from './numbers.aila';", b"unexpected punctuation or end of input"),
+        (b"import { total } ^'./numbers.aila';", b"expected from and a relative source path"),
+        (b"import { total } from ^1;", b"expected from and a relative source path"),
+        (b"import { total } from ^'./numbers\\0.aila';", b"expected a relative .aila source path"),
+        (b"import { total } from './numbers.aila'\n^", b"unexpected punctuation or end of input"),
+        (b"^return;", b"return outside a function"),
+    )
+    for marked, message in failures:
+        before, after = marked.split(b"^", 1)
+        source.write_bytes(before + after)
+        line = before.count(b"\n") + 1
+        column = len(before.rsplit(b"\n", 1)[-1]) + 1
+        location = f"{line}:{column}: ".encode() + message
+        prefix = os.fsencode(source) + b":"
+        expect(run(compiler, "source", "check", source), 2, prefix + location)
+        result = run(work / "seed", *flags, "--check", source)
+        assert result.returncode == 2 and result.stdout == b"", (marked, result)
+        assert result.stderr.splitlines()[0].removeprefix(prefix).startswith(location), (marked, result.stderr)
+    print(f"{profile}: imports and reexports across three units, two targets and {len(failures)} matching diagnostics PASS", flush=True)
 
 
 def check_conditionals(profile, work, compiler, flags):
@@ -396,6 +443,8 @@ const x86 = ;
         ('write("ёж"); #[if target=linux]\nwrite(1);\n', 4, 1, 14, "unclosed conditional block"),
         ("const n = 1 + #[if target=linux] 2 #[endif];\n", 5, 1, 15, "conditional branches must contain complete statements or declarations"),
         ("const n = 1 + #[if target=windows] 2 #[endif];\n", 5, 1, 15, "conditional branches must contain complete statements or declarations"),
+        ("function f(#[if target=linux]n#[endif]) {}\n", 5, 1, 12, "conditional branches must contain complete statements or declarations"),
+        ("import { a } from #[if target=linux]\"absent.aila\"#[endif];\n", 5, 1, 19, "conditional branches must contain complete statements or declarations"),
         ("#[if target=linux]\nif (true) {\n#[endif]\n}\n", 5, 3, 1, "conditional branches must contain complete statements or declarations"),
         ("if (true) {\n#[if target=linux]\n}\n#[endif]\n", 5, 3, 1, "conditional branches must contain complete statements or declarations"),
         ("#[if target=linux]\n#[else]\n#[else]\n#[endif]\n", 6, 3, 1, "second else in conditional block"),

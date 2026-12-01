@@ -1,17 +1,23 @@
+import { byteLength, findByte } from "std/bytes";
 import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
 import { SourceFile } from "../source/files.aila";
+import { decodeSourceString } from "./literals.aila";
 import { SyntaxOperator, binaryPrecedence, sourceOperator } from "./operators.aila";
 import { SourceTokens, TokenKind } from "./token.aila";
 import { SyntaxKind, SyntaxTree } from "./tree.aila";
+import { reservedSourceName } from "./words.aila";
 
 class ParseCursor {
     offset: i64;
     problem: SourceIssue;
+    inFunction: bool;
 
-    init() { self.offset = 0; self.problem = SourceIssue.None; }
+    init() { self.offset = 0; self.problem = SourceIssue.None; self.inFunction = false; }
 
     public method index(view self) -> i64 { return self.offset; }
     public method issue(view self) -> SourceIssue { return self.problem; }
+    public method insideFunction(view self) -> bool { return self.inFunction; }
+    public method functionBody(use self, active: bool) { self.inFunction = active; }
     public method advance(use self) { self.offset = self.offset + 1; }
     public method reject(use self, issue: SourceIssue) { self.problem = issue; throw -22; }
 }
@@ -35,9 +41,11 @@ function requireText(view file: SourceFile, view tokens: SourceTokens, use curso
     if (!takeText(view file, view tokens, use cursor, text)) { rejectAtToken(view tokens, use cursor, SourceIssue.ExpectedToken); }
 }
 
-function takeName(view tokens: SourceTokens, use cursor: ParseCursor) -> i64 {
+function takeName(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor) -> i64 {
     const index = cursor.index();
-    if (tokens.kind(index) !== TokenKind.Name) { rejectAtToken(view tokens, use cursor, SourceIssue.ExpectedName); }
+    if (tokens.kind(index) !== TokenKind.Name || reservedSourceName(view file, tokens.start(index), tokens.end(index))) {
+        rejectAtToken(view tokens, use cursor, SourceIssue.ExpectedName);
+    }
     (use cursor).advance();
     return index;
 }
@@ -116,11 +124,31 @@ function expression(view file: SourceFile, view tokens: SourceTokens, use cursor
     return left;
 }
 
+function typeAnnotation(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor, use tree: SyntaxTree) -> i64 {
+    const name = takeName(view file, view tokens, use cursor);
+    let first = -1;
+    let last = -1;
+    if (takeText(view file, view tokens, use cursor, Bytes("<"))) {
+        while (true) {
+            const child = typeAnnotation(view file, view tokens, use cursor, use tree);
+            if (first < 0) { first = child; } else { (use tree).link(last, child); }
+            last = child;
+            if (!takeText(view file, view tokens, use cursor, Bytes(","))) { break; }
+        }
+        requireText(view file, view tokens, use cursor, Bytes(">"));
+    }
+    return (use tree).add(SyntaxKind.Type, tokens.start(name), tokens.end(cursor.index() - 1), name, first, -1);
+}
+
+function optionalType(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor, use tree: SyntaxTree) -> i64 {
+    if (!takeText(view file, view tokens, use cursor, Bytes(":"))) { return -1; }
+    return typeAnnotation(view file, view tokens, use cursor, use tree);
+}
+
 function declaration(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor, use tree: SyntaxTree,
     kind: SyntaxKind, start: i64) -> i64 {
-        const name = takeName(view tokens, use cursor);
-        let annotation = -1;
-        if (takeText(view file, view tokens, use cursor, Bytes(":"))) { annotation = takeName(view tokens, use cursor); }
+        const name = takeName(view file, view tokens, use cursor);
+        const annotation = optionalType(view file, view tokens, use cursor, use tree);
         requireText(view file, view tokens, use cursor, Bytes("="));
         const value = expression(view file, view tokens, use cursor, use tree, 1);
         requireText(view file, view tokens, use cursor, Bytes(";"));
@@ -142,6 +170,93 @@ function control(view file: SourceFile, view tokens: SourceTokens, use cursor: P
         return (use tree).add(kind, start, tokens.end(cursor.index() - 1), condition, body, alternative);
     }
 
+function parseImport(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor, use tree: SyntaxTree,
+    kind: SyntaxKind, start: i64) -> i64 {
+        requireText(view file, view tokens, use cursor, Bytes("{"));
+        let first = -1;
+        let last = -1;
+        while (true) {
+            const name = takeName(view file, view tokens, use cursor);
+            let alias = -1;
+            if (takeText(view file, view tokens, use cursor, Bytes("as"))) { alias = takeName(view file, view tokens, use cursor); }
+            const binding = (use tree).add(SyntaxKind.ImportBinding, tokens.start(name), tokens.end(cursor.index() - 1), name, alias, -1);
+            if (first < 0) { first = binding; } else { (use tree).link(last, binding); }
+            last = binding;
+            if (takeText(view file, view tokens, use cursor, Bytes("}"))) { break; }
+            requireText(view file, view tokens, use cursor, Bytes(","));
+        }
+        if (!takeText(view file, view tokens, use cursor, Bytes("from")) || tokens.kind(cursor.index()) !== TokenKind.String) {
+            rejectAtToken(view tokens, use cursor, SourceIssue.ExpectedImportPath);
+        }
+        const path = cursor.index();
+        const value = decodeSourceString(view file, tokens.start(path), tokens.end(path));
+        if (byteLength(value) === 0 || findByte(value, 0, 0) >= 0) { (use cursor).reject(SourceIssue.InvalidImportPath); }
+        const literal = (use tree).add(SyntaxKind.String, tokens.start(path), tokens.end(path), -1, -1, -1);
+        (use cursor).advance();
+        requireText(view file, view tokens, use cursor, Bytes(";"));
+        return (use tree).add(kind, start, tokens.end(cursor.index() - 1), first, literal, -1);
+    }
+
+function parseParameter(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor, use tree: SyntaxTree) -> i64 {
+    const index = cursor.index();
+    let mode = -1;
+    if (index + 1 < tokens.count() && tokens.kind(index + 1) === TokenKind.Name &&
+        (tokenMatches(view file, view tokens, index, Bytes("use")) || tokenMatches(view file, view tokens, index, Bytes("take")) ||
+            tokenMatches(view file, view tokens, index, Bytes("view")))) {
+                mode = index;
+                (use cursor).advance();
+            }
+    const name = takeName(view file, view tokens, use cursor);
+    const annotation = optionalType(view file, view tokens, use cursor, use tree);
+    return (use tree).add(SyntaxKind.Parameter, tokens.start(index), tokens.end(cursor.index() - 1), name, annotation, mode);
+}
+
+function parseFunction(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor, use tree: SyntaxTree,
+    kind: SyntaxKind, start: i64) -> i64 {
+        const name = takeName(view file, view tokens, use cursor);
+        const opening = tokens.start(cursor.index());
+        requireText(view file, view tokens, use cursor, Bytes("("));
+        let first = -1;
+        let last = -1;
+        while (!takeText(view file, view tokens, use cursor, Bytes(")"))) {
+            const parameter = parseParameter(view file, view tokens, use cursor, use tree);
+            if (first < 0) { first = parameter; } else { (use tree).link(last, parameter); }
+            last = parameter;
+            if (takeText(view file, view tokens, use cursor, Bytes(")"))) { break; }
+            requireText(view file, view tokens, use cursor, Bytes(","));
+        }
+        let result = -1;
+        if (takeText(view file, view tokens, use cursor, Bytes("->"))) { result = typeAnnotation(view file, view tokens, use cursor, use tree); }
+        const signature = (use tree).add(SyntaxKind.Signature, opening, tokens.end(cursor.index() - 1), first, result, -1);
+        (use cursor).functionBody(true);
+        const body = block(view file, view tokens, use cursor, use tree, false);
+        (use cursor).functionBody(false);
+        return (use tree).add(kind, start, tokens.end(cursor.index() - 1), name, signature, body);
+    }
+
+function unitItem(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor, use tree: SyntaxTree) -> i64 {
+    const start = tokens.start(cursor.index());
+    if (takeText(view file, view tokens, use cursor, Bytes("import"))) {
+        return parseImport(view file, view tokens, use cursor, use tree, SyntaxKind.Import, start);
+    }
+    if (takeText(view file, view tokens, use cursor, Bytes("function"))) {
+        return parseFunction(view file, view tokens, use cursor, use tree, SyntaxKind.Function, start);
+    }
+    if (takeText(view file, view tokens, use cursor, Bytes("export"))) {
+        if (takeText(view file, view tokens, use cursor, Bytes("function"))) {
+            return parseFunction(view file, view tokens, use cursor, use tree, SyntaxKind.ExportedFunction, start);
+        }
+        const next = cursor.index();
+        if (tokenMatches(view file, view tokens, next, Bytes("class")) || tokenMatches(view file, view tokens, next, Bytes("enum")) ||
+            tokenMatches(view file, view tokens, next, Bytes("open")) || tokenMatches(view file, view tokens, next, Bytes("protocol")) ||
+            tokenMatches(view file, view tokens, next, Bytes("transition"))) {
+                (use cursor).reject(SourceIssue.UnsupportedStatement);
+            }
+        return parseImport(view file, view tokens, use cursor, use tree, SyntaxKind.Reexport, start);
+    }
+    return statement(view file, view tokens, use cursor, use tree);
+}
+
 function statement(view file: SourceFile, view tokens: SourceTokens, use cursor: ParseCursor, use tree: SyntaxTree) -> i64 {
     const index = cursor.index();
     const start = tokens.start(index);
@@ -156,6 +271,16 @@ function statement(view file: SourceFile, view tokens: SourceTokens, use cursor:
     }
     if (takeText(view file, view tokens, use cursor, Bytes("while"))) {
         return control(view file, view tokens, use cursor, use tree, SyntaxKind.While, start);
+    }
+    if (tokenMatches(view file, view tokens, index, Bytes("return"))) {
+        if (!cursor.insideFunction()) { (use cursor).reject(SourceIssue.ReturnOutsideFunction); }
+        (use cursor).advance();
+        let value = -1;
+        if (!takeText(view file, view tokens, use cursor, Bytes(";"))) {
+            value = expression(view file, view tokens, use cursor, use tree, 1);
+            requireText(view file, view tokens, use cursor, Bytes(";"));
+        }
+        return (use tree).add(SyntaxKind.Return, start, tokens.end(cursor.index() - 1), value, -1, -1);
     }
     if (tokenMatches(view file, view tokens, index, Bytes("{"))) { return block(view file, view tokens, use cursor, use tree, false); }
     if (tokens.kind(index) === TokenKind.Macro ||
@@ -183,7 +308,9 @@ function block(view file: SourceFile, view tokens: SourceTokens, use cursor: Par
     while (tokens.kind(cursor.index()) !== TokenKind.End) {
         if (tokens.kind(cursor.index()) === TokenKind.Directive) { (use cursor).advance(); continue; }
         if (!root && tokenMatches(view file, view tokens, cursor.index(), Bytes("}"))) { break; }
-        const child = statement(view file, view tokens, use cursor, use tree);
+        let child = -1;
+        if (root) { child = unitItem(view file, view tokens, use cursor, use tree); }
+        else { child = statement(view file, view tokens, use cursor, use tree); }
         if (first < 0) { first = child; } else { (use tree).link(last, child); }
         last = child;
     }
