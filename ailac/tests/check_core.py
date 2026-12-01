@@ -3050,7 +3050,7 @@ write(65);
     print(f"{profile}: {len(cases)} differential socket programs, loopback traffic and descriptor cleanup PASS", flush=True)
 
 
-def check_sequence_sources(profile, work, compiler, flags):
+def check_sequence_sources(profile, work, compiler, flags, *, target=(), runner=()):
     seed = work / "seed"
     source = work / "sequences.aila"
     reference = work / "reference-sequences"
@@ -3132,9 +3132,9 @@ write(65);
     for program in cases:
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
-        expect(run(compiler, "source", "compile", source, binary), 0)
-        for executable in (reference, binary):
-            expect(run(executable), 0, stdout=b"A")
+        expect(run(compiler, "source", "compile", source, binary, *target), 0)
+        for executable in ((reference,), (*runner, binary)):
+            expect(run(*executable), 0, stdout=b"A")
     errors = (
         ("const a = new List<i64>(3); a^.append(1);", "OOP019 argument mode must match view, use or take 'append'"),
         ("const a = new List<i64>(3); write(65 + (use a)^.length());",
@@ -3162,7 +3162,7 @@ write(65);
         result = run(seed, *flags, "--check", source)
         assert result.returncode == 2 and result.stdout == b"", result
         assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
-        expect(run(compiler, "source", "compile", source, binary), 2, prefix + diagnostic)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential List/Slice programs and {len(errors)} diagnostics PASS", flush=True)
 
