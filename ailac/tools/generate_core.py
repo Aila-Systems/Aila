@@ -35,6 +35,7 @@ OPERANDS = {
     "result-tag": "ResultTag",
     "record-layout": "RecordLayout",
     "buffer-operation": "BufferOperation",
+    "file-operation": "FileOperation",
 }
 TRANSFERS = {
     "next": "Next",

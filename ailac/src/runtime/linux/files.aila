@@ -1,0 +1,270 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, call, jump, load, loadByteIndexed,
+    movImmediate, movRegister, popRegister, pushRegister, returnFromCall, store, storeByteIndexed, syscall } from "../../backend/x86-64/encode.aila";
+import { bytesLengthOffset, bytesPayloadOffset } from "../../core/byte_values.aila";
+import { bytesBoundsError, integerRangeError, invalidResourceError, recordAccessError } from "../../core/faults.aila";
+import { fileCloseBorrowedOperation, fileCloseOperation, fileDescriptorOperation, fileLengthOperation, fileOpenAppendOperation,
+    fileOpenCreateOperation, fileOpenFollowingOperation, fileOpenReadOperation, fileReadAtOperation, fileReadOperation,
+    fileReadStdinOperation, fileSyncOperation, fileWriteBufferOperation, fileWriteBytesOperation, fileWriteStdoutOperation } from "../../core/file_operations.aila";
+import { fileDescriptorField, resourceFieldOffset, resourceFileMarker, resourceTagField, retiredResourceMarker } from "../../core/resource_layout.aila";
+import { coreFileKind } from "../../core/resources.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { emitByteSpan } from "./bytes.aila";
+import { fileScratch, fileScratchBytes, recordArenaBase } from "./layout.aila";
+import { emitCloseDescriptor } from "./owned_resources.aila";
+import { emitRecordAddress } from "./records.aila";
+
+record FileRoutines { checkedFile: i64; descriptor: i64; buffer: i64; bounds: i64; integerRange: i64; invalidBytes: i64; raise: i64; }
+
+function linuxRead() -> i64 { return 0; }
+function linuxWrite() -> i64 { return 1; }
+function linuxPread() -> i64 { return 17; }
+function linuxFstat() -> i64 { return 5; }
+function linuxFsync() -> i64 { return 74; }
+function linuxOpenAt() -> i64 { return 257; }
+function interrupted() -> i64 { return -4; }
+function invalidDescriptor() -> i64 { return -9; }
+function currentDirectory() -> i64 { return -100; }
+function ownerReadWriteMode() -> i64 { return 384; } // 0600
+function closeOnExec() -> i64 { return 0x80000; }
+function noFollow() -> i64 { return 0x20000; }
+function writeOnly() -> i64 { return 1; }
+function createFile() -> i64 { return 0x40; }
+function exclusive() -> i64 { return 0x80; }
+function appendMode() -> i64 { return 0x400; }
+function maximumWrite() -> i64 { return 4096; }
+function statSizeOffset() -> i64 { return 48; } // The Linux x86-64 kernel's struct stat.
+
+function emitLinuxCall(use code: MachineCode, service: i64) {
+    const retry = (use code).newLabel();
+    (use code).bind(retry);
+    movImmediate(use code, Gpr.Rax, service);
+    syscall(use code);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, interrupted());
+    branch(use code, Condition.Equal, retry);
+}
+
+function emitCheckStatus(use code: MachineCode, raise: i64) {
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 0);
+    branch(use code, Condition.Less, raise);
+}
+
+function emitPreparePath(use code: MachineCode, invalid: i64) {
+    const copy = (use code).newLabel();
+    emitByteSpan(use code, invalid);
+    aluImmediate(use code, Alu.Compare, Gpr.R8, 1);
+    branch(use code, Condition.Below, invalid);
+    aluImmediate(use code, Alu.Compare, Gpr.R8, fileScratchBytes() - 1);
+    branch(use code, Condition.Above, invalid);
+    address(use code, Gpr.Rdi, Gpr.R15, fileScratch());
+    movImmediate(use code, Gpr.Rcx, 0);
+    (use code).bind(copy);
+    loadByteIndexed(use code, Gpr.R9, Gpr.Rax, Gpr.Rcx);
+    aluRegister(use code, Alu.Test, Gpr.R9, Gpr.R9);
+    branch(use code, Condition.Equal, invalid);
+    storeByteIndexed(use code, Gpr.R9, Gpr.Rdi, Gpr.Rcx);
+    aluImmediate(use code, Alu.Add, Gpr.Rcx, 1);
+    aluRegister(use code, Alu.Compare, Gpr.Rcx, Gpr.R8);
+    branch(use code, Condition.Below, copy);
+    movImmediate(use code, Gpr.R9, 0);
+    storeByteIndexed(use code, Gpr.R9, Gpr.Rdi, Gpr.Rcx);
+}
+
+function emitOpen(use code: MachineCode, first: i64, allocate: i64, routines: FileRoutines) {
+    const open = (use code).newLabel();
+    (use code).bind(first + fileOpenReadOperation());
+    movImmediate(use code, Gpr.Rdx, closeOnExec() + noFollow());
+    jump(use code, open);
+    (use code).bind(first + fileOpenFollowingOperation());
+    movImmediate(use code, Gpr.Rdx, closeOnExec());
+    jump(use code, open);
+    (use code).bind(first + fileOpenAppendOperation());
+    movImmediate(use code, Gpr.Rdx, closeOnExec() + noFollow() + writeOnly() + createFile() + appendMode());
+    jump(use code, open);
+    (use code).bind(first + fileOpenCreateOperation());
+    movImmediate(use code, Gpr.Rdx, closeOnExec() + noFollow() + writeOnly() + createFile() + exclusive());
+    (use code).bind(open);
+    emitPreparePath(use code, routines.invalidBytes);
+    pushRegister(use code, Gpr.Rdx);
+    movImmediate(use code, Gpr.Rax, fileDescriptorField() + 1);
+    call(use code, allocate);
+    popRegister(use code, Gpr.Rdx);
+    movRegister(use code, Gpr.Rbx, Gpr.Rax);
+    movImmediate(use code, Gpr.Rdi, currentDirectory());
+    address(use code, Gpr.Rsi, Gpr.R15, fileScratch());
+    movImmediate(use code, Gpr.R10, ownerReadWriteMode());
+    emitLinuxCall(use code, linuxOpenAt());
+    emitCheckStatus(use code, routines.raise);
+    load(use code, Gpr.R9, Gpr.R15, recordArenaBase());
+    aluRegister(use code, Alu.Add, Gpr.R9, Gpr.Rbx);
+    movImmediate(use code, Gpr.R8, resourceFileMarker());
+    store(use code, Gpr.R8, Gpr.R9, resourceFieldOffset(resourceTagField()));
+    store(use code, Gpr.Rax, Gpr.R9, resourceFieldOffset(fileDescriptorField()));
+    movRegister(use code, Gpr.Rax, Gpr.Rbx);
+    returnFromCall(use code);
+}
+
+function emitRead(use code: MachineCode, routines: FileRoutines, positioned: bool, stdin: bool) {
+    const empty = (use code).newLabel();
+    if (stdin) {
+        movRegister(use code, Gpr.Rsi, Gpr.Rdx);
+        movImmediate(use code, Gpr.Rdi, 0);
+    } else {
+        if (positioned) {
+            pushRegister(use code, Gpr.Rsi);
+            movRegister(use code, Gpr.Rsi, Gpr.Rdi);
+        }
+        call(use code, routines.descriptor);
+        movRegister(use code, Gpr.Rax, Gpr.Rdx);
+    }
+    call(use code, routines.buffer);
+    aluRegister(use code, Alu.Subtract, Gpr.R11, Gpr.R8);
+    aluRegister(use code, Alu.Compare, Gpr.Rsi, Gpr.R11);
+    branch(use code, Condition.Above, routines.bounds);
+    let service = linuxRead();
+    if (positioned) {
+        popRegister(use code, Gpr.R10);
+        aluImmediate(use code, Alu.Compare, Gpr.R10, 0);
+        branch(use code, Condition.Less, routines.integerRange);
+        movRegister(use code, Gpr.R9, Gpr.R10);
+        aluRegister(use code, Alu.Add, Gpr.R9, Gpr.Rsi);
+        branch(use code, Condition.Sign, routines.integerRange);
+        service = linuxPread();
+    }
+    aluRegister(use code, Alu.Test, Gpr.Rsi, Gpr.Rsi);
+    branch(use code, Condition.Equal, empty);
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    movRegister(use code, Gpr.Rbx, Gpr.Rax);
+    movRegister(use code, Gpr.Rsi, Gpr.Rax);
+    aluRegister(use code, Alu.Add, Gpr.Rsi, Gpr.R8);
+    emitLinuxCall(use code, service);
+    emitCheckStatus(use code, routines.raise);
+    aluRegister(use code, Alu.Add, Gpr.R8, Gpr.Rax);
+    store(use code, Gpr.R8, Gpr.Rbx, bytesLengthOffset() - bytesPayloadOffset());
+    returnFromCall(use code);
+    (use code).bind(empty);
+    movImmediate(use code, Gpr.Rax, 0);
+    returnFromCall(use code);
+}
+
+function emitWrite(use code: MachineCode, routines: FileRoutines, immutable: bool, stdout: bool) {
+    const limit = (use code).newLabel();
+    const ready = (use code).newLabel();
+    const empty = (use code).newLabel();
+    if (stdout) {
+        pushRegister(use code, Gpr.Rsi);
+        movImmediate(use code, Gpr.Rdi, 1);
+    } else {
+        pushRegister(use code, Gpr.Rdi);
+        call(use code, routines.descriptor);
+        movRegister(use code, Gpr.Rax, Gpr.Rdx);
+        movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    }
+    pushRegister(use code, Gpr.Rdi);
+    if (immutable) { emitByteSpan(use code, routines.invalidBytes); }
+    else { call(use code, routines.buffer); }
+    popRegister(use code, Gpr.Rdi);
+    popRegister(use code, Gpr.Rsi);
+    aluRegister(use code, Alu.Compare, Gpr.Rdx, Gpr.R8);
+    branch(use code, Condition.Above, routines.bounds);
+    aluRegister(use code, Alu.Subtract, Gpr.R8, Gpr.Rdx);
+    aluRegister(use code, Alu.Compare, Gpr.Rsi, Gpr.R8);
+    branch(use code, Condition.Above, routines.bounds);
+    aluRegister(use code, Alu.Test, Gpr.Rsi, Gpr.Rsi);
+    branch(use code, Condition.Equal, empty);
+    aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.Rdx);
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    movRegister(use code, Gpr.Rsi, Gpr.Rax);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, maximumWrite());
+    branch(use code, Condition.Above, limit);
+    jump(use code, ready);
+    (use code).bind(limit);
+    movImmediate(use code, Gpr.Rdx, maximumWrite());
+    (use code).bind(ready);
+    emitLinuxCall(use code, linuxWrite());
+    emitCheckStatus(use code, routines.raise);
+    returnFromCall(use code);
+    (use code).bind(empty);
+    movImmediate(use code, Gpr.Rax, 0);
+    returnFromCall(use code);
+}
+
+function emitClose(use code: MachineCode, routines: FileRoutines, detach: i64, consume: bool) {
+    movRegister(use code, Gpr.Rsi, Gpr.Rax);
+    call(use code, routines.checkedFile);
+    movRegister(use code, Gpr.Rbx, Gpr.Rax);
+    if (consume) {
+        movRegister(use code, Gpr.Rax, Gpr.Rsi);
+        movImmediate(use code, Gpr.Rdx, coreFileKind());
+        call(use code, detach);
+        movImmediate(use code, Gpr.R9, retiredResourceMarker());
+        store(use code, Gpr.R9, Gpr.Rbx, resourceFieldOffset(resourceTagField()));
+    }
+    emitCloseDescriptor(use code, Gpr.Rbx);
+    returnFromCall(use code);
+}
+
+function emitFileError(use code: MachineCode, entry: i64, codeValue: i64, raise: i64) {
+    (use code).bind(entry);
+    movImmediate(use code, Gpr.Rax, codeValue);
+    jump(use code, raise);
+}
+
+export function emitFileRuntime(use code: MachineCode, first: i64, allocate: i64, buffer: i64, detach: i64, raise: i64) {
+    const invalid = (use code).newLabel();
+    const closed = (use code).newLabel();
+    const routines = FileRoutines { checkedFile: (use code).newLabel(), descriptor: (use code).newLabel(), buffer: buffer,
+        bounds: (use code).newLabel(), integerRange: (use code).newLabel(), invalidBytes: (use code).newLabel(), raise: raise };
+    (use code).bind(routines.checkedFile);
+    emitRecordAddress(use code, invalid);
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, fileDescriptorField() + 1);
+    branch(use code, Condition.NotEqual, invalid);
+    load(use code, Gpr.R9, Gpr.Rax, resourceFieldOffset(resourceTagField()));
+    aluImmediate(use code, Alu.Compare, Gpr.R9, resourceFileMarker());
+    branch(use code, Condition.NotEqual, invalid);
+    returnFromCall(use code);
+    (use code).bind(routines.descriptor);
+    call(use code, routines.checkedFile);
+    load(use code, Gpr.Rdi, Gpr.Rax, resourceFieldOffset(fileDescriptorField()));
+    aluImmediate(use code, Alu.Compare, Gpr.Rdi, 0);
+    branch(use code, Condition.Less, closed);
+    returnFromCall(use code);
+    emitOpen(use code, first, allocate, routines);
+    (use code).bind(first + fileReadOperation());
+    emitRead(use code, routines, false, false);
+    (use code).bind(first + fileReadAtOperation());
+    emitRead(use code, routines, true, false);
+    (use code).bind(first + fileReadStdinOperation());
+    emitRead(use code, routines, false, true);
+    (use code).bind(first + fileWriteBytesOperation());
+    emitWrite(use code, routines, true, false);
+    (use code).bind(first + fileWriteBufferOperation());
+    emitWrite(use code, routines, false, false);
+    (use code).bind(first + fileWriteStdoutOperation());
+    emitWrite(use code, routines, false, true);
+    (use code).bind(first + fileSyncOperation());
+    call(use code, routines.descriptor);
+    emitLinuxCall(use code, linuxFsync());
+    emitCheckStatus(use code, raise);
+    returnFromCall(use code);
+    (use code).bind(first + fileLengthOperation());
+    call(use code, routines.descriptor);
+    address(use code, Gpr.Rsi, Gpr.R15, fileScratch());
+    emitLinuxCall(use code, linuxFstat());
+    emitCheckStatus(use code, raise);
+    load(use code, Gpr.Rax, Gpr.Rsi, statSizeOffset());
+    emitCheckStatus(use code, raise);
+    returnFromCall(use code);
+    (use code).bind(first + fileDescriptorOperation());
+    call(use code, routines.descriptor);
+    movRegister(use code, Gpr.Rax, Gpr.Rdi);
+    returnFromCall(use code);
+    (use code).bind(first + fileCloseOperation());
+    emitClose(use code, routines, detach, true);
+    (use code).bind(first + fileCloseBorrowedOperation());
+    emitClose(use code, routines, detach, false);
+    emitFileError(use code, invalid, invalidResourceError(), raise);
+    emitFileError(use code, closed, invalidDescriptor(), raise);
+    emitFileError(use code, routines.bounds, bytesBoundsError(), raise);
+    emitFileError(use code, routines.integerRange, integerRangeError(), raise);
+    emitFileError(use code, routines.invalidBytes, recordAccessError(), raise);
+}

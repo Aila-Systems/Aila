@@ -31,6 +31,7 @@ LOWERED_VALUES = {
     "result-tag": 1,
     "record-layout": 1,
     "buffer-operation": 0,
+    "file-operation": 0,
 }
 
 
@@ -300,6 +301,9 @@ def check_lowered(profile, work, catalog):
         (("return_result", 2), b"invalid operands"),
         (("ioargs", 0, 1, 107), b"invalid operands"),
         (("recordio", 0, 1, 108), b"invalid operands"),
+        (("file_call", 0, 1, -1), b"invalid operands"),
+        (("file_call", 0, 1, 15), b"invalid operands"),
+        (("file_call", 0, 61, 5), b"invalid operands"),
         (("resource_call", 2), b"target outside the instruction stream"),
         (("invoke", 0, 0, 0), b"invalid operands"),
         (("invoke", 0, 1, -1), b"invalid operands"),
@@ -508,6 +512,7 @@ def check_source(profile, work, compiler):
     check_object_ownership(profile, work, compiler, flags)
     check_byte_sources(profile, work, compiler, flags)
     check_buffer_sources(profile, work, compiler, flags)
+    check_file_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -2102,6 +2107,102 @@ write((use counter).item());
         expect(run(compiler, "source", "compile", source, binary), 2, prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential buffer programs and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_file_sources(profile, work, compiler, flags):
+    import resource
+
+    source = work / "file-values.aila"
+    seed = work / "seed"
+    reference = work / "reference-file-values"
+    binary = work / "file-values"
+    cases = (
+        ('''import { openRead, readInto, readIntoAt, fileByteLength, freeze, close } from "std/bytes";
+const file = openRead(Bytes("input"));
+const buffer = Buffer.bytes(6);
+if (fileByteLength(use file) !== 6u64) { fail(); }
+try { readIntoAt(use file, use buffer, 9223372036854775807u64, 1); fail(); }
+catch (reason) { if (reason !== -34) { fail(); } }
+try { readIntoAt(use file, use buffer, 18446744073709551615u64, 0); fail(); }
+catch (reason) { if (reason !== -34) { fail(); } }
+if (readIntoAt(use file, use buffer, 2u64, 2) !== 2) { fail(); }
+if (readInto(use file, use buffer, 4) !== 4) { fail(); }
+if (readInto(use file, use buffer, 0) !== 0) { fail(); }
+if (freeze(give buffer) !== Bytes("repare") || close(give file) !== 0) { fail(); }
+write(65);
+''', b"A", None),
+        ('''import { openCreate, openAppend, writeBytes, writeBuffer, appendBytes, sync, close } from "std/bytes";
+const file = openCreate(Bytes("output"));
+if (writeBytes(use file, Bytes("xABy"), 1, 2) !== 2) { fail(); }
+const buffer = Buffer.bytes(2);
+appendBytes(use buffer, Bytes("CD"));
+if (writeBuffer(use file, use buffer, 0, 2) !== 2 || sync(use file) !== 0) { fail(); }
+if (close(give file) !== 0) { fail(); }
+const tail = openAppend(Bytes("output"));
+if (writeBytes(use tail, Bytes("E"), 0, 1) !== 1 || close(give tail) !== 0) { fail(); }
+try { const duplicate = openCreate(Bytes("output")); fail(); }
+catch (reason) { if (reason !== -17) { fail(); } }
+write(65);
+''', b"A", b"ABCDE"),
+        ('''import { openRead, openReadFollowing, readInto, writeBytes, fileByteLength, close } from "std/bytes";
+try { const absent = openRead(Bytes("missing")); fail(); } catch (reason) { if (reason !== -2) { fail(); } }
+try { const empty = openRead(Bytes("")); fail(); } catch (reason) { if (reason !== -22) { fail(); } }
+try { const link = openRead(Bytes("link")); fail(); } catch (reason) { if (reason !== -40) { fail(); } }
+const file = openReadFollowing(Bytes("link"));
+if (fileByteLength(use file) !== 6u64) { fail(); }
+try { writeBytes(use file, Bytes("A"), 0, 1); fail(); } catch (reason) { if (reason !== -9) { fail(); } }
+const buffer = Buffer.bytes(1);
+try { readInto(use file, use buffer, 2); fail(); } catch (reason) { if (reason !== -2101) { fail(); } }
+if (readInto(use file, use buffer, 1) !== 1 || close(give file) !== 0) { fail(); }
+write(65);
+''', b"A", None),
+        ('''import { openRead, fileByteLength } from "std/bytes";
+class Holder {
+    source: File;
+    init(take source: File, reject: bool) {
+        self.source = give source;
+        if (reject) { throw 65; }
+    }
+    public method size(use self) -> u64 io { return fileByteLength(use self.source); }
+}
+function create(reject: bool) -> Holder {
+    const file = openRead(Bytes("input"));
+    return new Holder(give file, reject);
+}
+function reject(take file: File) { throw 66; }
+let index = 0;
+while (index < 64) {
+    const direct = openRead(Bytes("input"));
+    const holder = create(false);
+    if ((use holder).size() !== 6u64) { fail(); }
+    try { const broken = create(true); fail(); } catch (reason) { if (reason !== 65) { fail(); } }
+    try { const file = openRead(Bytes("input")); reject(give file); }
+    catch (reason) { if (reason !== 66) { fail(); } }
+    index = index + 1;
+    if (index < 64) { continue; }
+    break;
+}
+write(65);
+''', b"A", None),
+    )
+    for index, (program, stdout, output) in enumerate(cases):
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        for executable in (reference, binary):
+            directory = work / f"{profile}-{executable.name}-files-{index}"
+            directory.mkdir()
+            (directory / "input").write_bytes(b"parent")
+            (directory / "link").symlink_to("input")
+            expect(run(executable, cwd=directory,
+                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))), 0, stdout=stdout)
+            assert (directory / "input").read_bytes() == b"parent"
+            if output is None:
+                assert not (directory / "output").exists()
+            else:
+                assert (directory / "output").read_bytes() == output
+
+    print(f"{profile}: {len(cases)} differential file programs, file contents and descriptor cleanup PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):
