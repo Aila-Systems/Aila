@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from check_core import (ROOT, build_lowered_verifier, check_directory_lookup_sources, check_file_sources, check_float_sources,
+from check_core import (ROOT, build_lowered_verifier, check_directory_entry_sources, check_file_sources, check_float_sources,
                         check_native_file_streams, check_owned_resource_diagnostics, check_socket_sources,
                         expect, flow_fixture, run)
 from native_scalar_cases import SCALAR_CASES
@@ -223,8 +223,8 @@ def check(compiler, runner, profile):
             result = run(runner, "cmd", "/d", "/c", "mklink", "/d", "link", "child", cwd=directory)
             assert result.returncode == 0, result
 
-        check_directory_lookup_sources(profile, work, compiler, flags, target=target, runner=(runner,),
-                                       suffix=".exe", native_link=native_directory_link)
+        check_directory_entry_sources(profile, work, compiler, flags, target=target, runner=(runner,),
+                                      suffix=".exe", native_link=native_directory_link)
         check_socket_sources(profile, work, compiler, flags, target=target, runner=(runner,),
                              descriptor_limit=False, suffix=".exe")
         verifier = build_lowered_verifier(work, flags)

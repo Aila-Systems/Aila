@@ -1,0 +1,119 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, jump, load, movImmediate, movRegister,
+    popRegister, pushRegister, store, storeDword } from "../../backend/x86-64/encode.aila";
+import { coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { removeDirectoryFlag } from "../linux/file_flags.aila";
+import { descriptorAuxiliary } from "../linux/layout.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, winStackArgument } from "./abi.aila";
+import { emitNativeFileStatus } from "./errors.aila";
+import { emitClosePreservingStatus } from "./file_api.aila";
+import { directoryAttribute, emitWindowsFileAttributes, reparseAttribute } from "./file_metadata.aila";
+import { nativeIoStatus, nativeRename, nativeRenameNameOffset } from "./layout.aila";
+import { RootedOpen, emitRootedOpen, emitRootedWideName } from "./rooted_path.aila";
+
+function dispositionClass() -> i64 { return 64; } // FileDispositionInformationEx
+function renameClass() -> i64 { return 65; } // FileRenameInformationEx
+function dispositionFlags() -> i64 { return 0x13; } // DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
+function renameFlags() -> i64 { return 0x43; } // REPLACE_IF_EXISTS | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
+function renameRootOffset() -> i64 { return 8; }
+function renameLengthOffset() -> i64 { return 16; }
+
+// RDI is the held entry, R9 is the length of the information structure.
+function emitSetEntry(use code: MachineCode, view api: WindowsApi, information: i64) {
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    address(use code, Gpr.Rdx, Gpr.R15, nativeIoStatus());
+    address(use code, Gpr.R8, Gpr.R15, nativeRename());
+    beginWinCall(use code);
+    movImmediate(use code, Gpr.Rax, information);
+    winStackArgument(use code, 4, Gpr.Rax);
+    callPreparedWin(use code, api.slot(WinFunction.NativeSetFile));
+    emitNativeFileStatus(use code, view api);
+}
+
+export function emitWindowsMakeDirectory(use code: MachineCode, view api: WindowsApi) {
+    const done = (use code).newLabel();
+    emitRootedOpen(use code, view api, RootedOpen.CreateDirectory);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, done);
+    pushRegister(use code, Gpr.Rdi);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    movImmediate(use code, Gpr.Rax, 0);
+    emitClosePreservingStatus(use code, api.slot(WinFunction.CloseHandle));
+    popRegister(use code, Gpr.Rdi);
+    (use code).bind(done);
+}
+
+// Classify a reparse entry as an entry in its own right. unlink may remove
+// that entry, while rmdir only accepts an actual directory.
+export function emitWindowsRemoveEntry(use code: MachineCode, view api: WindowsApi) {
+    const isFile = (use code).newLabel();
+    const wanted = (use code).newLabel();
+    const closeEntry = (use code).newLabel();
+    const done = (use code).newLabel();
+    pushRegister(use code, Gpr.Rdi);
+    pushRegister(use code, Gpr.Rdx); // remove-directory selector
+    emitRootedOpen(use code, view api, RootedOpen.ChangeName);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, done);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    emitWindowsFileAttributes(use code, view api);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, closeEntry);
+    movImmediate(use code, Gpr.Rcx, reparseAttribute());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.NotEqual, isFile);
+    aluImmediate(use code, Alu.And, Gpr.Rax, directoryAttribute());
+    branch(use code, Condition.Equal, isFile);
+    load(use code, Gpr.Rdx, Gpr.Rsp, 0);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, removeDirectoryFlag());
+    branch(use code, Condition.Equal, wanted);
+    movImmediate(use code, Gpr.Rax, -21);
+    jump(use code, closeEntry);
+    (use code).bind(isFile);
+    load(use code, Gpr.Rdx, Gpr.Rsp, 0);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, removeDirectoryFlag());
+    branch(use code, Condition.NotEqual, wanted);
+    movImmediate(use code, Gpr.Rax, -20);
+    jump(use code, closeEntry);
+    (use code).bind(wanted);
+    movImmediate(use code, Gpr.Rax, dispositionFlags());
+    storeDword(use code, Gpr.Rax, Gpr.R15, nativeRename());
+    movImmediate(use code, Gpr.R9, 4); // FILE_DISPOSITION_INFORMATION_EX
+    emitSetEntry(use code, view api, dispositionClass());
+    (use code).bind(closeEntry);
+    emitClosePreservingStatus(use code, api.slot(WinFunction.CloseHandle));
+    (use code).bind(done);
+    aluImmediate(use code, Alu.Add, Gpr.Rsp, coreSlotBytes());
+    popRegister(use code, Gpr.Rdi);
+}
+
+export function emitWindowsRenameEntry(use code: MachineCode, view api: WindowsApi) {
+    const invalid = (use code).newLabel();
+    const done = (use code).newLabel();
+    // Encode the target directly into FILE_RENAME_INFORMATION_EX. The
+    // source name remains in the primary scratch for the rooted open.
+    emitRootedWideName(use code, view api, descriptorAuxiliary(), nativeRename() + nativeRenameNameOffset(), invalid);
+    aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.Rax);
+    aluImmediate(use code, Alu.Subtract, Gpr.Rax, 2);
+    storeDword(use code, Gpr.Rax, Gpr.R15, nativeRename() + renameLengthOffset());
+    aluImmediate(use code, Alu.Add, Gpr.Rax, nativeRenameNameOffset());
+    pushRegister(use code, Gpr.Rdi);
+    pushRegister(use code, Gpr.Rax);
+    movImmediate(use code, Gpr.Rax, renameFlags());
+    storeDword(use code, Gpr.Rax, Gpr.R15, nativeRename());
+    store(use code, Gpr.Rdi, Gpr.R15, nativeRename() + renameRootOffset());
+    emitRootedOpen(use code, view api, RootedOpen.ChangeName);
+    popRegister(use code, Gpr.R9);
+    const restore = (use code).newLabel();
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, restore);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    emitSetEntry(use code, view api, renameClass());
+    emitClosePreservingStatus(use code, api.slot(WinFunction.CloseHandle));
+    (use code).bind(restore);
+    popRegister(use code, Gpr.Rdi);
+    jump(use code, done);
+    (use code).bind(invalid);
+    movImmediate(use code, Gpr.Rax, -22);
+    (use code).bind(done);
+}

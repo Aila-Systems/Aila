@@ -1,25 +1,33 @@
 import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, jump, load, loadByte,
     movImmediate, movRegister, popRegister, pushRegister, shiftByCl, store } from "../../backend/x86-64/encode.aila";
-import { fileOpenScopedDirectoryOperation } from "../../core/file_operations.aila";
+import { fileCreateEntryOperation, fileOpenScopedDirectoryOperation } from "../../core/file_operations.aila";
 import { MachineCode } from "../../machine/code.aila";
 import { descriptorScratch } from "../linux/layout.aila";
-import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, winStackArgument, zeroExtendDword } from "./abi.aila";
-import { emitFileError, emitMappedFileError } from "./errors.aila";
-import { emitCloseHandle, emitWidePath, fileNormalAttributes, fileShareAll } from "./file_api.aila";
-import { directoryAttribute, emitWindowsFileMetadata, reparseAttribute } from "./file_metadata.aila";
-import { fileAttributes, nativeAttributes, nativeFile, nativeIoStatus, nativeName, widePathScratch } from "./layout.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, winStackArgument } from "./abi.aila";
+import { emitNativeFileStatus } from "./errors.aila";
+import { emitClosePreservingStatus, emitWidePathAt, fileNormalAttributes, fileShareAll } from "./file_api.aila";
+import { directoryAttribute, emitWindowsFileAttributes, emitWindowsFileMetadata, reparseAttribute } from "./file_metadata.aila";
+import { nativeAttributes, nativeFile, nativeIoStatus, nativeName, privateSecurity, widePathScratch } from "./layout.aila";
+
+import { emitPrivateFileSecurity } from "./private_security.aila";
+
+export enum RootedOpen { Directory, Inspect, CreateFile, CreateDirectory, ChangeName }
 
 function synchronousIo() -> i64 { return 0x20; } // FILE_SYNCHRONOUS_IO_NONALERT
 function openReparsePoint() -> i64 { return 0x00200000; }
-function nativeDirectoryAccess() -> i64 { return 0x00120089; } // FILE_GENERIC_READ
-function readAttributesAccess() -> i64 { return 0x00100080; } // SYNCHRONIZE | FILE_READ_ATTRIBUTES
+function nativeAccess(operation: RootedOpen) -> i64 {
+    if (operation === RootedOpen.CreateFile) { return 0x00120196; } // FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES
+    if (operation === RootedOpen.ChangeName) { return 0x00110180; } // DELETE | SYNCHRONIZE | read and write attributes
+    if (operation === RootedOpen.Inspect) { return 0x00100080; } // SYNCHRONIZE | FILE_READ_ATTRIBUTES
+    return 0x00120089; // FILE_GENERIC_READ
+}
 
 // NtCreateFile receives a counted UTF-16 name and an already-open root. Reject
 // any syntax that would give NT another path component or select a stream.
-function emitValidateName(use code: MachineCode, invalid: i64) {
+function emitValidateName(use code: MachineCode, source: i64, invalid: i64) {
     const next = (use code).newLabel();
     const validated = (use code).newLabel();
-    address(use code, Gpr.R8, Gpr.R15, descriptorScratch());
+    address(use code, Gpr.R8, Gpr.R15, source);
     load(use code, Gpr.Rax, Gpr.R8, 0);
     aluImmediate(use code, Alu.And, Gpr.Rax, 0xffff);
     aluImmediate(use code, Alu.Compare, Gpr.Rax, 46); // dot and terminating zero
@@ -41,6 +49,11 @@ function emitValidateName(use code: MachineCode, invalid: i64) {
     aluImmediate(use code, Alu.Add, Gpr.R8, 1);
     jump(use code, next);
     (use code).bind(validated);
+}
+
+export function emitRootedWideName(use code: MachineCode, view api: WindowsApi, source: i64, destination: i64, invalid: i64) {
+    emitValidateName(use code, source, invalid);
+    emitWidePathAt(use code, api.slot(WinFunction.Utf8ToWide), source, destination, invalid);
 }
 
 // RAX contains the converted length in UTF-16 units including the terminator.
@@ -73,12 +86,11 @@ function emitStackValue(use code: MachineCode, index: i64, value: i64) {
     winStackArgument(use code, index, Gpr.Rax);
 }
 
-function emitNativeOpen(use code: MachineCode, view api: WindowsApi, access: i64, directory: bool) {
+export function emitRootedOpen(use code: MachineCode, view api: WindowsApi, operation: RootedOpen) {
     const invalid = (use code).newLabel();
-    const acquired = (use code).newLabel();
     const done = (use code).newLabel();
     const converted = (use code).newLabel();
-    if (directory) {
+    if (operation === RootedOpen.Directory) {
         const child = (use code).newLabel();
         aluImmediate(use code, Alu.Compare, Gpr.Rdx, fileOpenScopedDirectoryOperation());
         branch(use code, Condition.NotEqual, child);
@@ -93,33 +105,40 @@ function emitNativeOpen(use code: MachineCode, view api: WindowsApi, access: i64
         jump(use code, converted);
         (use code).bind(child);
     }
-    emitValidateName(use code, invalid);
-    emitWidePath(use code, api.slot(WinFunction.Utf8ToWide), invalid);
+    emitRootedWideName(use code, view api, descriptorScratch(), widePathScratch(), invalid);
     (use code).bind(converted);
     emitNativePath(use code);
+    const creating = operation === RootedOpen.CreateFile || operation === RootedOpen.CreateDirectory;
+    if (creating) {
+        emitPrivateFileSecurity(use code, view api, operation === RootedOpen.CreateDirectory);
+        aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+        branch(use code, Condition.Sign, done);
+        address(use code, Gpr.Rax, Gpr.R15, privateSecurity());
+        store(use code, Gpr.Rax, Gpr.R15, nativeAttributes() + 32);
+    }
     address(use code, Gpr.Rcx, Gpr.R15, nativeFile());
-    movImmediate(use code, Gpr.Rdx, access);
+    movImmediate(use code, Gpr.Rdx, nativeAccess(operation));
     address(use code, Gpr.R8, Gpr.R15, nativeAttributes());
     address(use code, Gpr.R9, Gpr.R15, nativeIoStatus());
     beginWinCall(use code);
     emitStackValue(use code, 4, 0); // AllocationSize
     emitStackValue(use code, 5, fileNormalAttributes());
     emitStackValue(use code, 6, fileShareAll());
-    emitStackValue(use code, 7, 1); // FILE_OPEN
-    emitStackValue(use code, 8, synchronousIo() + openReparsePoint());
+    let disposition = 1; // FILE_OPEN
+    let options = synchronousIo() + openReparsePoint();
+    if (creating) {
+        disposition = 2; // FILE_CREATE
+        if (operation === RootedOpen.CreateDirectory) { options = options + 1; } // FILE_DIRECTORY_FILE
+        else { options = options + 0x40; } // FILE_NON_DIRECTORY_FILE
+    }
+    emitStackValue(use code, 7, disposition);
+    emitStackValue(use code, 8, options);
     emitStackValue(use code, 9, 0); // EaBuffer
     emitStackValue(use code, 10, 0); // EaLength
     callPreparedWin(use code, api.slot(WinFunction.NativeOpen));
-    zeroExtendDword(use code, Gpr.Rax);
-    movImmediate(use code, Gpr.Rcx, 0x80000000i64);
-    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
-    branch(use code, Condition.Below, acquired);
-    movRegister(use code, Gpr.Rcx, Gpr.Rax);
-    callWin(use code, api.slot(WinFunction.NativeError));
-    zeroExtendDword(use code, Gpr.Rax);
-    emitMappedFileError(use code, false, false);
-    jump(use code, done);
-    (use code).bind(acquired);
+    emitNativeFileStatus(use code, view api);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, done);
     load(use code, Gpr.Rax, Gpr.R15, nativeFile());
     jump(use code, done);
     (use code).bind(invalid);
@@ -127,24 +146,24 @@ function emitNativeOpen(use code: MachineCode, view api: WindowsApi, access: i64
     (use code).bind(done);
 }
 
-export function emitWindowsOpenDirectory(use code: MachineCode, view api: WindowsApi) {
+export function emitWindowsOpenEntry(use code: MachineCode, view api: WindowsApi) {
     const wrongType = (use code).newLabel();
     const closeBad = (use code).newLabel();
-    const apiError = (use code).newLabel();
     const done = (use code).newLabel();
-    emitNativeOpen(use code, view api, nativeDirectoryAccess(), true);
+    const directory = (use code).newLabel();
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, fileCreateEntryOperation());
+    branch(use code, Condition.NotEqual, directory);
+    emitRootedOpen(use code, view api, RootedOpen.CreateFile);
+    jump(use code, done);
+    (use code).bind(directory);
+    emitRootedOpen(use code, view api, RootedOpen.Directory);
     aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
     branch(use code, Condition.Sign, done);
     pushRegister(use code, Gpr.Rdi);
     movRegister(use code, Gpr.Rdi, Gpr.Rax);
-    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
-    movImmediate(use code, Gpr.Rdx, 9); // FileAttributeTagInfo
-    address(use code, Gpr.R8, Gpr.R15, fileAttributes());
-    movImmediate(use code, Gpr.R9, 8);
-    callWin(use code, api.slot(WinFunction.FileInformation));
-    zeroExtendDword(use code, Gpr.Rax);
-    branch(use code, Condition.Equal, apiError);
-    load(use code, Gpr.Rax, Gpr.R15, fileAttributes());
+    emitWindowsFileAttributes(use code, view api);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, closeBad);
     movImmediate(use code, Gpr.Rcx, reparseAttribute());
     aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rcx);
     branch(use code, Condition.NotEqual, wrongType);
@@ -155,13 +174,8 @@ export function emitWindowsOpenDirectory(use code: MachineCode, view api: Window
     jump(use code, done);
     (use code).bind(wrongType);
     movImmediate(use code, Gpr.Rax, -20);
-    jump(use code, closeBad);
-    (use code).bind(apiError);
-    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
     (use code).bind(closeBad);
-    pushRegister(use code, Gpr.Rax);
-    emitCloseHandle(use code, api.slot(WinFunction.CloseHandle));
-    popRegister(use code, Gpr.Rax);
+    emitClosePreservingStatus(use code, api.slot(WinFunction.CloseHandle));
     popRegister(use code, Gpr.Rdi);
     (use code).bind(done);
 }
@@ -171,15 +185,13 @@ export function emitWindowsEntryMetadata(use code: MachineCode, view api: Window
     pushRegister(use code, Gpr.Rdi);
     pushRegister(use code, Gpr.Rsi);
     pushRegister(use code, Gpr.Rdx); // output stat fields
-    emitNativeOpen(use code, view api, readAttributesAccess(), false);
+    emitRootedOpen(use code, view api, RootedOpen.Inspect);
     aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
     branch(use code, Condition.Sign, done);
     movRegister(use code, Gpr.Rdi, Gpr.Rax);
     load(use code, Gpr.Rsi, Gpr.Rsp, 0);
     emitWindowsFileMetadata(use code, view api);
-    pushRegister(use code, Gpr.Rax);
-    emitCloseHandle(use code, api.slot(WinFunction.CloseHandle));
-    popRegister(use code, Gpr.Rax);
+    emitClosePreservingStatus(use code, api.slot(WinFunction.CloseHandle));
     (use code).bind(done);
     popRegister(use code, Gpr.Rdx);
     popRegister(use code, Gpr.Rsi);

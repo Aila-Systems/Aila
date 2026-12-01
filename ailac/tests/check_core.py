@@ -2782,8 +2782,8 @@ write(linuxIo(57, 0, 1023, 0));
     print(f"{profile}: raw arena bounds, rounded growth, isolation and allocation failure match the reference PASS", flush=True)
 
 
-def check_directory_lookup_sources(profile, work, compiler, flags, *, target=(), runner=(),
-                                   suffix="", native_link=None):
+def check_directory_entry_sources(profile, work, compiler, flags, *, target=(), runner=(),
+                                  suffix="", native_link=None):
     import select
 
     source = work / "directory-lookup.aila"
@@ -2794,21 +2794,60 @@ def check_directory_lookup_sources(profile, work, compiler, flags, *, target=(),
     shutil.copy2(ROOT.parent / "stdlib/aila.toml", sdk / "stdlib/aila.toml")
     shutil.copy2(work / "seed", sdk / "seed")
     shutil.copy2(compiler, sdk / "ailac")
-    # Expose just the lookup operations from an isolated SDK fixture so the
-    # harness exercises trusted lowering without linking directory mutations.
+    # Exercise trusted SDK lowering independently of directory iteration and
+    # the complete Directory protocol implementation.
     (sdk / "stdlib/src/directory-lookup.aila").write_text('''
-export { openDirectoryAt, openScopedDirectoryAt, directoryEntryMode } from "./internal/buffers.aila";
+export { openDirectoryAt, openScopedDirectoryAt, directoryEntryMode, createEntryAt,
+    makeDirectoryAt, removeDirectoryAt, renameEntryAt, unlinkEntryAt } from "./internal/buffers.aila";
 export { entryMetadataSnapshot, fileMetadataSnapshot, ownedFileMode } from "./internal/directory_io.aila";
 ''')
     source.write_text(r'''
-import { close, openRead } from "std/bytes";
+import { close, freeze, openRead, readInto, writeBytes } from "std/bytes";
 import { readI64LeAt } from "std/binary";
 import { openDirectoryAt, openScopedDirectoryAt, directoryEntryMode,
-    entryMetadataSnapshot, fileMetadataSnapshot, ownedFileMode } from "std/directory-lookup";
+    entryMetadataSnapshot, fileMetadataSnapshot, ownedFileMode, createEntryAt, makeDirectoryAt,
+    removeDirectoryAt, renameEntryAt, unlinkEntryAt } from "std/directory-lookup";
 
 const root = openRead(Bytes("root"));
 const initial = fileMetadataSnapshot(use root);
+const target = Bytes("published");
+const previous = entryMetadataSnapshot(use root, target);
+const draft = Bytes("draft-данные");
+const replacement = createEntryAt(use root, draft);
+try { const duplicate = createEntryAt(use root, draft); fail(); }
+catch (reason) { if (reason !== -17) { throw reason; } }
+try { const reparse = createEntryAt(use root, Bytes("link")); fail(); }
+catch (reason) { if (reason !== -17) { throw reason; } }
+if (writeBytes(use replacement, Bytes("new"), 0, 3) !== 3 || close(give replacement) !== 0) { fail(); }
+#[if target=windows]
+    if (renameEntryAt(use root, draft, Bytes("..\\escaped")) !== -22) { fail(); }
+#[endif]
+if (renameEntryAt(use root, draft, target) !== 0) { fail(); }
+const published = entryMetadataSnapshot(use root, target);
+if (readI64LeAt(published, 16) === readI64LeAt(previous, 16) || readI64LeAt(published, 24) !== 3) { fail(); }
+const fresh = openRead(Bytes("root/published"));
+const newBytes = Buffer.bytes(3);
+if (readInto(use fresh, use newBytes, 3) !== 3 || freeze(give newBytes) !== Bytes("new") || close(give fresh) !== 0) { fail(); }
 if (ownedFileMode(use root) / 4096 !== 4) { fail(); }
+const apparent = entryMetadataSnapshot(use root, Bytes("link"));
+if (readI64LeAt(apparent, 0) / 4096 !== 10 ||
+    readI64LeAt(apparent, 16) === readI64LeAt(entryMetadataSnapshot(use root, Bytes("child")), 16)) { fail(); }
+try { const forbidden = openScopedDirectoryAt(use root, Bytes("link")); fail(); }
+catch (reason) { if (reason !== -20) { throw reason; } }
+const created = Bytes("made-文");
+if (makeDirectoryAt(use root, created) !== 0 || makeDirectoryAt(use root, created) !== -17) { fail(); }
+const made = openDirectoryAt(use root, created);
+const inner = createEntryAt(use made, Bytes("inner"));
+if (removeDirectoryAt(use root, created) !== -39 || unlinkEntryAt(use root, created) !== -21 ||
+    removeDirectoryAt(use made, Bytes("inner")) !== -20 || unlinkEntryAt(use made, Bytes("inner")) !== 0 ||
+    removeDirectoryAt(use root, created) !== 0) { fail(); }
+try { const absentDir = directoryEntryMode(use root, created); fail(); }
+catch (reason) { if (reason !== -2) { throw reason; } }
+if (unlinkEntryAt(use root, Bytes("published")) !== 0 || unlinkEntryAt(use root, Bytes("link")) !== 0 ||
+    directoryEntryMode(use root, Bytes("child")) / 4096 !== 4) { fail(); }
+try { const absent = directoryEntryMode(use root, Bytes("published")); fail(); }
+catch (reason) { if (reason !== -2) { throw reason; } }
+if (close(give inner) !== 0 || close(give made) !== 0) { fail(); }
 writeError("held\n");
 if (read() !== 65) { fail(); }
 const anchor = openScopedDirectoryAt(use root, Bytes("."));
@@ -2826,11 +2865,6 @@ const childOnDisk = fileMetadataSnapshot(use child);
 const childByName = entryMetadataSnapshot(use anchor, Bytes("child"));
 if (readI64LeAt(childOnDisk, 8) !== readI64LeAt(childByName, 8) ||
     readI64LeAt(childOnDisk, 16) !== readI64LeAt(childByName, 16)) { fail(); }
-const apparent = entryMetadataSnapshot(use anchor, Bytes("link"));
-if (readI64LeAt(apparent, 0) / 4096 !== 10 ||
-    readI64LeAt(apparent, 16) === readI64LeAt(childByName, 16)) { fail(); }
-try { const forbidden = openScopedDirectoryAt(use anchor, Bytes("link")); fail(); }
-catch (reason) { if (reason !== -20) { throw reason; } }
 try { const notDirectory = openDirectoryAt(use anchor, name); fail(); }
 catch (reason) { if (reason !== -20) { throw reason; } }
 try { const missing = directoryEntryMode(use anchor, Bytes("missing")); fail(); }
@@ -2841,6 +2875,9 @@ catch (reason) { if (reason !== -2) { throw reason; } }
     try { const escape = directoryEntryMode(use anchor, Bytes("..\\root")); fail(); }
     catch (reason) { if (reason !== -22) { throw reason; } }
 #[endif]
+
+const anchored = createEntryAt(use anchor, Bytes("anchored-created"));
+if (writeBytes(use anchored, Bytes("held"), 0, 4) !== 4 || close(give anchored) !== 0) { fail(); }
 if (close(give child) !== 0 || close(give anchor) !== 0 || close(give root) !== 0) { fail(); }
 write(65);
 ''')
@@ -2860,6 +2897,9 @@ write(65);
         epoch = root / "epoch"
         epoch.touch()
         os.utime(epoch, ns=(-100, -100))
+        published = root / "published"
+        published.write_bytes(b"old")
+        published.chmod(0o444)
         if image == binary and native_link is not None:
             native_link(root)
         else:
@@ -2876,10 +2916,14 @@ write(65);
                 (root / member.name).touch()
                 stdout, stderr = child.communicate(b"A", timeout=30)
                 assert (child.returncode, stdout, stderr) == (0, b"A", b""), (image, child.returncode, stdout, stderr)
+                moved = fixture / "moved"
+                assert sorted(path.name for path in moved.iterdir()) == ["anchored-created", "child", "epoch", member.name]
+                assert (moved / "anchored-created").read_bytes() == b"held"
+                assert sorted(path.name for path in root.iterdir()) == [member.name]
             finally:
                 if child.poll() is None:
                     child.kill()
-    print(f"{profile}: held directory lookup, native identity and timestamp conversion PASS", flush=True)
+    print(f"{profile}: held directory lookup, metadata, atomic replacement and removal PASS", flush=True)
 
 
 def check_directory_sources(profile, work, compiler, flags, *, target=(), runner=()):
@@ -2985,7 +3029,7 @@ write(65);
         assert (folder / "moved").read_bytes() == b"new"
         assert stat.S_IMODE((folder / "moved").stat().st_mode) == 0o640
     print(f"{profile}: directory iteration, metadata, atomic replacement and scoped cleanup match the reference PASS", flush=True)
-    check_directory_lookup_sources(profile, work, compiler, flags, target=target, runner=runner)
+    check_directory_entry_sources(profile, work, compiler, flags, target=target, runner=runner)
 
 
 def check_command_sources(profile, work, compiler, flags, *, target=(), runner=()):

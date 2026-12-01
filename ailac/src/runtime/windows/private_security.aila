@@ -1,0 +1,100 @@
+import { Alu, Condition, Gpr, address, aluRegister, branch, jump, load, movImmediate, movRegister,
+    popRegister, pushRegister, store, storeDword } from "../../backend/x86-64/encode.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, winStackArgument, zeroExtendDword } from "./abi.aila";
+import { emitFileError } from "./errors.aila";
+import { nativeIoStatus, privateAcl, privateAclBytes, privateSecurity, privateSecurityReady,
+    securityToken, securityTokenUser, securityTokenUserBytes } from "./layout.aila";
+
+function aclRevision() -> i64 { return 2; }
+function protectedDacl() -> i64 { return 0x1000; }
+function fullFileAccess() -> i64 { return 0x001f01ff; }
+function traverseAccess() -> i64 { return 0x20; }
+function firstAceMaskOffset() -> i64 { return 12; } // ACL header and ACE_HEADER
+
+function emitCheckedBool(use code: MachineCode, view api: WindowsApi, procedure: WinFunction, failed: i64) {
+    callWin(use code, api.slot(procedure));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+}
+
+function emitCloseToken(use code: MachineCode, view api: WindowsApi) {
+    load(use code, Gpr.Rcx, Gpr.R15, securityToken());
+    callWin(use code, api.slot(WinFunction.CloseHandle));
+}
+
+// Capture the current user SID and build an absolute security descriptor in
+// runtime state. A protected DACL keeps a permissive parent from granting
+// access to a temporary file before publication.
+export function emitPrivateFileSecurity(use code: MachineCode, view api: WindowsApi, directory: bool) {
+    const tokenFailed = (use code).newLabel();
+    const failed = (use code).newLabel();
+    const ready = (use code).newLabel();
+    const done = (use code).newLabel();
+    load(use code, Gpr.Rax, Gpr.R15, privateSecurityReady());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotEqual, ready);
+    movImmediate(use code, Gpr.Rcx, -1); // current process pseudo-handle
+    movImmediate(use code, Gpr.Rdx, 8); // TOKEN_QUERY
+    address(use code, Gpr.R8, Gpr.R15, securityToken());
+    emitCheckedBool(use code, view api, WinFunction.OpenProcessToken, failed);
+
+    load(use code, Gpr.Rcx, Gpr.R15, securityToken());
+    movImmediate(use code, Gpr.Rdx, 1); // TokenUser
+    address(use code, Gpr.R8, Gpr.R15, securityTokenUser());
+    movImmediate(use code, Gpr.R9, securityTokenUserBytes());
+    beginWinCall(use code);
+    address(use code, Gpr.Rax, Gpr.R15, nativeIoStatus());
+    winStackArgument(use code, 4, Gpr.Rax);
+    callPreparedWin(use code, api.slot(WinFunction.TokenInformation));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, tokenFailed);
+    emitCloseToken(use code, view api);
+
+    address(use code, Gpr.Rcx, Gpr.R15, privateAcl());
+    movImmediate(use code, Gpr.Rdx, privateAclBytes());
+    movImmediate(use code, Gpr.R8, aclRevision());
+    emitCheckedBool(use code, view api, WinFunction.InitializeAcl, failed);
+    address(use code, Gpr.Rcx, Gpr.R15, privateAcl());
+    movImmediate(use code, Gpr.Rdx, aclRevision());
+    movImmediate(use code, Gpr.R8, 0); // no inheritance flags
+    movImmediate(use code, Gpr.R9, fullFileAccess());
+    beginWinCall(use code);
+    load(use code, Gpr.Rax, Gpr.R15, securityTokenUser()); // TOKEN_USER.User.Sid
+    winStackArgument(use code, 4, Gpr.Rax);
+    callPreparedWin(use code, api.slot(WinFunction.AddAllowedAce));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+
+    address(use code, Gpr.Rcx, Gpr.R15, privateSecurity());
+    movImmediate(use code, Gpr.Rdx, 1); // SECURITY_DESCRIPTOR_REVISION
+    emitCheckedBool(use code, view api, WinFunction.InitSecurity, failed);
+    address(use code, Gpr.Rcx, Gpr.R15, privateSecurity());
+    movImmediate(use code, Gpr.Rdx, 1); // DACL present
+    address(use code, Gpr.R8, Gpr.R15, privateAcl());
+    movImmediate(use code, Gpr.R9, 0); // explicitly assigned DACL
+    emitCheckedBool(use code, view api, WinFunction.SetSecurityDacl, failed);
+    address(use code, Gpr.Rcx, Gpr.R15, privateSecurity());
+    movImmediate(use code, Gpr.Rdx, protectedDacl());
+    movImmediate(use code, Gpr.R8, protectedDacl());
+    emitCheckedBool(use code, view api, WinFunction.SetSecurityControl, failed);
+    movImmediate(use code, Gpr.Rax, 1);
+    store(use code, Gpr.Rax, Gpr.R15, privateSecurityReady());
+    (use code).bind(ready);
+    let rights = fullFileAccess();
+    if (!directory) { rights = rights - traverseAccess(); } // no execute right on a private file
+    movImmediate(use code, Gpr.Rax, rights);
+    storeDword(use code, Gpr.Rax, Gpr.R15, privateAcl() + firstAceMaskOffset());
+    movImmediate(use code, Gpr.Rax, 0);
+    jump(use code, done);
+
+    (use code).bind(tokenFailed);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    pushRegister(use code, Gpr.Rax);
+    emitCloseToken(use code, view api);
+    popRegister(use code, Gpr.Rax);
+    jump(use code, done);
+    (use code).bind(failed);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    (use code).bind(done);
+}
