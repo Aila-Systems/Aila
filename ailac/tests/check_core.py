@@ -388,6 +388,8 @@ def check_source(profile, work, compiler):
     check_integer_sources(profile, work, compiler, flags)
     check_float_sources(profile, work, compiler, flags)
     check_distinct_sources(profile, work, compiler, flags)
+    check_enum_sources(profile, work, compiler, flags)
+    check_truth_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -901,6 +903,200 @@ write(Time(66) as i64);
         expect(run(compiler, "source", "compile", source, binary), 2, path_prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential nominal programs and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_enum_sources(profile, work, compiler, flags):
+    seed = work / "seed"
+    source = work / "enums.aila"
+    binary = work / "enums"
+    reference = work / "reference-enums"
+    (work / "choices.aila").write_text("""export enum Choice { First, Second }
+enum Hidden { Private }
+export function choose(first: bool) -> Choice {
+    if (first) { return Choice.First; }
+    return Choice.Second;
+}
+""")
+    (work / "choice-facade.aila").write_text('export { Choice as Selection, choose } from "./choices.aila";\n')
+    (work / "other-choices.aila").write_text('export enum Choice { First, Second }\n')
+
+    variants = ", ".join(f"Item{index}" for index in range(75))
+    arms = " ".join(
+        f"Wide.Item{index} {{ {'write(65);' if index == 73 else 'fail();'} }}"
+        for index in reversed(range(75))
+    )
+    cases = (
+        ("""enum Answer { Yes, No, Maybe }
+function choose() -> Answer { return Answer.Maybe; }
+function describe(answer: Answer) -> i8 {
+    match answer {
+        Answer.No { return 66i8; }
+        Answer.Maybe { return 67i8; }
+        Answer.Yes { return 65i8; }
+    }
+}
+let selected: Answer = Answer.Yes;
+write(i64(describe(selected)));
+selected = Answer.No;
+if (selected === Answer.No && selected !== Answer.Yes) { write(i64(describe(selected))); }
+write(i64(describe(choose())));
+""", b"ABC"),
+        ("""import { Selection as Pick, choose } from "./choice-facade.aila";
+import { Choice as Original } from "./choices.aila";
+function chooseAgain(first: bool) -> Pick { return choose(first); }
+const inferred = chooseAgain(false);
+const original: Original = inferred;
+match original {
+    Pick.First { fail(); }
+    Original.Second { write(65); }
+}
+if (chooseAgain(true) === Original.First) { write(66); }
+""", b"AB"),
+        ("""enum Move { Skip, Continue, Stop }
+function next() -> Move {
+    memory[0] = memory[0] + 1;
+    if (memory[0] === 1) { return Move.Skip; }
+    if (memory[0] === 2) { return Move.Continue; }
+    return Move.Stop;
+}
+function work() -> i64 {
+    while (true) {
+        try {
+            match next() {
+                Move.Stop { break; }
+                Move.Skip { continue; }
+                Move.Continue { throw 65; }
+            }
+            fail();
+        } catch (reason) { write(reason); }
+    }
+    return memory[0] + 63;
+}
+write(work());
+""", b"AB"),
+        ("""enum Only { Value }
+function get() -> Only { write(65); return Only.Value; }
+function process() -> Only {
+    match get() {
+        Only.Value { const inner = 66; write(inner); return Only.Value; }
+    }
+}
+if (process() !== Only.Value) { fail(); }
+""", b"AB"),
+        (f"enum Wide {{ {variants} }}\nmatch Wide.Item73 {{ {arms} }}", b"A"),
+    )
+    for program, stdout in cases:
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(reference), 0, stdout=stdout)
+        expect(run(binary), 0, stdout=stdout)
+
+    previous = binary.read_bytes()
+    errors = (
+        ("enum A { X, ^X }", "ENUM002 duplicate enum variant or match arm 'X'"),
+        ("enum A { X } enum ^A { Y }", "duplicate value type or callable name 'A'"),
+        ("enum A { X } const value = A.^Missing;", "ENUM001 expected a named variant of an enum 'Missing'"),
+        ("enum A { X } const value = ^A(1);", "ENUM005 use a named enum variant 'A'"),
+        ("enum A { X } const value = A.X ^as i64;", "TYPE002 cannot expose 'i64' from 'A'"),
+        ("enum A { X } const value = ^A.X < A.X;", "TYPE010 ordering requires numeric values 'A'"),
+        ("enum A { X } const value = ^A.X + A.X;", "TYPE001 expected 'i64', found 'A'"),
+        ("enum A { X } enum B { X } const value = A.X === ^B.X;", "TYPE001 expected 'A', found 'B'"),
+        ("enum A { X } let value = A.X; value = ^1;", "TYPE001 expected 'A', found 'i64'"),
+        ("enum A { X } type ^Tag = distinct A;", "TYPE011 distinct requires a numeric base type 'Tag'"),
+        ("enum A { X } if (^A.X) {}", "ENUM006 a condition needs a boolean. Compare with a variant or use match for 'A'"),
+        ("enum A { X } const value = !^A.X;", "ENUM006 a condition needs a boolean. Compare with a variant or use match for 'A'"),
+        ("enum A { X } const value = true && ^A.X;", "ENUM006 a condition needs a boolean. Compare with a variant or use match for 'A'"),
+        ("enum A { X } const value = 0; const result = value^.X;", "TYPE004 expected a record with named fields 'X'"),
+        ("enum A { X, Y } match A.X { ^A.X {} }", "ENUM003 missing match arm for variant 'Y'"),
+        ("enum A { X, Y } match A.X { A.X {} A^.X {} A.Y {} }", "ENUM002 duplicate enum variant or match arm 'X'"),
+        ("enum A { X, Y } match A.X { A.X {} A.^Missing {} }", "ENUM001 expected a named variant of an enum 'Missing'"),
+        ("enum A { X, Y } match A.X { ^X {} A.Y {} }", "ENUM001 expected a named variant of an enum 'X'"),
+        ("enum A { X, Y } match A.X { A.X^(value) {} A.Y {} }", "unexpected punctuation or end of input"),
+        ("enum A { X, Y } enum B { X } match A.X { A.X {} ^B.X {} }", "ENUM004 all match arms must use the same enum 'B'"),
+        ("enum A { X, Y } enum B { X } match ^A.X { B.X {} A.Y {} }", "TYPE001 expected 'B', found 'A'"),
+        ("enum A { X } function ^next() -> A {}", "TYPE003 nominal return needs a value on every normal path 'next'"),
+        ("function f(value: ^A) {} enum A { X }", "unknown value type 'A'"),
+        ("const value = ^A.X; enum A { X }", "unknown variable 'A'"),
+        ('import { ^Hidden } from "./choices.aila";', "unit does not export 'Hidden'"),
+        ('import { Choice as A } from "./choices.aila"; import { Choice as B } from "./other-choices.aila"; const bad = A.First === ^B.First;',
+         "TYPE001 expected 'Choice', found 'Choice'"),
+    )
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        diagnostic = f"1:{len(before) + 1}: {message}".encode()
+        path_prefix = os.fsencode(source) + b":"
+        result = run(seed, *flags, "--check", source)
+        assert result.returncode == 2 and result.stdout == b"", result
+        assert result.stderr.splitlines()[0].removeprefix(path_prefix) == diagnostic, (marked, result.stderr)
+        expect(run(compiler, "source", "compile", source, binary), 2, path_prefix + diagnostic)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential enum programs and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_truth_sources(profile, work, compiler, flags):
+    seed = work / "seed"
+    source = work / "truth.aila"
+    binary = work / "truth"
+    reference = work / "reference-truth"
+    (work / "truth-lib.aila").write_text("export function uncertain() -> Truth3 { return Truth3.Maybe; }\n")
+    values = ("Yes", "No", "Maybe")
+    and_table = ("Yes", "No", "Maybe", "No", "No", "No", "Maybe", "No", "Maybe")
+    or_table = ("Yes", "Yes", "Yes", "Yes", "No", "Maybe", "Yes", "Maybe", "Maybe")
+    checks = [
+        f"check(Truth3.{expected}, not Truth3.{value});"
+        for value, expected in zip(values, ("No", "Yes", "Maybe"), strict=True)
+    ]
+    for operator, table in (("and", and_table), ("or", or_table)):
+        checks.extend(
+            f"check(Truth3.{table[li * len(values) + ri]}, Truth3.{left} {operator} Truth3.{right});"
+            for li, left in enumerate(values)
+            for ri, right in enumerate(values)
+        )
+    source.write_text('import { uncertain } from "./truth-lib.aila";\n'
+                      'function check(expected: Truth3, actual: Truth3) { if (expected !== actual) { fail(); } }\n'
+                      + "\n".join(checks) + """
+function other(value: Truth3) -> Truth3 { memory[0] = memory[0] + 1; return value; }
+function raises() -> Truth3 { throw 65; }
+check(Truth3.No, Truth3.No and raises());
+check(Truth3.Yes, Truth3.Yes or raises());
+check(Truth3.Maybe, uncertain() and other(Truth3.Yes));
+check(Truth3.Maybe, other(Truth3.Maybe) or other(Truth3.No));
+if (memory[0] !== 3) { fail(); }
+try { const unreachable = Truth3.Maybe and raises(); fail(); } catch (reason) { write(reason); }
+try { const unreachable = Truth3.Maybe or raises(); fail(); } catch (reason) { write(reason + 1); }
+match not (Truth3.No and Truth3.Maybe or Truth3.No) {
+    Truth3.Maybe { fail(); }
+    Truth3.Yes { write(67); }
+    Truth3.No { fail(); }
+}
+""")
+    expect(run(seed, *flags, source, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", source, binary), 0)
+    expect(run(reference), 0, stdout=b"ABC")
+    expect(run(binary), 0, stdout=b"ABC")
+
+    previous = binary.read_bytes()
+    errors = (
+        ("const value = not ^true;", "TYPE001 expected 'Truth3', found 'bool'"),
+        ("enum A { X } const value = not ^A.X;", "TYPE001 expected 'Truth3', found 'A'"),
+        ("const value = Truth3.Yes and ^1;", "TYPE001 expected 'Truth3', found 'i64'"),
+        ("const value = ^false or Truth3.No;", "TYPE001 expected 'Truth3', found 'bool'"),
+        ("const value = ^Truth3.No || Truth3.Maybe;", "ENUM006 a condition needs a boolean. Compare with a variant or use match for 'Truth3'"),
+        ("if (^Truth3.No) {}", "ENUM006 a condition needs a boolean. Compare with a variant or use match for 'Truth3'"),
+        ("const value = ^Truth3(3);", "ENUM005 use a named enum variant 'Truth3'"),
+        ("const value = Truth3.Maybe ^as i64;", "TYPE002 cannot expose 'i64' from 'Truth3'"),
+        ("match Truth3.Yes { ^Truth3.Yes {} Truth3.No {} }", "ENUM003 missing match arm for variant 'Maybe'"),
+    )
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        diagnostic = f"1:{len(before) + 1}: {message}".encode()
+        expect(run(seed, *flags, "--check", source), 2, diagnostic)
+        expect(run(compiler, "source", "compile", source, binary), 2, os.fsencode(source) + b":" + diagnostic)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: all {len(checks)} Truth3 cases, short circuits and {len(errors)} diagnostics PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):
