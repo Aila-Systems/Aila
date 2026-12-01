@@ -435,6 +435,7 @@ def check_source(profile, work, compiler):
     check_truth_sources(profile, work, compiler, flags)
     check_record_sources(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)
+    check_class_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -613,7 +614,7 @@ write(byte);
         expect(run(work / "seed", *flags, "--check", fixture), 2, location)
         assert image.read_bytes() == previous
 
-    fixture.write_text("class Unsupported { field: i64; }")
+    fixture.write_text("protocol Unsupported { method size(view self) -> i64; }")
     expect(run(compiler, "source", "compile", fixture, image), 2,
            f"{fixture}:1:1: construct is not supported by source compilation yet".encode())
     fixture.write_text("write(65);")
@@ -1417,6 +1418,137 @@ match sample(true, 65) {
         expect(run(compiler, "source", "compile", source, binary), 2, path_prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential Option/Result programs and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_class_sources(profile, work, compiler, flags):
+    seed = work / "seed"
+    source = work / "classes.aila"
+    binary = work / "classes"
+    reference = work / "reference-classes"
+    counter = """class Counter {
+    number: i64;
+    init(value: i64) { self.number = value; }
+    method advance(use self, delta: i64) { self.number = self.number + delta; }
+    public method get(view self) -> i64 { return self.number; }
+    public method set(use self, next: i64) { (use self).advance(next - self.number); }
+    public method readOther(view self, view other: Counter) -> i64 { return other.number; }
+}
+"""
+    (work / "class-library.aila").write_text("export " + counter + """
+export function make(value: i64) -> Counter { return new Counter(value); }
+export function advance(use item: Counter) { (use item).set(item.get() + 1); }
+""")
+    (work / "class-facade.aila").write_text('export { Counter as Gauge, make, advance } from "./class-library.aila";\n')
+    (work / "class-other.aila").write_text("export " + counter)
+
+    cases = (
+        (counter + """const c = new Counter(65);
+write(c.get());
+(use c).set(c.get() + 1);
+write((view c).get());
+function same(view a: Counter, view b: Counter) -> i64 { return a.readOther(view b); }
+write(same(view c, view c) + 1);
+""", b"ABC"),
+        ("""import { Gauge as Meter, make, advance } from "./class-facade.aila";
+const a: Meter = new Meter(65);
+const b: Meter = make(66);
+write(a.get());
+write(b.get());
+advance(use b);
+write(b.get());
+""", b"ABC"),
+        ("""enum Signal { First, Last }
+record Reading { number: i64 }
+class Meter {
+    reading: Reading;
+    init(signal: Signal) {
+        match signal {
+            Signal.First { self.reading = Reading { number: 65 }; }
+            Signal.Last { self.reading = Reading { number: 66 }; }
+        }
+        return;
+    }
+    public method read(view self) -> Option<Reading> { return Option<Reading>.Some(self.reading); }
+}
+const meter = new Meter(Signal.Last);
+match meter.read() { None { fail(); } Some(reading) { write(reading.number); } }
+""", b"B"),
+        ("""class Sensor {
+    number: i64;
+    init(mode: i64) {
+        if (mode === 0) { throw 65; }
+        try {
+            if (mode === 1) { throw 68; }
+            self.number = mode;
+        } catch (reason) { self.number = reason - 2; }
+    }
+    public method sample(view self, times: i64) -> i64 {
+        if (times === 0) { return self.number; }
+        return self.sample(times - 1);
+    }
+}
+try { const failed = new Sensor(0); fail(); }
+catch (reason) { write(reason); }
+const a = new Sensor(1);
+const b = new Sensor(67);
+write(a.sample(2));
+write(b.sample(2));
+""", b"ABC"),
+        ("""class Empty {}
+open class Marker {}
+const empty = new Empty();
+const marker = new Marker();
+write(65);
+""", b"A"),
+    )
+    for program, stdout in cases:
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(reference), 0, stdout=stdout)
+        expect(run(binary), 0, stdout=stdout)
+
+    previous = binary.read_bytes()
+    errors = (
+        ("const c = ^new Missing();", "OOP001 expected a class 'Missing'"),
+        ("const c = ^new C(); class C {}", "OOP001 expected a class 'C'"),
+        ("class ^C { number: i64; }", "OOP006 field requires a constructor 'C'"),
+        ("class C { n:i64; ^n:i64; init(){self.n=0;} }", "OOP003 duplicate field 'n'"),
+        ("class C { init(){} ^init(value){} }", "OOP017 duplicate method 'init'"),
+        ("class C { n:i64; ^init() {} }", "OOP008 field is not initialized on every path 'n'"),
+        ("class C { n:i64; ^init(flag) { if(flag) {self.n=0;} } }", "OOP008 field is not initialized on every path 'n'"),
+        ("class C { n:i64; init(){^return;} }", "OOP008 field is not initialized on every path 'n'"),
+        ("class C { n:i64; init(){^return 65;} }", "OOP007 constructors return the initialized object"),
+        ("class C { n:i64; init(){self.n=self^.n+1;} }", "OOP008 field is not initialized on every path 'n'"),
+        ("class C { n:i64; init(){self^.unknown=65;} }", "OOP005 unknown object field 'unknown'"),
+        ("class C { n:i64; method get(view self)->i64 { return self.n; } init(){self.n=0; ^self.get();} }",
+         "OOP010 cannot lend or move the object during initialization 'self'"),
+        ("class C { n:i64; init(){self.n=65;} public method set(view self){self^.n=2;} }",
+         "OOP013 a view cannot mutate or transfer the object 'n'"),
+        (counter + "const c=new Counter(65); write(c^.number);", "OOP004 private object field 'number'"),
+        (counter + "const c=new Counter(65); (use c)^.advance(1);", "OOP015 private object method 'advance'"),
+        (counter + "const c=new Counter(65); c^.unknown();", "OOP014 unknown object method 'unknown'"),
+        (counter + "const c=new Counter(65); c^.set(2);", "OOP019 argument mode must match view, use or take 'set'"),
+        (counter + "const c=new Counter(65); (use c)^.get();", "OOP019 argument mode must match view, use or take 'get'"),
+        (counter + "const c=new Counter(65); const alias=^c;", "OWN001 a resource needs use or give and an owner for each result 'Counter'"),
+        ("class C {} const eq = ^new C() === new C();", "OWN001 a resource needs use or give and an owner for each result 'C'"),
+        (counter + "function f(^c:Counter) {} ", "OWN011 resource parameters require use or take 'c'"),
+        (counter + "function f(view a:Counter,use b:Counter){} const c=new Counter(65); f(view c,^use c);",
+         "OWN005 resource appears twice in this call 'c'"),
+    )
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        line = before.count("\n") + 1
+        column = len(before.rsplit("\n", 1)[-1]) + 1
+        diagnostic = f"{line}:{column}: {message}".encode()
+        path_prefix = os.fsencode(source) + b":"
+        result = run(seed, *flags, "--check", source)
+        assert result.returncode == 2 and result.stdout == b"", result
+        assert result.stderr.splitlines()[0].removeprefix(path_prefix) == diagnostic, (marked, result.stderr)
+        expect(run(compiler, "source", "compile", source, binary), 2, path_prefix + diagnostic)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential class programs and {len(errors)} diagnostics PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):

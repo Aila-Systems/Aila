@@ -1,0 +1,193 @@
+import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
+import { SourceFile } from "../source/files.aila";
+import { SourceUnits } from "../source/units.aila";
+import { SyntaxKind, SyntaxTree } from "../syntax/tree.aila";
+import { ScalarFacts } from "./scalar_facts.aila";
+import { nameBytes } from "./unit_symbols.aila";
+
+class InitFields {
+    initialized: List<bool>;
+    reachable: bool;
+
+    init(count: i64, reachable: bool) {
+        const initialized = new List<bool> (count);
+        let field = 0;
+        while (field < count) {
+            (use initialized).append(false);
+            field = field + 1;
+        }
+        self.initialized = give initialized;
+        self.reachable = reachable;
+    }
+
+    public method live(view self) -> bool { return self.reachable; }
+    public method exit(use self) { self.reachable = false; }
+    public method ready(view self, field: i64) -> bool { return self.initialized.at(field); }
+    public method set(use self, field: i64, value: bool) { (use self.initialized).set(field, value); }
+
+    public method snapshot(view self) -> InitFields {
+        const copy = new InitFields(self.initialized.length(), self.reachable);
+        let field = 0;
+        while (field < self.initialized.length()) {
+            (use copy).set(field, self.ready(field));
+            field = field + 1;
+        }
+        return give copy;
+    }
+
+    public method merge(use self, view other: InitFields) {
+        if (!other.live()) { return; }
+        let field = 0;
+        while (field < self.initialized.length()) {
+            (use self).set(field, other.ready(field) && (!self.reachable || self.ready(field)));
+            field = field + 1;
+        }
+        self.reachable = true;
+    }
+
+    public method firstMissing(view self) -> i64 {
+        if (self.reachable) {
+            let field = 0;
+            while (field < self.initialized.length()) {
+                if (!self.ready(field)) { return field; }
+                field = field + 1;
+            }
+        }
+        return -1;
+    }
+}
+
+class InitFailure {
+    ordinal: i64;
+    node: i64;
+    member: bool;
+
+    init() { self.ordinal = -1; self.node = -1; self.member = false; }
+    public method field(view self) -> i64 { return self.ordinal; }
+    public method at(view self) -> i64 { return self.node; }
+    public method isRead(view self) -> bool { return self.member; }
+    public method reject(use self, field: i64, node: i64, member: bool) {
+        self.ordinal = field;
+        self.node = node;
+        self.member = member;
+        throw -22;
+    }
+}
+
+function selfField(view tree: SyntaxTree, view facts: ScalarFacts, member: i64) -> bool {
+    if (tree.kind(member) !== SyntaxKind.Member) { return false; }
+    let node = tree.first(member);
+    while (tree.kind(node) === SyntaxKind.Group) { node = tree.first(node); }
+    // The constructor's hidden receiver occupies local 0.
+    return tree.kind(node) === SyntaxKind.Name && facts.typeIdentity(node) >= 0 && facts.localIndex(node) === 0;
+}
+
+function checkRead(view tree: SyntaxTree, view facts: ScalarFacts, view fields: InitFields, use failure: InitFailure, node: i64) {
+    if (node < 0) { return; }
+    const kind = tree.kind(node);
+    if (kind === SyntaxKind.Member) {
+        if (selfField(view tree, view facts, node)) {
+            const ordinal = facts.literal(node);
+            if (!fields.ready(ordinal)) { (use failure).reject(ordinal, node, true); }
+        }
+        checkRead(view tree, view facts, view fields, use failure, tree.first(node));
+    } else if (kind === SyntaxKind.Group || kind === SyntaxKind.Cast) {
+        checkRead(view tree, view facts, view fields, use failure, tree.first(node));
+    } else if (kind === SyntaxKind.Unary || kind === SyntaxKind.Ownership) {
+        checkRead(view tree, view facts, view fields, use failure, tree.second(node));
+    } else if (kind === SyntaxKind.Binary) {
+        checkRead(view tree, view facts, view fields, use failure, tree.second(node));
+        checkRead(view tree, view facts, view fields, use failure, tree.third(node));
+    } else if (kind === SyntaxKind.Index) {
+        checkRead(view tree, view facts, view fields, use failure, tree.second(node));
+    } else if (kind === SyntaxKind.VariantValue) {
+        checkRead(view tree, view facts, view fields, use failure, tree.third(node));
+    } else if (kind === SyntaxKind.Call || kind === SyntaxKind.NewObject || kind === SyntaxKind.RecordValue) {
+        let child = tree.second(node);
+        while (child >= 0) {
+            let value = child;
+            if (kind === SyntaxKind.RecordValue) { value = tree.second(child); }
+            checkRead(view tree, view facts, view fields, use failure, value);
+            child = tree.next(child);
+        }
+    }
+}
+
+function checkStatement(view tree: SyntaxTree, view facts: ScalarFacts, use fields: InitFields, use failure: InitFailure, node: i64) {
+    if (node < 0 || !fields.live()) { return; }
+    const kind = tree.kind(node);
+    if (kind === SyntaxKind.Block) {
+        let child = tree.first(node);
+        while (child >= 0 && fields.live()) {
+            checkStatement(view tree, view facts, use fields, use failure, child);
+            child = tree.next(child);
+        }
+    } else if (kind === SyntaxKind.If || kind === SyntaxKind.Try) {
+        let normal = tree.first(node);
+        if (kind === SyntaxKind.If) {
+            checkRead(view tree, view facts, view fields, use failure, normal);
+            normal = tree.second(node);
+        }
+        // A handler starts with the fields known before entering the try body.
+        const alternate = fields.snapshot();
+        checkStatement(view tree, view facts, use fields, use failure, normal);
+        checkStatement(view tree, view facts, use alternate, use failure, tree.third(node));
+        (use fields).merge(view alternate);
+    } else if (kind === SyntaxKind.While) {
+        checkRead(view tree, view facts, view fields, use failure, tree.first(node));
+        const iteration = fields.snapshot();
+        checkStatement(view tree, view facts, use iteration, use failure, tree.second(node));
+    } else if (kind === SyntaxKind.Match) {
+        checkRead(view tree, view facts, view fields, use failure, tree.first(node));
+        const before = fields.snapshot();
+        (use fields).exit();
+        let arm = tree.second(node);
+        while (arm >= 0) {
+            const branch = before.snapshot();
+            checkStatement(view tree, view facts, use branch, use failure, tree.second(arm));
+            (use fields).merge(view branch);
+            arm = tree.next(arm);
+        }
+    } else if (kind === SyntaxKind.Assign) {
+        const place = tree.first(node);
+        checkRead(view tree, view facts, view fields, use failure, tree.second(node));
+        if (selfField(view tree, view facts, place)) { (use fields).set(facts.literal(place), true); }
+        else { checkRead(view tree, view facts, view fields, use failure, place); }
+    } else if (kind === SyntaxKind.Const || kind === SyntaxKind.Let) {
+        checkRead(view tree, view facts, view fields, use failure, tree.second(node));
+    } else if (kind === SyntaxKind.Expression || kind === SyntaxKind.Throw) {
+        checkRead(view tree, view facts, view fields, use failure, tree.first(node));
+        if (kind === SyntaxKind.Throw) { (use fields).exit(); }
+    } else if (kind === SyntaxKind.Return) {
+        const missing = fields.firstMissing();
+        if (missing >= 0) { (use failure).reject(missing, node, false); }
+        (use fields).exit();
+    } else if (kind === SyntaxKind.Break || kind === SyntaxKind.Continue) {
+        (use fields).exit();
+    }
+}
+
+export function checkConstructorInitialization(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree,
+    view facts: ScalarFacts, unit: i64, ownerType: i64, constructor: i64) -> SourceReport {
+        const fields = new InitFields(facts.literal(ownerType), true);
+        const failure = new InitFailure();
+        try {
+            checkStatement(view tree, view facts, use fields, use failure, tree.third(constructor));
+            const missing = fields.firstMissing();
+            if (missing >= 0) { (use failure).reject(missing, constructor, false); }
+        } catch (error) {
+            if (failure.field() < 0) { throw error; }
+            let field = tree.third(ownerType);
+            let ordinal = 0;
+            while (ordinal < failure.field()) {
+                field = tree.next(field);
+                ordinal = ordinal + 1;
+            }
+            let anchor = tree.start(failure.at());
+            if (failure.isRead()) { anchor = units.tokenStart(unit, tree.second(failure.at()) - 1); }
+            const report = new SourceReport(SourceIssue.UninitializedField, anchor, anchor);
+            (use report).setSubject(nameBytes(view file, view units, unit, tree.first(field)));
+            return give report;
+        }
+        return new SourceReport(SourceIssue.None, 0, 0);
+    }
