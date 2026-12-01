@@ -2434,7 +2434,7 @@ write(65);
     print(f"{profile}: {len(cases)} differential file programs, file contents and descriptor cleanup PASS", flush=True)
 
 
-def check_stream_paths(profile, work, compiler, flags):
+def check_stream_paths(profile, work, compiler, flags, *, target=(), runner=(), reference_retains_output=False):
     import resource
 
     directory = work / "stream paths"
@@ -2454,8 +2454,8 @@ def check_stream_paths(profile, work, compiler, flags):
 
     def build(body):
         source.write_text(body)
-        expect(run(work / "seed", *flags, source, "-o", reference), 0)
-        expect(run(compiler, "source", "compile", source, image), 0)
+        expect(run(work / "seed", *flags, source, "-o", reference, *target), 0)
+        expect(run(compiler, "source", "compile", source, image, *target), 0)
 
     def limit_descriptors():
         resource.setrlimit(resource.RLIMIT_NOFILE, (12, 12))
@@ -2484,12 +2484,12 @@ if (argument(6, 21000) >= 0) { fail(); }
     paths = (first, second, previous, output, missing)
     payload = b"\xff" + second.read_bytes()
     for artifact in artifacts:
-        expect(run(artifact, *paths, "reject", input=b"S", preexec_fn=limit_descriptors), 2, b"program rejected its input (fail)")
+        expect(run(*runner, artifact, *paths, "reject", input=b"S", preexec_fn=limit_descriptors), 2, b"program rejected its input (fail)")
         assert not output.exists()
-        expect(run(artifact, *paths, input=b"S", preexec_fn=limit_descriptors, umask=0o027), 0)
+        expect(run(*runner, artifact, *paths, input=b"S", preexec_fn=limit_descriptors, umask=0o027), 0)
         assert output.read_bytes() == payload and stat.S_IMODE(output.stat().st_mode) == 0o750
         assert previous.read_bytes() == b"untouched"
-        expect(run(artifact, *paths, "reject", input=b"S", preexec_fn=limit_descriptors), 2, b"program rejected its input (fail)")
+        expect(run(*runner, artifact, *paths, "reject", input=b"S", preexec_fn=limit_descriptors), 2, b"program rejected its input (fail)")
         assert output.read_bytes() == payload
         output.unlink()
 
@@ -2508,21 +2508,26 @@ if (argument(1, 1000) < 1) { fail(); }
 outputTo(1000);
 """)
     for artifact in artifacts:
-        expect(run(artifact, missing / "uncreatable"), 2, b"cannot open file")
-        expect(run(artifact, output), 0)
+        expect(run(*runner, artifact, missing / "uncreatable"), 2, b"cannot open file")
+        expect(run(*runner, artifact, output), 0)
         assert output.is_file() and not output.read_bytes()
         output.unlink()
 
-    # A rejected output path used to overwrite the previous name during copying.
+    # The reference x86-64 backend overwrote the previous path during copying.
     build(r"""
 if (argument(1, 1000) < 1) { fail(); }
 outputTo(1000);
 try { outputTo(6000); fail(); } catch (reason) { if (reason !== -1012) { throw reason; } }
 write("new payload");
 """)
-    expect(run(reference, previous), 0, stdout=b"new payload")
-    assert previous.read_bytes() == b"untouched"
-    expect(run(image, previous), 0)
+    if reference_retains_output:
+        expect(run(*runner, reference, previous), 0)
+        assert previous.read_bytes() == b"new payload"
+        previous.write_bytes(b"untouched")
+    else:
+        expect(run(*runner, reference, previous), 0, stdout=b"new payload")
+        assert previous.read_bytes() == b"untouched"
+    expect(run(*runner, image, previous), 0)
     assert previous.read_bytes() == b"new payload"
 
     manifest = directory / "aila.toml"
@@ -2530,22 +2535,22 @@ write("new payload");
     earlier = image.read_bytes()
     for name in ("inputFrom", "outputTo"):
         source.write_text(f"{name}(0);\n")
-        expect(run(compiler, "source", "compile", source, image, "--manifest-path", manifest), 2,
+        expect(run(compiler, "source", "compile", source, image, "--manifest-path", manifest, *target), 2,
                os.fsencode(source) + f":1:1: SAFE001 raw operation is unavailable in safe mode '{name}'".encode())
     assert image.read_bytes() == earlier
     print(f"{profile}: redirected streams, binary data, path faults, descriptor reuse and output preservation PASS", flush=True)
 
 
-def check_raw_files(profile, work, compiler, flags):
+def check_raw_files(profile, work, compiler, flags, *, target=(), runner=()):
     source = ROOT / "tests/raw_files.aila"
     reference = work / "reference-raw-files"
     image = work / "native-raw-files"
-    expect(run(work / "seed", *flags, source, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", source, image), 0)
+    expect(run(work / "seed", *flags, source, "-o", reference, *target), 0)
+    expect(run(compiler, "source", "compile", source, image, *target), 0)
     for artifact in (reference, image):
         scratch = work / artifact.name.removesuffix("raw-files")
         scratch.mkdir(exist_ok=True)
-        expect(run(artifact, cwd=scratch), 0, stdout=b"raw files ok\n")
+        expect(run(*runner, artifact, cwd=scratch), 0, stdout=b"raw files ok\n")
         assert not list(scratch.iterdir())
 
     package = work / "safe-raw-files"
@@ -2555,7 +2560,7 @@ def check_raw_files(profile, work, compiler, flags):
     forbidden = package / "main.aila"
     forbidden.write_text("const status = linuxIo(52, 0, 0, 0);\n")
     previous = image.read_bytes()
-    expect(run(compiler, "source", "compile", forbidden, image, "--manifest-path", manifest), 2,
+    expect(run(compiler, "source", "compile", forbidden, image, "--manifest-path", manifest, *target), 2,
            os.fsencode(forbidden) + b":1:16: SAFE001 raw operation is unavailable in safe mode 'linuxIo'")
     assert image.read_bytes() == previous
 
@@ -2569,15 +2574,15 @@ def check_raw_files(profile, work, compiler, flags):
         ("store", 2, 5), ("ioargs", 0, 4), ("lit", 6, 105),
         ("store", 6, 1), ("lit", 7, 106), ("store", 7, 2), ("lit", 7, 107), ("store", 7, 3),
         ("lit", 5, 66), ("store", 2, 5), ("io", 0, 4, 6), "halt"))
-    expect(run(compiler, "core", "link", bytecode, image), 0)
-    expect(run(image), 0, stdout=b"AB")
+    expect(run(compiler, "core", "link", bytecode, image, *target), 0)
+    expect(run(*runner, image), 0, stdout=b"AB")
 
     termination = work / "raw-exit.aila"
     termination.write_text('write("pending output"); writeError("before exit\\n"); linuxIo(16, 23, 0, 0);\n')
-    expect(run(work / "seed", *flags, termination, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", termination, image), 0)
+    expect(run(work / "seed", *flags, termination, "-o", reference, *target), 0)
+    expect(run(compiler, "source", "compile", termination, image, *target), 0)
     for artifact in (reference, image):
-        expect(run(artifact), 23, b"before exit")
+        expect(run(*runner, artifact), 23, b"before exit")
     print(f"{profile}: raw filesystem, cell boundaries, safe rejection and historical AILCORE calls PASS", flush=True)
 
 

@@ -1,0 +1,207 @@
+import { Condition, branch, call, compareImmediate, jumpRegister, load, load32,
+    move, moveImmediate } from "../../../backend/aarch64/encode.aila";
+import { RawHostService } from "../../../core/raw_host.aila";
+import { MachineCode } from "../../../machine/code.aila";
+import { appendMode, closeOnExec, createFile, currentDirectoryDescriptor, exclusive, lockExclusive, lockNonblocking,
+    nonblocking, ownerReadWriteMode, removeDirectoryFlag, writeOnly } from "../file_flags.aila";
+import { descriptorAuxiliary, descriptorScratch } from "../layout.aila";
+import { RawHostRoutes } from "../raw_routes.aila";
+import { directoryOnly, invokeLinux, invokeLinuxRetry, linuxChangeDirectory, linuxClose, linuxCurrentDirectory,
+    linuxFchmod, linuxFlock, linuxFstat, linuxFstatAt, linuxFsync, linuxFtruncate, linuxMakeDirectoryAt, linuxOpenAt,
+    linuxRead, linuxReadDirectory, linuxReadLinkAt, linuxRenameAt, linuxSymbolicLinkAt, linuxUnlinkAt, linuxWrite,
+    noFollow, statModeOffset, statSizeOffset, stateAddress } from "./abi.aila";
+import { guardRawCellSpan, packCells, unpackCells } from "./cells.aila";
+
+record FilePathHandlers { copy: i64; invalid: i64; }
+
+export function rawReturnRegister() -> i64 { return 15; }
+
+function finish(use code: MachineCode) { jumpRegister(use code, rawReturnRegister()); }
+
+// On entry, X1..X3 hold the public selector's three arguments.
+function stagePath(use code: MachineCode, paths: FilePathHandlers, source: i64, storage: i64) {
+    move(use code, 9, source);
+    stateAddress(use code, 10, storage);
+    call(use code, paths.copy);
+    compareImmediate(use code, 0, 0);
+    branch(use code, Condition.NotEqual, paths.invalid);
+}
+
+function emitOpen(use code: MachineCode, use routes: RawHostRoutes, paths: FilePathHandlers,
+    service: RawHostService, flags: i64) {
+    (use routes).bind(use code, service);
+    if (service === RawHostService.Create) {
+        stagePath(use code, paths, 2, descriptorScratch());
+        move(use code, 0, 1);
+    } else {
+        stagePath(use code, paths, 1, descriptorScratch());
+        moveImmediate(use code, 0, currentDirectoryDescriptor());
+    }
+    stateAddress(use code, 1, descriptorScratch());
+    moveImmediate(use code, 2, flags);
+    moveImmediate(use code, 3, ownerReadWriteMode());
+    invokeLinuxRetry(use code, linuxOpenAt());
+    finish(use code);
+}
+
+function emitReadCells(use code: MachineCode, use routes: RawHostRoutes, paths: FilePathHandlers, service: RawHostService) {
+    (use routes).bind(use code, service);
+    if (service === RawHostService.CurrentDirectory) {
+        move(use code, 3, 2);
+        move(use code, 2, 1);
+    }
+    guardRawCellSpan(use code, 2, 3, paths.invalid);
+    move(use code, 14, 2);
+    stateAddress(use code, 13, descriptorAuxiliary());
+    if (service === RawHostService.ReadLink) {
+        stagePath(use code, paths, 1, descriptorScratch());
+        moveImmediate(use code, 0, currentDirectoryDescriptor());
+        stateAddress(use code, 1, descriptorScratch());
+        move(use code, 2, 13);
+        invokeLinux(use code, linuxReadLinkAt());
+    } else if (service === RawHostService.CurrentDirectory) {
+        move(use code, 1, 3);
+        move(use code, 0, 13);
+        invokeLinux(use code, linuxCurrentDirectory());
+    } else {
+        move(use code, 0, 1);
+        move(use code, 1, 13);
+        move(use code, 2, 3);
+        if (service === RawHostService.ReadDirectory) { invokeLinuxRetry(use code, linuxReadDirectory()); }
+        else { invokeLinuxRetry(use code, linuxRead()); }
+    }
+    unpackCells(use code, 14, 13);
+    finish(use code);
+}
+
+function emitWriteCells(use code: MachineCode, use routes: RawHostRoutes, invalid: i64) {
+    (use routes).bind(use code, RawHostService.Write);
+    guardRawCellSpan(use code, 2, 3, invalid);
+    move(use code, 0, 1);
+    stateAddress(use code, 1, descriptorAuxiliary());
+    packCells(use code, 2, 3, 1, invalid);
+    move(use code, 2, 3);
+    invokeLinuxRetry(use code, linuxWrite());
+    finish(use code);
+}
+
+function emitStatField(use code: MachineCode, use routes: RawHostRoutes, paths: FilePathHandlers, service: RawHostService) {
+    const done = (use code).newLabel();
+    (use routes).bind(use code, service);
+    stateAddress(use code, 13, descriptorAuxiliary());
+    if (service === RawHostService.PathMode) {
+        stagePath(use code, paths, 1, descriptorScratch());
+        moveImmediate(use code, 0, currentDirectoryDescriptor());
+        stateAddress(use code, 1, descriptorScratch());
+        move(use code, 2, 13);
+        moveImmediate(use code, 3, 0); // follow the final symlink
+        invokeLinux(use code, linuxFstatAt());
+    } else {
+        move(use code, 0, 1);
+        move(use code, 1, 13);
+        invokeLinuxRetry(use code, linuxFstat());
+    }
+    compareImmediate(use code, 0, 0);
+    branch(use code, Condition.NotEqual, done);
+    if (service === RawHostService.FileSize) { load(use code, 0, 13, statSizeOffset()); }
+    else { load32(use code, 0, 13, statModeOffset()); }
+    (use code).bind(done);
+    finish(use code);
+}
+
+function emitDescriptorCall(use code: MachineCode, use routes: RawHostRoutes, service: RawHostService, syscall: i64) {
+    (use routes).bind(use code, service);
+    move(use code, 0, 1);
+    move(use code, 1, 2);
+    if (service === RawHostService.TryLock) { moveImmediate(use code, 1, lockExclusive() + lockNonblocking()); }
+    if (service === RawHostService.WaitLock) { moveImmediate(use code, 1, lockExclusive()); }
+    if (service === RawHostService.Close) { invokeLinux(use code, syscall); }
+    else { invokeLinuxRetry(use code, syscall); }
+    finish(use code);
+}
+
+function emitUnlink(use code: MachineCode, use routes: RawHostRoutes, paths: FilePathHandlers, service: RawHostService) {
+    (use routes).bind(use code, service);
+    if (service === RawHostService.UnlinkEntry) {
+        stagePath(use code, paths, 2, descriptorScratch());
+        move(use code, 0, 1);
+        moveImmediate(use code, 2, 0);
+    } else {
+        stagePath(use code, paths, 1, descriptorScratch());
+        moveImmediate(use code, 0, currentDirectoryDescriptor());
+        moveImmediate(use code, 2, removeDirectoryFlag());
+    }
+    stateAddress(use code, 1, descriptorScratch());
+    invokeLinux(use code, linuxUnlinkAt());
+    finish(use code);
+}
+
+function emitRename(use code: MachineCode, use routes: RawHostRoutes, paths: FilePathHandlers, service: RawHostService) {
+    (use routes).bind(use code, service);
+    if (service === RawHostService.RenameEntry) {
+        stagePath(use code, paths, 2, descriptorScratch());
+        stagePath(use code, paths, 3, descriptorAuxiliary());
+        move(use code, 0, 1);
+        move(use code, 2, 1);
+    } else {
+        stagePath(use code, paths, 1, descriptorScratch());
+        stagePath(use code, paths, 2, descriptorAuxiliary());
+        moveImmediate(use code, 0, currentDirectoryDescriptor());
+        move(use code, 2, 0);
+    }
+    stateAddress(use code, 1, descriptorScratch());
+    stateAddress(use code, 3, descriptorAuxiliary());
+    invokeLinux(use code, linuxRenameAt());
+    finish(use code);
+}
+
+function emitDirectoryPaths(use code: MachineCode, use routes: RawHostRoutes, paths: FilePathHandlers) {
+    (use routes).bind(use code, RawHostService.CreateDirectory);
+    stagePath(use code, paths, 1, descriptorScratch());
+    moveImmediate(use code, 0, currentDirectoryDescriptor());
+    stateAddress(use code, 1, descriptorScratch());
+    invokeLinux(use code, linuxMakeDirectoryAt());
+    finish(use code);
+    (use routes).bind(use code, RawHostService.ChangeDirectory);
+    stagePath(use code, paths, 1, descriptorScratch());
+    stateAddress(use code, 0, descriptorScratch());
+    invokeLinux(use code, linuxChangeDirectory());
+    finish(use code);
+    (use routes).bind(use code, RawHostService.SymbolicLink);
+    stagePath(use code, paths, 1, descriptorScratch());
+    stagePath(use code, paths, 2, descriptorAuxiliary());
+    stateAddress(use code, 0, descriptorScratch());
+    moveImmediate(use code, 1, currentDirectoryDescriptor());
+    stateAddress(use code, 2, descriptorAuxiliary());
+    invokeLinux(use code, linuxSymbolicLinkAt());
+    finish(use code);
+}
+
+export function emitRawFiles(use code: MachineCode, use routes: RawHostRoutes, copy: i64, invalid: i64) {
+    const paths = FilePathHandlers { copy: copy, invalid: invalid };
+    const open = closeOnExec() + noFollow();
+    emitOpen(use code, use routes, paths, RawHostService.OpenRead, open);
+    emitOpen(use code, use routes, paths, RawHostService.OpenAppend, open + writeOnly() + createFile() + appendMode());
+    emitOpen(use code, use routes, paths, RawHostService.OpenDirectory, open + directoryOnly());
+    emitOpen(use code, use routes, paths, RawHostService.Create, open + writeOnly() + createFile() + exclusive());
+    emitOpen(use code, use routes, paths, RawHostService.OpenFollowing, closeOnExec() + nonblocking());
+    emitReadCells(use code, use routes, paths, RawHostService.Read);
+    emitReadCells(use code, use routes, paths, RawHostService.ReadDirectory);
+    emitReadCells(use code, use routes, paths, RawHostService.ReadLink);
+    emitReadCells(use code, use routes, paths, RawHostService.CurrentDirectory);
+    emitWriteCells(use code, use routes, invalid);
+    emitStatField(use code, use routes, paths, RawHostService.FileMode);
+    emitStatField(use code, use routes, paths, RawHostService.PathMode);
+    emitStatField(use code, use routes, paths, RawHostService.FileSize);
+    emitDescriptorCall(use code, use routes, RawHostService.Close, linuxClose());
+    emitDescriptorCall(use code, use routes, RawHostService.Sync, linuxFsync());
+    emitDescriptorCall(use code, use routes, RawHostService.Truncate, linuxFtruncate());
+    emitDescriptorCall(use code, use routes, RawHostService.SetMode, linuxFchmod());
+    emitDescriptorCall(use code, use routes, RawHostService.TryLock, linuxFlock());
+    emitDescriptorCall(use code, use routes, RawHostService.WaitLock, linuxFlock());
+    emitUnlink(use code, use routes, paths, RawHostService.UnlinkEntry);
+    emitUnlink(use code, use routes, paths, RawHostService.RemoveDirectory);
+    emitRename(use code, use routes, paths, RawHostService.RenameEntry);
+    emitRename(use code, use routes, paths, RawHostService.RenamePath);
+    emitDirectoryPaths(use code, use routes, paths);
+}
