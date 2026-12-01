@@ -29,6 +29,7 @@ OPERANDS = {
     "state-io": "StateIo",
     "record-io": "RecordIo",
     "division-shift": "DivisionShift",
+    "argument-count": "ArgumentCount",
     "result-tag": "ResultTag",
 }
 TRANSFERS = {

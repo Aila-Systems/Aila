@@ -27,6 +27,7 @@ LOWERED_VALUES = {
     "state-io": 108,
     "record-io": 107,
     "division-shift": 62,
+    "argument-count": 1,
     "result-tag": 1,
 }
 
@@ -260,12 +261,43 @@ def check_lowered(profile, work, catalog):
         (("ioargs", 0, 1, 107), b"invalid operands"),
         (("recordio", 0, 1, 108), b"invalid operands"),
         (("resource_call", 2), b"target outside the instruction stream"),
+        (("invoke", 0, 0, 0), b"invalid operands"),
+        (("invoke", 0, 1, -1), b"invalid operands"),
+        (("invoke", 0, 1, 9), b"invalid operands"),
+        (("invoke", 0, 63, 2), b"invalid operands"),
+        (("invoke", 2, 1, 1), b"target outside the instruction stream"),
     )
     for instruction, issue in failures:
         expect(run(verifier, *lower_arguments(opcodes, "halt", instruction)), 2, b"lowered Core instruction 1: " + issue)
     expect(run(verifier, "41", "0", "0", "0"), 2, b"lowered Core instruction 0: unknown opcode")
     print(f"{profile}: {len(catalog)} lowered opcodes and {len(failures) + 1} lowered rejections PASS", flush=True)
     check_lowered_native(profile, work, verifier, opcodes)
+    check_native_invocation(profile, work, verifier, opcodes)
+
+
+def check_native_invocation(profile, work, verifier, opcodes):
+    cases = (
+        (
+            ("main", ("lit", 1, 65), ("lit", 2, 66), ("lit", 3, 67), ("lit", 63, 68),
+             ("invoke", "body", 2, 2), ("write", 1), ("write", 2), ("write", 63), ("write", 0), "halt"),
+            ("body", ("diag", 1), ("diag", 2), ("mov", 0, 2), "ret"),
+            (0, b"ABDC", b"BC"),
+        ),
+        (
+            ("main", ("lit", 1, 65), ("lit", 63, 66), ("try", "catch"), ("invoke", "body", 63, 1),
+             "endtry", "halt"),
+            ("body", ("throw", 1)),
+            ("catch", ("write", 1), ("write", 0), "halt"),
+            (0, b"AB", b""),
+        ),
+    )
+    image = work / "invoke-image"
+    for *sections, expected in cases:
+        _, arguments = lower_sections(opcodes, *sections)
+        expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+        result = run(image)
+        assert (result.returncode, result.stdout, result.stderr) == expected, result
+    print(f"{profile}: overlapping Core argument window and framed unwind PASS", flush=True)
 
 
 def check_storage(profile, work):
@@ -370,6 +402,64 @@ def check_source_compilation(profile, work, compiler, flags):
     reference = work / "reference-script"
     cases = (
         ("empty script", "", b"", (0, b"", b"")),
+        ("existing hello example", (ROOT.parent / "examples/script/hello.aila").read_text(),
+         b"", (0, "Привет, Aila!\n".encode(), b"")),
+        ("existing echo example", (ROOT.parent / "examples/script/echo.aila").read_text(),
+         b"echo\0\xff\n", (0, b"echo\0\xff\n", b"")),
+        ("forward declaration and mutable parameter", """
+const bump = 90;
+write(bump(64));
+export function bump(value: i64) -> i64 {
+    value = value + 1;
+    { let value = 66; write(value); }
+    return value;
+}
+""", b"", (0, b"BA", b"")),
+        ("recursion and mutual recursion", """
+function factorial(value) {
+    if (value <= 1) { return 1; }
+    const previous = factorial(value - 1);
+    return value * previous;
+}
+function even(value: i64) -> bool {
+    if (value === 0) { return true; }
+    else { return odd(value - 1); }
+}
+function odd(value: i64) -> bool {
+    if (value === 0) { return false; }
+    else { return even(value - 1); }
+}
+write(factorial(5) - 55);
+write(65 + i64(even(8)));
+write(65 + i64(odd(8)));
+""", b"", (0, b"ABA", b"")),
+        ("nested call preserves staged arguments and caller locals", """
+function shifted(value) { return value + 1; }
+function combine(first, second, third) {
+    write(first);
+    write(second);
+    return third;
+}
+const keep = 68;
+write(combine(read(), shifted(read()), read()));
+write(keep);
+""", b"AAC", (0, b"ABCD", b"")),
+        ("eight arguments and default return", """
+function inspect(a, b, c, d, e, f, g, h) {
+    write(a + b + c + d);
+    write(e + f + g + h);
+}
+function defaultValue(takeEarly: bool) -> i64 {
+    if (takeEarly) { return; }
+}
+inspect(64, 1, 2, 3, 60, 2, 3, 6);
+write(65 + defaultValue(true) + defaultValue(false));
+""", b"", (0, b"FGA", b"")),
+        ("callee failure keeps stderr and discards buffered stdout", """
+function rejected(value) { write(value); writeError(value + 1); fail(); }
+write(64);
+rejected(65);
+""", b"", (2, b"", b"Bprogram rejected its input (fail)\n")),
         ("block scopes", """
 let value = 65;
 { const value = value + 1; write(value); }
@@ -449,6 +539,19 @@ write(byte);
         ("let flag: bool = ^1;", "TYPE001 expected 'bool', found 'i64'"),
         ("const tooBig = ^9223372036854775808i64;", "INT001 signed literal exceeds its type range"),
         ("^write();", "wrong number of arguments 'write'"),
+        ("write(^missing(65));", "unknown function 'missing'"),
+        ("function pick() {} function ^pick() {}", "duplicate function 'pick'"),
+        ("function f(x, ^x) {}", "duplicate variable 'x'"),
+        ("function f(x) { ^let x = 65; return x; }", "duplicate variable 'x'"),
+        ("let outer = 65; function f() { return ^outer; }", "unknown variable 'outer'"),
+        ("function f(value) {} ^f();", "wrong number of arguments 'f'"),
+        ("function pick(x: bool) {} ^pick(1 + 2);", "TYPE001 expected 'bool', found 'i64'"),
+        ("function f() -> bool { return ^1; }", "TYPE001 expected 'bool', found 'i64'"),
+        ("function f() -> bool { ^return; }", "TYPE003 nominal return needs a value on every normal path"),
+        ("function ^f() -> bool { if (true) { return true; } }",
+         "TYPE003 nominal return needs a value on every normal path 'f'"),
+        ("function f(a,b,c,d,e,f,g,h,^i) {}", "at most 8 arguments or parameters are supported"),
+        ("missing(1,2,3,4,5,6,7,8,^9);", "at most 8 arguments or parameters are supported"),
     )
     for marked, message in errors:
         before, after = marked.split("^")
@@ -458,7 +561,7 @@ write(byte);
         expect(run(work / "seed", *flags, "--check", fixture), 2, location)
         assert image.read_bytes() == previous
 
-    fixture.write_text("function unsupported() {}")
+    fixture.write_text("record Unsupported { field: i64; }")
     expect(run(compiler, "source", "compile", fixture, image), 2,
            f"{fixture}:1:1: construct is not supported by source compilation yet".encode())
     fixture.write_text("write(65);")
