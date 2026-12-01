@@ -283,7 +283,8 @@ def check_lowered(profile, work, catalog):
 
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     rows = [(row["name"], *[LOWERED_VALUES[row[f"lowered-{field}"]] for field in FIELDS]) for row in catalog]
-    rows = [(name, first, 61 if name == "bytes_call" else second, third) for name, first, second, third in rows]
+    windows = {"bytes_call": (61, 0), "raw_host_call": (62, 2)}
+    rows = [(name, first, *windows.get(name, (second, third))) for name, first, second, third in rows]
     expect(run(verifier, *lower_arguments(opcodes, "halt", *rows)), 0, stdout=b"attach\ncleanup\ndetach\n")
     signed_operand = ("add_immediate", 0, 1, -(2**31))
     expect(run(verifier, *lower_arguments(opcodes, "halt", signed_operand, *(["halt"] * 2048))), 0)
@@ -327,6 +328,8 @@ def check_lowered(profile, work, catalog):
         (("command_call", 0, 1, -1), b"invalid operands"),
         (("command_call", 0, 1, 11), b"invalid operands"),
         (("command_call", 0, 61, 10), b"invalid operands"),
+        (("raw_host_call", 0, 1, 3), b"invalid operands"),
+        (("raw_host_call", 0, 61, 4), b"invalid operands"),
         (("resource_call", 2), b"target outside the instruction stream"),
         (("invoke", 0, 0, 0), b"invalid operands"),
         (("invoke", 0, 1, -1), b"invalid operands"),
@@ -553,6 +556,7 @@ def check_source(profile, work, compiler):
     check_text_sources(profile, work, compiler, flags)
     check_buffer_sources(profile, work, compiler, flags)
     check_file_sources(profile, work, compiler, flags)
+    check_raw_files(profile, work, compiler, flags)
     check_directory_sources(profile, work, compiler, flags)
     check_command_sources(profile, work, compiler, flags)
     check_socket_sources(profile, work, compiler, flags)
@@ -2425,6 +2429,51 @@ write(65);
                 assert (directory / "output").read_bytes() == output
 
     print(f"{profile}: {len(cases)} differential file programs, file contents and descriptor cleanup PASS", flush=True)
+
+
+def check_raw_files(profile, work, compiler, flags):
+    source = ROOT / "tests/raw_files.aila"
+    reference = work / "reference-raw-files"
+    image = work / "native-raw-files"
+    expect(run(work / "seed", *flags, source, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", source, image), 0)
+    for artifact in (reference, image):
+        scratch = work / artifact.name.removesuffix("raw-files")
+        scratch.mkdir(exist_ok=True)
+        expect(run(artifact, cwd=scratch), 0, stdout=b"raw files ok\n")
+        assert not list(scratch.iterdir())
+
+    package = work / "safe-raw-files"
+    package.mkdir(exist_ok=True)
+    manifest = package / "aila.toml"
+    manifest.write_text('[package]\nname = "safe-raw-files"\nversion = "1"\nmode = "safe"\n')
+    forbidden = package / "main.aila"
+    forbidden.write_text("const status = linuxIo(52, 0, 0, 0);\n")
+    previous = image.read_bytes()
+    expect(run(compiler, "source", "compile", forbidden, image, "--manifest-path", manifest), 2,
+           os.fsencode(forbidden) + b":1:16: SAFE001 raw operation is unavailable in safe mode 'linuxIo'")
+    assert image.read_bytes() == previous
+
+    # Historical AILCORE keeps one entry with a memory frame and one with
+    # positional arguments supplied in slots 1..3.
+    with (ROOT / "spec/core.tsv").open(newline="") as catalog:
+        rows = list(csv.DictReader(catalog, delimiter="\t"))
+    bytecode = work / "raw-files.alc"
+    bytecode.write_bytes(flow_fixture(rows,
+        ("lit", 4, 6), ("lit", 1, 1), ("lit", 2, 100), ("lit", 3, 1), ("lit", 5, 65),
+        ("store", 2, 5), ("ioargs", 0, 4), ("lit", 6, 105),
+        ("store", 6, 1), ("lit", 7, 106), ("store", 7, 2), ("lit", 7, 107), ("store", 7, 3),
+        ("lit", 5, 66), ("store", 2, 5), ("io", 0, 4, 6), "halt"))
+    expect(run(compiler, "core", "link", bytecode, image), 0)
+    expect(run(image), 0, stdout=b"AB")
+
+    termination = work / "raw-exit.aila"
+    termination.write_text('write("pending output"); writeError("before exit\\n"); linuxIo(16, 23, 0, 0);\n')
+    expect(run(work / "seed", *flags, termination, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", termination, image), 0)
+    for artifact in (reference, image):
+        expect(run(artifact), 23, b"before exit")
+    print(f"{profile}: raw filesystem, cell boundaries, safe rejection and historical AILCORE calls PASS", flush=True)
 
 
 def check_directory_sources(profile, work, compiler, flags):

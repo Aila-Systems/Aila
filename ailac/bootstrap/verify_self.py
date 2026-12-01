@@ -18,6 +18,21 @@ def build_with(compiler, source, output, manifest):
                     "--manifest-path", manifest], check=True)
 
 
+def verify_project_scaffold(compiler, work, profile):
+    builder = work / "rebuilt-builder"
+    manifest = ROOT.parent / "tools/build/aila.toml"
+    options = ["--release"] if profile == "release" else []
+    subprocess.run([compiler, "--package", "--manifest-path", manifest, "-o", builder, *options], check=True)
+    environment = {**os.environ, "AILAC": str(compiler), "AILABUILD": str(builder)}
+    cli = ROOT.parent / "native/aila"
+    subprocess.run([cli, "new", "scaffold"], env=environment, cwd=work, check=True)
+    program = work / "scaffold-program"
+    subprocess.run([compiler, "--package", "--manifest-path", work / "scaffold/aila.toml", "-o", program, *options], check=True)
+    result = subprocess.run([program], capture_output=True, check=True)
+    if result.stdout != b"Hello, Aila!\n" or result.stderr:
+        raise RuntimeError(f"scaffolded program output differs: {result.stdout!r} {result.stderr!r}")
+
+
 def verify_independent_package(compiler, seed, work, profile):
     package = work / "independent"
     sources = package / "src"
@@ -81,11 +96,13 @@ def verify(profile):
         build_with(rebuilt, source, repeated, manifest)
         if not filecmp.cmp(rebuilt, repeated, shallow=False):
             raise RuntimeError("rebuilt and repeated compiler images differ")
+        verify_project_scaffold(repeated, work, profile)
         verify_independent_package(repeated, seed, work, profile)
         with repeated.open("rb") as image:
             checksum = hashlib.file_digest(image, "sha256").hexdigest()
         print(f"{profile}: stage 2 and stage 3 match ({repeated.stat().st_size} bytes)")
         print(f"sha256 {checksum}")
+        print("rebuilt builder creates a runnable project PASS")
         print("independent package PASS")
 
 

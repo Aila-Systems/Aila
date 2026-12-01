@@ -1,0 +1,205 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, call, jump, load, loadWordIndexed,
+    movImmediate, movRegister, returnFromCall } from "../../backend/x86-64/encode.aila";
+import { RawHostService, rawHostSelector } from "../../core/raw_host.aila";
+import { coreMemoryCells, coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { linuxClose } from "./descriptors.aila";
+import { appendMode, closeOnExec, createFile, directoryOnly, emitLinuxCall, emitLinuxService, exclusive,
+    linuxFstat, linuxFsync, linuxOpenAt, noFollow, ownerReadWriteMode, statModeOffset, statSizeOffset, writeOnly } from "./file_system.aila";
+import { coreMemoryOffset, descriptorAuxiliary, descriptorScratch } from "./layout.aila";
+import { emitPackRawCells, emitRawPath, emitUnpackRawCells, guardRawCellSpan } from "./raw_cells.aila";
+
+record RawRoute { selector: i64; entry: i64; }
+record RawHostEntries { invalid: i64; done: i64; path: i64; unpack: i64; }
+
+function bindRoute(use code: MachineCode, use routes: List<RawRoute>, service: RawHostService) {
+    const entry = (use code).newLabel();
+    (use routes).append(RawRoute { selector: rawHostSelector(service), entry: entry });
+    (use code).bind(entry);
+}
+
+function stagePath(use code: MachineCode, entries: RawHostEntries, source: Gpr, scratch: i64) {
+    movRegister(use code, Gpr.Rax, source);
+    address(use code, Gpr.R10, Gpr.R15, scratch);
+    call(use code, entries.path);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotEqual, entries.done);
+}
+
+function emitOpen(use code: MachineCode, use routes: List<RawRoute>, entries: RawHostEntries, service: RawHostService, flags: i64) {
+    bindRoute(use code, use routes, service);
+    if (service === RawHostService.Create) {
+        stagePath(use code, entries, Gpr.Rsi, descriptorScratch());
+        address(use code, Gpr.Rsi, Gpr.R15, descriptorScratch());
+        movImmediate(use code, Gpr.Rdx, flags);
+        movImmediate(use code, Gpr.R10, ownerReadWriteMode());
+        emitLinuxCall(use code, linuxOpenAt());
+    } else {
+        stagePath(use code, entries, Gpr.Rdi, descriptorScratch());
+        address(use code, Gpr.Rdi, Gpr.R15, descriptorScratch());
+        movImmediate(use code, Gpr.Rsi, flags);
+        movImmediate(use code, Gpr.Rdx, ownerReadWriteMode());
+        emitLinuxCall(use code, 2); // open
+    }
+    returnFromCall(use code);
+}
+
+function emitPathCall(use code: MachineCode, use routes: List<RawRoute>, entries: RawHostEntries, service: RawHostService, kernel: i64) {
+    bindRoute(use code, use routes, service);
+    stagePath(use code, entries, Gpr.Rdi, descriptorScratch());
+    address(use code, Gpr.Rdi, Gpr.R15, descriptorScratch());
+    emitLinuxService(use code, kernel);
+    returnFromCall(use code);
+}
+
+function emitPathPair(use code: MachineCode, use routes: List<RawRoute>, entries: RawHostEntries, service: RawHostService, kernel: i64) {
+    bindRoute(use code, use routes, service);
+    stagePath(use code, entries, Gpr.Rdi, descriptorScratch());
+    stagePath(use code, entries, Gpr.Rsi, descriptorAuxiliary());
+    address(use code, Gpr.Rdi, Gpr.R15, descriptorScratch());
+    address(use code, Gpr.Rsi, Gpr.R15, descriptorAuxiliary());
+    emitLinuxService(use code, kernel);
+    returnFromCall(use code);
+}
+
+function emitEntryChanges(use code: MachineCode, use routes: List<RawRoute>, entries: RawHostEntries) {
+    bindRoute(use code, use routes, RawHostService.RenameEntry);
+    stagePath(use code, entries, Gpr.Rsi, descriptorScratch());
+    stagePath(use code, entries, Gpr.Rdx, descriptorAuxiliary());
+    address(use code, Gpr.Rsi, Gpr.R15, descriptorScratch());
+    movRegister(use code, Gpr.Rdx, Gpr.Rdi);
+    address(use code, Gpr.R10, Gpr.R15, descriptorAuxiliary());
+    emitLinuxService(use code, 264); // renameat
+    returnFromCall(use code);
+    bindRoute(use code, use routes, RawHostService.UnlinkEntry);
+    stagePath(use code, entries, Gpr.Rsi, descriptorScratch());
+    address(use code, Gpr.Rsi, Gpr.R15, descriptorScratch());
+    movImmediate(use code, Gpr.Rdx, 0);
+    emitLinuxService(use code, 263); // unlinkat
+    returnFromCall(use code);
+}
+
+function emitStatField(use code: MachineCode, use routes: List<RawRoute>, entries: RawHostEntries, service: RawHostService) {
+    bindRoute(use code, use routes, service);
+    if (service === RawHostService.PathMode) {
+        stagePath(use code, entries, Gpr.Rdi, descriptorScratch());
+        address(use code, Gpr.Rdi, Gpr.R15, descriptorScratch());
+        address(use code, Gpr.Rsi, Gpr.R15, descriptorAuxiliary());
+        emitLinuxService(use code, 4); // stat follows the final link
+    } else {
+        address(use code, Gpr.Rsi, Gpr.R15, descriptorAuxiliary());
+        emitLinuxCall(use code, linuxFstat());
+    }
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotEqual, entries.done);
+    if (service === RawHostService.FileSize) { load(use code, Gpr.Rax, Gpr.Rsi, statSizeOffset()); }
+    else {
+        load(use code, Gpr.Rax, Gpr.Rsi, statModeOffset());
+        aluImmediate(use code, Alu.And, Gpr.Rax, 0xffff);
+    }
+    returnFromCall(use code);
+}
+
+function emitReadCells(use code: MachineCode, use routes: List<RawRoute>, entries: RawHostEntries, service: RawHostService) {
+    bindRoute(use code, use routes, service);
+    if (service === RawHostService.CurrentDirectory) {
+        movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+        movRegister(use code, Gpr.Rsi, Gpr.Rdi);
+    }
+    guardRawCellSpan(use code, entries.invalid);
+    movRegister(use code, Gpr.R9, Gpr.Rsi);
+    if (service === RawHostService.CurrentDirectory) {
+        address(use code, Gpr.Rdi, Gpr.R15, descriptorAuxiliary());
+        movRegister(use code, Gpr.Rsi, Gpr.Rdx);
+        emitLinuxService(use code, 79); // getcwd, including NUL
+    } else {
+        if (service === RawHostService.ReadLink) {
+            stagePath(use code, entries, Gpr.Rdi, descriptorScratch());
+            address(use code, Gpr.Rdi, Gpr.R15, descriptorScratch());
+        }
+        address(use code, Gpr.Rsi, Gpr.R15, descriptorAuxiliary());
+        if (service === RawHostService.ReadLink) { emitLinuxService(use code, 89); } // readlink, excluding NUL
+        else if (service === RawHostService.ReadDirectory) { emitLinuxCall(use code, 217); } // getdents64
+        else { emitLinuxCall(use code, 0); } // read
+    }
+    jump(use code, entries.unpack);
+}
+
+function emitDescriptorCall(use code: MachineCode, use routes: List<RawRoute>, service: RawHostService, kernel: i64) {
+    bindRoute(use code, use routes, service);
+    if (service === RawHostService.TryLock) { movImmediate(use code, Gpr.Rsi, 6); } // LOCK_EX | LOCK_NB
+    if (service === RawHostService.WaitLock) { movImmediate(use code, Gpr.Rsi, 2); } // LOCK_EX
+    // Linux may already have released a descriptor when close reports EINTR.
+    if (service === RawHostService.Close) { emitLinuxService(use code, kernel); }
+    else { emitLinuxCall(use code, kernel); }
+    returnFromCall(use code);
+}
+
+export function emitRawHostRuntime(use code: MachineCode, direct: i64, frame: i64, processExit: i64, processId: i64) {
+    const entries = RawHostEntries { invalid: (use code).newLabel(), done: (use code).newLabel(), path: (use code).newLabel(), unpack: (use code).newLabel() };
+    const dispatch = (use code).newLabel();
+    const routes = new List<RawRoute> (128);
+    (use code).bind(direct);
+    movRegister(use code, Gpr.R8, Gpr.Rdi);
+    movRegister(use code, Gpr.Rdi, Gpr.Rdx);
+    movRegister(use code, Gpr.Rdx, Gpr.R8);
+    jump(use code, dispatch);
+    (use code).bind(frame);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, coreMemoryCells() - 4);
+    branch(use code, Condition.Above, entries.invalid);
+    loadWordIndexed(use code, Gpr.Rdi, Gpr.R15, Gpr.Rdx, coreMemoryOffset());
+    loadWordIndexed(use code, Gpr.Rsi, Gpr.R15, Gpr.Rdx, coreMemoryOffset() + coreSlotBytes());
+    loadWordIndexed(use code, Gpr.Rdx, Gpr.R15, Gpr.Rdx, coreMemoryOffset() + 2 * coreSlotBytes());
+    jump(use code, dispatch);
+
+    const open = closeOnExec() + noFollow();
+    emitOpen(use code, use routes, entries, RawHostService.OpenRead, open);
+    emitOpen(use code, use routes, entries, RawHostService.OpenAppend, open + writeOnly() + createFile() + appendMode());
+    emitOpen(use code, use routes, entries, RawHostService.OpenDirectory, open + directoryOnly());
+    emitOpen(use code, use routes, entries, RawHostService.Create, open + writeOnly() + createFile() + exclusive());
+    emitOpen(use code, use routes, entries, RawHostService.OpenFollowing, closeOnExec() + 0x800); // O_NONBLOCK
+    emitReadCells(use code, use routes, entries, RawHostService.Read);
+    emitReadCells(use code, use routes, entries, RawHostService.ReadDirectory);
+    emitReadCells(use code, use routes, entries, RawHostService.ReadLink);
+    emitReadCells(use code, use routes, entries, RawHostService.CurrentDirectory);
+    bindRoute(use code, use routes, RawHostService.Write);
+    emitPackRawCells(use code, entries.invalid);
+    emitLinuxCall(use code, 1); // write
+    returnFromCall(use code);
+    emitEntryChanges(use code, use routes, entries);
+    emitStatField(use code, use routes, entries, RawHostService.FileMode);
+    emitStatField(use code, use routes, entries, RawHostService.PathMode);
+    emitStatField(use code, use routes, entries, RawHostService.FileSize);
+    emitDescriptorCall(use code, use routes, RawHostService.Close, linuxClose());
+    emitDescriptorCall(use code, use routes, RawHostService.Sync, linuxFsync());
+    emitDescriptorCall(use code, use routes, RawHostService.Truncate, 77); // ftruncate
+    emitDescriptorCall(use code, use routes, RawHostService.SetMode, 91); // fchmod
+    emitDescriptorCall(use code, use routes, RawHostService.TryLock, 73); // flock
+    emitDescriptorCall(use code, use routes, RawHostService.WaitLock, 73);
+    emitPathCall(use code, use routes, entries, RawHostService.CreateDirectory, 83); // mkdir
+    emitPathCall(use code, use routes, entries, RawHostService.ChangeDirectory, 80); // chdir
+    emitPathCall(use code, use routes, entries, RawHostService.RemoveDirectory, 84); // rmdir
+    emitPathPair(use code, use routes, entries, RawHostService.RenamePath, 82); // rename
+    emitPathPair(use code, use routes, entries, RawHostService.SymbolicLink, 88); // symlink
+    bindRoute(use code, use routes, RawHostService.ProcessExit);
+    jump(use code, processExit);
+    bindRoute(use code, use routes, RawHostService.ProcessId);
+    jump(use code, processId);
+
+    (use code).bind(dispatch);
+    let index = 0;
+    while (index < routes.length()) {
+        const route: RawRoute = routes.at(index);
+        aluImmediate(use code, Alu.Compare, Gpr.Rax, route.selector);
+        branch(use code, Condition.Equal, route.entry);
+        index = index + 1;
+    }
+    movImmediate(use code, Gpr.Rax, -38); // no service for this selector
+    returnFromCall(use code);
+    (use code).bind(entries.invalid);
+    movImmediate(use code, Gpr.Rax, -22);
+    (use code).bind(entries.done);
+    returnFromCall(use code);
+    emitRawPath(use code, entries.path, entries.invalid);
+    emitUnpackRawCells(use code, entries.unpack, entries.done);
+}
