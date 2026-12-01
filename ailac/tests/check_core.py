@@ -384,6 +384,7 @@ def check_source(profile, work, compiler):
     print(f"{profile}: {len(positive)} source accepts, {len(negative)} matching diagnostic locations, syntax tree and UTF-8 PASS", flush=True)
     check_source_compilation(profile, work, compiler, flags)
     check_compiled_units(profile, work, compiler, flags)
+    check_source_handlers(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -579,6 +580,152 @@ write(byte);
     assert image.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential source compilations, semantics, slot reuse and publication PASS", flush=True)
 
+
+
+
+def check_source_handlers(profile, work, compiler, flags):
+    source = work / "handlers.aila"
+    binary = work / "handlers"
+    reference = work / "reference-handlers"
+    seed = work / "seed"
+    cases = (
+        ("outer local and pending output survive", """
+let outer = 90;
+try { outer = 66; write(65); throw 67; }
+catch (code) { write(outer); write(code); }
+write(outer);
+""", b"", (0, b"ABCB", b"")),
+        ("catch binding shadows and can be shadowed", """
+const code = 65;
+try { const code = 66; throw code; }
+catch (code) { write(code); { const code = 67; write(code); } write(code); }
+write(code);
+""", b"", (0, b"BCBA", b"")),
+        ("nested catch rethrows to the next active handler", """
+try {
+    try { throw -1; }
+    catch (code) { write(64 - code); throw code - 1; }
+} catch (code) { write(64 - code); }
+""", b"", (0, b"AB", b"")),
+        ("cross-frame unwind preserves caller locals and output", """
+function leaf(value) { writeError(69); throw value + 1; }
+function relay(value) { let held = value; return leaf(held + 1); }
+let live = 90;
+try { live = 66; write(65); write(relay(65)); }
+catch (code) { write(live); write(code); }
+write(68);
+""", b"", (0, b"ABCD", b"E")),
+        ("return expression can raise before local handlers close", """
+function choose(divisor) {
+    try {
+        try { return 65 / divisor; }
+        catch (code) { if (code !== -1005) { throw code; } return 66; }
+    } catch (code) { return 67; }
+}
+write(choose(1)); write(choose(0));
+try { write(choose(1)); throw 68; } catch (code) { write(code); }
+""", b"", (0, b"ABAD", b"")),
+        ("leave an inner handler and retain the enclosing one on loop control", """
+try {
+    let count = 0;
+    while (count < 4) {
+        try {
+            count = count + 1;
+            if (count === 1) { continue; }
+            if (count === 3) { break; }
+            write(65);
+        } catch (unexpected) { throw unexpected; }
+    }
+    throw 66;
+} catch (kept) { write(kept); }
+while (true) {
+    try { try { break; } catch (bad) { throw bad; } }
+    catch (bad) { throw bad; }
+}
+try { throw 67; } catch (code) { write(code); }
+""", b"", (0, b"ABC", b"")),
+        ("break and continue from a catch consume exactly their active contexts", """
+let count = 0;
+try {
+    while (true) {
+        count = count + 1;
+        try { throw count + 64; }
+        catch (code) { if (code === 65) { continue; } write(code); break; }
+    }
+    throw 67;
+} catch (code) { write(code); }
+""", b"", (0, b"BC", b"")),
+        ("built-in error codes", """
+try { fail(); } catch (code) { write(code + 1066); }
+try { write(65 / read()); } catch (code) { write(code + 1071); }
+try { write(65 % read()); } catch (code) { write(code + 1073); }
+try { write(256); } catch (code) { write(code + 1076); }
+""", b"\0\0", (0, b"ABCD", b"")),
+        ("typed return and throw both terminate a branch", """
+function first() -> bool { try { throw 0; } catch (code) { return !code; } }
+function second() -> bool { try { return false; } catch (code) { throw code; } }
+function last() -> bool { throw 67; }
+write(64 + i64(first())); write(66 + i64(second()));
+try { last(); } catch (code) { write(code); }
+""", b"", (0, b"ABC", b"")),
+        ("catch binding survives another framed result", """
+function byte() { return 65; }
+try { throw 66; } catch (code) { write(byte()); write(code); }
+""", b"", (0, b"AB", b"")),
+        ("catch an exception from an SDK module", """
+import { maximumI64, checkedAddI64 } from "std/int";
+try { checkedAddI64(maximumI64(), 1); } catch (code) { write(code + 99); }
+""", b"", (0, b"A", b"")),
+        ("memory writes remain visible after unwinding a function", """
+function update() { memory[63] = 66; throw 67; }
+memory[63] = 65;
+write(memory[63]);
+try { update(); } catch (code) { write(memory[63]); write(code); }
+""", b"", (0, b"ABC", b"")),
+        ("memory checks its first and last cells and rejects out-of-range loads", """
+memory[0] = 65;
+memory[1048575] = 66;
+write(memory[0]);
+write(memory[1048575]);
+try { write(memory[1048576] + writeError(70)); } catch (code) { write(code + 1071); }
+""", b"", (0, b"ABC", b"")),
+        ("a store checks its index after evaluating both operands", """
+function index() { writeError(65); return -1; }
+function data() { writeError(66); return 99; }
+function raised() { writeError(67); throw 69; }
+try { memory[index()] = data(); } catch (code) { write(code + 1072); }
+try { memory[-1] = raised(); } catch (code) { write(code); }
+""", b"", (0, b"DE", b"ABC")),
+        ("uncaught rethrow preserves the full signed value", """
+try { throw -9223372036854775808i64; } catch (code) { writeError(65); throw code; }
+""", b"", (2, b"", b"Auncaught exception: -9223372036854775808\n")),
+    )
+    for name, program, input_data, expected in cases:
+        source.write_text(program)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        for artifact in (binary, reference):
+            result = run(artifact, input=input_data)
+            assert (result.returncode, result.stdout, result.stderr) == expected, (name, result)
+
+    previous = binary.read_bytes()
+    errors = (
+        ("try { throw 65; } catch (code) { ^code = 66; }", "cannot assign to const 'code'"),
+        ("try { throw 65; } catch (code) { ^let code = 66; }", "duplicate variable 'code'"),
+        ("try { throw 65; } catch (code) {} write(^code);", "unknown variable 'code'"),
+        ("try { let trapped = 65; throw 1; } catch (code) { write(^trapped); }", "unknown variable 'trapped'"),
+        ("try { write(^code); } catch (code) { write(code); }", "unknown variable 'code'"),
+        ("function ^bad() -> bool { try { return true; } catch (err) {} }",
+         "TYPE003 nominal return needs a value on every normal path 'bad'"),
+    )
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        location = f"1:{len(before) + 1}: {message}".encode()
+        expect(run(compiler, "source", "compile", source, binary), 2, os.fsencode(source) + b":" + location)
+        expect(run(seed, *flags, "--check", source), 2, location)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential source handler executions and {len(errors)} scope/return diagnostics PASS", flush=True)
 
 
 def check_compiled_units(profile, work, compiler, flags):
