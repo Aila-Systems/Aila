@@ -1,0 +1,183 @@
+import { byteAt, openRead } from "std/bytes";
+import { Path } from "std/path";
+import { packageProblem } from "../diagnostics/package.aila";
+import { SourceFile, SourcePosition, readSource } from "../source/files.aila";
+import { canonicalSourcePath, joinedPath, pathInside, regularSourcePath } from "../source/host_paths.aila";
+import { DependencyGraph } from "./graph.aila";
+import { WorkspaceIssue, WorkspaceManifest, startsWorkspace } from "./manifest.aila";
+
+export class PackageScope {
+    manifest: Bytes;
+    directory: Bytes;
+    workspace: bool;
+
+    init(manifest: Bytes, directory: Bytes, workspace: bool) {
+        self.manifest = manifest;
+        self.directory = directory;
+        self.workspace = workspace;
+    }
+
+    public method path(view self) -> Bytes { return self.manifest; }
+    public method root(view self) -> Bytes { return self.directory; }
+    public method isWorkspace(view self) -> bool { return self.workspace; }
+}
+
+record MemberLocation { line: i64, column: i64 }
+
+export class WorkspaceLocations {
+    items: List<MemberLocation>;
+
+    init() {
+        const items = new List<MemberLocation> (1073741824i64);
+        self.items = give items;
+    }
+
+    public method append(use self, view source: SourcePosition) {
+        (use self.items).append(MemberLocation { line: source.line(), column: source.column() });
+    }
+
+    public method count(view self) -> i64 { return self.items.length(); }
+    public method line(view self, member: i64) -> i64 {
+        const location: MemberLocation = self.items.at(member);
+        return location.line;
+    }
+    public method column(view self, member: i64) -> i64 {
+        const location: MemberLocation = self.items.at(member);
+        return location.column;
+    }
+}
+
+function inspectManifest(path: Bytes) -> SourceFile {
+    const input = openRead(path);
+    return readSource(use input, path);
+}
+
+function manifestIsWorkspace(path: Bytes) -> bool {
+    const file: SourceFile = inspectManifest(path);
+    return startsWorkspace(file.bytes());
+}
+
+function parentPath(path: Bytes) -> Bytes {
+    const value = new Path(path);
+    const parent: Path = value.parent();
+    return parent.bytes();
+}
+
+function usableManifest(path: Bytes) -> Bytes {
+    try { return regularSourcePath(path); }
+    catch (error) {
+        if (error === -38) { throw error; }
+        return Bytes("");
+    }
+}
+
+export function locateScope(explicit: Bytes, workspaceOnly: bool, detectWorkspace: bool, json: bool) -> PackageScope {
+    if (explicit !== Bytes("")) {
+        const path = usableManifest(explicit);
+        if (path === Bytes("")) {
+            packageProblem(json, explicit, 1, 1, Bytes("PKG010"), Bytes("cannot open package manifest"), true);
+        } else {
+            const workspace = (workspaceOnly || detectWorkspace) && manifestIsWorkspace(path);
+            if (!workspaceOnly || workspace) { return new PackageScope(path, parentPath(path), workspace); }
+            packageProblem(json, path, 1, 1, Bytes("WORK001"), Bytes("expected a [workspace] manifest"), true);
+        }
+        return new PackageScope(Bytes(""), Bytes(""), false);
+    }
+    let directory = canonicalSourcePath(Bytes("."));
+    while (true) {
+        const path = usableManifest(joinedPath(directory, Bytes("aila.toml")));
+        if (path !== Bytes("")) {
+            const workspace = (workspaceOnly || detectWorkspace) && manifestIsWorkspace(path);
+            if (!workspaceOnly || workspace) { return new PackageScope(path, parentPath(path), workspace); }
+        }
+        if (directory === Bytes("/")) { break; }
+        directory = parentPath(directory);
+    }
+    if (workspaceOnly) {
+        packageProblem(json, directory, 1, 1, Bytes("WORK005"), Bytes("cannot find a [workspace] manifest in this directory or its parents"), true);
+    } else {
+        packageProblem(json, directory, 1, 1, Bytes("PKG012"), Bytes("cannot find aila.toml in this directory or its parents"), true);
+    }
+    return new PackageScope(Bytes(""), Bytes(""), false);
+}
+
+function workspaceProblem(view file: SourceFile, offset: i64, code: Bytes, message: Bytes, json: bool) -> bool {
+    const position: SourcePosition = file.position(offset);
+    return packageProblem(json, file.path(), position.line(), position.column(), code, message, true);
+}
+
+function workspaceParseError(view file: SourceFile, view manifest: WorkspaceManifest, json: bool) -> bool {
+    const issue = manifest.issue();
+    const offset = manifest.position();
+    if (issue === WorkspaceIssue.MissingMembers) {
+        return workspaceProblem(view file, offset, Bytes("WORK002"), Bytes("workspace requires a nonempty members array"), json);
+    }
+    if (issue === WorkspaceIssue.Duplicate) {
+        return workspaceProblem(view file, offset, Bytes("PKG003"), Bytes("duplicate manifest section or key"), json);
+    }
+    if (issue === WorkspaceIssue.ExpectedSection) {
+        return workspaceProblem(view file, offset, Bytes("WORK001"), Bytes("expected a [workspace] manifest"), json);
+    }
+    if (issue === WorkspaceIssue.InvalidValue) {
+        return workspaceProblem(view file, offset, Bytes("PKG006"), Bytes("invalid manifest value"), json);
+    }
+    if (issue === WorkspaceIssue.Unsupported) {
+        return workspaceProblem(view file, offset, Bytes("PKG002"), Bytes("unsupported manifest section or key"), json);
+    }
+    return workspaceProblem(view file, offset, Bytes("PKG014"), Bytes("expected manifest punctuation"), json);
+}
+
+function memberManifest(root: Bytes, relative: Bytes) -> Bytes {
+    if (byteAt(relative, 0) === 47) { return Bytes(""); }
+    try {
+        const directory = canonicalSourcePath(joinedPath(root, relative));
+        if (!pathInside(root, directory)) { return Bytes(""); }
+        const path = regularSourcePath(joinedPath(directory, Bytes("aila.toml")));
+        if (!pathInside(root, parentPath(path))) { return Bytes(""); }
+        return path;
+    } catch (error) {
+        if (error === -38) { throw error; }
+        return Bytes("");
+    }
+}
+
+// Seeds every root before the resolver discovers transitive packages.
+export function readWorkspaceMembers(view scope: PackageScope, use graph: DependencyGraph, use locations: WorkspaceLocations, json: bool) -> bool {
+    const file: SourceFile = inspectManifest(scope.path());
+    const manifest = new WorkspaceManifest();
+    (use manifest).parse(file.bytes());
+    if (manifest.issue() !== WorkspaceIssue.None) { return workspaceParseError(view file, view manifest, json); }
+    let index = 0;
+    while (index < manifest.count()) {
+        const offset = manifest.memberPosition(index);
+        const path = memberManifest(scope.root(), manifest.member(index));
+        if (path === Bytes("")) {
+            return workspaceProblem(view file, offset, Bytes("WORK003"), Bytes("member must be a package directory inside the workspace"), json);
+        }
+        if ((use graph).intern(path, -1) !== index) {
+            return workspaceProblem(view file, offset, Bytes("WORK004"), Bytes("duplicate workspace member or package name"), json);
+        }
+        const position: SourcePosition = file.position(offset);
+        (use locations).append(view position);
+        index = index + 1;
+    }
+    return true;
+}
+
+export function checkWorkspaceNames(view scope: PackageScope, view graph: DependencyGraph, view locations: WorkspaceLocations, json: bool) -> bool {
+    let member = 0;
+    const count = locations.count();
+    while (member < count) {
+        const name = graph.name(member);
+        let earlier = 0;
+        while (earlier < member) {
+            if (graph.name(earlier) === name) {
+                return packageProblem(json, scope.path(), locations.line(member), locations.column(member), Bytes("WORK004"),
+                    Bytes("duplicate workspace member or package name"), true);
+            }
+            earlier = earlier + 1;
+        }
+        member = member + 1;
+    }
+    return true;
+}

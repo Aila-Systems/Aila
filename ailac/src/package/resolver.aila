@@ -1,132 +1,152 @@
 import { byteAt, openRead } from "std/bytes";
 import { Path } from "std/path";
-import { printPathLocation, printSourceLocation } from "../diagnostics/source.aila";
+import { packageProblem } from "../diagnostics/package.aila";
 import { SourceFile, SourcePosition, readSource } from "../source/files.aila";
 import { joinedPath, regularSourcePath } from "../source/host_paths.aila";
 import { CatalogChoice, CatalogIssue, resolveCatalog } from "./catalog.aila";
-import { checkCycles } from "./cycles.aila";
+import { GraphCycleKind, checkCycles } from "./cycles.aila";
 import { DependencyGraph } from "./graph.aila";
 import { ManifestIssue, PackageDependency, PackageManifest } from "./manifest.aila";
 import { PackagePins } from "./pins.aila";
 
-record ExpectedRelease {
-    owner: Bytes, line: i64, column: i64, unit: i64, name: Bytes, version: Bytes
+record Binding {
+    source: Bytes, catalog: Bytes, requirement: Bytes, name: Bytes, version: Bytes
 }
 
-class CatalogChecks {
+// Version indices are package IDs. Metadata indices are outgoing edge IDs.
+export class PackageDetails {
     versions: List<Bytes>;
-    bindings: List<ExpectedRelease>;
+    bindings: List<Binding>;
 
     init() {
         const versions = new List<Bytes> (1073741824i64);
-        const bindings = new List<ExpectedRelease> (1073741824i64);
+        const bindings = new List<Binding> (1073741824i64);
         self.versions = give versions;
         self.bindings = give bindings;
     }
 
     public method observe(use self, version: Bytes) { (use self.versions).append(version); }
-    public method expect(use self, release: ExpectedRelease) { (use self.bindings).append(release); }
+    public method bind(use self, source: Bytes, catalog: Bytes, requirement: Bytes, name: Bytes, version: Bytes) {
+        (use self.bindings).append(Binding { source: source, catalog: catalog, requirement: requirement, name: name, version: version });
+    }
     public method version(view self, unit: i64) -> Bytes { return self.versions.at(unit); }
-    public method count(view self) -> i64 { return self.bindings.length(); }
-    public method binding(view self, index: i64) -> ExpectedRelease { return self.bindings.at(index); }
+    public method source(view self, edge: i64) -> Bytes {
+        const binding: Binding = self.bindings.at(edge);
+        return binding.source;
+    }
+    public method catalog(view self, edge: i64) -> Bytes {
+        const binding: Binding = self.bindings.at(edge);
+        return binding.catalog;
+    }
+    public method requirement(view self, edge: i64) -> Bytes {
+        const binding: Binding = self.bindings.at(edge);
+        return binding.requirement;
+    }
+    public method selectedIdentity(view self, edge: i64, name: Bytes, version: Bytes) -> bool {
+        const binding: Binding = self.bindings.at(edge);
+        return binding.requirement === Bytes("") || (binding.name === name && binding.version === version);
+    }
 }
 
-function manifestError(view file: SourceFile, offset: i64, issue: ManifestIssue) -> bool {
-    printSourceLocation(view file, offset);
-    if (issue === ManifestIssue.MissingPackage) { writeError(" package manifest requires name and version\n"); }
-    else if (issue === ManifestIssue.Duplicate) { writeError(" duplicate manifest key or section\n"); }
-    else if (issue === ManifestIssue.InvalidValue) { writeError(" invalid manifest value\n"); }
-    else if (issue === ManifestIssue.Unsupported) { writeError(" manifest feature is not supported by this resolver yet\n"); }
-    else if (issue === ManifestIssue.InvalidDependency) { writeError(" PKG007 expected dependency with path or with version and source\n"); }
-    else { writeError(" malformed manifest\n"); }
-    return false;
+function manifestError(view file: SourceFile, offset: i64, issue: ManifestIssue, json: bool) -> bool {
+    const position: SourcePosition = file.position(offset);
+    let code = Bytes("PKG014");
+    let message = Bytes("malformed manifest");
+    if (issue === ManifestIssue.MissingPackage) { code = Bytes("PKG009"); message = Bytes("package manifest requires name and version"); }
+    else if (issue === ManifestIssue.Duplicate) { code = Bytes("PKG003"); message = Bytes("duplicate manifest key or section"); }
+    else if (issue === ManifestIssue.InvalidValue) { code = Bytes("PKG006"); message = Bytes("invalid manifest value"); }
+    else if (issue === ManifestIssue.Unsupported) { code = Bytes("PKG002"); message = Bytes("manifest feature is not supported by this resolver yet"); }
+    else if (issue === ManifestIssue.InvalidDependency) { code = Bytes("PKG007"); message = Bytes("expected dependency with path or with version and source"); }
+    return packageProblem(json, file.path(), position.line(), position.column(), code, message, issue === ManifestIssue.InvalidDependency);
 }
 
-function catalogError(view file: SourceFile, offset: i64, issue: CatalogIssue) -> bool {
-    printSourceLocation(view file, offset);
-    if (issue === CatalogIssue.InvalidRange) { writeError(" PKG035 invalid version requirement\n"); }
-    else if (issue === CatalogIssue.NoRelease) { writeError(" PKG037 no release satisfies dependency version\n"); }
-    else if (issue === CatalogIssue.NoPin) { writeError(" PKG040 dependency has no compatible pinned release\n"); }
-    else if (issue === CatalogIssue.MissingPinnedRelease) { writeError(" PKG041 pinned release is missing or outside its catalog entry\n"); }
-    else { writeError(" PKG036 cannot read dependency release catalog\n"); }
-    return false;
+function catalogError(view file: SourceFile, offset: i64, issue: CatalogIssue, json: bool) -> bool {
+    const position: SourcePosition = file.position(offset);
+    let code = Bytes("PKG036");
+    let message = Bytes("cannot read dependency release catalog");
+    if (issue === CatalogIssue.InvalidRange) { code = Bytes("PKG035"); message = Bytes("invalid version requirement"); }
+    else if (issue === CatalogIssue.NoRelease) { code = Bytes("PKG037"); message = Bytes("no release satisfies dependency version"); }
+    else if (issue === CatalogIssue.NoPin) { code = Bytes("PKG040"); message = Bytes("dependency has no compatible pinned release"); }
+    else if (issue === CatalogIssue.MissingPinnedRelease) { code = Bytes("PKG041"); message = Bytes("pinned release is missing or outside its catalog entry"); }
+    return packageProblem(json, file.path(), position.line(), position.column(), code, message, true);
 }
 
-function resolveDependency(use graph: DependencyGraph, use checks: CatalogChecks, view pins: PackagePins,
-    view file: SourceFile, directory: Bytes, view dependency: PackageDependency) -> bool {
+function resolveDependency(use graph: DependencyGraph, use details: PackageDetails, view pins: PackagePins,
+    view file: SourceFile, directory: Bytes, view dependency: PackageDependency, json: bool) -> bool {
         let manifest = Bytes("");
         let version = Bytes("");
+        let catalog = Bytes("");
         if (dependency.requirement() !== Bytes("")) {
             const selected: CatalogChoice = resolveCatalog(file.path(), directory, view dependency, view pins);
-            if (selected.issue() !== CatalogIssue.None) { return catalogError(view file, dependency.position(), selected.issue()); }
+            if (selected.issue() !== CatalogIssue.None) { return catalogError(view file, dependency.position(), selected.issue(), json); }
             manifest = selected.manifest();
             version = selected.release();
+            catalog = selected.catalog();
         } else {
             let path = dependency.directory();
             if (byteAt(path, 0) !== 47) { path = joinedPath(directory, path); }
             try { manifest = regularSourcePath(joinedPath(path, Bytes("aila.toml"))); }
             catch (error) {
                 if (error === -38) { throw error; }
-                printSourceLocation(view file, dependency.position());
-                writeError(" cannot open dependency manifest\n");
-                return false;
+                const position: SourcePosition = file.position(dependency.position());
+                return packageProblem(json, file.path(), position.line(), position.column(), Bytes("PKG010"),
+                    Bytes("cannot open dependency manifest"), false);
             }
         }
         const position: SourcePosition = file.position(dependency.position());
         const next = (use graph).intern(manifest, -1);
         (use graph).edge(next, position.line(), position.column(), dependency.alias());
-        if (version !== Bytes("")) {
-            (use checks).expect(ExpectedRelease { owner: file.path(), line: position.line(), column: position.column(),
-                unit: next, name: dependency.packageName(), version: version });
-        }
+        (use details).bind(dependency.directory(), catalog, dependency.requirement(), dependency.packageName(), version);
         return true;
     }
 
-function discoverPackage(use graph: DependencyGraph, use checks: CatalogChecks, view pins: PackagePins, id: i64) -> bool {
+function discoverPackage(use graph: DependencyGraph, use details: PackageDetails, view pins: PackagePins, id: i64, json: bool) -> bool {
     const path = graph.path(id);
     const input = openRead(path);
     const file: SourceFile = readSource(use input, path);
     const manifest = new PackageManifest();
     (use manifest).parse(file.bytes());
     if (manifest.issue() !== ManifestIssue.None) {
-        return manifestError(view file, manifest.position(), manifest.issue());
+        return manifestError(view file, manifest.position(), manifest.issue(), json);
     }
     (use graph).describe(id, manifest.packageName(), manifest.recursiveUnits());
-    (use checks).observe(manifest.packageVersion());
+    (use details).observe(manifest.packageVersion());
     const directory = packageRoot(view graph, id);
     let index = 0;
     while (index < manifest.count()) {
         const dependency: PackageDependency = manifest.dependency(index);
-        if (!resolveDependency(use graph, use checks, view pins, view file, directory, view dependency)) { return false; }
+        if (!resolveDependency(use graph, use details, view pins, view file, directory, view dependency, json)) { return false; }
         index = index + 1;
     }
     (use graph).finishUnit();
     return true;
 }
 
-function validateReleases(view graph: DependencyGraph, view checks: CatalogChecks) -> bool {
-    let index = 0;
-    while (index < checks.count()) {
-        const release: ExpectedRelease = checks.binding(index);
-        if (graph.name(release.unit) !== release.name || checks.version(release.unit) !== release.version) {
-            printPathLocation(release.owner, release.line, release.column);
-            writeError(" PKG038 release manifest name or version differs from its catalog entry\n");
-            return false;
+function validateReleases(view graph: DependencyGraph, view details: PackageDetails, json: bool) -> bool {
+    let owner = 0;
+    while (owner < graph.count()) {
+        let edge = graph.start(owner);
+        while (edge < graph.end(owner)) {
+            const target = graph.destination(edge);
+            if (!details.selectedIdentity(edge, graph.name(target), details.version(target))) {
+                return packageProblem(json, graph.path(owner), graph.line(edge), graph.column(edge), Bytes("PKG038"),
+                    Bytes("release manifest name or version differs from its catalog entry"), true);
+            }
+            edge = edge + 1;
         }
-        index = index + 1;
+        owner = owner + 1;
     }
     return true;
 }
 
-export function resolvePackages(manifest: Bytes, use graph: DependencyGraph, view pins: PackagePins) -> bool {
-    (use graph).intern(regularSourcePath(manifest), -1);
-    const checks = new CatalogChecks();
+// The caller seeds the graph in root declaration order.
+export function resolvePackages(use graph: DependencyGraph, use details: PackageDetails, view pins: PackagePins, json: bool) -> bool {
     let id = 0;
     while (id < graph.count()) {
-        if (!discoverPackage(use graph, use checks, view pins, id)) { return false; }
+        if (!discoverPackage(use graph, use details, view pins, id, json)) { return false; }
         id = id + 1;
     }
-    return validateReleases(view graph, view checks) && checkCycles(view graph, Bytes("package dependency"));
+    return validateReleases(view graph, view details, json) && checkCycles(view graph, GraphCycleKind.PackageDependency, json);
 }
 
 export function packageRoot(view graph: DependencyGraph, id: i64) -> Bytes {

@@ -32,7 +32,8 @@ LOWERED_VALUES = {
 
 
 def run(*arguments, **kwargs):
-    return subprocess.run(arguments, cwd=ROOT, capture_output=True, timeout=90, **kwargs)
+    kwargs.setdefault("cwd", ROOT)
+    return subprocess.run(arguments, capture_output=True, timeout=90, **kwargs)
 
 
 def expect(result, status, message=b"", stdout=b""):
@@ -588,9 +589,25 @@ def check_catalog_dependencies(profile, work, compiler, flags):
         assert old.returncode == 0 and not old.stderr, old
         assert reference_inputs(old) == list(map(os.fsencode, expected)), old
 
+    def verify_plan(*options, cwd=app):
+        old = run(work / "seed", "--lock-plan", *options, cwd=cwd)
+        assert old.returncode == 0 and not old.stderr, old
+        expect(run(compiler, *options, "--lock-plan", cwd=cwd), 0, stdout=old.stdout)
+        return old.stdout
+
     roots = list(dict.fromkeys(series[chosen] for _, chosen in requirements.values())) + [consumer, long, local]
     original = [root_manifest, *(manifest for manifest, _ in roots), source, *(unit for _, unit in roots)]
     verify(original)
+    assert verify_plan().startswith(b"AILA-LOCK-PLAN-1\0package\0" + os.fsencode(root_manifest) + b"\0")
+    workspace = root / "aila.toml"
+    workspace.write_text('# scope\n[workspace]\nmembers = [\n  "app", # primary\n  "local",\n]\ntarget-dir = "shared build"\n')
+    workspace_arguments = ("--workspace", "--manifest-path", workspace)
+    workspace_plan = verify_plan(*workspace_arguments)
+    assert workspace_plan == verify_plan("--manifest-path", workspace) == verify_plan("--workspace")
+    for manifest, directory, switches in ((root_manifest, app, ()), (workspace, root, ("--workspace",))):
+        expected = b"\0".join(map(os.fsencode, (manifest, directory))) + b"\0"
+        expect(run(compiler, "--diagnostics=json", *switches, "--package-location", cwd=app), 0, stdout=expected)
+        expect(run(work / "seed", "--package-location", *switches, cwd=app), 0, stdout=expected)
 
     pins = root / "catalog-pins"
     records = [(root_manifest, alias, catalog, "series", selection)
@@ -608,6 +625,8 @@ def check_catalog_dependencies(profile, work, compiler, flags):
     verify(original, *pin_options)
     verify(original, "--pin-file", pins, "--target", "x86_64-pc-windows-msvc")
     assert pins.read_bytes() == encoded and not (app / "aila.lock").exists()
+    assert verify_plan("--manifest-path", root_manifest, *pin_options).startswith(b"AILA-LOCK-PLAN-1\0package\0")
+    assert verify_plan(*workspace_arguments, *pin_options) == workspace_plan
 
     def reject(code, message, *options, path=root_manifest, line=5):
         prefix = os.fsencode(path) + f":{line}:1: ".encode()
@@ -615,6 +634,10 @@ def check_catalog_dependencies(profile, work, compiler, flags):
         old = reference(*options, "--diagnostics=json")
         assert old.returncode == 2 and not old.stdout, old
         assert json.loads(old.stderr.splitlines()[0])["code"] == code, old
+        result = run(compiler, "--diagnostics=json", "--manifest-path", root_manifest, "--lock-plan", *options)
+        assert result.returncode == 2 and not result.stdout, result
+        issue = json.loads(result.stderr)
+        assert issue["code"] == code and issue["path"] == str(path), result
 
     for data in (encoded[:-1], encoded + encoded.split(b"\0", 1)[1]):
         pins.write_bytes(data)
@@ -644,7 +667,51 @@ def check_catalog_dependencies(profile, work, compiler, flags):
     relocated = latest[0]
     relocated.write_text(relocated.read_text().replace('version = "1.11.0"', 'version = "1.12.0"'))
     reject("PKG038", b"release manifest name or version differs from its catalog entry")
+    relocated.write_text(relocated.read_text().replace('version = "1.12.0"', 'version = "1.11.0"'))
+    check_builder_lock(profile, work, compiler, root_manifest, workspace, latest[1])
+
+    cycle, _ = package(root / "cycle", "cycle", "1", "", dependencies=(
+        'recursive-units = true\n[dependencies]\npeer = { path = "../peer" }\n'
+    ))
+    peer, _ = package(root / "peer", "peer", "1", "", dependencies=(
+        'recursive-units = true\n[dependencies]\ncycle = { path = "../cycle" }\n'
+    ))
+    workspace.write_text('[workspace]\nmembers = ["local", "cycle"]\n')
+    result = run(compiler, "--diagnostics=json", "--lock-plan", *workspace_arguments)
+    assert result.returncode == 2 and not result.stdout, result
+    issue = json.loads(result.stderr)
+    assert issue["code"] == "PKG011" and issue["path"] == str(peer), result
+    old = run(work / "seed", "--diagnostics=json", "--lock-plan", *workspace_arguments)
+    assert old.returncode == 2 and not old.stdout and json.loads(old.stderr)["code"] == "PKG011", old
+    assert cycle.exists()
     print(f"{profile}: catalog ordering, numeric version ranges, package pins and rejections match the reference PASS", flush=True)
+
+
+def check_builder_lock(profile, work, compiler, package, workspace, release_source):
+    checker = work / f"builder-lock-{profile}"
+    build = run(work / "seed", ROOT.parent / "tools/build/tests/lock-check.aila", "-o", checker)
+    assert build.returncode == 0, build
+    for manifest, scope in ((package, "0"), (workspace, "1")):
+        lock = manifest.with_name("aila.lock")
+        seed = work / "seed"
+        expect(run(checker, seed, manifest, scope, "0"), 0)
+        expected = lock.read_bytes()
+        lock.unlink()
+        expect(run(checker, compiler, manifest, scope, "0"), 0)
+        assert lock.read_bytes() == expected
+        expect(run(checker, compiler, manifest, scope, "1"), 0)
+        original = release_source.read_bytes()
+        release_source.write_bytes(original + b"// modified published release\n")
+        try:
+            result = run(checker, compiler, manifest, scope, "1")
+            assert result.returncode == 2 and not result.stdout, result
+            issue = json.loads(result.stderr.splitlines()[0])
+            assert issue["code"] == "LOCK005" and issue["path"] == str(release_source.parent.parent / "aila.toml"), result
+            assert lock.read_bytes() == expected
+        finally:
+            release_source.write_bytes(original)
+        expect(run(checker, compiler, manifest, scope, "1"), 0)
+    print(f"{profile}: builder writes byte-identical locks and rejects changed releases in package and workspace PASS", flush=True)
 
 
 def check_sdk_dependencies(profile, work, compiler, flags):
