@@ -335,11 +335,89 @@ def check_source(profile, work, compiler):
 
     source.write_bytes(b"// letters\nwrite('\xff');")
     expect(run(compiler, "source", "check", source), 2, f"{source}:2:8: invalid UTF-8".encode())
-    for unsupported in (b"#[if target=linux]\nwrite(65);\n#[endif]", b"!#asm x86_64\nret\n!#asm"):
-        source.write_bytes(unsupported)
-        expect(run(compiler, "source", "check", source), 2,
-               f"{source}:1:1: statement is not supported by this compiler yet".encode())
+    source.write_bytes(b"!#asm x86_64\nret\n!#asm")
+    expect(run(compiler, "source", "check", source), 2,
+           f"{source}:1:1: statement is not supported by this compiler yet".encode())
     print(f"{profile}: {len(positive)} source accepts, {len(negative)} matching diagnostic locations, syntax tree and UTF-8 PASS", flush=True)
+    check_conditionals(profile, work, compiler, flags)
+
+
+def check_conditionals(profile, work, compiler, flags):
+    host = "x86_64-unknown-linux-gnu"
+    linux_arm = "aarch64-unknown-linux-gnu"
+    windows = "x86_64-pc-windows-msvc"
+    darwin = "aarch64-apple-darwin"
+    riscv = "riscv64-unknown-linux-gnu"
+    source = work / "conditionals.aila"
+    source.write_text('''// #[if target=unknown]
+write("#[endif]"); /* #[else] */
+if (true) {
+    #[if target=linux]
+        #[if arch=x86_64] write(1); #[elif arch=aarch64] write(2); #[else] write(3); #[endif]
+    #[elif target=windows] write(4);
+    #[elif target=macos] write(5);
+    #[else] const unused = ;
+    #[endif]
+}
+''')
+    for target in (host, linux_arm, windows, darwin, riscv):
+        expect(run(compiler, "source", "check", source, "--target", target), 0)
+        expect(run(work / "seed", *flags, "--check", source, "--target", target), 0)
+    expect(run(compiler, "source", "check", source), 0)
+    expect(run(compiler, "source", "check", source, "--target", "native"), 0)
+    expect(run(compiler, "source", "check", source, "--target", "missing"), 2, b"TARGET001 unknown target 'missing'")
+    expect(run(compiler, "source", "check", source, "--target"), 2, b"usage: ailac core check|roundtrip|graph FILE.alc")
+    expect(run(compiler, "source", "check", source, "--target", host, "extra"), 2, b"usage: ailac core check|roundtrip|graph FILE.alc")
+
+    source.write_text('''#[if target=windows]
+const win = ;
+#[elif target=macos]
+const mac = ;
+#[elif arch=aarch64]
+const arm = ;
+#[elif arch=riscv64]
+const rvc = ;
+#[elif arch=x86_64]
+const x86 = ;
+#[endif]
+''')
+    for target, line in ((windows, 2), (darwin, 4), (linux_arm, 6), (riscv, 8), (host, 10)):
+        expect(run(compiler, "source", "check", source, "--target", target), 2,
+               f"{source}:{line}:13: expected expression".encode())
+        reference = run(work / "seed", *flags, "--check", source, "--target", target, "--diagnostics=json")
+        assert reference.returncode == 2, reference
+        assert json.loads(reference.stderr)["range"]["start"] == {"line": line, "column": 13}, reference
+
+    cases = (
+        ("#[if target=linux\n", 1, 1, 1, "malformed conditional directive"),
+        ("#[if target=linux /* */]\n", 1, 1, 1, "malformed conditional directive"),
+        ("#[select target=linux]\n", 2, 1, 1, "unknown conditional directive"),
+        ("#[endif]\n", 3, 1, 1, "conditional directive has no matching if"),
+        ('write("ёж"); #[if target=linux]\nwrite(1);\n', 4, 1, 14, "unclosed conditional block"),
+        ("const n = 1 + #[if target=linux] 2 #[endif];\n", 5, 1, 15, "conditional branches must contain complete statements or declarations"),
+        ("const n = 1 + #[if target=windows] 2 #[endif];\n", 5, 1, 15, "conditional branches must contain complete statements or declarations"),
+        ("#[if target=linux]\nif (true) {\n#[endif]\n}\n", 5, 3, 1, "conditional branches must contain complete statements or declarations"),
+        ("if (true) {\n#[if target=linux]\n}\n#[endif]\n", 5, 3, 1, "conditional branches must contain complete statements or declarations"),
+        ("#[if target=linux]\n#[else]\n#[else]\n#[endif]\n", 6, 3, 1, "second else in conditional block"),
+        ("#[if target=windows]\n#[else]\n#[elif arch=x86_64]\n#[endif]\n", 7, 3, 1, "elif follows else in conditional block"),
+        ("#[if os=linux]\n#[endif]\n", 8, 1, 1, "unknown conditional key"),
+        ("#[if target=windows]\n#[if target=windwos]\n#[endif]\n#[endif]\n", 9, 2, 1, "unknown conditional value"),
+    )
+    for fixture, code, line, column, message in cases:
+        source.write_bytes(fixture.replace("\n", "\r\n").encode())
+        diagnostic = f"CFG{code:03}"
+        expect(run(compiler, "source", "check", source, "--target", host), 2,
+               f"{source}:{line}:{column}: {diagnostic} {message}".encode())
+        reference = run(work / "seed", *flags, "--check", source, "--target", host, "--diagnostics=json")
+        assert reference.returncode == 2, reference
+        observation = json.loads(reference.stderr)
+        assert observation["code"] == diagnostic and observation["range"]["start"] == {"line": line, "column": column}, (fixture, observation)
+    # The legacy token number for #[ also served as the expression operator and.
+    # A directive following an operand still belongs to the CFG005 boundary check.
+    source.write_text("write(1 #[if target=windows] + 2 #[endif]);\n")
+    expect(run(compiler, "source", "check", source, "--target", host), 2,
+           f"{source}:1:9: CFG005 conditional branches must contain complete statements or declarations".encode())
+    print(f"{profile}: five target selections and {len(cases)} conditional diagnostics match the reference", flush=True)
 
 
 def check_native(profile, work, compiler, linker, catalog, recorded_calls):

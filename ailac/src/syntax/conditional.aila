@@ -1,0 +1,201 @@
+import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
+import { SourceFile } from "../source/files.aila";
+import { TargetDescriptor, targetCount, targetDescriptor } from "../targets/descriptor.aila";
+import { sourceNameEnd } from "./lexer.aila";
+import { SourceTokens, TokenKind } from "./token.aila";
+
+enum DirectiveKind { Unknown, If, Elif, Else, Endif }
+enum BranchState { Searching, Selected, Taken, ElseSelected, ElseSkipped }
+
+class Directive {
+    form: DirectiveKind;
+    selected: bool;
+    problem: SourceIssue;
+
+    init(kind: DirectiveKind, matches: bool, issue: SourceIssue) {
+        self.form = kind;
+        self.selected = matches;
+        self.problem = issue;
+    }
+
+    public method kind(view self) -> DirectiveKind { return self.form; }
+    public method matches(view self) -> bool { return self.selected; }
+    public method issue(view self) -> SourceIssue { return self.problem; }
+}
+
+class ConditionalStack {
+    openings: List<i64>;
+    scopes: List<i64>;
+    states: List<BranchState>;
+    height: i64;
+
+    init(capacity: i64) {
+        const openings = new List<i64> (capacity);
+        const scopes = new List<i64> (capacity);
+        const states = new List<BranchState> (capacity);
+        self.openings = give openings;
+        self.scopes = give scopes;
+        self.states = give states;
+        self.height = 0;
+    }
+
+    method activeAt(view self, index: i64) -> bool {
+        if (index < 0) { return true; }
+        const state = self.states.at(index);
+        return state === BranchState.Selected || state === BranchState.ElseSelected;
+    }
+
+    public method empty(view self) -> bool { return self.height === 0; }
+    public method active(view self) -> bool { return self.activeAt(self.height - 1); }
+    public method parentActive(view self) -> bool { return self.activeAt(self.height - 2); }
+    public method opening(view self) -> i64 { return self.openings.at(self.height - 1); }
+    public method scope(view self) -> i64 { return self.scopes.at(self.height - 1); }
+    public method state(view self) -> BranchState { return self.states.at(self.height - 1); }
+
+    public method start(use self, token: i64, scope: i64, matches: bool) {
+        let state = BranchState.Searching;
+        if (self.active() && matches) { state = BranchState.Selected; }
+        const index = self.height;
+        if (index === self.openings.length()) {
+            (use self.openings).append(token);
+            (use self.scopes).append(scope);
+            (use self.states).append(state);
+        } else {
+            (use self.openings).set(index, token);
+            (use self.scopes).set(index, scope);
+            (use self.states).set(index, state);
+        }
+        self.height = index + 1;
+    }
+
+    public method select(use self, matches: bool, otherwise: bool) {
+        const current = self.state();
+        const selected = self.parentActive() && current === BranchState.Searching && matches;
+        let state = current;
+        if (otherwise) {
+            state = BranchState.ElseSkipped;
+            if (selected) { state = BranchState.ElseSelected; }
+        } else if (selected) { state = BranchState.Selected; }
+        else if (current === BranchState.Selected) { state = BranchState.Taken; }
+        (use self.states).set(self.height - 1, state);
+    }
+
+    public method finish(use self) { self.height = self.height - 1; }
+}
+
+function skipHeaderSpace(view file: SourceFile, start: i64) -> i64 {
+    let cursor = start;
+    while (file.at(cursor) === 32 || file.at(cursor) === 9) { cursor = cursor + 1; }
+    return cursor;
+}
+
+function directiveKind(view file: SourceFile, start: i64, end: i64) -> DirectiveKind {
+    if (file.matches(start, end, Bytes("if"))) { return DirectiveKind.If; }
+    if (file.matches(start, end, Bytes("elif"))) { return DirectiveKind.Elif; }
+    if (file.matches(start, end, Bytes("else"))) { return DirectiveKind.Else; }
+    if (file.matches(start, end, Bytes("endif"))) { return DirectiveKind.Endif; }
+    return DirectiveKind.Unknown;
+}
+
+// Returns 1 for a match, 0 for a known choice of another target, and -1 for an unknown choice.
+function conditionMatch(view file: SourceFile, start: i64, end: i64, os: bool, view target: TargetDescriptor) -> i64 {
+    let selected = target.arch();
+    if (os) { selected = target.os(); }
+    if (file.matches(start, end, selected)) { return 1; }
+    let index = 0;
+    while (index < targetCount()) {
+        const candidate: TargetDescriptor = targetDescriptor(index);
+        let label = candidate.arch();
+        if (os) { label = candidate.os(); }
+        if (file.matches(start, end, label)) { return 0; }
+        index = index + 1;
+    }
+    return -1;
+}
+
+function readDirective(view file: SourceFile, start: i64, end: i64, view target: TargetDescriptor) -> Directive {
+    const word = skipHeaderSpace(view file, start + 2);
+    const afterWord = sourceNameEnd(view file, word);
+    if (afterWord === word) { return new Directive(DirectiveKind.Unknown, false, SourceIssue.MalformedDirective); }
+    const kind = directiveKind(view file, word, afterWord);
+    if (kind === DirectiveKind.Unknown) { return new Directive(kind, false, SourceIssue.UnknownDirective); }
+    let cursor = skipHeaderSpace(view file, afterWord);
+    let selected: bool = true;
+    if (kind === DirectiveKind.If || kind === DirectiveKind.Elif) {
+        const key = cursor;
+        const afterKey = sourceNameEnd(view file, key);
+        const equal = skipHeaderSpace(view file, afterKey);
+        if (key === afterKey || file.at(equal) !== 61) { return new Directive(kind, false, SourceIssue.MalformedDirective); }
+        const choice = skipHeaderSpace(view file, equal + 1);
+        const afterChoice = sourceNameEnd(view file, choice);
+        if (choice === afterChoice) { return new Directive(kind, false, SourceIssue.MalformedDirective); }
+        const os = file.matches(key, afterKey, Bytes("target"));
+        if (!os && !file.matches(key, afterKey, Bytes("arch"))) {
+            return new Directive(kind, false, SourceIssue.UnknownConditionalKey);
+        }
+        const match = conditionMatch(view file, choice, afterChoice, os, view target);
+        if (match < 0) { return new Directive(kind, false, SourceIssue.UnknownConditionalValue); }
+        selected = match === 1;
+        cursor = skipHeaderSpace(view file, afterChoice);
+    }
+    if (cursor + 1 !== end || file.at(cursor) !== 93) { return new Directive(kind, false, SourceIssue.MalformedDirective); }
+    return new Directive(kind, selected, SourceIssue.None);
+}
+
+function applyDirective(use stack: ConditionalStack, view directive: Directive, token: i64, scope: i64) -> SourceIssue {
+    const kind = directive.kind();
+    if (kind === DirectiveKind.If) {
+        (use stack).start(token, scope, directive.matches());
+        return SourceIssue.None;
+    }
+    if (stack.empty()) { return SourceIssue.UnmatchedDirective; }
+    if (stack.scope() !== scope) { return SourceIssue.ConditionalBoundary; }
+    if (kind === DirectiveKind.Endif) { (use stack).finish(); return SourceIssue.None; }
+    const state = stack.state();
+    if (state === BranchState.ElseSelected || state === BranchState.ElseSkipped) {
+        if (kind === DirectiveKind.Else) { return SourceIssue.DuplicateElse; }
+        return SourceIssue.ElifAfterElse;
+    }
+    (use stack).select(directive.matches(), kind === DirectiveKind.Else);
+    return SourceIssue.None;
+}
+
+// Visible markers remain in the selected token stream. The grammar accepts
+// them only between complete statements, even when a branch contributes no tokens.
+export function selectConditionalTokens(view file: SourceFile, view input: SourceTokens, use output: SourceTokens,
+    view target: TargetDescriptor) -> SourceReport {
+        const stack = new ConditionalStack(input.count());
+        let scope = 0;
+        let token = 0;
+        while (token < input.count()) {
+            const kind = input.kind(token);
+            const start = input.start(token);
+            const end = input.end(token);
+            if (kind === TokenKind.Directive) {
+                const directive: Directive = readDirective(view file, start, end, view target);
+                let issue = directive.issue();
+                let visible: bool = stack.active();
+                if (directive.kind() !== DirectiveKind.If) { visible = stack.parentActive(); }
+                if (issue === SourceIssue.None) { issue = applyDirective(use stack, view directive, token, scope); }
+                if (issue !== SourceIssue.None) { return new SourceReport(issue, start, end); }
+                if (visible) { (use output).append(kind, start, end); }
+            } else if (kind === TokenKind.End) {
+                if (!stack.empty()) {
+                    const opening = stack.opening();
+                    return new SourceReport(SourceIssue.UnclosedConditional, input.start(opening), input.end(opening));
+                }
+                (use output).append(kind, start, end);
+            } else if (stack.active()) {
+                if (kind === TokenKind.Symbol && file.matches(start, end, Bytes("{"))) { scope = scope + 1; }
+                else if (kind === TokenKind.Symbol && file.matches(start, end, Bytes("}"))) {
+                    scope = scope - 1;
+                    if (!stack.empty() && scope < stack.scope()) {
+                        return new SourceReport(SourceIssue.ConditionalBoundary, start, end);
+                    }
+                }
+                (use output).append(kind, start, end);
+            }
+            token = token + 1;
+        }
+        return new SourceReport(SourceIssue.None, file.length(), file.length());
+    }
