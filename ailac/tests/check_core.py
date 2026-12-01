@@ -350,6 +350,7 @@ def check_source(profile, work, compiler):
     expect(run(compiler, "source", "check", source), 2,
            f"{source}:1:1: statement is not supported by this compiler yet".encode())
     print(f"{profile}: {len(positive)} source accepts, {len(negative)} matching diagnostic locations, syntax tree and UTF-8 PASS", flush=True)
+    check_source_compilation(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -360,6 +361,119 @@ def check_source(profile, work, compiler):
     check_object_syntax(profile, work, compiler, flags)
     check_value_syntax(profile, work, compiler, flags)
     check_self_source_graph(profile, work, compiler, flags)
+
+
+
+def check_source_compilation(profile, work, compiler, flags):
+    fixture = work / "scalar-script.aila"
+    image = work / "scalar-script"
+    reference = work / "reference-script"
+    cases = (
+        ("empty script", "", b"", (0, b"", b"")),
+        ("block scopes", """
+let value = 65;
+{ const value = value + 1; write(value); }
+{ let value = 67; value = value + 1; write(value); }
+write(value);
+""", b"", (0, b"BDA", b"")),
+        ("branches and nested loop control", """
+let counter = 0;
+while (counter < 4) {
+    counter = counter + 1;
+    if (counter === 2) { continue; }
+    let next = 0;
+    while (true) {
+        next = next + 1;
+        if (next >= 2) { break; }
+        write(counter + 64);
+    }
+    if (counter > 2) { break; }
+}
+if (false) { fail(); } else if (counter <= 3) { write(68); } else { fail(); }
+""", b"", (0, b"ACD", b"")),
+        ("short-circuit and evaluation order", """
+write(65 + i64(false && fail()));
+write(65 + i64(9 || fail()));
+write(66 + i64(true && -7));
+write(68 + i64(false || 0));
+write((read() - read()) + 70);
+""", b"AC", (0, b"ABCDD", b"")),
+        ("boolean storage and casts", """
+let permissive = false;
+permissive = 65;
+write(permissive);
+let strict: bool = bool(90);
+strict = !strict;
+const flag = !strict;
+write(i64(flag) + 65);
+""", b"", (0, b"AB", b"")),
+        ("byte streams and grouped literal", 'write(("кот\\n\\0")); write(writeError("!\\t") + read());',
+         b"Z", (0, "кот\n\0Z".encode(), b"!\t")),
+        ("signed operations", """
+const low = -9223372036854775808i64;
+const high = 0x7fffffffffffffffi64;
+if (low < high && high !== low && high + 1 === low) { write(65); }
+write(67 + -9 % 4);
+write(69 + -9 / 4);
+""", b"", (0, b"ABC", b"")),
+        ("selected target tokens", """
+#[if arch=x86_64]
+const byte = 65;
+#[else]
+function unsupported() {}
+#[endif]
+write(byte);
+""", b"", (0, b"A", b"")),
+        ("division failure", "write(65); writeError(66); write(10 / (read() - 48));",
+         b"0", (2, b"", b"Bdivision by zero or overflow\n")),
+        ("write range failure", "write(65); write(256);", b"", (2, b"", b"write expects a byte in 0..256\n")),
+        ("fail discards buffered stdout", "write(65); writeError(66); fail();",
+         b"", (2, b"", b"Bprogram rejected its input (fail)\n")),
+    )
+    for name, source, input_data, expected in cases:
+        fixture.write_text(source)
+        expect(run(compiler, "source", "compile", fixture, image, "--target", "x86_64-unknown-linux-gnu"), 0)
+        expect(run(work / "seed", *flags, fixture, "-o", reference), 0)
+        assert stat.S_IMODE(image.stat().st_mode) == 0o755
+        for executable in (image, reference):
+            result = run(executable, input=input_data)
+            assert (result.returncode, result.stdout, result.stderr) == expected, (name, result)
+    expect(run(compiler, "source", "compile", fixture, "-"), 0, stdout=image.read_bytes())
+    previous = image.read_bytes()
+
+    errors = (
+        ("write(^missing);", "unknown variable 'missing'"),
+        ("{ let scoped = 65; } write(^scoped);", "unknown variable 'scoped'"),
+        ("let duplicate = 1; ^let duplicate = 2;", "duplicate variable 'duplicate'"),
+        ("const fixed = 1; ^fixed = 2;", "cannot assign to const 'fixed'"),
+        ("let flag: bool = ^1;", "TYPE001 expected 'bool', found 'i64'"),
+        ("const tooBig = ^9223372036854775808i64;", "INT001 signed literal exceeds its type range"),
+        ("^write();", "wrong number of arguments 'write'"),
+    )
+    for marked, message in errors:
+        before, after = marked.split("^")
+        fixture.write_text(before + after)
+        location = f"1:{len(before) + 1}: {message}".encode()
+        expect(run(compiler, "source", "compile", fixture, image), 2, os.fsencode(fixture) + b":" + location)
+        expect(run(work / "seed", *flags, "--check", fixture), 2, location)
+        assert image.read_bytes() == previous
+
+    fixture.write_text("function unsupported() {}")
+    expect(run(compiler, "source", "compile", fixture, image), 2,
+           f"{fixture}:1:1: construct is not supported by source compilation yet".encode())
+    fixture.write_text("write(65);")
+    expect(run(compiler, "source", "compile", fixture, image, "--target", "aarch64-apple-darwin"), 2,
+           b"ailac: source compilation currently supports Linux x86-64")
+    for count in (80, 120):
+        fixture.write_text("{ const x = 1; } " * count + "write(65);")
+        expect(run(compiler, "source", "compile", fixture, image), 0)
+        expect(run(image), 0, stdout=b"A")
+    previous = image.read_bytes()
+    fixture.write_text("".join(f"const local{index} = 0;\n" for index in range(65)))
+    expect(run(compiler, "source", "compile", fixture, image), 2,
+           f"{fixture}:65:17: native Core slot capacity exceeded".encode())
+    assert image.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential source compilations, semantics, slot reuse and publication PASS", flush=True)
 
 
 def check_dependencies(profile, work, compiler, flags):

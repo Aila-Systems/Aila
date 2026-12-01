@@ -1,0 +1,237 @@
+import { byteAt, byteLength } from "std/bytes";
+import { CoreOperation, instructionOpcode } from "../core/instructions.aila";
+import { CoreProgram } from "../core/program.aila";
+import { isCoreSlot } from "../core/slots.aila";
+import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
+import { ScalarCall, ScalarFacts, ScalarType } from "../semantics/scalar_facts.aila";
+import { SourceFile } from "../source/files.aila";
+import { decodeSourceString } from "../syntax/literals.aila";
+import { SyntaxOperator } from "../syntax/operators.aila";
+import { SyntaxKind, SyntaxTree } from "../syntax/tree.aila";
+import { CoreBranches } from "./branches.aila";
+
+record LoopLabels { head: i64; exit: i64; }
+
+class ScalarLowering {
+    branches: CoreBranches;
+    overflow: i64;
+
+    init(nodes: i64) {
+        const branches = new CoreBranches(nodes);
+        self.branches = give branches;
+        self.overflow = -1;
+    }
+
+    public method label(use self) -> i64 { return (use self.branches).newLabel(); }
+    public method bind(use self, view core: CoreProgram, label: i64) { (use self.branches).bind(view core, label); }
+    public method jump(use self, use core: CoreProgram, label: i64) { (use self.branches).jump(use core, label); }
+    public method jumpIfZero(use self, use core: CoreProgram, slot: i64, label: i64) {
+        (use self.branches).jumpIfZero(use core, slot, label);
+    }
+    public method resolve(view self, use core: CoreProgram) { self.branches.resolve(use core); }
+
+    public method requireSlot(use self, slot: i64, node: i64) {
+        if (!isCoreSlot(slot)) { self.overflow = node; throw -34; }
+    }
+    public method exhaustedNode(view self) -> i64 { return self.overflow; }
+}
+
+function emit(use core: CoreProgram, operation: CoreOperation, first: i64, second: i64, third: i64) {
+    (use core).appendInstruction(instructionOpcode(operation), first, second, third);
+}
+
+function invert(use core: CoreProgram, destination: i64, scratch: i64) {
+    emit(use core, CoreOperation.Lit, scratch, 0, 0);
+    emit(use core, CoreOperation.Eq, destination, destination, scratch);
+}
+
+function normalize(use core: CoreProgram, destination: i64, scratch: i64) {
+    invert(use core, destination, scratch);
+    emit(use core, CoreOperation.Eq, destination, destination, scratch);
+}
+
+function lowerLogical(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64, conjunction: bool) {
+        const done = (use lowering).label();
+        if (conjunction) { (use lowering).jumpIfZero(use core, target, done); }
+        else {
+            const rightOperand = (use lowering).label();
+            (use lowering).jumpIfZero(use core, target, rightOperand);
+            emit(use core, CoreOperation.Lit, target, 1, 0);
+            (use lowering).jump(use core, done);
+            (use lowering).bind(view core, rightOperand);
+        }
+        const right = tree.third(node);
+        lowerValue(view file, view tree, view facts, use lowering, use core, right, target);
+        if (facts.valueType(right) !== ScalarType.Boolean) {
+            (use lowering).requireSlot(target + 1, right);
+            normalize(use core, target, target + 1);
+        }
+        (use lowering).bind(view core, done);
+    }
+
+function binaryOperation(operator: SyntaxOperator) -> CoreOperation {
+    if (operator === SyntaxOperator.Add) { return CoreOperation.Add; }
+    if (operator === SyntaxOperator.Subtract) { return CoreOperation.Sub; }
+    if (operator === SyntaxOperator.Multiply) { return CoreOperation.Mul; }
+    if (operator === SyntaxOperator.Divide) { return CoreOperation.Div; }
+    if (operator === SyntaxOperator.Remainder) { return CoreOperation.Rem; }
+    if (operator === SyntaxOperator.Equal || operator === SyntaxOperator.NotEqual) { return CoreOperation.Eq; }
+    return CoreOperation.Lt;
+}
+
+function lowerBinary(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64, operator: SyntaxOperator) {
+        lowerValue(view file, view tree, view facts, use lowering, use core, tree.second(node), target);
+        if (operator === SyntaxOperator.And || operator === SyntaxOperator.Or) {
+            lowerLogical(view file, view tree, view facts, use lowering, use core, node, target, operator === SyntaxOperator.And);
+            return;
+        }
+        const scratch = target + 1;
+        lowerValue(view file, view tree, view facts, use lowering, use core, tree.third(node), scratch);
+        let left = target;
+        let right = scratch;
+        if (operator === SyntaxOperator.Greater || operator === SyntaxOperator.LessEqual) {
+            left = scratch;
+            right = target;
+        }
+        emit(use core, binaryOperation(operator), target, left, right);
+        if (operator === SyntaxOperator.NotEqual || operator === SyntaxOperator.LessEqual || operator === SyntaxOperator.GreaterEqual) {
+            invert(use core, target, scratch);
+        }
+    }
+
+function writeLiteral(view file: SourceFile, view tree: SyntaxTree, use core: CoreProgram, node: i64,
+    target: i64, operation: CoreOperation) {
+        let literal = node;
+        while (tree.kind(literal) === SyntaxKind.Group) { literal = tree.first(literal); }
+        const bytes = decodeSourceString(view file, tree.start(literal), tree.end(literal));
+        let offset = 0;
+        while (offset < byteLength(bytes)) {
+            emit(use core, CoreOperation.Lit, target, byteAt(bytes, offset), 0);
+            emit(use core, operation, target, 0, 0);
+            offset = offset + 1;
+        }
+    }
+
+function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
+        const kind = facts.callKind(node);
+        if (kind === ScalarCall.Read) { emit(use core, CoreOperation.Read, target, 0, 0); return; }
+        const argumentNode = tree.second(node);
+        if (kind === ScalarCall.Fail) { emit(use core, CoreOperation.Fail, 0, 0, 0); }
+        else if (kind === ScalarCall.ToBoolean || kind === ScalarCall.ToInteger) {
+            lowerValue(view file, view tree, view facts, use lowering, use core, argumentNode, target);
+            if (kind === ScalarCall.ToBoolean && facts.valueType(argumentNode) !== ScalarType.Boolean) {
+                (use lowering).requireSlot(target + 1, node);
+                normalize(use core, target, target + 1);
+            }
+            return;
+        } else {
+            let operation = CoreOperation.Write;
+            if (kind === ScalarCall.WriteError) { operation = CoreOperation.Diag; }
+            if (facts.valueType(argumentNode) === ScalarType.StringLiteral) {
+                writeLiteral(view file, view tree, use core, argumentNode, target, operation);
+            } else {
+                lowerValue(view file, view tree, view facts, use lowering, use core, argumentNode, target);
+                emit(use core, operation, target, 0, 0);
+            }
+        }
+        emit(use core, CoreOperation.Lit, target, 0, 0);
+    }
+
+function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
+        (use lowering).requireSlot(target, node);
+        const kind = tree.kind(node);
+        if (kind === SyntaxKind.Integer) { emit(use core, CoreOperation.Lit, target, facts.value(node), 0); }
+        else if (kind === SyntaxKind.True) { emit(use core, CoreOperation.Lit, target, 1, 0); }
+        else if (kind === SyntaxKind.False) { emit(use core, CoreOperation.Lit, target, 0, 0); }
+        else if (kind === SyntaxKind.Name) { emit(use core, CoreOperation.Mov, target, facts.value(node), 0); }
+        else if (kind === SyntaxKind.Group) {
+            lowerValue(view file, view tree, view facts, use lowering, use core, tree.first(node), target);
+        } else if (kind === SyntaxKind.Call) {
+            lowerCall(view file, view tree, view facts, use lowering, use core, node, target);
+        } else {
+            const operator = facts.operator(node);
+            if (kind === SyntaxKind.Binary) {
+                lowerBinary(view file, view tree, view facts, use lowering, use core, node, target, operator);
+            } else if (kind === SyntaxKind.Unary) {
+                lowerValue(view file, view tree, view facts, use lowering, use core, tree.second(node), target);
+                (use lowering).requireSlot(target + 1, node);
+                if (operator === SyntaxOperator.Not) { invert(use core, target, target + 1); }
+                else {
+                    emit(use core, CoreOperation.Lit, target + 1, 0, 0);
+                    emit(use core, CoreOperation.Sub, target, target + 1, target);
+                }
+            } else { throw -22; }
+        }
+    }
+
+function lowerControl(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, locals: i64, loop: LoopLabels) {
+        if (tree.kind(node) === SyntaxKind.While) {
+            const head = (use lowering).label();
+            const exit = (use lowering).label();
+            (use lowering).bind(view core, head);
+            lowerValue(view file, view tree, view facts, use lowering, use core, tree.first(node), locals);
+            (use lowering).jumpIfZero(use core, locals, exit);
+            const nested = LoopLabels { head: head, exit: exit };
+            lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(node), locals, nested);
+            (use lowering).jump(use core, head);
+            (use lowering).bind(view core, exit);
+            return;
+        }
+        const skipped = (use lowering).label();
+        lowerValue(view file, view tree, view facts, use lowering, use core, tree.first(node), locals);
+        (use lowering).jumpIfZero(use core, locals, skipped);
+        lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(node), locals, loop);
+        const alternative = tree.third(node);
+        if (alternative < 0) { (use lowering).bind(view core, skipped); return; }
+        const done = (use lowering).label();
+        (use lowering).jump(use core, done);
+        (use lowering).bind(view core, skipped);
+        lowerStatement(view file, view tree, view facts, use lowering, use core, alternative, locals, loop);
+        (use lowering).bind(view core, done);
+    }
+
+function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, locals: i64, loop: LoopLabels) {
+        const kind = tree.kind(node);
+        if (kind === SyntaxKind.Block) {
+            let slot = locals;
+            let child = tree.first(node);
+            while (child >= 0) {
+                lowerStatement(view file, view tree, view facts, use lowering, use core, child, slot, loop);
+                if (tree.kind(child) === SyntaxKind.Let || tree.kind(child) === SyntaxKind.Const) { slot = slot + 1; }
+                child = tree.next(child);
+            }
+        } else if (kind === SyntaxKind.Const || kind === SyntaxKind.Let) {
+            lowerValue(view file, view tree, view facts, use lowering, use core, tree.second(node), locals);
+        } else if (kind === SyntaxKind.Assign) {
+            lowerValue(view file, view tree, view facts, use lowering, use core, tree.second(node), locals);
+            emit(use core, CoreOperation.Mov, facts.value(tree.first(node)), locals, 0);
+        } else if (kind === SyntaxKind.If || kind === SyntaxKind.While) {
+            lowerControl(view file, view tree, view facts, use lowering, use core, node, locals, loop);
+        } else if (kind === SyntaxKind.Break) { (use lowering).jump(use core, loop.exit); }
+        else if (kind === SyntaxKind.Continue) { (use lowering).jump(use core, loop.head); }
+        else if (kind === SyntaxKind.Expression) {
+            lowerValue(view file, view tree, view facts, use lowering, use core, tree.first(node), locals);
+        } else { throw -22; }
+    }
+
+export function lowerScalarProgram(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use core: CoreProgram) -> SourceReport {
+        const lowering = new ScalarLowering(tree.count());
+        const noLoop = LoopLabels { head: -1, exit: -1 };
+        try {
+            lowerStatement(view file, view tree, view facts, use lowering, use core, tree.count() - 1, 0, noLoop);
+            emit(use core, CoreOperation.Halt, 0, 0, 0);
+            lowering.resolve(use core);
+        } catch (error) {
+            const node = lowering.exhaustedNode();
+            if (node < 0) { throw error; }
+            return new SourceReport(SourceIssue.ScalarSlotExhaustion, tree.start(node), tree.end(node));
+        }
+        return new SourceReport(SourceIssue.None, file.length(), file.length());
+    }

@@ -175,12 +175,12 @@ def generate_instructions(catalog):
     lines.extend(("}", "", "export function instructionOperation(opcode: u32) -> CoreOperation {"))
     for opcode, name in operations:
         lines.append(f"    if (opcode === {opcode}u32) {{ return CoreOperation.{name}; }}")
-    lines.extend((
-        "    return CoreOperation.Unknown;",
-        "}",
-        "",
-        "export function instructionTransfer(opcode: u32) -> CoreTransfer {",
-    ))
+    lines.extend(("    return CoreOperation.Unknown;", "}", ""))
+    lines.append("export function instructionOpcode(operation: CoreOperation) -> u32 {")
+    for opcode, name in operations:
+        lines.append(f"    if (operation === CoreOperation.{name}) {{ return {opcode}u32; }}")
+    lines.extend(("    throw -22;", "}", ""))
+    lines.append("export function instructionTransfer(opcode: u32) -> CoreTransfer {")
     for transfer, kind in TRANSFERS.items():
         if by_transfer[transfer]:
             lines.append(f"    if ({opcode_test(by_transfer[transfer])}) {{ return CoreTransfer.{kind}; }}")
