@@ -46,6 +46,69 @@ def reference_program(work):
     return bytecode
 
 
+def flow_fixture(catalog, *instructions):
+    opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
+    records = []
+    for instruction in instructions:
+        name, *operands = (instruction,) if isinstance(instruction, str) else instruction
+        records.append(struct.pack("<IIII", opcodes[name], *operands, *([0] * (3 - len(operands)))))
+    return HEADER + b"".join(records)
+
+
+def check_flow(profile, work, compiler, catalog):
+    verifier = work / "verify-handlers"
+    flags = ("--release",) if profile == "release" else ()
+    build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
+                ROOT / "tests/verify_handlers.aila", "-o", verifier)
+    assert build.returncode == 0, (build.args, build.stderr)
+
+    fixture = work / "flow.alc"
+    fixture.write_bytes(flow_fixture(
+        catalog, ("try", 8), ("call", 10), ("apply", 12), ("spawn", 14), "endtry", "halt",
+        ("jmp", 5), "fail", ("write", 0), "halt", ("lit", 0, 65), "ret", ("jz", 0, 13), "ret", ("throw", 0),
+    ))
+    output = run(compiler, "core", "graph", fixture)
+    expected = (
+        "block\t0\t1\tmay-raise\nedge\t0\t8\thandler-entry\nedge\t0\t1\tnext\n"
+        "block\t1\t2\tmay-raise\nedge\t1\t10\tcall-shared\nedge\t1\t2\tresume\n"
+        "block\t2\t3\tmay-raise\nedge\t2\t12\tcall-framed\nedge\t2\t3\tresume\n"
+        "block\t3\t4\tmay-raise\nedge\t3\t14\tspawn\nedge\t3\t4\tnext\n"
+        "block\t4\t5\tplain\nedge\t4\t5\tnext\nblock\t5\t6\tplain\n"
+        "block\t6\t7\tplain\nedge\t6\t5\tjump\nblock\t7\t8\tmay-raise\n"
+        "block\t8\t9\tmay-raise\nedge\t8\t9\tnext\nblock\t9\t10\tplain\n"
+        "block\t10\t12\tplain\nblock\t12\t13\tplain\nedge\t12\t13\tbranch\nedge\t12\t13\tnext\n"
+        "block\t13\t14\tplain\nblock\t14\t15\tmay-raise\n"
+    ).encode()
+    expect(output, 0, stdout=expected)
+    expect(run(verifier, fixture), 0)
+
+    fixture.write_bytes(flow_fixture(
+        catalog, ("try", 10), ("try", 6), ("apply", 12), "endtry", ("jmp", 8), "fail",
+        ("throw", 0), "halt", "endtry", "halt", ("write", 0), "halt", ("lit", 0, 65), ("throw", 0),
+    ))
+    expect(run(verifier, fixture), 0)
+    fixture.write_bytes(flow_fixture(catalog, ("jmp", 0)))
+    expect(run(verifier, fixture), 0)
+
+    failures = (
+        (("endtry", "halt"), (), b"0: endtry has no local handler"),
+        ((("try", 4), "ret", "endtry", "halt", "halt"), (), b"1: return leaves a local handler active"),
+        ((("jz", 0, 4), ("try", 5), ("jmp", 4), "endtry", "halt", "halt"),
+         (), b"2: control paths disagree on active handlers"),
+        ((("jz", 0, 3), ("try", 7), ("jmp", 5), ("try", 7), ("jmp", 5), "endtry", "halt", "halt"),
+         (), b"2: control paths disagree on active handlers"),
+        ((("try", 0),), (), b"0: fallthrough leaves a local handler active"),
+        (("halt",), ("3",), b"3: entry outside the block layout"),
+        (("halt", ("lit", 0, 1), ("lit", 1, 2), "endtry", "halt"), ("2",), b"3: endtry has no local handler"),
+    )
+    for instructions, entries, message in failures:
+        data = flow_fixture(catalog, *instructions)
+        fixture.write_bytes(data)
+        expect(run(compiler, "core", "roundtrip", fixture), 0, stdout=data)
+        expect(run(verifier, fixture, *entries), 2, b"Core flow instruction " + message)
+    print(f"{profile}: block graph and {len(failures)} lowered handler rejections PASS", flush=True)
+
+
 def check_profile(profile, work, reference, catalog):
     build = run("sh", ROOT / "bootstrap/build.sh", profile)
     assert build.returncode == 0, (build.args, build.stderr)
@@ -71,7 +134,7 @@ def check_profile(profile, work, reference, catalog):
         expect(run(compiler, "core", "check", fixture), 2, message)
         expect(run(compiler, "core", "roundtrip", fixture), 2, message)
     expect(run(compiler, "core", "check", work / "absent.alc"), 2, b"ailac: cannot read the AILCORE input")
-    expect(run(compiler, "core", "check", reference, "extra"), 2, b"usage: ailac core check|roundtrip FILE.alc")
+    expect(run(compiler, "core", "check", reference, "extra"), 2, b"usage: ailac core check|roundtrip|graph FILE.alc")
 
     instructions = []
     rejected = 0
@@ -98,6 +161,7 @@ def check_profile(profile, work, reference, catalog):
     fixture.write_bytes(historical)
     expect(run(compiler, "core", "roundtrip", fixture), 0, stdout=historical)
     print(f"{profile}: {len(catalog)} opcodes, {rejected} operand rejections and byte-identical roundtrips PASS", flush=True)
+    check_flow(profile, work, compiler, catalog)
 
 
 if __name__ == "__main__":

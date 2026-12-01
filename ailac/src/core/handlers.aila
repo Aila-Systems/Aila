@@ -1,0 +1,110 @@
+import { CoreBlocks, CoreEdge, continuationEdge, targetEdge, targetInstruction } from "./flow.aila";
+import { CoreTransfer, instructionMayRaise, instructionTransfer } from "./instructions.aila";
+import { CoreProgram } from "./program.aila";
+import { CoreCheckIssue, CoreCheckReport } from "../diagnostics/core.aila";
+
+function inheritedContext() -> i64 { return 0; }
+function pendingContext() -> i64 { return -1; }
+function openedContext(block: i64) -> i64 { return block + 1; }
+function openingBlock(context: i64) -> i64 { return context - 1; }
+
+class HandlerAnalysis {
+    contexts: List<i64>;
+    pending: List<i64>;
+
+    init(blocks: i64) {
+        const contexts = new List<i64> (blocks);
+        let block = 0;
+        while (block < blocks) {
+            (use contexts).append(pendingContext());
+            block = block + 1;
+        }
+        const pending = new List<i64> (blocks);
+        self.contexts = give contexts;
+        self.pending = give pending;
+    }
+
+    public method context(view self, block: i64) -> i64 { return self.contexts.at(block); }
+    public method queued(view self) -> i64 { return self.pending.length(); }
+    public method queuedBlock(view self, index: i64) -> i64 { return self.pending.at(index); }
+
+    public method arrive(use self, block: i64, context: i64) -> bool {
+        const previous = self.context(block);
+        if (previous !== pendingContext()) { return previous === context; }
+        (use self.contexts).set(block, context);
+        (use self.pending).append(block);
+        return true;
+    }
+}
+
+function catchDestination(view program: CoreProgram, view blocks: CoreBlocks, context: i64) -> i64 {
+    const instruction = blocks.end(openingBlock(context)) - 1;
+    return blocks.blockAt(targetInstruction(view program, instruction));
+}
+
+function verifyBlock(view program: CoreProgram, view blocks: CoreBlocks, use analysis: HandlerAnalysis, block: i64) -> CoreCheckIssue {
+    const instruction = blocks.end(block) - 1;
+    const opcode = program.opcode(instruction);
+    const transfer = instructionTransfer(opcode);
+    let context = analysis.context(block);
+    if (context !== inheritedContext() && instructionMayRaise(opcode)) {
+        const handler = catchDestination(view program, view blocks, context);
+        const enclosing = analysis.context(openingBlock(context));
+        if (!(use analysis).arrive(handler, enclosing)) { return CoreCheckIssue.HandlerContextConflict; }
+    }
+
+    const explicit = targetEdge(transfer);
+    if (explicit !== CoreEdge.None) {
+        const target = blocks.blockAt(targetInstruction(view program, instruction));
+        let targetContext = context;
+        if (explicit === CoreEdge.Call || explicit === CoreEdge.Apply || explicit === CoreEdge.Spawn) {
+            targetContext = inheritedContext();
+        }
+        if (!(use analysis).arrive(target, targetContext)) { return CoreCheckIssue.HandlerContextConflict; }
+    }
+
+    if (transfer === CoreTransfer.OpenHandler) { context = openedContext(block); }
+    if (transfer === CoreTransfer.CloseHandler) {
+        if (context === inheritedContext()) { return CoreCheckIssue.UnmatchedEndTry; }
+        context = analysis.context(openingBlock(context));
+    }
+    if (transfer === CoreTransfer.Return && context !== inheritedContext()) { return CoreCheckIssue.ReturnAcrossHandler; }
+
+    if (continuationEdge(transfer) !== CoreEdge.None) {
+        const next = block + 1;
+        if (next === blocks.count()) {
+            if (context !== inheritedContext()) { return CoreCheckIssue.FallthroughAcrossHandler; }
+        } else if (!(use analysis).arrive(next, context)) { return CoreCheckIssue.HandlerContextConflict; }
+    }
+    return CoreCheckIssue.None;
+}
+
+// Lowered functions have statically nested local handlers. A callee inherits
+// its caller's handlers dynamically, outside the local stack verified here.
+export function verifyLoweredHandlers(view program: CoreProgram, view blocks: CoreBlocks, view entries: List<i64>) -> CoreCheckReport {
+    const analysis = new HandlerAnalysis(blocks.count());
+    let issue = CoreCheckIssue.None;
+    let instruction = -1;
+    if (blocks.count() > 0) { (use analysis).arrive(0, inheritedContext()); }
+    let entry = 0;
+    while (entry < entries.length()) {
+        const target = entries.at(entry);
+        const block = blocks.blockAt(target);
+        if (block < 0 || blocks.start(block) !== target) {
+            issue = CoreCheckIssue.InvalidFunctionEntry;
+            instruction = target;
+            break;
+        }
+        (use analysis).arrive(block, inheritedContext());
+        entry = entry + 1;
+    }
+    let cursor = 0;
+    while (issue === CoreCheckIssue.None && cursor < analysis.queued()) {
+        const block = analysis.queuedBlock(cursor);
+        issue = verifyBlock(view program, view blocks, use analysis, block);
+        if (issue !== CoreCheckIssue.None) { instruction = blocks.end(block) - 1; }
+        cursor = cursor + 1;
+    }
+    const report = new CoreCheckReport(issue, instruction);
+    return give report;
+}
