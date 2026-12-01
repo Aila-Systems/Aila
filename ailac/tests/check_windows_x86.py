@@ -13,7 +13,8 @@ from check_core import (
     check_directory_entry_sources, check_file_sources, check_float_sources, check_native_command_pipe,
     check_native_file_streams, check_owned_resource_diagnostics,
     check_compact_calls, check_signed_power_division,
-    check_raw_file_runtime, check_raw_process_runtime, check_raw_stream_calls, check_socket_sources, expect, flow_fixture, run,
+    check_raw_arenas, check_raw_file_runtime, check_raw_process_runtime, check_raw_stream_calls, check_socket_sources,
+    expect, flow_fixture, run,
 )
 from native_scalar_cases import SCALAR_CASES
 from native_sdk import check_self_host, compile_package
@@ -313,6 +314,8 @@ def check(compiler, runner, profile, *, self_host=False):
         print(f"{profile}: PE headers, imports, AILCORE publication and rejection PASS", flush=True)
         check_values(work, compiler, runner, flags)
         print(f"{profile}: record arena growth, bytes, buffers, collections and UTF-8 PASS", flush=True)
+        check_raw_arenas(profile, work, compiler, flags, target=target, runner=(runner,),
+                         suffix=".exe", address_space_limit=False)
         check_streams(work, compiler, runner, flags)
         print(f"{profile}: Unicode stream paths, replacement, binary data and preserved output PASS", flush=True)
         check_float_sources(profile, work, compiler, flags, target=target, runner=(runner,))

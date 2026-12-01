@@ -3075,7 +3075,7 @@ def check_raw_process_runtime(profile, work, compiler, flags, *, target=(), runn
     print(f"{profile}: raw capture, exec, redirected diagnostics and timed process groups PASS", flush=True)
 
 
-def check_raw_arenas(profile, work, compiler, flags, *, target=(), runner=()):
+def check_raw_arenas(profile, work, compiler, flags, *, target=(), runner=(), suffix="", address_space_limit=True):
     import resource
 
     source = work / "raw-arenas.aila"
@@ -3088,7 +3088,9 @@ if (linuxIo(56, 0, 1, 0) !== 0 || linuxIo(58, 0, 511, -7) !== 0 ||
 if (linuxIo(56, 14, 1, 0) !== 0 || linuxIo(57, 14, 511, 0) !== 0 || linuxIo(58, 14, 511, 65) !== 0 ||
     linuxIo(56, 0, 513, 0) !== 0 || linuxIo(57, 0, 512, 0) !== 0 || linuxIo(57, 0, 511, 0) !== -7 ||
     linuxIo(56, 0, 1, 0) !== 0 || linuxIo(58, 0, 1023, 66) !== 0 || linuxIo(57, 0, 1024, 0) !== -22) { fail(); }
-if (linuxIo(56, 0, 128 * 1024 * 1024, 0) !== -12 || linuxIo(57, 0, 1023, 0) !== 66 ||
+let excess = 1152921504606846464i64;
+if (read() === 1) { excess = 128 * 1024 * 1024; }
+if (linuxIo(56, 0, excess, 0) !== -12 || linuxIo(57, 0, 1023, 0) !== 66 ||
     linuxIo(57, 0, 1024, 0) !== -22) { fail(); }
 memory[100] = 14;
 memory[101] = 511;
@@ -3097,7 +3099,7 @@ write(linuxIo(57, 100));
 write(linuxIo(57, 0, 1023, 0));
 ''')
     reference = work / "reference-raw-arenas"
-    image = work / "native-raw-arenas"
+    image = work / ("native-raw-arenas" + suffix)
     expect(run(work / "seed", *flags, source, "-o", reference), 0)
     expect(run(compiler, "source", "compile", source, image, *target), 0)
     # Leave room for QEMU and the small initial mappings. A 1 GiB growth
@@ -3105,9 +3107,11 @@ write(linuxIo(57, 0, 1023, 0));
     limit = 512 * 1024 * 1024
     def limit_memory():
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
-    for command in ((reference,), (*runner, image)):
-        expect(run(*command, preexec_fn=limit_memory), 0, stdout=b"AB")
-    print(f"{profile}: raw arena bounds, rounded growth, isolation and allocation failure match the reference PASS", flush=True)
+    expect(run(reference, input=b"\1", preexec_fn=limit_memory), 0, stdout=b"AB")
+    expect(run(*runner, image, input=b""), 0, stdout=b"AB")
+    if address_space_limit:
+        expect(run(*runner, image, input=b"\1", preexec_fn=limit_memory), 0, stdout=b"AB")
+    print(f"{profile}: raw arena bounds, rounded growth, isolation and allocation failure PASS", flush=True)
 
 
 def check_directory_entry_sources(profile, work, compiler, flags, *, target=(), runner=(),
