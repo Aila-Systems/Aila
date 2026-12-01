@@ -2,7 +2,8 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-reference=${AILA_REFERENCE_ROOT:-"$root/.."}
+repository=$(CDPATH= cd -- "$root/.." && pwd)
+reference=${AILA_REFERENCE_ROOT:-"$repository"}
 profile=${1:-debug}
 case "$profile" in
     debug|release) ;;
@@ -13,7 +14,7 @@ if [ "$#" -gt 1 ]; then
     exit 2
 fi
 
-destination=$root/target/$profile
+destination=$repository/target/ailac-rewrite/$profile
 mkdir -p "$destination"
 work=$(mktemp -d "$destination/.build.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT

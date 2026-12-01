@@ -288,7 +288,7 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
 def check_profile(profile, work, reference, linker, catalog):
     build = run("sh", ROOT / "bootstrap/build.sh", profile)
     assert build.returncode == 0, (build.args, build.stderr)
-    compiler = ROOT / "target" / profile / "ailac"
+    compiler = Path(os.fsdecode(build.stdout.rstrip(b"\n")))
     expect(run(compiler, "core", "check", reference), 0)
     data = reference.read_bytes()
     expect(run(compiler, "core", "roundtrip", reference), 0, stdout=data)

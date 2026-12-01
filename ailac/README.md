@@ -11,11 +11,11 @@
 
 ```sh
 sh bootstrap/build.sh
-target/debug/ailac --help
-target/debug/ailac core check /path/to/program.alc
-target/debug/ailac core roundtrip /path/to/program.alc > copy.alc
-target/debug/ailac core graph /path/to/program.alc
-target/debug/ailac core link /path/to/program.alc ./program
+../target/ailac-rewrite/debug/ailac --help
+../target/ailac-rewrite/debug/ailac core check /path/to/program.alc
+../target/ailac-rewrite/debug/ailac core roundtrip /path/to/program.alc > copy.alc
+../target/ailac-rewrite/debug/ailac core graph /path/to/program.alc
+../target/ailac-rewrite/debug/ailac core link /path/to/program.alc ./program
 python3 tests/check_core.py
 ```
 
@@ -27,4 +27,4 @@ python3 tests/check_core.py
 
 Модуль проверки пониженного Core проверяет коды операций, роли операндов, метаданные ресурсов и локальные контексты обработчиков. Хранилище программы растёт по мере записи и покрывает диапазон 32-битных индексов `AILCORE`. Рабочие таблицы анализа графа используют коллекции SDK со своими пределами ёмкости. Семантический анализ владения по исходникам, компиляция и остальные нативные цели описаны в бэклоге.
 
-`sh bootstrap/build.sh release` собирает второй профиль. Переменная `AILA_BOOTSTRAP` выбирает готовый `ailac` с SDK рядом с исполняемым файлом. По умолчанию используется seed из родительского репозитория и проверяется его SHA-256. `AILA_REFERENCE_ROOT` позволяет указать другую копию репозитория с таким же расположением seed и SDK.
+`sh bootstrap/build.sh release` собирает профиль `release`. Оба профиля размещаются в общем каталоге репозитория `target/ailac-rewrite/`. Скрипт печатает абсолютный путь к собранному `ailac`. Переменная `AILA_BOOTSTRAP` выбирает готовый `ailac` с SDK рядом с исполняемым файлом. По умолчанию используется seed из родительского репозитория и проверяется его SHA-256. `AILA_REFERENCE_ROOT` позволяет указать другую копию репозитория с таким же расположением seed и SDK.
