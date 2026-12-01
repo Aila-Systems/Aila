@@ -6,7 +6,8 @@ import { IntegerAction, integerCoreOperation } from "../core/integer_operations.
 import { CoreProgram } from "../core/program.aila";
 import { coreFirstArgumentSlot, coreResultSlot, coreSlotBytes, isCoreSlot } from "../core/slots.aila";
 import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
-import { ScalarCall, ScalarFacts } from "../semantics/scalar_facts.aila";
+import { OwnerAction, OwnershipPlan, verifyOwnership } from "../semantics/ownership_flow.aila";
+import { ObjectAccess, ScalarCall, ScalarFacts } from "../semantics/scalar_facts.aila";
 import { SourceFile } from "../source/files.aila";
 import { SourceUnits, UnitDiagnostic } from "../source/units.aila";
 import { decodeSourceString } from "../syntax/literals.aila";
@@ -26,16 +27,23 @@ class ScalarLowering {
     overflow: i64;
     scopeDepth: i64;
     activeHandlers: i64;
+    ownership: OwnershipPlan;
+    unitId: i64;
+    constructing: bool;
 
     init(nodes: i64, base: i64) {
         const branches = new CoreBranches(nodes);
         const functions = new HashMap<i64, i64> (nodes);
+        const ownership = new OwnershipPlan(nodes);
         self.branches = give branches;
         self.functions = give functions;
         self.firstLocal = base;
         self.overflow = -1;
         self.scopeDepth = 0;
         self.activeHandlers = 0;
+        self.ownership = give ownership;
+        self.unitId = 0;
+        self.constructing = false;
     }
 
     public method label(use self) -> i64 { return (use self.branches).newLabel(); }
@@ -47,6 +55,21 @@ class ScalarLowering {
     public method enterScope(use self) { self.scopeDepth = self.scopeDepth + 1; }
     public method leaveScope(use self) { self.scopeDepth = self.scopeDepth - 1; }
     public method handlerDepth(view self) -> i64 { return self.activeHandlers; }
+    public method enterUnit(use self, unit: i64) { self.unitId = unit; }
+    public method constructorBody(use self, active: bool) { self.constructing = active; }
+    public method startOwner(use self, view core: CoreProgram, binding: i64, field: bool) {
+        (use self.ownership).start(core.instructionCount(), binding, self.unitId, field);
+    }
+    public method ownerEvent(use self, view core: CoreProgram, binding: i64, node: i64, action: OwnerAction) {
+        if (binding >= 0) { (use self.ownership).mark(core.instructionCount(), binding, node, action); }
+    }
+    public method finishConstructor(use self, view core: CoreProgram, node: i64) {
+        if (self.constructing) { (use self.ownership).mark(core.instructionCount(), -1, node, OwnerAction.FinishConstructor); }
+    }
+    public method checkOwners(view self, view units: SourceUnits, view tree: SyntaxTree, view core: CoreProgram,
+        view entries: List<i64>) -> UnitDiagnostic {
+            return verifyOwnership(view units, view tree, view core, view entries, view self.ownership);
+        }
 
     public method beginHandler(use self, use core: CoreProgram, label: i64) {
         (use self.branches).openHandler(use core, label, self.scopeDepth + 1);
@@ -111,6 +134,47 @@ function emit(use core: CoreProgram, operation: CoreOperation, first: i64, secon
 // cell holds the concrete declaration; record values have no such header.
 function objectTagField() -> i64 { return 0; }
 function objectField(ordinal: i64) -> i64 { return ordinal + 1; }
+
+function bindOwner(use lowering: ScalarLowering, use core: CoreProgram, binding: i64, slot: i64) {
+    (use lowering).startOwner(view core, binding, false);
+    (use lowering).ownerEvent(view core, binding, binding, OwnerAction.Define);
+    emit(use core, CoreOperation.Mov, slot, slot, 0);
+}
+
+// An earlier argument can hold a borrowed handle while later expressions
+// run. Check its owner again at the actual call boundary.
+function checkStagedBorrow(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
+    use core: CoreProgram, node: i64, slot: i64) {
+        let place = node;
+        let position = node;
+        while (tree.kind(place) === SyntaxKind.Group) { place = tree.first(place); }
+        if (tree.kind(place) === SyntaxKind.Ownership) {
+            if (facts.ownerBinding(place) >= 0) { return; }
+            position = place;
+            place = tree.second(place);
+        }
+        while (tree.kind(place) === SyntaxKind.Member || tree.kind(place) === SyntaxKind.Group) {
+            place = tree.first(place);
+        }
+        if (tree.kind(place) !== SyntaxKind.Name) { return; }
+        const binding = facts.ownerBinding(place);
+        if (binding >= 0) {
+            (use lowering).ownerEvent(view core, binding, position, OwnerAction.Read);
+            emit(use core, CoreOperation.Mov, slot, slot, 0);
+        }
+    }
+
+function checkStagedArguments(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
+    use core: CoreProgram, first: i64, slot: i64) {
+        let child = first;
+        while (child >= 0) {
+            const mode = facts.access(child);
+            if (mode === ObjectAccess.View || mode === ObjectAccess.Use) {
+                checkStagedBorrow(view tree, view facts, use lowering, use core, child, slot);
+            }
+            child = tree.next(child);
+        }
+    }
 
 function invert(use core: CoreProgram, destination: i64, scratch: i64) {
     emit(use core, CoreOperation.Lit, scratch, 0, 0);
@@ -318,6 +382,10 @@ function lowerUserCall(view file: SourceFile, view tree: SyntaxTree, view facts:
             count = count + 1;
             child = tree.next(child);
         }
+        if (facts.callKind(node) === ScalarCall.ObjectMethod) {
+            checkStagedBorrow(view tree, view facts, use lowering, use core, tree.first(tree.first(node)), target);
+        }
+        checkStagedArguments(view tree, view facts, use lowering, use core, tree.second(node), target);
         let callee = facts.callTarget(node);
         if (tree.kind(callee) === SyntaxKind.ProtocolMethod) {
             const direct = facts.uniqueProtocolTarget(callee);
@@ -469,7 +537,10 @@ function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
             emit(use core, CoreOperation.Lit, target, facts.literal(node), 0);
         } else if (kind === SyntaxKind.True) { emit(use core, CoreOperation.Lit, target, 1, 0); }
         else if (kind === SyntaxKind.False) { emit(use core, CoreOperation.Lit, target, 0, 0); }
-        else if (kind === SyntaxKind.Name) { emit(use core, CoreOperation.Mov, target, lowering.localSlot(facts.localIndex(node)), 0); }
+        else if (kind === SyntaxKind.Name) {
+            (use lowering).ownerEvent(view core, facts.ownerBinding(node), node, OwnerAction.Read);
+            emit(use core, CoreOperation.Mov, target, lowering.localSlot(facts.localIndex(node)), 0);
+        }
         else if (kind === SyntaxKind.Member) {
             const receiver = tree.first(node);
             let field = facts.literal(node);
@@ -477,6 +548,7 @@ function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
             if (identity >= 0 && (tree.kind(identity) === SyntaxKind.Record || classDeclaration(tree.kind(identity)))) {
                 if (classDeclaration(tree.kind(identity))) { field = objectField(field); }
                 lowerValue(view file, view tree, view facts, use lowering, use core, receiver, target);
+                (use lowering).ownerEvent(view core, facts.constructorField(node), node, OwnerAction.Read);
                 emit(use core, CoreOperation.RecordGet, target, target, field);
             } else {
                 emit(use core, CoreOperation.Lit, target, field, 0);
@@ -509,10 +581,23 @@ function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
                     count = count + 1;
                     argumentNode = tree.next(argumentNode);
                 }
+                checkStagedArguments(view tree, view facts, use lowering, use core, tree.second(node), target);
                 (use lowering).invoke(use core, constructor, target, count);
             }
         } else if (kind === SyntaxKind.Ownership) {
-            lowerValue(view file, view tree, view facts, use lowering, use core, tree.second(node), target);
+            const place = tree.second(node);
+            const binding = facts.ownerBinding(node);
+            if (binding >= 0) {
+                let action = OwnerAction.Give;
+                if (facts.callTransfer(node)) { action = OwnerAction.Pass; }
+                (use lowering).ownerEvent(view core, binding, node, action);
+                emit(use core, CoreOperation.Mov, target, lowering.localSlot(facts.localIndex(place)), 0);
+            } else if (tree.kind(place) === SyntaxKind.Name && facts.ownerBinding(place) >= 0) {
+                (use lowering).ownerEvent(view core, facts.ownerBinding(place), node, OwnerAction.Read);
+                emit(use core, CoreOperation.Mov, target, lowering.localSlot(facts.localIndex(place)), 0);
+            } else {
+                lowerValue(view file, view tree, view facts, use lowering, use core, place, target);
+            }
         } else if (kind === SyntaxKind.Group || kind === SyntaxKind.Cast) {
             lowerValue(view file, view tree, view facts, use lowering, use core, tree.first(node), target);
         } else if (kind === SyntaxKind.Index) {
@@ -652,6 +737,7 @@ function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts
             (use lowering).leaveScope();
         } else if (kind === SyntaxKind.Const || kind === SyntaxKind.Let) {
             lowerValue(view file, view tree, view facts, use lowering, use core, tree.second(node), locals);
+            if (facts.ownerBinding(node) >= 0) { bindOwner(use lowering, use core, node, locals); }
         } else if (kind === SyntaxKind.Assign) {
             const place = tree.first(node);
             const value = tree.second(node);
@@ -662,9 +748,11 @@ function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts
             } else if (tree.kind(place) === SyntaxKind.Member) {
                 lowerValue(view file, view tree, view facts, use lowering, use core, tree.first(place), locals);
                 lowerValue(view file, view tree, view facts, use lowering, use core, value, locals + 1);
+                (use lowering).ownerEvent(view core, facts.constructorField(place), place, OwnerAction.Initialize);
                 emit(use core, CoreOperation.RecordPut, locals, locals + 1, objectField(facts.literal(place)));
             } else {
                 lowerValue(view file, view tree, view facts, use lowering, use core, value, locals);
+                (use lowering).ownerEvent(view core, facts.ownerBinding(place), place, OwnerAction.Assign);
                 emit(use core, CoreOperation.Mov, lowering.localSlot(facts.localIndex(place)), locals, 0);
             }
         } else if (kind === SyntaxKind.If || kind === SyntaxKind.While) {
@@ -689,6 +777,7 @@ function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts
                 emit(use core, CoreOperation.Mov, coreResultSlot(), locals, 0);
             } else { emit(use core, CoreOperation.Lit, coreResultSlot(), 0, 0); }
             lowering.emitHandlerExits(use core, 0);
+            (use lowering).finishConstructor(view core, node);
             emit(use core, CoreOperation.Ret, 0, 0, 0);
         } else if (!functionDeclaration(kind) && kind !== SyntaxKind.DistinctType && kind !== SyntaxKind.Record &&
             !enumDeclaration(kind) && !classDeclaration(kind) && !protocolDeclaration(kind) &&
@@ -818,10 +907,29 @@ function lowerCallable(view file: SourceFile, view tree: SyntaxTree, view facts:
     use lowering: ScalarLowering, use core: CoreProgram, use entries: List<i64>, node: i64, loop: LoopLabels) {
         (use lowering).beginFunction(view core, node);
         (use entries).append(core.instructionCount());
+        const constructor = tree.kind(node) === SyntaxKind.Constructor;
+        (use lowering).constructorBody(constructor);
+        let parameterSlot = coreFirstArgumentSlot();
+        if (constructor) {
+            let field = tree.third(facts.typeIdentity(node));
+            while (field >= 0 && tree.kind(field) === SyntaxKind.Field) {
+                (use lowering).startOwner(view core, field, true);
+                field = tree.next(field);
+            }
+            parameterSlot = parameterSlot + 1;
+        }
+        let parameter = tree.first(tree.second(node));
+        while (parameter >= 0) {
+            if (facts.ownerBinding(parameter) >= 0) { bindOwner(use lowering, use core, parameter, parameterSlot); }
+            parameterSlot = parameterSlot + 1;
+            parameter = tree.next(parameter);
+        }
         const firstTemporary = coreFirstArgumentSlot() + facts.parameterCount(node);
         lowerStatement(view file, view tree, view facts, use lowering, use core, tree.third(node), firstTemporary, loop);
         emit(use core, CoreOperation.Lit, coreResultSlot(), 0, 0);
+        (use lowering).finishConstructor(view core, node);
         emit(use core, CoreOperation.Ret, 0, 0, 0);
+        (use lowering).constructorBody(false);
     }
 
 function lowerProtocolDispatch(view facts: ScalarFacts, use lowering: ScalarLowering, use core: CoreProgram, method: i64) {
@@ -891,6 +999,7 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
             emit(use core, CoreOperation.Halt, 0, 0, 0);
             while (unit < units.count()) {
                 if (!facts.usesNativeUnit(unit)) { unit = unit + 1; continue; }
+                (use lowering).enterUnit(unit);
                 const source: SourceFile = units.source(unit);
                 let node = tree.first(units.root(unit));
                 while (node >= 0) {
@@ -934,12 +1043,11 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                 index = index + 1;
             }
             lowering.resolve(use core);
+            return lowering.checkOwners(view units, view tree, view core, view entries);
         } catch (error) {
             const node = lowering.exhaustedNode();
             if (node < 0) { throw error; }
             const report = new SourceReport(SourceIssue.ScalarSlotExhaustion, tree.start(node), tree.end(node));
             return new UnitDiagnostic(unit, give report);
         }
-        const report = new SourceReport(SourceIssue.None, 0, 0);
-        return new UnitDiagnostic(0, give report);
     }

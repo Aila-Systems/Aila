@@ -462,6 +462,7 @@ def check_source(profile, work, compiler):
     check_sum_sources(profile, work, compiler, flags)
     check_class_sources(profile, work, compiler, flags)
     check_protocol_sources(profile, work, compiler, flags)
+    check_object_ownership(profile, work, compiler, flags)
     check_byte_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
@@ -1712,6 +1713,153 @@ const p: Gauge = ^new Twice(66);
     expect(run(binary), 0, stdout=b"B")
     print(f"{profile}: {len(cases)} differential protocol programs, {len(errors)} diagnostics and the recorded inference difference PASS",
           flush=True)
+
+
+def check_object_ownership(profile, work, compiler, flags):
+    source = work / "object-ownership.aila"
+    binary = work / "object-ownership"
+    reference = work / "reference-object-ownership"
+    seed = work / "seed"
+    model = """protocol Readable { method read(view self) -> i64; }
+class Item {
+    value: i64;
+    init(v: i64) { self.value = v; }
+    public method read(view self) -> i64 { return self.value; }
+    public method advance(use self) { self.value = self.value + 1; }
+    public method finish(take self) -> i64 { return self.value; }
+}
+impl Readable for Item;
+class Box {
+    item: Readable;
+    init(take source: Readable) { self.item = give source; }
+    public method read(view self) -> i64 { return (view self.item).read(); }
+}
+function consume(take value: Readable) -> i64 { return value.read(); }
+function borrow(view value: Readable) -> i64 { return value.read(); }
+function echo(take value: Readable) -> Readable { return give value; }
+function boom(take value: Readable) { throw value.read(); }
+"""
+    cases = (
+        ("""
+const item = new Item(65);
+const box = new Box(give item);
+write(box.read());
+const next = new Item(66);
+const saved: Readable = echo(give next);
+write(borrow(view saved));
+const local = new Item(67);
+const moved = give local;
+write((give moved).finish());
+""", b"ABC", b""),
+        ("""
+let item: Readable = new Item(65);
+write(consume(give item));
+item = new Item(66);
+try {
+    boom(give item);
+} catch (reason) { write(reason); }
+const after = new Item(67);
+write(consume(give after));
+""", b"ABC", b""),
+        ("""
+let item: Readable = new Item(65);
+let i = 0;
+while (i < 3) {
+    write(consume(give item));
+    i = i + 1;
+    item = new Item(65 + i);
+}
+""", b"ABC", b""),
+        ("""
+function stop() { throw 65; }
+const item = new Item(66);
+try {
+    if (read()) { consume(give item); stop(); }
+    write(item.read());
+} catch (reason) { write(reason); }
+""", b"A", b"\x01"),
+        ("""
+function step(use first: Item, use second: Item) { (use first).advance(); (use second).advance(); }
+class Pair {
+    first: Item;
+    second: Item;
+    init() { self.first = new Item(64); self.second = new Item(65); }
+    public method advance(use self) { step(use self.first, use self.second); }
+    public method print(view self) io { write(self.first.read()); write(self.second.read()); }
+}
+const pair = new Pair();
+(use pair).advance();
+pair.print();
+""", b"AB", b""),
+        ("""
+protocol Done { method done(take self) -> i64; }
+class First { public method done(take self) -> i64 { return 65; } }
+impl Done for First;
+class Second { public method done(take self) -> i64 { return 66; } }
+impl Done for Second;
+function run(take task: Done) -> i64 { return (give task).done(); }
+const first = new First();
+const second = new Second();
+write(run(give first));
+write(run(give second));
+""", b"AB", b""),
+    )
+    for program, stdout, stdin in cases:
+        source.write_text(model + program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(reference, input=stdin), 0, stdout=stdout)
+        expect(run(binary, input=stdin), 0, stdout=stdout)
+
+    dead = "OWN007 resource is not live on every path to this operation 'item'"
+    errors = (
+        ("const item = new Item(65); consume(@give item); write(^item.read());", dead),
+        ("const item = new Item(65); consume(@give item); consume(^give item);", dead),
+        ("const item = new Item(65); consume(@give item); write(borrow(^view item));", dead),
+        ("const item = new Item(65); consume(@give item); write((^view item).read());", dead),
+        ("function inspect(view p: Readable, n: i64) {} const item = new Item(65);"
+         " inspect(^view item, consume(@give item));", dead),
+        ("const item = new Item(65); if (read()) { consume(@give item); } write(^item.read());", dead),
+        ("const item = new Item(65); while (read()) { consume(^@give item); }", dead),
+        ("const item = new Item(65); try { boom(@give item); } catch (reason) { write(^item.read()); }", dead),
+        ("function later(take first: Readable, n: i64) {} const item = new Item(65);"
+         " try { later(@give item, 1 / 0); } catch (reason) { write(^item.read()); }", dead),
+        ("let item = new Item(65); ^item = new Item(66);", "OWN008 assignment can overwrite a live resource 'item'"),
+        ("let item = new Item(65); try { boom(give item); } catch (reason) { ^item = new Item(66); }",
+         "OWN008 assignment can overwrite a live resource 'item'"),
+        ("function moved(use item: Readable) { consume(^give item); }", "OWN003 cannot give a borrowed resource 'item'"),
+        ("function moved(view item: Readable) -> Readable { return ^give item; }",
+         "OOP013 a view cannot mutate or transfer the object 'item'"),
+        ("write(^consume(new Item(65)));", "OWN006 call must match the parameter's use or take mode 'consume'"),
+        ("const box = ^new Box(new Item(65));", "OWN006 call must match the parameter's use or take mode 'Box'"),
+        ("class Bad { item: Readable; init(take x: Readable) { self.item = give x; self^.item = new Item(65); } }",
+         "OOP009 initialization may repeat for field 'item'"),
+        ("class Bad { item: Readable; init() { if (self^.item.read()) { return; } self.item = new Item(65); } }",
+         "OOP008 field is not initialized on every path 'item'"),
+        ("class Bad { item: Readable; init(){ self.item = new Item(65); }"
+         " public method move(take self) -> Readable { return give self^.item; } }",
+         "OOP038 an owned field can be borrowed through its instance 'item'"),
+    )
+    previous = binary.read_bytes()
+    for marked, message in errors:
+        line = model.count("\n") + 1
+        before, _ = marked.split("^")
+        column = len(before.replace("@", "")) + 1
+        text = marked.replace("^", "").replace("@", "")
+        source.write_text(model + text)
+        prefix = os.fsencode(source) + b":"
+        diagnostic = f"{line}:{column}: {message}".encode()
+        old = run(seed, *flags, "--check", source)
+        assert old.returncode == 2 and old.stdout == b"", old
+        assert old.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, old.stderr)
+        new = run(compiler, "source", "compile", source, binary)
+        expect(new, 2, prefix + diagnostic)
+        if "@" in marked:
+            position = len(marked.split("@")[0].replace("^", "")) + 1
+            witness = b"note: resource transferred at " + prefix + f"{line}:{position}".encode()
+            assert witness in old.stderr.splitlines() and witness in new.stderr.splitlines(), (marked, old.stderr, new.stderr)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential object ownership programs and {len(errors)} diagnostics PASS", flush=True)
 
 
 def check_byte_sources(profile, work, compiler, flags):
