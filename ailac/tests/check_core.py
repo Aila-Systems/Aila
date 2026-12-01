@@ -383,6 +383,7 @@ def check_source(profile, work, compiler):
            f"{source}:1:1: statement is not supported by this compiler yet".encode())
     print(f"{profile}: {len(positive)} source accepts, {len(negative)} matching diagnostic locations, syntax tree and UTF-8 PASS", flush=True)
     check_source_compilation(profile, work, compiler, flags)
+    check_compiled_units(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -577,6 +578,124 @@ write(byte);
            f"{fixture}:65:17: native Core slot capacity exceeded".encode())
     assert image.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential source compilations, semantics, slot reuse and publication PASS", flush=True)
+
+
+
+def check_compiled_units(profile, work, compiler, flags):
+    project = work / f"compiled units {profile}"
+    src = project / "src"
+    src.mkdir(parents=True)
+    seed = work / "seed"
+    main = src / "main.aila"
+    core = src / "first.aila"
+    second = src / "second.aila"
+    facade = src / "facade.aila"
+    exposed = src / "exposed.aila"
+    symlink = src / "same-first.aila"
+    symlink.symlink_to(core.name)
+    core.write_text('function step(value) { return value + 1; }\n'
+                    'export function first(value) { return step(value); }\n')
+    second.write_text('function step(value) { return value + 2; }\n'
+                      'export function second(value) { return step(value); }\n')
+    facade.write_text('export { first as relay } from "./same-first.aila";\n'
+                      'export { second } from "./second.aila";\n')
+    exposed.write_text('export { relay as answer, second } from "./facade.aila";\n')
+    main.write_text('''#[if target=linux]
+import { answer as forward, second as later } from "./exposed.aila";
+#[else]
+import { absent } from "./missing.aila";
+#[endif]
+import { first } from "./first.aila";
+function step() { return 68; }
+write(forward(64)); write(later(64)); write(first(66)); write(step());
+''')
+    image = project / "executable"
+    reference_image = project / "reference"
+
+    def compile_unit(*options, output=image):
+        return run(compiler, "source", "compile", main, output, *options)
+
+    def verify(expected, *options):
+        expect(compile_unit(*options), 0)
+        expect(run(seed, *flags, main, *options, "-o", reference_image), 0)
+        expect(run(image), 0, stdout=expected)
+        expect(run(reference_image), 0, stdout=expected)
+
+    verify(b"ABCD")
+    expect(compile_unit(output="-"), 0, stdout=image.read_bytes())
+    original_input = core.read_bytes()
+    expect(compile_unit(output=symlink), 2,
+           os.fsencode(symlink) + b": compiler output refers to a source unit")
+    assert symlink.is_symlink() and core.read_bytes() == original_input
+    previous = image.read_bytes()
+
+    bad_body = src / "bad-body.aila"
+    bad_body.write_text("export function bad() { return unknown; }\n")
+    bad_export = src / "bad-export.aila"
+    bad_export.write_text('export function ok() {}\nexport { missing } from "./first.aila";\n')
+    cases = (
+        ('import { step } from "./first.aila";', main, 1, 10, "unit does not export 'step'"),
+        ('import { first as first } from "./first.aila";\n'
+         'import { first as first } from "./same-first.aila";',
+         main, 2, 10, "duplicate import or export name 'first'"),
+        ('import { answer as first } from "./exposed.aila";\nfunction first() {}',
+         main, 1, 10, "duplicate import or export name 'first'"),
+        ('import { bad } from "./bad-body.aila";', bad_body, 1, 32, "unknown variable 'unknown'"),
+        ('import { ok } from "./bad-export.aila";', bad_export, 2, 10, "unit does not export 'missing'"),
+        ('import { answer as first } from "./exposed.aila";\nwrite(first());',
+         main, 2, 7, "wrong number of arguments 'first'"),
+    )
+    for source, path, line, column, message in cases:
+        main.write_text(source)
+        expected = f"{path}:{line}:{column}: {message}".encode()
+        actual = compile_unit()
+        old = run(seed, *flags, "--check", main)
+        expect(actual, 2, expected)
+        expect(old, 2, expected)
+        if message.startswith("duplicate import"):
+            assert actual.stderr.splitlines()[1] == old.stderr.splitlines()[1], (actual, old)
+        assert image.read_bytes() == previous
+
+    manifest = project / "aila.toml"
+    manifest.write_text('[package]\nname = "recursive"\nversion = "1"\nrecursive-units = true\n')
+    core.write_text('import { odd } from "./second.aila";\n'
+                    'export function even(value) -> bool { return value === 0 || odd(value - 1); }\n')
+    second.write_text('import { even } from "./first.aila";\n'
+                      'export function odd(value) -> bool { return value !== 0 && even(value - 1); }\n')
+    main.write_text('import { even } from "./first.aila";\nwrite(65 + i64(even(12)));\n'
+                    'write(65 + i64(even(11)));\n')
+    verify(b"BA", "--manifest-path", manifest)
+    previous = image.read_bytes()
+    core.write_text('export { even } from "./second.aila";\n')
+    second.write_text('export { even } from "./first.aila";\n')
+    expected = os.fsencode(core) + b":1:10: cyclic re-export 'even'"
+    expect(compile_unit("--manifest-path", manifest), 2, expected)
+    expect(run(seed, *flags, "--check", main, "--manifest-path", manifest), 2, expected)
+    assert image.read_bytes() == previous
+
+    catalog = project / "releases"
+    for version, value in (("1.0.0", 65), ("1.1.0", 66)):
+        release = catalog / "library" / version
+        (release / "src").mkdir(parents=True)
+        (release / "aila.toml").write_text(f'[package]\nname = "library"\nversion = "{version}"\n')
+        (release / "src/lib.aila").write_text(f"export function byte() {{ return {value}; }}")
+    manifest.write_text('[package]\nname = "app"\nversion = "1"\n'
+                        '[dependencies]\nlibrary = { source = "releases", version = "1" }\n')
+    main.write_text('import { byte } from "library";\nwrite(byte());\n')
+    verify(b"B", "--manifest-path", manifest)
+    pins = project / "pins"
+    pins.write_bytes(b"\0".join(map(os.fsencode, ("AILA-PINS-1", manifest, "library", catalog, "library", "1.0.0"))) + b"\0")
+    verify(b"A", "--manifest-path", manifest, "--pin-file", pins, "--require-pins")
+    main.write_text('import { compareI64, checkedAddI64 } from "std/int";\n'
+                    'write(65 + compareI64(5, 2)); write(checkedAddI64(30, 35));\n')
+    verify(b"BA")
+    main.write_text('import { maximumI64, checkedAddI64 } from "std/int";\n'
+                    'write(65); checkedAddI64(maximumI64(), 1);\n')
+    expect(compile_unit(), 0)
+    expect(run(seed, *flags, main, "-o", reference_image), 0)
+    for artifact in (image, reference_image):
+        expect(run(artifact), 2, b"uncaught exception: -34")
+    print(f"{profile}: compiled unit aliases, visibility, reexports, recursive imports and package pins PASS", flush=True)
 
 
 def check_dependencies(profile, work, compiler, flags):
@@ -1008,6 +1127,8 @@ write("export function value() { return 65; }\\n");
         assert old.returncode == 0 and not old.stderr and reference_inputs(old) == list(map(os.fsencode, paths)), old
     executable = root / "application"
     expect(run(seed, *flags, main, *scope, "--generated-dir", stage, "-o", executable), 0)
+    expect(run(executable), 0, stdout=b"AB")
+    expect(run(compiler, "source", "compile", main, executable, *scope, "--generated-dir", stage), 0)
     expect(run(executable), 0, stdout=b"AB")
 
     def invalid_source(code, message, *options):

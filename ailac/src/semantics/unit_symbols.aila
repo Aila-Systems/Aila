@@ -1,0 +1,204 @@
+import { appendBytesRange, freeze } from "std/bytes";
+import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
+import { DependencyGraph } from "../package/graph.aila";
+import { SourceFile } from "../source/files.aila";
+import { SourceUnits, UnitDiagnostic } from "../source/units.aila";
+import { SyntaxKind, SyntaxTree, functionDeclaration } from "../syntax/tree.aila";
+
+enum Visibility { Private, Exported, Imported, Reexported }
+
+record UnitSymbol {
+    visibility: Visibility;
+    name: Bytes;
+    requested: Bytes;
+    sourceUnit: i64;
+    targetUnit: i64;
+    nameToken: i64;
+    requestToken: i64;
+    declaration: i64;
+}
+
+function visibleIn(kind: Visibility, publicNames: bool) -> bool {
+    if (kind === Visibility.Exported) { return true; }
+    if (publicNames) { return kind === Visibility.Reexported; }
+    return kind !== Visibility.Reexported;
+}
+
+export class UnitSymbols {
+    symbols: List<UnitSymbol>;
+    ends: List<i64>;
+    definitions: List<i64>;
+
+    init(nodes: i64, units: i64) {
+        const symbols = new List<UnitSymbol> (nodes);
+        const ends = new List<i64> (units);
+        const definitions = new List<i64> (nodes);
+        self.symbols = give symbols;
+        self.ends = give ends;
+        self.definitions = give definitions;
+    }
+
+    public method count(view self) -> i64 { return self.symbols.length(); }
+    public method start(view self, unit: i64) -> i64 {
+        if (unit === 0) { return 0; }
+        return self.ends.at(unit - 1);
+    }
+    public method end(view self, unit: i64) -> i64 {
+        if (unit === self.ends.length()) { return self.count(); }
+        return self.ends.at(unit);
+    }
+
+    public method find(view self, unit: i64, name: Bytes, publicNames: bool) -> i64 {
+        let index = self.start(unit);
+        while (index < self.end(unit)) {
+            const symbol = self.symbols.at(index);
+            if (symbol.name === name && visibleIn(symbol.visibility, publicNames)) { return index; }
+            index = index + 1;
+        }
+        return -1;
+    }
+
+    public method add(use self, symbol: UnitSymbol) {
+        (use self.symbols).append(symbol);
+        (use self.definitions).append(symbol.declaration);
+    }
+    public method finishUnit(use self) { (use self.ends).append(self.count()); }
+    public method symbol(view self, index: i64) -> UnitSymbol { return self.symbols.at(index); }
+    public method definition(view self, index: i64) -> i64 { return self.definitions.at(index); }
+    public method bind(use self, index: i64, declaration: i64) { (use self.definitions).set(index, declaration); }
+    public method localNameToken(view self, index: i64) -> i64 {
+        const symbol = self.symbols.at(index);
+        if (!visibleIn(symbol.visibility, false)) { return -1; }
+        return symbol.nameToken;
+    }
+}
+
+function nameBytes(view source: SourceFile, view units: SourceUnits, unit: i64, token: i64) -> Bytes {
+    const start = units.tokenStart(unit, token);
+    const count = units.tokenEnd(unit, token) - start;
+    const buffer = Buffer.bytes(count);
+    appendBytesRange(use buffer, source.bytes(), start, count);
+    return freeze(give buffer);
+}
+
+function reportAt(view units: SourceUnits, symbol: UnitSymbol, issue: SourceIssue, showAlias: bool) -> UnitDiagnostic {
+    let nameToken = symbol.requestToken;
+    if (showAlias) { nameToken = symbol.nameToken; }
+    const unit = symbol.sourceUnit;
+    const report = new SourceReport(issue, units.tokenStart(unit, nameToken), units.tokenEnd(unit, nameToken));
+    (use report).anchorAt(units.tokenStart(unit, symbol.requestToken));
+    return new UnitDiagnostic(unit, give report);
+}
+
+function success() -> UnitDiagnostic {
+    const report = new SourceReport(SourceIssue.None, 0, 0);
+    return new UnitDiagnostic(0, give report);
+}
+
+function addFunction(view source: SourceFile, view units: SourceUnits, view tree: SyntaxTree,
+    use symbols: UnitSymbols, unit: i64, node: i64) -> UnitDiagnostic {
+        const nameToken = tree.first(node);
+        const name = nameBytes(view source, view units, unit, nameToken);
+        let kind = Visibility.Private;
+        if (tree.kind(node) === SyntaxKind.ExportedFunction) { kind = Visibility.Exported; }
+        const symbol = UnitSymbol { visibility: kind, name: name, requested: name, sourceUnit: unit, targetUnit: unit,
+            nameToken: nameToken, requestToken: nameToken, declaration: node };
+        const previous = symbols.find(unit, name, false);
+        if (previous >= 0) { return reportAt(view units, symbol, SourceIssue.DuplicateFunction, false); }
+        (use symbols).add(symbol);
+        return success();
+    }
+
+function addBindings(view source: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use symbols: UnitSymbols,
+    unit: i64, node: i64, target: i64) -> UnitDiagnostic {
+        const publicNames = tree.kind(node) === SyntaxKind.Reexport;
+        let kind = Visibility.Imported;
+        if (publicNames) { kind = Visibility.Reexported; }
+        let item = tree.first(node);
+        while (item >= 0) {
+            const requestedToken = tree.first(item);
+            let nameToken = tree.second(item);
+            if (nameToken < 0) { nameToken = requestedToken; }
+            const requested = nameBytes(view source, view units, unit, requestedToken);
+            let name = requested;
+            if (nameToken !== requestedToken) { name = nameBytes(view source, view units, unit, nameToken); }
+            const symbol = UnitSymbol { visibility: kind, name: name, requested: requested, sourceUnit: unit, targetUnit: target,
+                nameToken: nameToken, requestToken: requestedToken, declaration: -1 };
+            const previous = symbols.find(unit, name, publicNames);
+            if (previous >= 0) {
+                const report: UnitDiagnostic = reportAt(view units, symbol, SourceIssue.DuplicateImportName, true);
+                const first = symbols.symbol(previous);
+                (use report).previousDeclaration(units.tokenStart(unit, first.requestToken));
+                return give report;
+            }
+            (use symbols).add(symbol);
+            item = tree.next(item);
+        }
+        return success();
+    }
+
+function collectUnit(view graph: DependencyGraph, view units: SourceUnits, view tree: SyntaxTree,
+    use symbols: UnitSymbols, unit: i64) -> UnitDiagnostic {
+        const source: SourceFile = units.source(unit);
+        const first = tree.first(units.root(unit));
+        let node = first;
+        while (node >= 0) {
+            if (functionDeclaration(tree.kind(node))) {
+                const report: UnitDiagnostic = addFunction(view source, view units, view tree, use symbols, unit, node);
+                if (!report.valid()) { return give report; }
+            }
+            node = tree.next(node);
+        }
+        let edge = graph.start(unit);
+        node = first;
+        while (node >= 0) {
+            const kind = tree.kind(node);
+            if (kind === SyntaxKind.Import || kind === SyntaxKind.Reexport) {
+                const report: UnitDiagnostic = addBindings(view source, view units, view tree, use symbols, unit, node, graph.destination(edge));
+                if (!report.valid()) { return give report; }
+                edge = edge + 1;
+            }
+            node = tree.next(node);
+        }
+        (use symbols).finishUnit();
+        return success();
+    }
+
+function bindSymbol(view units: SourceUnits, use symbols: UnitSymbols, use marks: List<i64>, index: i64) -> UnitDiagnostic {
+    const origin = symbols.symbol(index);
+    let target = symbols.find(origin.targetUnit, origin.requested, true);
+    while (target >= 0) {
+        const definition = symbols.definition(target);
+        if (definition >= 0) {
+            (use symbols).bind(index, definition);
+            return success();
+        }
+        const next = symbols.symbol(target);
+        if (marks.at(target) === index) { return reportAt(view units, next, SourceIssue.CyclicReexport, false); }
+        (use marks).set(target, index);
+        target = symbols.find(next.targetUnit, next.requested, true);
+    }
+    return reportAt(view units, origin, SourceIssue.MissingUnitExport, false);
+}
+
+export function linkUnitSymbols(view graph: DependencyGraph, view units: SourceUnits, view tree: SyntaxTree,
+    use symbols: UnitSymbols) -> UnitDiagnostic {
+        let unit = 0;
+        while (unit < units.count()) {
+            const report: UnitDiagnostic = collectUnit(view graph, view units, view tree, use symbols, unit);
+            if (!report.valid()) { return give report; }
+            unit = unit + 1;
+        }
+        const marks = new List<i64> (symbols.count());
+        let index = 0;
+        while (index < symbols.count()) { (use marks).append(-1); index = index + 1; }
+        index = 0;
+        while (index < symbols.count()) {
+            if (symbols.definition(index) < 0) {
+                const report: UnitDiagnostic = bindSymbol(view units, use symbols, use marks, index);
+                if (!report.valid()) { return give report; }
+            }
+            index = index + 1;
+        }
+        return success();
+    }
