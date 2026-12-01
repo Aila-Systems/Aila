@@ -2,10 +2,12 @@ import { appendBytes, appendBytesRange, byteLength, freeze } from "std/bytes";
 import { decimalLiteralBits } from "std/float";
 import { String, decodeUtf8 } from "std/string";
 import { bufferAllocateOperation, bufferAppendBytesOperation, bufferAppendRangeOperation, bufferArgumentCount,
-    bufferFreezeOperation, bufferGrowOperation, bufferSliceOperation } from "../core/buffer_operations.aila";
+    bufferFreezeOperation, bufferGrowOperation, bufferReadBytesOperation, bufferSliceOperation } from "../core/buffer_operations.aila";
 import { fileArgumentCount, fileCloseOperation, fileLengthOperation, fileOpensDescriptor, fileReadAtOperation,
     fileReadOperation, fileReadStdinOperation, fileWriteBufferOperation, fileWriteBytesOperation, fileWriteStdoutOperation } from "../core/file_operations.aila";
 import { coreArgumentLimit } from "../core/slots.aila";
+import { socketAccept, socketArgumentCount, socketClose, socketFactory, socketReceive, socketReceiveDatagram,
+    socketSendBuffer, socketSendBytes, socketSendDatagram } from "../core/socket_operations.aila";
 import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
 import { DependencyGraph } from "../package/graph.aila";
 import { sdkOwner } from "../package/sdk.aila";
@@ -18,7 +20,7 @@ import { ClassCatalog } from "./classes.aila";
 import { EnumCatalog } from "./enums.aila";
 import { NameBindings } from "./names.aila";
 import { RecordCatalog } from "./records.aila";
-import { ObjectAccess, ScalarCall, ScalarFacts } from "./scalar_facts.aila";
+import { ObjectAccess, ScalarCall, ScalarFacts, nativeWindowCall } from "./scalar_facts.aila";
 import { UnitSymbols, nameBytes } from "./unit_symbols.aila";
 import { ScalarType, floatingType, integerWidth, nonScalarBuiltinAt, scalarTypeAt, scalarTypeName, signedMagnitude, unsignedType, wordCompatible } from "../types/scalars.aila";
 import { truthDeclaration } from "../types/truth.aila";
@@ -61,7 +63,8 @@ function nominalObjectType(view tree: SyntaxTree, kind: ValueType) -> bool {
 }
 
 function objectType(view tree: SyntaxTree, kind: ValueType) -> bool {
-    return isPrimitive(kind, ScalarType.ByteBuffer) || isPrimitive(kind, ScalarType.FileHandle) || nominalObjectType(view tree, kind);
+    return isPrimitive(kind, ScalarType.ByteBuffer) || isPrimitive(kind, ScalarType.FileHandle) ||
+        isPrimitive(kind, ScalarType.SocketHandle) || nominalObjectType(view tree, kind);
 }
 
 function typeOf(view facts: ScalarFacts, node: i64) -> ValueType {
@@ -666,7 +669,7 @@ function checkCall(view file: SourceFile, view units: SourceUnits, view tree: Sy
                     const capacity = tree.second(node);
                     if (capacity < 0 || tree.next(capacity) >= 0) { rejectNode(use analysis, view tree, callee, SourceIssue.WrongScalarArity); }
                     checkWord(view file, view units, view tree, use analysis, use facts, capacity);
-                    (use facts).bindBufferCall(node, bufferAllocateOperation());
+                    (use facts).bindNativeCall(node, ScalarCall.BufferCall, bufferAllocateOperation());
                     return primitiveType(ScalarType.ByteBuffer);
                 }
             return checkMethodCall(view file, view units, view tree, use analysis, use facts, node);
@@ -689,8 +692,7 @@ function checkCall(view file: SourceFile, view units: SourceUnits, view tree: Sy
         }
         const count = checkArguments(view file, view units, view tree, use analysis, use facts, tree.second(node), 0);
         (use facts).setCall(node, kind);
-        if (kind === ScalarCall.BufferCall) { (use facts).bindBufferCall(node, facts.operationSelector(declaration)); }
-        if (kind === ScalarCall.FileCall) { (use facts).bindFileCall(node, facts.operationSelector(declaration)); }
+        if (nativeWindowCall(kind)) { (use facts).bindNativeCall(node, kind, facts.operationSelector(declaration)); }
         if (declaration >= 0 || kind === ScalarCall.UserFunction) {
             return checkUserCall(view units, view tree, use analysis, use facts, node, declaration, count);
         }
@@ -1123,6 +1125,7 @@ function scalarAnnotation(view file: SourceFile, view units: SourceUnits, view t
             return primitiveType(ScalarType.ByteBuffer);
         }
         if (file.matches(start, end, Bytes("File")) && parameter < 0) { return primitiveType(ScalarType.FileHandle); }
+        if (file.matches(start, end, Bytes("Socket")) && parameter < 0) { return primitiveType(ScalarType.SocketHandle); }
         if (parameter >= 0) {
             let kind = SumKind.Option;
             if (file.matches(start, end, Bytes("Result"))) { kind = SumKind.Result; }
@@ -1456,13 +1459,19 @@ function checkBufferSignature(view tree: SyntaxTree, view facts: ScalarFacts, us
     const operation = facts.operationSelector(declaration);
     const expected = bufferArgumentCount(operation);
     let resultType = ScalarType.I64;
+    let firstType = ScalarType.ByteBuffer;
     let mode = ObjectAccess.Use;
     if (operation === bufferGrowOperation()) { resultType = ScalarType.ByteBuffer; mode = ObjectAccess.Take; }
     if (operation === bufferFreezeOperation()) { resultType = ScalarType.ByteString; mode = ObjectAccess.Take; }
     if (operation === bufferSliceOperation()) { resultType = ScalarType.ByteString; }
+    if (operation === bufferReadBytesOperation()) {
+        resultType = ScalarType.ByteString;
+        firstType = ScalarType.I64;
+        mode = ObjectAccess.Value;
+    }
     let parameter = tree.first(tree.second(declaration));
     if (facts.parameterCount(declaration) !== expected || !isPrimitive(typeOf(view facts, declaration), resultType) ||
-        !isPrimitive(typeOf(view facts, parameter), ScalarType.ByteBuffer) || facts.access(parameter) !== mode) {
+        !isPrimitive(typeOf(view facts, parameter), firstType) || facts.access(parameter) !== mode) {
             rejectNode(use analysis, view tree, declaration, SourceIssue.UnsupportedScalarSource);
         }
     let index = 1;
@@ -1512,11 +1521,45 @@ function checkFileSignature(view tree: SyntaxTree, view facts: ScalarFacts, use 
     }
 }
 
+function checkSocketSignature(view tree: SyntaxTree, view facts: ScalarFacts, use analysis: ScalarAnalysis, declaration: i64) {
+    const operation = facts.operationSelector(declaration);
+    const expected = socketArgumentCount(operation);
+    let resultType = ScalarType.I64;
+    if (socketFactory(operation) || operation === socketAccept()) { resultType = ScalarType.SocketHandle; }
+    if (facts.parameterCount(declaration) !== expected || !isPrimitive(typeOf(view facts, declaration), resultType)) {
+        rejectNode(use analysis, view tree, declaration, SourceIssue.UnsupportedScalarSource);
+    }
+    let parameter = tree.first(tree.second(declaration));
+    let index = 0;
+    while (index < expected) {
+        let valueType = ScalarType.I64;
+        let mode = ObjectAccess.Value;
+        if (index === 0) {
+            valueType = ScalarType.SocketHandle;
+            mode = ObjectAccess.Use;
+            if (operation === socketClose()) { mode = ObjectAccess.Take; }
+        } else if (index === 1) {
+            if (operation === socketSendBytes()) { valueType = ScalarType.ByteString; }
+            else if (operation === socketSendBuffer() || operation === socketSendDatagram() ||
+                operation === socketReceive() || operation === socketReceiveDatagram()) {
+                valueType = ScalarType.ByteBuffer;
+                mode = ObjectAccess.Use;
+            }
+        }
+        if (facts.access(parameter) !== mode || !isPrimitive(typeOf(view facts, parameter), valueType)) {
+            rejectNode(use analysis, view tree, declaration, SourceIssue.UnsupportedScalarSource);
+        }
+        parameter = tree.next(parameter);
+        index = index + 1;
+    }
+}
+
 function checkNativeSignature(view tree: SyntaxTree, view facts: ScalarFacts, use analysis: ScalarAnalysis, declaration: i64) {
     const operation = facts.callKind(declaration);
     if (operation === ScalarCall.UserFunction) { return; }
     if (operation === ScalarCall.BufferCall) { checkBufferSignature(view tree, view facts, use analysis, declaration); return; }
     if (operation === ScalarCall.FileCall) { checkFileSignature(view tree, view facts, use analysis, declaration); return; }
+    if (operation === ScalarCall.SocketCall) { checkSocketSignature(view tree, view facts, use analysis, declaration); return; }
     let expected = 1;
     if (operation === ScalarCall.BytesAt) { expected = 2; }
     const first = tree.first(tree.second(declaration));

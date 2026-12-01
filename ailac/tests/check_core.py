@@ -32,6 +32,7 @@ LOWERED_VALUES = {
     "record-layout": 1,
     "buffer-operation": 0,
     "file-operation": 0,
+    "socket-operation": 0,
 }
 
 
@@ -304,6 +305,9 @@ def check_lowered(profile, work, catalog):
         (("file_call", 0, 1, -1), b"invalid operands"),
         (("file_call", 0, 1, 15), b"invalid operands"),
         (("file_call", 0, 61, 5), b"invalid operands"),
+        (("socket_call", 0, 1, -1), b"invalid operands"),
+        (("socket_call", 0, 1, 20), b"invalid operands"),
+        (("socket_call", 0, 61, 13), b"invalid operands"),
         (("resource_call", 2), b"target outside the instruction stream"),
         (("invoke", 0, 0, 0), b"invalid operands"),
         (("invoke", 0, 1, -1), b"invalid operands"),
@@ -316,7 +320,7 @@ def check_lowered(profile, work, catalog):
         (("bytes_length", 0, 1, 1), b"invalid operands"),
         (("bytes_at", 0, 1, 64), b"invalid operands"),
         (("buffer_call", 0, 1, -1), b"invalid operands"),
-        (("buffer_call", 0, 1, 17), b"invalid operands"),
+        (("buffer_call", 0, 1, 19), b"invalid operands"),
         (("buffer_call", 0, 61, 11), b"invalid operands"),
     )
     for instruction, issue in failures:
@@ -513,6 +517,7 @@ def check_source(profile, work, compiler):
     check_byte_sources(profile, work, compiler, flags)
     check_buffer_sources(profile, work, compiler, flags)
     check_file_sources(profile, work, compiler, flags)
+    check_socket_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -2203,6 +2208,143 @@ write(65);
                 assert (directory / "output").read_bytes() == output
 
     print(f"{profile}: {len(cases)} differential file programs, file contents and descriptor cleanup PASS", flush=True)
+
+
+def check_socket_sources(profile, work, compiler, flags):
+    import resource
+
+    seed = work / "seed"
+    source = work / "socket-values.aila"
+    reference = work / "reference-socket-values"
+    binary = work / "socket-values"
+    data = work / "socket-values-data"
+    data.write_bytes(b"A")
+    cases = (
+        '''import { tcp4, bindIpv4, listen, localPort, connectIpv4, waitSocket, finishConnect, accept,
+    sendBytes, receiveInto, shutdownWrite, close } from "std/socket";
+import { freeze } from "std/bytes";
+const loopback = 2130706433;
+const listener = tcp4();
+if (waitSocket(use listener, 1, 0) < 0 || bindIpv4(use listener, loopback, 0) !== 0) { fail(); }
+const port = localPort(use listener);
+if (port <= 0 || listen(use listener, 8) !== 0) { fail(); }
+try { const pending = accept(use listener); fail(); } catch (reason) { if (reason !== -11) { fail(); } }
+const client = tcp4();
+if (!connectIpv4(use client, loopback, port)) {
+    if (waitSocket(use client, 4, 1000) === 0 || finishConnect(use client) !== 0) { fail(); }
+}
+if (waitSocket(use listener, 1, 1000) !== 1) { fail(); }
+const server = accept(use listener);
+if (localPort(use server) !== port || waitSocket(use server, 1, 1) !== 0) { fail(); }
+if (sendBytes(use client, Bytes("xABy"), 1, 2) !== 2 || shutdownWrite(use client) !== 0) { fail(); }
+const received = Buffer.bytes(3);
+let count = 0;
+while (count < 2) {
+    if (waitSocket(use server, 1, 1000) === 0) { fail(); }
+    const part = receiveInto(use server, use received, 2 - count);
+    if (part <= 0) { fail(); }
+    count = count + part;
+}
+if (waitSocket(use server, 1, 1000) === 0 || receiveInto(use server, use received, 1) !== 0) { fail(); }
+if (freeze(give received) !== Bytes("AB")) { fail(); }
+if (close(give server) !== 0 || close(give client) !== 0 || close(give listener) !== 0) { fail(); }
+write(65);
+''',
+        '''import { udp4, bindIpv4, localPort, connectIpv4, waitSocket, sendDatagram, receiveDatagram, listen, close } from "std/socket";
+import { appendBytes, freeze } from "std/bytes";
+const loopback = 2130706433;
+const sender = udp4();
+const receiver = udp4();
+if (bindIpv4(use receiver, loopback, 0) !== 0) { fail(); }
+const port = localPort(use receiver);
+if (!connectIpv4(use sender, loopback, port)) { fail(); }
+try { listen(use sender, 8); fail(); } catch (reason) { if (reason !== -93) { fail(); } }
+try { waitSocket(use receiver, 3, 0); fail(); } catch (reason) { if (reason !== -22) { fail(); } }
+try { waitSocket(use receiver, 1, -1); fail(); } catch (reason) { if (reason !== -22) { fail(); } }
+try { connectIpv4(use sender, 4294967296i64, port); fail(); } catch (reason) { if (reason !== -22) { fail(); } }
+const message = Buffer.bytes(4);
+appendBytes(use message, Bytes("zABz"));
+if (sendDatagram(use sender, use message, 0, 4) !== 4 || sendDatagram(use sender, use message, 0, 0) !== 0) { fail(); }
+const received = Buffer.bytes(2);
+if (waitSocket(use receiver, 1, 1000) !== 1 || receiveDatagram(use receiver, use received, 2) !== 4) { fail(); }
+if (waitSocket(use receiver, 1, 1000) !== 1 || receiveDatagram(use receiver, use received, 0) !== 0) { fail(); }
+if (freeze(give received) !== Bytes("zA") || close(give sender) !== 0 || close(give receiver) !== 0) { fail(); }
+write(65);
+''',
+        '''import { tcp4, tcp6, udp6, unixStream, localPort, bindIpv4, close } from "std/socket";
+import { openRead, fileByteLength } from "std/bytes";
+class Connection {
+    socket: Socket;
+    log: File;
+    init(take socket: Socket, take log: File, reject: bool) {
+        self.socket = give socket;
+        self.log = give log;
+        if (reject) { throw 65; }
+    }
+    public method ready(use self) -> bool io {
+        return localPort(use self.socket) === 0 && fileByteLength(use self.log) === 1u64;
+    }
+}
+function connection(reject: bool) -> Connection {
+    const socket = tcp4();
+    const log = openRead(Bytes("socket-values-data"));
+    return new Connection(give socket, give log, reject);
+}
+function reject(take socket: Socket) { throw 66; }
+let iteration = 0;
+while (iteration < 64) {
+    const client = connection(false);
+    if (!(use client).ready()) { fail(); }
+    try { const broken = connection(true); fail(); } catch (reason) { if (reason !== 65) { fail(); } }
+    try { const socket = unixStream(); reject(give socket); } catch (reason) { if (reason !== 66) { fail(); } }
+    iteration = iteration + 1;
+}
+try {
+    const stream = tcp6();
+    const datagram = udp6();
+    if (localPort(use stream) !== 0 || localPort(use datagram) !== 0) { fail(); }
+    try { bindIpv4(use stream, 2130706433, 0); fail(); } catch (reason) { if (reason !== -97) { fail(); } }
+    if (close(give stream) !== 0 || close(give datagram) !== 0) { fail(); }
+} catch (reason) { if (reason !== -97 && reason !== -93) { fail(); } }
+write(65);
+''',
+        '''import { tcp4, bindIpv4, listen, localPort, connectIpv4, finishConnect, waitSocket, accept } from "std/socket";
+import { MemoryWriter, SocketReader, SocketWriter, Transfer, readExact, writeAll } from "std/stream";
+import { appendBytes } from "std/bytes";
+const loopback = 2130706433;
+const listener = tcp4();
+if (bindIpv4(use listener, loopback, 0) !== 0 || listen(use listener, 8) !== 0) { fail(); }
+const client = tcp4();
+if (!connectIpv4(use client, loopback, localPort(use listener))) {
+    if (waitSocket(use client, 4, 1000) === 0 || finishConnect(use client) !== 0) { fail(); }
+}
+if (waitSocket(use listener, 1, 1000) === 0) { fail(); }
+const server = accept(use listener);
+const writer = new SocketWriter(give client);
+const input = Buffer.bytes(2);
+appendBytes(use input, Bytes("AB"));
+const sent: Transfer = writeAll(use writer, use input, 0, 2);
+if (sent.count() !== 2 || sent.error() !== 0 || waitSocket(use server, 1, 1000) === 0) { fail(); }
+const reader = new SocketReader(give server);
+const output = Buffer.bytes(2);
+const received: Transfer = readExact(use reader, use output, 2);
+if (received.count() !== 2 || received.error() !== 0) { fail(); }
+const snapshot = new MemoryWriter(2, 2);
+const saved: Transfer = writeAll(use snapshot, use output, 0, 2);
+if (saved.count() !== 2 || snapshot.bytes() !== Bytes("AB")) { fail(); }
+if ((use reader).close() !== 0 || (use reader).close() !== 0 || (use writer).close() !== 0) { fail(); }
+try { (use reader).read(use output, 0); fail(); } catch (reason) { if (reason !== -9) { fail(); } }
+write(65);
+''',
+    )
+    for program in cases:
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        for executable in (reference, binary):
+            expect(run(executable, cwd=work,
+                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))), 0, stdout=b"A")
+    print(f"{profile}: {len(cases)} differential socket programs, loopback traffic and descriptor cleanup PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):

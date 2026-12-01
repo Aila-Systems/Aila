@@ -36,6 +36,7 @@ OPERANDS = {
     "record-layout": "RecordLayout",
     "buffer-operation": "BufferOperation",
     "file-operation": "FileOperation",
+    "socket-operation": "SocketOperation",
 }
 TRANSFERS = {
     "next": "Next",

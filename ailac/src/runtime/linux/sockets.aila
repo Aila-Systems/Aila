@@ -1,0 +1,469 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, call, divideUnsigned, jump,
+    load, loadByte, movImmediate, movRegister, multiply, popRegister, pushRegister, returnFromCall,
+    shiftByCl, store, storeByte, syscall } from "../../backend/x86-64/encode.aila";
+import { bytesLengthOffset, bytesPayloadOffset } from "../../core/byte_values.aila";
+import { bytesBoundsError, invalidResourceError, recordAccessError } from "../../core/faults.aila";
+import { descriptorField, resourceFieldOffset, resourceSocketMarker, resourceTagField, socketFamilyField,
+    socketResourceFields, socketTransportField } from "../../core/resource_layout.aila";
+import { coreSocketKind } from "../../core/resources.aila";
+import { socketAccept, socketBindIpv4, socketClose, socketCloseBorrowed, socketConnectIpv4, socketFinishConnect,
+    socketListen, socketLocalPort, socketReceive, socketReceiveDatagram, socketSendBuffer, socketSendBytes, socketSendDatagram,
+    socketShutdownWrite, socketTcpIpv4, socketTcpIpv6, socketUdpIpv4, socketUdpIpv6, socketUnixStream, socketWait } from "../../core/socket_operations.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { emitByteSpan } from "./bytes.aila";
+import { badDescriptor, emitCloseOwner, emitDescriptorAddress, emitReadDescriptor, linuxClose } from "./descriptors.aila";
+import { descriptorScratch, recordArenaBase } from "./layout.aila";
+
+record SocketRoutines { checked: i64; descriptor: i64; ipv4: i64; stream: i64; datagram: i64;
+    buffer: i64; bounds: i64; invalid: i64; family: i64; transport: i64; raise: i64; }
+
+function unixFamily() -> i64 { return 1; }
+function ipv4Family() -> i64 { return 2; }
+function ipv6Family() -> i64 { return 10; }
+function streamKind() -> i64 { return 1; }
+function datagramKind() -> i64 { return 2; }
+function nonblockingFlags() -> i64 { return 0x80800; } // SOCK_NONBLOCK | SOCK_CLOEXEC
+function payloadLimit() -> i64 { return 32768; }
+function ipv4AddressBytes() -> i64 { return 16; }
+function ipv6AddressBytes() -> i64 { return 28; }
+function addressLengthOffset() -> i64 { return 32; }
+function portHighOffset() -> i64 { return 2; }
+function portLowOffset() -> i64 { return 3; }
+function socketOptionBytes() -> i64 { return 4; }
+function linuxSocket() -> i64 { return 41; }
+function linuxConnect() -> i64 { return 42; }
+function linuxSendTo() -> i64 { return 44; }
+function linuxReceiveFrom() -> i64 { return 45; }
+function linuxShutdown() -> i64 { return 48; }
+function linuxBind() -> i64 { return 49; }
+function linuxListen() -> i64 { return 50; }
+function linuxGetSockName() -> i64 { return 51; }
+function linuxSetSockOpt() -> i64 { return 54; }
+function linuxGetSockOpt() -> i64 { return 55; }
+function linuxPpoll() -> i64 { return 271; } // ppoll updates the remaining timespec on Linux
+function linuxAccept() -> i64 { return 288; } // accept4
+
+function invokeSocket(use code: MachineCode, service: i64) {
+    movImmediate(use code, Gpr.Rax, service);
+    syscall(use code);
+}
+
+function emitCheckStatus(use code: MachineCode, raise: i64) {
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, raise);
+}
+
+function emitCheckedReturn(use code: MachineCode, service: i64, raise: i64) {
+    invokeSocket(use code, service);
+    emitCheckStatus(use code, raise);
+    returnFromCall(use code);
+}
+
+function emitFactory(use code: MachineCode, entry: i64, open: i64, family: i64, transport: i64) {
+    (use code).bind(entry);
+    movImmediate(use code, Gpr.Rdi, family);
+    movImmediate(use code, Gpr.Rsi, transport);
+    jump(use code, open);
+}
+
+// RBX is the allocated arena handle. RAX, R8 and R9 carry fd, family and kind.
+function emitSavedSocket(use code: MachineCode) {
+    load(use code, Gpr.Rdx, Gpr.R15, recordArenaBase());
+    aluRegister(use code, Alu.Add, Gpr.Rdx, Gpr.Rbx);
+    movImmediate(use code, Gpr.Rcx, resourceSocketMarker());
+    store(use code, Gpr.Rcx, Gpr.Rdx, resourceFieldOffset(resourceTagField()));
+    store(use code, Gpr.Rax, Gpr.Rdx, resourceFieldOffset(descriptorField()));
+    store(use code, Gpr.R8, Gpr.Rdx, resourceFieldOffset(socketFamilyField()));
+    store(use code, Gpr.R9, Gpr.Rdx, resourceFieldOffset(socketTransportField()));
+    movRegister(use code, Gpr.Rax, Gpr.Rbx);
+    returnFromCall(use code);
+}
+
+function emitOpen(use code: MachineCode, first: i64, allocate: i64, raise: i64) {
+    const open = (use code).newLabel();
+    const ready = (use code).newLabel();
+    const optionFailed = (use code).newLabel();
+    emitFactory(use code, first + socketTcpIpv4(), open, ipv4Family(), streamKind());
+    emitFactory(use code, first + socketUdpIpv4(), open, ipv4Family(), datagramKind());
+    emitFactory(use code, first + socketTcpIpv6(), open, ipv6Family(), streamKind());
+    emitFactory(use code, first + socketUdpIpv6(), open, ipv6Family(), datagramKind());
+    emitFactory(use code, first + socketUnixStream(), open, unixFamily(), streamKind());
+    (use code).bind(open);
+    pushRegister(use code, Gpr.Rdi);
+    pushRegister(use code, Gpr.Rsi);
+    movImmediate(use code, Gpr.Rax, socketResourceFields());
+    call(use code, allocate);
+    movRegister(use code, Gpr.Rbx, Gpr.Rax);
+    popRegister(use code, Gpr.Rsi);
+    popRegister(use code, Gpr.Rdi);
+    movRegister(use code, Gpr.R8, Gpr.Rdi);
+    movRegister(use code, Gpr.R9, Gpr.Rsi);
+    aluImmediate(use code, Alu.Or, Gpr.Rsi, nonblockingFlags());
+    movImmediate(use code, Gpr.Rdx, 0);
+    invokeSocket(use code, linuxSocket());
+    emitCheckStatus(use code, raise);
+    aluImmediate(use code, Alu.Compare, Gpr.R8, ipv6Family());
+    branch(use code, Condition.NotEqual, ready);
+
+    // Restrict IPv6 descriptors to IPv6, as required by the SDK.
+    pushRegister(use code, Gpr.Rax);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    movImmediate(use code, Gpr.Rsi, 41); // IPPROTO_IPV6
+    movImmediate(use code, Gpr.Rdx, 26); // IPV6_V6ONLY
+    address(use code, Gpr.R10, Gpr.R15, descriptorScratch());
+    movImmediate(use code, Gpr.Rcx, 1);
+    store(use code, Gpr.Rcx, Gpr.R10, 0);
+    movImmediate(use code, Gpr.R8, socketOptionBytes());
+    invokeSocket(use code, linuxSetSockOpt());
+    popRegister(use code, Gpr.Rdi);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, optionFailed);
+    movRegister(use code, Gpr.Rax, Gpr.Rdi);
+    movImmediate(use code, Gpr.R8, ipv6Family());
+    (use code).bind(ready);
+    emitSavedSocket(use code);
+    (use code).bind(optionFailed);
+    pushRegister(use code, Gpr.Rax);
+    invokeSocket(use code, linuxClose());
+    popRegister(use code, Gpr.Rax);
+    jump(use code, raise);
+}
+
+function emitAccept(use code: MachineCode, allocate: i64, routines: SocketRoutines) {
+    call(use code, routines.stream);
+    load(use code, Gpr.R8, Gpr.Rax, resourceFieldOffset(socketFamilyField()));
+    pushRegister(use code, Gpr.R8);
+    pushRegister(use code, Gpr.Rdi);
+    movImmediate(use code, Gpr.Rax, socketResourceFields());
+    call(use code, allocate);
+    movRegister(use code, Gpr.Rbx, Gpr.Rax);
+    popRegister(use code, Gpr.Rdi);
+    popRegister(use code, Gpr.R8);
+    movImmediate(use code, Gpr.R9, streamKind());
+    movImmediate(use code, Gpr.Rsi, 0);
+    movImmediate(use code, Gpr.Rdx, 0);
+    movImmediate(use code, Gpr.R10, nonblockingFlags());
+    invokeSocket(use code, linuxAccept());
+    emitCheckStatus(use code, routines.raise);
+    emitSavedSocket(use code);
+}
+
+function emitIpv4Address(use code: MachineCode, routines: SocketRoutines) {
+    call(use code, routines.ipv4);
+    movImmediate(use code, Gpr.R8, 0xffffffff);
+    aluRegister(use code, Alu.Compare, Gpr.Rdx, Gpr.R8);
+    branch(use code, Condition.Above, routines.invalid);
+    aluImmediate(use code, Alu.Compare, Gpr.Rsi, 65535);
+    branch(use code, Condition.Above, routines.invalid);
+    address(use code, Gpr.R8, Gpr.R15, descriptorScratch());
+    movImmediate(use code, Gpr.R9, 0);
+    store(use code, Gpr.R9, Gpr.R8, 0);
+    store(use code, Gpr.R9, Gpr.R8, 8);
+    movImmediate(use code, Gpr.R9, ipv4Family());
+    storeByte(use code, Gpr.R9, Gpr.R8, 0);
+    storeByte(use code, Gpr.Rsi, Gpr.R8, portLowOffset());
+    movImmediate(use code, Gpr.Rcx, 8);
+    shiftByCl(use code, Gpr.Rsi, true);
+    storeByte(use code, Gpr.Rsi, Gpr.R8, portHighOffset());
+    let offset = 7;
+    while (offset >= 4) {
+        storeByte(use code, Gpr.Rdx, Gpr.R8, offset);
+        shiftByCl(use code, Gpr.Rdx, true);
+        offset = offset - 1;
+    }
+    movRegister(use code, Gpr.Rsi, Gpr.R8);
+    movImmediate(use code, Gpr.Rdx, ipv4AddressBytes());
+}
+
+function emitConnect(use code: MachineCode, raise: i64) {
+    const pending = (use code).newLabel();
+    const connected = (use code).newLabel();
+    invokeSocket(use code, linuxConnect());
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, -115); // EINPROGRESS
+    branch(use code, Condition.Equal, pending);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, -114); // EALREADY
+    branch(use code, Condition.Equal, pending);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, -106); // EISCONN
+    branch(use code, Condition.Equal, connected);
+    emitCheckStatus(use code, raise);
+    (use code).bind(connected);
+    movImmediate(use code, Gpr.Rax, 1);
+    returnFromCall(use code);
+    (use code).bind(pending);
+    movImmediate(use code, Gpr.Rax, 0);
+    returnFromCall(use code);
+}
+
+function emitLocalPort(use code: MachineCode, routines: SocketRoutines) {
+    const ipv4 = (use code).newLabel();
+    const port = (use code).newLabel();
+    call(use code, routines.descriptor);
+    address(use code, Gpr.Rsi, Gpr.R15, descriptorScratch());
+    address(use code, Gpr.Rdx, Gpr.Rsi, addressLengthOffset());
+    movImmediate(use code, Gpr.R8, ipv6AddressBytes());
+    store(use code, Gpr.R8, Gpr.Rdx, 0);
+    invokeSocket(use code, linuxGetSockName());
+    emitCheckStatus(use code, routines.raise);
+    load(use code, Gpr.R8, Gpr.Rdx, 0);
+    loadByte(use code, Gpr.R9, Gpr.Rsi, 0);
+    aluImmediate(use code, Alu.Compare, Gpr.R8, ipv4AddressBytes());
+    branch(use code, Condition.Equal, ipv4);
+    aluImmediate(use code, Alu.Compare, Gpr.R8, ipv6AddressBytes());
+    branch(use code, Condition.NotEqual, routines.family);
+    aluImmediate(use code, Alu.Compare, Gpr.R9, ipv6Family());
+    branch(use code, Condition.NotEqual, routines.family);
+    jump(use code, port);
+    (use code).bind(ipv4);
+    aluImmediate(use code, Alu.Compare, Gpr.R9, ipv4Family());
+    branch(use code, Condition.NotEqual, routines.family);
+    (use code).bind(port);
+    loadByte(use code, Gpr.Rax, Gpr.Rsi, portHighOffset());
+    movImmediate(use code, Gpr.Rcx, 8);
+    shiftByCl(use code, Gpr.Rax, false);
+    loadByte(use code, Gpr.Rdx, Gpr.Rsi, portLowOffset());
+    aluRegister(use code, Alu.Or, Gpr.Rax, Gpr.Rdx);
+    returnFromCall(use code);
+}
+
+function emitFinishConnect(use code: MachineCode, routines: SocketRoutines) {
+    call(use code, routines.descriptor);
+    address(use code, Gpr.R10, Gpr.R15, descriptorScratch());
+    address(use code, Gpr.R8, Gpr.R10, addressLengthOffset());
+    movImmediate(use code, Gpr.Rcx, socketOptionBytes());
+    store(use code, Gpr.Rcx, Gpr.R8, 0);
+    movImmediate(use code, Gpr.Rcx, 0);
+    store(use code, Gpr.Rcx, Gpr.R10, 0);
+    movImmediate(use code, Gpr.Rsi, 1); // SOL_SOCKET
+    movImmediate(use code, Gpr.Rdx, 4); // SO_ERROR
+    invokeSocket(use code, linuxGetSockOpt());
+    emitCheckStatus(use code, routines.raise);
+    load(use code, Gpr.Rdx, Gpr.R10, 0);
+    aluRegister(use code, Alu.Subtract, Gpr.Rax, Gpr.Rdx);
+    emitCheckStatus(use code, routines.raise);
+    returnFromCall(use code);
+}
+
+function emitWait(use code: MachineCode, routines: SocketRoutines) {
+    const events = (use code).newLabel();
+    const retry = (use code).newLabel();
+    const ready = (use code).newLabel();
+    // pollfd holds a 32-bit descriptor followed by 16-bit events and revents.
+    const descriptorBytes = 4;
+    const resultLow = 6;
+    const resultHigh = 7;
+    const timeOffset = 8;
+    const nanosOffset = 16;
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, 1);
+    branch(use code, Condition.Equal, events);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, 4);
+    branch(use code, Condition.Equal, events);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, 5);
+    branch(use code, Condition.NotEqual, routines.invalid);
+    (use code).bind(events);
+    aluImmediate(use code, Alu.Compare, Gpr.Rsi, 2147483647);
+    branch(use code, Condition.Above, routines.invalid);
+    call(use code, routines.descriptor);
+    movRegister(use code, Gpr.Rax, Gpr.Rsi);
+    address(use code, Gpr.Rbx, Gpr.R15, descriptorScratch());
+    store(use code, Gpr.Rdi, Gpr.Rbx, 0);
+    storeByte(use code, Gpr.Rdx, Gpr.Rbx, descriptorBytes);
+    movImmediate(use code, Gpr.Rdx, 0);
+    movImmediate(use code, Gpr.Rcx, 1000);
+    divideUnsigned(use code, Gpr.Rcx);
+    store(use code, Gpr.Rax, Gpr.Rbx, timeOffset);
+    movImmediate(use code, Gpr.Rcx, 1000000);
+    multiply(use code, Gpr.Rdx, Gpr.Rcx);
+    store(use code, Gpr.Rdx, Gpr.Rbx, nanosOffset);
+    movRegister(use code, Gpr.Rdi, Gpr.Rbx);
+    movImmediate(use code, Gpr.Rsi, 1);
+    address(use code, Gpr.Rdx, Gpr.Rbx, timeOffset);
+    movImmediate(use code, Gpr.R10, 0); // Keep the thread's current signal mask.
+    movImmediate(use code, Gpr.R8, 0);
+    (use code).bind(retry);
+    invokeSocket(use code, linuxPpoll());
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, -4); // EINTR
+    branch(use code, Condition.Equal, retry);
+    emitCheckStatus(use code, routines.raise);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotEqual, ready);
+    returnFromCall(use code);
+    (use code).bind(ready);
+    loadByte(use code, Gpr.Rax, Gpr.Rbx, resultHigh);
+    movImmediate(use code, Gpr.Rcx, 8);
+    shiftByCl(use code, Gpr.Rax, false);
+    loadByte(use code, Gpr.Rdx, Gpr.Rbx, resultLow);
+    aluRegister(use code, Alu.Or, Gpr.Rax, Gpr.Rdx);
+    returnFromCall(use code);
+}
+
+function emitClampCount(use code: MachineCode, count: Gpr) {
+    const ready = (use code).newLabel();
+    aluImmediate(use code, Alu.Compare, count, payloadLimit());
+    branch(use code, Condition.BelowOrEqual, ready);
+    movImmediate(use code, count, payloadLimit());
+    (use code).bind(ready);
+}
+
+function emitSend(use code: MachineCode, routines: SocketRoutines, immutable: bool, datagram: bool) {
+    const empty = (use code).newLabel();
+    pushRegister(use code, Gpr.Rdi); // count
+    if (datagram) { call(use code, routines.datagram); }
+    else { call(use code, routines.stream); }
+    pushRegister(use code, Gpr.Rdi); // descriptor
+    movRegister(use code, Gpr.Rax, Gpr.Rdx);
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi); // start
+    if (immutable) { emitByteSpan(use code, routines.invalid); }
+    else { call(use code, routines.buffer); }
+    popRegister(use code, Gpr.Rdi);
+    popRegister(use code, Gpr.Rsi);
+    aluRegister(use code, Alu.Compare, Gpr.Rdx, Gpr.R8);
+    branch(use code, Condition.Above, routines.bounds);
+    aluRegister(use code, Alu.Subtract, Gpr.R8, Gpr.Rdx);
+    aluRegister(use code, Alu.Compare, Gpr.Rsi, Gpr.R8);
+    branch(use code, Condition.Above, routines.bounds);
+    if (datagram) {
+        aluImmediate(use code, Alu.Compare, Gpr.Rsi, payloadLimit());
+        branch(use code, Condition.Above, routines.bounds);
+    } else {
+        aluRegister(use code, Alu.Test, Gpr.Rsi, Gpr.Rsi);
+        branch(use code, Condition.Equal, empty);
+        emitClampCount(use code, Gpr.Rsi);
+    }
+    aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.Rdx);
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    movRegister(use code, Gpr.Rsi, Gpr.Rax);
+    movImmediate(use code, Gpr.R10, 0x4000); // MSG_NOSIGNAL
+    movImmediate(use code, Gpr.R8, 0);
+    movImmediate(use code, Gpr.R9, 0);
+    emitCheckedReturn(use code, linuxSendTo(), routines.raise);
+    if (!datagram) {
+        (use code).bind(empty);
+        movImmediate(use code, Gpr.Rax, 0);
+        returnFromCall(use code);
+    }
+}
+
+function emitReceive(use code: MachineCode, routines: SocketRoutines, datagram: bool) {
+    const empty = (use code).newLabel();
+    const copied = (use code).newLabel();
+    if (datagram) { call(use code, routines.datagram); }
+    else { call(use code, routines.stream); }
+    movRegister(use code, Gpr.Rax, Gpr.Rdx);
+    call(use code, routines.buffer);
+    aluRegister(use code, Alu.Subtract, Gpr.R11, Gpr.R8);
+    aluRegister(use code, Alu.Compare, Gpr.Rsi, Gpr.R11);
+    branch(use code, Condition.Above, routines.bounds);
+    if (!datagram) {
+        aluRegister(use code, Alu.Test, Gpr.Rsi, Gpr.Rsi);
+        branch(use code, Condition.Equal, empty);
+    }
+    emitClampCount(use code, Gpr.Rsi);
+    movRegister(use code, Gpr.Rbx, Gpr.Rax);
+    pushRegister(use code, Gpr.R8);
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    movRegister(use code, Gpr.Rsi, Gpr.Rax);
+    aluRegister(use code, Alu.Add, Gpr.Rsi, Gpr.R8);
+    movImmediate(use code, Gpr.R10, 0);
+    if (datagram) { movImmediate(use code, Gpr.R10, 0x20); } // MSG_TRUNC
+    movImmediate(use code, Gpr.R8, 0);
+    movImmediate(use code, Gpr.R9, 0);
+    invokeSocket(use code, linuxReceiveFrom());
+    emitCheckStatus(use code, routines.raise);
+    popRegister(use code, Gpr.R8);
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rdx);
+    branch(use code, Condition.Above, copied);
+    movRegister(use code, Gpr.Rdx, Gpr.Rax);
+    (use code).bind(copied);
+    aluRegister(use code, Alu.Add, Gpr.R8, Gpr.Rdx);
+    store(use code, Gpr.R8, Gpr.Rbx, bytesLengthOffset() - bytesPayloadOffset());
+    returnFromCall(use code);
+    if (!datagram) {
+        (use code).bind(empty);
+        movImmediate(use code, Gpr.Rax, 0);
+        returnFromCall(use code);
+    }
+}
+
+function emitTransport(use code: MachineCode, routines: SocketRoutines, kind: i64) {
+    call(use code, routines.descriptor);
+    load(use code, Gpr.R8, Gpr.Rax, resourceFieldOffset(socketTransportField()));
+    aluImmediate(use code, Alu.Compare, Gpr.R8, kind);
+    branch(use code, Condition.NotEqual, routines.transport);
+    returnFromCall(use code);
+}
+
+function emitSocketError(use code: MachineCode, label: i64, error: i64, raise: i64) {
+    (use code).bind(label);
+    movImmediate(use code, Gpr.Rax, error);
+    jump(use code, raise);
+}
+
+export function emitSocketRuntime(use code: MachineCode, first: i64, allocate: i64, buffer: i64, detach: i64, raise: i64) {
+    const badResource = (use code).newLabel();
+    const closed = (use code).newLabel();
+    const routines = SocketRoutines { checked: (use code).newLabel(), descriptor: (use code).newLabel(), ipv4: (use code).newLabel(),
+        stream: (use code).newLabel(), datagram: (use code).newLabel(), buffer: buffer, bounds: (use code).newLabel(),
+        invalid: (use code).newLabel(), family: (use code).newLabel(), transport: (use code).newLabel(), raise: raise };
+    (use code).bind(routines.checked);
+    emitDescriptorAddress(use code, resourceSocketMarker(), socketResourceFields(), badResource);
+    returnFromCall(use code);
+    (use code).bind(routines.descriptor);
+    call(use code, routines.checked);
+    emitReadDescriptor(use code, closed);
+    returnFromCall(use code);
+    (use code).bind(routines.ipv4);
+    call(use code, routines.descriptor);
+    load(use code, Gpr.R8, Gpr.Rax, resourceFieldOffset(socketFamilyField()));
+    aluImmediate(use code, Alu.Compare, Gpr.R8, ipv4Family());
+    branch(use code, Condition.NotEqual, routines.family);
+    returnFromCall(use code);
+    (use code).bind(routines.stream);
+    emitTransport(use code, routines, streamKind());
+    (use code).bind(routines.datagram);
+    emitTransport(use code, routines, datagramKind());
+    emitOpen(use code, first, allocate, raise);
+    (use code).bind(first + socketBindIpv4());
+    emitIpv4Address(use code, routines);
+    emitCheckedReturn(use code, linuxBind(), raise);
+    (use code).bind(first + socketConnectIpv4());
+    emitIpv4Address(use code, routines);
+    emitConnect(use code, raise);
+    (use code).bind(first + socketListen());
+    call(use code, routines.stream);
+    movRegister(use code, Gpr.Rsi, Gpr.Rdx);
+    aluImmediate(use code, Alu.Compare, Gpr.Rsi, 4096);
+    branch(use code, Condition.Above, routines.invalid);
+    emitCheckedReturn(use code, linuxListen(), raise);
+    (use code).bind(first + socketAccept());
+    emitAccept(use code, allocate, routines);
+    (use code).bind(first + socketLocalPort());
+    emitLocalPort(use code, routines);
+    (use code).bind(first + socketFinishConnect());
+    emitFinishConnect(use code, routines);
+    (use code).bind(first + socketWait());
+    emitWait(use code, routines);
+    (use code).bind(first + socketShutdownWrite());
+    call(use code, routines.stream);
+    movImmediate(use code, Gpr.Rsi, 1); // SHUT_WR
+    emitCheckedReturn(use code, linuxShutdown(), raise);
+    (use code).bind(first + socketSendBytes());
+    emitSend(use code, routines, true, false);
+    (use code).bind(first + socketSendBuffer());
+    emitSend(use code, routines, false, false);
+    (use code).bind(first + socketSendDatagram());
+    emitSend(use code, routines, false, true);
+    (use code).bind(first + socketReceive());
+    emitReceive(use code, routines, false);
+    (use code).bind(first + socketReceiveDatagram());
+    emitReceive(use code, routines, true);
+    (use code).bind(first + socketClose());
+    emitCloseOwner(use code, routines.checked, detach, coreSocketKind(), true);
+    (use code).bind(first + socketCloseBorrowed());
+    emitCloseOwner(use code, routines.checked, detach, coreSocketKind(), false);
+    emitSocketError(use code, badResource, invalidResourceError(), raise);
+    emitSocketError(use code, closed, badDescriptor(), raise);
+    emitSocketError(use code, routines.bounds, bytesBoundsError(), raise);
+    emitSocketError(use code, routines.invalid, recordAccessError(), raise);
+    emitSocketError(use code, routines.family, -97, raise); // EAFNOSUPPORT
+    emitSocketError(use code, routines.transport, -93, raise); // EPROTONOSUPPORT
+}

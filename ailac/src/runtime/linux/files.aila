@@ -5,13 +5,12 @@ import { bytesBoundsError, integerRangeError, invalidResourceError, recordAccess
 import { fileCloseBorrowedOperation, fileCloseOperation, fileDescriptorOperation, fileLengthOperation, fileOpenAppendOperation,
     fileOpenCreateOperation, fileOpenFollowingOperation, fileOpenReadOperation, fileReadAtOperation, fileReadOperation,
     fileReadStdinOperation, fileSyncOperation, fileWriteBufferOperation, fileWriteBytesOperation, fileWriteStdoutOperation } from "../../core/file_operations.aila";
-import { fileDescriptorField, resourceFieldOffset, resourceFileMarker, resourceTagField, retiredResourceMarker } from "../../core/resource_layout.aila";
+import { descriptorField, fileResourceFields, resourceFieldOffset, resourceFileMarker, resourceTagField } from "../../core/resource_layout.aila";
 import { coreFileKind } from "../../core/resources.aila";
 import { MachineCode } from "../../machine/code.aila";
 import { emitByteSpan } from "./bytes.aila";
-import { fileScratch, fileScratchBytes, recordArenaBase } from "./layout.aila";
-import { emitCloseDescriptor } from "./owned_resources.aila";
-import { emitRecordAddress } from "./records.aila";
+import { descriptorScratch, descriptorScratchBytes, recordArenaBase } from "./layout.aila";
+import { badDescriptor, emitCloseOwner, emitDescriptorAddress, emitReadDescriptor } from "./descriptors.aila";
 
 record FileRoutines { checkedFile: i64; descriptor: i64; buffer: i64; bounds: i64; integerRange: i64; invalidBytes: i64; raise: i64; }
 
@@ -22,7 +21,6 @@ function linuxFstat() -> i64 { return 5; }
 function linuxFsync() -> i64 { return 74; }
 function linuxOpenAt() -> i64 { return 257; }
 function interrupted() -> i64 { return -4; }
-function invalidDescriptor() -> i64 { return -9; }
 function currentDirectory() -> i64 { return -100; }
 function ownerReadWriteMode() -> i64 { return 384; } // 0600
 function closeOnExec() -> i64 { return 0x80000; }
@@ -53,9 +51,9 @@ function emitPreparePath(use code: MachineCode, invalid: i64) {
     emitByteSpan(use code, invalid);
     aluImmediate(use code, Alu.Compare, Gpr.R8, 1);
     branch(use code, Condition.Below, invalid);
-    aluImmediate(use code, Alu.Compare, Gpr.R8, fileScratchBytes() - 1);
+    aluImmediate(use code, Alu.Compare, Gpr.R8, descriptorScratchBytes() - 1);
     branch(use code, Condition.Above, invalid);
-    address(use code, Gpr.Rdi, Gpr.R15, fileScratch());
+    address(use code, Gpr.Rdi, Gpr.R15, descriptorScratch());
     movImmediate(use code, Gpr.Rcx, 0);
     (use code).bind(copy);
     loadByteIndexed(use code, Gpr.R9, Gpr.Rax, Gpr.Rcx);
@@ -85,12 +83,12 @@ function emitOpen(use code: MachineCode, first: i64, allocate: i64, routines: Fi
     (use code).bind(open);
     emitPreparePath(use code, routines.invalidBytes);
     pushRegister(use code, Gpr.Rdx);
-    movImmediate(use code, Gpr.Rax, fileDescriptorField() + 1);
+    movImmediate(use code, Gpr.Rax, fileResourceFields());
     call(use code, allocate);
     popRegister(use code, Gpr.Rdx);
     movRegister(use code, Gpr.Rbx, Gpr.Rax);
     movImmediate(use code, Gpr.Rdi, currentDirectory());
-    address(use code, Gpr.Rsi, Gpr.R15, fileScratch());
+    address(use code, Gpr.Rsi, Gpr.R15, descriptorScratch());
     movImmediate(use code, Gpr.R10, ownerReadWriteMode());
     emitLinuxCall(use code, linuxOpenAt());
     emitCheckStatus(use code, routines.raise);
@@ -98,7 +96,7 @@ function emitOpen(use code: MachineCode, first: i64, allocate: i64, routines: Fi
     aluRegister(use code, Alu.Add, Gpr.R9, Gpr.Rbx);
     movImmediate(use code, Gpr.R8, resourceFileMarker());
     store(use code, Gpr.R8, Gpr.R9, resourceFieldOffset(resourceTagField()));
-    store(use code, Gpr.Rax, Gpr.R9, resourceFieldOffset(fileDescriptorField()));
+    store(use code, Gpr.Rax, Gpr.R9, resourceFieldOffset(descriptorField()));
     movRegister(use code, Gpr.Rax, Gpr.Rbx);
     returnFromCall(use code);
 }
@@ -188,21 +186,6 @@ function emitWrite(use code: MachineCode, routines: FileRoutines, immutable: boo
     returnFromCall(use code);
 }
 
-function emitClose(use code: MachineCode, routines: FileRoutines, detach: i64, consume: bool) {
-    movRegister(use code, Gpr.Rsi, Gpr.Rax);
-    call(use code, routines.checkedFile);
-    movRegister(use code, Gpr.Rbx, Gpr.Rax);
-    if (consume) {
-        movRegister(use code, Gpr.Rax, Gpr.Rsi);
-        movImmediate(use code, Gpr.Rdx, coreFileKind());
-        call(use code, detach);
-        movImmediate(use code, Gpr.R9, retiredResourceMarker());
-        store(use code, Gpr.R9, Gpr.Rbx, resourceFieldOffset(resourceTagField()));
-    }
-    emitCloseDescriptor(use code, Gpr.Rbx);
-    returnFromCall(use code);
-}
-
 function emitFileError(use code: MachineCode, entry: i64, codeValue: i64, raise: i64) {
     (use code).bind(entry);
     movImmediate(use code, Gpr.Rax, codeValue);
@@ -215,18 +198,11 @@ export function emitFileRuntime(use code: MachineCode, first: i64, allocate: i64
     const routines = FileRoutines { checkedFile: (use code).newLabel(), descriptor: (use code).newLabel(), buffer: buffer,
         bounds: (use code).newLabel(), integerRange: (use code).newLabel(), invalidBytes: (use code).newLabel(), raise: raise };
     (use code).bind(routines.checkedFile);
-    emitRecordAddress(use code, invalid);
-    aluImmediate(use code, Alu.Compare, Gpr.Rcx, fileDescriptorField() + 1);
-    branch(use code, Condition.NotEqual, invalid);
-    load(use code, Gpr.R9, Gpr.Rax, resourceFieldOffset(resourceTagField()));
-    aluImmediate(use code, Alu.Compare, Gpr.R9, resourceFileMarker());
-    branch(use code, Condition.NotEqual, invalid);
+    emitDescriptorAddress(use code, resourceFileMarker(), fileResourceFields(), invalid);
     returnFromCall(use code);
     (use code).bind(routines.descriptor);
     call(use code, routines.checkedFile);
-    load(use code, Gpr.Rdi, Gpr.Rax, resourceFieldOffset(fileDescriptorField()));
-    aluImmediate(use code, Alu.Compare, Gpr.Rdi, 0);
-    branch(use code, Condition.Less, closed);
+    emitReadDescriptor(use code, closed);
     returnFromCall(use code);
     emitOpen(use code, first, allocate, routines);
     (use code).bind(first + fileReadOperation());
@@ -248,7 +224,7 @@ export function emitFileRuntime(use code: MachineCode, first: i64, allocate: i64
     returnFromCall(use code);
     (use code).bind(first + fileLengthOperation());
     call(use code, routines.descriptor);
-    address(use code, Gpr.Rsi, Gpr.R15, fileScratch());
+    address(use code, Gpr.Rsi, Gpr.R15, descriptorScratch());
     emitLinuxCall(use code, linuxFstat());
     emitCheckStatus(use code, raise);
     load(use code, Gpr.Rax, Gpr.Rsi, statSizeOffset());
@@ -259,11 +235,11 @@ export function emitFileRuntime(use code: MachineCode, first: i64, allocate: i64
     movRegister(use code, Gpr.Rax, Gpr.Rdi);
     returnFromCall(use code);
     (use code).bind(first + fileCloseOperation());
-    emitClose(use code, routines, detach, true);
+    emitCloseOwner(use code, routines.checkedFile, detach, coreFileKind(), true);
     (use code).bind(first + fileCloseBorrowedOperation());
-    emitClose(use code, routines, detach, false);
+    emitCloseOwner(use code, routines.checkedFile, detach, coreFileKind(), false);
     emitFileError(use code, invalid, invalidResourceError(), raise);
-    emitFileError(use code, closed, invalidDescriptor(), raise);
+    emitFileError(use code, closed, badDescriptor(), raise);
     emitFileError(use code, routines.bounds, bytesBoundsError(), raise);
     emitFileError(use code, routines.integerRange, integerRangeError(), raise);
     emitFileError(use code, routines.invalidBytes, recordAccessError(), raise);
