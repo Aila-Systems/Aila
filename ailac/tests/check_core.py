@@ -815,6 +815,7 @@ def check_source(profile, work, compiler):
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
     check_package_dependencies(profile, work, compiler, flags)
+    check_workspace_files(profile, work, compiler)
     check_catalog_dependencies(profile, work, compiler, flags)
     check_generated_dependencies(profile, work, compiler, flags)
     check_sdk_dependencies(profile, work, compiler, flags)
@@ -4534,6 +4535,36 @@ write(marker() + same());
         manifest(app, "app", extra)
         expect(command(main, app_manifest), 2, os.fsencode(app_manifest) + b":4:1: " + message)
     print(f"{profile}: local package manifest and source ordering, alias and containment rules PASS", flush=True)
+
+
+def check_workspace_files(profile, work, compiler):
+    root = work / "workspace-file-members"
+    first = root / "alpha"
+    second = root / "пакет с пробелами"
+    first.mkdir(parents=True)
+    second.mkdir()
+    workspace = root / "aila.toml"
+    workspace.write_text('[workspace]\nmembers = ["alpha", "пакет с пробелами"]\ntarget-dir = "shared output"\n')
+    (first / "aila.toml").write_text('[package]\nname = "alpha"\nversion = "1"\n'
+                                    '[dependencies]\nmissing = { path = "../missing" }\n')
+    manifest = second / "aila.toml"
+    package = '[package]\nname = "beta"\nversion = "1"\n'
+    ffi = ('[ffi]\nbridge = "toolchain"\nlibraries = ["system.so"]\n'
+           '[ffi.adapters]\nlocal = { source = "native/missing.cpp", library = "liblocal.so" }\n')
+    manifest.write_text(package + ffi)
+    expected = b"\0".join(map(os.fsencode, (root / "shared output", "alpha", first / "aila.toml", "beta", manifest))) + b"\0"
+    for binary in (work / "seed", compiler):
+        expect(run(binary, "--workspace-files", "--manifest-path", workspace), 0, stdout=expected)
+        expect(run(binary, "--workspace-files", cwd=second), 0, stdout=expected)
+
+    for invalid, code in ((package.replace('"beta"', '"alpha"') + ffi, "WORK004"),
+                          (package + ffi.replace('bridge = "toolchain"\n', ""), "PKG021"),
+                          (package + ffi + 'local = "liblocal.so"\n', "PKG003")):
+        manifest.write_text(invalid)
+        for binary in (work / "seed", compiler):
+            report = source_json(run(binary, "--workspace-files", "--manifest-path", workspace, "--diagnostics=json"))
+            assert report["code"] == code, (binary, report)
+    print(f"{profile}: workspace file locations without dependencies or FFI resolution PASS", flush=True)
 
 
 def check_catalog_dependencies(profile, work, compiler, flags):

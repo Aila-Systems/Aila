@@ -1,11 +1,104 @@
-import { byteLength } from "std/bytes";
+import { byteAt, byteLength, findByte } from "std/bytes";
 import { GeneratorDeclaration, GeneratorDeclarations, GeneratorFieldIssue } from "./generator_manifest.aila";
 import { ManifestCursor, packageIdentifier } from "./manifest_cursor.aila";
 export { packageIdentifier, packageNameByte } from "./manifest_cursor.aila";
 
-export enum ManifestIssue { None, Syntax, MissingPackage, Duplicate, InvalidValue, Unsupported, InvalidDependency }
+export enum ManifestIssue { None, Syntax, MissingPackage, Duplicate, InvalidValue, Unsupported, InvalidDependency, MissingFfiBridge }
 
-enum Section { None, Package, Dependencies, Generator }
+enum Section { None, Package, Dependencies, Generator, Ffi, FfiAdapters }
+
+function ffiSourcePath(path: Bytes) -> bool {
+    const length = byteLength(path);
+    if (length > 2 && byteAt(path, length - 2) === 46 && byteAt(path, length - 1) === 99) { return true; }
+    return length > 4 && byteAt(path, length - 4) === 46 && byteAt(path, length - 3) === 99
+        && byteAt(path, length - 2) === 112 && byteAt(path, length - 1) === 112;
+}
+
+class FfiSections {
+    sectionOffset: i64;
+    bridgeSeen: bool;
+    librariesSeen: bool;
+    adaptersSeen: bool;
+    aliases: HashSet<Bytes>;
+
+    init() {
+        self.sectionOffset = -1;
+        self.bridgeSeen = false;
+        self.librariesSeen = false;
+        self.adaptersSeen = false;
+        const aliases = new HashSet<Bytes> (1073741824i64);
+        self.aliases = give aliases;
+    }
+
+    public method missingBridgeAt(view self) -> i64 {
+        if (self.bridgeSeen) { return -1; }
+        return self.sectionOffset;
+    }
+
+    public method begin(use self, adapters: bool, offset: i64) -> bool {
+        if (adapters) {
+            if (self.adaptersSeen) { return false; }
+            self.adaptersSeen = true;
+        } else {
+            if (self.sectionOffset >= 0) { return false; }
+            self.sectionOffset = offset;
+        }
+        return true;
+    }
+
+    public method field(use self, use input: ManifestCursor, key: Bytes) -> ManifestIssue {
+        if (key === Bytes("bridge")) {
+            if (self.bridgeSeen) { return ManifestIssue.Duplicate; }
+            if ((use input).stringValue() === Bytes("")) { return ManifestIssue.InvalidValue; }
+            self.bridgeSeen = true;
+            return ManifestIssue.None;
+        }
+        if (key !== Bytes("libraries")) { return ManifestIssue.Unsupported; }
+        if (self.librariesSeen) { return ManifestIssue.Duplicate; }
+        self.librariesSeen = true;
+        if (!(use input).take(91)) { return ManifestIssue.Syntax; }
+        let count = 0;
+        while (!(use input).take(93)) {
+            (use input).stringValue();
+            if (!input.validString() || count === 16) { return ManifestIssue.InvalidValue; }
+            count = count + 1;
+            if ((use input).take(93)) { break; }
+            if (!(use input).take(44)) { return ManifestIssue.Syntax; }
+        }
+        return ManifestIssue.None;
+    }
+
+    public method adapter(use self, use input: ManifestCursor, name: Bytes) -> ManifestIssue {
+        if (!packageIdentifier(name)) { return ManifestIssue.InvalidValue; }
+        if (!(use self.aliases).add(name)) { return ManifestIssue.Duplicate; }
+        if (!(use input).take(123)) {
+            (use input).stringValue();
+            if (!input.validString()) { return ManifestIssue.Syntax; }
+            return ManifestIssue.None;
+        }
+        let source = Bytes("");
+        let library = Bytes("");
+        let field = 0;
+        while (field < 2) {
+            if (field > 0 && !(use input).take(44)) { return ManifestIssue.Syntax; }
+            const key = (use input).word();
+            if (!(use input).take(61)) { return ManifestIssue.Syntax; }
+            const value = (use input).stringValue();
+            if (value === Bytes("")) { return ManifestIssue.InvalidValue; }
+            if (key === Bytes("source")) {
+                if (source !== Bytes("")) { return ManifestIssue.Duplicate; }
+                source = value;
+            } else if (key === Bytes("library")) {
+                if (library !== Bytes("")) { return ManifestIssue.Duplicate; }
+                library = value;
+            } else { return ManifestIssue.Unsupported; }
+            field = field + 1;
+        }
+        if (!ffiSourcePath(source) || findByte(library, 47, 0) >= 0) { return ManifestIssue.InvalidValue; }
+        if (!(use input).take(125)) { return ManifestIssue.Syntax; }
+        return ManifestIssue.None;
+    }
+}
 
 function knownAdapter(name: Bytes) -> bool {
     return name === Bytes("std/bytes") || name === Bytes("std/socket") ||
@@ -192,8 +285,9 @@ export class PackageManifest {
         return ManifestIssue.None;
     }
 
-    public method parse(use self, content: Bytes) {
+    method parseContent(use self, content: Bytes, locationsOnly: bool) {
         const input = new ManifestCursor(content);
+        const ffi = new FfiSections();
         let section = Section.None;
         let packageSeen: bool = false;
         let dependenciesSeen: bool = false;
@@ -220,6 +314,11 @@ export class PackageManifest {
                     if (dependenciesSeen) { issue = ManifestIssue.Duplicate; }
                     dependenciesSeen = true;
                     section = Section.Dependencies;
+                } else if (key === Bytes("ffi") && locationsOnly) {
+                    const adapters = (use input).take(46);
+                    if (adapters && (use input).word() !== Bytes("adapters")) { issue = ManifestIssue.Unsupported; }
+                    else if (!(use ffi).begin(adapters, offset)) { issue = ManifestIssue.Duplicate; }
+                    if (adapters) { section = Section.FfiAdapters; } else { section = Section.Ffi; }
                 } else { issue = ManifestIssue.Unsupported; }
                 if (issue === ManifestIssue.None && !(use input).take(93)) { issue = ManifestIssue.Syntax; }
             } else if (input.peek() >= 0 && input.peek() !== 10 && input.peek() !== 35) {
@@ -227,6 +326,8 @@ export class PackageManifest {
                 if (key === Bytes("") || !(use input).take(61)) { issue = ManifestIssue.Syntax; }
                 else if (section === Section.Package) { issue = (use self).packageField(use input, key); }
                 else if (section === Section.Dependencies) { issue = (use self).dependencyField(use input, key, offset); }
+                else if (section === Section.Ffi) { issue = (use ffi).field(use input, key); }
+                else if (section === Section.FfiAdapters) { issue = (use ffi).adapter(use input, key); }
                 else if (section === Section.Generator) {
                     const status = (use self.generators).field(use input, key);
                     if (status === GeneratorFieldIssue.Duplicate) { issue = ManifestIssue.Duplicate; }
@@ -239,8 +340,15 @@ export class PackageManifest {
             if (issue !== ManifestIssue.None) { (use self).failAt(issue, offset); return; }
         }
         (use self.generators).finish();
-        if (self.name === Bytes("") || self.version === Bytes("")) { (use self).failAt(ManifestIssue.MissingPackage, 0); }
+        if (self.name === Bytes("") || self.version === Bytes("")) {
+            (use self).failAt(ManifestIssue.MissingPackage, 0);
+        } else if (ffi.missingBridgeAt() >= 0) {
+            (use self).failAt(ManifestIssue.MissingFfiBridge, ffi.missingBridgeAt());
+        }
     }
+
+    public method parse(use self, content: Bytes) { (use self).parseContent(content, false); }
+    public method parseForLocations(use self, content: Bytes) { (use self).parseContent(content, true); }
 }
 
 function workspaceHeader(use input: ManifestCursor) -> bool {
