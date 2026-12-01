@@ -8,6 +8,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -37,6 +38,7 @@ LOWERED_VALUES = {
     "sequence-operation": 0,
     "table-operation": 0,
     "bytes-operation": 0,
+    "command-operation": 0,
 }
 
 
@@ -322,6 +324,9 @@ def check_lowered(profile, work, catalog):
         (("bytes_call", 0, 1, -1), b"invalid operands"),
         (("bytes_call", 0, 1, 4), b"invalid operands"),
         (("bytes_call", 0, 62, 0), b"invalid operands"),
+        (("command_call", 0, 1, -1), b"invalid operands"),
+        (("command_call", 0, 1, 11), b"invalid operands"),
+        (("command_call", 0, 61, 10), b"invalid operands"),
         (("resource_call", 2), b"target outside the instruction stream"),
         (("invoke", 0, 0, 0), b"invalid operands"),
         (("invoke", 0, 1, -1), b"invalid operands"),
@@ -549,6 +554,7 @@ def check_source(profile, work, compiler):
     check_buffer_sources(profile, work, compiler, flags)
     check_file_sources(profile, work, compiler, flags)
     check_directory_sources(profile, work, compiler, flags)
+    check_command_sources(profile, work, compiler, flags)
     check_socket_sources(profile, work, compiler, flags)
     check_sequence_sources(profile, work, compiler, flags)
     check_table_sources(profile, work, compiler, flags)
@@ -2524,6 +2530,53 @@ write(65);
         assert (folder / "moved").read_bytes() == b"new"
         assert stat.S_IMODE((folder / "moved").stat().st_mode) == 0o640
     print(f"{profile}: directory iteration, metadata, atomic replacement and scoped cleanup match the reference PASS", flush=True)
+
+
+def check_command_sources(profile, work, compiler, flags):
+    seed = work / "seed"
+    example = ROOT.parent / "examples/child-capture"
+    folder = work / "command"
+    folder.mkdir()
+    directory = folder / "child working directory"
+    directory.mkdir()
+    (directory / "marker").touch()
+    fixture = folder / "fixture"
+    expect(run(seed, *flags, example / "fixture.aila", "-o", fixture), 0)
+    program = folder / "program"
+    expect(run(compiler, "source", "compile", example / "src/main.aila", program,
+               "--manifest-path", example / "aila.toml"), 0)
+    check = run(sys.executable, example / "check.py", program, fixture, directory)
+    assert check.returncode == 0, (check.returncode, check.stdout, check.stderr)
+
+    source = folder / "ungranted.aila"
+    source.write_text('import { capture as run } from "std/command";\n')
+    manifest = folder / "aila.toml"
+    manifest.write_text('[package]\nname = "ungranted-command"\nversion = "1.0.0"\nmode = "safe"\n')
+    diagnostic = os.fsencode(source) + b":1:10: SAFE003 adapter must be named in [package].trusted-adapters 'std/command'"
+    previous = program.read_bytes()
+    expect(run(seed, *flags, "--check", source, "--manifest-path", manifest), 2, diagnostic)
+    expect(run(compiler, "source", "compile", source, program, "--manifest-path", manifest), 2, diagnostic)
+    assert program.read_bytes() == previous
+
+    source.write_text(r'''
+import { CaptureResult, Command, capture } from "std/command";
+import { MemoryWriter } from "std/stream";
+const command = new Command(Bytes("/bin/sh"));
+(use command).addArgument(Bytes("-c"));
+(use command).addArgument(Bytes("test \"$AILA_INHERITED\" = 'two words' && printf A"));
+const output = new MemoryWriter(8, 8);
+const errors = new MemoryWriter(8, 8);
+const result: CaptureResult = capture(view command, use output, use errors, 3000);
+if (!result.started() || result.error() || result.exitCode() !== 0 ||
+    output.bytes() !== Bytes("A") || errors.bytes() !== Bytes("")) { fail(); }
+''')
+    reference = folder / "reference"
+    expect(run(seed, *flags, source, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", source, program), 0)
+    environment = dict(os.environ, AILA_INHERITED="two words")
+    for image in (reference, program):
+        expect(run(image, env=environment), 0)
+    print(f"{profile}: child-capture launch, streams, environment, timeout, cleanup and safe grant PASS", flush=True)
 
 
 def check_socket_sources(profile, work, compiler, flags):

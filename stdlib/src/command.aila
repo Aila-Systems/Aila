@@ -1,10 +1,10 @@
 import { appendByte, appendBytes, bufferLength, byteAt, byteLength, clearBuffer } from "./bytes.aila";
-import { fileClose } from "./fs.aila";
 import { checkedAddI64 } from "./int.aila";
-import { bufferReadByte, bufferReadToken, bufferRemaining, readCommandPipe } from "./internal/buffers.aila";
-import { processExit, processId, processStopGroup, processWait } from "./process.aila";
+import { bufferReadByte, bufferReadBytes, bufferReadToken, bufferRemaining, readCommandPipe } from "./internal/buffers.aila";
+import { hostCloseCommandFd, hostCommandClock, hostCommandPause, hostCommandPipe, hostCommandSignal, hostCommandWait,
+    hostDuplicateCommandFd, hostNonblockingCommandFd, hostPrepareCommand, hostStartCommand, hostWaitCommandPipes } from "./internal/command_host.aila";
+import { processExit, processId } from "./process.aila";
 import { Transfer, Writer, writeAll } from "./stream.aila";
-import { monotonicMillis } from "./time.aila";
 
 export function currentProcessId() -> i64 { return processId(); }
 
@@ -117,6 +117,8 @@ export class Command {
     public method argumentByte(view self, index: i64) -> i64 { return bufferReadByte(self.argumentToken, index); }
     public method environmentBytes(view self) -> i64 { return self.environmentSize; }
     public method environmentByte(view self, index: i64) -> i64 { return bufferReadByte(self.environmentToken, index); }
+    public method argumentPayload(view self) -> Bytes { return bufferReadBytes(self.argumentToken, 0, self.argumentSize); }
+    public method environmentPayload(view self) -> Bytes { return bufferReadBytes(self.environmentToken, 0, self.environmentSize); }
     public method inheritedEnvironment(view self) -> i64 { return self.inherit; }
     public method workingDirectory(view self) -> Bytes { return self.directory; }
 }
@@ -178,8 +180,8 @@ function fdBase() { return 4294967295 + 1; }
 
 function raiseDescriptor(descriptor: i64) -> i64 {
     if (descriptor >= 3) { return descriptor; }
-    const raised = checked(linuxIo(98, descriptor, 1030, 0)); // F_DUPFD_CLOEXEC
-    fileClose(descriptor);
+    const raised = checked(hostDuplicateCommandFd(descriptor));
+    hostCloseCommandFd(descriptor);
     return raised;
 }
 
@@ -193,19 +195,19 @@ class CommandPipe {
     public method writeFd(view self) -> i64 { return self.output; }
 
     public method open(use self) io {
-        const pair = checked(linuxIo(97, 0, 0, 0));
+        const pair = checked(hostCommandPipe());
         self.input = pair / fdBase();
         self.output = pair % fdBase();
         self.input = raiseDescriptor(self.input);
         self.output = raiseDescriptor(self.output);
-        checked(linuxIo(98, self.input, 4, 0)); // F_SETFL: O_NONBLOCK only for reads
+        checked(hostNonblockingCommandFd(self.input));
     }
 
     public method closeWriter(use self) io {
         if (self.output >= 0) {
             const descriptor = self.output;
             self.output = -1;
-            fileClose(descriptor);
+            hostCloseCommandFd(descriptor);
         }
     }
 
@@ -213,7 +215,7 @@ class CommandPipe {
         if (self.input >= 0) {
             const descriptor = self.input;
             self.input = -1;
-            fileClose(descriptor);
+            hostCloseCommandFd(descriptor);
         }
     }
 
@@ -227,60 +229,26 @@ class CommandPipe {
     }
 }
 
-function stageVector(view command: Command, place: i64, length: i64, vector: i64) {
-    let index = 0;
-    let slot = 0;
-    let newArgument = true;
-    while (index < length) {
-        if (newArgument) {
-            checked(linuxIo(96, slot, place + index, vector));
-            slot = slot + 1;
-        }
-        let byte = 0;
-        if (vector === 0) { byte = command.argumentByte(index); }
-        else { byte = command.environmentByte(index); }
-        checked(linuxIo(95, place + index, byte, 0));
-        newArgument = byte === 0;
-        index = index + 1;
-    }
-    checked(linuxIo(96, slot, -1, vector));
-}
-
-function stageCommand(view command: Command) {
-    const arguments = command.argumentBytes();
-    const environment = command.environmentBytes();
-    const path = command.workingDirectory();
-    const length = byteLength(path);
-    const offset = arguments + environment;
-    if (offset + length + (length > 0) > 32768) { throw -7; }
-    stageVector(view command, 0, arguments, 0);
-    if (command.inheritedEnvironment()) { checked(linuxIo(96, 0, -2, 1)); }
-    else { stageVector(view command, arguments, environment, 1); }
-    if (length === 0) { checked(linuxIo(96, 0, -1, 2)); }
-    else {
-        let index = 0;
-        while (index < length) {
-            checked(linuxIo(95, offset + index, byteAt(path, index), 0));
-            index = index + 1;
-        }
-        checked(linuxIo(95, offset + length, 0, 0));
-        checked(linuxIo(96, 0, offset, 2));
-    }
+function stopChildGroup(pid: i64) {
+    if (hostCommandSignal(pid, true) !== -3) { return; }
+    // The child can still be in the parent's group before setpgid.
+    hostCommandSignal(pid, false);
+    hostCommandSignal(pid, true);
 }
 
 function remaining(deadline: i64) -> i64 {
-    const delay = deadline - checked(monotonicMillis());
+    const delay = deadline - checked(hostCommandClock());
     if (delay <= 0) { throw -110; }
     return delay;
 }
 
 function waitChild(pid: i64, deadline: i64) -> i64 {
     while (true) {
-        const status = linuxIo(87, pid, 0, 0);
+        const status = hostCommandWait(pid, false);
         if (status !== -115) { return status; }
         let delay = remaining(deadline);
         if (delay > 10) { delay = 10; }
-        const pause = linuxIo(31, 0, delay, 0);
+        const pause = hostCommandPause(delay);
         if (pause !== -4) { checked(pause); }
     }
     return -5;
@@ -312,8 +280,7 @@ function drain(use output: CommandPipe, use errors: CommandPipe, use exec: Comma
         const block = Buffer.bytes(4096);
         const startup = Buffer.bytes(5);
         while (output.readFd() >= 0 || errors.readFd() >= 0 || exec.readFd() >= 0) {
-            const pair = (output.readFd() + 1) * fdBase() + errors.readFd() + 1;
-            const ready = linuxIo(100, pair, exec.readFd(), remaining(deadline));
+            const ready = hostWaitCommandPipes(output.readFd(), errors.readFd(), exec.readFd(), remaining(deadline));
             if (ready === -4) { continue; }
             if (checked(ready) === 0) { throw -110; }
             if (exec.readFd() >= 0) {
@@ -332,14 +299,15 @@ export function capture(view command: Command, use outputSink: Writer, use error
     const output = new CommandPipe();
     const errors = new CommandPipe();
     const exec = new CommandPipe();
-    const deadline = checkedAddI64(checked(monotonicMillis()), timeoutMillis);
+    const deadline = checkedAddI64(checked(hostCommandClock()), timeoutMillis);
     let pid = -1;
     try {
-        stageCommand(view command);
+        checked(hostPrepareCommand(command.argumentPayload(), command.environmentPayload(),
+            command.inheritedEnvironment() !== 0, command.workingDirectory()));
         (use output).open();
         (use errors).open();
         (use exec).open();
-        pid = checked(linuxIo(99, output.writeFd(), errors.writeFd(), exec.writeFd()));
+        pid = checked(hostStartCommand(output.writeFd(), errors.writeFd(), exec.writeFd()));
     } catch (error) { (use report).launch(error); }
 
     (use output).closeWriter();
@@ -353,8 +321,8 @@ export function capture(view command: Command, use outputSink: Writer, use error
             else if (report.started()) { (use report).end(status); }
         } catch (error) {
             (use report).fail(error);
-            processStopGroup(pid);
-            processWait(pid);
+            stopChildGroup(pid);
+            hostCommandWait(pid, true);
         }
     }
     (use output).closeReader();

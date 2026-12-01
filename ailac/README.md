@@ -22,7 +22,10 @@ sh bootstrap/build.sh
 ../target/ailac-rewrite/debug/ailac source dependencies /path/to/app/src/main.aila --manifest-path /path/to/app/aila.toml
 ../target/ailac-rewrite/debug/ailac --lock-plan --manifest-path /path/to/app/aila.toml
 python3 tests/check_core.py
+python3 bootstrap/verify_self.py
 ```
+
+Проверка самосборки сравнивает второе и третье поколения побайтно и запускает независимый пакет. Аргумент `release` выбирает профиль первого поколения. [Скрипт проверки](bootstrap/verify_self.py)
 
 `core check` читает `AILCORE v1` и проверяет заголовок, границы записей, разрешённые коды операций, роли операндов и диапазоны целей переходов. Успешная проверка не пишет в stdout. `core roundtrip` записывает байткод в stdout после той же проверки. Ошибка входа даёт код `2` и диагностику в stderr. [Каталог операций Core](spec/core.tsv)
 

@@ -40,6 +40,7 @@ OPERANDS = {
     "sequence-operation": "SequenceOperation",
     "table-operation": "TableOperation",
     "bytes-operation": "BytesOperation",
+    "command-operation": "CommandOperation",
 }
 TRANSFERS = {
     "next": "Next",
