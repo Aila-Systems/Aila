@@ -1,0 +1,267 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, copyByteString, jump, load,
+    loadByte, loadHalfword, loadWordIndexed, movImmediate, movRegister, popRegister, pushRegister,
+    storeByte, storeHalfword } from "../../backend/x86-64/encode.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { commandArguments, commandDirectory } from "../linux/layout.aila";
+import { WinFunction, WindowsApi, callWin, emitUtf16Conversion, zeroExtendDword } from "./abi.aila";
+import { emitMappedFileError } from "./errors.aila";
+import { directoryAttribute } from "./file_metadata.aila";
+import { commandLineUnits, commandPathUnits, commandWideDirectory, commandWideExecutable,
+    commandWideLine, utf8ConversionCapacity, utf8ConversionScratch, wideOutputPath, widePathScratch,
+    widePathUnits } from "./layout.aila";
+
+function forwardSlash() -> i64 { return 47; }
+function backslash() -> i64 { return 92; }
+function doubleQuote() -> i64 { return 34; }
+
+// Convert the SDK's /C:/path notation to a drive path at the Win32 boundary.
+function emitDrivePath(use code: MachineCode) {
+    const strip = (use code).newLabel();
+    const done = (use code).newLabel();
+    loadByte(use code, Gpr.Rax, Gpr.R8, 0);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, forwardSlash());
+    branch(use code, Condition.NotEqual, done);
+    loadByte(use code, Gpr.Rax, Gpr.R8, 1);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, done);
+    loadByte(use code, Gpr.Rax, Gpr.R8, 2);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 58); // drive separator
+    branch(use code, Condition.NotEqual, done);
+    loadByte(use code, Gpr.Rax, Gpr.R8, 3);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, forwardSlash());
+    branch(use code, Condition.Equal, strip);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, backslash());
+    branch(use code, Condition.NotEqual, done);
+    (use code).bind(strip);
+    aluImmediate(use code, Alu.Add, Gpr.R8, 1);
+    (use code).bind(done);
+}
+
+function emitCommandPath(use code: MachineCode, view api: WindowsApi, target: i64, failed: i64) {
+    emitDrivePath(use code);
+    movImmediate(use code, Gpr.R9, -1);
+    address(use code, Gpr.Rax, Gpr.R15, target);
+    movImmediate(use code, Gpr.R10, widePathUnits());
+    emitUtf16Conversion(use code, api.slot(WinFunction.Utf8ToWide), Gpr.Rax, Gpr.R10);
+    branch(use code, Condition.Equal, failed);
+}
+
+function emitCommandPaths(use code: MachineCode, view api: WindowsApi, invalid: i64, tooLong: i64, failed: i64) {
+    const executable = (use code).newLabel();
+    const copyDirectory = (use code).newLabel();
+    const directoryReady = (use code).newLabel();
+    const notDirectory = (use code).newLabel();
+    const done = (use code).newLabel();
+    load(use code, Gpr.R8, Gpr.R15, commandArguments());
+    aluRegister(use code, Alu.Test, Gpr.R8, Gpr.R8);
+    branch(use code, Condition.Equal, invalid);
+    loadByte(use code, Gpr.Rax, Gpr.R8, 0);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, invalid);
+    emitCommandPath(use code, view api, widePathScratch(), failed);
+    movRegister(use code, Gpr.R13, Gpr.Rax); // executable units including NUL
+
+    address(use code, Gpr.Rdi, Gpr.R15, commandWideExecutable());
+    load(use code, Gpr.R8, Gpr.R15, commandDirectory());
+    aluRegister(use code, Alu.Test, Gpr.R8, Gpr.R8);
+    branch(use code, Condition.Equal, executable);
+    emitCommandPath(use code, view api, wideOutputPath(), failed);
+    address(use code, Gpr.Rcx, Gpr.R15, wideOutputPath());
+    movImmediate(use code, Gpr.Rdx, commandPathUnits());
+    address(use code, Gpr.R8, Gpr.R15, commandWideDirectory());
+    movImmediate(use code, Gpr.R9, 0);
+    callWin(use code, api.slot(WinFunction.GetFullPath));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, commandPathUnits());
+    branch(use code, Condition.AboveOrEqual, tooLong);
+    movRegister(use code, Gpr.R12, Gpr.Rax); // directory units excluding NUL
+    address(use code, Gpr.Rcx, Gpr.R15, commandWideDirectory());
+    callWin(use code, api.slot(WinFunction.PathAttributes));
+    zeroExtendDword(use code, Gpr.Rax);
+    movImmediate(use code, Gpr.Rcx, 0xffffffffi64); // INVALID_FILE_ATTRIBUTES
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.Equal, failed);
+    aluImmediate(use code, Alu.And, Gpr.Rax, directoryAttribute());
+    branch(use code, Condition.Equal, notDirectory);
+
+    // CreateProcess resolves relative application names in the caller's
+    // directory. Explicitly join them to the child's requested directory.
+    loadHalfword(use code, Gpr.Rax, Gpr.R15, widePathScratch());
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, forwardSlash());
+    branch(use code, Condition.Equal, executable);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, backslash());
+    branch(use code, Condition.Equal, executable);
+    loadHalfword(use code, Gpr.Rax, Gpr.R15, widePathScratch() + 2);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 58);
+    branch(use code, Condition.Equal, executable);
+    address(use code, Gpr.Rsi, Gpr.R15, commandWideDirectory());
+    movRegister(use code, Gpr.Rcx, Gpr.R12);
+    aluRegister(use code, Alu.Add, Gpr.Rcx, Gpr.Rcx);
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    aluRegister(use code, Alu.Add, Gpr.Rdx, Gpr.Rcx);
+    loadHalfword(use code, Gpr.Rax, Gpr.Rdx, -2);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, backslash());
+    branch(use code, Condition.Equal, copyDirectory);
+    aluImmediate(use code, Alu.Add, Gpr.R12, 1); // separator needed
+    (use code).bind(copyDirectory);
+    aluRegister(use code, Alu.Add, Gpr.R12, Gpr.R13);
+    aluImmediate(use code, Alu.Compare, Gpr.R12, commandPathUnits());
+    branch(use code, Condition.Above, tooLong);
+    copyByteString(use code);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, backslash());
+    branch(use code, Condition.Equal, directoryReady);
+    movImmediate(use code, Gpr.Rax, backslash());
+    storeHalfword(use code, Gpr.Rax, Gpr.Rdi, 0);
+    aluImmediate(use code, Alu.Add, Gpr.Rdi, 2);
+    (use code).bind(directoryReady);
+    (use code).bind(executable);
+    address(use code, Gpr.Rsi, Gpr.R15, widePathScratch());
+    movRegister(use code, Gpr.Rcx, Gpr.R13);
+    aluRegister(use code, Alu.Add, Gpr.Rcx, Gpr.Rcx);
+    copyByteString(use code);
+    jump(use code, done);
+    (use code).bind(notDirectory);
+    movImmediate(use code, Gpr.Rax, -20);
+    (use code).bind(done);
+}
+
+// RDI is the next output byte and RSI points to the reserved terminator.
+function emitAppendByte(use code: MachineCode, source: Gpr, tooLong: i64) {
+    aluRegister(use code, Alu.Compare, Gpr.Rdi, Gpr.Rsi);
+    branch(use code, Condition.AboveOrEqual, tooLong);
+    storeByte(use code, source, Gpr.Rdi, 0);
+    aluImmediate(use code, Alu.Add, Gpr.Rdi, 1);
+}
+
+function emitAppendSlashes(use code: MachineCode, tooLong: i64) {
+    const append = (use code).newLabel();
+    const done = (use code).newLabel();
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    aluRegister(use code, Alu.Subtract, Gpr.Rdx, Gpr.Rdi);
+    aluRegister(use code, Alu.Compare, Gpr.R10, Gpr.Rdx);
+    branch(use code, Condition.Above, tooLong);
+    movImmediate(use code, Gpr.Rcx, backslash());
+    (use code).bind(append);
+    aluRegister(use code, Alu.Test, Gpr.R10, Gpr.R10);
+    branch(use code, Condition.Equal, done);
+    storeByte(use code, Gpr.Rcx, Gpr.Rdi, 0);
+    aluImmediate(use code, Alu.Add, Gpr.Rdi, 1);
+    aluImmediate(use code, Alu.Subtract, Gpr.R10, 1);
+    jump(use code, append);
+    (use code).bind(done);
+}
+
+// Quoting operates on ASCII bytes before UTF-16 conversion. UTF-8 continuation
+// bytes cannot be mistaken for a backslash or quote.
+function emitQuotedArgument(use code: MachineCode, invalid: i64, tooLong: i64) {
+    const next = (use code).newLabel();
+    const slash = (use code).newLabel();
+    const ordinary = (use code).newLabel();
+    const end = (use code).newLabel();
+    const close = (use code).newLabel();
+    movImmediate(use code, Gpr.Rax, doubleQuote());
+    emitAppendByte(use code, Gpr.Rax, tooLong);
+    movImmediate(use code, Gpr.R10, 0);
+    (use code).bind(next);
+    loadByte(use code, Gpr.Rax, Gpr.R13, 0);
+    aluImmediate(use code, Alu.Add, Gpr.R13, 1);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, end);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, backslash());
+    branch(use code, Condition.Equal, slash);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, doubleQuote());
+    branch(use code, Condition.NotEqual, ordinary);
+    aluRegister(use code, Alu.Test, Gpr.R14, Gpr.R14);
+    branch(use code, Condition.Equal, invalid); // argv[0] is a Windows pathname
+    aluRegister(use code, Alu.Add, Gpr.R10, Gpr.R10);
+    aluImmediate(use code, Alu.Add, Gpr.R10, 1);
+    (use code).bind(ordinary);
+    emitAppendSlashes(use code, tooLong);
+    emitAppendByte(use code, Gpr.Rax, tooLong);
+    jump(use code, next);
+    (use code).bind(slash);
+    aluImmediate(use code, Alu.Add, Gpr.R10, 1);
+    jump(use code, next);
+    (use code).bind(end);
+    aluRegister(use code, Alu.Test, Gpr.R14, Gpr.R14);
+    branch(use code, Condition.Equal, close); // argv[0] has separate CRT parsing
+    aluRegister(use code, Alu.Add, Gpr.R10, Gpr.R10);
+    (use code).bind(close);
+    emitAppendSlashes(use code, tooLong);
+    movImmediate(use code, Gpr.Rax, doubleQuote());
+    emitAppendByte(use code, Gpr.Rax, tooLong);
+}
+
+function emitQuotedLine(use code: MachineCode, view api: WindowsApi, invalid: i64, tooLong: i64, failed: i64) {
+    const next = (use code).newLabel();
+    const item = (use code).newLabel();
+    const convert = (use code).newLabel();
+    address(use code, Gpr.R12, Gpr.R15, commandArguments());
+    address(use code, Gpr.Rdi, Gpr.R15, utf8ConversionScratch());
+    address(use code, Gpr.Rsi, Gpr.Rdi, utf8ConversionCapacity() - 1);
+    movImmediate(use code, Gpr.R14, 0);
+    (use code).bind(next);
+    loadWordIndexed(use code, Gpr.R13, Gpr.R12, Gpr.R14, 0);
+    aluRegister(use code, Alu.Test, Gpr.R13, Gpr.R13);
+    branch(use code, Condition.Equal, convert);
+    aluRegister(use code, Alu.Test, Gpr.R14, Gpr.R14);
+    branch(use code, Condition.Equal, item);
+    movImmediate(use code, Gpr.Rax, 32);
+    emitAppendByte(use code, Gpr.Rax, tooLong);
+    (use code).bind(item);
+    emitQuotedArgument(use code, invalid, tooLong);
+    aluImmediate(use code, Alu.Add, Gpr.R14, 1);
+    jump(use code, next);
+    (use code).bind(convert);
+    movImmediate(use code, Gpr.Rax, 0);
+    storeByte(use code, Gpr.Rax, Gpr.Rdi, 0);
+    address(use code, Gpr.R8, Gpr.R15, utf8ConversionScratch());
+    movImmediate(use code, Gpr.R9, -1);
+    address(use code, Gpr.Rax, Gpr.R15, commandWideLine());
+    movImmediate(use code, Gpr.R10, commandLineUnits());
+    emitUtf16Conversion(use code, api.slot(WinFunction.Utf8ToWide), Gpr.Rax, Gpr.R10);
+    branch(use code, Condition.Equal, failed);
+}
+
+export function emitWindowsCommandStrings(use code: MachineCode, view api: WindowsApi) {
+    const invalid = (use code).newLabel();
+    const tooLong = (use code).newLabel();
+    const pathError = (use code).newLabel();
+    const lineError = (use code).newLabel();
+    const mapError = (use code).newLabel();
+    const done = (use code).newLabel();
+    pushRegister(use code, Gpr.Rdi);
+    pushRegister(use code, Gpr.Rsi);
+    pushRegister(use code, Gpr.R12);
+    pushRegister(use code, Gpr.R13);
+    pushRegister(use code, Gpr.R14);
+    emitCommandPaths(use code, view api, invalid, tooLong, pathError);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, done);
+    emitQuotedLine(use code, view api, invalid, tooLong, lineError);
+    movImmediate(use code, Gpr.Rax, 0);
+    jump(use code, done);
+    (use code).bind(invalid);
+    movImmediate(use code, Gpr.Rax, -22);
+    jump(use code, done);
+    (use code).bind(lineError);
+    callWin(use code, api.slot(WinFunction.LastError));
+    zeroExtendDword(use code, Gpr.Rax);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 122); // ERROR_INSUFFICIENT_BUFFER
+    branch(use code, Condition.NotEqual, mapError);
+    (use code).bind(tooLong);
+    movImmediate(use code, Gpr.Rax, -7);
+    jump(use code, done);
+    (use code).bind(pathError);
+    callWin(use code, api.slot(WinFunction.LastError));
+    zeroExtendDword(use code, Gpr.Rax);
+    (use code).bind(mapError);
+    emitMappedFileError(use code, false, false);
+    (use code).bind(done);
+    popRegister(use code, Gpr.R14);
+    popRegister(use code, Gpr.R13);
+    popRegister(use code, Gpr.R12);
+    popRegister(use code, Gpr.Rsi);
+    popRegister(use code, Gpr.Rdi);
+}

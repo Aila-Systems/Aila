@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_core import (
-    ROOT, build_lowered_verifier, check_command_transfers, check_directory_entry_sources, check_file_sources,
+    ROOT, build_lowered_verifier, check_command_children_sources, check_command_transfers, check_directory_entry_sources, check_file_sources,
     check_float_sources, check_native_command_pipe, check_native_file_streams, check_owned_resource_diagnostics,
     check_socket_sources, expect, flow_fixture, run,
 )
@@ -230,6 +230,7 @@ def check(compiler, runner, profile):
         check_socket_sources(profile, work, compiler, flags, target=target, runner=(runner,),
                              descriptor_limit=False, suffix=".exe")
         check_command_transfers(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
+        check_command_children_sources(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         verifier = build_lowered_verifier(work, flags)
         opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
         check_native_file_streams(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")

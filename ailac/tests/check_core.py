@@ -3311,6 +3311,26 @@ write(65);
     print(f"{profile}: command preparation, descriptor duplication, timeout, empty pipe and EOF PASS", flush=True)
 
 
+def check_command_children_sources(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    fixture = work / "public-command"
+    fixture.mkdir()
+    directory = fixture / "рабочий каталог"
+    directory.mkdir()
+    marker = directory / "marker"
+    marker.write_bytes(b"ok")
+    marker.chmod(0o755)
+    child = directory / f"child probe{suffix}"
+    driver = fixture / f"capture{suffix}"
+    cases = ROOT / "tests"
+    # QEMU user-mode parents can exec a host binary without binfmt registration.
+    child_target = target if suffix == ".exe" else ()
+    expect(run(compiler, cases / "command_child.aila", "-o", child, *child_target, *flags), 0)
+    expect(run(compiler, cases / "command_capture.aila", "-o", driver, *target, *flags), 0)
+    expect(run(*runner, driver, child.name, directory.name, cwd=fixture), 0, stdout=b"A")
+    print(f"{profile}: public capture of Unicode arguments, two streams, launch errors, exits and group cleanup PASS",
+          flush=True)
+
+
 def check_command_sources(profile, work, compiler, flags, *, target=(), runner=()):
     from shlex import quote
 
@@ -3365,6 +3385,7 @@ if (!result.started() || result.error() || result.exitCode() !== 0 ||
         expect(run(*image, env=environment), 0)
     print(f"{profile}: child-capture launch, streams, environment, timeout, cleanup and safe grant PASS", flush=True)
     check_command_transfers(profile, work, compiler, flags, target=target, runner=runner)
+    check_command_children_sources(profile, work, compiler, flags, target=target, runner=runner)
 
 
 def check_socket_sources(profile, work, compiler, flags, *, target=(), runner=(), descriptor_limit=True, suffix=""):

@@ -1,0 +1,164 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, copyByteString, jump, load,
+    loadHalfword, movImmediate, movRegister, popRegister, pushRegister, shiftByCl, store, storeDword,
+    storeHalfword } from "../../backend/x86-64/encode.aila";
+import { coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { commandEnvironment, commandInheritsEnvironment, commandPayloadLimit } from "../linux/layout.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, emitUtf16Conversion,
+    winStackImmediate, zeroExtendDword } from "./abi.aila";
+import { emitMappedFileError } from "./errors.aila";
+import { commandEnvironmentRowBytes, commandEnvironmentRows, commandSortedEnvironment,
+    commandUnsortedEnvironment } from "./layout.aila";
+
+function entryString() -> i64 { return 0; }
+function entryBytes() -> i64 { return coreSlotBytes(); }
+function entrySeparator() -> i64 { return 2 * coreSlotBytes(); }
+function assignmentCharacter() -> i64 { return 61; }
+
+// Temporarily end each name at '=' for ordinal comparison. Each row retains
+// both the separator address and the full UTF-16 size for the final copy.
+function emitEnvironmentRows(use code: MachineCode, view api: WindowsApi, invalid: i64, failed: i64) {
+    const next = (use code).newLabel();
+    const separator = (use code).newLabel();
+    const split = (use code).newLabel();
+    const done = (use code).newLabel();
+    address(use code, Gpr.R12, Gpr.R15, commandEnvironment());
+    address(use code, Gpr.R13, Gpr.R15, commandEnvironmentRows());
+    address(use code, Gpr.Rdi, Gpr.R15, commandUnsortedEnvironment());
+    address(use code, Gpr.Rsi, Gpr.Rdi, 2 * commandPayloadLimit());
+    (use code).bind(next);
+    load(use code, Gpr.R8, Gpr.R12, 0);
+    aluRegister(use code, Alu.Test, Gpr.R8, Gpr.R8);
+    branch(use code, Condition.Equal, done);
+    movRegister(use code, Gpr.R10, Gpr.Rsi);
+    aluRegister(use code, Alu.Subtract, Gpr.R10, Gpr.Rdi);
+    movImmediate(use code, Gpr.Rcx, 1);
+    shiftByCl(use code, Gpr.R10, true); // UTF-16 units remaining
+    movImmediate(use code, Gpr.R9, -1);
+    emitUtf16Conversion(use code, api.slot(WinFunction.Utf8ToWide), Gpr.Rdi, Gpr.R10);
+    branch(use code, Condition.Equal, failed);
+    aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.Rax);
+    store(use code, Gpr.Rax, Gpr.R13, entryBytes());
+    store(use code, Gpr.Rdi, Gpr.R13, entryString());
+    movRegister(use code, Gpr.Rdx, Gpr.Rdi);
+    (use code).bind(separator);
+    loadHalfword(use code, Gpr.Rcx, Gpr.Rdx, 0);
+    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+    branch(use code, Condition.Equal, invalid);
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, assignmentCharacter());
+    branch(use code, Condition.Equal, split);
+    aluImmediate(use code, Alu.Add, Gpr.Rdx, 2);
+    jump(use code, separator);
+    (use code).bind(split);
+    aluRegister(use code, Alu.Compare, Gpr.Rdi, Gpr.Rdx);
+    branch(use code, Condition.Equal, invalid);
+    store(use code, Gpr.Rdx, Gpr.R13, entrySeparator());
+    movImmediate(use code, Gpr.Rcx, 0);
+    storeHalfword(use code, Gpr.Rcx, Gpr.Rdx, 0);
+    aluRegister(use code, Alu.Add, Gpr.Rdi, Gpr.Rax);
+    aluImmediate(use code, Alu.Add, Gpr.R12, coreSlotBytes());
+    aluImmediate(use code, Alu.Add, Gpr.R13, commandEnvironmentRowBytes());
+    jump(use code, next);
+    (use code).bind(done);
+    movRegister(use code, Gpr.R14, Gpr.R13); // end of occupied rows
+}
+
+// CreateProcessW requires alphabetical name order by case-insensitive Unicode
+// ordinal comparison. There are at most commandVectorLimit() rows.
+function emitSortedEnvironment(use code: MachineCode, view api: WindowsApi, duplicate: i64, failed: i64) {
+    const select = (use code).newLabel();
+    const candidate = (use code).newLabel();
+    const chosen = (use code).newLabel();
+    const keep = (use code).newLabel();
+    const advance = (use code).newLabel();
+    const copied = (use code).newLabel();
+    address(use code, Gpr.Rdi, Gpr.R15, commandSortedEnvironment());
+    movImmediate(use code, Gpr.Rax, 0);
+    storeDword(use code, Gpr.Rax, Gpr.Rdi, 0); // double NUL if there are no entries
+    (use code).bind(select);
+    movImmediate(use code, Gpr.R12, 0);
+    address(use code, Gpr.R13, Gpr.R15, commandEnvironmentRows());
+    (use code).bind(candidate);
+    aluRegister(use code, Alu.Compare, Gpr.R13, Gpr.R14);
+    branch(use code, Condition.Equal, chosen);
+    load(use code, Gpr.Rcx, Gpr.R13, entryString());
+    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+    branch(use code, Condition.Equal, advance); // already copied
+    aluRegister(use code, Alu.Test, Gpr.R12, Gpr.R12);
+    branch(use code, Condition.Equal, keep);
+    movImmediate(use code, Gpr.Rdx, -1);
+    load(use code, Gpr.R8, Gpr.R12, entryString());
+    movImmediate(use code, Gpr.R9, -1);
+    beginWinCall(use code);
+    winStackImmediate(use code, 4, 1); // ignore case
+    callPreparedWin(use code, api.slot(WinFunction.CompareOrdinal));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 2); // CSTR_EQUAL
+    branch(use code, Condition.Equal, duplicate);
+    branch(use code, Condition.Above, advance);
+    (use code).bind(keep);
+    movRegister(use code, Gpr.R12, Gpr.R13);
+    (use code).bind(advance);
+    aluImmediate(use code, Alu.Add, Gpr.R13, commandEnvironmentRowBytes());
+    jump(use code, candidate);
+
+    (use code).bind(chosen);
+    aluRegister(use code, Alu.Test, Gpr.R12, Gpr.R12);
+    branch(use code, Condition.Equal, copied);
+    load(use code, Gpr.Rdx, Gpr.R12, entrySeparator());
+    movImmediate(use code, Gpr.Rax, assignmentCharacter());
+    storeHalfword(use code, Gpr.Rax, Gpr.Rdx, 0);
+    load(use code, Gpr.Rsi, Gpr.R12, entryString());
+    load(use code, Gpr.Rcx, Gpr.R12, entryBytes());
+    copyByteString(use code);
+    movImmediate(use code, Gpr.Rax, 0);
+    store(use code, Gpr.Rax, Gpr.R12, entryString());
+    jump(use code, select);
+    (use code).bind(copied);
+    movImmediate(use code, Gpr.Rax, 0);
+    storeHalfword(use code, Gpr.Rax, Gpr.Rdi, 0);
+}
+
+export function emitWindowsCommandEnvironment(use code: MachineCode, view api: WindowsApi) {
+    const inherited = (use code).newLabel();
+    const invalid = (use code).newLabel();
+    const duplicate = (use code).newLabel();
+    const failed = (use code).newLabel();
+    const mapped = (use code).newLabel();
+    const done = (use code).newLabel();
+    pushRegister(use code, Gpr.Rdi);
+    pushRegister(use code, Gpr.Rsi);
+    pushRegister(use code, Gpr.R12);
+    pushRegister(use code, Gpr.R13);
+    pushRegister(use code, Gpr.R14);
+    load(use code, Gpr.Rax, Gpr.R15, commandInheritsEnvironment());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotEqual, inherited);
+    emitEnvironmentRows(use code, view api, invalid, failed);
+    emitSortedEnvironment(use code, view api, duplicate, failed);
+    (use code).bind(inherited);
+    movImmediate(use code, Gpr.Rax, 0);
+    jump(use code, done);
+    (use code).bind(invalid);
+    movImmediate(use code, Gpr.Rax, -22);
+    jump(use code, done);
+    (use code).bind(duplicate);
+    movImmediate(use code, Gpr.Rax, -17);
+    jump(use code, done);
+    (use code).bind(failed);
+    callWin(use code, api.slot(WinFunction.LastError));
+    zeroExtendDword(use code, Gpr.Rax);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 122); // ERROR_INSUFFICIENT_BUFFER
+    branch(use code, Condition.NotEqual, mapped);
+    movImmediate(use code, Gpr.Rax, -7);
+    jump(use code, done);
+    (use code).bind(mapped);
+    emitMappedFileError(use code, false, false);
+    (use code).bind(done);
+    popRegister(use code, Gpr.R14);
+    popRegister(use code, Gpr.R13);
+    popRegister(use code, Gpr.R12);
+    popRegister(use code, Gpr.Rsi);
+    popRegister(use code, Gpr.Rdi);
+}

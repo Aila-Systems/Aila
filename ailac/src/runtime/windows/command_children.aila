@@ -1,0 +1,218 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, jump, load, loadDword,
+    movImmediate, movRegister, popRegister, pushRegister, returnFromCall, store } from "../../backend/x86-64/encode.aila";
+import { commandSignalOperation, commandStartOperation, commandWaitOperation } from "../../core/command_operations.aila";
+import { coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { exitStatusSignalBase, signalKill, waitStillRunning } from "../linux/process_flags.aila";
+import { WinFunction, WindowsApi, callWin, emitHeapFree, zeroExtendDword } from "./abi.aila";
+import { emitWindowsLaunch } from "./command_launch.aila";
+import { commandDescriptorLimit } from "./command_pipes.aila";
+import { emitFileError } from "./errors.aila";
+import { emitCloseHandle } from "./file_api.aila";
+import { childList, commandPipeStatus, processHeap } from "./layout.aila";
+
+function childNext() -> i64 { return 0; }
+function childIdentifier() -> i64 { return childNext() + coreSlotBytes(); }
+function childProcess() -> i64 { return childIdentifier() + coreSlotBytes(); }
+function childJob() -> i64 { return childProcess() + coreSlotBytes(); }
+function childBytes() -> i64 { return childJob() + coreSlotBytes(); }
+
+function emitCheckDescriptor(use code: MachineCode, value: Gpr, invalid: i64) {
+    aluImmediate(use code, Alu.Compare, value, 3);
+    branch(use code, Condition.Below, invalid);
+    aluImmediate(use code, Alu.Compare, value, commandDescriptorLimit());
+    branch(use code, Condition.Above, invalid);
+}
+
+function emitStart(use code: MachineCode, view api: WindowsApi, invalid: i64) {
+    const allocated = (use code).newLabel();
+    const publish = (use code).newLabel();
+    const done = (use code).newLabel();
+    emitCheckDescriptor(use code, Gpr.Rax, invalid);
+    emitCheckDescriptor(use code, Gpr.Rdx, invalid);
+    emitCheckDescriptor(use code, Gpr.Rsi, invalid); // startup status pipe is never inherited
+    pushRegister(use code, Gpr.R12);
+    pushRegister(use code, Gpr.Rax);
+    pushRegister(use code, Gpr.Rdx);
+    load(use code, Gpr.Rcx, Gpr.R15, processHeap());
+    movImmediate(use code, Gpr.Rdx, 0);
+    movImmediate(use code, Gpr.R8, childBytes());
+    callWin(use code, api.slot(WinFunction.HeapAllocate));
+    movRegister(use code, Gpr.R12, Gpr.Rax);
+    popRegister(use code, Gpr.Rdx);
+    popRegister(use code, Gpr.Rax);
+    aluRegister(use code, Alu.Test, Gpr.R12, Gpr.R12);
+    branch(use code, Condition.NotEqual, allocated);
+    movImmediate(use code, Gpr.Rax, -12);
+    jump(use code, done);
+    (use code).bind(allocated);
+    emitWindowsLaunch(use code, view api);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotSign, publish);
+    pushRegister(use code, Gpr.Rax);
+    movRegister(use code, Gpr.R8, Gpr.R12);
+    emitHeapFree(use code, view api);
+    popRegister(use code, Gpr.Rax);
+    jump(use code, done);
+    (use code).bind(publish);
+    load(use code, Gpr.Rcx, Gpr.R15, childList());
+    store(use code, Gpr.Rcx, Gpr.R12, childNext());
+    store(use code, Gpr.Rax, Gpr.R12, childIdentifier());
+    store(use code, Gpr.R8, Gpr.R12, childProcess());
+    store(use code, Gpr.R9, Gpr.R12, childJob());
+    store(use code, Gpr.R12, Gpr.R15, childList());
+    (use code).bind(done);
+    popRegister(use code, Gpr.R12);
+    returnFromCall(use code);
+}
+
+function emitCheckIdentifier(use code: MachineCode, invalid: i64) {
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 1);
+    branch(use code, Condition.Below, invalid);
+    movImmediate(use code, Gpr.Rcx, 0xffffffffi64); // process IDs are DWORDs
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.Above, invalid);
+}
+
+// RDI contains the pid. Return the link in RAX, and its matching node or
+// null in RCX. Only access processes previously created by this runtime.
+function emitFindChild(use code: MachineCode) {
+    const next = (use code).newLabel();
+    const found = (use code).newLabel();
+    address(use code, Gpr.Rax, Gpr.R15, childList());
+    (use code).bind(next);
+    load(use code, Gpr.Rcx, Gpr.Rax, 0);
+    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+    branch(use code, Condition.Equal, found);
+    load(use code, Gpr.Rdx, Gpr.Rcx, childIdentifier());
+    aluRegister(use code, Alu.Compare, Gpr.Rdx, Gpr.Rdi);
+    branch(use code, Condition.Equal, found);
+    address(use code, Gpr.Rax, Gpr.Rcx, childNext());
+    jump(use code, next);
+    (use code).bind(found);
+}
+
+function emitWait(use code: MachineCode, view api: WindowsApi, invalid: i64) {
+    const missing = (use code).newLabel();
+    const wait = (use code).newLabel();
+    const pending = (use code).newLabel();
+    const exited = (use code).newLabel();
+    const waitError = (use code).newLabel();
+    const status = (use code).newLabel();
+    const retire = (use code).newLabel();
+    const done = (use code).newLabel();
+    emitCheckIdentifier(use code, invalid);
+    pushRegister(use code, Gpr.Rdi);
+    pushRegister(use code, Gpr.Rsi);
+    pushRegister(use code, Gpr.R12);
+    pushRegister(use code, Gpr.R13);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    movRegister(use code, Gpr.Rsi, Gpr.Rdx);
+    emitFindChild(use code);
+    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+    branch(use code, Condition.Equal, missing);
+    movRegister(use code, Gpr.R12, Gpr.Rax); // link
+    movRegister(use code, Gpr.R13, Gpr.Rcx); // child
+    load(use code, Gpr.Rcx, Gpr.R13, childProcess());
+    movImmediate(use code, Gpr.Rdx, 0);
+    aluRegister(use code, Alu.Test, Gpr.Rsi, Gpr.Rsi);
+    branch(use code, Condition.Equal, wait);
+    movImmediate(use code, Gpr.Rdx, -1); // INFINITE
+    (use code).bind(wait);
+    callWin(use code, api.slot(WinFunction.WaitObject));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, exited); // WAIT_OBJECT_0
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 258); // WAIT_TIMEOUT
+    branch(use code, Condition.Equal, pending);
+    jump(use code, waitError);
+
+    (use code).bind(exited);
+    load(use code, Gpr.Rcx, Gpr.R13, childProcess());
+    address(use code, Gpr.Rdx, Gpr.R15, commandPipeStatus());
+    callWin(use code, api.slot(WinFunction.ProcessExitCode));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.NotEqual, status);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, retire);
+    (use code).bind(status);
+    loadDword(use code, Gpr.Rax, Gpr.R15, commandPipeStatus());
+    (use code).bind(retire);
+    pushRegister(use code, Gpr.Rax);
+    load(use code, Gpr.Rcx, Gpr.R13, childNext());
+    store(use code, Gpr.Rcx, Gpr.R12, 0);
+    load(use code, Gpr.Rdi, Gpr.R13, childProcess());
+    emitCloseHandle(use code, api.slot(WinFunction.CloseHandle));
+    load(use code, Gpr.Rdi, Gpr.R13, childJob());
+    emitCloseHandle(use code, api.slot(WinFunction.CloseHandle));
+    movRegister(use code, Gpr.R8, Gpr.R13);
+    emitHeapFree(use code, view api);
+    popRegister(use code, Gpr.Rax);
+    jump(use code, done);
+
+    (use code).bind(pending);
+    movImmediate(use code, Gpr.Rax, waitStillRunning());
+    jump(use code, done);
+    (use code).bind(missing);
+    movImmediate(use code, Gpr.Rax, -10); // ECHILD
+    jump(use code, done);
+    (use code).bind(waitError);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    (use code).bind(done);
+    popRegister(use code, Gpr.R13);
+    popRegister(use code, Gpr.R12);
+    popRegister(use code, Gpr.Rsi);
+    popRegister(use code, Gpr.Rdi);
+    returnFromCall(use code);
+}
+
+function emitSignal(use code: MachineCode, view api: WindowsApi, invalid: i64) {
+    const missing = (use code).newLabel();
+    const individual = (use code).newLabel();
+    const delivered = (use code).newLabel();
+    const success = (use code).newLabel();
+    const done = (use code).newLabel();
+    emitCheckIdentifier(use code, invalid);
+    pushRegister(use code, Gpr.Rdi);
+    pushRegister(use code, Gpr.Rsi);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    movRegister(use code, Gpr.Rsi, Gpr.Rdx);
+    emitFindChild(use code);
+    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+    branch(use code, Condition.Equal, missing);
+    movImmediate(use code, Gpr.Rdx, exitStatusSignalBase() + signalKill());
+    aluRegister(use code, Alu.Test, Gpr.Rsi, Gpr.Rsi);
+    branch(use code, Condition.Equal, individual);
+    load(use code, Gpr.Rcx, Gpr.Rcx, childJob());
+    callWin(use code, api.slot(WinFunction.TerminateJob));
+    jump(use code, delivered);
+    (use code).bind(individual);
+    load(use code, Gpr.Rcx, Gpr.Rcx, childProcess());
+    callWin(use code, api.slot(WinFunction.TerminateProcess));
+    (use code).bind(delivered);
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.NotEqual, success);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, done);
+    (use code).bind(missing);
+    movImmediate(use code, Gpr.Rax, -3); // ESRCH
+    jump(use code, done);
+    (use code).bind(success);
+    movImmediate(use code, Gpr.Rax, 0);
+    (use code).bind(done);
+    popRegister(use code, Gpr.Rsi);
+    popRegister(use code, Gpr.Rdi);
+    returnFromCall(use code);
+}
+
+export function emitWindowsCommandChildren(use code: MachineCode, view api: WindowsApi, first: i64) {
+    const invalid = (use code).newLabel();
+    (use code).bind(first + commandWaitOperation());
+    emitWait(use code, view api, invalid);
+    (use code).bind(first + commandSignalOperation());
+    emitSignal(use code, view api, invalid);
+    (use code).bind(first + commandStartOperation());
+    emitStart(use code, view api, invalid);
+    (use code).bind(invalid);
+    movImmediate(use code, Gpr.Rax, -22);
+    returnFromCall(use code);
+}

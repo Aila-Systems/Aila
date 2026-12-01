@@ -1,0 +1,318 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, fillWords, jump, load,
+    loadDword, movImmediate, movRegister, popRegister, pushRegister, ripAddress, store,
+    storeDword } from "../../backend/x86-64/encode.aila";
+import { coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { commandDirectory, commandInheritsEnvironment } from "../linux/layout.aila";
+import { exitStatusSignalBase, signalKill } from "../linux/process_flags.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, emitHeapFree,
+    winStackArgument, winStackImmediate, zeroExtendDword } from "./abi.aila";
+import { emitWindowsCommandEnvironment } from "./command_environment.aila";
+import { emitWindowsCommandStrings } from "./command_strings.aila";
+import { emitMappedFileError } from "./errors.aila";
+import { emitCloseHandle, emitClosePreservingStatus, emitDuplicateHandle, fileOpenExisting, fileReadAccess,
+    fileShareAll } from "./file_api.aila";
+import { commandAttributeSize, commandProcessInfo, commandProcessInfoBytes, commandSortedEnvironment,
+    commandStartup, commandStartupBytes, commandWideDirectory, commandWideExecutable,
+    commandWideLine, originalInput, processHeap } from "./layout.aila";
+
+function startupFlags() -> i64 { return commandStartup() + 60; } // STARTUPINFO.dwFlags
+function startupInput() -> i64 { return commandStartup() + 80; }
+function startupOutput() -> i64 { return startupInput() + coreSlotBytes(); }
+function startupError() -> i64 { return startupOutput() + coreSlotBytes(); }
+function startupAttributes() -> i64 { return startupError() + coreSlotBytes(); }
+function processHandle() -> i64 { return commandProcessInfo(); }
+function threadHandle() -> i64 { return processHandle() + coreSlotBytes(); }
+function processIdentifier() -> i64 { return threadHandle() + coreSlotBytes(); }
+
+function emitInitializeStartup(use code: MachineCode) {
+    address(use code, Gpr.Rdi, Gpr.R15, commandStartup());
+    movImmediate(use code, Gpr.Rcx, (commandStartupBytes() + commandProcessInfoBytes()) / coreSlotBytes());
+    movImmediate(use code, Gpr.Rax, 0);
+    fillWords(use code);
+    store(use code, Gpr.Rax, Gpr.R15, commandAttributeSize());
+    movImmediate(use code, Gpr.Rax, commandStartupBytes());
+    storeDword(use code, Gpr.Rax, Gpr.R15, commandStartup());
+    movImmediate(use code, Gpr.Rax, 0x100); // STARTF_USESTDHANDLES
+    storeDword(use code, Gpr.Rax, Gpr.R15, startupFlags());
+}
+
+function emitOpenNullInput(use code: MachineCode, view api: WindowsApi, failed: i64) {
+    const name = (use code).newLabel();
+    const security = (use code).newLabel();
+    const done = (use code).newLabel();
+    ripAddress(use code, Gpr.Rcx, name);
+    movImmediate(use code, Gpr.Rdx, fileReadAccess());
+    movImmediate(use code, Gpr.R8, fileShareAll());
+    ripAddress(use code, Gpr.R9, security);
+    beginWinCall(use code);
+    winStackImmediate(use code, 4, fileOpenExisting());
+    winStackImmediate(use code, 5, 0);
+    winStackImmediate(use code, 6, 0);
+    callPreparedWin(use code, api.slot(WinFunction.CreateFile));
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, -1);
+    branch(use code, Condition.Equal, failed);
+    store(use code, Gpr.Rax, Gpr.R15, startupInput());
+    jump(use code, done);
+    (use code).bind(name);
+    (use code).putInteger(78, 2); // NUL device
+    (use code).putInteger(85, 2);
+    (use code).putInteger(76, 2);
+    (use code).putInteger(0, 2);
+    (use code).bind(security);
+    (use code).putInteger(24, 8); // SECURITY_ATTRIBUTES.nLength and padding
+    (use code).putInteger(0, 8); // default security descriptor
+    (use code).putInteger(1, 8); // inheritable handle
+    (use code).bind(done);
+}
+
+// Only these three duplicates are included in the child's inheritance list.
+// RBX and RSI hold the caller's original output and error write ends.
+function emitStartupStreams(use code: MachineCode, view api: WindowsApi, failed: i64, windowsError: i64) {
+    const nullInput = (use code).newLabel();
+    const output = (use code).newLabel();
+    load(use code, Gpr.Rdi, Gpr.R15, originalInput());
+    aluRegister(use code, Alu.Test, Gpr.Rdi, Gpr.Rdi);
+    branch(use code, Condition.Equal, nullInput);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdi, -1);
+    branch(use code, Condition.Equal, nullInput);
+    emitDuplicateHandle(use code, view api, startupInput(), true);
+    branch(use code, Condition.NotEqual, output);
+    callWin(use code, api.slot(WinFunction.LastError));
+    zeroExtendDword(use code, Gpr.Rax);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 6); // ERROR_INVALID_HANDLE
+    branch(use code, Condition.NotEqual, windowsError);
+    (use code).bind(nullInput);
+    emitOpenNullInput(use code, view api, failed);
+    (use code).bind(output);
+    movRegister(use code, Gpr.Rdi, Gpr.Rbx);
+    emitDuplicateHandle(use code, view api, startupOutput(), true);
+    branch(use code, Condition.Equal, failed);
+    movRegister(use code, Gpr.Rdi, Gpr.Rsi);
+    emitDuplicateHandle(use code, view api, startupError(), true);
+    branch(use code, Condition.Equal, failed);
+}
+
+function emitAttributeList(use code: MachineCode, view api: WindowsApi, failed: i64, exhausted: i64) {
+    movImmediate(use code, Gpr.Rcx, 0);
+    movImmediate(use code, Gpr.Rdx, 1); // one attribute
+    movImmediate(use code, Gpr.R8, 0);
+    address(use code, Gpr.R9, Gpr.R15, commandAttributeSize());
+    callWin(use code, api.slot(WinFunction.InitializeAttributes));
+    load(use code, Gpr.R8, Gpr.R15, commandAttributeSize());
+    aluRegister(use code, Alu.Test, Gpr.R8, Gpr.R8);
+    branch(use code, Condition.Equal, failed);
+
+    load(use code, Gpr.Rcx, Gpr.R15, processHeap());
+    movImmediate(use code, Gpr.Rdx, 0);
+    callWin(use code, api.slot(WinFunction.HeapAllocate));
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, exhausted);
+    movRegister(use code, Gpr.R13, Gpr.Rax);
+    movRegister(use code, Gpr.Rcx, Gpr.R13);
+    movImmediate(use code, Gpr.Rdx, 1);
+    movImmediate(use code, Gpr.R8, 0);
+    address(use code, Gpr.R9, Gpr.R15, commandAttributeSize());
+    callWin(use code, api.slot(WinFunction.InitializeAttributes));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+    movImmediate(use code, Gpr.R14, 1); // DeleteProcThreadAttributeList is now required
+    store(use code, Gpr.R13, Gpr.R15, startupAttributes());
+
+    movRegister(use code, Gpr.Rcx, Gpr.R13);
+    movImmediate(use code, Gpr.Rdx, 0);
+    movImmediate(use code, Gpr.R8, 0x20002); // PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+    address(use code, Gpr.R9, Gpr.R15, startupInput());
+    beginWinCall(use code);
+    winStackImmediate(use code, 4, 3 * coreSlotBytes());
+    winStackImmediate(use code, 5, 0);
+    winStackImmediate(use code, 6, 0);
+    callPreparedWin(use code, api.slot(WinFunction.UpdateAttributes));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+}
+
+function emitCreateProcess(use code: MachineCode, view api: WindowsApi, failed: i64) {
+    const environment = (use code).newLabel();
+    const directory = (use code).newLabel();
+    address(use code, Gpr.Rcx, Gpr.R15, commandWideExecutable());
+    address(use code, Gpr.Rdx, Gpr.R15, commandWideLine());
+    movImmediate(use code, Gpr.R8, 0); // process and thread security
+    movImmediate(use code, Gpr.R9, 0);
+    beginWinCall(use code);
+    winStackImmediate(use code, 4, 1); // inherit only the explicit handle list
+    winStackImmediate(use code, 5, 0x80404); // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
+    load(use code, Gpr.Rax, Gpr.R15, commandInheritsEnvironment());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    movImmediate(use code, Gpr.Rax, 0);
+    branch(use code, Condition.NotEqual, environment);
+    address(use code, Gpr.Rax, Gpr.R15, commandSortedEnvironment());
+    (use code).bind(environment);
+    winStackArgument(use code, 6, Gpr.Rax);
+    load(use code, Gpr.Rax, Gpr.R15, commandDirectory());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, directory);
+    address(use code, Gpr.Rax, Gpr.R15, commandWideDirectory());
+    (use code).bind(directory);
+    winStackArgument(use code, 7, Gpr.Rax);
+    address(use code, Gpr.Rax, Gpr.R15, commandStartup());
+    winStackArgument(use code, 8, Gpr.Rax);
+    address(use code, Gpr.Rax, Gpr.R15, commandProcessInfo());
+    winStackArgument(use code, 9, Gpr.Rax);
+    callPreparedWin(use code, api.slot(WinFunction.CreateProcess));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+}
+
+function emitResumeChild(use code: MachineCode, view api: WindowsApi, failed: i64) {
+    movRegister(use code, Gpr.Rcx, Gpr.R12);
+    load(use code, Gpr.Rdx, Gpr.R15, processHandle());
+    callWin(use code, api.slot(WinFunction.AssignJob));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+    load(use code, Gpr.Rcx, Gpr.R15, threadHandle());
+    callWin(use code, api.slot(WinFunction.ResumeThread));
+    zeroExtendDword(use code, Gpr.Rax);
+    movImmediate(use code, Gpr.Rcx, 0xffffffffi64);
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.Equal, failed);
+}
+
+function emitCloseStartupHandle(use code: MachineCode, view api: WindowsApi, offset: i64) {
+    const done = (use code).newLabel();
+    load(use code, Gpr.Rdi, Gpr.R15, offset);
+    aluRegister(use code, Alu.Test, Gpr.Rdi, Gpr.Rdi);
+    branch(use code, Condition.Equal, done);
+    emitCloseHandle(use code, api.slot(WinFunction.CloseHandle));
+    (use code).bind(done);
+}
+
+function emitReleaseStartup(use code: MachineCode, view api: WindowsApi) {
+    const free = (use code).newLabel();
+    const streams = (use code).newLabel();
+    aluRegister(use code, Alu.Test, Gpr.R13, Gpr.R13);
+    branch(use code, Condition.Equal, streams);
+    aluRegister(use code, Alu.Test, Gpr.R14, Gpr.R14);
+    branch(use code, Condition.Equal, free);
+    movRegister(use code, Gpr.Rcx, Gpr.R13);
+    callWin(use code, api.slot(WinFunction.DeleteAttributes));
+    (use code).bind(free);
+    movRegister(use code, Gpr.R8, Gpr.R13);
+    emitHeapFree(use code, view api);
+    (use code).bind(streams);
+    emitCloseStartupHandle(use code, view api, startupInput());
+    emitCloseStartupHandle(use code, view api, startupOutput());
+    emitCloseStartupHandle(use code, view api, startupError());
+}
+
+function emitAbortChild(use code: MachineCode, view api: WindowsApi) {
+    const close = (use code).newLabel();
+    load(use code, Gpr.Rcx, Gpr.R15, processHandle());
+    movImmediate(use code, Gpr.Rdx, exitStatusSignalBase() + signalKill());
+    callWin(use code, api.slot(WinFunction.TerminateProcess));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, close);
+    load(use code, Gpr.Rcx, Gpr.R15, processHandle());
+    movImmediate(use code, Gpr.Rdx, -1);
+    callWin(use code, api.slot(WinFunction.WaitObject));
+    (use code).bind(close);
+    emitCloseStartupHandle(use code, view api, threadHandle());
+    emitCloseStartupHandle(use code, view api, processHandle());
+}
+
+function emitLaunchError(use code: MachineCode) {
+    const format = (use code).newLabel();
+    const done = (use code).newLabel();
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 193); // ERROR_BAD_EXE_FORMAT
+    branch(use code, Condition.Equal, format);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 216); // ERROR_EXE_MACHINE_TYPE_MISMATCH
+    branch(use code, Condition.Equal, format);
+    emitMappedFileError(use code, false, false);
+    jump(use code, done);
+    (use code).bind(format);
+    movImmediate(use code, Gpr.Rax, -8);
+    (use code).bind(done);
+}
+
+// RAX/RDX supply stdout/stderr. Success returns the pid in RAX, with the
+// retained process and job handles in R8/R9. The startup pipe stays private
+// to the parent: CreateProcess reports launch errors synchronously.
+export function emitWindowsLaunch(use code: MachineCode, view api: WindowsApi) {
+    const failed = (use code).newLabel();
+    const windowsError = (use code).newLabel();
+    const failedSuspended = (use code).newLabel();
+    const exhausted = (use code).newLabel();
+    const cleanup = (use code).newLabel();
+    const releaseJob = (use code).newLabel();
+    const done = (use code).newLabel();
+    pushRegister(use code, Gpr.Rdi);
+    pushRegister(use code, Gpr.Rsi);
+    pushRegister(use code, Gpr.Rbx);
+    pushRegister(use code, Gpr.R12);
+    pushRegister(use code, Gpr.R13);
+    pushRegister(use code, Gpr.R14);
+    movRegister(use code, Gpr.Rbx, Gpr.Rax);
+    movRegister(use code, Gpr.Rsi, Gpr.Rdx);
+    emitWindowsCommandStrings(use code, view api);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, done);
+    emitWindowsCommandEnvironment(use code, view api);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, done);
+    movImmediate(use code, Gpr.R12, 0); // job handle
+    movImmediate(use code, Gpr.R13, 0); // attribute allocation
+    movImmediate(use code, Gpr.R14, 0); // initialized attributes
+    emitInitializeStartup(use code);
+    emitStartupStreams(use code, view api, failed, windowsError);
+    emitAttributeList(use code, view api, failed, exhausted);
+    movImmediate(use code, Gpr.Rcx, 0);
+    movImmediate(use code, Gpr.Rdx, 0);
+    callWin(use code, api.slot(WinFunction.CreateJob));
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+    movRegister(use code, Gpr.R12, Gpr.Rax);
+    emitCreateProcess(use code, view api, failed);
+    emitResumeChild(use code, view api, failedSuspended);
+    emitCloseStartupHandle(use code, view api, threadHandle());
+    movImmediate(use code, Gpr.Rax, 0);
+    jump(use code, cleanup);
+
+    (use code).bind(failedSuspended);
+    callWin(use code, api.slot(WinFunction.LastError));
+    zeroExtendDword(use code, Gpr.Rax);
+    emitLaunchError(use code);
+    pushRegister(use code, Gpr.Rax);
+    emitAbortChild(use code, view api);
+    popRegister(use code, Gpr.Rax);
+    jump(use code, cleanup);
+    (use code).bind(exhausted);
+    movImmediate(use code, Gpr.Rax, -12);
+    jump(use code, cleanup);
+    (use code).bind(failed);
+    callWin(use code, api.slot(WinFunction.LastError));
+    zeroExtendDword(use code, Gpr.Rax);
+    (use code).bind(windowsError);
+    emitLaunchError(use code);
+    (use code).bind(cleanup);
+    pushRegister(use code, Gpr.Rax);
+    emitReleaseStartup(use code, view api);
+    popRegister(use code, Gpr.Rax);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, releaseJob);
+    load(use code, Gpr.R8, Gpr.R15, processHandle());
+    movRegister(use code, Gpr.R9, Gpr.R12);
+    loadDword(use code, Gpr.Rax, Gpr.R15, processIdentifier());
+    jump(use code, done);
+    (use code).bind(releaseJob);
+    aluRegister(use code, Alu.Test, Gpr.R12, Gpr.R12);
+    branch(use code, Condition.Equal, done);
+    movRegister(use code, Gpr.Rdi, Gpr.R12);
+    emitClosePreservingStatus(use code, api.slot(WinFunction.CloseHandle));
+    (use code).bind(done);
+    popRegister(use code, Gpr.R14);
+    popRegister(use code, Gpr.R13);
+    popRegister(use code, Gpr.R12);
+    popRegister(use code, Gpr.Rbx);
+    popRegister(use code, Gpr.Rsi);
+    popRegister(use code, Gpr.Rdi);
+}
