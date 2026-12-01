@@ -1,0 +1,132 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, call, jump, loadByteIndexed,
+    movImmediate, movRegister, popRegister, pushRegister, returnFromCall, storeWordIndexed } from "../../backend/x86-64/encode.aila";
+import { RawHostService } from "../../core/raw_host.aila";
+import { coreMemoryCells } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { RuntimeEntry, runtimeEntry } from "../linux/entries.aila";
+import { coreMemoryOffset, descriptorScratch, descriptorScratchBytes } from "../linux/layout.aila";
+import { RawHostRoutes } from "../linux/raw_routes.aila";
+import { WinFunction, WindowsApi, callWin, emitUtf8Conversion, zeroExtendDword } from "./abi.aila";
+import { emitFileError } from "./errors.aila";
+import { emitClosePreservingStatus, emitCreateFile, emitWidePath, fileBackupSemantics, fileOpenExisting } from "./file_api.aila";
+import { utf8ConversionScratch, widePathScratch, widePathUnits } from "./layout.aila";
+
+// RSI/RDI give the destination and capacity in cells. Validate the entire
+// span before opening anything and keep it across Win64 API calls.
+function emitPathOutputSpan(use code: MachineCode, invalid: i64) {
+    aluImmediate(use code, Alu.Compare, Gpr.Rdi, descriptorScratchBytes());
+    branch(use code, Condition.Above, invalid);
+    movImmediate(use code, Gpr.Rax, coreMemoryCells());
+    aluRegister(use code, Alu.Subtract, Gpr.Rax, Gpr.Rdi);
+    aluRegister(use code, Alu.Compare, Gpr.Rsi, Gpr.Rax);
+    branch(use code, Condition.Above, invalid);
+    pushRegister(use code, Gpr.R12);
+    pushRegister(use code, Gpr.R13);
+    movRegister(use code, Gpr.R12, Gpr.Rsi);
+    movRegister(use code, Gpr.R13, Gpr.Rdi);
+}
+
+// RDX contains a path in Core cells. Follow the path through the filesystem
+// and query the resulting handle. Preserve the query result across CloseHandle.
+function emitResolvePath(use code: MachineCode, view api: WindowsApi, cellPath: i64, systemError: i64, done: i64) {
+    const invalid = (use code).newLabel();
+    const path = (use code).newLabel();
+    const close = (use code).newLabel();
+    movRegister(use code, Gpr.Rax, Gpr.Rdx);
+    address(use code, Gpr.R10, Gpr.R15, descriptorScratch());
+    call(use code, cellPath);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotEqual, invalid);
+    emitWidePath(use code, api.slot(WinFunction.Utf8ToWide), systemError);
+    movImmediate(use code, Gpr.Rdx, 0); // metadata access
+    movImmediate(use code, Gpr.Rdi, fileOpenExisting());
+    movImmediate(use code, Gpr.Rsi, fileBackupSemantics());
+    emitCreateFile(use code, api.slot(WinFunction.CreateFile), widePathScratch());
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, -1); // INVALID_HANDLE_VALUE
+    branch(use code, Condition.Equal, systemError);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    movRegister(use code, Gpr.Rcx, Gpr.Rax);
+    address(use code, Gpr.Rdx, Gpr.R15, widePathScratch());
+    movImmediate(use code, Gpr.R8, widePathUnits());
+    movImmediate(use code, Gpr.R9, 0); // normalized DOS path
+    callWin(use code, api.slot(WinFunction.FinalPath));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.NotEqual, close);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    (use code).bind(close);
+    emitClosePreservingStatus(use code, api.slot(WinFunction.CloseHandle));
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotSign, path);
+    jump(use code, done);
+    (use code).bind(invalid);
+    movImmediate(use code, Gpr.Rax, -22);
+    jump(use code, done);
+    (use code).bind(path);
+}
+
+function emitPathOutput(use code: MachineCode, view api: WindowsApi, tooLong: i64, systemError: i64) {
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, widePathUnits());
+    branch(use code, Condition.AboveOrEqual, tooLong);
+    address(use code, Gpr.R8, Gpr.R15, widePathScratch());
+    movImmediate(use code, Gpr.R9, -1); // include NUL in the UTF-8 count
+    emitUtf8Conversion(use code, view api);
+    branch(use code, Condition.Equal, systemError);
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.R13);
+    branch(use code, Condition.Above, tooLong);
+    const copy = (use code).newLabel();
+    address(use code, Gpr.R8, Gpr.R15, utf8ConversionScratch());
+    movImmediate(use code, Gpr.Rcx, 0);
+    (use code).bind(copy);
+    loadByteIndexed(use code, Gpr.Rdx, Gpr.R8, Gpr.Rcx);
+    storeWordIndexed(use code, Gpr.Rdx, Gpr.R15, Gpr.R12, coreMemoryOffset());
+    aluImmediate(use code, Alu.Add, Gpr.R12, 1);
+    aluImmediate(use code, Alu.Add, Gpr.Rcx, 1);
+    aluRegister(use code, Alu.Compare, Gpr.Rcx, Gpr.Rax);
+    branch(use code, Condition.Below, copy);
+}
+
+export function emitWindowsPathServices(use code: MachineCode, view api: WindowsApi, use routes: RawHostRoutes, entries: i64, invalid: i64) {
+    const writePath = (use code).newLabel();
+    const systemError = (use code).newLabel();
+    const tooLong = (use code).newLabel();
+    const done = (use code).newLabel();
+    (use routes).bind(use code, RawHostService.CanonicalPath);
+    emitPathOutputSpan(use code, invalid);
+    emitResolvePath(use code, view api, runtimeEntry(entries, RuntimeEntry.CellPath), systemError, done);
+    jump(use code, writePath);
+
+    (use routes).bind(use code, RawHostService.CurrentDirectory);
+    movRegister(use code, Gpr.Rdi, Gpr.Rsi);
+    movRegister(use code, Gpr.Rsi, Gpr.Rdx);
+    emitPathOutputSpan(use code, invalid);
+    movImmediate(use code, Gpr.Rcx, widePathUnits());
+    address(use code, Gpr.Rdx, Gpr.R15, widePathScratch());
+    callWin(use code, api.slot(WinFunction.CurrentDirectory));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, systemError);
+    jump(use code, writePath);
+
+    (use routes).bind(use code, RawHostService.ExecutablePath);
+    movRegister(use code, Gpr.Rdi, Gpr.Rsi);
+    movRegister(use code, Gpr.Rsi, Gpr.Rdx);
+    emitPathOutputSpan(use code, invalid);
+    movImmediate(use code, Gpr.Rcx, 0); // current process image
+    address(use code, Gpr.Rdx, Gpr.R15, widePathScratch());
+    movImmediate(use code, Gpr.R8, widePathUnits());
+    callWin(use code, api.slot(WinFunction.ModulePath));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, systemError);
+
+    (use code).bind(writePath);
+    emitPathOutput(use code, view api, tooLong, systemError);
+    jump(use code, done);
+    (use code).bind(tooLong);
+    movImmediate(use code, Gpr.Rax, -36);
+    jump(use code, done);
+    (use code).bind(systemError);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    (use code).bind(done);
+    popRegister(use code, Gpr.R13);
+    popRegister(use code, Gpr.R12);
+    returnFromCall(use code);
+}

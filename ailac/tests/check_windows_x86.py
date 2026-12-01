@@ -13,6 +13,7 @@ from check_core import (
     check_socket_sources, expect, flow_fixture, run,
 )
 from native_scalar_cases import SCALAR_CASES
+from native_sdk import check_self_host
 
 
 WINDOWS = "x86_64-pc-windows-msvc"
@@ -184,7 +185,58 @@ if (argument(4, 16000) !== -1) { fail(); }
     assert output.read_bytes() == b""
 
 
-def check(compiler, runner, profile):
+def check_host_paths(profile, work, compiler, runner, flags):
+    directory = work / "path scope"
+    directory.mkdir()
+    marker = "путь 🚀"
+    (directory / marker).write_bytes(b"marker")
+    link = run(runner, "cmd", "/d", "/c", "mklink", "alias", marker, cwd=directory)
+    assert link.returncode == 0, link
+    source = directory / "paths.aila"
+    source.write_text(r'''
+import { byteAt, byteLength, openReadFollowing } from "std/bytes";
+import { currentExecutablePath } from "std/command";
+import { loadedExecutablePath, resolvedHostPath } from "std/os/windows/filesystem-path";
+import { Path } from "std/path";
+
+const expected = resolvedHostPath(Bytes("путь 🚀"));
+if (expected !== resolvedHostPath(Bytes("alias")) ||
+    expected !== resolvedHostPath(Bytes("../path scope/путь 🚀")) ||
+    byteAt(expected, 0) !== 47 || byteAt(expected, 2) !== 58) { throw -201; }
+const handle = openReadFollowing(expected);
+const executable = currentExecutablePath();
+if (loadedExecutablePath() !== executable || byteLength(executable) < 4) { throw -202; }
+
+const local = new Path(Bytes("/C:/file"));
+const drive: Path = local.parent();
+const shared = new Path(Bytes("//server/share/file"));
+const share: Path = shared.parent();
+const parent: Path = share.parent();
+if (!drive.root() || drive.bytes() !== Bytes("/C:/") ||
+    !share.root() || share.bytes() !== Bytes("//server/share/") || parent.bytes() !== share.bytes()) { throw -207; }
+
+const input = 100;
+const output = 200;
+copyBytes(input, ".\0");
+memory[output] = 123;
+if (linuxIo(102, input, output, 1) !== -36 || memory[output] !== 123) { throw -203; }
+if (linuxIo(102, -1, output, 4096) !== -22 || linuxIo(41, -1, 100, 0) !== -22) { throw -204; }
+if (linuxIo(789, 0, 0, 0) !== -38) { throw -205; }
+memory[300] = input;
+memory[301] = output;
+memory[302] = 4096;
+const size = linuxIo(102, 300);
+if (size <= 1 || memory[output + size - 1] !== 0 || linuxIo(41, output, 4096, 0) <= 1) { throw -206; }
+write(65);
+''', encoding="utf-8")
+    image = directory / "paths.exe"
+    expect(run(compiler, source, "-o", image, "--target", WINDOWS, *flags), 0)
+    expect(run(runner, image, cwd=directory), 0, stdout=b"A")
+    print(f"{profile}: canonical Windows paths, drive and share roots, module path and raw call windows PASS",
+          flush=True)
+
+
+def check(compiler, runner, profile, *, self_host=False):
     flags = ("--release",) if profile == "release" else ()
     target = ("--target", WINDOWS)
     with TemporaryDirectory(prefix="ailac-windows-x86-") as directory:
@@ -236,6 +288,13 @@ def check(compiler, runner, profile):
         check_native_file_streams(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
         check_native_command_pipe(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
         check_owned_resource_diagnostics(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
+        check_host_paths(profile, work, compiler, runner, flags)
+        if self_host:
+            host = work / "self-host"
+            sdk = ROOT.parent / "stdlib"
+            shutil.copytree(sdk / "src", host / "stdlib" / "src")
+            shutil.copy2(sdk / "aila.toml", host / "stdlib")
+            check_self_host(profile, host, compiler, runner, flags, WINDOWS, check_pe, executable_suffix=".exe")
 
 
 if __name__ == "__main__":
@@ -243,5 +302,6 @@ if __name__ == "__main__":
     parser.add_argument("compiler", type=Path)
     parser.add_argument("runner", type=Path)
     parser.add_argument("--profile", choices=("debug", "release"), default="debug")
+    parser.add_argument("--self-host", action="store_true", help="also verify three matching Windows compiler images")
     args = parser.parse_args()
-    check(args.compiler.resolve(), args.runner.resolve(), args.profile)
+    check(args.compiler.resolve(), args.runner.resolve(), args.profile, self_host=args.self_host)

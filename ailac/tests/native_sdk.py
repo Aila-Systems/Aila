@@ -1,7 +1,8 @@
-"""Verify the SDK and compiler generations on an emulated Linux target."""
+"""Verify the SDK and compiler generations on a native target under a runner."""
 
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 from shlex import quote
@@ -71,42 +72,48 @@ def check_workspace(profile, work, compiler, runner, flags, builder, triple, che
     print(f"{profile}: {triple}-built aila-build plans and builds a workspace with two jobs PASS", flush=True)
 
 
-def check_self_host(profile, work, compiler, runner, flags, triple, check_elf):
+def check_self_host(profile, work, compiler, runner, flags, triple, check_image, *, executable_suffix=""):
     manifest = ROOT / "aila.toml"
-    initial = work / "cross-ailac"
-    rebuilt = work / "rebuilt-ailac"
-    repeated = work / "repeated-ailac"
+    initial = work / f"cross-ailac{executable_suffix}"
+    rebuilt = work / f"rebuilt-ailac{executable_suffix}"
+    repeated = work / f"repeated-ailac{executable_suffix}"
 
     def compile_package(prefix, source, output, target):
+        # A PE program launched through Wine receives the argument strings
+        # unchanged. Relative paths work on both sides of the host boundary.
         result = subprocess.run(
-            [*prefix, "--package", "--manifest-path", source, "--target", target, "-o", output, *flags],
-            cwd=ROOT, capture_output=True, timeout=600,
+            [*prefix, "--package", "--manifest-path", os.path.relpath(source, work),
+             "--target", target, "-o", os.path.relpath(output, work), *flags],
+            cwd=work, capture_output=True, timeout=600,
         )
         expect(result, 0)
 
     compile_package((compiler,), manifest, initial, triple)
-    image = check_elf(initial)
+    image = check_image(initial)
     compile_package((runner, initial), manifest, rebuilt, triple)
-    assert image == check_elf(rebuilt), f"{triple} first self-hosted image differs from the cross image"
+    assert image == check_image(rebuilt), f"{triple} first self-hosted image differs from the cross image"
     compile_package((runner, rebuilt), manifest, repeated, triple)
-    assert image == check_elf(repeated), f"{triple} second self-hosted image differs from the cross image"
+    assert image == check_image(repeated), f"{triple} second self-hosted image differs from the cross image"
 
-    project = work / "self-host-app"
+    project = work / "self-host app эхо"
     (project / "src").mkdir(parents=True)
     package = project / "aila.toml"
     package.write_text('[package]\nname = "native-self-host-app"\nversion = "1"\nmode = "safe"\n')
-    (project / "src" / "message.aila").write_text('export function message() -> Bytes { return Bytes("self-hosted"); }\n')
+    (project / "src" / "message.aila").write_text(
+        'export function message() -> Bytes { return Bytes("self-hosted эхо"); }\n', encoding="utf-8")
     (project / "src" / "main.aila").write_text(
         'import { message } from "./message.aila";\n'
         'import { utf8ErrorOffset } from "std/string";\n'
-        'if (utf8ErrorOffset(message()) !== -1) { fail(); }\n'
-        'write(65);\n'
+        'if (utf8ErrorOffset(message()) !== -1 || message() !== Bytes("self-hosted эхо")) { fail(); }\n'
+        'write(65);\n',
+        encoding="utf-8",
     )
     for target, prefix in ((triple, (runner,)), (X86, ())):
-        output = work / ("self-host-app-" + target)
+        suffix = executable_suffix if target == triple else ""
+        output = work / f"self-host-app-{target}{suffix}"
         compile_package((runner, repeated), package, output, target)
         if target == triple:
-            check_elf(output)
+            check_image(output)
         expect(run(*prefix, output), 0, stdout=b"A")
     checksum = hashlib.sha256(image).hexdigest()
     print(f"{profile}: {triple} cross and self-hosted stages match ({len(image)} bytes, SHA-256 {checksum})", flush=True)
