@@ -1,0 +1,266 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, jump, load, movImmediate,
+    movRegister, popRegister, pushRegister } from "../../backend/x86-64/encode.aila";
+import { fileOpenAppendOperation, fileOpenCreateOperation, fileOpenFollowingOperation } from "../../core/file_operations.aila";
+import { coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { statSizeOffset } from "../linux/file_abi.aila";
+import { WinFunction, WindowsApi, callWin, zeroExtendDword } from "./abi.aila";
+import { emitFileError } from "./errors.aila";
+import { emitCloseHandle, emitCreateFile, emitTransfer, emitWidePath, fileNormalAttributes, fileOpenExisting, fileReadAccess,
+    fileShareAll, fileWriteAccess } from "./file_api.aila";
+import { fileAttributes, fileCursor, transferCount, widePathScratch } from "./layout.aila";
+
+function backupSemantics() -> i64 { return 0x02000000; }
+function openReparsePoint() -> i64 { return 0x00200000; }
+function appendAccess() -> i64 { return 0x84; } // FILE_APPEND_DATA | FILE_READ_ATTRIBUTES
+
+// RDX contains a FileCall open selector. UTF-8 bytes already occupy the
+// shared descriptor scratch. Leave RBX (the new owner) unchanged.
+export function emitWindowsOpen(use code: MachineCode, view api: WindowsApi) {
+    const invalid = (use code).newLabel();
+    const withoutReparseFlag = (use code).newLabel();
+    const append = (use code).newLabel();
+    const create = (use code).newLabel();
+    const open = (use code).newLabel();
+    const opened = (use code).newLabel();
+    const wrongType = (use code).newLabel();
+    const reparse = (use code).newLabel();
+    const closeBad = (use code).newLabel();
+    const apiError = (use code).newLabel();
+    const returnHandle = (use code).newLabel();
+    const done = (use code).newLabel();
+
+    pushRegister(use code, Gpr.Rdx);
+    emitWidePath(use code, api.slot(WinFunction.Utf8ToWide), invalid);
+    popRegister(use code, Gpr.Rax);
+    pushRegister(use code, Gpr.Rax);
+    movImmediate(use code, Gpr.Rsi, fileNormalAttributes() + backupSemantics() + openReparsePoint());
+    movImmediate(use code, Gpr.Rdi, fileOpenExisting());
+    movImmediate(use code, Gpr.Rdx, fileReadAccess());
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, fileOpenFollowingOperation());
+    branch(use code, Condition.Equal, withoutReparseFlag);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, fileOpenAppendOperation());
+    branch(use code, Condition.Equal, append);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, fileOpenCreateOperation());
+    branch(use code, Condition.Equal, create);
+    jump(use code, open);
+    (use code).bind(withoutReparseFlag);
+    aluImmediate(use code, Alu.Subtract, Gpr.Rsi, openReparsePoint());
+    jump(use code, open);
+    (use code).bind(append);
+    movImmediate(use code, Gpr.Rdx, appendAccess());
+    movImmediate(use code, Gpr.Rdi, 4); // OPEN_ALWAYS
+    jump(use code, open);
+    (use code).bind(create);
+    movImmediate(use code, Gpr.Rdx, fileWriteAccess());
+    movImmediate(use code, Gpr.Rdi, 1); // CREATE_NEW
+    (use code).bind(open);
+    emitCreateFile(use code, api.slot(WinFunction.CreateFile), widePathScratch());
+    popRegister(use code, Gpr.Rsi); // original mode survives the Win32 calls
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, -1);
+    branch(use code, Condition.NotEqual, opened);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, done);
+
+    (use code).bind(opened);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    callWin(use code, api.slot(WinFunction.FileType));
+    zeroExtendDword(use code, Gpr.Rax);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 1); // FILE_TYPE_DISK, including directories
+    branch(use code, Condition.NotEqual, wrongType);
+    aluImmediate(use code, Alu.Compare, Gpr.Rsi, fileOpenFollowingOperation());
+    branch(use code, Condition.Equal, returnHandle);
+
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movImmediate(use code, Gpr.Rdx, 9); // FileAttributeTagInfo
+    address(use code, Gpr.R8, Gpr.R15, fileAttributes());
+    movImmediate(use code, Gpr.R9, 8);
+    callWin(use code, api.slot(WinFunction.FileInformation));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, apiError);
+    load(use code, Gpr.Rax, Gpr.R15, fileAttributes());
+    aluImmediate(use code, Alu.And, Gpr.Rax, 0x400); // FILE_ATTRIBUTE_REPARSE_POINT
+    branch(use code, Condition.NotEqual, reparse);
+    (use code).bind(returnHandle);
+    movRegister(use code, Gpr.Rax, Gpr.Rdi);
+    jump(use code, done);
+    (use code).bind(reparse);
+    movImmediate(use code, Gpr.Rax, -40);
+    jump(use code, closeBad);
+    (use code).bind(wrongType);
+    movImmediate(use code, Gpr.Rax, -22);
+    jump(use code, closeBad);
+    (use code).bind(apiError);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    (use code).bind(closeBad);
+    pushRegister(use code, Gpr.Rax);
+    emitCloseHandle(use code, api.slot(WinFunction.CloseHandle));
+    popRegister(use code, Gpr.Rax);
+    jump(use code, done);
+    (use code).bind(invalid);
+    popRegister(use code, Gpr.Rdx);
+    movImmediate(use code, Gpr.Rax, -22);
+    (use code).bind(done);
+}
+
+// RDI is the native handle, RSI the buffer and RDX the count. The current
+// byte length in R8 survives the call for the shared buffer append.
+export function emitWindowsTransfer(use code: MachineCode, view api: WindowsApi, reading: bool) {
+    const success = (use code).newLabel();
+    const sized = (use code).newLabel();
+    const done = (use code).newLabel();
+    pushRegister(use code, Gpr.R8);
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movRegister(use code, Gpr.R8, Gpr.Rdx);
+    movImmediate(use code, Gpr.Rax, 0xffffffffi64); // ReadFile and WriteFile have DWORD counts
+    aluRegister(use code, Alu.Compare, Gpr.R8, Gpr.Rax);
+    branch(use code, Condition.BelowOrEqual, sized);
+    movRegister(use code, Gpr.R8, Gpr.Rax);
+    (use code).bind(sized);
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    let slot = api.slot(WinFunction.ReadFile);
+    if (!reading) { slot = api.slot(WinFunction.WriteFile); }
+    emitTransfer(use code, slot);
+    branch(use code, Condition.NotEqual, success);
+    emitFileError(use code, api.slot(WinFunction.LastError), reading, true);
+    jump(use code, done);
+    (use code).bind(success);
+    load(use code, Gpr.Rax, Gpr.R15, transferCount());
+    (use code).bind(done);
+    popRegister(use code, Gpr.R8);
+}
+
+function seek(use code: MachineCode, view api: WindowsApi, current: bool) {
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movImmediate(use code, Gpr.R8, 0);
+    movImmediate(use code, Gpr.R9, 0); // FILE_BEGIN
+    if (current) {
+        movImmediate(use code, Gpr.Rdx, 0);
+        address(use code, Gpr.R8, Gpr.R15, fileCursor());
+        movImmediate(use code, Gpr.R9, 1); // FILE_CURRENT
+    }
+    callWin(use code, api.slot(WinFunction.SetFilePointer));
+    zeroExtendDword(use code, Gpr.Rax);
+}
+
+// FileCall borrows the File exclusively. Use the original access rights and
+// restore its position even if ReadFile returns an error.
+export function emitWindowsReadAt(use code: MachineCode, view api: WindowsApi) {
+    const seekError = (use code).newLabel();
+    const saveResult = (use code).newLabel();
+    const restoreResult = (use code).newLabel();
+    const done = (use code).newLabel();
+    const word = coreSlotBytes();
+    pushRegister(use code, Gpr.R8);
+    pushRegister(use code, Gpr.Rdx);
+    pushRegister(use code, Gpr.R10);
+    seek(use code, view api, true);
+    branch(use code, Condition.Equal, seekError);
+    load(use code, Gpr.Rdx, Gpr.Rsp, 0);
+    seek(use code, view api, false);
+    branch(use code, Condition.Equal, seekError);
+    load(use code, Gpr.Rdx, Gpr.Rsp, word);
+    emitWindowsTransfer(use code, view api, true);
+    jump(use code, saveResult);
+
+    (use code).bind(seekError);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, done);
+    (use code).bind(saveResult);
+    pushRegister(use code, Gpr.Rax);
+    load(use code, Gpr.Rdx, Gpr.R15, fileCursor());
+    seek(use code, view api, false);
+    branch(use code, Condition.NotEqual, restoreResult);
+    load(use code, Gpr.Rax, Gpr.Rsp, 0);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, restoreResult);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    aluImmediate(use code, Alu.Add, Gpr.Rsp, word);
+    jump(use code, done);
+    (use code).bind(restoreResult);
+    popRegister(use code, Gpr.Rax);
+    (use code).bind(done);
+    aluImmediate(use code, Alu.Add, Gpr.Rsp, 2 * word);
+    popRegister(use code, Gpr.R8);
+}
+
+export function emitWindowsLength(use code: MachineCode, view api: WindowsApi) {
+    const success = (use code).newLabel();
+    const done = (use code).newLabel();
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    address(use code, Gpr.Rdx, Gpr.Rsi, statSizeOffset());
+    callWin(use code, api.slot(WinFunction.FileSize));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.NotEqual, success);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, done);
+    (use code).bind(success);
+    movImmediate(use code, Gpr.Rax, 0);
+    (use code).bind(done);
+}
+
+export function emitWindowsSync(use code: MachineCode, view api: WindowsApi) {
+    const direct = (use code).newLabel();
+    const reopened = (use code).newLabel();
+    const flushed = (use code).newLabel();
+    const done = (use code).newLabel();
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    callWin(use code, api.slot(WinFunction.FlushFile));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.NotEqual, direct);
+
+    // FlushFileBuffers requires write access. Reopen the same object when
+    // the original append-only or read-only handle lacks that right.
+    callWin(use code, api.slot(WinFunction.LastError));
+    zeroExtendDword(use code, Gpr.Rax);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 5);
+    branch(use code, Condition.Equal, reopened);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, done);
+    (use code).bind(reopened);
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movImmediate(use code, Gpr.Rdx, fileWriteAccess());
+    movImmediate(use code, Gpr.R8, fileShareAll());
+    movImmediate(use code, Gpr.R9, backupSemantics());
+    callWin(use code, api.slot(WinFunction.ReopenFile));
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, -1);
+    const acquired = (use code).newLabel();
+    branch(use code, Condition.NotEqual, acquired);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, done);
+    (use code).bind(acquired);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    callWin(use code, api.slot(WinFunction.FlushFile));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.NotEqual, flushed);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, flushed);
+    (use code).bind(flushed);
+    // BOOL success is positive; normalize it before preserving the status.
+    const save = (use code).newLabel();
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, save);
+    movImmediate(use code, Gpr.Rax, 0);
+    (use code).bind(save);
+    pushRegister(use code, Gpr.Rax);
+    emitCloseHandle(use code, api.slot(WinFunction.CloseHandle));
+    popRegister(use code, Gpr.Rax);
+    jump(use code, done);
+    (use code).bind(direct);
+    movImmediate(use code, Gpr.Rax, 0);
+    (use code).bind(done);
+}
+
+export function emitWindowsClose(use code: MachineCode, view api: WindowsApi) {
+    const success = (use code).newLabel();
+    const done = (use code).newLabel();
+    emitCloseHandle(use code, api.slot(WinFunction.CloseHandle));
+    branch(use code, Condition.NotEqual, success);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, done);
+    (use code).bind(success);
+    movImmediate(use code, Gpr.Rax, 0);
+    (use code).bind(done);
+}

@@ -7,7 +7,8 @@ import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from check_core import ROOT, check_float_sources, expect, flow_fixture, run
+from check_core import (ROOT, build_lowered_verifier, check_file_sources, check_float_sources,
+                        check_native_file_streams, check_owned_resource_diagnostics, expect, flow_fixture, run)
 from native_scalar_cases import SCALAR_CASES
 
 
@@ -201,13 +202,26 @@ def check(compiler, runner, profile):
                 assert (outcome.returncode, outcome.stdout, outcome.stderr) == (status, stdout, stderr), (name, outcome)
         print(f"{profile}: {len(SCALAR_CASES)} scalar and console programs PASS", flush=True)
         with (ROOT / "spec/core.tsv").open(newline="") as spec:
-            check_wire(work, compiler, runner, list(csv.DictReader(spec, delimiter="\t")))
+            catalog = list(csv.DictReader(spec, delimiter="\t"))
+        check_wire(work, compiler, runner, catalog)
         print(f"{profile}: PE headers, imports, AILCORE publication and rejection PASS", flush=True)
         check_values(work, compiler, runner, flags)
         print(f"{profile}: record arena growth, bytes, buffers, collections and UTF-8 PASS", flush=True)
         check_streams(work, compiler, runner, flags)
         print(f"{profile}: Unicode stream paths, replacement, binary data and preserved output PASS", flush=True)
         check_float_sources(profile, work, compiler, flags, target=target, runner=(runner,))
+        # A Unix symlink on Wine's Z: drive is exposed as an ordinary file.
+        # Have Win32 create a reparse point so both open policies are tested.
+        def native_link(directory):
+            result = run(runner, "cmd", "/d", "/c", "mklink", "link", "input", cwd=directory)
+            assert result.returncode == 0, result
+
+        check_file_sources(profile, work, compiler, flags, target=target, runner=(runner,),
+                           descriptor_limit=False, suffix=".exe", native_link=native_link)
+        verifier = build_lowered_verifier(work, flags)
+        opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
+        check_native_file_streams(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
+        check_owned_resource_diagnostics(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
 
 
 if __name__ == "__main__":

@@ -283,7 +283,7 @@ def build_lowered_verifier(work, flags):
     return verifier
 
 
-def check_owned_resource_diagnostics(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=()):
+def check_owned_resource_diagnostics(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
     marker, descriptor_field, file_kind, write_token = -2, 7, 2, 29
     setup = (("record_allocate", 1, descriptor_field + 1), ("lit", 2, marker), ("record_put", 1, 2, 0),
              ("lit", 2, 2**31 - 1), ("record_put", 1, 2, descriptor_field), ("file_call", 4, 1, write_token))
@@ -295,7 +295,7 @@ def check_owned_resource_diagnostics(profile, work, verifier, opcodes, *, target
           ("caught", ("release_scope", 1), ("write", 0), "halt")),
          (0, b"A", diagnostic)),
     )
-    image = work / "owned-resource-diagnostics"
+    image = work / f"owned-resource-diagnostics{suffix}"
     for sections, expected in cases:
         _, arguments = lower_sections(opcodes, *sections)
         expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
@@ -452,14 +452,6 @@ def check_native_buffer(profile, work, verifier, opcodes, *, target=X86_TARGET, 
                                 ("lit", 3, 2), ("bytes_at", 1, 4, 3), ("write", 1), "halt")
     expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
     expect(run(*runner, image, input=b"BC"), 0, stdout=b"ABC")
-    read_stdin, write_stdout = 13, 14
-    arguments = lower_arguments(opcodes, ("lit", 4, 3), ("buffer_call", 2, 4, allocate),
-                                ("lit", 3, 65), ("buffer_call", 0, 2, append),
-                                ("lit", 3, 2), ("file_call", 0, 2, read_stdin),
-                                ("lit", 3, 0), ("lit", 4, 3), ("file_call", 0, 2, write_stdout), "halt")
-    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
-    expect(run(*runner, image, input=b"BC"), 0, stdout=b"ABC")
-
     open_read, close, read_directory = 0, 11, 24
     sections = (
         ("main", ("record_allocate", 1, 2), ("lit", 2, 1), ("record_put", 1, 2, 0),
@@ -472,7 +464,20 @@ def check_native_buffer(profile, work, verifier, opcodes, *, target=X86_TARGET, 
     _, arguments = lower_sections(opcodes, *sections)
     expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
     expect(run(*runner, image, cwd=work), 0, stdout=b"A")
-    print(f"{profile}: buffered pipes, standard streams and directory reads match expected output PASS", flush=True)
+    print(f"{profile}: buffered pipes and directory reads match expected output PASS", flush=True)
+    check_native_file_streams(profile, work, verifier, opcodes, target=target, runner=runner)
+
+
+def check_native_file_streams(profile, work, verifier, opcodes, *, target, runner, suffix=""):
+    allocate, append, read_stdin, write_stdout = 0, 5, 13, 14
+    image = work / f"native-file-streams{suffix}"
+    arguments = lower_arguments(opcodes, ("lit", 4, 3), ("buffer_call", 2, 4, allocate),
+                                ("lit", 3, 65), ("buffer_call", 0, 2, append),
+                                ("lit", 3, 2), ("file_call", 0, 2, read_stdin),
+                                ("lit", 3, 0), ("lit", 4, 3), ("file_call", 0, 2, write_stdout), "halt")
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image, input=b"\x00\xff"), 0, stdout=b"A\x00\xff")
+    print(f"{profile}: typed standard streams preserve binary bytes PASS", flush=True)
 
 
 def check_native_invocation(profile, work, verifier, opcodes):
@@ -2445,13 +2450,14 @@ write((use counter).item());
     print(f"{profile}: {len(cases)} differential buffer programs and {len(errors)} diagnostics PASS", flush=True)
 
 
-def check_file_sources(profile, work, compiler, flags, *, target=(), runner=()):
+def check_file_sources(profile, work, compiler, flags, *, target=(), runner=(), descriptor_limit=True,
+                       suffix="", native_link=None):
     import resource
 
     source = work / "file-values.aila"
     seed = work / "seed"
     reference = work / "reference-file-values"
-    binary = work / "file-values"
+    binary = work / f"file-values{suffix}"
     cases = (
         ('''import { openRead, readInto, readIntoAt, fileByteLength, freeze, close } from "std/bytes";
 const file = openRead(Bytes("input"));
@@ -2467,15 +2473,17 @@ if (readInto(use file, use buffer, 0) !== 0) { fail(); }
 if (freeze(give buffer) !== Bytes("repare") || close(give file) !== 0) { fail(); }
 write(65);
 ''', b"A", None),
-        ('''import { openCreate, openAppend, writeBytes, writeBuffer, appendBytes, sync, close } from "std/bytes";
+        ('''import { openCreate, openAppend, readIntoAt, writeBytes, writeBuffer, appendBytes, sync, close } from "std/bytes";
 const file = openCreate(Bytes("output"));
 if (writeBytes(use file, Bytes("xABy"), 1, 2) !== 2) { fail(); }
 const buffer = Buffer.bytes(2);
+try { readIntoAt(use file, use buffer, 0u64, 1); fail(); }
+catch (reason) { if (reason !== -9) { fail(); } }
 appendBytes(use buffer, Bytes("CD"));
 if (writeBuffer(use file, use buffer, 0, 2) !== 2 || sync(use file) !== 0) { fail(); }
 if (close(give file) !== 0) { fail(); }
 const tail = openAppend(Bytes("output"));
-if (writeBytes(use tail, Bytes("E"), 0, 1) !== 1 || close(give tail) !== 0) { fail(); }
+if (writeBytes(use tail, Bytes("E"), 0, 1) !== 1 || sync(use tail) !== 0 || close(give tail) !== 0) { fail(); }
 try { const duplicate = openCreate(Bytes("output")); fail(); }
 catch (reason) { if (reason !== -17) { fail(); } }
 write(65);
@@ -2535,6 +2543,13 @@ while (index < 64) {
 }
 write(65);
 ''', b"A", None),
+        ('''import { openRead, readInto, freeze, sync, close } from "std/bytes";
+const file = openRead(Bytes("вход-文.txt"));
+const buffer = Buffer.bytes(6);
+if (sync(use file) !== 0 || readInto(use file, use buffer, 6) !== 6) { fail(); }
+if (freeze(give buffer) !== Bytes("parent") || close(give file) !== 0) { fail(); }
+write(65);
+''', b"A", None),
     )
     for index, (program, stdout, output) in enumerate(cases):
         source.write_text(program)
@@ -2544,17 +2559,23 @@ write(65);
             directory = work / f"{profile}-{executable.name}-files-{index}"
             directory.mkdir()
             (directory / "input").write_bytes(b"parent")
-            (directory / "link").symlink_to("input")
+            if executable == binary and native_link is not None:
+                native_link(directory)
+            else:
+                (directory / "link").symlink_to("input")
+            (directory / "вход-文.txt").write_bytes(b"parent")
             command = (executable,) if executable == reference else (*runner, executable)
-            expect(run(*command, cwd=directory,
-                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))), 0, stdout=stdout)
+            limit = executable == reference or descriptor_limit
+            result = run(*command, cwd=directory, preexec_fn=(
+                (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))) if limit else None))
+            assert (result.returncode, result.stdout, result.stderr) == (0, stdout, b""), (index, result)
             assert (directory / "input").read_bytes() == b"parent"
             if output is None:
                 assert not (directory / "output").exists()
             else:
                 assert (directory / "output").read_bytes() == output
 
-    print(f"{profile}: {len(cases)} differential file programs, file contents and descriptor cleanup PASS", flush=True)
+    print(f"{profile}: {len(cases)} differential file programs, file contents and cleanup PASS", flush=True)
 
 
 def check_stream_paths(profile, work, compiler, flags, *, target=(), runner=(), reference_retains_output=False):
