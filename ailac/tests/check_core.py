@@ -16,6 +16,18 @@ HEADER = b"AILCORE\x01"
 FIELDS = ("first", "second", "third")
 VALID_WORDS = {"unused": 0, "slot": 63, "word": 2**32 - 1, "target": 0, "unsigned-width": 64, "signed-width": 32}
 INVALID_WORDS = {"unused": 1, "slot": 64, "target": 1, "unsigned-width": 128, "signed-width": 64}
+LOWERED_VALUES = {
+    **VALID_WORDS,
+    "immediate": -4294967296,
+    "signed-immediate": -(2**31),
+    "and-mask": 2**32 - 1,
+    "scope-depth": 3,
+    "resource-kind": 5,
+    "state-io": 108,
+    "record-io": 107,
+    "division-shift": 62,
+    "result-tag": 1,
+}
 
 
 def run(*arguments, **kwargs):
@@ -109,6 +121,54 @@ def check_flow(profile, work, compiler, catalog):
     print(f"{profile}: block graph and {len(failures)} lowered handler rejections PASS", flush=True)
 
 
+def lower_arguments(opcodes, *instructions):
+    arguments = []
+    for instruction in instructions:
+        name, *operands = (instruction,) if isinstance(instruction, str) else instruction
+        arguments.extend(str(value) for value in (opcodes[name], *operands, *([0] * (3 - len(operands)))))
+    return arguments
+
+
+def check_lowered(profile, work, catalog):
+    verifier = work / "verify-lowered"
+    flags = ("--release",) if profile == "release" else ()
+    build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
+                ROOT / "tests/verify_lowered.aila", "-o", verifier)
+    assert build.returncode == 0, (build.args, build.stderr)
+
+    opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
+    rows = [(row["name"], *[LOWERED_VALUES[row[f"lowered-{field}"]] for field in FIELDS]) for row in catalog]
+    expect(run(verifier, *lower_arguments(opcodes, "halt", *rows)), 0, stdout=b"attach\ncleanup\ndetach\n")
+    expect(run(verifier, *lower_arguments(
+        opcodes, ("try", 7, 2), ("track_resource", 5, 2, 3), ("resource_call", 9),
+        ("release_resource", 5, 2), ("release_scope", 2), "endtry", "halt", ("release_scope", 2), "halt", "ret",
+    )), 0, stdout=b"attach\ndetach\ncleanup\ncleanup\n")
+
+    failures = (
+        (("track_resource", 0, 0, 0), b"invalid ownership metadata"),
+        (("track_resource", 0, 6, 0), b"invalid ownership metadata"),
+        (("track_resource", 0, 1, -1), b"invalid ownership metadata"),
+        (("release_scope", -1), b"invalid ownership metadata"),
+        (("release_resource", 0, -1), b"invalid ownership metadata"),
+        (("try", 0, -1), b"invalid ownership metadata"),
+        (("track_resource", -1, 1, 0), b"invalid operands"),
+        (("release_resource", 64, 1), b"invalid operands"),
+        (("release_scope", 0, 1), b"invalid operands"),
+        (("add_immediate", 0, 1, 2**31), b"invalid operands"),
+        (("and_immediate", 0, 1, 2**32), b"invalid operands"),
+        (("div_power2", 0, 1, 0), b"invalid operands"),
+        (("rem_power2", 0, 1, 63), b"invalid operands"),
+        (("return_result", 2), b"invalid operands"),
+        (("ioargs", 0, 1, 107), b"invalid operands"),
+        (("recordio", 0, 1, 108), b"invalid operands"),
+        (("resource_call", 2), b"target outside the instruction stream"),
+    )
+    for instruction, issue in failures:
+        expect(run(verifier, *lower_arguments(opcodes, "halt", instruction)), 2, b"lowered Core instruction 1: " + issue)
+    expect(run(verifier, "41", "0", "0", "0"), 2, b"lowered Core instruction 0: unknown opcode")
+    print(f"{profile}: {len(catalog)} lowered opcodes and {len(failures) + 1} lowered rejections PASS", flush=True)
+
+
 def check_profile(profile, work, reference, catalog):
     build = run("sh", ROOT / "bootstrap/build.sh", profile)
     assert build.returncode == 0, (build.args, build.stderr)
@@ -138,9 +198,15 @@ def check_profile(profile, work, reference, catalog):
 
     instructions = []
     rejected = 0
+    serialized = 0
     for row in catalog:
         opcode = int(row["opcode"])
         roles = [row[field] for field in FIELDS]
+        if not any(roles):
+            fixture.write_bytes(HEADER + struct.pack("<IIII", opcode, 0, 0, 0))
+            expect(run(compiler, "core", "check", fixture), 2, b"AILCORE instruction 0: unknown or non-serialized opcode")
+            continue
+        serialized += 1
         words = [VALID_WORDS[role] for role in roles]
         instructions.append(struct.pack("<IIII", opcode, *words))
         for index, role in enumerate(roles):
@@ -160,12 +226,13 @@ def check_profile(profile, work, reference, catalog):
     historical = bytes.fromhex(json.loads(snapshot.read_text())["core/wire-v1"])
     fixture.write_bytes(historical)
     expect(run(compiler, "core", "roundtrip", fixture), 0, stdout=historical)
-    print(f"{profile}: {len(catalog)} opcodes, {rejected} operand rejections and byte-identical roundtrips PASS", flush=True)
+    print(f"{profile}: {serialized} wire opcodes, {rejected} operand rejections and byte-identical roundtrips PASS", flush=True)
     check_flow(profile, work, compiler, catalog)
+    check_lowered(profile, work, catalog)
 
 
 if __name__ == "__main__":
-    with (ROOT / "spec/ailcore.tsv").open(newline="") as source:
+    with (ROOT / "spec/core.tsv").open(newline="") as source:
         catalog = list(csv.DictReader(source, delimiter="\t"))
     with TemporaryDirectory(prefix="ailac-core-check-") as directory:
         work = Path(directory)

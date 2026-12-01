@@ -1,4 +1,4 @@
-"""Generate the wire operand and Core control-flow catalogs."""
+"""Generate operand, control-flow and ownership tables for Core."""
 
 import argparse
 import csv
@@ -9,10 +9,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = ROOT / "spec/ailcore.tsv"
-CATALOG = ROOT / "src/codec/ailcore/catalog.aila"
+SPEC = ROOT / "spec/core.tsv"
+CATALOG = ROOT / "src/core/operands.aila"
 INSTRUCTIONS = ROOT / "src/core/instructions.aila"
 FIELDS = ("first", "second", "third")
+LOWERED_FIELDS = tuple(f"lowered-{field}" for field in FIELDS)
 OPERANDS = {
     "unused": "Unused",
     "slot": "Slot",
@@ -20,6 +21,15 @@ OPERANDS = {
     "target": "Target",
     "unsigned-width": "UnsignedWidth",
     "signed-width": "SignedWidth",
+    "immediate": "Immediate",
+    "signed-immediate": "SignedImmediate",
+    "and-mask": "AndMask",
+    "scope-depth": "ScopeDepth",
+    "resource-kind": "ResourceKind",
+    "state-io": "StateIo",
+    "record-io": "RecordIo",
+    "division-shift": "DivisionShift",
+    "result-tag": "ResultTag",
 }
 TRANSFERS = {
     "next": "Next",
@@ -33,8 +43,19 @@ TRANSFERS = {
     "open-handler": "OpenHandler",
     "close-handler": "CloseHandler",
     "spawn": "Spawn",
+    "resource-call": "ResourceCall",
 }
-LABEL_TRANSFERS = {"jump", "branch", "call", "apply", "open-handler", "spawn"}
+LABEL_TRANSFERS = {"jump", "branch", "call", "apply", "open-handler", "spawn", "resource-call"}
+OWNERSHIP = {"none": "None", "attach": "Attach", "detach": "Detach", "cleanup": "Cleanup"}
+
+
+def load_roles(row, fields):
+    values = tuple(row[field] for field in fields)
+    if not any(values) and fields == FIELDS:
+        return ()
+    if not set(values) <= OPERANDS.keys():
+        raise ValueError(f"invalid operand layout for {row['name']}: {values}")
+    return values
 
 
 def load_catalog():
@@ -43,26 +64,31 @@ def load_catalog():
     names = set()
     with SPEC.open(newline="") as source:
         rows = csv.DictReader(source, delimiter="\t")
-        if rows.fieldnames != ["opcode", "name", *FIELDS, "transfer", "may-raise"]:
+        if rows.fieldnames != ["opcode", "name", *FIELDS, *LOWERED_FIELDS, "transfer", "may-raise", "ownership"]:
             raise ValueError(f"unexpected columns in {SPEC}")
         for row in rows:
             opcode, name = int(row["opcode"]), row["name"]
-            shape = tuple(row[field] for field in FIELDS)
+            wire = load_roles(row, FIELDS)
+            lowered = load_roles(row, LOWERED_FIELDS)
             transfer = row["transfer"]
             may_raise = row["may-raise"]
+            ownership = row["ownership"]
             if not 0 <= opcode < 2**32 or opcode in codes:
                 raise ValueError(f"invalid or repeated opcode {opcode}")
             if not re.fullmatch(r"[a-z][a-z0-9_]*", name) or name in names:
                 raise ValueError(f"invalid or repeated name {name!r}")
-            if not set(shape) <= OPERANDS.keys():
-                raise ValueError(f"invalid operand layout for {name}: {shape}")
-            if transfer not in TRANSFERS or shape.count("target") != int(transfer in LABEL_TRANSFERS):
+            positions = [index for index, role in enumerate(lowered) if role == "target"]
+            if transfer not in TRANSFERS or len(positions) != int(transfer in LABEL_TRANSFERS):
                 raise ValueError(f"invalid control transfer for {name}: {transfer}")
+            if wire and positions != [index for index, role in enumerate(wire) if role == "target"]:
+                raise ValueError(f"wire and lowered target position differ for {name}")
             if may_raise not in {"yes", "no"}:
                 raise ValueError(f"invalid exception effect for {name}: {may_raise}")
+            if ownership not in OWNERSHIP or (ownership != "none" and wire):
+                raise ValueError(f"invalid ownership effect for {name}: {ownership}")
             codes.add(opcode)
             names.add(name)
-            catalog.append((opcode, shape, transfer, may_raise == "yes"))
+            catalog.append((opcode, wire, lowered, transfer, may_raise == "yes", ownership))
     return catalog
 
 
@@ -81,50 +107,61 @@ def opcode_test(codes):
     return " || ".join(terms)
 
 
-def generate_wire_catalog(catalog):
-    layouts = defaultdict(list)
-    for opcode, shape, _, _ in catalog:
-        layouts[shape].append(opcode)
-    ordered = sorted(layouts, key=layout_name)
+def operand_lookup(name, layouts):
+    lines = [f"export function {name}(opcode: u32) -> CoreOperandLayout {{"]
+    for shape in sorted(layouts, key=layout_name):
+        lines.append(f"    if ({opcode_test(layouts[shape])}) {{ return CoreOperandLayout.{layout_name(shape)}; }}")
+    lines.extend(("    return CoreOperandLayout.Unknown;", "}", ""))
+    return lines
+
+
+def generate_operand_catalog(catalog):
+    wire_roles, lowered_roles = defaultdict(list), defaultdict(list)
+    for opcode, wire, lowered, _, _, _ in catalog:
+        if wire:
+            wire_roles[wire].append(opcode)
+        lowered_roles[lowered].append(opcode)
+    ordered = sorted(wire_roles.keys() | lowered_roles.keys(), key=layout_name)
     names = [layout_name(shape) for shape in ordered]
     if len(set(names)) != len(ordered):
         raise ValueError("operand layouts must have distinct names")
     lines = [
-        "// Generated by ailac/tools/generate_ailcore.py from ailac/spec/ailcore.tsv.",
-        f"export enum WireOperandRole {{ {', '.join(OPERANDS.values())} }}",
-        f"export enum WireOperandLayout {{ Unknown, {', '.join(names)} }}",
+        "// Generated by ailac/tools/generate_core.py from ailac/spec/core.tsv.",
+        f"export enum CoreOperandRole {{ {', '.join(OPERANDS.values())} }}",
+        f"export enum CoreOperandLayout {{ Unknown, {', '.join(names)} }}",
         "",
-        "export function wireOperandLayout(opcode: u32) -> WireOperandLayout {",
     ]
-    for shape in ordered:
-        lines.append(f"    if ({opcode_test(layouts[shape])}) {{ return WireOperandLayout.{layout_name(shape)}; }}")
-    lines.extend(("    return WireOperandLayout.Unknown;", "}", ""))
+    lines.extend(operand_lookup("wireOperandLayout", wire_roles))
+    lines.extend(operand_lookup("loweredOperandLayout", lowered_roles))
     for field_index, field in enumerate(FIELDS):
-        lines.append(f"export function {field}WireOperand(layout: WireOperandLayout) -> WireOperandRole {{")
+        lines.append(f"export function {field}Operand(layout: CoreOperandLayout) -> CoreOperandRole {{")
         for role, name in OPERANDS.items():
             matching = [layout_name(shape) for shape in ordered if shape[field_index] == role]
             if role != "unused" and matching:
-                test = " || ".join(f"layout === WireOperandLayout.{shape}" for shape in matching)
-                lines.append(f"    if ({test}) {{ return WireOperandRole.{name}; }}")
-        lines.extend(("    return WireOperandRole.Unused;", "}", ""))
+                test = " || ".join(f"layout === CoreOperandLayout.{shape}" for shape in matching)
+                lines.append(f"    if ({test}) {{ return CoreOperandRole.{name}; }}")
+        lines.extend(("    return CoreOperandRole.Unused;", "}", ""))
     return "\n".join(lines)
 
 
 def generate_instructions(catalog):
     by_transfer = defaultdict(list)
     by_target = defaultdict(list)
+    by_ownership = defaultdict(list)
     may_raise = []
-    for opcode, shape, transfer, raises in catalog:
+    for opcode, _, shape, transfer, raises, ownership in catalog:
         by_transfer[transfer].append(opcode)
+        by_ownership[ownership].append(opcode)
         if "target" in shape:
             by_target[FIELDS[shape.index("target")]].append(opcode)
         if raises:
             may_raise.append(opcode)
     lines = [
-        "// Generated by ailac/tools/generate_ailcore.py from ailac/spec/ailcore.tsv.",
+        "// Generated by ailac/tools/generate_core.py from ailac/spec/core.tsv.",
         'import { CoreOperandField } from "./program.aila";',
         "",
         f"export enum CoreTransfer {{ Unknown, {', '.join(TRANSFERS.values())} }}",
+        f"export enum CoreOwnership {{ {', '.join(OWNERSHIP.values())} }}",
         "",
         "export function instructionTransfer(opcode: u32) -> CoreTransfer {",
     ]
@@ -134,6 +171,11 @@ def generate_instructions(catalog):
     lines.extend(("    return CoreTransfer.Unknown;", "}", ""))
     lines.append("export function instructionMayRaise(opcode: u32) -> bool {")
     lines.extend((f"    return {opcode_test(may_raise)};", "}", ""))
+    lines.append("export function instructionOwnership(opcode: u32) -> CoreOwnership {")
+    for effect, name in OWNERSHIP.items():
+        if effect != "none" and by_ownership[effect]:
+            lines.append(f"    if ({opcode_test(by_ownership[effect])}) {{ return CoreOwnership.{name}; }}")
+    lines.extend(("    return CoreOwnership.None;", "}", ""))
     lines.append("export function instructionTargetField(opcode: u32) -> CoreOperandField {")
     for field in FIELDS:
         if by_target[field]:
@@ -147,7 +189,7 @@ def main():
     parser.add_argument("--check", action="store_true")
     check = parser.parse_args().check
     catalog = load_catalog()
-    for path, result in ((CATALOG, generate_wire_catalog(catalog)), (INSTRUCTIONS, generate_instructions(catalog))):
+    for path, result in ((CATALOG, generate_operand_catalog(catalog)), (INSTRUCTIONS, generate_instructions(catalog))):
         if check:
             if path.read_text() != result:
                 raise SystemExit(f"{path} is out of sync with {SPEC}")
