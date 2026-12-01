@@ -1,24 +1,16 @@
-import { appendByte, appendBytes, byteAt, byteLength, freeze, openRead, openReadFollowing } from "std/bytes";
-import { Directory, EntryMetadata } from "std/directory";
-import { EntryName, Path } from "std/path";
-import { printNumber } from "../diagnostics/number.aila";
+import { byteAt, byteLength, openRead } from "std/bytes";
+import { Path } from "std/path";
 import { SourceIssue, SourceReport, printSourceError, printSourcePath } from "../diagnostics/source.aila";
-import { SourceGraph } from "../package/graph.aila";
+import { checkCycles } from "../package/cycles.aila";
+import { DependencyGraph } from "../package/graph.aila";
+import { packageRoot, resolveLocalPackages } from "../package/local_graph.aila";
+import { packageIdentifier } from "../package/manifest.aila";
 import { SourceFile, SourcePosition, readSource } from "../source/files.aila";
-import { canonicalSourcePath } from "../source/host_paths.aila";
+import { joinedPath, pathInside, regularSourcePath } from "../source/host_paths.aila";
 import { decodeSourceString } from "../syntax/literals.aila";
 import { SyntaxKind, SyntaxTree } from "../syntax/tree.aila";
 import { TargetDescriptor } from "../targets/descriptor.aila";
 import { parseUnit } from "./check_source.aila";
-
-function joinedPath(parent: Bytes, relative: Bytes) -> Bytes {
-    const separator = byteAt(parent, byteLength(parent) - 1) !== 47;
-    const path = Buffer.bytes(byteLength(parent) + byteLength(relative) + separator);
-    appendBytes(use path, parent);
-    if (separator) { appendByte(use path, 47); }
-    appendBytes(use path, relative);
-    return freeze(give path);
-}
 
 function relativePath(path: Bytes) -> bool {
     const size = byteLength(path);
@@ -38,44 +30,51 @@ function sourceSuffix(path: Bytes) -> bool {
     return true;
 }
 
-function requireRegular(path: Bytes) {
-    const identity = new Path(path);
-    const parent: Path = identity.parent();
-    const name: EntryName = identity.name();
-    const file = openReadFollowing(parent.bytes());
-    const directory = new Directory(give file);
-    const entry: EntryMetadata = (use directory).metadataAt(view name);
-    if (!entry.regularFile()) { throw -22; }
-}
-
 function errorAtNode(view file: SourceFile, view tree: SyntaxTree, node: i64, issue: SourceIssue) -> bool {
     const report = new SourceReport(issue, tree.start(node), tree.end(node));
     printSourceError(view file, view report);
     return false;
 }
 
-function addImport(use graph: SourceGraph, view file: SourceFile, parent: Bytes, view tree: SyntaxTree, node: i64) -> bool {
-    const literal = tree.second(node);
-    const requested = decodeSourceString(view file, tree.start(literal), tree.end(literal));
-    if (!relativePath(requested)) {
-        if (byteAt(requested, 0) === 47) { return errorAtNode(view file, view tree, literal, SourceIssue.InvalidImportPath); }
-        return errorAtNode(view file, view tree, literal, SourceIssue.PackageImport);
+function addImport(use graph: DependencyGraph, view packages: DependencyGraph,
+    owner: i64, view file: SourceFile, parent: Bytes, view tree: SyntaxTree, node: i64) -> bool {
+        const literal = tree.second(node);
+        const requested = decodeSourceString(view file, tree.start(literal), tree.end(literal));
+        let targetOwner = owner;
+        let path = Bytes("");
+        if (relativePath(requested)) {
+            if (!sourceSuffix(requested)) { return errorAtNode(view file, view tree, literal, SourceIssue.InvalidImportPath); }
+            path = joinedPath(parent, requested);
+        } else {
+            if (byteLength(requested) > 0 && byteAt(requested, 0) === 47) {
+                return errorAtNode(view file, view tree, literal, SourceIssue.InvalidImportPath);
+            }
+            if (owner < 0) { return errorAtNode(view file, view tree, literal, SourceIssue.PackageImport); }
+            if (!packageIdentifier(requested)) { return errorAtNode(view file, view tree, literal, SourceIssue.UnsupportedImport); }
+            targetOwner = packages.resolve(owner, requested);
+            if (targetOwner < 0) { return errorAtNode(view file, view tree, literal, SourceIssue.UndeclaredDependency); }
+            path = joinedPath(packageRoot(view packages, targetOwner), Bytes("src/lib.aila"));
+        }
+        let canonical = Bytes("");
+        try { canonical = regularSourcePath(path); }
+        catch (error) {
+            if (error === -38) { throw error; }
+            return errorAtNode(view file, view tree, literal, SourceIssue.UnresolvedSource);
+        }
+        if (targetOwner >= 0 && !pathInside(packageRoot(view packages, targetOwner), canonical)) {
+            return errorAtNode(view file, view tree, literal, SourceIssue.PackageEscape);
+        }
+        const destination = (use graph).intern(canonical, targetOwner);
+        if (destination < 0) { return errorAtNode(view file, view tree, literal, SourceIssue.ConflictingOwner); }
+        const position: SourcePosition = file.position(tree.start(tree.first(node)));
+        (use graph).edge(destination, position.line(), position.column(), Bytes(""));
+        return true;
     }
-    if (!sourceSuffix(requested)) { return errorAtNode(view file, view tree, literal, SourceIssue.InvalidImportPath); }
-    let canonical = Bytes("");
-    try { canonical = canonicalSourcePath(joinedPath(parent, requested)); requireRegular(canonical); }
-    catch (error) {
-        if (error === -38) { throw error; }
-        return errorAtNode(view file, view tree, literal, SourceIssue.UnresolvedSource);
-    }
-    const position: SourcePosition = file.position(tree.start(tree.first(node)));
-    const destination = (use graph).intern(canonical);
-    (use graph).edge(destination, position.line(), position.column());
-    return true;
-}
 
-function discoverUnit(use graph: SourceGraph, unit: i64, view target: TargetDescriptor) -> bool {
+function discoverUnit(use graph: DependencyGraph, view packages: DependencyGraph, unit: i64, view target: TargetDescriptor) -> bool {
     const canonical = graph.path(unit);
+    const owner = graph.owner(unit);
+    if (owner >= 0) { (use graph).describe(unit, canonical, packages.recursiveUnits(owner)); }
     const file = openRead(canonical);
     const source: SourceFile = readSource(use file, canonical);
     const tree = new SyntaxTree(source.length() + 1);
@@ -87,7 +86,7 @@ function discoverUnit(use graph: SourceGraph, unit: i64, view target: TargetDesc
     while (node >= 0) {
         const kind = tree.kind(node);
         if (kind === SyntaxKind.Import || kind === SyntaxKind.Reexport) {
-            if (!addImport(use graph, view source, parent.bytes(), view tree, node)) { return false; }
+            if (!addImport(use graph, view packages, owner, view source, parent.bytes(), view tree, node)) { return false; }
         } else if (unit !== 0 && kind !== SyntaxKind.Function && kind !== SyntaxKind.ExportedFunction) {
             return errorAtNode(view source, view tree, node, SourceIssue.ImportedStatement);
         }
@@ -97,76 +96,37 @@ function discoverUnit(use graph: SourceGraph, unit: i64, view target: TargetDesc
     return true;
 }
 
-enum Visit { Unvisited, Visiting, Complete }
-
-function stackSet(use list: List<i64>, index: i64, value: i64) {
-    if (index >= list.length()) { (use list).append(value); }
-    else { (use list).set(index, value); }
-}
-
-function reportCycle(view graph: SourceGraph, view stack: List<i64>, top: i64, edge: i64) -> bool {
-    printSourcePath(graph.path(stack.at(top)), true);
-    writeError(58);
-    printNumber(graph.line(edge), true);
-    writeError(58);
-    printNumber(graph.column(edge), true);
-    writeError(": cyclic unit import\n  ");
+function writeInputs(view graph: DependencyGraph) {
     let index = 0;
-    while (index <= top) {
-        printSourcePath(graph.path(stack.at(index)), true);
-        writeError(" -> ");
+    while (index < graph.count()) {
+        printSourcePath(graph.path(index), false);
+        write(0);
         index = index + 1;
     }
-    printSourcePath(graph.path(graph.destination(edge)), true);
-    writeError("\n");
-    return false;
 }
 
-function acyclic(view graph: SourceGraph) -> bool {
-    const count = graph.count();
-    const marks = new List<Visit> (count);
-    const stack = new List<i64> (count);
-    const cursors = new List<i64> (count);
-    (use marks).append(Visit.Visiting);
-    let unit = 1;
-    while (unit < count) { (use marks).append(Visit.Unvisited); unit = unit + 1; }
-    (use stack).append(0);
-    (use cursors).append(graph.start(0));
-    let top = 0;
-    while (top >= 0) {
-        unit = stack.at(top);
-        const edge = cursors.at(top);
-        if (edge === graph.end(unit)) {
-            (use marks).set(unit, Visit.Complete);
-            top = top - 1;
-        } else {
-            (use cursors).set(top, edge + 1);
-            const next = graph.destination(edge);
-            const mark = marks.at(next);
-            if (mark === Visit.Visiting) { return reportCycle(view graph, view stack, top, edge); }
-            if (mark === Visit.Unvisited) {
-                (use marks).set(next, Visit.Visiting);
-                top = top + 1;
-                stackSet(use stack, top, next);
-                stackSet(use cursors, top, graph.start(next));
-            }
-        }
+export function writeDependencies(entry: Bytes, manifest: Bytes, view target: TargetDescriptor) -> bool {
+    const packages = new DependencyGraph();
+    let owner = -1;
+    if (byteLength(manifest) > 0) {
+        if (!resolveLocalPackages(manifest, use packages)) { return false; }
+        owner = 0;
     }
-    return true;
-}
-
-export function writeDependencies(entry: Bytes, view target: TargetDescriptor) -> bool {
-    const root = canonicalSourcePath(entry);
-    requireRegular(root);
-    const graph = new SourceGraph();
-    (use graph).intern(root);
+    const root = regularSourcePath(entry);
+    if (owner >= 0 && !pathInside(packageRoot(view packages, owner), root)) {
+        printSourcePath(packages.path(owner), true);
+        writeError(":1:1: entry source escapes its package directory\n");
+        return false;
+    }
+    const graph = new DependencyGraph();
+    (use graph).intern(root, owner);
     let unit = 0;
     while (unit < graph.count()) {
-        if (!discoverUnit(use graph, unit, view target)) { return false; }
+        if (!discoverUnit(use graph, view packages, unit, view target)) { return false; }
         unit = unit + 1;
     }
-    if (!acyclic(view graph)) { return false; }
-    unit = 0;
-    while (unit < graph.count()) { printSourcePath(graph.path(unit), false); write(0); unit = unit + 1; }
+    if (!checkCycles(view graph, Bytes("unit import"))) { return false; }
+    writeInputs(view packages);
+    writeInputs(view graph);
     return true;
 }

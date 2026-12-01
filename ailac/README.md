@@ -18,6 +18,7 @@ sh bootstrap/build.sh
 ../target/ailac-rewrite/debug/ailac core link /path/to/program.alc ./program
 ../target/ailac-rewrite/debug/ailac source check /path/to/program.aila
 ../target/ailac-rewrite/debug/ailac source dependencies /path/to/program.aila
+../target/ailac-rewrite/debug/ailac source dependencies /path/to/app/src/main.aila --manifest-path /path/to/app/aila.toml
 python3 tests/check_core.py
 ```
 
@@ -29,7 +30,7 @@ python3 tests/check_core.py
 
 `source check` разбирает импорты, реэкспорты, функции, выражения, локальные объявления, присваивания и блоки с `if` и `while`. Директивы `#[if]`, `#[elif]`, `#[else]` и `#[endif]` выбирают ветвь для `--target TRIPLE`. По умолчанию используется цель самого компилятора. Ошибка даёт код `2` и координаты в исходнике. [Фронтенд](../tech_doc/AILAC-ARCHITECTURE.md#исходники-и-дерево-синтаксиса)
 
-`source dependencies` обходит относительные импорты и реэкспорты для выбранной цели. Команда печатает канонические пути с разделителем NUL в порядке обнаружения. На Linux начальный адаптер вызывает `/usr/bin/realpath` из GNU Coreutils. Разрешение пакетов, макросы и проверка типов остаются в работе. [Граф импортов](../tech_doc/AILAC-ARCHITECTURE.md#граф-относительных-импортов)
+`source dependencies` обходит импорты и реэкспорты для выбранной цели. С `--manifest-path` команда читает манифесты локальных зависимостей `path` и разрешает псевдонимы из `[dependencies]`. В списке канонических путей с разделителем NUL сначала идут манифесты, затем исходники. На Linux начальный адаптер вызывает `/usr/bin/realpath` из GNU Coreutils. Поддержка SDK, каталога версий, генераторов и макросов остаётся в работе. [Граф импортов](../tech_doc/AILAC-ARCHITECTURE.md#граф-относительных-импортов)
 
 Модуль проверки пониженного Core проверяет коды операций, роли операндов, метаданные ресурсов и локальные контексты обработчиков. Хранилище программы растёт по мере записи и покрывает диапазон 32-битных индексов `AILCORE`. Рабочие таблицы анализа графа используют коллекции SDK со своими пределами ёмкости. Семантический анализ владения по исходникам, компиляция и остальные нативные цели описаны в бэклоге.
 

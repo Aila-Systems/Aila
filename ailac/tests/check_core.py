@@ -342,6 +342,7 @@ def check_source(profile, work, compiler):
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
+    check_package_dependencies(profile, work, compiler, flags)
 
 
 def check_dependencies(profile, work, compiler, flags):
@@ -412,6 +413,96 @@ write(marker() + sameUnit() - selected());
     reference = run(work / "seed", *flags, "--check", main)
     assert reference.returncode == 2 and reference.stderr.splitlines()[:2] == cycle.stderr.splitlines()[:2], reference
     print(f"{profile}: ordered dependency graph matches the reference, with symlinks, target branches and cycles PASS", flush=True)
+
+
+def check_package_dependencies(profile, work, compiler, flags):
+    root = work / f"package graph {profile}"
+    app, lib, leaf, idle = (root / name for name in ("app", "library", "leaf", "unused"))
+    for package in (app, lib, leaf, idle):
+        (package / "src").mkdir(parents=True)
+
+    def manifest(package, name, extra=""):
+        path = package / "aila.toml"
+        path.write_text(f'[package]\nname = "{name}"\nversion = \'0.1.0\'\n{extra}')
+        return path
+
+    def command(entry, owner, *options):
+        return run(compiler, "source", "dependencies", entry, "--manifest-path", owner, *options)
+
+    alias = root / "alias"
+    alias.symlink_to(lib, target_is_directory=True)
+    app_manifest = manifest(app, "app", '''# The import uses an alias.
+[dependencies]
+policy = { path = "../library" }
+unused = { path = '../unused' }
+same = { path = "../alias" } # same canonical manifest
+''')
+    lib_manifest = manifest(lib, "probe-policy", f'[dependencies]\nhelper = {{ path = "{leaf}" }}\n')
+    leaf_manifest = manifest(leaf, "probe-helper")
+    idle_manifest = manifest(idle, "unused")
+    main = app / "src" / "main.aila"
+    library = lib / "src" / "lib.aila"
+    helper = leaf / "src" / "lib.aila"
+    selected = app / "src" / "windows.aila"
+    selected.write_text("export function selected() { return 66; }\n")
+    helper.write_text("export function marker() { return 65; }\n")
+    library.write_text('export { marker } from "helper";\n')
+    main.write_text('''import { marker } from "policy";
+import { marker as same } from "same";
+#[if target=windows]
+import { selected } from "./windows.aila";
+write(selected());
+#[endif]
+write(marker() + same());
+''')
+    for target, additional in (("x86_64-unknown-linux-gnu", ()), ("x86_64-pc-windows-msvc", (selected,))):
+        paths = (app_manifest, lib_manifest, idle_manifest, leaf_manifest, main, library, *additional, helper)
+        expected = b"\0".join(map(os.fsencode, paths)) + b"\0"
+        expect(command(main, app_manifest, "--target", target), 0, stdout=expected)
+        expect(run(compiler, "source", "dependencies", main, "--target", target, "--manifest-path", app_manifest),
+               0, stdout=expected)
+        reference = run(work / "seed", *flags, "--dependencies", main, "--target", target,
+                        "--manifest-path", app_manifest)
+        assert reference.returncode == 0 and not reference.stderr, reference
+        local = [path for path in reference.stdout.split(b"\0") if path.startswith(os.fsencode(root) + b"/")]
+        assert b"\0".join(local) + b"\0" == expected, reference
+
+    expect(command(library, app_manifest), 2,
+           os.fsencode(app_manifest) + b":1:1: entry source escapes its package directory")
+    main.write_text('import { marker } from "helper";\n')
+    expect(command(main, app_manifest), 2, os.fsencode(main) + b":1:24: undeclared package dependency")
+    expect(run(compiler, "source", "check", main), 0)
+    escaped = app / "src" / "escape.aila"
+    escaped.symlink_to(helper)
+    main.write_text('import { marker } from "./escape.aila";\n')
+    expect(command(main, app_manifest), 2, os.fsencode(main) + b":1:24: import escapes its package directory")
+
+    main.write_text('import { marker } from "policy";\nwrite(marker());\n')
+    repeated = lib / "src" / "peer.aila"
+    library.write_text('import { next } from "./peer.aila";\nexport function marker() { return 65; }\n')
+    repeated.write_text('import { marker } from "./lib.aila";\nexport function next() { return marker(); }\n')
+    expect(command(main, app_manifest), 2, os.fsencode(repeated) + b":1:10: cyclic unit import")
+    manifest(lib, "probe-policy", 'recursive-units = true\n')
+    paths = (app_manifest, lib_manifest, idle_manifest, main, library, repeated)
+    expect(command(main, app_manifest), 0, stdout=b"\0".join(map(os.fsencode, paths)) + b"\0")
+    manifest(lib, "probe-policy", '[dependencies]\nroot = { path = "../app" }\n')
+    cycle = command(main, app_manifest)
+    expect(cycle, 2, os.fsencode(lib_manifest) + b":5:1: cyclic package dependency")
+    assert cycle.stderr.splitlines()[1] == b"  app -> probe-policy -> app", cycle
+    reference = run(work / "seed", *flags, "--dependencies", main, "--manifest-path", app_manifest)
+    assert reference.returncode == 2 and reference.stderr.splitlines()[:2] == cycle.stderr.splitlines()[:2], reference
+
+    for extra, message in (
+        ('[dependencies]\nmissing = { path = "../missing" }\n', b"cannot open dependency manifest"),
+        ('[dependencies]\nrelease = { source = "../releases", version = "*" }\n',
+         b"manifest feature is not supported by this resolver yet"),
+        ('[dependencies]\ninvalid = { path = }\n', b"invalid manifest value"),
+    ):
+        manifest(app, "app", extra)
+        expect(command(main, app_manifest), 2, os.fsencode(app_manifest) + b":5:1: " + message)
+    manifest(app, "app", 'name = "also-app"\n')
+    expect(command(main, app_manifest), 2, os.fsencode(app_manifest) + b":4:1: duplicate manifest key or section")
+    print(f"{profile}: local package manifest and source ordering, alias and containment rules PASS", flush=True)
 
 
 def check_import_syntax(profile, work, compiler, flags):
