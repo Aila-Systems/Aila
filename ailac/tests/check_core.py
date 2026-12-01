@@ -308,6 +308,8 @@ def check_lowered(profile, work, catalog):
         (("record_allocate", 0, -1), b"invalid operands"),
         (("record_get", 0, 1, 2**31), b"invalid operands"),
         (("record_put", 0, 64, 0), b"invalid operands"),
+        (("bytes_length", 0, 1, 1), b"invalid operands"),
+        (("bytes_at", 0, 1, 64), b"invalid operands"),
     )
     for instruction, issue in failures:
         expect(run(verifier, *lower_arguments(opcodes, "halt", instruction)), 2, b"lowered Core instruction 1: " + issue)
@@ -316,6 +318,29 @@ def check_lowered(profile, work, catalog):
     check_lowered_native(profile, work, verifier, opcodes)
     check_native_invocation(profile, work, verifier, opcodes)
     check_native_records(profile, work, verifier, opcodes)
+    check_native_bytes(profile, work, verifier, opcodes)
+
+
+def check_native_bytes(profile, work, verifier, opcodes):
+    image = work / "byte-span-image"
+    setup = (("record_allocate", 1, 2), ("lit", 2, 1), ("record_put", 1, 2, 0),
+             ("lit", 2, 65), ("record_put", 1, 2, 1))
+    cases = (
+        ((), ("bytes_length", 4, 0), -22),
+        ((("lit", 2, 1), ("add", 3, 1, 2)), ("bytes_equal", 4, 1, 3), -22),
+        ((("lit", 3, -1),), ("bytes_at", 4, 1, 3), -2101),
+        ((("lit", 3, 9), ("record_put", 1, 3, 0), ("record_allocate", 5, 2)),
+         ("bytes_length", 4, 1), -22),
+    )
+    for extra, operation, status in cases:
+        sections = (
+            ("main", *setup, *extra, ("try", "catch", 0), operation, "endtry", "fail"),
+            ("catch", ("lit", 1, 65 - status), ("add", 0, 0, 1), ("write", 0), "halt"),
+        )
+        _, arguments = lower_sections(opcodes, *sections)
+        expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+        expect(run(image), 0, stdout=b"A")
+    print(f"{profile}: {len(cases)} checked byte span failure paths PASS", flush=True)
 
 
 def check_native_invocation(profile, work, verifier, opcodes):
@@ -437,6 +462,7 @@ def check_source(profile, work, compiler):
     check_sum_sources(profile, work, compiler, flags)
     check_class_sources(profile, work, compiler, flags)
     check_protocol_sources(profile, work, compiler, flags)
+    check_byte_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -1686,6 +1712,97 @@ const p: Gauge = ^new Twice(66);
     expect(run(binary), 0, stdout=b"B")
     print(f"{profile}: {len(cases)} differential protocol programs, {len(errors)} diagnostics and the recorded inference difference PASS",
           flush=True)
+
+
+def check_byte_sources(profile, work, compiler, flags):
+    source = work / "byte-values.aila"
+    binary = work / "byte-values"
+    reference = work / "reference-byte-values"
+    seed = work / "seed"
+    (work / "byte-facade.aila").write_text(
+        'export { byteLength as size, byteAt as at } from "std/bytes";\n'
+        'export function bytes() -> Bytes { return Bytes("A\u00e9\\0BCDEFZ"); }\n'
+    )
+    imports = 'import { byteAt, byteLength } from "std/bytes";\n'
+    cases = (
+        (r"""
+const a: Bytes = Bytes(("A\0é世界"));
+const b = Bytes("A\0é世界");
+if (a === b && a !== Bytes("A\0é世畀") && Bytes("") === Bytes("") &&
+    a !== Bytes("A\0é") && Bytes("A") !== Bytes("A\0")) { write(65); }
+""", b"A"),
+        ("""
+import { size, at, bytes } from "./byte-facade.aila";
+const text: Bytes = bytes();
+write(65 + size(text) - 10);
+write(at(text, 0) + 1);
+write(at(text, 3) + 67);
+write(at(text, 9));
+""", b"ABCZ"),
+        (imports + """
+function guarded(text: Bytes, offset: i64) -> i64 { return byteAt(text, offset); }
+const a = Bytes("A");
+try { guarded(a, -1); fail(); } catch (reason) { write(reason + 2166); }
+try { guarded(a, byteLength(a)); fail(); } catch (reason) { write(reason + 2167); }
+try { guarded(Bytes(""), 0); fail(); } catch (reason) { write(reason + 2168); }
+""", b"ABC"),
+        ("""
+record Row { text: Bytes }
+const a = Row { text: Bytes("A") };
+const b = Row { text: Bytes("A") };
+if (a === b && a !== Row { text: Bytes("B") }) { write(65); }
+const opt = Option<Bytes>.Some(Bytes("B"));
+if (opt === Option<Bytes>.Some(Bytes("B")) && opt !== Option<Bytes>.None) { write(66); }
+const error = Result<i64, Bytes>.Err(Bytes("C"));
+if (error === Result<i64, Bytes>.Err(Bytes("C")) && error !== Result<i64, Bytes>.Err(Bytes("D"))) { write(67); }
+""", b"ABC"),
+        (imports + """
+const first = Bytes("A");
+let next = Bytes("");
+let i = 0;
+while (i < 300) {
+    next = Bytes("1234567890123456789012345678901234567890123456789B");
+    i = i + 1;
+}
+write(byteAt(first, 0));
+write(byteAt(next, byteLength(next) - 1));
+""", b"AB"),
+        ("""
+function byteAt(value: i64) -> i64 { return value + 1; }
+function byteLength() -> i64 { return 65; }
+write(byteLength());
+write(byteAt(65));
+""", b"AB"),
+    )
+    for program, stdout in cases:
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(reference), 0, stdout=stdout)
+        expect(run(binary), 0, stdout=stdout)
+
+    previous = binary.read_bytes()
+    errors = (
+        ('const bytes = Bytes(^42);', "TYPE013 Bytes constructor requires a string literal 'Bytes'"),
+        ('const bytes: Bytes = ^"A";', "string literal requires a byte I/O function"),
+        ('const bytes = ^Bytes("A") + Bytes("B");', "TYPE001 expected 'i64', found 'Bytes'"),
+        ('const bytes = 1f64 + ^Bytes("A");', "TYPE001 expected 'f64', found 'Bytes'"),
+        ('const bytes = 1 === ^Bytes("A");', "TYPE001 expected 'i64', found 'Bytes'"),
+        ('if (^Bytes("A") < Bytes("B")) { write(65); }', "TYPE010 ordering requires numeric values 'Bytes'"),
+        ('write(^Bytes("AB"));', "TYPE001 expected 'i64', found 'Bytes'"),
+        ('const bytes = Bytes("A"); ^byteLength(bytes);', "unknown function 'byteLength'"),
+    )
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        diagnostic = f"1:{len(before) + 1}: {message}".encode()
+        prefix = os.fsencode(source) + b":"
+        result = run(seed, *flags, "--check", source)
+        assert result.returncode == 2 and result.stdout == b"", result
+        assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
+        expect(run(compiler, "source", "compile", source, binary), 2, prefix + diagnostic)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential byte value programs and {len(errors)} diagnostics PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):

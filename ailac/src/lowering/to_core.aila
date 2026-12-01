@@ -1,9 +1,10 @@
 import { byteAt, byteLength } from "std/bytes";
+import { bytesLengthField, bytesPayloadField, bytesStorageFields } from "../core/byte_values.aila";
 import { FloatAction, floatCoreOperation } from "../core/float_operations.aila";
 import { CoreOperation, instructionOpcode } from "../core/instructions.aila";
 import { IntegerAction, integerCoreOperation } from "../core/integer_operations.aila";
 import { CoreProgram } from "../core/program.aila";
-import { coreFirstArgumentSlot, coreResultSlot, isCoreSlot } from "../core/slots.aila";
+import { coreFirstArgumentSlot, coreResultSlot, coreSlotBytes, isCoreSlot } from "../core/slots.aila";
 import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
 import { ScalarCall, ScalarFacts } from "../semantics/scalar_facts.aila";
 import { SourceFile } from "../source/files.aila";
@@ -262,6 +263,11 @@ function lowerBinary(view file: SourceFile, view tree: SyntaxTree, view facts: S
         // Named values compare as Core words. Extracting a u64 base from
         // a distinct type explicitly selects unsigned numeric comparison.
         if (facts.typeIdentity(leftNode) >= 0) { kind = ScalarType.I64; }
+        if (kind === ScalarType.ByteString) {
+            emit(use core, CoreOperation.BytesEqual, target, left, right);
+            if (operator === SyntaxOperator.NotEqual) { invert(use core, target, scratch); }
+            return;
+        }
         if (floatingType(kind)) {
             if (operator === SyntaxOperator.Greater || operator === SyntaxOperator.GreaterEqual) {
                 left = scratch;
@@ -281,11 +287,15 @@ function lowerBinary(view file: SourceFile, view tree: SyntaxTree, view facts: S
         }
     }
 
+function literalBytes(view file: SourceFile, view tree: SyntaxTree, node: i64) -> Bytes {
+    let literal = node;
+    while (tree.kind(literal) === SyntaxKind.Group) { literal = tree.first(literal); }
+    return decodeSourceString(view file, tree.start(literal), tree.end(literal));
+}
+
 function writeLiteral(view file: SourceFile, view tree: SyntaxTree, use core: CoreProgram, node: i64,
     target: i64, operation: CoreOperation) {
-        let literal = node;
-        while (tree.kind(literal) === SyntaxKind.Group) { literal = tree.first(literal); }
-        const bytes = decodeSourceString(view file, tree.start(literal), tree.end(literal));
+        const bytes = literalBytes(view file, view tree, node);
         let offset = 0;
         while (offset < byteLength(bytes)) {
             emit(use core, CoreOperation.Lit, target, byteAt(bytes, offset), 0);
@@ -354,6 +364,31 @@ function bitOperation(kind: ScalarCall) -> CoreOperation {
     return CoreOperation.Unknown;
 }
 
+function lowerBytesLiteral(view file: SourceFile, view tree: SyntaxTree, use lowering: ScalarLowering, use core: CoreProgram,
+    node: i64, target: i64) {
+        const bytes = literalBytes(view file, view tree, node);
+        const length = byteLength(bytes);
+        const scratch = target + 1;
+        (use lowering).requireSlot(scratch, node);
+        emit(use core, CoreOperation.RecordAllocate, target, bytesStorageFields(length), 0);
+        emit(use core, CoreOperation.Lit, scratch, length, 0);
+        emit(use core, CoreOperation.RecordPut, target, scratch, bytesLengthField());
+        let offset = 0;
+        let field = bytesPayloadField();
+        while (offset < length) {
+            let packed = 0u64;
+            let byte = 0;
+            while (byte < coreSlotBytes() && offset < length) {
+                packed = u64Or(packed, u64ShiftLeft(u64(byteAt(bytes, offset)), byte * 8));
+                offset = offset + 1;
+                byte = byte + 1;
+            }
+            emit(use core, CoreOperation.Lit, scratch, u64Bits(packed), 0);
+            emit(use core, CoreOperation.RecordPut, target, scratch, field);
+            field = field + 1;
+        }
+}
+
 function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
         const kind = facts.callKind(node);
@@ -370,6 +405,10 @@ function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: Sca
         }
 
         const argumentNode = tree.second(node);
+        if (kind === ScalarCall.BytesLiteral) {
+            lowerBytesLiteral(view file, view tree, use lowering, use core, argumentNode, target);
+            return;
+        }
         if (kind === ScalarCall.Write || kind === ScalarCall.WriteError) {
             let operation = CoreOperation.Write;
             if (kind === ScalarCall.WriteError) { operation = CoreOperation.Diag; }
@@ -384,7 +423,12 @@ function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: Sca
         }
 
         lowerValue(view file, view tree, view facts, use lowering, use core, argumentNode, target);
-        if (kind === ScalarCall.Convert) {
+        if (kind === ScalarCall.BytesLength) {
+            emit(use core, CoreOperation.BytesLength, target, target, 0);
+        } else if (kind === ScalarCall.BytesAt) {
+            lowerValue(view file, view tree, view facts, use lowering, use core, tree.next(argumentNode), target + 1);
+            emit(use core, CoreOperation.BytesAt, target, target, target + 1);
+        } else if (kind === ScalarCall.Convert) {
             lowerConversion(view facts, use lowering, use core, node, argumentNode, target);
         } else if (kind === ScalarCall.FromF32Bits || kind === ScalarCall.ToF32Bits) {
             emit(use core, CoreOperation.Bits32, target, target, 0);
@@ -692,7 +736,7 @@ function declareCompositeEquality(view tree: SyntaxTree, view facts: ScalarFacts
 }
 
 function compareStoredFields(view tree: SyntaxTree, use lowering: ScalarLowering, use core: CoreProgram,
-    identity: i64, ordinal: i64) {
+    kind: ScalarType, identity: i64, ordinal: i64) {
         const left = coreFirstArgumentSlot();
         const right = left + 1;
         const leftField = right + 1;
@@ -701,6 +745,8 @@ function compareStoredFields(view tree: SyntaxTree, use lowering: ScalarLowering
         emit(use core, CoreOperation.RecordGet, rightField, right, ordinal);
         if (compositeType(view tree, identity)) {
             (use lowering).invoke(use core, identity, leftField, 2);
+        } else if (kind === ScalarType.ByteString) {
+            emit(use core, CoreOperation.BytesEqual, coreResultSlot(), leftField, rightField);
         } else {
             // Embedded scalar values compare their complete stored bits.
             emit(use core, CoreOperation.Eq, coreResultSlot(), leftField, rightField);
@@ -713,7 +759,7 @@ function lowerRecordEquality(view tree: SyntaxTree, view facts: ScalarFacts, use
         const unequal = (use lowering).label();
         let field = tree.third(declaration);
         while (field >= 0) {
-            compareStoredFields(view tree, use lowering, use core, facts.typeIdentity(field), facts.literal(field));
+            compareStoredFields(view tree, use lowering, use core, facts.representation(field), facts.typeIdentity(field), facts.literal(field));
             (use lowering).jumpIfZero(use core, result, unequal);
             field = tree.next(field);
         }
@@ -732,12 +778,13 @@ function lowerSumEquality(view tree: SyntaxTree, view facts: ScalarFacts, use lo
         const kind = facts.sumKind(identity);
         const field = sumPayloadField(kind);
         const value = facts.sumPayloadIdentity(identity, firstSumTag());
+        const valueKind = facts.sumPayloadType(identity, firstSumTag());
         const unequal = (use lowering).label();
         if (kind === SumKind.Option) {
             const leftEmpty = (use lowering).label();
             (use lowering).jumpIfZero(use core, left, leftEmpty);
             (use lowering).jumpIfZero(use core, right, unequal);
-            compareStoredFields(view tree, use lowering, use core, value, field);
+            compareStoredFields(view tree, use lowering, use core, valueKind, value, field);
             emit(use core, CoreOperation.Ret, 0, 0, 0);
             (use lowering).bind(view core, leftEmpty);
             emit(use core, CoreOperation.Lit, result, 0, 0);
@@ -751,14 +798,15 @@ function lowerSumEquality(view tree: SyntaxTree, view facts: ScalarFacts, use lo
             emit(use core, CoreOperation.Eq, result, leftTag, rightTag);
             (use lowering).jumpIfZero(use core, result, unequal);
             const failure = facts.sumPayloadIdentity(identity, secondSumTag());
-            if (value !== failure) {
+            const failureKind = facts.sumPayloadType(identity, secondSumTag());
+            if (value !== failure || valueKind !== failureKind) {
                 const success = (use lowering).label();
                 (use lowering).jumpIfZero(use core, leftTag, success);
-                compareStoredFields(view tree, use lowering, use core, failure, field);
+                compareStoredFields(view tree, use lowering, use core, failureKind, failure, field);
                 emit(use core, CoreOperation.Ret, 0, 0, 0);
                 (use lowering).bind(view core, success);
             }
-            compareStoredFields(view tree, use lowering, use core, value, field);
+            compareStoredFields(view tree, use lowering, use core, valueKind, value, field);
             emit(use core, CoreOperation.Ret, 0, 0, 0);
         }
         (use lowering).bind(view core, unequal);
@@ -820,9 +868,12 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                 comparison = comparison + 1;
             }
             while (unit < units.count()) {
+                if (!facts.usesNativeUnit(unit)) { unit = unit + 1; continue; }
                 let node = tree.first(units.root(unit));
                 while (node >= 0) {
-                    if (functionDeclaration(tree.kind(node))) { (use lowering).declareFunction(node); }
+                    if (functionDeclaration(tree.kind(node)) && facts.callKind(node) === ScalarCall.UserFunction) {
+                        (use lowering).declareFunction(node);
+                    }
                     else if (classDeclaration(tree.kind(node))) {
                         let member = tree.third(node);
                         while (member >= 0) {
@@ -839,10 +890,11 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
             lowerStatement(view entry, view tree, view facts, use lowering, use core, units.root(0), base, noLoop);
             emit(use core, CoreOperation.Halt, 0, 0, 0);
             while (unit < units.count()) {
+                if (!facts.usesNativeUnit(unit)) { unit = unit + 1; continue; }
                 const source: SourceFile = units.source(unit);
                 let node = tree.first(units.root(unit));
                 while (node >= 0) {
-                    if (functionDeclaration(tree.kind(node))) {
+                    if (functionDeclaration(tree.kind(node)) && facts.callKind(node) === ScalarCall.UserFunction) {
                         lowerCallable(view source, view tree, view facts, use lowering, use core, use entries, node, noLoop);
                     } else if (classDeclaration(tree.kind(node))) {
                         let member = tree.third(node);
