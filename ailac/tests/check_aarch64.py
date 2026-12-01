@@ -8,7 +8,7 @@ import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from check_core import ROOT, check_raw_files, check_stream_paths, expect, flow_fixture, run
+from check_core import ROOT, check_raw_arenas, check_raw_files, check_raw_process, check_stream_paths, expect, flow_fixture, run
 
 
 ARM = "aarch64-unknown-linux-gnu"
@@ -158,6 +158,8 @@ write(recover(65)); write(memory[100]); writeError("handled\\n");
         image = package / "target" / ARM / profile / "arm-scalar"
         check_elf(image)
         check_raw_files(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
+        check_raw_process(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
+        check_raw_arenas(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
         check_stream_paths(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,),
                            reference_retains_output=True)
         print(f"{profile}: AArch64 ELF, relocations, Core/source/package execution and atomic rejection PASS")

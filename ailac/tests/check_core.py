@@ -2586,23 +2586,24 @@ def check_raw_files(profile, work, compiler, flags, *, target=(), runner=()):
     print(f"{profile}: raw filesystem, cell boundaries, safe rejection and historical AILCORE calls PASS", flush=True)
 
 
-def check_raw_process(profile, work, compiler, flags):
+def check_raw_process(profile, work, compiler, flags, *, target=(), runner=()):
     source = ROOT / "tests/raw_process.aila"
     reference = work / "reference-raw-process"
     image = work / "native-raw-process"
     expect(run(work / "seed", *flags, source, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", source, image), 0)
+    expect(run(compiler, "source", "compile", source, image, *target), 0)
     environment = {**os.environ, "AILA_RAW_TEST": "héllo"}
-    for artifact in (reference, image):
-        scratch = work / f"{artifact.name}-work"
+    # The reference x86-64 backend implements the whole raw poll and payload ABI.
+    for command in ((reference,), (*runner, image)):
+        scratch = work / f"{command[-1].name}-work"
         scratch.mkdir(exist_ok=True)
-        expect(run(artifact, env=environment, cwd=scratch), 0, stdout=b"raw process ok\n")
-        expect(run(artifact, "replace", env=environment, cwd=scratch), 11, stdout=b"replacement")
+        expect(run(*command, env=environment, cwd=scratch), 0, stdout=b"raw process ok\n")
+        expect(run(*command, "replace", env=environment, cwd=scratch), 11, stdout=b"replacement")
         assert not list(scratch.iterdir())
     print(f"{profile}: raw process capture, exec, redirection, timeout and wait match the reference PASS", flush=True)
 
 
-def check_raw_arenas(profile, work, compiler, flags):
+def check_raw_arenas(profile, work, compiler, flags, *, target=(), runner=()):
     import resource
 
     source = work / "raw-arenas.aila"
@@ -2615,7 +2616,7 @@ if (linuxIo(56, 0, 1, 0) !== 0 || linuxIo(58, 0, 511, -7) !== 0 ||
 if (linuxIo(56, 14, 1, 0) !== 0 || linuxIo(57, 14, 511, 0) !== 0 || linuxIo(58, 14, 511, 65) !== 0 ||
     linuxIo(56, 0, 513, 0) !== 0 || linuxIo(57, 0, 512, 0) !== 0 || linuxIo(57, 0, 511, 0) !== -7 ||
     linuxIo(56, 0, 1, 0) !== 0 || linuxIo(58, 0, 1023, 66) !== 0 || linuxIo(57, 0, 1024, 0) !== -22) { fail(); }
-if (linuxIo(56, 0, 32 * 1024 * 1024, 0) !== -12 || linuxIo(57, 0, 1023, 0) !== 66 ||
+if (linuxIo(56, 0, 128 * 1024 * 1024, 0) !== -12 || linuxIo(57, 0, 1023, 0) !== 66 ||
     linuxIo(57, 0, 1024, 0) !== -22) { fail(); }
 memory[100] = 14;
 memory[101] = 511;
@@ -2626,10 +2627,14 @@ write(linuxIo(57, 0, 1023, 0));
     reference = work / "reference-raw-arenas"
     image = work / "native-raw-arenas"
     expect(run(work / "seed", *flags, source, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", source, image), 0)
-    limit = 96 * 1024 * 1024
-    for artifact in (reference, image):
-        expect(run(artifact, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"AB")
+    expect(run(compiler, "source", "compile", source, image, *target), 0)
+    # Leave room for QEMU and the small initial mappings. A 1 GiB growth
+    # must still fail before it changes the arena.
+    limit = 512 * 1024 * 1024
+    def limit_memory():
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    for command in ((reference,), (*runner, image)):
+        expect(run(*command, preexec_fn=limit_memory), 0, stdout=b"AB")
     print(f"{profile}: raw arena bounds, rounded growth, isolation and allocation failure match the reference PASS", flush=True)
 
 
