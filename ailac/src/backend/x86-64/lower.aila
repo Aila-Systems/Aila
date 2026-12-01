@@ -1,17 +1,19 @@
 import { u64FromWords } from "std/u64";
 import { CoreOperation, instructionOperation } from "../../core/instructions.aila";
 import { CoreOperandField, CoreProgram } from "../../core/program.aila";
+import { CoreResourceHooks } from "../../core/resources.aila";
 import { coreMemoryCells, coreSlotBytes } from "../../core/slots.aila";
 import { MachineCode } from "../../machine/code.aila";
-import { RuntimeEntry, emitCoreRuntime, emitRuntimePrologue, reserveRuntimeEntries, runtimeEntry } from "../../runtime/linux/core.aila";
-import { coreMemoryOffset, stackFloor } from "../../runtime/linux/layout.aila";
+import { RuntimeEntry, emitCoreRuntime, emitRuntimePrologue, runtimeEntry } from "../../runtime/linux/core.aila";
+import { coreMemoryOffset, stackBoundary } from "../../runtime/linux/layout.aila";
+import { guardResourceStack } from "../../runtime/linux/resources.aila";
 import { Alu, Condition, Gpr, aluImmediate, aluRegister, branch, call, divideSigned, jump, load,
-    loadWordIndexed, movImmediate, multiply, setAccumulatorByte, store, storeWordIndexed } from "./encode.aila";
+    loadWordIndexed, movImmediate, movRegister, multiply, ripAddress, setAccumulatorByte, store, storeWordIndexed } from "./encode.aila";
 import { emitCoreCall, emitCoreReturn, emitEnterHandler, emitLeaveHandler } from "./frames.aila";
 
 export function coreLinuxX86CodeCapacity(instructions: i64) -> i64 {
-    // The longest lowering is the framed call with slot save and restore.
-    const instructionsBytes = instructions * 128;
+    // The longest lowering is a guarded framed call with slot save and restore.
+    const instructionsBytes = instructions * 160;
     const runtimeBytes = 4096;
     return instructionsBytes + runtimeBytes;
 }
@@ -80,7 +82,43 @@ function emitMemory(use code: MachineCode, operation: CoreOperation, first: i64,
     }
 }
 
-function emitInstruction(use code: MachineCode, view program: CoreProgram, instruction: i64, entries: i64) -> bool {
+function emitResourceInstruction(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, third: i64, entries: i64) -> bool {
+    if (operation === CoreOperation.TrackResource) {
+        readSlot(use code, Gpr.Rax, first);
+        movImmediate(use code, Gpr.Rdx, second);
+        movImmediate(use code, Gpr.R8, third);
+        call(use code, runtimeEntry(entries, RuntimeEntry.ResourceAttach));
+    } else if (operation === CoreOperation.ReleaseResource) {
+        readSlot(use code, Gpr.Rax, first);
+        movImmediate(use code, Gpr.Rdx, second);
+        call(use code, runtimeEntry(entries, RuntimeEntry.ResourceDetach));
+    } else if (operation === CoreOperation.ReleaseScope) {
+        movRegister(use code, Gpr.Rax, Gpr.R14);
+        movImmediate(use code, Gpr.Rdx, first);
+        movImmediate(use code, Gpr.Rcx, 0);
+        call(use code, runtimeEntry(entries, RuntimeEntry.ResourceCleanup));
+    } else if (operation === CoreOperation.ResourceCall) {
+        readSlot(use code, Gpr.Rax, 1);
+        readSlot(use code, Gpr.Rdx, 2);
+        readSlot(use code, Gpr.Rcx, 3);
+        readSlot(use code, Gpr.R8, 4);
+        movImmediate(use code, Gpr.Rbx, 0);
+        ripAddress(use code, Gpr.R10, first);
+        call(use code, runtimeEntry(entries, RuntimeEntry.ResourceInvoke));
+    } else if (operation === CoreOperation.CheckResourceStack) {
+        guardResourceStack(use code, runtimeEntry(entries, RuntimeEntry.CallOverflow));
+    } else if (operation === CoreOperation.ResourceStackAvailable) {
+        const unavailable = (use code).newLabel();
+        movImmediate(use code, Gpr.Rax, 0);
+        guardResourceStack(use code, unavailable);
+        movImmediate(use code, Gpr.Rax, 1);
+        (use code).bind(unavailable);
+        writeSlot(use code, Gpr.Rax, first);
+    } else { return false; }
+    return true;
+}
+
+function emitInstruction(use code: MachineCode, view program: CoreProgram, instruction: i64, entries: i64, resources: bool) -> bool {
     const operation = instructionOperation(program.opcode(instruction));
     const first = program.operand(instruction, CoreOperandField.First);
     const second = program.operand(instruction, CoreOperandField.Second);
@@ -101,11 +139,14 @@ function emitInstruction(use code: MachineCode, view program: CoreProgram, instr
         aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
         branch(use code, Condition.Equal, second);
     } else if (operation === CoreOperation.Call || operation === CoreOperation.Apply) {
-        emitCoreCall(use code, first, operation === CoreOperation.Apply, stackFloor(), runtimeEntry(entries, RuntimeEntry.CallOverflow));
+        if (third !== 0) { return false; } // transaction transport is a separate lowered operation
+        const overflow = runtimeEntry(entries, RuntimeEntry.CallOverflow);
+        if (second !== 0) { guardResourceStack(use code, overflow); }
+        emitCoreCall(use code, first, operation === CoreOperation.Apply, stackBoundary(), overflow);
     } else if (operation === CoreOperation.Ret) {
         emitCoreReturn(use code, runtimeEntry(entries, RuntimeEntry.EmptyCallStack), runtimeEntry(entries, RuntimeEntry.BadHandler));
     } else if (operation === CoreOperation.Try) {
-        emitEnterHandler(use code, first, stackFloor(), runtimeEntry(entries, RuntimeEntry.CallOverflow));
+        emitEnterHandler(use code, first, second, stackBoundary(), runtimeEntry(entries, RuntimeEntry.CallOverflow));
     } else if (operation === CoreOperation.Endtry) {
         emitLeaveHandler(use code, runtimeEntry(entries, RuntimeEntry.BadHandler));
     } else if (operation === CoreOperation.Throw) {
@@ -120,19 +161,21 @@ function emitInstruction(use code: MachineCode, view program: CoreProgram, instr
         readSlot(use code, Gpr.Rax, first);
         if (operation === CoreOperation.Write) { call(use code, runtimeEntry(entries, RuntimeEntry.Write)); }
         else { call(use code, runtimeEntry(entries, RuntimeEntry.Diag)); }
-    } else { return emitBinary(use code, operation, first, second, third, entries); }
+    } else if (!emitBinary(use code, operation, first, second, third, entries)) {
+        return resources && emitResourceInstruction(use code, operation, first, second, third, entries);
+    }
     return true;
 }
 
-export function lowerCoreLinuxX86(use code: MachineCode, view program: CoreProgram, entries: i64) -> i64 {
+export function lowerCoreLinuxX86(use code: MachineCode, view program: CoreProgram, entries: i64, view hooks: CoreResourceHooks) -> i64 {
     emitRuntimePrologue(use code, entries);
     let instruction = 0;
     while (instruction < program.instructionCount()) {
         (use code).bind(instruction);
-        if (!emitInstruction(use code, view program, instruction, entries)) { return instruction; }
+        if (!emitInstruction(use code, view program, instruction, entries, hooks.enabled())) { return instruction; }
         instruction = instruction + 1;
     }
     jump(use code, runtimeEntry(entries, RuntimeEntry.Fallthrough));
-    emitCoreRuntime(use code, entries);
+    emitCoreRuntime(use code, entries, view hooks);
     return -1;
 }

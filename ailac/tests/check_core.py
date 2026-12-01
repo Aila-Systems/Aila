@@ -138,6 +138,85 @@ def lower_arguments(opcodes, *instructions):
     return arguments
 
 
+def lower_sections(opcodes, *sections):
+    labels = {}
+    program = []
+    for label, *instructions in sections:
+        labels[label] = len(program)
+        program.extend(instructions)
+    resolved = []
+    for instruction in program:
+        if isinstance(instruction, str):
+            resolved.append(instruction)
+        else:
+            name, *operands = instruction
+            resolved.append((name, *(labels[operand] if isinstance(operand, str) else operand for operand in operands)))
+    return labels, lower_arguments(opcodes, *resolved)
+
+
+def check_lowered_native(profile, work, verifier, opcodes):
+    # Hook arguments are emitted on stderr so effects remain visible on an unhandled error.
+    attach_hook = ("attach", ("diag", 1), ("diag", 2), ("diag", 4), ("jz", 3, "attach-root"),
+                   ("lit", 12, 70), ("diag", 12), "ret")
+    attach_root = ("attach-root", ("lit", 12, 82), ("diag", 12), "ret")
+    detach_hook = ("detach", ("diag", 1), ("diag", 2), "ret")
+    drop_hook = ("drop", ("diag", 3), ("diag", 2), ("jz", 1, "drop-root"), ("lit", 12, 70), ("diag", 12), "ret")
+    drop_root = ("drop-root", ("lit", 12, 82), ("diag", 12), "ret")
+    hooks = (attach_hook, attach_root, detach_hook, drop_hook, drop_root)
+    cases = (
+        ("scope and caller slots", (("main", ("lit", 0, 65), ("lit", 1, 66), ("lit", 2, 67), ("lit", 3, 68), ("lit", 4, 69),
+                                      ("lit", 12, 70), ("check_resource_stack",), ("resource_stack_available", 63),
+                                      ("track_resource", 1, 2, 3), ("release_resource", 2, 2), ("release_scope", 3),
+                                      ("write", 0), ("write", 1), ("write", 2), ("write", 3), ("write", 4), ("write", 12),
+                                      ("write", 63), "halt"),), hooks,
+         (0, b"ABCDEF\x01", b"B\x02\x03RC\x02\x00\x03R")),
+        ("unwind framed owner", (("main", ("lit", 5, 65), ("try", "catch", 3), ("apply", "body", 1), "endtry", "halt"),
+                                  ("body", ("lit", 5, 66), ("track_resource", 5, 1, 2), ("throw", 5)),
+                                  ("catch", ("write", 5), ("write", 0), "halt")), hooks,
+         (0, b"AB", b"B\x01\x02F\x01\x03R")),
+        ("unwind into retained frame", (("main", ("apply", "body"), ("write", 0), "halt"),
+                                        ("body", ("lit", 5, 65), ("try", "catch", 4), ("call", "raise"), "endtry", "ret"),
+                                        ("raise", ("throw", 5)), ("catch", "ret")), hooks,
+         (0, b"A", b"\x01\x04F")),
+        ("uncaught error runs cleanup", (("main", ("lit64", 5, 2**32 - 7, 2**32 - 1), ("throw", 5)),), hooks,
+         (2, b"", b"\x01\x01Runcaught exception: -7\n")),
+        ("cleanup error preserves primary", (("main", ("try", "catch", 2), ("lit", 5, 65), ("throw", 5)),
+                                              ("catch", ("write", 0), "halt")),
+         (attach_hook, attach_root, detach_hook, ("drop", ("lit", 5, 99), ("throw", 5))),
+         (0, b"A", b"error running resource cleanup\n")),
+        ("cleanup still runs at stack exhaustion", (("main", ("try", "catch", 2), ("apply", "recurse"), "endtry", "halt"),
+                                                       ("recurse", ("apply", "recurse"), "ret"),
+                                                       ("catch", ("lit", 1, 1024), ("add", 0, 0, 1), ("write", 0), "halt")), hooks,
+         (0, b"\x15", b"\x01\x02R")),
+        ("resource call preserves arguments and caller slots", (("main", ("lit", 0, 65), ("lit", 1, 66), ("lit", 2, 67),
+                                                                  ("lit", 3, 68), ("lit", 4, 69), ("resource_call", "relay"),
+                                                                  ("write", 0), ("write", 1), ("write", 2), ("write", 3), ("write", 4),
+                                                                  "halt"),
+                                                                 ("relay", ("resource_call", "sink"), ("lit", 1, 99), "ret"),
+                                                                 ("sink", ("diag", 1), ("diag", 2), ("diag", 3), ("diag", 4),
+                                                                  ("lit", 0, 99), "ret")), hooks,
+         (0, b"ABCDE", b"BCDE")),
+        ("resource call propagates error after restoring caller", (("main", ("lit", 1, 66), ("try", "catch", 2),
+                                                                      ("resource_call", "raise"), "endtry", "halt"),
+                                                                     ("raise", ("lit", 1, 65), ("throw", 1)),
+                                                                     ("catch", ("write", 0), ("write", 1), "halt")), hooks,
+         (0, b"AB", b"\x01\x02R")),
+    )
+    image = work / "lowered-image"
+    for name, body, callbacks, expected in cases:
+        labels, arguments = lower_sections(opcodes, *body, *callbacks)
+        entries = [str(labels[key]) for key in ("attach", "detach", "drop")]
+        expect(run(verifier, "--link", image, *entries, *arguments), 0)
+        check_elf(image.read_bytes())
+        result = run(image)
+        assert (result.returncode, result.stdout, result.stderr) == expected, (name, result)
+    previous = image.read_bytes()
+    expect(run(verifier, "--link", image, "1", "1", "1", *lower_arguments(opcodes, "halt")), 2,
+           b"Core flow instruction 1: entry outside the block layout")
+    assert image.read_bytes() == previous
+    print(f"{profile}: {len(cases)} native lowered resource scenarios and rejected helper entry PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     verifier = work / "verify-lowered"
     flags = ("--release",) if profile == "release" else ()
@@ -178,6 +257,7 @@ def check_lowered(profile, work, catalog):
         expect(run(verifier, *lower_arguments(opcodes, "halt", instruction)), 2, b"lowered Core instruction 1: " + issue)
     expect(run(verifier, "41", "0", "0", "0"), 2, b"lowered Core instruction 0: unknown opcode")
     print(f"{profile}: {len(catalog)} lowered opcodes and {len(failures) + 1} lowered rejections PASS", flush=True)
+    check_lowered_native(profile, work, verifier, opcodes)
 
 
 def check_storage(profile, work):

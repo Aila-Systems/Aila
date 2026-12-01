@@ -1,0 +1,146 @@
+import { byteLength } from "std/bytes";
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, callRegister, copyWords, jump, load,
+    movImmediate, movRegister, popRegister, pushRegister, returnFromCall, ripAddress, store, syscall } from "../../backend/x86-64/encode.aila";
+import { emitEnterHandler, emitLeaveHandler } from "../../backend/x86-64/frames.aila";
+import { CoreResourceHooks } from "../../core/resources.aila";
+import { coreCallDepthLimit, coreSlotBytes, coreSlotCount } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { resourceStackFloor, resourceStackTop, stackBoundary } from "./layout.aila";
+
+export function guardResourceStack(use code: MachineCode, unavailable: i64) {
+    const reservedCalls = 32;
+    const reservedBytes = 16 * 1024;
+    aluImmediate(use code, Alu.Compare, Gpr.R13, coreCallDepthLimit() - reservedCalls);
+    branch(use code, Condition.AboveOrEqual, unavailable);
+    load(use code, Gpr.R11, Gpr.R15, stackBoundary());
+    address(use code, Gpr.R10, Gpr.Rsp, 0 - reservedBytes);
+    aluRegister(use code, Alu.Compare, Gpr.R10, Gpr.R11);
+    branch(use code, Condition.Below, unavailable);
+}
+
+function emitCleanupDiagnostic(use code: MachineCode) {
+    const message = Bytes("error running resource cleanup\n");
+    const text = (use code).newLabel();
+    movImmediate(use code, Gpr.Rdi, 2);
+    ripAddress(use code, Gpr.Rsi, text);
+    movImmediate(use code, Gpr.Rdx, byteLength(message));
+    movImmediate(use code, Gpr.Rax, 1); // Linux write
+    syscall(use code);
+    returnFromCall(use code);
+    (use code).bind(text);
+    (use code).putBytes(message);
+}
+
+// Core parameters arrive in RAX, RDX, RCX and R8. R10 is the helper address.
+// RBX selects whether an escaped helper error is secondary to cleanup.
+function emitPrivateCall(use code: MachineCode, entry: i64, propagate: i64, overflow: i64) {
+    const frameSlots = coreSlotCount() * coreSlotBytes();
+    const onUserStack = (use code).newLabel();
+    const helperStack = (use code).newLabel();
+    const caught = (use code).newLabel();
+    const restoreCaller = (use code).newLabel();
+    const returned = (use code).newLabel();
+    (use code).bind(entry);
+    movRegister(use code, Gpr.R9, Gpr.R10);
+    load(use code, Gpr.R10, Gpr.R15, stackBoundary());
+    address(use code, Gpr.R11, Gpr.R15, resourceStackFloor());
+    aluRegister(use code, Alu.Compare, Gpr.R10, Gpr.R11);
+    branch(use code, Condition.NotEqual, onUserStack);
+    // Nested private calls stay on the reserved stack. Leave room for the snapshot and handler.
+    address(use code, Gpr.R11, Gpr.Rsp, 0 - frameSlots - 128);
+    aluRegister(use code, Alu.Compare, Gpr.R11, Gpr.R10);
+    branch(use code, Condition.Below, overflow);
+    (use code).bind(onUserStack);
+
+    pushRegister(use code, Gpr.Rbp);
+    pushRegister(use code, Gpr.R13);
+    pushRegister(use code, Gpr.R14);
+    pushRegister(use code, Gpr.R10);
+    aluImmediate(use code, Alu.Subtract, Gpr.Rsp, frameSlots);
+    movRegister(use code, Gpr.R11, Gpr.Rcx);
+    movRegister(use code, Gpr.Rdi, Gpr.Rsp);
+    movRegister(use code, Gpr.Rsi, Gpr.R15);
+    movImmediate(use code, Gpr.Rcx, coreSlotCount());
+    copyWords(use code);
+    store(use code, Gpr.Rax, Gpr.R15, coreSlotBytes());
+    store(use code, Gpr.Rdx, Gpr.R15, 2 * coreSlotBytes());
+    store(use code, Gpr.R11, Gpr.R15, 3 * coreSlotBytes());
+    store(use code, Gpr.R8, Gpr.R15, 4 * coreSlotBytes());
+
+    movRegister(use code, Gpr.R11, Gpr.Rsp);
+    address(use code, Gpr.Rax, Gpr.R15, resourceStackFloor());
+    aluRegister(use code, Alu.Compare, Gpr.R10, Gpr.Rax);
+    branch(use code, Condition.Equal, helperStack);
+    address(use code, Gpr.Rsp, Gpr.R15, resourceStackTop());
+    store(use code, Gpr.Rax, Gpr.R15, stackBoundary());
+    (use code).bind(helperStack);
+    pushRegister(use code, Gpr.R11);
+    pushRegister(use code, Gpr.Rbx);
+    movImmediate(use code, Gpr.Rbp, 0);
+    movImmediate(use code, Gpr.R13, 0);
+    movImmediate(use code, Gpr.R14, 0);
+    emitEnterHandler(use code, caught, 0, stackBoundary(), overflow);
+    movImmediate(use code, Gpr.R13, 1);
+    callRegister(use code, Gpr.R9);
+    emitLeaveHandler(use code, overflow);
+    movImmediate(use code, Gpr.Rdx, 0);
+    jump(use code, restoreCaller);
+
+    (use code).bind(caught);
+    load(use code, Gpr.Rax, Gpr.R15, 0);
+    movImmediate(use code, Gpr.Rdx, 1);
+    (use code).bind(restoreCaller);
+    popRegister(use code, Gpr.Rbx);
+    popRegister(use code, Gpr.Rsi);
+    movRegister(use code, Gpr.Rsp, Gpr.Rsi);
+    movRegister(use code, Gpr.Rdi, Gpr.R15);
+    movImmediate(use code, Gpr.Rcx, coreSlotCount());
+    copyWords(use code);
+    aluImmediate(use code, Alu.Add, Gpr.Rsp, frameSlots);
+    popRegister(use code, Gpr.R11);
+    store(use code, Gpr.R11, Gpr.R15, stackBoundary());
+    popRegister(use code, Gpr.R14);
+    popRegister(use code, Gpr.R13);
+    popRegister(use code, Gpr.Rbp);
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.Equal, returned);
+    aluRegister(use code, Alu.Test, Gpr.Rbx, Gpr.Rbx);
+    branch(use code, Condition.Equal, propagate);
+    emitCleanupDiagnostic(use code);
+    (use code).bind(returned);
+    returnFromCall(use code);
+}
+
+export function emitResourceRuntime(use code: MachineCode, view hooks: CoreResourceHooks, attach: i64, detach: i64,
+    cleanup: i64, invoke: i64, propagate: i64, overflow: i64) {
+        const drop = (use code).newLabel();
+        (use code).bind(attach);
+        movRegister(use code, Gpr.Rcx, Gpr.R14);
+        movImmediate(use code, Gpr.Rbx, 0);
+        ripAddress(use code, Gpr.R10, hooks.attach());
+        jump(use code, invoke);
+
+        (use code).bind(detach);
+        movImmediate(use code, Gpr.Rcx, 0);
+        movImmediate(use code, Gpr.R8, 0);
+        movImmediate(use code, Gpr.Rbx, 0);
+        ripAddress(use code, Gpr.R10, hooks.detach());
+        jump(use code, invoke);
+
+        (use code).bind(cleanup);
+        aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+        branch(use code, Condition.Equal, drop);
+        // A failing helper reaches its private handler without recursively running cleanup.
+        load(use code, Gpr.R11, Gpr.R15, stackBoundary());
+        address(use code, Gpr.R10, Gpr.R15, resourceStackFloor());
+        aluRegister(use code, Alu.Compare, Gpr.R11, Gpr.R10);
+        branch(use code, Condition.NotEqual, drop);
+        returnFromCall(use code);
+        (use code).bind(drop);
+        movImmediate(use code, Gpr.R8, 0);
+        movImmediate(use code, Gpr.Rbx, 1);
+        ripAddress(use code, Gpr.R10, hooks.drop());
+        jump(use code, invoke);
+
+        emitPrivateCall(use code, invoke, propagate, overflow);
+    }
