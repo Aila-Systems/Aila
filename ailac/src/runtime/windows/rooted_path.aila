@@ -1,0 +1,187 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, jump, load, loadByte,
+    movImmediate, movRegister, popRegister, pushRegister, shiftByCl, store } from "../../backend/x86-64/encode.aila";
+import { fileOpenScopedDirectoryOperation } from "../../core/file_operations.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { descriptorScratch } from "../linux/layout.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, winStackArgument, zeroExtendDword } from "./abi.aila";
+import { emitFileError, emitMappedFileError } from "./errors.aila";
+import { emitCloseHandle, emitWidePath, fileNormalAttributes, fileShareAll } from "./file_api.aila";
+import { directoryAttribute, emitWindowsFileMetadata, reparseAttribute } from "./file_metadata.aila";
+import { fileAttributes, nativeAttributes, nativeFile, nativeIoStatus, nativeName, widePathScratch } from "./layout.aila";
+
+function synchronousIo() -> i64 { return 0x20; } // FILE_SYNCHRONOUS_IO_NONALERT
+function openReparsePoint() -> i64 { return 0x00200000; }
+function nativeDirectoryAccess() -> i64 { return 0x00120089; } // FILE_GENERIC_READ
+function readAttributesAccess() -> i64 { return 0x00100080; } // SYNCHRONIZE | FILE_READ_ATTRIBUTES
+
+// NtCreateFile receives a counted UTF-16 name and an already-open root. Reject
+// any syntax that would give NT another path component or select a stream.
+function emitValidateName(use code: MachineCode, invalid: i64) {
+    const next = (use code).newLabel();
+    const validated = (use code).newLabel();
+    address(use code, Gpr.R8, Gpr.R15, descriptorScratch());
+    load(use code, Gpr.Rax, Gpr.R8, 0);
+    aluImmediate(use code, Alu.And, Gpr.Rax, 0xffff);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 46); // dot and terminating zero
+    branch(use code, Condition.Equal, invalid);
+    load(use code, Gpr.Rax, Gpr.R8, 0);
+    aluImmediate(use code, Alu.And, Gpr.Rax, 0xffffff);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 0x2e2e); // dot-dot and terminating zero
+    branch(use code, Condition.Equal, invalid);
+    (use code).bind(next);
+    loadByte(use code, Gpr.Rax, Gpr.R8, 0);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 0);
+    branch(use code, Condition.Equal, validated);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 47); // slash
+    branch(use code, Condition.Equal, invalid);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 92); // backslash
+    branch(use code, Condition.Equal, invalid);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 58); // stream separator
+    branch(use code, Condition.Equal, invalid);
+    aluImmediate(use code, Alu.Add, Gpr.R8, 1);
+    jump(use code, next);
+    (use code).bind(validated);
+}
+
+// RAX contains the converted length in UTF-16 units including the terminator.
+function emitNativePath(use code: MachineCode) {
+    address(use code, Gpr.R8, Gpr.R15, nativeName());
+    aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.Rax);
+    movRegister(use code, Gpr.Rdx, Gpr.Rax);
+    aluImmediate(use code, Alu.Subtract, Gpr.Rax, 2);
+    movImmediate(use code, Gpr.Rcx, 16);
+    shiftByCl(use code, Gpr.Rdx, false);
+    aluRegister(use code, Alu.Or, Gpr.Rax, Gpr.Rdx);
+    store(use code, Gpr.Rax, Gpr.R8, 0); // Length and MaximumLength
+    address(use code, Gpr.Rax, Gpr.R15, widePathScratch());
+    store(use code, Gpr.Rax, Gpr.R8, 8); // Buffer
+
+    address(use code, Gpr.R9, Gpr.R15, nativeAttributes());
+    movImmediate(use code, Gpr.Rax, 48);
+    store(use code, Gpr.Rax, Gpr.R9, 0); // Length and padding
+    store(use code, Gpr.Rdi, Gpr.R9, 8); // RootDirectory
+    store(use code, Gpr.R8, Gpr.R9, 16); // ObjectName
+    movImmediate(use code, Gpr.Rax, 0x40); // OBJ_CASE_INSENSITIVE
+    store(use code, Gpr.Rax, Gpr.R9, 24);
+    movImmediate(use code, Gpr.Rax, 0);
+    store(use code, Gpr.Rax, Gpr.R9, 32); // default security descriptor
+    store(use code, Gpr.Rax, Gpr.R9, 40); // no security quality of service override
+}
+
+function emitStackValue(use code: MachineCode, index: i64, value: i64) {
+    movImmediate(use code, Gpr.Rax, value);
+    winStackArgument(use code, index, Gpr.Rax);
+}
+
+function emitNativeOpen(use code: MachineCode, view api: WindowsApi, access: i64, directory: bool) {
+    const invalid = (use code).newLabel();
+    const acquired = (use code).newLabel();
+    const done = (use code).newLabel();
+    const converted = (use code).newLabel();
+    if (directory) {
+        const child = (use code).newLabel();
+        aluImmediate(use code, Alu.Compare, Gpr.Rdx, fileOpenScopedDirectoryOperation());
+        branch(use code, Condition.NotEqual, child);
+        load(use code, Gpr.Rax, Gpr.R15, descriptorScratch());
+        aluImmediate(use code, Alu.And, Gpr.Rax, 0xffff);
+        aluImmediate(use code, Alu.Compare, Gpr.Rax, 46); // dot and terminating zero
+        branch(use code, Condition.NotEqual, child);
+        // A zero-length native name opens the held object with a fresh cursor.
+        movImmediate(use code, Gpr.Rax, 0);
+        store(use code, Gpr.Rax, Gpr.R15, widePathScratch());
+        movImmediate(use code, Gpr.Rax, 1); // one UTF-16 unit including the terminator
+        jump(use code, converted);
+        (use code).bind(child);
+    }
+    emitValidateName(use code, invalid);
+    emitWidePath(use code, api.slot(WinFunction.Utf8ToWide), invalid);
+    (use code).bind(converted);
+    emitNativePath(use code);
+    address(use code, Gpr.Rcx, Gpr.R15, nativeFile());
+    movImmediate(use code, Gpr.Rdx, access);
+    address(use code, Gpr.R8, Gpr.R15, nativeAttributes());
+    address(use code, Gpr.R9, Gpr.R15, nativeIoStatus());
+    beginWinCall(use code);
+    emitStackValue(use code, 4, 0); // AllocationSize
+    emitStackValue(use code, 5, fileNormalAttributes());
+    emitStackValue(use code, 6, fileShareAll());
+    emitStackValue(use code, 7, 1); // FILE_OPEN
+    emitStackValue(use code, 8, synchronousIo() + openReparsePoint());
+    emitStackValue(use code, 9, 0); // EaBuffer
+    emitStackValue(use code, 10, 0); // EaLength
+    callPreparedWin(use code, api.slot(WinFunction.NativeOpen));
+    zeroExtendDword(use code, Gpr.Rax);
+    movImmediate(use code, Gpr.Rcx, 0x80000000i64);
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.Below, acquired);
+    movRegister(use code, Gpr.Rcx, Gpr.Rax);
+    callWin(use code, api.slot(WinFunction.NativeError));
+    zeroExtendDword(use code, Gpr.Rax);
+    emitMappedFileError(use code, false, false);
+    jump(use code, done);
+    (use code).bind(acquired);
+    load(use code, Gpr.Rax, Gpr.R15, nativeFile());
+    jump(use code, done);
+    (use code).bind(invalid);
+    movImmediate(use code, Gpr.Rax, -22);
+    (use code).bind(done);
+}
+
+export function emitWindowsOpenDirectory(use code: MachineCode, view api: WindowsApi) {
+    const wrongType = (use code).newLabel();
+    const closeBad = (use code).newLabel();
+    const apiError = (use code).newLabel();
+    const done = (use code).newLabel();
+    emitNativeOpen(use code, view api, nativeDirectoryAccess(), true);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, done);
+    pushRegister(use code, Gpr.Rdi);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movImmediate(use code, Gpr.Rdx, 9); // FileAttributeTagInfo
+    address(use code, Gpr.R8, Gpr.R15, fileAttributes());
+    movImmediate(use code, Gpr.R9, 8);
+    callWin(use code, api.slot(WinFunction.FileInformation));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, apiError);
+    load(use code, Gpr.Rax, Gpr.R15, fileAttributes());
+    movImmediate(use code, Gpr.Rcx, reparseAttribute());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.NotEqual, wrongType);
+    aluImmediate(use code, Alu.And, Gpr.Rax, directoryAttribute());
+    branch(use code, Condition.Equal, wrongType);
+    movRegister(use code, Gpr.Rax, Gpr.Rdi);
+    popRegister(use code, Gpr.Rdi);
+    jump(use code, done);
+    (use code).bind(wrongType);
+    movImmediate(use code, Gpr.Rax, -20);
+    jump(use code, closeBad);
+    (use code).bind(apiError);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    (use code).bind(closeBad);
+    pushRegister(use code, Gpr.Rax);
+    emitCloseHandle(use code, api.slot(WinFunction.CloseHandle));
+    popRegister(use code, Gpr.Rax);
+    popRegister(use code, Gpr.Rdi);
+    (use code).bind(done);
+}
+
+export function emitWindowsEntryMetadata(use code: MachineCode, view api: WindowsApi) {
+    const done = (use code).newLabel();
+    pushRegister(use code, Gpr.Rdi);
+    pushRegister(use code, Gpr.Rsi);
+    pushRegister(use code, Gpr.Rdx); // output stat fields
+    emitNativeOpen(use code, view api, readAttributesAccess(), false);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, done);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    load(use code, Gpr.Rsi, Gpr.Rsp, 0);
+    emitWindowsFileMetadata(use code, view api);
+    pushRegister(use code, Gpr.Rax);
+    emitCloseHandle(use code, api.slot(WinFunction.CloseHandle));
+    popRegister(use code, Gpr.Rax);
+    (use code).bind(done);
+    popRegister(use code, Gpr.Rdx);
+    popRegister(use code, Gpr.Rsi);
+    popRegister(use code, Gpr.Rdi);
+}

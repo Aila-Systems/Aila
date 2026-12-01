@@ -1,0 +1,99 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, divideSigned, jump, load,
+    movImmediate, movRegister, multiply, shiftByCl, store } from "../../backend/x86-64/encode.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { statDeviceOffset, statInodeOffset, statModifiedNanosOffset, statModifiedSecondsOffset,
+    statSizeOffset, x86StatModeOffset } from "../linux/file_abi.aila";
+import { WinFunction, WindowsApi, callWin, zeroExtendDword } from "./abi.aila";
+import { emitFileError } from "./errors.aila";
+import { metadataScratch } from "./layout.aila";
+
+function infoLastWrite() -> i64 { return 20; }
+function infoVolumeSerial() -> i64 { return 28; }
+function infoSizeHigh() -> i64 { return 32; }
+function infoSizeLow() -> i64 { return 36; }
+function infoIndexHigh() -> i64 { return 44; }
+function infoIndexLow() -> i64 { return 48; }
+function unixEpochTicks() -> i64 { return 116444736000000000i64; }
+function ticksPerSecond() -> i64 { return 10000000; }
+
+export function directoryAttribute() -> i64 { return 0x10; }
+export function reparseAttribute() -> i64 { return 0x400; }
+
+function emitMetadataMode(use code: MachineCode) {
+    const link = (use code).newLabel();
+    const directory = (use code).newLabel();
+    const done = (use code).newLabel();
+    load(use code, Gpr.Rax, Gpr.R15, metadataScratch());
+    movImmediate(use code, Gpr.Rcx, reparseAttribute());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.NotEqual, link);
+    movImmediate(use code, Gpr.Rcx, directoryAttribute());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rcx);
+    branch(use code, Condition.NotEqual, directory);
+    aluImmediate(use code, Alu.And, Gpr.Rax, 1); // FILE_ATTRIBUTE_READONLY
+    movImmediate(use code, Gpr.Rax, 0x8124); // regular file, 0444
+    branch(use code, Condition.NotEqual, done);
+    movImmediate(use code, Gpr.Rax, 0x81a4); // regular file, 0644
+    jump(use code, done);
+    (use code).bind(directory);
+    movImmediate(use code, Gpr.Rax, 0x41ed); // directory, 0755
+    jump(use code, done);
+    (use code).bind(link);
+    movImmediate(use code, Gpr.Rax, 0xa1ff); // reparse entry, 0777
+    (use code).bind(done);
+    store(use code, Gpr.Rax, Gpr.Rsi, x86StatModeOffset());
+}
+
+// BY_HANDLE_FILE_INFORMATION stores the high DWORD first for size and ID.
+function emitMetadataWord(use code: MachineCode, high: i64, low: i64, output: i64) {
+    load(use code, Gpr.Rax, Gpr.R15, metadataScratch() + high);
+    zeroExtendDword(use code, Gpr.Rax);
+    movImmediate(use code, Gpr.Rcx, 32);
+    shiftByCl(use code, Gpr.Rax, false);
+    load(use code, Gpr.Rdx, Gpr.R15, metadataScratch() + low);
+    zeroExtendDword(use code, Gpr.Rdx);
+    aluRegister(use code, Alu.Or, Gpr.Rax, Gpr.Rdx);
+    store(use code, Gpr.Rax, Gpr.Rsi, output);
+}
+
+function emitMetadataTime(use code: MachineCode) {
+    const normalized = (use code).newLabel();
+    load(use code, Gpr.Rax, Gpr.R15, metadataScratch() + infoLastWrite());
+    movImmediate(use code, Gpr.Rcx, unixEpochTicks());
+    aluRegister(use code, Alu.Subtract, Gpr.Rax, Gpr.Rcx);
+    movImmediate(use code, Gpr.Rcx, ticksPerSecond());
+    divideSigned(use code, Gpr.Rcx);
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.NotSign, normalized);
+    aluImmediate(use code, Alu.Subtract, Gpr.Rax, 1);
+    aluRegister(use code, Alu.Add, Gpr.Rdx, Gpr.Rcx);
+    (use code).bind(normalized);
+    store(use code, Gpr.Rax, Gpr.Rsi, statModifiedSecondsOffset());
+    movImmediate(use code, Gpr.Rcx, 100);
+    multiply(use code, Gpr.Rdx, Gpr.Rcx);
+    store(use code, Gpr.Rdx, Gpr.Rsi, statModifiedNanosOffset());
+}
+
+// RDI is the native handle. RSI receives the named stat fields consumed by
+// shared metadata emission. Neither register is modified.
+export function emitWindowsFileMetadata(use code: MachineCode, view api: WindowsApi) {
+    const acquired = (use code).newLabel();
+    const done = (use code).newLabel();
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    address(use code, Gpr.Rdx, Gpr.R15, metadataScratch());
+    callWin(use code, api.slot(WinFunction.FileIdentity));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.NotEqual, acquired);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, done);
+    (use code).bind(acquired);
+    emitMetadataMode(use code);
+    load(use code, Gpr.Rax, Gpr.R15, metadataScratch() + infoVolumeSerial());
+    zeroExtendDword(use code, Gpr.Rax);
+    store(use code, Gpr.Rax, Gpr.Rsi, statDeviceOffset());
+    emitMetadataWord(use code, infoSizeHigh(), infoSizeLow(), statSizeOffset());
+    emitMetadataWord(use code, infoIndexHigh(), infoIndexLow(), statInodeOffset());
+    emitMetadataTime(use code);
+    movImmediate(use code, Gpr.Rax, 0);
+    (use code).bind(done);
+}

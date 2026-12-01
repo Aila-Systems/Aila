@@ -2782,6 +2782,106 @@ write(linuxIo(57, 0, 1023, 0));
     print(f"{profile}: raw arena bounds, rounded growth, isolation and allocation failure match the reference PASS", flush=True)
 
 
+def check_directory_lookup_sources(profile, work, compiler, flags, *, target=(), runner=(),
+                                   suffix="", native_link=None):
+    import select
+
+    source = work / "directory-lookup.aila"
+    reference = work / "reference-directory-lookup"
+    binary = work / f"directory-lookup{suffix}"
+    sdk = work / "lookup-sdk"
+    shutil.copytree(ROOT.parent / "stdlib/src", sdk / "stdlib/src")
+    shutil.copy2(ROOT.parent / "stdlib/aila.toml", sdk / "stdlib/aila.toml")
+    shutil.copy2(work / "seed", sdk / "seed")
+    shutil.copy2(compiler, sdk / "ailac")
+    # Expose just the lookup operations from an isolated SDK fixture so the
+    # harness exercises trusted lowering without linking directory mutations.
+    (sdk / "stdlib/src/directory-lookup.aila").write_text('''
+export { openDirectoryAt, openScopedDirectoryAt, directoryEntryMode } from "./internal/buffers.aila";
+export { entryMetadataSnapshot, fileMetadataSnapshot, ownedFileMode } from "./internal/directory_io.aila";
+''')
+    source.write_text(r'''
+import { close, openRead } from "std/bytes";
+import { readI64LeAt } from "std/binary";
+import { openDirectoryAt, openScopedDirectoryAt, directoryEntryMode,
+    entryMetadataSnapshot, fileMetadataSnapshot, ownedFileMode } from "std/directory-lookup";
+
+const root = openRead(Bytes("root"));
+const initial = fileMetadataSnapshot(use root);
+if (ownedFileMode(use root) / 4096 !== 4) { fail(); }
+writeError("held\n");
+if (read() !== 65) { fail(); }
+const anchor = openScopedDirectoryAt(use root, Bytes("."));
+const same = fileMetadataSnapshot(use anchor);
+if (readI64LeAt(initial, 8) !== readI64LeAt(same, 8) ||
+    readI64LeAt(initial, 16) !== readI64LeAt(same, 16)) { fail(); }
+const name = Bytes("данные-文");
+const named = entryMetadataSnapshot(use anchor, name);
+if (readI64LeAt(named, 0) / 4096 !== 8 || readI64LeAt(named, 24) !== 4294967303i64 ||
+    readI64LeAt(named, 32) !== 1700000000 || readI64LeAt(named, 40) !== 123456700) { fail(); }
+const beforeEpoch = entryMetadataSnapshot(use anchor, Bytes("epoch"));
+if (readI64LeAt(beforeEpoch, 32) !== -1 || readI64LeAt(beforeEpoch, 40) !== 999999900) { fail(); }
+const child = openDirectoryAt(use anchor, Bytes("child"));
+const childOnDisk = fileMetadataSnapshot(use child);
+const childByName = entryMetadataSnapshot(use anchor, Bytes("child"));
+if (readI64LeAt(childOnDisk, 8) !== readI64LeAt(childByName, 8) ||
+    readI64LeAt(childOnDisk, 16) !== readI64LeAt(childByName, 16)) { fail(); }
+const apparent = entryMetadataSnapshot(use anchor, Bytes("link"));
+if (readI64LeAt(apparent, 0) / 4096 !== 10 ||
+    readI64LeAt(apparent, 16) === readI64LeAt(childByName, 16)) { fail(); }
+try { const forbidden = openScopedDirectoryAt(use anchor, Bytes("link")); fail(); }
+catch (reason) { if (reason !== -20) { throw reason; } }
+try { const notDirectory = openDirectoryAt(use anchor, name); fail(); }
+catch (reason) { if (reason !== -20) { throw reason; } }
+try { const missing = directoryEntryMode(use anchor, Bytes("missing")); fail(); }
+catch (reason) { if (reason !== -2) { throw reason; } }
+#[if target=windows]
+    try { const stream = directoryEntryMode(use anchor, Bytes("child:stream")); fail(); }
+    catch (reason) { if (reason !== -22) { throw reason; } }
+    try { const escape = directoryEntryMode(use anchor, Bytes("..\\root")); fail(); }
+    catch (reason) { if (reason !== -22) { throw reason; } }
+#[endif]
+if (close(give child) !== 0 || close(give anchor) !== 0 || close(give root) !== 0) { fail(); }
+write(65);
+''')
+    expect(run(sdk / "seed", *flags, source, "-o", reference), 0)
+    expect(run(sdk / "ailac", "source", "compile", source, binary, *target), 0)
+    for image, prefix in ((reference, ()), (binary, runner)):
+        fixture = work / f"{image.name}-lookup"
+        fixture.mkdir()
+        root = fixture / "root"
+        root.mkdir()
+        (root / "child").mkdir()
+        member = root / "данные-文"
+        member.touch()
+        os.truncate(member, 2**32 + 7)
+        mtime = 1_700_000_000_123_456_700
+        os.utime(member, ns=(mtime, mtime))
+        epoch = root / "epoch"
+        epoch.touch()
+        os.utime(epoch, ns=(-100, -100))
+        if image == binary and native_link is not None:
+            native_link(root)
+        else:
+            (root / "link").symlink_to("child", target_is_directory=True)
+        with subprocess.Popen((*prefix, image), cwd=fixture, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as child:
+            try:
+                ready, _, _ = select.select([child.stderr], [], [], 65)
+                assert ready, (image, "directory handshake timed out")
+                line = child.stderr.readline()
+                assert line == b"held\n", (image, line)
+                root.rename(fixture / "moved")
+                root.mkdir()
+                (root / member.name).touch()
+                stdout, stderr = child.communicate(b"A", timeout=30)
+                assert (child.returncode, stdout, stderr) == (0, b"A", b""), (image, child.returncode, stdout, stderr)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+    print(f"{profile}: held directory lookup, native identity and timestamp conversion PASS", flush=True)
+
+
 def check_directory_sources(profile, work, compiler, flags, *, target=(), runner=()):
     seed = work / "seed"
     reference = work / "reference-directories"
@@ -2885,6 +2985,7 @@ write(65);
         assert (folder / "moved").read_bytes() == b"new"
         assert stat.S_IMODE((folder / "moved").stat().st_mode) == 0o640
     print(f"{profile}: directory iteration, metadata, atomic replacement and scoped cleanup match the reference PASS", flush=True)
+    check_directory_lookup_sources(profile, work, compiler, flags, target=target, runner=runner)
 
 
 def check_command_sources(profile, work, compiler, flags, *, target=(), runner=()):
