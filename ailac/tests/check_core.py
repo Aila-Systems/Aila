@@ -387,6 +387,7 @@ def check_source(profile, work, compiler):
     check_source_handlers(profile, work, compiler, flags)
     check_integer_sources(profile, work, compiler, flags)
     check_float_sources(profile, work, compiler, flags)
+    check_distinct_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -780,6 +781,126 @@ def check_float_sources(profile, work, compiler, flags):
         expect(run(seed, *flags, "--check", source), 2, location)
         assert binary.read_bytes() == previous
     print(f"{profile}: float programs, {len(checks)} independently rounded literals and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_distinct_sources(profile, work, compiler, flags):
+    seed = work / "seed"
+    source = work / "distinct.aila"
+    binary = work / "distinct"
+    reference = work / "reference-distinct"
+    library = work / "clock.aila"
+    facade = work / "clock-facade.aila"
+    other = work / "other-clock.aila"
+    library.write_text("""id Time;
+export function sample() -> Time { return Time(65); }
+export function encode(time: Time) -> i64 { return time as i64; }
+""")
+    facade.write_text('export { sample as nextTime, encode } from "./clock.aila";\n')
+    other.write_text('id Time;\nexport function other() -> Time { return Time(66); }\n')
+
+    cases = (
+        ("""type Instant = distinct i64;
+type SeenAt = distinct Instant;
+id Counter;
+const first = SeenAt(Instant(65));
+let last: SeenAt = pick(first, SeenAt(Instant(64)));
+last = pick(last, SeenAt(Instant(66)));
+if (!(first < last) || last <= first || first >= last || first === last) { fail(); }
+if (last !== pick(first, last)) { fail(); }
+write(first as Instant as i64);
+write((last as Instant) as i64);
+write(Counter(67) as i64);
+write(Counter(true) as i64 + 67);
+function pick(left: SeenAt, right: SeenAt) -> SeenAt {
+    if (left > right) { return left; }
+    return right;
+}
+""", b"ABCD"),
+        ("""type Mask = distinct u64;
+type Delta = distinct i8;
+const wide = Mask(0xffffffffffffffffu64);
+if (wide <= Mask(0x8000000000000000u64) || !(wide < Mask(0u64))) { fail(); }
+if (!((wide as u64) > 0u64)) { fail(); }
+if (u64Bits(wide as u64) !== -1) { fail(); }
+if (Delta(-128i8) >= Delta(127i8) || Delta(-1i8) === Delta(1i8)) { fail(); }
+write(i64(Delta(65i8) as i8));
+""", b"A"),
+        ("""id Count;
+function recover(valid) -> Count {
+    try {
+        if (!valid) { throw 65; }
+        return Count(66);
+    } catch (code) {
+        return Count(code);
+    }
+}
+write(recover(false) as i64);
+write(recover(true) as i64);
+""", b"AB"),
+        ("""import { nextTime, encode } from "./clock-facade.aila";
+id Time;
+let seen = nextTime();
+seen = nextTime();
+write(encode(seen));
+write(Time(66) as i64);
+""", b"AB"),
+    )
+    for program, stdout in cases:
+        source.write_text(program)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(binary), 0, stdout=stdout)
+        expect(run(reference), 0, stdout=stdout)
+
+    source.write_text("id Count; const value = Count(65); write(value as i64);")
+    expect(run(compiler, "source", "compile", source, binary), 0)
+    previous = binary.read_bytes()
+    source.write_text("const value = 65; write(value);")
+    expect(run(compiler, "source", "compile", source, binary), 0)
+    assert binary.read_bytes() == previous
+
+    errors = (
+        ("id A; id B; let x = A(1); x = ^B(1);", "TYPE001 expected 'A', found 'B'"),
+        ("id A; id B; function f(x: A) {} f(^B(1));", "TYPE001 expected 'A', found 'B'"),
+        ("id A; id B; function f() -> A { return ^B(1); }", "TYPE001 expected 'A', found 'B'"),
+        ("id A; id B; const x = A(1) >= ^B(1);", "TYPE001 expected 'A', found 'B'"),
+        ("id A; const x = ^A(1) + A(1);", "TYPE001 expected 'i64', found 'A'"),
+        ("id A; const x = 1u8 + ^A(1);", "TYPE001 expected 'u8', found 'A'"),
+        ("id A; const x = ^A(1) + 1.0;", "TYPE001 expected 'f64', found 'A'"),
+        ("id A; const x = true + ^A(1);", "TYPE001 expected 'i64', found 'A'"),
+        ("id A; const x = memory[^A(12)];", "TYPE001 expected 'i64', found 'A'"),
+        ("id A; const x = -^A(1);", "TYPE001 expected 'i64', found 'A'"),
+        ("id A; const x = u64(^A(1));", "UINT001 expected a signed or unsigned integer, found 'A'"),
+        ("id A; const x = f64(^A(1));", "FLOAT002 expected i64, f32 or f64 for numeric conversion"),
+        ("id A; id B; const x = A(1) ^as B;", "TYPE002 cannot expose 'B' from 'A'"),
+        ("id A; type B = distinct A; const x = B(A(1)) ^as i64;", "TYPE002 cannot expose 'i64' from 'B'"),
+        ("id A; type B = distinct A; const x = B(^1);", "TYPE001 expected 'A', found 'i64'"),
+        ("type A = distinct u8; const x = A(^1);", "TYPE001 expected 'u8', found 'i64'"),
+        ("id A; const x = ^A(1, missing);", "wrong number of arguments 'A'"),
+        ('id A; const x = A(^"text");', "string literal requires a byte I/O function"),
+        ("type ^A = distinct f64;", "TYPE011 distinct requires a numeric base type 'A'"),
+        ("type ^A = distinct Bytes;", "TYPE011 distinct requires a numeric base type 'A'"),
+        ("type A = distinct ^B; id B;", "unknown value type 'B'"),
+        ("id A; id ^A;", "duplicate value type or callable name 'A'"),
+        ("id ^Truth3;", "duplicate value type or callable name 'Truth3'"),
+        ("id A; function ^A() {}", "duplicate value type or callable name 'A'"),
+        ("const x = ^A(1); id A;", "unknown function 'A'"),
+        ("id A; function ^f(valid) -> A { if (valid) { return A(12); } }",
+         "TYPE003 nominal return needs a value on every normal path 'f'"),
+        ('import { sample, encode } from "./clock.aila"; import { other } from "./other-clock.aila"; encode(^other());',
+         "TYPE001 expected 'Time', found 'Time'"),
+    )
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        diagnostic = f"1:{len(before) + 1}: {message}".encode()
+        path_prefix = os.fsencode(source) + b":"
+        result = run(seed, *flags, "--check", source)
+        assert result.returncode == 2 and result.stdout == b"", result
+        assert result.stderr.splitlines()[0].removeprefix(path_prefix) == diagnostic, (marked, result.stderr)
+        expect(run(compiler, "source", "compile", source, binary), 2, path_prefix + diagnostic)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential nominal programs and {len(errors)} diagnostics PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):
