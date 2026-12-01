@@ -213,11 +213,21 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
                 ROOT / "tests/x86_encoding.aila", "-o", encoder)
     assert build.returncode == 0, (build.args, build.stderr)
-    encoded = bytes.fromhex("49b8 ffffffffffffffff 488b8424 f8ffffff 4f8b8ce7 00020000 0f84 05000000 e9 dbffffff c3")
+    encoded = bytes.fromhex("49b8 ffffffffffffffff 488b8424 f8ffffff 4f8b8ce7 00020000 0f84 05000000 e9 dbffffff c3 49ffe2 f3a4")
     expect(run(encoder), 0, stdout=encoded)
 
     def core(*instructions):
         return flow_fixture(catalog, *instructions)
+
+    # Emit the caught code as a byte offset from -1024 using the supported arithmetic and output instructions.
+    error_offset = 1024
+    report_handler = (("lit", 1, error_offset), ("add", 0, 0, 1), ("write", 0), "halt")
+
+    def error_output(value):
+        return bytes([value + error_offset])
+
+    def caught(*instructions):
+        return core(("try", len(instructions) + 2), *instructions, "halt", *report_handler)
 
     assembled_echo = run(work / "core-assembler", input=(REFERENCE / "examples/core/echo.aila").read_bytes())
     assert assembled_echo.returncode == 0, assembled_echo.stderr
@@ -249,7 +259,50 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
          (2, b"", b"memory address out of range\n")),
         ("empty call stack", core("ret"), b"", (2, b"", b"return with an empty call stack\n")),
         ("call stack overflow", core(("apply", 0), "halt"), b"", (2, b"", b"call stack overflow\n")),
+        ("handler catches fail", caught("fail"), b"", (0, error_output(-1001), b"")),
+        ("handler catches division", caught(("div", 0, 0, 0)), b"", (0, error_output(-1005), b"")),
+        ("handler catches remainder", caught(("rem", 0, 0, 0)), b"", (0, error_output(-1006), b"")),
+        ("handler catches bad memory address", caught(("lit", 1, 1048576), ("load", 0, 1)), b"", (0, error_output(-1004), b"")),
+        ("handler catches invalid byte", caught(("lit", 1, 256), ("write", 1)), b"", (0, error_output(-1008), b"")),
+        ("handler catches read failure", caught(("read", 1)), b"", (0, error_output(-1010), b"")),
+        ("handler catches stderr failure", caught(("lit", 1, 65), ("diag", 1)), b"", (0, error_output(-1016), b"")),
+        ("handler catches stdout failure", core(("try", 4), ("lit", 1, 65), ("write", 1), "halt", ("throw", 0)),
+         b"", (2, b"", b"uncaught exception: -1011\n")),
+        ("handler catches empty return", caught("ret"), b"", (0, error_output(-1002), b"")),
+        ("handler catches call overflow", caught(("call", 1)), b"", (0, error_output(-1003), b"")),
+        ("handler stack exhaustion preserves Core memory", core(("lit", 4, 1048575), ("lit", 1, 65), ("store", 4, 1),
+                                                                ("try", 5), ("jmp", 3), ("load", 1, 4), ("write", 1), *report_handler),
+         b"", (0, b"A" + error_output(-1003), b"")),
+        ("handler catches fallthrough", core(("try", 2), ("jmp", 2 + len(report_handler)), *report_handler, ("lit", 5, 65)),
+         b"", (0, error_output(-1007), b"")),
+        ("endtry without handler", core("endtry", "halt"), b"", (2, b"", b"invalid Core control flow across a try block\n")),
+        ("endtry in a child frame", core(("try", 4), ("call", 3), "halt", "endtry", *report_handler),
+         b"", (0, error_output(-1015), b"")),
+        ("return with local handler", core(("call", 2), "halt", ("try", 4), "ret", *report_handler), b"", (0, error_output(-1015), b"")),
+        ("return with inherited handler", core(("try", 5), ("call", 6), "endtry", ("write", 0), "halt", "fail", ("lit", 0, 65), "ret"),
+         b"", (0, b"A", b"")),
+        ("nested handler rethrows", core(("try", 6), ("try", 4), ("lit", 1, 65), ("throw", 1), ("write", 0), ("throw", 0),
+                                          ("write", 0), "halt"), b"", (0, b"AA", b"")),
+        ("nested apply unwind", core(("lit", 1, 65), ("try", 4), ("apply", 7), "halt", ("write", 1), ("write", 0),
+                                      "halt", ("lit", 1, 66), ("apply", 10), "ret", ("lit", 1, 67), ("throw", 1)),
+         b"", (0, b"AC", b"")),
+        ("catch inside apply preserves current frame", core(("lit", 1, 65), ("apply", 5), ("write", 1), ("write", 0), "halt",
+                                                             ("try", 9), ("lit", 1, 66), ("throw", 1), "endtry", "ret"),
+         b"", (0, b"AB", b"")),
+        ("shared call changes survive unwind", core(("lit", 1, 65), ("try", 4), ("call", 7), "halt", ("write", 1),
+                                                     ("write", 0), "halt", ("lit", 1, 66), ("call", 10), "ret", ("lit", 1, 67),
+                                                     ("throw", 1)), b"", (0, b"CC", b"")),
+        ("handler preserves pending stdout", core(("lit", 1, 65), ("try", 5), ("write", 1), ("throw", 1), "halt", ("write", 0),
+                                                 "halt"), b"", (0, b"AA", b"")),
+        ("uncaught throw", core(("lit", 1, 42), ("throw", 1)), b"", (2, b"", b"uncaught exception: 42\n")),
+        ("uncaught throw zero", core(("throw", 0)), b"", (2, b"", b"uncaught exception: 0\n")),
+        ("uncaught throw signed minimum", core(("lit64", 1, 0, 2**31), ("throw", 1)), b"",
+         (2, b"", b"uncaught exception: -9223372036854775808\n")),
+        ("uncaught throw signed maximum", core(("lit64", 1, 2**32 - 1, 2**31 - 1), ("throw", 1)), b"",
+         (2, b"", b"uncaught exception: 9223372036854775807\n")),
     )
+    closed_descriptors = {"handler catches read failure": 0, "handler catches stdout failure": 1,
+                          "handler catches stderr failure": 2}
     fixture = work / "native.alc"
     program = work / "native"
     reference_image = work / "reference-image"
@@ -263,7 +316,10 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
         reference_image.write_bytes(old_image.stdout)
         reference_image.chmod(0o755)
         for image in (program, reference_image):
-            output = run(image, input=input_data)
+            if name in closed_descriptors:
+                output = run(image, input=input_data, preexec_fn=lambda: os.close(closed_descriptors[name]))
+            else:
+                output = run(image, input=input_data)
             observed = output.returncode, output.stdout, output.stderr
             assert observed == expected, (name, image, observed, expected)
 
@@ -271,7 +327,7 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     expect(run(compiler, "core", "link", fixture, program), 0)
     expect(run(compiler, "core", "link", fixture, "-"), 0, stdout=program.read_bytes())
     previous = program.read_bytes()
-    fixture.write_bytes(core(("try", 1), "halt"))
+    fixture.write_bytes(core(("spawn", 1), "halt"))
     expect(run(compiler, "core", "link", fixture, program), 2,
            b"AILCORE instruction 0: opcode unavailable in the Linux x86-64 backend")
     fixture.write_bytes(recorded_calls[:-1])

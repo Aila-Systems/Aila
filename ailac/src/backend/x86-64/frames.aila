@@ -1,0 +1,117 @@
+import { coreCallDepthLimit, coreSlotBytes, coreSlotCount } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, call, copyWords, jumpRegister, load,
+    movImmediate, movRegister, returnFromCall, ripAddress, store } from "./encode.aila";
+
+// R13 holds the call depth, R14 the current apply snapshot, and RBP the active handler.
+function previousSnapshot() -> i64 { return (coreSlotCount() - 1) * coreSlotBytes(); }
+function snapshotBytes() -> i64 { return previousSnapshot() + coreSlotBytes(); }
+function handlerTarget() -> i64 { return 0; }
+function handlerDepth() -> i64 { return handlerTarget() + coreSlotBytes(); }
+function handlerSnapshot() -> i64 { return handlerDepth() + coreSlotBytes(); }
+function previousHandler() -> i64 { return handlerSnapshot() + coreSlotBytes(); }
+// Match the raw Core stack budget. The last word is reserved for the lowered scope boundary.
+function handlerFrameBytes() -> i64 { return previousHandler() + 2 * coreSlotBytes(); }
+
+function guardStack(use code: MachineCode, floor: i64, overflow: i64) {
+    address(use code, Gpr.R10, Gpr.R15, floor);
+    aluRegister(use code, Alu.Compare, Gpr.Rsp, Gpr.R10);
+    branch(use code, Condition.Below, overflow);
+}
+
+function restoreSlots(use code: MachineCode) {
+    address(use code, Gpr.Rdi, Gpr.R15, coreSlotBytes());
+    movImmediate(use code, Gpr.Rcx, coreSlotCount() - 1);
+    copyWords(use code);
+}
+
+export function emitCoreCall(use code: MachineCode, target: i64, save: bool, floor: i64, overflow: i64) {
+    aluImmediate(use code, Alu.Compare, Gpr.R13, coreCallDepthLimit());
+    branch(use code, Condition.AboveOrEqual, overflow);
+    guardStack(use code, floor, overflow);
+    if (save) {
+        aluImmediate(use code, Alu.Subtract, Gpr.Rsp, snapshotBytes());
+        store(use code, Gpr.R14, Gpr.Rsp, previousSnapshot());
+        movRegister(use code, Gpr.R14, Gpr.Rsp);
+        address(use code, Gpr.Rsi, Gpr.R15, coreSlotBytes());
+        movRegister(use code, Gpr.Rdi, Gpr.Rsp);
+        movImmediate(use code, Gpr.Rcx, coreSlotCount() - 1);
+        copyWords(use code);
+    }
+    aluImmediate(use code, Alu.Add, Gpr.R13, 1);
+    call(use code, target);
+    if (save) {
+        movRegister(use code, Gpr.Rsi, Gpr.Rsp);
+        restoreSlots(use code);
+        load(use code, Gpr.R14, Gpr.Rsp, previousSnapshot());
+        aluImmediate(use code, Alu.Add, Gpr.Rsp, snapshotBytes());
+    }
+}
+
+export function emitCoreReturn(use code: MachineCode, emptyStack: i64, badHandler: i64) {
+    const ready = (use code).newLabel();
+    aluRegister(use code, Alu.Test, Gpr.R13, Gpr.R13);
+    branch(use code, Condition.Equal, emptyStack);
+    aluRegister(use code, Alu.Test, Gpr.Rbp, Gpr.Rbp);
+    branch(use code, Condition.Equal, ready);
+    load(use code, Gpr.R10, Gpr.Rbp, handlerDepth());
+    aluRegister(use code, Alu.Compare, Gpr.R13, Gpr.R10);
+    branch(use code, Condition.Equal, badHandler);
+    (use code).bind(ready);
+    aluImmediate(use code, Alu.Subtract, Gpr.R13, 1);
+    returnFromCall(use code);
+}
+
+export function emitEnterHandler(use code: MachineCode, target: i64, floor: i64, overflow: i64) {
+    guardStack(use code, floor, overflow);
+    aluImmediate(use code, Alu.Subtract, Gpr.Rsp, handlerFrameBytes());
+    ripAddress(use code, Gpr.Rax, target);
+    store(use code, Gpr.Rax, Gpr.Rsp, handlerTarget());
+    store(use code, Gpr.R13, Gpr.Rsp, handlerDepth());
+    store(use code, Gpr.R14, Gpr.Rsp, handlerSnapshot());
+    store(use code, Gpr.Rbp, Gpr.Rsp, previousHandler());
+    movRegister(use code, Gpr.Rbp, Gpr.Rsp);
+}
+
+function popHandler(use code: MachineCode) {
+    load(use code, Gpr.Rbp, Gpr.Rsp, previousHandler());
+    aluImmediate(use code, Alu.Add, Gpr.Rsp, handlerFrameBytes());
+}
+
+export function emitLeaveHandler(use code: MachineCode, badHandler: i64) {
+    aluRegister(use code, Alu.Compare, Gpr.Rsp, Gpr.Rbp);
+    branch(use code, Condition.NotEqual, badHandler);
+    popHandler(use code);
+}
+
+// RAX contains the raised value. The helper returns only when there is no handler.
+export function emitRaise(use code: MachineCode, entry: i64) {
+    const uncaught = (use code).newLabel();
+    const search = (use code).newLabel();
+    const transfer = (use code).newLabel();
+    (use code).bind(entry);
+    aluRegister(use code, Alu.Test, Gpr.Rbp, Gpr.Rbp);
+    branch(use code, Condition.Equal, uncaught);
+    load(use code, Gpr.R10, Gpr.Rbp, handlerSnapshot());
+    aluRegister(use code, Alu.Compare, Gpr.R14, Gpr.R10);
+    branch(use code, Condition.Equal, transfer);
+
+    // Only the oldest discarded snapshot is visible to the handler.
+    (use code).bind(search);
+    movRegister(use code, Gpr.Rsi, Gpr.R14);
+    load(use code, Gpr.R14, Gpr.R14, previousSnapshot());
+    aluRegister(use code, Alu.Compare, Gpr.R14, Gpr.R10);
+    branch(use code, Condition.NotEqual, search);
+    restoreSlots(use code);
+
+    (use code).bind(transfer);
+    store(use code, Gpr.Rax, Gpr.R15, 0);
+    load(use code, Gpr.Rcx, Gpr.Rbp, handlerTarget());
+    load(use code, Gpr.R13, Gpr.Rbp, handlerDepth());
+    movRegister(use code, Gpr.Rsp, Gpr.Rbp);
+    popHandler(use code);
+    jumpRegister(use code, Gpr.Rcx);
+
+    (use code).bind(uncaught);
+    returnFromCall(use code);
+}
