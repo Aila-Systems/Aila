@@ -287,6 +287,61 @@ def check_elf(image):
     assert entry + 7 + displacement == rw[3]
 
 
+def check_source(profile, work, compiler):
+    helper = work / "source-syntax"
+    flags = ("--release",) if profile == "release" else ()
+    build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
+                ROOT / "tests/source_syntax.aila", "-o", helper)
+    assert build.returncode == 0, (build.args, build.stderr)
+    expect(run(helper), 0)
+    source = work / "source.aila"
+    positive = (
+        b"",
+        b"let counter: i64 = 65; while (counter < 67) { write(counter); counter = counter + 1; }",
+        b"const x = 2 + 3 * 4 - 1; if (x === 13 && !false) { write(65); } else if (x != 0) { write(66); }",
+        b"const low = -9223372036854775808i64; const high = 0xffffffffffffffffu64; const radius = 4.5e+2f32;",
+        "/* строка */\nlet\u202fcounter = 66;\r\n// подсказка\r\nwrite('кот\\n');\r\nwrite(counter);".encode(),
+        b"/* " + b"." * 4091 + b"*/",
+        b"/* " + b"." * 16384 + b"*/\nwrite(65);",
+    )
+    for data in positive:
+        source.write_bytes(data)
+        expect(run(compiler, "source", "check", source), 0)
+        expect(run(work / "seed", *flags, "--check", source), 0)
+
+    negative = (
+        (b"const x = 1 + ^;\n", b"expected expression"),
+        (b"const ^= 1;", b"expected identifier"),
+        (b"write(65)\n^", b"unexpected punctuation or end of input"),
+        (b"write(^0x64u9);", b"invalid token"),
+        (b"write(^4294967296);", b"invalid token"),
+        (b"write(^1e+);", b"invalid token"),
+        (b"write(^'bad\\q');", b"invalid token"),
+        (b"\n ^/* missing", b"invalid token"),
+        (b"write(1 ^& 2);", b"invalid token"),
+        ("write('кот'); ^@".encode(), b"expected expression"),
+    )
+    for marked, message in negative:
+        before, after = marked.split(b"^", 1)
+        source.write_bytes(before + after)
+        line = before.count(b"\n") + 1
+        column = len(before.rsplit(b"\n", 1)[-1].decode()) + 1
+        location = f"{line}:{column}: ".encode() + message
+        path_prefix = os.fsencode(source) + b":"
+        expect(run(compiler, "source", "check", source), 2, path_prefix + location)
+        reference = run(work / "seed", *flags, "--check", source)
+        assert reference.returncode == 2 and reference.stdout == b"", reference
+        assert reference.stderr.splitlines()[0].removeprefix(path_prefix) == location, (marked, reference.stderr)
+
+    source.write_bytes(b"// letters\nwrite('\xff');")
+    expect(run(compiler, "source", "check", source), 2, f"{source}:2:8: invalid UTF-8".encode())
+    for unsupported in (b"#[if target=linux]\nwrite(65);\n#[endif]", b"!#asm x86_64\nret\n!#asm"):
+        source.write_bytes(unsupported)
+        expect(run(compiler, "source", "check", source), 2,
+               f"{source}:1:1: statement is not supported by this compiler yet".encode())
+    print(f"{profile}: {len(positive)} source accepts, {len(negative)} matching diagnostic locations, syntax tree and UTF-8 PASS", flush=True)
+
+
 def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     flags = ("--release",) if profile == "release" else ()
     encoder = work / "x86-encoding"
@@ -491,6 +546,7 @@ def check_profile(profile, work, reference, linker, catalog):
     check_lowered(profile, work, catalog)
     check_storage(profile, work)
     check_native(profile, work, compiler, linker, catalog, historical)
+    check_source(profile, work, compiler)
 
 
 if __name__ == "__main__":

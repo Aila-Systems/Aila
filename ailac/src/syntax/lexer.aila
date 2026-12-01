@@ -1,0 +1,171 @@
+import { isUnicodeWhitespace, utf8ErrorOffset, utf8ScalarWidth } from "std/string";
+import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
+import { SourceFile } from "../source/files.aila";
+import { decimalDigit, digitValue, escapeValue } from "./literals.aila";
+import { SourceTokens, TokenKind } from "./token.aila";
+
+function nameStart(byte: i64) -> bool {
+    return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte === 95 || byte === 36;
+}
+
+function nameEnd(view file: SourceFile, start: i64) -> i64 {
+    let end = start;
+    while (nameStart(file.at(end)) || decimalDigit(file.at(end))) { end = end + 1; }
+    return end;
+}
+
+function decimalEnd(view file: SourceFile, start: i64) -> i64 {
+    let end = start;
+    while (decimalDigit(file.at(end))) { end = end + 1; }
+    return end;
+}
+
+function integerSuffix(view file: SourceFile, start: i64, end: i64) -> bool {
+    const width = end - start - 1;
+    if (width === 1) { return file.at(start + 1) === 56; }
+    return file.matches(start + 1, end, Bytes("16")) || file.matches(start + 1, end, Bytes("32")) ||
+        file.matches(start + 1, end, Bytes("64"));
+}
+
+function keepToken(use tokens: SourceTokens, kind: TokenKind, start: i64, end: i64) -> i64 {
+    (use tokens).append(kind, start, end);
+    return end;
+}
+
+function integerToken(view file: SourceFile, use tokens: SourceTokens, start: i64, digits: i64, end: i64, base: i64) -> i64 {
+    let limit = end;
+    let kind = TokenKind.Integer;
+    let maximum = 4294967295u64;
+    if (file.at(end) === 105 || file.at(end) === 117) {
+        limit = nameEnd(view file, end);
+        if (!integerSuffix(view file, end, limit)) { kind = TokenKind.Invalid; }
+        else {
+            const signed = file.at(end) === 105;
+            if (file.matches(end + 1, limit, Bytes("64"))) {
+                maximum = 0xffffffffffffffffu64;
+                if (signed) { maximum = 9223372036854775808u64; }
+            } else if (file.matches(end + 1, limit, Bytes("32"))) {
+                if (signed) { maximum = 2147483648u64; }
+            } else if (file.matches(end + 1, limit, Bytes("16"))) {
+                maximum = 65535u64;
+                if (signed) { maximum = 32768u64; }
+            } else {
+                maximum = 255u64;
+                if (signed) { maximum = 128u64; }
+            }
+        }
+    }
+    if (end === digits) { kind = TokenKind.Invalid; }
+    let value = 0u64;
+    let cursor = digits;
+    while (cursor < end && kind !== TokenKind.Invalid) {
+        const digit = u64(digitValue(file.at(cursor)));
+        const radix = u64(base);
+        if (value > (maximum - digit) / radix) { kind = TokenKind.Invalid; }
+        else { value = value * radix + digit; }
+        cursor = cursor + 1;
+    }
+    return keepToken(use tokens, kind, start, limit);
+}
+
+function numberToken(view file: SourceFile, use tokens: SourceTokens, start: i64) -> i64 {
+    if (file.at(start) === 48 && (file.at(start + 1) === 120 || file.at(start + 1) === 88)) {
+        let end = start + 2;
+        while (digitValue(file.at(end)) >= 0) { end = end + 1; }
+        return integerToken(view file, use tokens, start, start + 2, end, 16);
+    }
+    let end = decimalEnd(view file, start);
+    let real = false;
+    if (file.at(end) === 46 && decimalDigit(file.at(end + 1))) {
+        end = decimalEnd(view file, end + 1);
+        real = true;
+    }
+    if (file.at(end) === 101 || file.at(end) === 69) {
+        end = end + 1;
+        if (file.at(end) === 43 || file.at(end) === 45) { end = end + 1; }
+        const stop = decimalEnd(view file, end);
+        if (stop === end) { return keepToken(use tokens, TokenKind.Invalid, start, end); }
+        end = stop;
+        real = true;
+    }
+    if (file.at(end) === 102 && (file.at(end + 1) === 51 || file.at(end + 1) === 54)) {
+        const stop = nameEnd(view file, end);
+        if (!file.matches(end, stop, Bytes("f32")) && !file.matches(end, stop, Bytes("f64"))) {
+            return keepToken(use tokens, TokenKind.Invalid, start, stop);
+        }
+        end = stop;
+        real = true;
+    }
+    if (real) { return keepToken(use tokens, TokenKind.Real, start, end); }
+    return integerToken(view file, use tokens, start, start, end, 10);
+}
+
+function stringToken(view file: SourceFile, use tokens: SourceTokens, start: i64, quote: i64) -> i64 {
+    let end = start + 1;
+    while (true) {
+        const byte = file.at(end);
+        if (byte === quote) { return keepToken(use tokens, TokenKind.String, start, end + 1); }
+        if (byte < 0 || byte === 10 || byte === 13) { break; }
+        if (byte === 92) {
+            end = end + 1;
+            if (escapeValue(file.at(end)) < 0) {
+                if (file.at(end) >= 0) { end = end + utf8ScalarWidth(file.scalar(end)); }
+                break;
+            }
+        }
+        end = end + 1;
+    }
+    return keepToken(use tokens, TokenKind.Invalid, start, end);
+}
+
+function symbolToken(view file: SourceFile, use tokens: SourceTokens, start: i64, byte: i64) -> i64 {
+    const next = file.at(start + 1);
+    if (byte === 35 && next === 91) { return keepToken(use tokens, TokenKind.Directive, start, start + 2); }
+    if (byte === 33 && next === 35) { return keepToken(use tokens, TokenKind.Macro, start, start + 2); }
+    if ((byte === 61 || byte === 33) && next === 61 && file.at(start + 2) === 61) {
+        return keepToken(use tokens, TokenKind.Symbol, start, start + 3);
+    }
+    if (((byte === 61 || byte === 33 || byte === 60 || byte === 62) && next === 61) ||
+        (byte === 38 && next === 38) || (byte === 124 && next === 124) || (byte === 45 && next === 62)) {
+            return keepToken(use tokens, TokenKind.Symbol, start, start + 2);
+        }
+    if (byte === 40 || byte === 41 || byte === 123 || byte === 125 || byte === 91 || byte === 93 ||
+        byte === 59 || byte === 44 || byte === 43 || byte === 45 || byte === 58 || byte === 42 ||
+        byte === 37 || byte === 46 || byte === 64 || byte === 61 || byte === 33 || byte === 60 ||
+        byte === 62 || byte === 47) { return keepToken(use tokens, TokenKind.Symbol, start, start + 1); }
+    return keepToken(use tokens, TokenKind.Invalid, start, start + utf8ScalarWidth(file.scalar(start)));
+}
+
+export function lexSource(view file: SourceFile, use tokens: SourceTokens) -> SourceReport {
+    const invalid = utf8ErrorOffset(file.bytes());
+    if (invalid >= 0) { return new SourceReport(SourceIssue.InvalidUtf8, invalid, invalid + 1); }
+    let cursor = 0;
+    while (cursor < file.length()) {
+        const start = cursor;
+        const byte = file.at(cursor);
+        const scalar = file.scalar(cursor);
+        if (isUnicodeWhitespace(scalar)) { cursor = cursor + utf8ScalarWidth(scalar); continue; }
+        if (byte === 47 && file.at(cursor + 1) === 47) {
+            while (cursor < file.length() && file.at(cursor) !== 10) { cursor = cursor + 1; }
+            continue;
+        }
+        if (byte === 47 && file.at(cursor + 1) === 42) {
+            cursor = cursor + 2;
+            while (cursor < file.length() && (file.at(cursor) !== 42 || file.at(cursor + 1) !== 47)) {
+                cursor = cursor + 1;
+            }
+            if (cursor === file.length()) { return new SourceReport(SourceIssue.UnterminatedComment, start, cursor); }
+            cursor = cursor + 2;
+            continue;
+        }
+        if (nameStart(byte)) { cursor = keepToken(use tokens, TokenKind.Name, start, nameEnd(view file, start)); }
+        else if (decimalDigit(byte)) { cursor = numberToken(view file, use tokens, start); }
+        else if (byte === 34 || byte === 39) { cursor = stringToken(view file, use tokens, start, byte); }
+        else { cursor = symbolToken(view file, use tokens, start, byte); }
+        if (tokens.kind(tokens.count() - 1) === TokenKind.Invalid) {
+            return new SourceReport(SourceIssue.InvalidToken, start, cursor);
+        }
+    }
+    (use tokens).append(TokenKind.End, cursor, cursor);
+    return new SourceReport(SourceIssue.None, cursor, cursor);
+}
