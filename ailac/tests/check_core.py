@@ -2799,16 +2799,32 @@ def check_directory_entry_sources(profile, work, compiler, flags, *, target=(), 
     (sdk / "stdlib/src/directory-lookup.aila").write_text('''
 export { openDirectoryAt, openScopedDirectoryAt, directoryEntryMode, createEntryAt,
     makeDirectoryAt, removeDirectoryAt, renameEntryAt, unlinkEntryAt } from "./internal/buffers.aila";
-export { entryMetadataSnapshot, fileMetadataSnapshot, ownedFileMode } from "./internal/directory_io.aila";
+export { entryMetadataSnapshot, fileMetadataSnapshot, ownedFileMode, setOwnedFileMode } from "./internal/directory_io.aila";
 ''')
     source.write_text(r'''
 import { close, freeze, openRead, readInto, writeBytes } from "std/bytes";
 import { readI64LeAt } from "std/binary";
 import { openDirectoryAt, openScopedDirectoryAt, directoryEntryMode,
-    entryMetadataSnapshot, fileMetadataSnapshot, ownedFileMode, createEntryAt, makeDirectoryAt,
+    entryMetadataSnapshot, fileMetadataSnapshot, ownedFileMode, setOwnedFileMode, createEntryAt, makeDirectoryAt,
     removeDirectoryAt, renameEntryAt, unlinkEntryAt } from "std/directory-lookup";
 
 const root = openRead(Bytes("root"));
+const permissionFile = createEntryAt(use root, Bytes("mode"));
+const badMode = setOwnedFileMode(use permissionFile, -1);
+if (badMode !== -22) { throw badMode; }
+const publishMode = setOwnedFileMode(use permissionFile, 493); // 0755
+if (publishMode !== 0) { throw publishMode; }
+const modeStatus = setOwnedFileMode(use permissionFile, 432); // 0660
+if (modeStatus !== 0) { throw modeStatus; }
+if (close(give permissionFile) !== 0) { fail(); }
+const permissionReader = openRead(Bytes("root/mode"));
+const readHandleStatus = setOwnedFileMode(use permissionReader, 288); // 0440
+if (readHandleStatus !== 0) { throw readHandleStatus; }
+#[if target=linux]
+    if (ownedFileMode(use permissionReader) % 4096 !== 288 ||
+        directoryEntryMode(use root, Bytes("mode")) % 4096 !== 288) { fail(); }
+#[endif]
+if (close(give permissionReader) !== 0 || renameEntryAt(use root, Bytes("mode"), Bytes("permissions")) !== 0) { fail(); }
 const initial = fileMetadataSnapshot(use root);
 const target = Bytes("published");
 const previous = entryMetadataSnapshot(use root, target);
@@ -2917,13 +2933,17 @@ write(65);
                 stdout, stderr = child.communicate(b"A", timeout=30)
                 assert (child.returncode, stdout, stderr) == (0, b"A", b""), (image, child.returncode, stdout, stderr)
                 moved = fixture / "moved"
-                assert sorted(path.name for path in moved.iterdir()) == ["anchored-created", "child", "epoch", member.name]
+                assert sorted(path.name for path in moved.iterdir()) == ["anchored-created", "child", "epoch", "permissions", member.name]
                 assert (moved / "anchored-created").read_bytes() == b"held"
+                # Wine projects its DACL into host file permissions. Check
+                # that projection here since it synthesizes a DACL on lookup.
+                actual_permissions = (moved / "permissions").stat().st_mode & 0o777
+                assert actual_permissions == 0o440, (image, oct(actual_permissions))
                 assert sorted(path.name for path in root.iterdir()) == [member.name]
             finally:
                 if child.poll() is None:
                     child.kill()
-    print(f"{profile}: held directory lookup, metadata, atomic replacement and removal PASS", flush=True)
+    print(f"{profile}: held directory lookup, metadata, atomic replacement, permissions and removal PASS", flush=True)
 
 
 def check_directory_sources(profile, work, compiler, flags, *, target=(), runner=()):

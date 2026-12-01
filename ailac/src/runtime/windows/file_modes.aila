@@ -1,0 +1,365 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, jump, load, loadByte,
+    loadDword, loadWordIndexed, movImmediate, movRegister, popRegister, pushRegister, ripAddress,
+    shiftByCl, store } from "../../backend/x86-64/encode.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, winStackArgument,
+    zeroExtendDword } from "./abi.aila";
+import { emitFileError, emitMappedFileError, emitNativeFileStatus } from "./errors.aila";
+import { emitClosePreservingStatus } from "./file_api.aila";
+import { modeAccessMask, modeAce, modeAceIndex, modeAclBytes, modeAclScratch, modeBits, modeDacl, modeDeniedMask,
+    modeDescriptor, modeGroup, modeOwner, modeSecurityScratch } from "./layout.aila";
+import { emitReopenHeld, emitStackValue } from "./native_open.aila";
+import { aclRevision, emitProtectedFileDacl } from "./private_security.aila";
+
+function fileObjectType() -> i64 { return 1; } // SE_FILE_OBJECT
+function ownerGroupDacl() -> i64 { return 7; } // OWNER | GROUP | DACL_SECURITY_INFORMATION
+function protectedDaclInformation() -> i64 { return 0x80000004i64; }
+function readControl() -> i64 { return 0x20000; }
+function writeDacl() -> i64 { return 0x40000; }
+function synchronize() -> i64 { return 0x100000; }
+function readAttributes() -> i64 { return 0x80; }
+function deleteAccess() -> i64 { return 0x10000; }
+function readData() -> i64 { return 0x01; }
+function writeData() -> i64 { return 0x02; }
+function executeAccess() -> i64 { return 0x20; }
+function readRights() -> i64 { return readData() + 0x08; } // FILE_READ_EA
+function writeRights() -> i64 {
+    return writeData() + 0x04 + 0x10 + 0x40 + 0x100; // append data, write EA, delete child, write attributes
+}
+
+function permissionRights(bits: i64) -> i64 {
+    let mask = 0;
+    if (bits / 4 % 2 !== 0) { mask = mask + readRights(); }
+    if (bits / 2 % 2 !== 0) { mask = mask + writeRights(); }
+    if (bits % 2 !== 0) { mask = mask + executeAccess(); }
+    return mask;
+}
+
+enum PermissionClass { Owner, Group, Everyone }
+
+function permissionClass(position: i64) -> PermissionClass {
+    if (position === 0) { return PermissionClass.Owner; }
+    if (position === 1) { return PermissionClass.Group; }
+    return PermissionClass.Everyone;
+}
+
+function allowedAce() -> i64 { return 0; } // ACCESS_ALLOWED_ACE_TYPE
+function deniedAce() -> i64 { return 1; } // ACCESS_DENIED_ACE_TYPE
+
+function baseRights(principal: PermissionClass) -> i64 {
+    const metadata = synchronize() + readControl() + readAttributes();
+    if (principal === PermissionClass.Owner) { return metadata + deleteAccess(); }
+    return metadata;
+}
+
+// GetSecurityInfo returns one owned allocation, with the SID and ACL outputs
+// pointing inside it. RDI remains the handle throughout the operation.
+function emitGetSecurity(use code: MachineCode, view api: WindowsApi) {
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movImmediate(use code, Gpr.Rdx, fileObjectType());
+    movImmediate(use code, Gpr.R8, ownerGroupDacl());
+    address(use code, Gpr.R9, Gpr.R15, modeOwner());
+    beginWinCall(use code);
+    address(use code, Gpr.Rax, Gpr.R15, modeGroup());
+    winStackArgument(use code, 4, Gpr.Rax);
+    address(use code, Gpr.Rax, Gpr.R15, modeDacl());
+    winStackArgument(use code, 5, Gpr.Rax);
+    emitStackValue(use code, 6, 0); // SACL
+    address(use code, Gpr.Rax, Gpr.R15, modeDescriptor());
+    winStackArgument(use code, 7, Gpr.Rax);
+    callPreparedWin(use code, api.slot(WinFunction.GetSecurityInfo));
+    zeroExtendDword(use code, Gpr.Rax);
+}
+
+function emitFreeSecurity(use code: MachineCode, view api: WindowsApi) {
+    pushRegister(use code, Gpr.Rax);
+    load(use code, Gpr.Rcx, Gpr.R15, modeDescriptor());
+    callWin(use code, api.slot(WinFunction.LocalFree));
+    popRegister(use code, Gpr.Rax);
+}
+
+// RAX holds a full mode. The table contains the access masks for one triplet.
+function emitTripletMask(use code: MachineCode, table: i64, shift: i64) {
+    movImmediate(use code, Gpr.Rcx, shift);
+    shiftByCl(use code, Gpr.Rax, true);
+    aluImmediate(use code, Alu.And, Gpr.Rax, 7);
+    ripAddress(use code, Gpr.Rdx, table);
+    loadWordIndexed(use code, Gpr.Rax, Gpr.Rdx, Gpr.Rax, 0);
+}
+
+function emitPrincipal(use code: MachineCode, register: Gpr, principal: PermissionClass, everyone: i64) {
+    if (principal === PermissionClass.Owner) { load(use code, register, Gpr.R15, modeOwner()); }
+    else if (principal === PermissionClass.Group) { load(use code, register, Gpr.R15, modeGroup()); }
+    else { ripAddress(use code, register, everyone); }
+}
+
+function emitAddModeAce(use code: MachineCode, view api: WindowsApi, principal: PermissionClass, everyone: i64, deny: bool, failed: i64) {
+    load(use code, Gpr.R9, Gpr.R15, modeAccessMask());
+    const done = (use code).newLabel();
+    let routine = WinFunction.AddAllowedAce;
+    if (deny) {
+        aluImmediate(use code, Alu.Xor, Gpr.R9, permissionRights(7));
+        branch(use code, Condition.Equal, done); // full access in this class needs no deny
+        routine = WinFunction.AddDeniedAce;
+    } else { aluImmediate(use code, Alu.Or, Gpr.R9, baseRights(principal)); }
+    address(use code, Gpr.Rcx, Gpr.R15, modeAclScratch());
+    movImmediate(use code, Gpr.Rdx, aclRevision());
+    movImmediate(use code, Gpr.R8, 0); // applies only to this object
+    beginWinCall(use code);
+    emitPrincipal(use code, Gpr.Rax, principal, everyone);
+    winStackArgument(use code, 4, Gpr.Rax);
+    callPreparedWin(use code, api.slot(routine));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+    (use code).bind(done);
+}
+
+function emitCheckDifferentSid(use code: MachineCode, view api: WindowsApi, left: PermissionClass, right: PermissionClass, everyone: i64, unsupported: i64) {
+    emitPrincipal(use code, Gpr.Rcx, left, everyone);
+    emitPrincipal(use code, Gpr.Rdx, right, everyone);
+    callWin(use code, api.slot(WinFunction.EqualSid));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.NotEqual, unsupported);
+}
+
+function emitPermissionConstants(use code: MachineCode, table: i64, everyone: i64) {
+    (use code).bind(table);
+    let bits = 0;
+    while (bits < 8) {
+        (use code).putInteger(permissionRights(bits), 8);
+        bits = bits + 1;
+    }
+    (use code).bind(everyone);
+    // S-1-1-0, the well-known SID for Everyone.
+    (use code).putByte(1); // revision
+    (use code).putByte(1); // one subauthority
+    (use code).putInteger(0x010000000000i64, 6); // SECURITY_WORLD_SID_AUTHORITY in network order
+    (use code).putInteger(0, 4); // SECURITY_WORLD_RID
+}
+
+function emitSetAcl(use code: MachineCode, view api: WindowsApi, table: i64, everyone: i64) {
+    const failed = (use code).newLabel();
+    const unsupported = (use code).newLabel();
+    const free = (use code).newLabel();
+    const mapped = (use code).newLabel();
+    const done = (use code).newLabel();
+    emitGetSecurity(use code, view api);
+    branch(use code, Condition.NotEqual, mapped);
+    load(use code, Gpr.Rax, Gpr.R15, modeOwner());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, unsupported);
+    load(use code, Gpr.Rax, Gpr.R15, modeGroup());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, unsupported);
+    emitCheckDifferentSid(use code, view api, PermissionClass.Owner, PermissionClass.Group, everyone, unsupported);
+    emitCheckDifferentSid(use code, view api, PermissionClass.Owner, PermissionClass.Everyone, everyone, unsupported);
+    emitCheckDifferentSid(use code, view api, PermissionClass.Group, PermissionClass.Everyone, everyone, unsupported);
+    address(use code, Gpr.Rcx, Gpr.R15, modeAclScratch());
+    movImmediate(use code, Gpr.Rdx, modeAclBytes());
+    movImmediate(use code, Gpr.R8, aclRevision());
+    callWin(use code, api.slot(WinFunction.InitializeAcl));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, failed);
+    let position = 0;
+    while (position < 3) {
+        const principal = permissionClass(position);
+        const shift = (2 - position) * 3;
+        load(use code, Gpr.Rax, Gpr.R15, modeBits());
+        emitTripletMask(use code, table, shift);
+        store(use code, Gpr.Rax, Gpr.R15, modeAccessMask());
+        // A more specific class denies its omitted data rights before the next
+        // class can grant them. The preceding grants stay in force.
+        if (principal !== PermissionClass.Everyone) { emitAddModeAce(use code, view api, principal, everyone, true, failed); }
+        emitAddModeAce(use code, view api, principal, everyone, false, failed);
+        position = position + 1;
+    }
+    emitProtectedFileDacl(use code, view api, modeSecurityScratch(), modeAclScratch(), failed);
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movImmediate(use code, Gpr.Rdx, protectedDaclInformation());
+    address(use code, Gpr.R8, Gpr.R15, modeSecurityScratch());
+    callWin(use code, api.slot(WinFunction.NativeSetSecurity));
+    emitNativeFileStatus(use code, view api);
+    jump(use code, free);
+    (use code).bind(failed);
+    emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+    jump(use code, free);
+    (use code).bind(unsupported);
+    movImmediate(use code, Gpr.Rax, -95); // the object cannot distinguish the permission classes
+    (use code).bind(free);
+    emitFreeSecurity(use code, view api);
+    jump(use code, done);
+    (use code).bind(mapped);
+    emitMappedFileError(use code, false, false);
+    (use code).bind(done);
+}
+
+// RDI is the file handle and RSI is the mode. Reopen for WRITE_DAC independently
+// of the access originally requested by openRead/openCreate.
+export function emitWindowsSetFileMode(use code: MachineCode, view api: WindowsApi) {
+    const unsupported = (use code).newLabel();
+    const done = (use code).newLabel();
+    const table = (use code).newLabel();
+    const everyone = (use code).newLabel();
+    aluImmediate(use code, Alu.Compare, Gpr.Rsi, 511);
+    branch(use code, Condition.Above, unsupported);
+    store(use code, Gpr.Rsi, Gpr.R15, modeBits());
+    emitReopenHeld(use code, view api, synchronize() + readControl() + writeDacl());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, done);
+    pushRegister(use code, Gpr.Rdi);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    emitSetAcl(use code, view api, table, everyone);
+    emitClosePreservingStatus(use code, api.slot(WinFunction.CloseHandle));
+    popRegister(use code, Gpr.Rdi);
+    jump(use code, done);
+    (use code).bind(unsupported);
+    movImmediate(use code, Gpr.Rax, -95); // no setuid, setgid or sticky bit on Windows
+    jump(use code, done);
+    emitPermissionConstants(use code, table, everyone);
+    (use code).bind(done);
+}
+
+// Fetch the next record without advancing the cursor. Return its ACE type.
+function emitPeekModeAce(use code: MachineCode, view api: WindowsApi, fallback: i64) {
+    load(use code, Gpr.Rcx, Gpr.R15, modeDacl());
+    load(use code, Gpr.Rdx, Gpr.R15, modeAceIndex());
+    address(use code, Gpr.R8, Gpr.R15, modeAce());
+    callWin(use code, api.slot(WinFunction.GetAce));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, fallback);
+    load(use code, Gpr.Rdx, Gpr.R15, modeAce());
+    loadByte(use code, Gpr.Rax, Gpr.Rdx, 0); // ACE_HEADER.AceType
+}
+
+// Validate and consume the record returned by emitPeekModeAce.
+function emitConsumeModeAce(use code: MachineCode, view api: WindowsApi, everyone: i64, principal: PermissionClass, fallback: i64) {
+    loadByte(use code, Gpr.Rax, Gpr.Rdx, 1); // ACE_HEADER.AceFlags
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotEqual, fallback);
+    address(use code, Gpr.Rcx, Gpr.Rdx, 8); // SidStart follows the header and mask
+    emitPrincipal(use code, Gpr.Rdx, principal, everyone);
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.Equal, fallback);
+    callWin(use code, api.slot(WinFunction.EqualSid));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, fallback);
+    load(use code, Gpr.Rax, Gpr.R15, modeAceIndex());
+    aluImmediate(use code, Alu.Add, Gpr.Rax, 1);
+    store(use code, Gpr.Rax, Gpr.R15, modeAceIndex());
+    load(use code, Gpr.Rdx, Gpr.R15, modeAce());
+    loadDword(use code, Gpr.Rax, Gpr.Rdx, 4); // access mask
+}
+
+function emitModeAceCount(use code: MachineCode) {
+    load(use code, Gpr.Rdx, Gpr.R15, modeDacl());
+    loadDword(use code, Gpr.Rax, Gpr.Rdx, 4); // ACL.AceCount and padding
+    aluImmediate(use code, Alu.And, Gpr.Rax, 0xffff);
+}
+
+// Read only an ACL whose principals, masks and ordering represent permission
+// triplets. Other Windows ACLs have no equivalent POSIX mode.
+function emitDecodeMode(use code: MachineCode, view api: WindowsApi, table: i64, everyone: i64) {
+    const fallback = (use code).newLabel();
+    const done = (use code).newLabel();
+    load(use code, Gpr.Rdx, Gpr.R15, modeDacl());
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+    branch(use code, Condition.Equal, fallback);
+    emitModeAceCount(use code);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 3);
+    branch(use code, Condition.Below, fallback);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 5);
+    branch(use code, Condition.Above, fallback);
+    movImmediate(use code, Gpr.Rax, 0);
+    store(use code, Gpr.Rax, Gpr.R15, modeBits());
+    store(use code, Gpr.Rax, Gpr.R15, modeAceIndex());
+    let position = 0;
+    while (position < 3) {
+        const principal = permissionClass(position);
+        movImmediate(use code, Gpr.Rax, 0);
+        store(use code, Gpr.Rax, Gpr.R15, modeDeniedMask());
+        emitPeekModeAce(use code, view api, fallback);
+        if (principal !== PermissionClass.Everyone) {
+            const allow = (use code).newLabel();
+            aluImmediate(use code, Alu.Compare, Gpr.Rax, deniedAce());
+            branch(use code, Condition.NotEqual, allow);
+            emitConsumeModeAce(use code, view api, everyone, principal, fallback);
+            store(use code, Gpr.Rax, Gpr.R15, modeDeniedMask());
+            emitPeekModeAce(use code, view api, fallback);
+            (use code).bind(allow);
+        }
+        aluImmediate(use code, Alu.Compare, Gpr.Rax, allowedAce());
+        branch(use code, Condition.NotEqual, fallback);
+        emitConsumeModeAce(use code, view api, everyone, principal, fallback);
+        store(use code, Gpr.Rax, Gpr.R15, modeAccessMask());
+        // Convert the data access flags back to r/w/x.
+        movRegister(use code, Gpr.Rdx, Gpr.Rax);
+        aluImmediate(use code, Alu.And, Gpr.Rdx, readData());
+        movImmediate(use code, Gpr.Rcx, 2);
+        shiftByCl(use code, Gpr.Rdx, false);
+        movRegister(use code, Gpr.R8, Gpr.Rax);
+        aluImmediate(use code, Alu.And, Gpr.R8, writeData());
+        aluRegister(use code, Alu.Or, Gpr.Rdx, Gpr.R8);
+        aluImmediate(use code, Alu.And, Gpr.Rax, executeAccess());
+        movImmediate(use code, Gpr.Rcx, 5);
+        shiftByCl(use code, Gpr.Rax, true);
+        aluRegister(use code, Alu.Or, Gpr.Rax, Gpr.Rdx);
+        load(use code, Gpr.Rdx, Gpr.R15, modeBits());
+        movImmediate(use code, Gpr.Rcx, 3);
+        shiftByCl(use code, Gpr.Rdx, false);
+        aluRegister(use code, Alu.Or, Gpr.Rdx, Gpr.Rax);
+        store(use code, Gpr.Rdx, Gpr.R15, modeBits());
+
+        emitTripletMask(use code, table, 0);
+        aluImmediate(use code, Alu.Or, Gpr.Rax, baseRights(principal));
+        load(use code, Gpr.Rdx, Gpr.R15, modeAccessMask());
+        aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rdx);
+        branch(use code, Condition.NotEqual, fallback);
+        if (principal !== PermissionClass.Everyone) {
+            load(use code, Gpr.Rax, Gpr.R15, modeDeniedMask());
+            aluImmediate(use code, Alu.Xor, Gpr.Rdx, baseRights(principal) + permissionRights(7));
+            aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rdx);
+            branch(use code, Condition.NotEqual, fallback);
+        }
+        position = position + 1;
+    }
+    emitModeAceCount(use code);
+    load(use code, Gpr.Rdx, Gpr.R15, modeAceIndex());
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rdx);
+    branch(use code, Condition.NotEqual, fallback);
+    load(use code, Gpr.Rax, Gpr.R15, modeBits());
+    jump(use code, done);
+    (use code).bind(fallback);
+    movImmediate(use code, Gpr.Rax, -1);
+    (use code).bind(done);
+}
+
+// An attribute-only handle may lack READ_CONTROL. Ask for it by reopening
+// the same object, and keep the ordinary attribute projection if unavailable.
+export function emitWindowsPermissionBits(use code: MachineCode, view api: WindowsApi) {
+    const decode = (use code).newLabel();
+    const fallback = (use code).newLabel();
+    const done = (use code).newLabel();
+    const table = (use code).newLabel();
+    const everyone = (use code).newLabel();
+    emitGetSecurity(use code, view api);
+    branch(use code, Condition.Equal, decode);
+    emitReopenHeld(use code, view api, synchronize() + readControl());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, fallback);
+    pushRegister(use code, Gpr.Rdi);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    emitGetSecurity(use code, view api);
+    emitClosePreservingStatus(use code, api.slot(WinFunction.CloseHandle));
+    popRegister(use code, Gpr.Rdi);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotEqual, fallback);
+    (use code).bind(decode);
+    emitDecodeMode(use code, view api, table, everyone);
+    emitFreeSecurity(use code, view api);
+    jump(use code, done);
+    (use code).bind(fallback);
+    movImmediate(use code, Gpr.Rax, -1);
+    jump(use code, done);
+    emitPermissionConstants(use code, table, everyone);
+    (use code).bind(done);
+}
