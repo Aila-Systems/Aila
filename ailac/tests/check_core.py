@@ -44,6 +44,13 @@ def expect(result, status, message=b"", stdout=b""):
         assert not result.stderr, (result.args, result.stderr)
 
 
+def reference_inputs(result):
+    source_sdk = os.fsencode((REFERENCE / "stdlib").resolve()) + b"/"
+    local_sdk = os.fsencode((ROOT.parent / "stdlib").resolve()) + b"/"
+    paths = result.stdout.split(b"\0")[1:-1]  # The reference lists its executable first.
+    return [local_sdk + path[len(source_sdk):] if path.startswith(source_sdk) else path for path in paths]
+
+
 def reference_program(work):
     seed = work / "seed"
     shutil.copy2(REFERENCE / "bootstrap/seed/ailac-linux-x86_64", seed)
@@ -348,6 +355,8 @@ def check_source(profile, work, compiler):
     check_package_dependencies(profile, work, compiler, flags)
     check_sdk_dependencies(profile, work, compiler, flags)
     check_object_syntax(profile, work, compiler, flags)
+    check_value_syntax(profile, work, compiler, flags)
+    check_self_source_graph(profile, work, compiler, flags)
 
 
 def check_dependencies(profile, work, compiler, flags):
@@ -507,6 +516,13 @@ write(marker() + same());
         expect(command(main, app_manifest), 2, os.fsencode(app_manifest) + b":5:1: " + message)
     manifest(app, "app", 'name = "also-app"\n')
     expect(command(main, app_manifest), 2, os.fsencode(app_manifest) + b":4:1: duplicate manifest key or section")
+    for extra, message in (
+        ('trusted-adapters = ["std/bytes", "std/bytes"]\n', b"duplicate manifest key or section"),
+        ('trusted-adapters = ["std/unknown"]\n', b"invalid manifest value"),
+        ('trusted-adapters = ["std/bytes" "std/command"]\n', b"malformed manifest"),
+    ):
+        manifest(app, "app", extra)
+        expect(command(main, app_manifest), 2, os.fsencode(app_manifest) + b":4:1: " + message)
     print(f"{profile}: local package manifest and source ordering, alias and containment rules PASS", flush=True)
 
 
@@ -529,7 +545,7 @@ def check_sdk_dependencies(profile, work, compiler, flags):
         expect(run(compiler, "source", "dependencies", source, *options), 0, stdout=expected)
         reference = run(work / "seed", *flags, "--dependencies", source, *options)
         assert reference.returncode == 0 and not reference.stderr, reference
-        assert reference.stdout.split(b"\0", 1)[1] == expected, reference
+        assert b"\0".join(reference_inputs(reference)) + b"\0" == expected, reference
 
     installed = root / "bin"
     installed.mkdir()
@@ -631,8 +647,9 @@ write(memory[123]);
     expect(run(compiler, "source", "dependencies", source), 0, stdout=expected)
     reference = run(work / "seed", *flags, "--dependencies", source)
     assert reference.returncode == 0 and not reference.stderr, reference
-    assert reference.stdout.split(b"\0", 1)[1].startswith(expected), reference
-    assert os.fsencode(sdk / "src/internal/buffers.aila") in reference.stdout.split(b"\0"), reference
+    inputs = reference_inputs(reference)
+    assert inputs[:len(explicit)] == list(map(os.fsencode, explicit)), reference
+    assert os.fsencode(sdk / "src/internal/buffers.aila") in inputs, reference
 
     invalid = root / "invalid.aila"
     for marked, message in (
@@ -651,6 +668,88 @@ write(memory[123]);
         reference = run(work / "seed", *flags, "--check", invalid)
         assert reference.returncode == 2 and reference.stderr.splitlines()[0].removeprefix(path_prefix).startswith(diagnostic), reference
     print(f"{profile}: object syntax, two target selections and explicit std/bits imports PASS", flush=True)
+
+
+def check_value_syntax(profile, work, compiler, flags):
+    source = work / "value-syntax.aila"
+    source.write_text('''export enum ReadingStatus { Active, Missing, }
+id ReadingId;
+type Sequence = distinct ReadingId;
+record Reading schema "build.sensor" version 3 {
+    index @1: i64,
+    status @2: ReadingStatus = ReadingStatus.Missing
+    signal @4: i64 = -12;
+}
+
+function measure() -> Result<Option<i64>, i64> {
+    return Result<Option<i64>, i64>.Ok(Option<i64>.Some(65));
+}
+function unavailable() -> Option<i64> { return Option<i64>.None(); }
+const reading = Reading { status: ReadingStatus.Active, index: 1, signal: 7, };
+match reading.status {
+    ReadingStatus.Active { write(reading.signal + 58); }
+    ReadingStatus.Missing { fail(); }
+}
+const result = measure();
+match result {
+    Ok(payload) { match payload { Some(value) { write(value + 1); } None { fail(); } } }
+    Err(code) { throw code; }
+}
+let Option = 2;
+if (Option < 3) { write(67); }
+let attempt = 0;
+while (attempt < 5) {
+    attempt = attempt + 1;
+    if (attempt < 2) { continue; }
+    write(68);
+    break;
+}
+''')
+    for target in ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin"):
+        opts = ("--target", target)
+        expect(run(compiler, "source", "check", source, *opts), 0)
+        expect(run(work / "seed", *flags, "--check", source, *opts), 0)
+    app = work / "value-syntax-native"
+    built = run(work / "seed", *flags, source, "-o", app)
+    assert built.returncode == 0, built
+    expect(run(app), 0, stdout=b"ABCD")
+
+    for marked, message in (
+        ('record Reading schema "sensor" version ^0 { value @1: i64 }',
+         b"TYPE009 expected a schema name, positive version or field number"),
+        ('record Reading schema "sensor" version 1 { value @^1i64: i64 }',
+         b"TYPE009 expected a schema name, positive version or field number"),
+        ("record Reading { value: i64 = ^0; }", b"SCHEMA001 expected a numeric default for a published field"),
+        ("const value = Result<i64, i64>.^Some(1);", b"GEN002 unknown variant"),
+        ("const value = Result<i64^>.Ok(1);", b"unexpected punctuation or end of input"),
+        ("const value = Option<i64^, i64>.Some(1);", b"unexpected punctuation or end of input"),
+        ("type Sequence = ^i64;", b"expected 'distinct' in type declaration"),
+        ("^break;", b"break or continue outside a loop"),
+    ):
+        prefix, suffix = marked.split("^")
+        source.write_text(prefix + suffix)
+        path_prefix = os.fsencode(source) + b":"
+        diagnostic = f"1:{len(prefix) + 1}: ".encode() + message
+        expect(run(compiler, "source", "check", source), 2, path_prefix + diagnostic)
+        old = run(work / "seed", *flags, "--check", source)
+        assert old.returncode == 2 and old.stderr.splitlines()[0].removeprefix(path_prefix).startswith(diagnostic), old
+    print(f"{profile}: records, enums, nested variants, match and loop control match the reference PASS", flush=True)
+
+
+def check_self_source_graph(profile, work, compiler, flags):
+    source = ROOT / "src/main.aila"
+    manifest = ROOT / "aila.toml"
+    lowered_dependency = os.fsencode(ROOT.parent / "stdlib/src/internal/generic-collections.aila")
+    for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+                   "x86_64-pc-windows-msvc", "aarch64-apple-darwin"):
+        options = ("--manifest-path", manifest, "--target", target)
+        old = run(work / "seed", *flags, "--dependencies", source, *options)
+        assert old.returncode == 0, old
+        paths = reference_inputs(old)
+        assert paths[-1:] == [lowered_dependency], old
+        expected = b"\0".join(paths[:-1]) + b"\0"
+        expect(run(compiler, "source", "dependencies", source, *options), 0, stdout=expected)
+    print(f"{profile}: all five self-host source dependency graphs match explicit reference inputs PASS", flush=True)
 
 
 def check_import_syntax(profile, work, compiler, flags):
