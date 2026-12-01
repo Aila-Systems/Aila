@@ -1,0 +1,297 @@
+import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, call, copyByteString, jump, load, loadByte,
+    movImmediate, movRegister, popRegister, pushRegister, store, storeByte } from "../../backend/x86-64/encode.aila";
+import { resourceFieldOffset, socketFamilyField } from "../../core/resource_layout.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { descriptorScratch } from "../linux/layout.aila";
+import { LinuxSystemCall } from "../linux/syscall_numbers.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, winStackArgument, zeroExtendDword } from "./abi.aila";
+import { emitFileError } from "./errors.aila";
+import { socketControl, socketDatagramBytes, socketDatagramScratch, winsockActive } from "./layout.aila";
+import { emitSocketIntResult, emitSocketLastError } from "./winsock_errors.aila";
+import { emitWindowsSocketPoll } from "./winsock_poll.aila";
+
+function windowsIpv6Family() -> i64 { return 23; }
+function portableIpv6Family() -> i64 { return 10; }
+function nonblockingControl() -> i64 { return 0x8004667ei64; } // FIONBIO
+
+function emitSocketClose(use code: MachineCode, view api: WindowsApi) {
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    callWin(use code, api.slot(WinFunction.SocketClose));
+    emitSocketIntResult(use code, view api);
+}
+
+function emitSocketSetup(use code: MachineCode, view api: WindowsApi, accepted: bool) {
+    const nonblocking = (use code).newLabel();
+    const closeFailed = (use code).newLabel();
+    const ready = (use code).newLabel();
+    const done = (use code).newLabel();
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, -1);
+    branch(use code, Condition.NotEqual, nonblocking);
+    emitSocketLastError(use code, view api);
+    jump(use code, done);
+    (use code).bind(nonblocking);
+    pushRegister(use code, Gpr.Rdi);
+    movRegister(use code, Gpr.Rdi, Gpr.Rax);
+    if (accepted) {
+        const privateHandle = (use code).newLabel();
+        movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+        movImmediate(use code, Gpr.Rdx, 1); // HANDLE_FLAG_INHERIT
+        movImmediate(use code, Gpr.R8, 0);
+        callWin(use code, api.slot(WinFunction.SetHandleInformation));
+        zeroExtendDword(use code, Gpr.Rax);
+        branch(use code, Condition.NotEqual, privateHandle);
+        emitFileError(use code, api.slot(WinFunction.LastError), false, false);
+        jump(use code, closeFailed);
+        (use code).bind(privateHandle);
+    }
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movImmediate(use code, Gpr.Rdx, nonblockingControl());
+    address(use code, Gpr.R8, Gpr.R15, socketControl());
+    movImmediate(use code, Gpr.Rax, 1);
+    store(use code, Gpr.Rax, Gpr.R8, 0);
+    callWin(use code, api.slot(WinFunction.SocketControl));
+    emitSocketIntResult(use code, view api);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.NotSign, ready);
+    (use code).bind(closeFailed);
+    pushRegister(use code, Gpr.Rax);
+    emitSocketClose(use code, view api);
+    popRegister(use code, Gpr.Rax);
+    popRegister(use code, Gpr.Rdi);
+    jump(use code, done);
+    (use code).bind(ready);
+    movRegister(use code, Gpr.Rax, Gpr.Rdi);
+    popRegister(use code, Gpr.Rdi);
+    (use code).bind(done);
+}
+
+function emitSocketOpen(use code: MachineCode, view api: WindowsApi) {
+    const start = (use code).newLabel();
+    const initialized = (use code).newLabel();
+    const open = (use code).newLabel();
+    const family = (use code).newLabel();
+    const done = (use code).newLabel();
+    load(use code, Gpr.Rax, Gpr.R15, winsockActive());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, start);
+    jump(use code, open);
+    (use code).bind(start);
+    movImmediate(use code, Gpr.Rcx, 0x0202); // Winsock 2.2
+    address(use code, Gpr.Rdx, Gpr.R15, descriptorScratch());
+    callWin(use code, api.slot(WinFunction.SocketStartup));
+    zeroExtendDword(use code, Gpr.Rax);
+    branch(use code, Condition.Equal, initialized);
+    call(use code, api.socketError()); // WSAStartup returns its error directly.
+    jump(use code, done);
+    (use code).bind(initialized);
+    movImmediate(use code, Gpr.Rax, 1);
+    store(use code, Gpr.Rax, Gpr.R15, winsockActive());
+    (use code).bind(open);
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, portableIpv6Family());
+    branch(use code, Condition.NotEqual, family);
+    movImmediate(use code, Gpr.Rcx, windowsIpv6Family());
+    (use code).bind(family);
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    aluImmediate(use code, Alu.And, Gpr.Rdx, 0xff); // strip Linux atomic socket creation flags
+    movImmediate(use code, Gpr.R8, 0); // default protocol
+    movImmediate(use code, Gpr.R9, 0); // no provider override
+    beginWinCall(use code);
+    movImmediate(use code, Gpr.Rax, 0); // default group
+    winStackArgument(use code, 4, Gpr.Rax);
+    movImmediate(use code, Gpr.Rax, 0x80); // WSA_FLAG_NO_HANDLE_INHERIT
+    winStackArgument(use code, 5, Gpr.Rax);
+    callPreparedWin(use code, api.slot(WinFunction.SocketOpen));
+    emitSocketSetup(use code, view api, false);
+    (use code).bind(done);
+}
+
+function emitSocketName(use code: MachineCode, view api: WindowsApi) {
+    const ok = (use code).newLabel();
+    const unboundIpv4 = (use code).newLabel();
+    const unbound = (use code).newLabel();
+    const unsupported = (use code).newLabel();
+    const done = (use code).newLabel();
+    load(use code, Gpr.R9, Gpr.Rax, resourceFieldOffset(socketFamilyField()));
+    pushRegister(use code, Gpr.R9);
+    pushRegister(use code, Gpr.Rdx);
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movRegister(use code, Gpr.R8, Gpr.Rdx);
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    callWin(use code, api.slot(WinFunction.SocketName));
+    emitSocketIntResult(use code, view api);
+    popRegister(use code, Gpr.Rdx);
+    popRegister(use code, Gpr.R9);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, ok);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, -22); // getsockname requires a bound socket on Windows
+    branch(use code, Condition.NotEqual, done);
+    aluImmediate(use code, Alu.Compare, Gpr.R9, 2);
+    branch(use code, Condition.Equal, unboundIpv4);
+    aluImmediate(use code, Alu.Compare, Gpr.R9, portableIpv6Family());
+    branch(use code, Condition.NotEqual, unsupported);
+    movImmediate(use code, Gpr.R8, 28); // sockaddr_in6
+    jump(use code, unbound);
+    (use code).bind(unboundIpv4);
+    movImmediate(use code, Gpr.R8, 16); // sockaddr_in
+    (use code).bind(unbound);
+    store(use code, Gpr.R9, Gpr.Rsi, 0); // family and a zero port
+    store(use code, Gpr.R8, Gpr.Rdx, 0);
+    movImmediate(use code, Gpr.Rax, 0);
+    jump(use code, done);
+    (use code).bind(unsupported);
+    movImmediate(use code, Gpr.Rax, -97);
+    jump(use code, done);
+    (use code).bind(ok);
+    loadByte(use code, Gpr.R9, Gpr.Rsi, 0);
+    aluImmediate(use code, Alu.Compare, Gpr.R9, windowsIpv6Family());
+    branch(use code, Condition.NotEqual, done);
+    movImmediate(use code, Gpr.R9, portableIpv6Family());
+    storeByte(use code, Gpr.R9, Gpr.Rsi, 0);
+    (use code).bind(done);
+}
+
+function emitSocketOption(use code: MachineCode, view api: WindowsApi, get: bool) {
+    const done = (use code).newLabel();
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    if (get) {
+        // SocketCall gets the pending connect error. The caller treats its
+        // output as a native-independent positive errno.
+        pushRegister(use code, Gpr.R10);
+        movRegister(use code, Gpr.Rax, Gpr.R8); // option length pointer
+        movImmediate(use code, Gpr.Rdx, 0xffff); // SOL_SOCKET
+        movImmediate(use code, Gpr.R8, 0x1007); // SO_ERROR
+    } else {
+        // SocketCall sets IPV6_V6ONLY when creating an IPv6 socket.
+        movImmediate(use code, Gpr.Rdx, 41); // IPPROTO_IPV6
+        movImmediate(use code, Gpr.R8, 27); // IPV6_V6ONLY
+    }
+    movRegister(use code, Gpr.R9, Gpr.R10);
+    beginWinCall(use code);
+    if (get) {
+        winStackArgument(use code, 4, Gpr.Rax);
+        callPreparedWin(use code, api.slot(WinFunction.SocketGetOption));
+    } else {
+        movImmediate(use code, Gpr.Rax, 4);
+        winStackArgument(use code, 4, Gpr.Rax);
+        callPreparedWin(use code, api.slot(WinFunction.SocketSetOption));
+    }
+    emitSocketIntResult(use code, view api);
+    if (get) {
+        popRegister(use code, Gpr.Rdx);
+        aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+        branch(use code, Condition.Sign, done);
+        load(use code, Gpr.Rax, Gpr.Rdx, 0);
+        zeroExtendDword(use code, Gpr.Rax);
+        call(use code, api.socketError());
+        movImmediate(use code, Gpr.Rcx, 0);
+        aluRegister(use code, Alu.Subtract, Gpr.Rcx, Gpr.Rax);
+        store(use code, Gpr.Rcx, Gpr.Rdx, 0);
+        movImmediate(use code, Gpr.Rax, 0);
+    }
+    (use code).bind(done);
+}
+
+function emitSocketTransfer(use code: MachineCode, view api: WindowsApi, reading: bool) {
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movRegister(use code, Gpr.R8, Gpr.Rdx);
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    movImmediate(use code, Gpr.R9, 0);
+    if (!reading) {
+        callWin(use code, api.slot(WinFunction.SocketSend));
+        emitSocketIntResult(use code, view api);
+        return;
+    }
+    const stream = (use code).newLabel();
+    const copying = (use code).newLabel();
+    const done = (use code).newLabel();
+    aluRegister(use code, Alu.Test, Gpr.R10, Gpr.R10); // shared MSG_TRUNC request
+    branch(use code, Condition.Equal, stream);
+
+    // Winsock discards a truncated datagram and returns WSAEMSGSIZE, with
+    // no original size. Read into a full UDP scratch buffer and commit only
+    // the prefix requested by SocketCall while returning the original size.
+    pushRegister(use code, Gpr.R8);
+    address(use code, Gpr.Rdx, Gpr.R15, socketDatagramScratch());
+    movImmediate(use code, Gpr.R8, socketDatagramBytes());
+    callWin(use code, api.slot(WinFunction.SocketReceive));
+    emitSocketIntResult(use code, view api);
+    popRegister(use code, Gpr.Rcx);
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Sign, done);
+    aluRegister(use code, Alu.Compare, Gpr.Rcx, Gpr.Rax);
+    branch(use code, Condition.BelowOrEqual, copying);
+    movRegister(use code, Gpr.Rcx, Gpr.Rax);
+    (use code).bind(copying);
+    pushRegister(use code, Gpr.Rdi);
+    pushRegister(use code, Gpr.Rsi);
+    movRegister(use code, Gpr.Rdi, Gpr.Rsi);
+    address(use code, Gpr.Rsi, Gpr.R15, socketDatagramScratch());
+    copyByteString(use code);
+    popRegister(use code, Gpr.Rsi);
+    popRegister(use code, Gpr.Rdi);
+    jump(use code, done);
+    (use code).bind(stream);
+    callWin(use code, api.slot(WinFunction.SocketReceive));
+    emitSocketIntResult(use code, view api);
+    (use code).bind(done);
+}
+
+function emitSimpleSocketCall(use code: MachineCode, view api: WindowsApi, procedure: WinFunction) {
+    movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movRegister(use code, Gpr.R8, Gpr.Rdx);
+    movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+    callWin(use code, api.slot(procedure));
+    emitSocketIntResult(use code, view api);
+    if (procedure === WinFunction.SocketConnect) {
+        const done = (use code).newLabel();
+        aluImmediate(use code, Alu.Compare, Gpr.Rax, -11); // WSAEWOULDBLOCK means connect is pending
+        branch(use code, Condition.NotEqual, done);
+        movImmediate(use code, Gpr.Rax, -115);
+        (use code).bind(done);
+    }
+}
+
+// The shared kernel call ABI preserves argument registers other than RCX
+// and R11. Win64 imports also clobber RDX, R8, R9 and R10.
+export function emitWindowsSocketService(use code: MachineCode, view api: WindowsApi, service: LinuxSystemCall) {
+    pushRegister(use code, Gpr.Rdx);
+    pushRegister(use code, Gpr.R8);
+    pushRegister(use code, Gpr.R9);
+    pushRegister(use code, Gpr.R10);
+    if (service === LinuxSystemCall.Socket) { emitSocketOpen(use code, view api); }
+    else if (service === LinuxSystemCall.CloseSocket) { emitSocketClose(use code, view api); }
+    else if (service === LinuxSystemCall.Accept) {
+        movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+        movImmediate(use code, Gpr.Rdx, 0);
+        movImmediate(use code, Gpr.R8, 0);
+        callWin(use code, api.slot(WinFunction.SocketAccept));
+        emitSocketSetup(use code, view api, true);
+    } else if (service === LinuxSystemCall.GetName) { emitSocketName(use code, view api); }
+    else if (service === LinuxSystemCall.SetOption) { emitSocketOption(use code, view api, false); }
+    else if (service === LinuxSystemCall.GetOption) { emitSocketOption(use code, view api, true); }
+    else if (service === LinuxSystemCall.Poll) { emitWindowsSocketPoll(use code, view api); }
+    else if (service === LinuxSystemCall.SendTo) { emitSocketTransfer(use code, view api, false); }
+    else if (service === LinuxSystemCall.ReceiveFrom) { emitSocketTransfer(use code, view api, true); }
+    else if (service === LinuxSystemCall.Bind) { emitSimpleSocketCall(use code, view api, WinFunction.SocketBind); }
+    else if (service === LinuxSystemCall.Connect) { emitSimpleSocketCall(use code, view api, WinFunction.SocketConnect); }
+    else if (service === LinuxSystemCall.Listen) { emitSimpleSocketCall(use code, view api, WinFunction.SocketListen); }
+    else if (service === LinuxSystemCall.Shutdown) { emitSimpleSocketCall(use code, view api, WinFunction.SocketShutdown); }
+    else { throw -38; }
+    popRegister(use code, Gpr.R10);
+    popRegister(use code, Gpr.R9);
+    popRegister(use code, Gpr.R8);
+    popRegister(use code, Gpr.Rdx);
+}
+
+export function emitWinsockCleanup(use code: MachineCode, view api: WindowsApi) {
+    if (api.socketError() < 0) { return; }
+    const done = (use code).newLabel();
+    load(use code, Gpr.Rax, Gpr.R15, winsockActive());
+    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+    branch(use code, Condition.Equal, done);
+    pushRegister(use code, Gpr.Rdi); // Core's process exit status
+    callWin(use code, api.slot(WinFunction.SocketCleanup));
+    popRegister(use code, Gpr.Rdi);
+    (use code).bind(done);
+}

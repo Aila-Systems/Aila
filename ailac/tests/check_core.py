@@ -2942,13 +2942,13 @@ if (!result.started() || result.error() || result.exitCode() !== 0 ||
     print(f"{profile}: child-capture launch, streams, environment, timeout, cleanup and safe grant PASS", flush=True)
 
 
-def check_socket_sources(profile, work, compiler, flags, *, target=(), runner=()):
+def check_socket_sources(profile, work, compiler, flags, *, target=(), runner=(), descriptor_limit=True, suffix=""):
     import resource
 
     seed = work / "seed"
     source = work / "socket-values.aila"
     reference = work / "reference-socket-values"
-    binary = work / "socket-values"
+    binary = work / f"socket-values{suffix}"
     data = work / "socket-values-data"
     data.write_bytes(b"A")
     cases = (
@@ -3068,14 +3068,30 @@ if ((use reader).close() !== 0 || (use reader).close() !== 0 || (use writer).clo
 try { (use reader).read(use output, 0); fail(); } catch (reason) { if (reason !== -9) { fail(); } }
 write(65);
 ''',
+        '''import { tcp4, bindIpv4, localPort, connectIpv4, finishConnect, waitSocket } from "std/socket";
+const loopback = 2130706433;
+const reserved = tcp4();
+if (bindIpv4(use reserved, loopback, 0) !== 0) { fail(); }
+const client = tcp4();
+try {
+    if (!connectIpv4(use client, loopback, localPort(use reserved))) {
+        if (waitSocket(use client, 4, 1000) === 0) { fail(); }
+        finishConnect(use client);
+    }
+    fail();
+} catch (reason) { if (reason !== -111) { throw reason; } }
+write(65);
+''',
     )
-    for program in cases:
+    for index, program in enumerate(cases):
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
         expect(run(compiler, "source", "compile", source, binary, *target), 0)
         for executable in ((reference,), (*runner, binary)):
-            expect(run(*executable, cwd=work,
-                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))), 0, stdout=b"A")
+            limit = executable == (reference,) or descriptor_limit
+            result = run(*executable, cwd=work, preexec_fn=(
+                (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))) if limit else None))
+            assert (result.returncode, result.stdout, result.stderr) == (0, b"A", b""), (index, result)
     print(f"{profile}: {len(cases)} differential socket programs, loopback traffic and descriptor cleanup PASS", flush=True)
 
 

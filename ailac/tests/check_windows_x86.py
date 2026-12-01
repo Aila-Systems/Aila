@@ -8,7 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_core import (ROOT, build_lowered_verifier, check_file_sources, check_float_sources,
-                        check_native_file_streams, check_owned_resource_diagnostics, expect, flow_fixture, run)
+                        check_native_file_streams, check_owned_resource_diagnostics, check_socket_sources,
+                        expect, flow_fixture, run)
 from native_scalar_cases import SCALAR_CASES
 
 
@@ -218,6 +219,8 @@ def check(compiler, runner, profile):
 
         check_file_sources(profile, work, compiler, flags, target=target, runner=(runner,),
                            descriptor_limit=False, suffix=".exe", native_link=native_link)
+        check_socket_sources(profile, work, compiler, flags, target=target, runner=(runner,),
+                             descriptor_limit=False, suffix=".exe")
         verifier = build_lowered_verifier(work, flags)
         opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
         check_native_file_streams(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
