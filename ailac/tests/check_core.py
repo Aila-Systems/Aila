@@ -580,6 +580,7 @@ def check_source(profile, work, compiler):
     check_object_ownership(profile, work, compiler, flags)
     check_byte_sources(profile, work, compiler, flags)
     check_argument_sources(profile, work, compiler, flags)
+    check_immutable_utf8(profile, work, compiler, flags)
     check_text_sources(profile, work, compiler, flags)
     check_buffer_sources(profile, work, compiler, flags)
     check_file_sources(profile, work, compiler, flags)
@@ -2081,13 +2082,14 @@ write(byteAt(65));
     print(f"{profile}: {len(cases)} differential byte value programs and {len(errors)} diagnostics PASS", flush=True)
 
 
-def check_argument_sources(profile, work, compiler, flags):
+def check_argument_sources(profile, work, compiler, flags, *, target=(), runner=(), typed=True):
     source = work / "arguments.aila"
     binary = work / "arguments"
     reference = work / "reference-arguments"
     seed = work / "seed"
     source.write_text(r'''
 import { bytesFromCells as snapshot, findByte } from "std/bytes";
+import { readI64LeAt } from "std/binary";
 
 function first() -> i64 { write(65); return 12; }
 function second() -> i64 { write(66); return 1; }
@@ -2119,18 +2121,28 @@ if (findByte(bytes, 195, 1) !== 1 || findByte(bytes, 0, 1) !== -1 || findByte(by
 try { findByte(bytes, 256, -1); fail(); } catch (reason) { if (reason !== -22) { fail(); } }
 try { findByte(bytes, 169, -1); fail(); } catch (reason) { if (reason !== -2101) { fail(); } }
 try { findByte(bytes, 169, 4); fail(); } catch (reason) { if (reason !== -2101) { fail(); } }
+const packed = Bytes("_abcdefgh");
+if (readI64LeAt(packed, 1) !== 0x6867666564636261i64) { fail(); }
+try { readI64LeAt(packed, 2); fail(); } catch (reason) { if (reason !== -61) { fail(); } }
+try { readI64LeAt(packed, 9); fail(); } catch (reason) { if (reason !== -61) { fail(); } }
+try { readI64LeAt(packed, 10); fail(); } catch (reason) { if (reason !== -2101) { fail(); } }
+try { readI64LeAt(packed, -1); fail(); } catch (reason) { if (reason !== -2101) { fail(); } }
 write(67);
 ''')
     expect(run(seed, *flags, source, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", source, binary), 0)
-    for image in (reference, binary):
-        expect(run(image, "Bé", ""), 0, stdout=b"ABC")
+    expect(run(compiler, "source", "compile", source, binary, *target), 0)
+    expect(run(reference, "Bé", ""), 0, stdout=b"ABC")
+    expect(run(*runner, binary, "Bé", ""), 0, stdout=b"ABC")
 
     source.write_text("copyBytes(0, missing);\n")
     diagnostic = b"1:14: copyBytes expects a string literal"
     seed_result = run(seed, *flags, "--check", source)
     assert seed_result.returncode == 2 and seed_result.stderr.splitlines()[0].endswith(diagnostic), seed_result
-    expect(run(compiler, "source", "compile", source, binary), 2, os.fsencode(source) + b":" + diagnostic)
+    expect(run(compiler, "source", "compile", source, binary, *target), 2, os.fsencode(source) + b":" + diagnostic)
+
+    if not typed:
+        print(f"{profile}: argument cells, byte snapshots, byte search and little-endian reads match the reference PASS", flush=True)
+        return
 
     spans = ROOT.parent / "stdlib/tests/byte-spans.aila"
     expect(run(seed, *flags, spans, "-o", reference), 0)
@@ -2185,6 +2197,69 @@ write(65);
           flush=True)
 
 
+def utf8_cases():
+    rng = random.Random(72)
+    corpus = [b"", b"01234567" * 7, b"\0" * 64, b"a" * 60 + b"\xf4\x8f\xbf\xbf"]
+    for prefix in range(25):
+        for sample in (b"\x80", b"\xc0\xbf", b"\xc2", b"\xe0\x80\xbf", b"\xed\xa0\x80",
+                       b"\xf0\x8f\xbf\xbf", b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80",
+                       b"\x00\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80\xf4\x8f\xbf\xbf"):
+            corpus.append(b"a" * prefix + sample)
+    for _ in range(900):
+        size = rng.randrange(1, 21)
+        corpus.append(b"a" * rng.randrange(33) + bytes(rng.randrange(256) for _ in range(size)))
+        scalars = [rng.randrange(0x110000) for _ in range(rng.randrange(1, 8))]
+        corpus.append("".join(chr(cp) for cp in scalars if not 0xD800 <= cp <= 0xDFFF).encode())
+    expected = bytearray()
+    for sample in corpus:
+        result = -1
+        try:
+            sample.decode()
+        except UnicodeDecodeError as error:
+            result = error.start
+        expected.append(result + 1)
+    input_bytes = b"".join(bytes([len(sample)]) + sample for sample in corpus)
+    return input_bytes, bytes(expected)
+
+
+def check_immutable_utf8(profile, work, compiler, flags, *, target=(), runner=()):
+    source = work / "utf8-byte-spans.aila"
+    binary = work / "utf8-byte-spans"
+    reference = work / "reference-utf8-byte-spans"
+    source.write_text('''
+import { bytesFromCells } from "std/bytes";
+import { utf8ErrorOffset } from "std/string";
+let count = read();
+while (count >= 0) {
+    let index = 0;
+    while (index < count) {
+        memory[1000 + index] = read();
+        index = index + 1;
+    }
+    write(utf8ErrorOffset(bytesFromCells(1000, count)) + 1);
+    count = read();
+}
+''')
+    input_bytes, expected = utf8_cases()
+    expect(run(work / "seed", *flags, source, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", source, binary, *target), 0)
+    expect(run(reference, input=input_bytes), 0, stdout=expected)
+    expect(run(*runner, binary, input=input_bytes), 0, stdout=expected)
+
+    package = work / "safe-utf8"
+    sources = package / "src"
+    sources.mkdir(parents=True)
+    manifest = package / "aila.toml"
+    manifest.write_text('[package]\nname = "safe-utf8"\nversion = "1.0.0"\nmode = "safe"\n')
+    (sources / "main.aila").write_text('import { utf8ErrorOffset } from "std/string";\n'
+                                      'if (utf8ErrorOffset(Bytes("é")) !== -1) { fail(); }\nwrite(65);\n')
+    expect(run(work / "seed", *flags, "--package", "--manifest-path", manifest, "-o", reference), 0)
+    expect(run(compiler, "--package", "--manifest-path", manifest, "-o", binary, *target), 0)
+    expect(run(reference), 0, stdout=b"A")
+    expect(run(*runner, binary), 0, stdout=b"A")
+    print(f"{profile}: {len(expected)} immutable UTF-8 spans and safe SDK entry match the reference PASS", flush=True)
+
+
 def check_text_sources(profile, work, compiler, flags):
     seed = work / "seed"
     binary = work / "sdk-test"
@@ -2216,27 +2291,8 @@ while (size >= 0) {
     size = read();
 }
 ''')
-    rng = random.Random(72)
-    corpus = [b"", b"01234567" * 7, b"\0" * 64, b"a" * 60 + b"\xf4\x8f\xbf\xbf"]
-    for prefix in range(25):
-        for sample in (b"\x80", b"\xc0\xbf", b"\xc2", b"\xe0\x80\xbf", b"\xed\xa0\x80",
-                       b"\xf0\x8f\xbf\xbf", b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80",
-                       b"\x00\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80\xf4\x8f\xbf\xbf"):
-            corpus.append(b"a" * prefix + sample)
-    for _ in range(900):
-        size = rng.randrange(1, 21)
-        corpus.append(b"a" * rng.randrange(33) + bytes(rng.randrange(256) for _ in range(size)))
-        scalars = [rng.randrange(0x110000) for _ in range(rng.randrange(1, 8))]
-        corpus.append("".join(chr(cp) for cp in scalars if not 0xD800 <= cp <= 0xDFFF).encode())
-    expected = bytearray()
-    for sample in corpus:
-        result = -1
-        try:
-            sample.decode()
-        except UnicodeDecodeError as error:
-            result = error.start
-        expected.extend([result + 1] * 2)
-    input_bytes = b"".join(bytes([len(sample)]) + sample for sample in corpus)
+    input_bytes, expected = utf8_cases()
+    expected = bytes(value for offset in expected for value in (offset, offset))
     expect(run(seed, *flags, source, "-o", reference), 0)
     expect(run(compiler, "source", "compile", source, binary), 0)
     for image in (reference, binary):
@@ -2255,7 +2311,7 @@ write(65);
     for image in (reference, binary):
         expect(run(image), 77, b"written stderr")
 
-    print(f"{profile}: {len(tests)} SDK tests, {len(corpus)} UTF-8 spans and explicit process exit PASS", flush=True)
+    print(f"{profile}: {len(tests)} SDK tests, {len(expected) // 2} UTF-8 spans and explicit process exit PASS", flush=True)
 
 
 def check_buffer_sources(profile, work, compiler, flags):

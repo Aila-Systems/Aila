@@ -11,7 +11,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_core import (
-    ROOT, build_lowered_verifier, check_byte_sources, check_file_sources, check_float_sources, check_native_bytes, check_native_records, check_owned_resource_diagnostics, check_raw_arenas,
+    ROOT, build_lowered_verifier, check_argument_sources, check_byte_sources, check_file_sources, check_float_sources,
+    check_immutable_utf8, check_native_bytes, check_native_records, check_owned_resource_diagnostics, check_raw_arenas,
     check_raw_files, check_raw_process, check_record_sources, check_stream_paths, expect, flow_fixture, run,
 )
 
@@ -38,7 +39,8 @@ def check_value_runtime(profile, work, compiler, runner, flags, catalog):
     check_native_records(profile, work, verifier, opcodes, target=ARM, runner=(runner,))
     check_native_bytes(profile, work, verifier, opcodes, target=ARM, runner=(runner,))
     check_owned_resource_diagnostics(profile, work, verifier, opcodes, target=ARM, runner=(runner,))
-    for check_sources in (check_float_sources, check_record_sources, check_byte_sources):
+    check_argument_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,), typed=False)
+    for check_sources in (check_float_sources, check_record_sources, check_byte_sources, check_immutable_utf8):
         check_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
 
 
