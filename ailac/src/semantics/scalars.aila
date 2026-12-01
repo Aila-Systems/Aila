@@ -3,12 +3,14 @@ import { decimalLiteralBits } from "std/float";
 import { String, decodeUtf8 } from "std/string";
 import { coreArgumentLimit } from "../core/slots.aila";
 import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
+import { DependencyGraph } from "../package/graph.aila";
+import { sdkOwner } from "../package/sdk.aila";
 import { SourceFile } from "../source/files.aila";
 import { SourceSpan } from "../source/span.aila";
 import { SourceUnits, UnitDiagnostic } from "../source/units.aila";
 import { decodeSourceString, digitValue } from "../syntax/literals.aila";
 import { SyntaxOperator, sourceOperator } from "../syntax/operators.aila";
-import { SyntaxKind, SyntaxTree, classDeclaration, enumDeclaration, functionDeclaration, methodDeclaration } from "../syntax/tree.aila";
+import { SyntaxKind, SyntaxTree, classDeclaration, enumDeclaration, functionDeclaration, methodDeclaration, objectDeclaration, protocolDeclaration } from "../syntax/tree.aila";
 import { ClassCatalog } from "./classes.aila";
 import { EnumCatalog } from "./enums.aila";
 import { checkConstructorInitialization } from "./initialization.aila";
@@ -53,7 +55,7 @@ function recordType(view tree: SyntaxTree, kind: ValueType) -> bool {
 }
 
 function objectType(view tree: SyntaxTree, kind: ValueType) -> bool {
-    return kind.identity >= 0 && classDeclaration(tree.kind(kind.identity));
+    return kind.identity >= 0 && objectDeclaration(tree.kind(kind.identity));
 }
 
 function typeOf(view facts: ScalarFacts, node: i64) -> ValueType {
@@ -82,6 +84,7 @@ class ScalarAnalysis {
     names: NameBindings;
     definitions: NameBindings;
     typeNames: HashMap<i64, Bytes>;
+    qualifiedNames: HashMap<i64, Bytes>;
     enums: EnumCatalog;
     records: RecordCatalog;
     classes: ClassCatalog;
@@ -101,12 +104,14 @@ class ScalarAnalysis {
         const names = new NameBindings(nodes);
         const definitions = new NameBindings(nodes);
         const typeNames = new HashMap<i64, Bytes> (nodes);
+        const qualifiedNames = new HashMap<i64, Bytes> (nodes);
         const enums = new EnumCatalog(nodes);
         const records = new RecordCatalog(nodes);
         const classes = new ClassCatalog(nodes);
         self.names = give names;
         self.definitions = give definitions;
         self.typeNames = give typeNames;
+        self.qualifiedNames = give qualifiedNames;
         self.enums = give enums;
         self.records = give records;
         self.classes = give classes;
@@ -195,13 +200,24 @@ class ScalarAnalysis {
         self.currentConstructor = constructor;
     }
 
-    public method visibleClass(view self, view tree: SyntaxTree, identity: i64, start: i64) -> bool {
-        return identity >= 0 && classDeclaration(tree.kind(identity)) &&
+    public method visibleObject(view self, view tree: SyntaxTree, identity: i64, start: i64) -> bool {
+        return identity >= 0 && objectDeclaration(tree.kind(identity)) &&
             (self.classes.owner(identity) !== self.unitId || tree.start(identity) < start);
     }
 
     public method classMember(view self, identity: i64, view file: SourceFile, view tree: SyntaxTree, start: i64, end: i64, method: bool) -> i64 {
         return self.classes.find(identity, view file, view tree, start, end, method);
+    }
+
+    public method objectUnit(view self, identity: i64) -> i64 { return self.classes.owner(identity); }
+
+    public method nameObject(use self, identity: i64, scope: Bytes, name: Bytes) {
+        (use self).nameType(identity, name);
+        const qualified = Buffer.bytes(byteLength(scope) + 2 + byteLength(name));
+        appendBytes(use qualified, scope);
+        appendBytes(use qualified, Bytes("::"));
+        appendBytes(use qualified, name);
+        (use self.qualifiedNames).put(identity, freeze(give qualified));
     }
 
     public method constructor(view self, identity: i64) -> i64 { return self.classes.constructor(identity); }
@@ -217,6 +233,13 @@ class ScalarAnalysis {
         match self.typeNames.get(kind.identity) {
             Some(name) { return name; }
             None { throw -22; }
+        }
+    }
+
+    method diagnosticTypeName(view self, kind: ValueType) -> Bytes {
+        match self.qualifiedNames.get(kind.identity) {
+            Some(name) { return name; }
+            None { return self.typeName(kind); }
         }
     }
 
@@ -256,8 +279,8 @@ class ScalarAnalysis {
     }
 
     public method rejectType(use self, issue: SourceIssue, expected: ValueType, actual: ValueType, start: i64, end: i64) {
-        self.expectedType = self.typeName(expected);
-        self.actualType = self.typeName(actual);
+        self.expectedType = self.diagnosticTypeName(expected);
+        self.actualType = self.diagnosticTypeName(actual);
         (use self).reject(issue, start, end);
     }
 
@@ -307,10 +330,19 @@ function diagnosticStart(view units: SourceUnits, view tree: SyntaxTree, unit: i
     return tree.start(node);
 }
 
-function requireType(view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis, node: i64,
+function requireType(view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis, view facts: ScalarFacts, node: i64,
     expected: ValueType, actual: ValueType) {
         if (sameType(expected, actual) || (isPrimitive(expected, ScalarType.I64) && isPrimitive(actual, ScalarType.Boolean))) { return; }
         const start = diagnosticStart(view units, view tree, analysis.unit(), node);
+        const conformance = facts.conformanceIndex(expected.identity, actual.identity);
+        if (conformance >= 0) {
+            const declaringUnit = facts.conformanceUnit(conformance);
+            // A local impl takes effect at its declaration. An imported class
+            // carries the conformances declared in its own defining unit.
+            if (declaringUnit === analysis.unit()) {
+                if (facts.conformancePosition(conformance) < start) { return; }
+            } else if (declaringUnit === analysis.objectUnit(actual.identity)) { return; }
+        }
         (use analysis).rejectType(SourceIssue.ScalarTypeMismatch, expected, actual, start, tree.end(node));
     }
 
@@ -360,13 +392,13 @@ function checkReal(view file: SourceFile, view tree: SyntaxTree, use facts: Scal
     return kind;
 }
 
-function requireCondition(view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis, node: i64, actual: ValueType) {
+function requireCondition(view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis, view facts: ScalarFacts, node: i64, actual: ValueType) {
     if (enumType(view tree, actual)) {
         const name = analysis.typeName(actual);
         const start = diagnosticStart(view units, view tree, analysis.unit(), node);
         (use analysis).rejectSubject(SourceIssue.EnumCondition, start, tree.end(node), name);
     }
-    requireType(view units, view tree, use analysis, node, primitiveType(ScalarType.I64), actual);
+    requireType(view units, view tree, use analysis, view facts, node, primitiveType(ScalarType.I64), actual);
 }
 
 function requireValue(view tree: SyntaxTree, use analysis: ScalarAnalysis, node: i64, kind: ValueType) {
@@ -485,7 +517,7 @@ function checkCallParameters(view units: SourceUnits, view tree: SyntaxTree, use
             if (isPrimitive(expected, ScalarType.Boolean) && isPrimitive(actual, ScalarType.I64)) {
                 (use analysis).rejectType(SourceIssue.ScalarTypeMismatch, expected, actual, site.start, site.end);
             }
-            requireType(view units, view tree, use analysis, child, expected, actual);
+            requireType(view units, view tree, use analysis, view facts, child, expected, actual);
             parameter = tree.next(parameter);
             child = tree.next(child);
         }
@@ -524,7 +556,7 @@ function checkDistinctCall(view file: SourceFile, view units: SourceUnits, view 
         const actual = checkValue(view file, view units, view tree, use analysis, use facts, argumentNode);
         if (isPrimitive(actual, ScalarType.StringLiteral)) { rejectNode(use analysis, view tree, argumentNode, SourceIssue.StringValue); }
         const base = distinctBase(view tree, view facts, declaration);
-        requireType(view units, view tree, use analysis, argumentNode, base, actual);
+        requireType(view units, view tree, use analysis, view facts, argumentNode, base, actual);
         (use facts).setCall(node, ScalarCall.DistinctConstructor);
         return typeOf(view facts, declaration);
     }
@@ -578,7 +610,7 @@ function checkCall(view file: SourceFile, view units: SourceUnits, view tree: Sy
         const actual = typeOf(view facts, first);
         if (kind === ScalarCall.Write || kind === ScalarCall.WriteError) {
             if (!isPrimitive(actual, ScalarType.StringLiteral)) {
-                requireType(view units, view tree, use analysis, first, primitiveType(ScalarType.I64), actual);
+                requireType(view units, view tree, use analysis, view facts, first, primitiveType(ScalarType.I64), actual);
             }
             return primitiveType(ScalarType.I64);
         }
@@ -587,7 +619,7 @@ function checkCall(view file: SourceFile, view units: SourceUnits, view tree: Sy
             if (isPrimitive(actual, ScalarType.StringLiteral)) { rejectNode(use analysis, view tree, first, SourceIssue.UnsupportedScalarSource); }
             const location = diagnosticStart(view units, view tree, analysis.unit(), first);
             if (result === ScalarType.Boolean) {
-                requireType(view units, view tree, use analysis, first, primitiveType(ScalarType.I64), actual);
+                requireType(view units, view tree, use analysis, view facts, first, primitiveType(ScalarType.I64), actual);
             } else if (floatingType(result)) {
                 if (namedType(actual) || actual.representation === ScalarType.Boolean || actual.representation === ScalarType.U64) {
                     (use analysis).reject(SourceIssue.FloatingConversion, location, tree.end(first));
@@ -598,26 +630,26 @@ function checkCall(view file: SourceFile, view units: SourceUnits, view tree: Sy
             return primitiveType(result);
         }
         if (kind === ScalarCall.FromBits) {
-            requireType(view units, view tree, use analysis, first, primitiveType(ScalarType.I64), actual);
+            requireType(view units, view tree, use analysis, view facts, first, primitiveType(ScalarType.I64), actual);
             return primitiveType(ScalarType.U64);
         }
         if (kind === ScalarCall.FromF32Bits || kind === ScalarCall.FromF64Bits) {
-            requireType(view units, view tree, use analysis, first, primitiveType(ScalarType.I64), actual);
+            requireType(view units, view tree, use analysis, view facts, first, primitiveType(ScalarType.I64), actual);
             if (kind === ScalarCall.FromF32Bits) { return primitiveType(ScalarType.F32); }
             return primitiveType(ScalarType.F64);
         }
         if (kind === ScalarCall.ToF32Bits || kind === ScalarCall.ToF64Bits) {
             let input = ScalarType.F64;
             if (kind === ScalarCall.ToF32Bits) { input = ScalarType.F32; }
-            requireType(view units, view tree, use analysis, first, primitiveType(input), actual);
+            requireType(view units, view tree, use analysis, view facts, first, primitiveType(input), actual);
             return primitiveType(ScalarType.I64);
         }
-        requireType(view units, view tree, use analysis, first, primitiveType(ScalarType.U64), actual);
+        requireType(view units, view tree, use analysis, view facts, first, primitiveType(ScalarType.U64), actual);
         if (kind === ScalarCall.ToBits) { return primitiveType(ScalarType.I64); }
         const second = tree.next(first);
         let right = ScalarType.U64;
         if (kind === ScalarCall.ShiftLeft || kind === ScalarCall.ShiftRight) { right = ScalarType.I64; }
-        requireType(view units, view tree, use analysis, second, primitiveType(right), typeOf(view facts, second));
+        requireType(view units, view tree, use analysis, view facts, second, primitiveType(right), typeOf(view facts, second));
         return primitiveType(ScalarType.U64);
     }
 
@@ -628,7 +660,8 @@ function checkNewObject(view file: SourceFile, view units: SourceUnits, view tre
         const start = units.tokenStart(analysis.unit(), name);
         const end = units.tokenEnd(analysis.unit(), name);
         const identity = analysis.findDefinition(view file, start, end);
-        if (tree.second(annotation) >= 0 || !analysis.visibleClass(view tree, identity, start)) {
+        if (tree.second(annotation) >= 0 || !analysis.visibleObject(view tree, identity, start) ||
+            !classDeclaration(tree.kind(identity))) {
             (use analysis).rejectAt(SourceIssue.ExpectedClass, start, end, tree.start(node));
         }
         const constructor = analysis.constructor(identity);
@@ -690,7 +723,7 @@ function checkNumeric(view file: SourceFile, view units: SourceUnits, view tree:
 function checkWord(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
     use facts: ScalarFacts, node: i64) {
         const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, node);
-        requireType(view units, view tree, use analysis, node, primitiveType(ScalarType.I64), actual);
+        requireType(view units, view tree, use analysis, view facts, node, primitiveType(ScalarType.I64), actual);
     }
 
 function checkMemoryIndex(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree,
@@ -799,7 +832,7 @@ function checkRecordValue(view file: SourceFile, view units: SourceUnits, view t
             }
             const valueNode = tree.second(initializer);
             const value = checkNumeric(view file, view units, view tree, use analysis, use facts, valueNode);
-            requireType(view units, view tree, use analysis, valueNode, typeOf(view facts, field), value);
+            requireType(view units, view tree, use analysis, view facts, valueNode, typeOf(view facts, field), value);
             (use facts).setLiteral(initializer, ordinal);
             initializer = tree.next(initializer);
         }
@@ -832,7 +865,7 @@ function checkVariantValue(view file: SourceFile, view units: SourceUnits, view 
         const payload = tree.third(node);
         if (sumHasPayload(kind, tag)) {
             const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, payload);
-            requireType(view units, view tree, use analysis, payload, sumPayload(view facts, applied.identity, tag), actual);
+            requireType(view units, view tree, use analysis, view facts, payload, sumPayload(view facts, applied.identity, tag), actual);
         }
         (use facts).setLiteral(node, tag);
         return applied;
@@ -897,15 +930,15 @@ function checkOperator(view file: SourceFile, view units: SourceUnits, view tree
             requireValue(view tree, use analysis, first, value);
             if (operator === SyntaxOperator.TruthNot) {
                 const expected = truthType();
-                requireType(view units, view tree, use analysis, first, expected, value);
+                requireType(view units, view tree, use analysis, view facts, first, expected, value);
                 return expected;
             }
             if (operator === SyntaxOperator.Not) {
-                requireCondition(view units, view tree, use analysis, first, value);
+                requireCondition(view units, view tree, use analysis, view facts, first, value);
                 return primitiveType(ScalarType.Boolean);
             }
             if (namedType(value) || unsignedType(value.representation)) {
-                requireType(view units, view tree, use analysis, first, primitiveType(ScalarType.I64), value);
+                requireType(view units, view tree, use analysis, view facts, first, primitiveType(ScalarType.I64), value);
             }
             if (isPrimitive(value, ScalarType.Boolean)) { return primitiveType(ScalarType.I64); }
             return value;
@@ -917,14 +950,14 @@ function checkOperator(view file: SourceFile, view units: SourceUnits, view tree
         requireValue(view tree, use analysis, second, right);
         if (operator === SyntaxOperator.TruthAnd || operator === SyntaxOperator.TruthOr) {
             const expected = truthType();
-            requireType(view units, view tree, use analysis, first, expected, left);
-            requireType(view units, view tree, use analysis, second, expected, right);
+            requireType(view units, view tree, use analysis, view facts, first, expected, left);
+            requireType(view units, view tree, use analysis, view facts, second, expected, right);
             return expected;
         }
         const logical = operator === SyntaxOperator.And || operator === SyntaxOperator.Or;
         if (logical) {
-            requireCondition(view units, view tree, use analysis, first, left);
-            requireCondition(view units, view tree, use analysis, second, right);
+            requireCondition(view units, view tree, use analysis, view facts, first, left);
+            requireCondition(view units, view tree, use analysis, view facts, second, right);
             return primitiveType(ScalarType.Boolean);
         }
         const arithmetic = operator === SyntaxOperator.Add || operator === SyntaxOperator.Subtract ||
@@ -935,8 +968,8 @@ function checkOperator(view file: SourceFile, view units: SourceUnits, view tree
         else if (!namedType(right) && floatingType(right.representation)) { expected = right; }
         else if (!namedType(left) && !wordCompatible(left.representation)) { expected = left; }
         else if (!namedType(right) && !wordCompatible(right.representation)) { expected = right; }
-        requireType(view units, view tree, use analysis, first, expected, left);
-        requireType(view units, view tree, use analysis, second, expected, right);
+        requireType(view units, view tree, use analysis, view facts, first, expected, left);
+        requireType(view units, view tree, use analysis, view facts, second, expected, right);
         if ((enumType(view tree, expected) || recordType(view tree, expected) || isSumApplication(expected.identity)) &&
             operator !== SyntaxOperator.Equal && operator !== SyntaxOperator.NotEqual) {
                 const name = analysis.typeName(expected);
@@ -991,7 +1024,7 @@ function scalarAnnotation(view file: SourceFile, view units: SourceUnits, view t
         if (nonScalarBuiltinAt(view file, start, end)) { rejectNode(use analysis, view tree, annotation, SourceIssue.UnsupportedScalarSource); }
         const declaration = analysis.findDefinition(view file, start, end);
         if (visiblePrivateType(view tree, declaration, start, SyntaxKind.DistinctType) ||
-            visiblePrivateType(view tree, declaration, start, SyntaxKind.Record) || analysis.visibleClass(view tree, declaration, start)) {
+            visiblePrivateType(view tree, declaration, start, SyntaxKind.Record) || analysis.visibleObject(view tree, declaration, start)) {
                 return typeOf(view facts, declaration);
             }
         (use analysis).reject(SourceIssue.UnknownValueType, start, end);
@@ -1011,7 +1044,7 @@ function checkDeclaration(view file: SourceFile, view units: SourceUnits, view t
         const annotation = tree.third(node);
         let declared = scalarAnnotation(view file, view units, view tree, use analysis, use facts, annotation);
         if (annotation < 0 && (!isPrimitive(actual, ScalarType.Boolean) || tree.kind(node) === SyntaxKind.Const)) { declared = actual; }
-        requireType(view units, view tree, use analysis, value, declared, actual);
+        requireType(view units, view tree, use analysis, view facts, value, declared, actual);
         setValueType(use facts, node, declared);
         (use analysis).declare(start, end, node);
     }
@@ -1056,7 +1089,7 @@ function checkAssignment(view file: SourceFile, view units: SourceUnits, view tr
                         units.tokenEnd(analysis.unit(), name), units.tokenStart(analysis.unit(), name - 1));
                 }
                 const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, value);
-                requireType(view units, view tree, use analysis, value, typeOf(view facts, field), actual);
+                requireType(view units, view tree, use analysis, view facts, value, typeOf(view facts, field), actual);
                 return;
             }
             if (recordType(view tree, receiver)) {
@@ -1076,7 +1109,7 @@ function checkAssignment(view file: SourceFile, view units: SourceUnits, view tr
             rejectNode(use analysis, view tree, place, SourceIssue.AssignToConstant);
         }
         const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, value);
-        requireType(view units, view tree, use analysis, value, typeOf(view facts, declaration), actual);
+        requireType(view units, view tree, use analysis, view facts, value, typeOf(view facts, declaration), actual);
         (use facts).bindLocal(place, local);
     }
 
@@ -1161,7 +1194,7 @@ function checkMatch(view file: SourceFile, view units: SourceUnits, view tree: S
         if (declaration === -1) {
             variantTag(view file, view units, use analysis, declaration, tree.second(firstPattern));
         }
-        requireType(view units, view tree, use analysis, subject, resolvedEnumType(view facts, declaration), actual);
+        requireType(view units, view tree, use analysis, view facts, subject, resolvedEnumType(view facts, declaration), actual);
         const size = analysis.enumSize(declaration);
         const seen = new HashSet<i64> (size);
         let arm = first;
@@ -1212,7 +1245,7 @@ function checkStatement(view file: SourceFile, view units: SourceUnits, view tre
         } else if (kind === SyntaxKind.If || kind === SyntaxKind.While) {
             const condition = tree.first(node);
             const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, condition);
-            requireCondition(view units, view tree, use analysis, condition, actual);
+            requireCondition(view units, view tree, use analysis, view facts, condition, actual);
             checkStatement(view file, view units, view tree, use analysis, use facts, tree.second(node), mark);
             const alternative = tree.third(node);
             if (alternative >= 0) { checkStatement(view file, view units, view tree, use analysis, use facts, alternative, mark); }
@@ -1228,13 +1261,13 @@ function checkStatement(view file: SourceFile, view units: SourceUnits, view tre
             const expected = analysis.returnType();
             if (value >= 0) {
                 const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, value);
-                requireType(view units, view tree, use analysis, value, expected, actual);
+                requireType(view units, view tree, use analysis, view facts, value, expected, actual);
             } else if (!isPrimitive(expected, ScalarType.I64)) {
                 rejectNode(use analysis, view tree, node, SourceIssue.MissingReturnValue);
             }
         } else if (kind !== SyntaxKind.Break && kind !== SyntaxKind.Continue && !functionDeclaration(kind) &&
-            kind !== SyntaxKind.DistinctType && kind !== SyntaxKind.Record && !enumDeclaration(kind) && !classDeclaration(kind) &&
-            kind !== SyntaxKind.Import && kind !== SyntaxKind.Reexport) {
+            kind !== SyntaxKind.DistinctType && kind !== SyntaxKind.Record && !enumDeclaration(kind) && !objectDeclaration(kind) &&
+            kind !== SyntaxKind.Implementation && kind !== SyntaxKind.Import && kind !== SyntaxKind.Reexport) {
                 rejectNode(use analysis, view tree, node, SourceIssue.UnsupportedScalarSource);
             }
     }
@@ -1246,7 +1279,7 @@ function collectCallable(view file: SourceFile, view units: SourceUnits, view tr
         let count = 0;
         const unit = analysis.unit();
         const kind = tree.kind(node);
-        if (methodDeclaration(kind)) {
+        if (methodDeclaration(kind) || kind === SyntaxKind.ProtocolMethod) {
             const mode = accessMode(view file, view units, unit, tree.third(parameter));
             if (mode === ObjectAccess.Unsupported) { rejectNode(use analysis, view tree, parameter, SourceIssue.UnsupportedScalarSource); }
             (use facts).setAccess(parameter, mode);
@@ -1389,7 +1422,7 @@ function terminatesBlock(view tree: SyntaxTree, node: i64) -> bool {
     return false;
 }
 
-function registerClass(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+function registerObjectDeclaration(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
     use facts: ScalarFacts, node: i64) {
         const unit = analysis.unit();
         const first = analysis.nextClassMember();
@@ -1422,13 +1455,13 @@ function registerClass(view file: SourceFile, view units: SourceUnits, view tree
         if (constructor < 0 && ordinal > 0) {
             (use analysis).reject(SourceIssue.RequiredConstructor, units.tokenStart(unit, name), units.tokenEnd(unit, name));
         }
-        (use analysis).nameType(node, nameBytes(view file, view units, unit, name));
+        (use analysis).nameObject(node, units.typeScope(unit), nameBytes(view file, view units, unit, name));
         (use analysis).defineClass(node, first, constructor);
         (use facts).setLiteral(node, ordinal);
         (use facts).setType(node, ScalarType.I64, node);
     }
 
-function collectClass(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+function collectObjectSignatures(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
     use facts: ScalarFacts, node: i64) {
         if (tree.second(node) >= 0) { rejectNode(use analysis, view tree, tree.second(node), SourceIssue.UnsupportedScalarSource); }
         let member = tree.third(node);
@@ -1438,13 +1471,76 @@ function collectClass(view file: SourceFile, view units: SourceUnits, view tree:
                 const field = scalarAnnotation(view file, view units, view tree, use analysis, use facts, tree.second(member));
                 if (objectType(view tree, field)) { rejectNode(use analysis, view tree, member, SourceIssue.UnsupportedScalarSource); }
                 setValueType(use facts, member, field);
-            } else if (kind === SyntaxKind.VirtualMethod || kind === SyntaxKind.OverrideMethod || tree.third(tree.second(member)) >= 0) {
+            } else if (kind === SyntaxKind.VirtualMethod || kind === SyntaxKind.OverrideMethod) {
                 rejectNode(use analysis, view tree, member, SourceIssue.UnsupportedScalarSource);
             } else {
                 collectCallable(view file, view units, view tree, use analysis, use facts, member, node);
             }
             member = tree.next(member);
         }
+    }
+
+function protocolSignatureMatches(view tree: SyntaxTree, view facts: ScalarFacts, requirement: i64, implementation: i64) -> bool {
+    if (facts.parameterCount(requirement) !== facts.parameterCount(implementation) ||
+        !sameType(typeOf(view facts, requirement), typeOf(view facts, implementation))) { return false; }
+    let expected = tree.first(tree.second(requirement));
+    let actual = tree.first(tree.second(implementation));
+    if (facts.access(expected) !== facts.access(actual)) { return false; }
+    expected = tree.next(expected);
+    actual = tree.next(actual);
+    while (expected >= 0) {
+        if (facts.access(expected) !== facts.access(actual) ||
+            !sameType(typeOf(view facts, expected), typeOf(view facts, actual))) { return false; }
+        expected = tree.next(expected);
+        actual = tree.next(actual);
+    }
+    return true;
+}
+
+function checkConformance(view graph: DependencyGraph, view file: SourceFile, view units: SourceUnits,
+    view tree: SyntaxTree, use analysis: ScalarAnalysis, use facts: ScalarFacts, node: i64) {
+        const protocolNode = tree.first(node);
+        const concreteNode = tree.second(node);
+        const protocol = scalarAnnotation(view file, view units, view tree, use analysis, use facts, protocolNode);
+        const start = tree.start(protocolNode);
+        const end = tree.end(protocolNode);
+        if (protocol.identity < 0 || !protocolDeclaration(tree.kind(protocol.identity))) {
+            (use analysis).rejectSubject(SourceIssue.ExpectedProtocol, start, end, analysis.typeName(protocol));
+        }
+        const concrete = scalarAnnotation(view file, view units, view tree, use analysis, use facts, concreteNode);
+        if (concrete.identity < 0 || !classDeclaration(tree.kind(concrete.identity))) {
+            (use analysis).rejectSubject(SourceIssue.ExpectedClass, start, end, analysis.typeName(concrete));
+        }
+        const unit = analysis.unit();
+        const owner = graph.owner(unit);
+        const classUnit = analysis.objectUnit(concrete.identity);
+        if (unit !== classUnit && ((owner < 0 && owner !== sdkOwner()) || owner !== graph.owner(classUnit))) {
+            (use analysis).rejectSubject(SourceIssue.ConformancePackage, start, end, analysis.typeName(concrete));
+        }
+        if (facts.conformanceIndex(protocol.identity, concrete.identity) >= 0) {
+            (use analysis).rejectSubject(SourceIssue.DuplicateConformance, start, end, analysis.typeName(protocol));
+        }
+        const protocolUnit = analysis.objectUnit(protocol.identity);
+        const source: SourceFile = units.source(protocolUnit);
+        let requirement = tree.third(protocol.identity);
+        while (requirement >= 0) {
+            const token = tree.first(requirement);
+            const implementation = analysis.classMember(concrete.identity, view source, view tree,
+                units.tokenStart(protocolUnit, token), units.tokenEnd(protocolUnit, token), true);
+            const name = nameBytes(view source, view units, protocolUnit, token);
+            if (implementation < 0 || tree.kind(implementation) !== SyntaxKind.PublicMethod) {
+                (use analysis).rejectSubject(SourceIssue.MissingProtocolMethod, start, end, name);
+            }
+            if (!protocolSignatureMatches(view tree, view facts, requirement, implementation)) {
+                (use analysis).rejectSubject(SourceIssue.ProtocolSignature, start, end, name);
+            }
+            if (tree.third(tree.second(implementation)) >= 0 && tree.third(tree.second(requirement)) < 0) {
+                (use analysis).rejectSubject(SourceIssue.ProtocolIo, start, end, name);
+            }
+            (use facts).bindProtocolMethod(requirement, concrete.identity, implementation);
+            requirement = tree.next(requirement);
+        }
+        (use facts).addConformance(protocol.identity, concrete.identity, unit, start);
     }
 
 function checkCallableBody(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
@@ -1508,7 +1604,7 @@ function loadUnitScope(view units: SourceUnits, view symbols: UnitSymbols, use a
     }
 }
 
-export function checkScalarProgram(view units: SourceUnits, view tree: SyntaxTree, view symbols: UnitSymbols,
+export function checkScalarProgram(view graph: DependencyGraph, view units: SourceUnits, view tree: SyntaxTree, view symbols: UnitSymbols,
     use facts: ScalarFacts) -> UnitDiagnostic {
         const analysis = new ScalarAnalysis(tree.count());
         try {
@@ -1521,8 +1617,8 @@ export function checkScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                     if (enumDeclaration(tree.kind(child))) {
                         (use analysis).defineEnum(view source, view units, view tree, child);
                         (use facts).setType(child, ScalarType.I64, child);
-                    } else if (classDeclaration(tree.kind(child))) {
-                        registerClass(view source, view units, view tree, use analysis, use facts, child);
+                    } else if (objectDeclaration(tree.kind(child))) {
+                        registerObjectDeclaration(view source, view units, view tree, use analysis, use facts, child);
                     }
                     child = tree.next(child);
                 }
@@ -1540,8 +1636,21 @@ export function checkScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                         collectDistinctType(view source, view units, view tree, use analysis, use facts, child);
                     } else if (tree.kind(child) === SyntaxKind.Record) {
                         collectRecord(view source, view units, view tree, use analysis, use facts, child);
-                    } else if (classDeclaration(tree.kind(child))) {
-                        collectClass(view source, view units, view tree, use analysis, use facts, child);
+                    } else if (objectDeclaration(tree.kind(child))) {
+                        collectObjectSignatures(view source, view units, view tree, use analysis, use facts, child);
+                    }
+                    child = tree.next(child);
+                }
+                unit = unit + 1;
+            }
+            unit = 0;
+            while (unit < units.count()) {
+                loadUnitScope(view units, view symbols, use analysis, unit);
+                const source: SourceFile = units.source(unit);
+                let child = tree.first(units.root(unit));
+                while (child >= 0) {
+                    if (tree.kind(child) === SyntaxKind.Implementation) {
+                        checkConformance(view graph, view source, view units, view tree, use analysis, use facts, child);
                     }
                     child = tree.next(child);
                 }
@@ -1560,7 +1669,7 @@ export function checkScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                     } else if (classDeclaration(kind)) {
                         checkClassBodies(view source, view units, view tree, use analysis, use facts, child);
                     } else if (unit !== 0 && kind !== SyntaxKind.DistinctType && kind !== SyntaxKind.Record && !enumDeclaration(kind) &&
-                        kind !== SyntaxKind.Import && kind !== SyntaxKind.Reexport) {
+                        !protocolDeclaration(kind) && kind !== SyntaxKind.Implementation && kind !== SyntaxKind.Import && kind !== SyntaxKind.Reexport) {
                             rejectNode(use analysis, view tree, child, SourceIssue.UnsupportedScalarSource);
                         }
                     child = tree.next(child);

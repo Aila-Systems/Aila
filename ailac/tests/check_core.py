@@ -436,6 +436,7 @@ def check_source(profile, work, compiler):
     check_record_sources(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)
     check_class_sources(profile, work, compiler, flags)
+    check_protocol_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -614,9 +615,9 @@ write(byte);
         expect(run(work / "seed", *flags, "--check", fixture), 2, location)
         assert image.read_bytes() == previous
 
-    fixture.write_text("protocol Unsupported { method size(view self) -> i64; }")
+    fixture.write_text("open class Base {} class Unsupported extends Base {}")
     expect(run(compiler, "source", "compile", fixture, image), 2,
-           f"{fixture}:1:1: construct is not supported by source compilation yet".encode())
+           f"{fixture}:1:46: construct is not supported by source compilation yet".encode())
     fixture.write_text("write(65);")
     expect(run(compiler, "source", "compile", fixture, image, "--target", "aarch64-apple-darwin"), 2,
            b"ailac: source compilation currently supports Linux x86-64")
@@ -1549,6 +1550,142 @@ write(65);
         expect(run(compiler, "source", "compile", source, binary), 2, path_prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential class programs and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_protocol_sources(profile, work, compiler, flags):
+    root = work / "protocols"
+    root.mkdir(exist_ok=True)
+    source, binary, reference = (root / name for name in ("main.aila", "program", "reference"))
+    seed = work / "seed"
+    contract = "protocol Gauge { method step(use self, amount: i64); method read(view self) -> i64 io; }\n"
+    counter = """class Counter {
+    value: i64;
+    init(first: i64) { self.value = first; }
+    public method step(use self, amount: i64) { self.value = self.value + amount; }
+    public method read(view self) -> i64 { return self.value; }
+}
+"""
+    twice = """class Twice {
+    value: i64;
+    init(first: i64) { self.value = first; }
+    public method step(use self, amount: i64) { self.value = self.value + amount * 2; }
+    public method read(view self) -> i64 io {
+        if (self.value === 0) { throw 67; }
+        return self.value;
+    }
+}
+"""
+    (root / "api.aila").write_text("export " + contract)
+    (root / "counter.aila").write_text('import { Gauge } from "./api.aila";\nexport ' + counter +
+                                      "impl Gauge for Counter;\n")
+    (root / "facade.aila").write_text('export { Gauge as Meter } from "./api.aila";\n'
+                                     'export { Counter as GaugeCounter } from "./counter.aila";\n')
+    (root / "local.aila").write_text('import { Gauge } from "./api.aila";\nexport ' + twice)
+    (root / "bridge.aila").write_text('import { Gauge } from "./api.aila";\n'
+                                     'import { Twice } from "./local.aila";\n'
+                                     'impl Gauge for Twice;\n'
+                                     'export function make() -> Gauge { return new Twice(66); }\n')
+    manifest = root / "aila.toml"
+    manifest.write_text('[package]\nname = "protocol-tests"\nversion = "0.1.0"\n')
+    package = ("--manifest-path", manifest)
+    cases = (
+        (contract + counter + "impl Gauge for Counter;\n" + """
+const p: Gauge = new Counter(65);
+write(p.read());
+(use p).step(1);
+write(p.read());
+""", b"AB", ()),
+        (contract + counter + "impl Gauge for Counter;\n" + twice + "impl Gauge for Twice;\n" + """
+function increase(use p: Gauge, amount: i64) { (use p).step(amount); }
+function report(view p: Gauge) { write(p.read()); }
+function make(value: i64) -> Gauge { return new Twice(value); }
+const a = new Counter(64);
+const b: Gauge = make(64);
+increase(use a, 1);
+increase(use b, 1);
+report(view a);
+report(view b);
+const c = make(0);
+try { report(view c); } catch (reason) { write(reason); }
+""", b"ABC", ()),
+        ('''import { Meter as Gauge, GaugeCounter } from "./facade.aila";
+const p: Gauge = new GaugeCounter(65);
+write(p.read());
+''', b"A", ()),
+        ('''import { Gauge } from "./api.aila";
+import { make } from "./bridge.aila";
+const p: Gauge = make();
+write(p.read());
+''', b"B", package),
+        ("""protocol Empty {}
+protocol Unused { method read(view self) -> i64; }
+function unused(view p: Unused) -> i64 { return p.read(); }
+class Plain {}
+impl Empty for Plain;
+const p: Empty = new Plain();
+write(65);
+""", b"A", ()),
+    )
+    for program, stdout, options in cases:
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference, *options), 0)
+        expect(run(compiler, "source", "compile", source, binary, *options), 0)
+        expect(run(reference), 0, stdout=stdout)
+        expect(run(binary), 0, stdout=stdout)
+
+    pure = "protocol P { method value(view self) -> i64; } "
+    value = "class C { public method value(view self) -> i64 { return 65; } } "
+    mismatch = f"TYPE001 expected '{source}::P', found '{source}::C'"
+    errors = (
+        ("class C {} impl ^C for C;", "OOP030 expected a protocol 'C'", ()),
+        (pure + "impl ^P for P;", "OOP001 expected a class 'P'", ()),
+        (pure + "class C {} impl ^P for C;", "OOP032 conformance needs a public method 'value'", ()),
+        (pure + value.replace("public ", "") + "impl ^P for C;",
+         "OOP032 conformance needs a public method 'value'", ()),
+        (pure + value.replace("view self", "use self") + "impl ^P for C;",
+         "OOP033 protocol method has an incompatible signature 'value'", ()),
+        (pure + value.replace("view self", "view self, extra: i64") + "impl ^P for C;",
+         "OOP033 protocol method has an incompatible signature 'value'", ()),
+        (pure + value.replace("-> i64 { return 65", "-> u8 { return 65u8") + "impl ^P for C;",
+         "OOP033 protocol method has an incompatible signature 'value'", ()),
+        (pure + value.replace("-> i64 {", "-> i64 io {") + "impl ^P for C;",
+         "OOP036 implementation expands its I/O contract 'value'", ()),
+        (pure + value + "impl P for C; impl ^P for C;", "OOP034 duplicate protocol conformance 'P'", ()),
+        (pure + value + "const p: P = ^new C();", mismatch, ()),
+        (pure + value + "function before() -> P { return ^new C(); } impl P for C;", mismatch, ()),
+        (pure + value + "function readValue(view p: P) {} const c = new C(); readValue(^view c);", mismatch, ()),
+        (pure + "const p = ^new P();", "OOP001 expected a class 'P'", ()),
+        ('import { Gauge } from "./api.aila"; import { Twice } from "./local.aila"; impl ^Gauge for Twice;',
+         "OOP031 conformance belongs in the class package 'Twice'", ()),
+        ('''import { Gauge } from "./api.aila";
+import { Twice } from "./local.aila";
+import { make } from "./bridge.aila";
+const p: Gauge = ^new Twice(66);
+''', "TYPE001 expected 'protocol-tests::api.aila::Gauge', found 'protocol-tests::local.aila::Twice'", package),
+    )
+    previous = binary.read_bytes()
+    for marked, message, options in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        line = before.count("\n") + 1
+        column = len(before.rsplit("\n", 1)[-1]) + 1
+        diagnostic = f"{line}:{column}: {message}".encode()
+        path_prefix = os.fsencode(source) + b":"
+        result = run(seed, *flags, "--check", source, *options)
+        assert result.returncode == 2 and result.stdout == b"", result
+        assert result.stderr.splitlines()[0].removeprefix(path_prefix) == diagnostic, (marked, result.stderr)
+        expect(run(compiler, "source", "compile", source, binary, *options), 2, path_prefix + diagnostic)
+        assert binary.read_bytes() == previous
+    source.write_text('import { Gauge } from "./api.aila";\n'
+                      'import { make } from "./bridge.aila";\n'
+                      'const p = make();\n'
+                      'write(p.read());\n')
+    expected_gap = f"{source}:4:8: OOP016 expected a named object receiver 'read'".encode()
+    expect(run(seed, *flags, "--check", source, *package), 2, expected_gap)
+    expect(run(compiler, "source", "compile", source, binary, *package), 0)
+    expect(run(binary), 0, stdout=b"B")
+    print(f"{profile}: {len(cases)} differential protocol programs, {len(errors)} diagnostics and the recorded inference difference PASS",
+          flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):

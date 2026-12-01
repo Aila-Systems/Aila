@@ -10,7 +10,7 @@ import { SourceFile } from "../source/files.aila";
 import { SourceUnits, UnitDiagnostic } from "../source/units.aila";
 import { decodeSourceString } from "../syntax/literals.aila";
 import { SyntaxOperator } from "../syntax/operators.aila";
-import { SyntaxKind, SyntaxTree, classDeclaration, enumDeclaration, functionDeclaration, methodDeclaration } from "../syntax/tree.aila";
+import { SyntaxKind, SyntaxTree, classDeclaration, enumDeclaration, functionDeclaration, methodDeclaration, protocolDeclaration } from "../syntax/tree.aila";
 import { ScalarType, floatingType, integerWidth, unsignedType } from "../types/scalars.aila";
 import { SumKind, firstSumTag, isSumApplication, secondSumTag, sumHasPayload, sumIdentity } from "../types/sums.aila";
 import { truthMaybeTag, truthNoTag, truthYesTag } from "../types/truth.aila";
@@ -105,6 +105,11 @@ class ScalarLowering {
 function emit(use core: CoreProgram, operation: CoreOperation, first: i64, second: i64, third: i64) {
     (use core).appendInstruction(instructionOpcode(operation), first, second, third);
 }
+
+// A class handle is shared by its concrete and protocol views. Its first
+// cell holds the concrete declaration; record values have no such header.
+function objectTagField() -> i64 { return 0; }
+function objectField(ordinal: i64) -> i64 { return ordinal + 1; }
 
 function invert(use core: CoreProgram, destination: i64, scratch: i64) {
     emit(use core, CoreOperation.Lit, scratch, 0, 0);
@@ -303,7 +308,12 @@ function lowerUserCall(view file: SourceFile, view tree: SyntaxTree, view facts:
             count = count + 1;
             child = tree.next(child);
         }
-        (use lowering).invoke(use core, facts.callTarget(node), target, count);
+        let callee = facts.callTarget(node);
+        if (tree.kind(callee) === SyntaxKind.ProtocolMethod) {
+            const direct = facts.uniqueProtocolTarget(callee);
+            if (direct >= 0) { callee = direct; }
+        }
+        (use lowering).invoke(use core, callee, target, count);
         emit(use core, CoreOperation.Mov, target, coreResultSlot(), 0);
     }
 
@@ -418,9 +428,10 @@ function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
         else if (kind === SyntaxKind.Name) { emit(use core, CoreOperation.Mov, target, lowering.localSlot(facts.localIndex(node)), 0); }
         else if (kind === SyntaxKind.Member) {
             const receiver = tree.first(node);
-            const field = facts.literal(node);
+            let field = facts.literal(node);
             const identity = facts.typeIdentity(receiver);
             if (identity >= 0 && (tree.kind(identity) === SyntaxKind.Record || classDeclaration(tree.kind(identity)))) {
+                if (classDeclaration(tree.kind(identity))) { field = objectField(field); }
                 lowerValue(view file, view tree, view facts, use lowering, use core, receiver, target);
                 emit(use core, CoreOperation.RecordGet, target, target, field);
             } else {
@@ -440,7 +451,11 @@ function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
             lowerVariant(view file, view tree, view facts, use lowering, use core, node, target);
         } else if (kind === SyntaxKind.NewObject) {
             const identity = facts.typeIdentity(node);
-            emit(use core, CoreOperation.RecordAllocate, target, facts.literal(identity), 0);
+            const tag = target + 1;
+            (use lowering).requireSlot(tag, node);
+            emit(use core, CoreOperation.RecordAllocate, target, objectField(facts.literal(identity)), 0);
+            emit(use core, CoreOperation.Lit, tag, identity, 0);
+            emit(use core, CoreOperation.RecordPut, target, tag, objectTagField());
             const constructor = facts.callTarget(node);
             if (constructor >= 0) {
                 let argumentNode = tree.second(node);
@@ -603,7 +618,7 @@ function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts
             } else if (tree.kind(place) === SyntaxKind.Member) {
                 lowerValue(view file, view tree, view facts, use lowering, use core, tree.first(place), locals);
                 lowerValue(view file, view tree, view facts, use lowering, use core, value, locals + 1);
-                emit(use core, CoreOperation.RecordPut, locals, locals + 1, facts.literal(place));
+                emit(use core, CoreOperation.RecordPut, locals, locals + 1, objectField(facts.literal(place)));
             } else {
                 lowerValue(view file, view tree, view facts, use lowering, use core, value, locals);
                 emit(use core, CoreOperation.Mov, lowering.localSlot(facts.localIndex(place)), locals, 0);
@@ -632,7 +647,8 @@ function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts
             lowering.emitHandlerExits(use core, 0);
             emit(use core, CoreOperation.Ret, 0, 0, 0);
         } else if (!functionDeclaration(kind) && kind !== SyntaxKind.DistinctType && kind !== SyntaxKind.Record &&
-            !enumDeclaration(kind) && !classDeclaration(kind) &&
+            !enumDeclaration(kind) && !classDeclaration(kind) && !protocolDeclaration(kind) &&
+            kind !== SyntaxKind.Implementation &&
             kind !== SyntaxKind.Import && kind !== SyntaxKind.Reexport) {
                 throw -22;
             }
@@ -651,7 +667,7 @@ function usesResultSlot(view tree: SyntaxTree, view facts: ScalarFacts) -> bool 
     let node = 0;
     while (node < tree.count()) {
         const kind = tree.kind(node);
-        if (functionDeclaration(kind) || kind === SyntaxKind.Constructor || methodDeclaration(kind) ||
+        if (functionDeclaration(kind) || kind === SyntaxKind.Constructor || methodDeclaration(kind) || kind === SyntaxKind.ProtocolMethod ||
             kind === SyntaxKind.Try || comparedComposite(view tree, view facts, node) !== -1) { return true; }
         node = node + 1;
     }
@@ -760,11 +776,33 @@ function lowerCallable(view file: SourceFile, view tree: SyntaxTree, view facts:
         emit(use core, CoreOperation.Ret, 0, 0, 0);
     }
 
+function lowerProtocolDispatch(view facts: ScalarFacts, use lowering: ScalarLowering, use core: CoreProgram, method: i64) {
+    const first = coreFirstArgumentSlot();
+    const count = facts.parameterCount(method);
+    const tag = first + count;
+    const scratch = tag + 1;
+    emit(use core, CoreOperation.RecordGet, tag, first, objectTagField());
+    let index = 0;
+    while (index < facts.protocolTargetCount()) {
+        if (facts.protocolSelector(index) === method) {
+            const next = (use lowering).label();
+            branchIfDifferent(use lowering, use core, tag, scratch, facts.protocolClass(index), next);
+            (use lowering).invoke(use core, facts.protocolImplementation(index), first, count);
+            emit(use core, CoreOperation.Ret, 0, 0, 0);
+            (use lowering).bind(view core, next);
+        }
+        index = index + 1;
+    }
+    // Checked conversions always supply a tag present in this dispatch.
+    emit(use core, CoreOperation.Lit, tag, -22, 0);
+    emit(use core, CoreOperation.Throw, tag, 0, 0);
+}
+
 export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts,
     use core: CoreProgram, use entries: List<i64>) -> UnitDiagnostic {
         let base = 0;
         if (usesResultSlot(view tree, view facts)) { base = coreFirstArgumentSlot(); }
-        const lowering = new ScalarLowering(tree.count(), base);
+        const lowering = new ScalarLowering(tree.count() + facts.protocolTargetCount(), base);
         const noLoop = LoopLabels { head: -1, exit: -1, handlers: 0 };
         let unit = 0;
         try {
@@ -772,6 +810,13 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
             while (comparison < tree.count()) {
                 const identity = comparedComposite(view tree, view facts, comparison);
                 if (identity !== -1) { declareCompositeEquality(view tree, view facts, use lowering, identity); }
+                if (facts.callKind(comparison) === ScalarCall.ObjectMethod) {
+                    const callee = facts.callTarget(comparison);
+                    if (tree.kind(callee) === SyntaxKind.ProtocolMethod && !lowering.hasFunction(callee) &&
+                        facts.uniqueProtocolTarget(callee) < 0) {
+                        (use lowering).declareFunction(callee);
+                    }
+                }
                 comparison = comparison + 1;
             }
             while (unit < units.count()) {
@@ -811,6 +856,16 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                         (use lowering).beginFunction(view core, node);
                         (use entries).append(core.instructionCount());
                         lowerRecordEquality(view tree, view facts, use lowering, use core, node);
+                    } else if (protocolDeclaration(tree.kind(node))) {
+                        let method = tree.third(node);
+                        while (method >= 0) {
+                            if (lowering.hasFunction(method)) {
+                                (use lowering).beginFunction(view core, method);
+                                (use entries).append(core.instructionCount());
+                                lowerProtocolDispatch(view facts, use lowering, use core, method);
+                            }
+                            method = tree.next(method);
+                        }
                     }
                     node = tree.next(node);
                 }
