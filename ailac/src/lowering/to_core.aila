@@ -1,14 +1,16 @@
 import { byteAt, byteLength } from "std/bytes";
 import { CoreOperation, instructionOpcode } from "../core/instructions.aila";
+import { IntegerAction, integerCoreOperation } from "../core/integer_operations.aila";
 import { CoreProgram } from "../core/program.aila";
 import { coreFirstArgumentSlot, coreResultSlot, isCoreSlot } from "../core/slots.aila";
 import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
-import { ScalarCall, ScalarFacts, ScalarType } from "../semantics/scalar_facts.aila";
+import { ScalarCall, ScalarFacts } from "../semantics/scalar_facts.aila";
 import { SourceFile } from "../source/files.aila";
 import { SourceUnits, UnitDiagnostic } from "../source/units.aila";
 import { decodeSourceString } from "../syntax/literals.aila";
 import { SyntaxOperator } from "../syntax/operators.aila";
 import { SyntaxKind, SyntaxTree, functionDeclaration } from "../syntax/tree.aila";
+import { ScalarType, integerWidth, unsignedType } from "../types/scalars.aila";
 import { CoreBranches } from "./branches.aila";
 
 record LoopLabels { head: i64; exit: i64; handlers: i64; }
@@ -124,13 +126,16 @@ function lowerLogical(view file: SourceFile, view tree: SyntaxTree, view facts: 
         (use lowering).bind(view core, done);
     }
 
-function binaryOperation(operator: SyntaxOperator) -> CoreOperation {
-    if (operator === SyntaxOperator.Add) { return CoreOperation.Add; }
-    if (operator === SyntaxOperator.Subtract) { return CoreOperation.Sub; }
-    if (operator === SyntaxOperator.Multiply) { return CoreOperation.Mul; }
-    if (operator === SyntaxOperator.Divide) { return CoreOperation.Div; }
-    if (operator === SyntaxOperator.Remainder) { return CoreOperation.Rem; }
+function binaryOperation(operator: SyntaxOperator, kind: ScalarType) -> CoreOperation {
+    let action = IntegerAction.None;
+    if (operator === SyntaxOperator.Add) { action = IntegerAction.Add; }
+    else if (operator === SyntaxOperator.Subtract) { action = IntegerAction.Subtract; }
+    else if (operator === SyntaxOperator.Multiply) { action = IntegerAction.Multiply; }
+    else if (operator === SyntaxOperator.Divide) { action = IntegerAction.Divide; }
+    else if (operator === SyntaxOperator.Remainder) { action = IntegerAction.Remainder; }
+    if (action !== IntegerAction.None) { return integerCoreOperation(action, integerWidth(kind), unsignedType(kind)); }
     if (operator === SyntaxOperator.Equal || operator === SyntaxOperator.NotEqual) { return CoreOperation.Eq; }
+    if (unsignedType(kind)) { return CoreOperation.Ult; }
     return CoreOperation.Lt;
 }
 
@@ -149,7 +154,7 @@ function lowerBinary(view file: SourceFile, view tree: SyntaxTree, view facts: S
             left = scratch;
             right = target;
         }
-        emit(use core, binaryOperation(operator), target, left, right);
+        emit(use core, binaryOperation(operator, facts.valueType(tree.second(node))), target, left, right);
         if (operator === SyntaxOperator.NotEqual || operator === SyntaxOperator.LessEqual || operator === SyntaxOperator.GreaterEqual) {
             invert(use core, target, scratch);
         }
@@ -181,6 +186,35 @@ function lowerUserCall(view file: SourceFile, view tree: SyntaxTree, view facts:
         emit(use core, CoreOperation.Mov, target, coreResultSlot(), 0);
     }
 
+function lowerConversion(view facts: ScalarFacts, use lowering: ScalarLowering, use core: CoreProgram,
+    node: i64, argumentNode: i64, target: i64) {
+        const from = facts.valueType(argumentNode);
+        const to = facts.valueType(node);
+        if (from === to) { return; }
+        if (to === ScalarType.Boolean) {
+            (use lowering).requireSlot(target + 1, node);
+            normalize(use core, target, target + 1);
+        } else if (to === ScalarType.U64) {
+            if (!unsignedType(from) && from !== ScalarType.Boolean) {
+                emit(use core, CoreOperation.Ubound, target, target, 64);
+            }
+        } else if (unsignedType(to)) {
+            emit(use core, CoreOperation.Ubound, target, target, integerWidth(to));
+        } else {
+            if (from === ScalarType.U64) { emit(use core, CoreOperation.Ubound, target, target, 64); }
+            if (to !== ScalarType.I64) { emit(use core, CoreOperation.Ibound, target, target, integerWidth(to)); }
+        }
+    }
+
+function bitOperation(kind: ScalarCall) -> CoreOperation {
+    if (kind === ScalarCall.BitAnd) { return CoreOperation.Uand; }
+    if (kind === ScalarCall.BitOr) { return CoreOperation.Uor; }
+    if (kind === ScalarCall.BitXor) { return CoreOperation.Uxor; }
+    if (kind === ScalarCall.ShiftLeft) { return CoreOperation.Ushl; }
+    if (kind === ScalarCall.ShiftRight) { return CoreOperation.Ushr; }
+    return CoreOperation.Unknown;
+}
+
 function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
         const kind = facts.callKind(node);
@@ -192,12 +226,14 @@ function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: Sca
         if (kind === ScalarCall.Read) { emit(use core, CoreOperation.Read, target, 0, 0); return; }
         const argumentNode = tree.second(node);
         if (kind === ScalarCall.Fail) { emit(use core, CoreOperation.Fail, 0, 0, 0); }
-        else if (kind === ScalarCall.ToBoolean || kind === ScalarCall.ToInteger) {
+        else if (kind === ScalarCall.Convert || kind === ScalarCall.FromBits || kind === ScalarCall.ToBits) {
             lowerValue(view file, view tree, view facts, use lowering, use core, argumentNode, target);
-            if (kind === ScalarCall.ToBoolean && facts.valueType(argumentNode) !== ScalarType.Boolean) {
-                (use lowering).requireSlot(target + 1, node);
-                normalize(use core, target, target + 1);
-            }
+            if (kind === ScalarCall.Convert) { lowerConversion(view facts, use lowering, use core, node, argumentNode, target); }
+            return;
+        } else if (kind !== ScalarCall.Write && kind !== ScalarCall.WriteError) {
+            lowerValue(view file, view tree, view facts, use lowering, use core, argumentNode, target);
+            lowerValue(view file, view tree, view facts, use lowering, use core, tree.next(argumentNode), target + 1);
+            emit(use core, bitOperation(kind), target, target, target + 1);
             return;
         } else {
             let operation = CoreOperation.Write;
@@ -232,12 +268,15 @@ function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
             if (kind === SyntaxKind.Binary) {
                 lowerBinary(view file, view tree, view facts, use lowering, use core, node, target, operator);
             } else if (kind === SyntaxKind.Unary) {
-                lowerValue(view file, view tree, view facts, use lowering, use core, tree.second(node), target);
+                const child = tree.second(node);
+                lowerValue(view file, view tree, view facts, use lowering, use core, child, target);
+                if (operator === SyntaxOperator.Subtract && tree.kind(child) === SyntaxKind.Integer) { return; }
                 (use lowering).requireSlot(target + 1, node);
                 if (operator === SyntaxOperator.Not) { invert(use core, target, target + 1); }
                 else {
                     emit(use core, CoreOperation.Lit, target + 1, 0, 0);
-                    emit(use core, CoreOperation.Sub, target, target + 1, target);
+                    const operation = binaryOperation(operator, facts.valueType(node));
+                    emit(use core, operation, target, target + 1, target);
                 }
             } else { throw -22; }
         }

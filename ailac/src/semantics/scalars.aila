@@ -6,8 +6,9 @@ import { digitValue } from "../syntax/literals.aila";
 import { SyntaxOperator, sourceOperator } from "../syntax/operators.aila";
 import { SyntaxKind, SyntaxTree, functionDeclaration } from "../syntax/tree.aila";
 import { NameBindings } from "./names.aila";
-import { ScalarCall, ScalarFacts, ScalarType } from "./scalar_facts.aila";
+import { ScalarCall, ScalarFacts } from "./scalar_facts.aila";
 import { UnitSymbols } from "./unit_symbols.aila";
+import { ScalarType, integerWidth, scalarTypeAt, signedMagnitude, unsignedType, wordCompatible } from "../types/scalars.aila";
 
 class ScalarAnalysis {
     names: NameBindings;
@@ -18,24 +19,28 @@ class ScalarAnalysis {
     start: i64;
     end: i64;
     anchor: i64;
+    expectedType: ScalarType;
+    actualType: ScalarType;
 
     init(nodes: i64) {
         const names = new NameBindings(nodes);
         const functions = new NameBindings(nodes);
         self.names = give names;
         self.functions = give functions;
-        self.resultType = ScalarType.Integer;
+        self.resultType = ScalarType.I64;
         self.unitId = 0;
         self.issue = SourceIssue.None;
         self.start = 0;
         self.end = 0;
         self.anchor = -1;
+        self.expectedType = ScalarType.Unknown;
+        self.actualType = ScalarType.Unknown;
     }
 
     public method unit(view self) -> i64 { return self.unitId; }
     public method enterUnit(use self, unit: i64) {
         self.unitId = unit;
-        self.resultType = ScalarType.Integer;
+        self.resultType = ScalarType.I64;
         (use self.names).leave(0);
         (use self.functions).leave(0);
     }
@@ -73,9 +78,19 @@ class ScalarAnalysis {
         (use self).reject(SourceIssue.DuplicateLocal, start, end);
     }
 
+    public method rejectType(use self, expected: ScalarType, actual: ScalarType, start: i64, end: i64) {
+        self.expectedType = expected;
+        self.actualType = actual;
+        self.issue = SourceIssue.ScalarTypeMismatch;
+        self.start = start;
+        self.end = end;
+        throw -22;
+    }
+
     public method report(view self) -> SourceReport {
         const report = new SourceReport(self.issue, self.start, self.end);
         if (self.anchor >= 0) { (use report).anchorAt(self.anchor); }
+        if (self.issue === SourceIssue.ScalarTypeMismatch) { (use report).typeMismatch(self.expectedType, self.actualType); }
         return give report;
     }
 }
@@ -84,29 +99,47 @@ function rejectNode(use analysis: ScalarAnalysis, view tree: SyntaxTree, node: i
     (use analysis).reject(issue, tree.start(node), tree.end(node));
 }
 
-function integerValue(view file: SourceFile, view tree: SyntaxTree, use analysis: ScalarAnalysis, node: i64, negated: bool) -> i64 {
-    let cursor = tree.start(node);
-    const end = tree.end(node);
-    let base = 10u64;
-    if (file.at(cursor) === 48 && (file.at(cursor + 1) === 120 || file.at(cursor + 1) === 88)) {
-        cursor = cursor + 2;
-        base = 16u64;
+function requireType(view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis, node: i64,
+    expected: ScalarType, actual: ScalarType) {
+        if (expected === actual || (expected === ScalarType.I64 && actual === ScalarType.Boolean)) { return; }
+        let start = tree.start(node);
+        const kind = tree.kind(node);
+        if (kind === SyntaxKind.Binary || kind === SyntaxKind.Unary) { start = units.tokenStart(analysis.unit(), tree.first(node)); }
+        (use analysis).rejectType(expected, actual, start, tree.end(node));
     }
-    let magnitude = 0u64;
-    while (cursor < end) {
-        const digit = digitValue(file.at(cursor));
-        if (digit < 0 || u64(digit) >= base) { break; }
-        magnitude = magnitude * base + u64(digit);
-        cursor = cursor + 1;
+
+function checkInteger(view file: SourceFile, view tree: SyntaxTree, use analysis: ScalarAnalysis, use facts: ScalarFacts,
+    node: i64, negative: bool) -> ScalarType {
+        let cursor = tree.start(node);
+        const end = tree.end(node);
+        let base = 10u64;
+        if (file.at(cursor) === 48 && (file.at(cursor + 1) === 120 || file.at(cursor + 1) === 88)) {
+            cursor = cursor + 2;
+            base = 16u64;
+        }
+        let magnitude = 0u64;
+        while (cursor < end) {
+            const digit = digitValue(file.at(cursor));
+            if (digit < 0 || u64(digit) >= base) { break; }
+            magnitude = magnitude * base + u64(digit);
+            cursor = cursor + 1;
+        }
+        let kind = ScalarType.I64;
+        if (cursor < end) { kind = scalarTypeAt(view file, cursor, end); }
+        let value = u64Bits(magnitude);
+        if (unsignedType(kind)) {
+            if (negative) { (use analysis).rejectType(ScalarType.I64, kind, tree.start(node), end); }
+        } else {
+            const boundary = signedMagnitude(integerWidth(kind));
+            if (!negative && magnitude >= boundary) {
+                rejectNode(use analysis, view tree, node, SourceIssue.SignedLiteralRange);
+            }
+            if (negative) { value = 0 - value; }
+        }
+        (use facts).setType(node, kind);
+        (use facts).setLiteral(node, value);
+        return kind;
     }
-    if (cursor < end && !file.matches(cursor, end, Bytes("i64"))) {
-        rejectNode(use analysis, view tree, node, SourceIssue.UnsupportedScalarSource);
-    }
-    if (magnitude > 9223372036854775807u64 && !negated) {
-        rejectNode(use analysis, view tree, node, SourceIssue.SignedLiteralRange);
-    }
-    return u64Bits(magnitude);
-}
 
 function localReference(view file: SourceFile, view tree: SyntaxTree, use analysis: ScalarAnalysis, node: i64) -> i64 {
     const local = analysis.lookup(view file, tree.start(node), tree.end(node), 0);
@@ -121,12 +154,18 @@ function intrinsic(view file: SourceFile, view tree: SyntaxTree, name: i64) -> S
     if (file.matches(start, end, Bytes("write"))) { return ScalarCall.Write; }
     if (file.matches(start, end, Bytes("writeError"))) { return ScalarCall.WriteError; }
     if (file.matches(start, end, Bytes("fail"))) { return ScalarCall.Fail; }
-    if (file.matches(start, end, Bytes("bool"))) { return ScalarCall.ToBoolean; }
-    if (file.matches(start, end, Bytes("i64"))) { return ScalarCall.ToInteger; }
+    if (file.matches(start, end, Bytes("u64FromBits"))) { return ScalarCall.FromBits; }
+    if (file.matches(start, end, Bytes("u64Bits"))) { return ScalarCall.ToBits; }
+    if (file.matches(start, end, Bytes("u64And"))) { return ScalarCall.BitAnd; }
+    if (file.matches(start, end, Bytes("u64Or"))) { return ScalarCall.BitOr; }
+    if (file.matches(start, end, Bytes("u64Xor"))) { return ScalarCall.BitXor; }
+    if (file.matches(start, end, Bytes("u64ShiftLeft"))) { return ScalarCall.ShiftLeft; }
+    if (file.matches(start, end, Bytes("u64ShiftRight"))) { return ScalarCall.ShiftRight; }
+    if (scalarTypeAt(view file, start, end) !== ScalarType.Unknown) { return ScalarCall.Convert; }
     return ScalarCall.UserFunction;
 }
 
-function checkUserCall(view file: SourceFile, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+function checkUserCall(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
     use facts: ScalarFacts, node: i64, count: i64) -> ScalarType {
         const callee = tree.first(node);
         const declaration = analysis.findFunction(view file, tree.start(callee), tree.end(callee));
@@ -137,7 +176,10 @@ function checkUserCall(view file: SourceFile, view tree: SyntaxTree, use analysi
         while (child >= 0) {
             const actual = facts.valueType(child);
             if (actual === ScalarType.StringLiteral) { rejectNode(use analysis, view tree, child, SourceIssue.UnsupportedScalarSource); }
-            if (facts.valueType(parameter) === ScalarType.Boolean) { requireBoolean(view tree, use analysis, callee, actual); }
+            const expected = facts.valueType(parameter);
+            let location = child;
+            if (expected === ScalarType.Boolean && actual === ScalarType.I64) { location = callee; }
+            requireType(view units, view tree, use analysis, location, expected, actual);
             parameter = tree.next(parameter);
             child = tree.next(child);
         }
@@ -159,17 +201,41 @@ function checkCall(view file: SourceFile, view units: SourceUnits, view tree: Sy
         }
         const kind = intrinsic(view file, view tree, callee);
         (use facts).setCall(node, kind);
-        if (kind === ScalarCall.UserFunction) { return checkUserCall(view file, view tree, use analysis, use facts, node, count); }
+        if (kind === ScalarCall.UserFunction) { return checkUserCall(view file, view units, view tree, use analysis, use facts, node, count); }
 
         let expected = 1;
         if (kind === ScalarCall.Read || kind === ScalarCall.Fail) { expected = 0; }
+        else if (kind === ScalarCall.BitAnd || kind === ScalarCall.BitOr || kind === ScalarCall.BitXor ||
+            kind === ScalarCall.ShiftLeft || kind === ScalarCall.ShiftRight) { expected = 2; }
         if (count !== expected) { rejectNode(use analysis, view tree, callee, SourceIssue.WrongScalarArity); }
-        if (expected > 0 && facts.valueType(tree.second(node)) === ScalarType.StringLiteral &&
-            kind !== ScalarCall.Write && kind !== ScalarCall.WriteError) {
-                rejectNode(use analysis, view tree, tree.second(node), SourceIssue.UnsupportedScalarSource);
+        if (expected === 0) { return ScalarType.I64; }
+        const first = tree.second(node);
+        const actual = facts.valueType(first);
+        if (kind === ScalarCall.Write || kind === ScalarCall.WriteError) {
+            if (actual !== ScalarType.StringLiteral) {
+                requireType(view units, view tree, use analysis, first, ScalarType.I64, actual);
             }
-        if (kind === ScalarCall.ToBoolean) { return ScalarType.Boolean; }
-        return ScalarType.Integer;
+            return ScalarType.I64;
+        }
+        if (kind === ScalarCall.Convert) {
+            const result = scalarTypeAt(view file, tree.start(callee), tree.end(callee));
+            if (actual === ScalarType.StringLiteral) { rejectNode(use analysis, view tree, first, SourceIssue.UnsupportedScalarSource); }
+            if (result === ScalarType.Boolean) {
+                requireType(view units, view tree, use analysis, first, ScalarType.I64, actual);
+            }
+            return result;
+        }
+        if (kind === ScalarCall.FromBits) {
+            requireType(view units, view tree, use analysis, first, ScalarType.I64, actual);
+            return ScalarType.U64;
+        }
+        requireType(view units, view tree, use analysis, first, ScalarType.U64, actual);
+        if (kind === ScalarCall.ToBits) { return ScalarType.I64; }
+        const second = tree.next(first);
+        let right = ScalarType.U64;
+        if (kind === ScalarCall.ShiftLeft || kind === ScalarCall.ShiftRight) { right = ScalarType.I64; }
+        requireType(view units, view tree, use analysis, second, right, facts.valueType(second));
+        return ScalarType.U64;
     }
 
 function checkNumeric(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
@@ -179,26 +245,31 @@ function checkNumeric(view file: SourceFile, view units: SourceUnits, view tree:
         return kind;
     }
 
+function checkWord(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+    use facts: ScalarFacts, node: i64) {
+        const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, node);
+        requireType(view units, view tree, use analysis, node, ScalarType.I64, actual);
+    }
+
 function checkMemoryIndex(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree,
     use analysis: ScalarAnalysis, use facts: ScalarFacts, node: i64) {
         const base = tree.first(node);
         if (tree.kind(base) !== SyntaxKind.Name || !file.matches(tree.start(base), tree.end(base), Bytes("memory"))) {
             rejectNode(use analysis, view tree, node, SourceIssue.UnsupportedScalarSource);
         }
-        checkNumeric(view file, view units, view tree, use analysis, use facts, tree.second(node));
+        checkWord(view file, view units, view tree, use analysis, use facts, tree.second(node));
     }
 
 function checkValue(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
     use facts: ScalarFacts, node: i64) -> ScalarType {
         const kind = tree.kind(node);
-        let valueType = ScalarType.Integer;
+        let valueType = ScalarType.I64;
         if (kind === SyntaxKind.Name) {
             const local = localReference(view file, view tree, use analysis, node);
             valueType = facts.valueType(analysis.declaration(local));
             (use facts).bindLocal(node, local);
         } else if (kind === SyntaxKind.Integer) {
-            const value = integerValue(view file, view tree, use analysis, node, false);
-            (use facts).setLiteral(node, value);
+            return checkInteger(view file, view tree, use analysis, use facts, node, false);
         } else if (kind === SyntaxKind.True || kind === SyntaxKind.False) { valueType = ScalarType.Boolean; }
         else if (kind === SyntaxKind.String) { valueType = ScalarType.StringLiteral; }
         else if (kind === SyntaxKind.Group) {
@@ -208,42 +279,57 @@ function checkValue(view file: SourceFile, view units: SourceUnits, view tree: S
         } else if (kind === SyntaxKind.Call) {
             valueType = checkCall(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.Unary || kind === SyntaxKind.Binary) {
-            const token = tree.first(node);
-            const operator = sourceOperator(view file, units.tokenStart(analysis.unit(), token), units.tokenEnd(analysis.unit(), token));
-            (use facts).setOperator(node, operator);
-            const first = tree.second(node);
-            if (kind === SyntaxKind.Unary && operator === SyntaxOperator.Subtract && tree.kind(first) === SyntaxKind.Integer) {
-                const value = integerValue(view file, view tree, use analysis, first, true);
-                (use facts).setLiteral(first, value);
-            } else { checkNumeric(view file, view units, view tree, use analysis, use facts, first); }
-            if (kind === SyntaxKind.Binary) {
-                checkNumeric(view file, view units, view tree, use analysis, use facts, tree.third(node));
-            }
-            if (operator !== SyntaxOperator.Add && operator !== SyntaxOperator.Subtract && operator !== SyntaxOperator.Multiply &&
-                operator !== SyntaxOperator.Divide && operator !== SyntaxOperator.Remainder) {
-                    valueType = ScalarType.Boolean;
-                }
+            valueType = checkOperator(view file, view units, view tree, use analysis, use facts, node);
         } else { rejectNode(use analysis, view tree, node, SourceIssue.UnsupportedScalarSource); }
         (use facts).setType(node, valueType);
         return valueType;
     }
 
-function requireBoolean(view tree: SyntaxTree, use analysis: ScalarAnalysis, node: i64, actual: ScalarType) {
-    if (actual !== ScalarType.Boolean) { rejectNode(use analysis, view tree, node, SourceIssue.ScalarExpectedBoolean); }
-}
+function checkOperator(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+    use facts: ScalarFacts, node: i64) -> ScalarType {
+        const token = tree.first(node);
+        const operator = sourceOperator(view file, units.tokenStart(analysis.unit(), token), units.tokenEnd(analysis.unit(), token));
+        (use facts).setOperator(node, operator);
+        const first = tree.second(node);
+        if (tree.kind(node) === SyntaxKind.Unary) {
+            if (operator === SyntaxOperator.Subtract && tree.kind(first) === SyntaxKind.Integer) {
+                return checkInteger(view file, view tree, use analysis, use facts, first, true);
+            }
+            const value = checkNumeric(view file, view units, view tree, use analysis, use facts, first);
+            if (operator === SyntaxOperator.Not || unsignedType(value)) {
+                requireType(view units, view tree, use analysis, first, ScalarType.I64, value);
+            }
+            if (operator === SyntaxOperator.Not) { return ScalarType.Boolean; }
+            if (value === ScalarType.Boolean) { return ScalarType.I64; }
+            return value;
+        }
+        const second = tree.third(node);
+        const left = checkNumeric(view file, view units, view tree, use analysis, use facts, first);
+        const right = checkNumeric(view file, view units, view tree, use analysis, use facts, second);
+        let expected = ScalarType.I64;
+        if (operator !== SyntaxOperator.And && operator !== SyntaxOperator.Or) {
+            if (!wordCompatible(left)) { expected = left; }
+            else if (!wordCompatible(right)) { expected = right; }
+        }
+        requireType(view units, view tree, use analysis, first, expected, left);
+        requireType(view units, view tree, use analysis, second, expected, right);
+        if (operator === SyntaxOperator.Add || operator === SyntaxOperator.Subtract || operator === SyntaxOperator.Multiply ||
+            operator === SyntaxOperator.Divide || operator === SyntaxOperator.Remainder) { return expected; }
+        return ScalarType.Boolean;
+    }
 
 function scalarAnnotation(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
     annotation: i64) -> ScalarType {
-        if (annotation < 0) { return ScalarType.Integer; }
+        if (annotation < 0) { return ScalarType.I64; }
         const name = tree.first(annotation);
         const start = units.tokenStart(analysis.unit(), name);
         const end = units.tokenEnd(analysis.unit(), name);
         if (tree.second(annotation) < 0) {
-            if (file.matches(start, end, Bytes("bool"))) { return ScalarType.Boolean; }
-            if (file.matches(start, end, Bytes("i64"))) { return ScalarType.Integer; }
+            const kind = scalarTypeAt(view file, start, end);
+            if (kind !== ScalarType.Unknown) { return kind; }
         }
         rejectNode(use analysis, view tree, annotation, SourceIssue.UnsupportedScalarSource);
-        return ScalarType.Integer;
+        return ScalarType.I64;
     }
 
 function checkDeclaration(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
@@ -258,8 +344,8 @@ function checkDeclaration(view file: SourceFile, view units: SourceUnits, view t
         }
         const annotation = tree.third(node);
         let declared = scalarAnnotation(view file, view units, view tree, use analysis, annotation);
-        if (declared === ScalarType.Boolean) { requireBoolean(view tree, use analysis, value, actual); }
-        if (annotation < 0 && tree.kind(node) === SyntaxKind.Const) { declared = actual; }
+        if (annotation < 0 && (actual !== ScalarType.Boolean || tree.kind(node) === SyntaxKind.Const)) { declared = actual; }
+        requireType(view units, view tree, use analysis, value, declared, actual);
         (use facts).setType(node, declared);
         (use analysis).declare(start, end, node);
     }
@@ -282,7 +368,7 @@ function checkAssignment(view file: SourceFile, view units: SourceUnits, view tr
         const kind = tree.kind(place);
         if (kind === SyntaxKind.Index) {
             checkMemoryIndex(view file, view units, view tree, use analysis, use facts, place);
-            checkNumeric(view file, view units, view tree, use analysis, use facts, value);
+            checkWord(view file, view units, view tree, use analysis, use facts, value);
             return;
         }
         if (kind !== SyntaxKind.Name) { rejectNode(use analysis, view tree, place, SourceIssue.UnsupportedScalarSource); }
@@ -293,7 +379,7 @@ function checkAssignment(view file: SourceFile, view units: SourceUnits, view tr
             rejectNode(use analysis, view tree, place, SourceIssue.AssignToConstant);
         }
         const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, value);
-        if (facts.valueType(declaration) === ScalarType.Boolean) { requireBoolean(view tree, use analysis, value, actual); }
+        requireType(view units, view tree, use analysis, value, facts.valueType(declaration), actual);
         (use facts).bindLocal(place, local);
     }
 
@@ -302,7 +388,7 @@ function checkTry(view file: SourceFile, view units: SourceUnits, view tree: Syn
         const scope = analysis.locals();
         checkBlock(view file, view units, view tree, use analysis, use facts, tree.first(node), scope);
         const name = tree.second(node);
-        (use facts).setType(node, ScalarType.Integer);
+        (use facts).setType(node, ScalarType.I64);
         (use analysis).declare(units.tokenStart(analysis.unit(), name), units.tokenEnd(analysis.unit(), name), node);
         checkBlock(view file, view units, view tree, use analysis, use facts, tree.third(node), scope);
         (use analysis).restore(scope);
@@ -321,19 +407,21 @@ function checkStatement(view file: SourceFile, view units: SourceUnits, view tre
         } else if (kind === SyntaxKind.Try) {
             checkTry(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.If || kind === SyntaxKind.While) {
-            checkNumeric(view file, view units, view tree, use analysis, use facts, tree.first(node));
+            checkWord(view file, view units, view tree, use analysis, use facts, tree.first(node));
             checkStatement(view file, view units, view tree, use analysis, use facts, tree.second(node), mark);
             const alternative = tree.third(node);
             if (alternative >= 0) { checkStatement(view file, view units, view tree, use analysis, use facts, alternative, mark); }
-        } else if (kind === SyntaxKind.Expression || kind === SyntaxKind.Throw) {
+        } else if (kind === SyntaxKind.Expression) {
             checkNumeric(view file, view units, view tree, use analysis, use facts, tree.first(node));
+        } else if (kind === SyntaxKind.Throw) {
+            checkWord(view file, view units, view tree, use analysis, use facts, tree.first(node));
         } else if (kind === SyntaxKind.Return) {
             const value = tree.first(node);
             const expected = analysis.returnType();
             if (value >= 0) {
                 const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, value);
-                if (expected === ScalarType.Boolean) { requireBoolean(view tree, use analysis, value, actual); }
-            } else if (expected === ScalarType.Boolean) {
+                requireType(view units, view tree, use analysis, value, expected, actual);
+            } else if (expected !== ScalarType.I64) {
                 rejectNode(use analysis, view tree, node, SourceIssue.MissingReturnValue);
             }
         } else if (kind !== SyntaxKind.Break && kind !== SyntaxKind.Continue && !functionDeclaration(kind) &&
@@ -395,7 +483,7 @@ function checkFunctionBody(view file: SourceFile, view units: SourceUnits, view 
         (use analysis).setReturnType(result);
         const body = tree.third(node);
         checkBlock(view file, view units, view tree, use analysis, use facts, body, 0);
-        if (result === ScalarType.Boolean && !terminatesBlock(view tree, body)) {
+        if (result !== ScalarType.I64 && !terminatesBlock(view tree, body)) {
             const name = tree.first(node);
             (use analysis).reject(SourceIssue.IncompleteFunctionReturn, units.tokenStart(analysis.unit(), name), units.tokenEnd(analysis.unit(), name));
         }

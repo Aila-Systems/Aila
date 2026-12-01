@@ -385,6 +385,7 @@ def check_source(profile, work, compiler):
     check_source_compilation(profile, work, compiler, flags)
     check_compiled_units(profile, work, compiler, flags)
     check_source_handlers(profile, work, compiler, flags)
+    check_integer_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
     check_dependencies(profile, work, compiler, flags)
@@ -581,6 +582,122 @@ write(byte);
     print(f"{profile}: {len(cases)} differential source compilations, semantics, slot reuse and publication PASS", flush=True)
 
 
+
+
+
+def check_integer_sources(profile, work, compiler, flags):
+    source = work / "integers.aila"
+    binary = work / "integers"
+    reference = work / "reference-integers"
+    seed = work / "seed"
+    cases = []
+    for kind in ("i8", "i16", "i32", "u8", "u16", "u32", "u64"):
+        signed = kind.startswith("i")
+        width = int(kind[1:])
+        limit = 2 ** (width - 1) if signed else 2**width
+        minimum = -limit if signed else 0
+        maximum = limit - 1
+        left = -60 if signed else 60
+        quotient = -8 if signed else 8
+        remainder = -4 if signed else 4
+        signed_cases = ""
+        if signed:
+            signed_cases = f"""
+if (lo % -1{kind} !== 0{kind}) {{ fail(); }}
+try {{ const ignored = lo / -1{kind}; fail(); }} catch (code) {{ if (code !== -34) {{ throw code; }} }}
+try {{ const ignored = -lo; fail(); }} catch (code) {{ if (code !== -34) {{ throw code; }} }}
+"""
+        program = f"""
+const lo = {minimum}{kind};
+const hi = 0x{maximum:x}{kind};
+let value = {left}{kind};
+if (!(lo < hi) || !(hi > lo) || hi <= lo || lo >= hi || hi === lo || hi !== hi) {{ fail(); }}
+if (value / 7{kind} !== {quotient}{kind} || value % 7{kind} !== {remainder}{kind}) {{ fail(); }}
+if (2{kind} * 3{kind} !== 6{kind}) {{ fail(); }}
+value = 65{kind} - 1{kind} + 1{kind};
+write(i64(value));
+try {{ const ignored = hi + 1{kind}; fail(); }} catch (code) {{ if (code !== -34) {{ throw code; }} }}
+try {{ const ignored = lo - 1{kind}; fail(); }} catch (code) {{ if (code !== -34) {{ throw code; }} }}
+try {{ const ignored = hi * 2{kind}; fail(); }} catch (code) {{ if (code !== -34) {{ throw code; }} }}
+try {{ const ignored = hi / 0{kind}; fail(); }} catch (code) {{ if (code !== -1005) {{ throw code; }} }}
+try {{ const ignored = hi % 0{kind}; fail(); }} catch (code) {{ if (code !== -1006) {{ throw code; }} }}
+{signed_cases}
+"""
+        cases.append((kind, program, (0, b"A", b"")))
+    cases.extend((
+        ("checked conversions", """
+write(i64(u8(65)));
+write(i64(i16(-62i8)) + 128);
+write(i64(u32(u16(true))) + 66);
+write(i64(i32(68u8)));
+try { const bad = u8(256); fail(); } catch (code) { write(code + 103); }
+try { const bad = i8(255u8); fail(); } catch (code) { write(code + 104); }
+try { const bad = i8(0xffffffffffffffffu64); fail(); } catch (code) { write(code + 105); }
+try { const bad = i64(0x8000000000000000u64); fail(); } catch (code) { write(code + 106); }
+try { const bad = u64(-1); fail(); } catch (code) { write(code + 107); }
+try { const bad = u32(-1i16); fail(); } catch (code) { write(code + 108); }
+""", (0, b"ABCDEFGHIJ", b"")),
+        ("unsigned high bits, bitwise operations and shifts", """
+const high = u64ShiftLeft(1u64, 63);
+const maximum = 18446744073709551615u64;
+if (high !== 0x8000000000000000u64 || u64Bits(high) !== -9223372036854775808i64) { fail(); }
+if (u64FromBits(-1) !== maximum || u64ShiftRight(maximum, 63) !== 1u64) { fail(); }
+if (maximum / high !== 1u64 || maximum % high !== 0x7fffffffffffffffu64) { fail(); }
+if (u64ShiftLeft(high, 1) !== 0u64) { fail(); }
+write(i64(u64And(maximum, 65u64)));
+write(i64(u64Or(64u64, 2u64)));
+write(i64(u64Xor(64u64, 3u64)));
+try { const bad = u64ShiftRight(1u64, 64); fail(); } catch (code) { write(code + 102); }
+try { const bad = u64ShiftLeft(1u64, -1); fail(); } catch (code) { write(code + 103); }
+""", (0, b"ABCDE", b"")),
+        ("uncaught range failure", "const overflow = 255u8 + 1u8;", (2, b"", b"uncaught exception: -34\n")),
+        ("uncaught divide by zero", "const invalid = 255u8 / 0u8;", (2, b"", b"division by zero or overflow\n")),
+        ("uncaught remainder by zero", "const invalid = 255i16 % 0i16;", (2, b"", b"remainder by zero or overflow\n")),
+    ))
+    library = work / "integer-lib.aila"
+    library.write_text("export function step(value: u16) -> i8 { return i8(value + 1u16); }\n")
+    cases.append(("typed signatures across units", 'import { step } from "./integer-lib.aila";\nwrite(i64(step(64u16)));',
+                  (0, b"A", b"")))
+    for name, program, expected in cases:
+        source.write_text(program)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        for artifact in (binary, reference):
+            result = run(artifact)
+            assert (result.returncode, result.stdout, result.stderr) == expected, (name, result)
+
+    previous = binary.read_bytes()
+    errors = (
+        ("const value = ^128i8;", "INT001 signed literal exceeds its type range"),
+        ("const value = -^1u8;", "TYPE001 expected 'i64', found 'u8'"),
+        ("const value = ^1 + 1i8;", "TYPE001 expected 'i8', found 'i64'"),
+        ("const value = 1u8 + ^2i8;", "TYPE001 expected 'u8', found 'i8'"),
+        ("const value = 1i8 === ^1u8;", "TYPE001 expected 'i8', found 'u8'"),
+        ("const value = 1 + true || ^1u8;", "TYPE001 expected 'i64', found 'u8'"),
+        ("let value: i8 = ^65;", "TYPE001 expected 'i8', found 'i64'"),
+        ("let value = 65u8; value = ^66;", "TYPE001 expected 'u8', found 'i64'"),
+        ("let value: bool = ^1i8;", "TYPE001 expected 'bool', found 'i8'"),
+        ("function f(value:i8) {} f(^1u8);", "TYPE001 expected 'i8', found 'u8'"),
+        ("function f(value:bool) {} f(^1u8);", "TYPE001 expected 'bool', found 'u8'"),
+        ("function f() -> u32 { return ^true; }", "TYPE001 expected 'u32', found 'bool'"),
+        ("function ^f() -> i16 {}", "TYPE003 nominal return needs a value on every normal path 'f'"),
+        ("function f() -> i8 { ^return; }", "TYPE003 nominal return needs a value on every normal path"),
+        ("write(^65i8);", "TYPE001 expected 'i64', found 'i8'"),
+        ("throw ^65u8;", "TYPE001 expected 'i64', found 'u8'"),
+        ("memory[^1i8] = 65;", "TYPE001 expected 'i64', found 'i8'"),
+        ("memory[1] = ^65i8;", "TYPE001 expected 'i64', found 'i8'"),
+        ("const value = bool(^1u8);", "TYPE001 expected 'i64', found 'u8'"),
+        ("const value = u64And(1u64, ^2);", "TYPE001 expected 'u64', found 'i64'"),
+        ("const value = u64ShiftLeft(1u64, ^2u8);", "TYPE001 expected 'i64', found 'u8'"),
+    )
+    for marked, message in errors:
+        before, after = marked.split("^")
+        source.write_text(before + after)
+        location = f"1:{len(before) + 1}: {message}".encode()
+        expect(run(compiler, "source", "compile", source, binary), 2, os.fsencode(source) + b":" + location)
+        expect(run(seed, *flags, "--check", source), 2, location)
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential integer source programs and {len(errors)} diagnostic locations PASS", flush=True)
 
 
 def check_source_handlers(profile, work, compiler, flags):
@@ -1680,8 +1797,11 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     def error_output(value):
         return bytes([value + error_offset])
 
-    def caught(*instructions):
-        return core(("try", len(instructions) + 2), *instructions, "halt", *report_handler)
+    def caught(*instructions, offset=error_offset):
+        return core(("try", len(instructions) + 2), *instructions, "halt", ("lit", 1, offset), *report_handler[1:])
+
+    def word(slot, value):
+        return ("lit64", slot, value & 0xFFFFFFFF, (value >> 32) & 0xFFFFFFFF)
 
     assembled_echo = run(work / "core-assembler", input=(REFERENCE / "examples/core/echo.aila").read_bytes())
     assert assembled_echo.returncode == 0, assembled_echo.stderr
@@ -1697,6 +1817,25 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
                                     ("add", 9, 9, 5), ("add", 10, 10, 5),
                                     ("write", 3), ("write", 4), ("write", 8), ("write", 9), ("write", 10), "halt"),
          b"", (0, b"./.10", b"")),
+        ("raw signed range applies to the result", core(word(1, 256), word(2, -191),
+                                                       ("i8add", 3, 1, 2), ("write", 3), "halt"), b"", (0, b"A", b"")),
+        ("raw signed multiplication checks the wrapped word", core(word(1, 2**48), ("i8mul", 3, 1, 1),
+                                                                  ("write", 3), "halt"), b"", (0, b"\0", b"")),
+        ("raw signed remainder checks its width", caught(word(1, 256), word(2, 257), ("i8rem", 3, 1, 2), offset=99),
+         b"", (0, b"A", b"")),
+        ("raw signed division range failure", caught(word(1, -128), word(2, -1), ("i8div", 3, 1, 2), offset=99),
+         b"", (0, b"A", b"")),
+        ("raw unsigned addition handles carry", caught(word(1, 2**64 - 1), ("lit", 2, 1), ("u32add", 3, 1, 2), offset=99),
+         b"", (0, b"A", b"")),
+        ("raw unsigned product checks its high word", caught(word(1, 2**48), ("u32mul", 3, 1, 1), offset=99),
+         b"", (0, b"A", b"")),
+        ("raw unsigned subtraction accepts large inputs with in-range difference",
+         core(word(1, 2**64 - 2), word(2, 2**64 - 67), ("u32sub", 3, 1, 2), ("write", 3), "halt"),
+         b"", (0, b"A", b"")),
+        ("raw unsigned 64-bit bound rejects negative values", caught(word(1, -1), ("ubound", 2, 1, 64), offset=99),
+         b"", (0, b"A", b"")),
+        ("raw negative shift count", caught(("lit", 1, 1), word(2, -1), ("ushl", 3, 1, 2), offset=99),
+         b"", (0, b"A", b"")),
         ("memory and zero initialization", core(("lit", 1, 1048575), ("load", 0, 1), ("lit", 2, 65),
                                                  ("add", 0, 0, 2), ("store", 1, 0), ("load", 0, 1), ("write", 0), "halt"),
          b"", (0, b"A", b"")),

@@ -1,0 +1,123 @@
+import { CoreOperation } from "../../core/instructions.aila";
+import { IntegerAction, integerAction, operationWidth, unsignedArithmetic } from "../../core/integer_operations.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { RuntimeEntry, runtimeEntry } from "../../runtime/linux/core.aila";
+import { signedMagnitude, unsignedMaximum } from "../../types/scalars.aila";
+import { Alu, Condition, Gpr, aluImmediate, aluRegister, branch, divideSigned, divideUnsigned,
+    movImmediate, movRegister, multiply, multiplyUnsigned, setAccumulatorByte, shiftByCl } from "./encode.aila";
+import { readSlot, writeSlot } from "./slots.aila";
+
+function boundSigned(use code: MachineCode, width: i64, invalid: i64) {
+    const magnitude = u64Bits(signedMagnitude(width));
+    movImmediate(use code, Gpr.Rdx, 0 - magnitude);
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rdx);
+    branch(use code, Condition.Less, invalid);
+    movImmediate(use code, Gpr.Rdx, magnitude - 1);
+    aluRegister(use code, Alu.Compare, Gpr.Rdx, Gpr.Rax);
+    branch(use code, Condition.Less, invalid);
+}
+
+function boundUnsigned(use code: MachineCode, width: i64, invalid: i64) {
+    movImmediate(use code, Gpr.Rdx, u64Bits(unsignedMaximum(width)));
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rdx);
+    branch(use code, Condition.Above, invalid);
+}
+
+function divisionFault(remainder: bool, entries: i64) -> i64 {
+    if (remainder) { return runtimeEntry(entries, RuntimeEntry.BadRemainder); }
+    return runtimeEntry(entries, RuntimeEntry.BadDivision);
+}
+
+export function emitSignedDivision(use code: MachineCode, destination: i64, remainder: bool, width: i64, entries: i64) {
+    const invalid = divisionFault(remainder, entries);
+    const divide = (use code).newLabel();
+    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+    branch(use code, Condition.Equal, invalid);
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, -1);
+    branch(use code, Condition.NotEqual, divide);
+    movImmediate(use code, Gpr.Rdx, u64Bits(signedMagnitude(64)));
+    aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rdx);
+    branch(use code, Condition.Equal, invalid);
+    (use code).bind(divide);
+    divideSigned(use code, Gpr.Rcx);
+    if (remainder) { movRegister(use code, Gpr.Rax, Gpr.Rdx); }
+    if (width < 64) { boundSigned(use code, width, runtimeEntry(entries, RuntimeEntry.IntegerRange)); }
+    writeSlot(use code, Gpr.Rax, destination);
+}
+
+function emitTypedArithmetic(use code: MachineCode, action: IntegerAction, operation: CoreOperation, destination: i64, entries: i64) {
+    const width = operationWidth(operation);
+    const unsigned = unsignedArithmetic(operation);
+    const range = runtimeEntry(entries, RuntimeEntry.IntegerRange);
+    if (action === IntegerAction.Divide || action === IntegerAction.Remainder) {
+        const remainder = action === IntegerAction.Remainder;
+        if (!unsigned) { emitSignedDivision(use code, destination, remainder, width, entries); return; }
+        aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+        branch(use code, Condition.Equal, divisionFault(remainder, entries));
+        divideUnsigned(use code, Gpr.Rcx);
+        if (remainder) { movRegister(use code, Gpr.Rax, Gpr.Rdx); }
+    } else {
+        if (action === IntegerAction.Multiply && unsigned) {
+            multiplyUnsigned(use code, Gpr.Rcx);
+            aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rdx);
+            branch(use code, Condition.NotEqual, range);
+        } else if (action === IntegerAction.Multiply) {
+            multiply(use code, Gpr.Rax, Gpr.Rcx);
+        } else {
+            let alu = Alu.Add;
+            if (action === IntegerAction.Subtract) { alu = Alu.Subtract; }
+            aluRegister(use code, alu, Gpr.Rax, Gpr.Rcx);
+            if (unsigned) { branch(use code, Condition.Below, range); }
+        }
+        if (width < 64) {
+            if (unsigned) { boundUnsigned(use code, width, range); }
+            else { boundSigned(use code, width, range); }
+        }
+    }
+    writeSlot(use code, Gpr.Rax, destination);
+}
+
+function bitwiseAlu(operation: CoreOperation) -> Alu {
+    if (operation === CoreOperation.Uand) { return Alu.And; }
+    if (operation === CoreOperation.Uor) { return Alu.Or; }
+    return Alu.Xor;
+}
+
+export function emitTypedInteger(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, third: i64,
+    entries: i64) -> bool {
+        const range = runtimeEntry(entries, RuntimeEntry.IntegerRange);
+        if (operation === CoreOperation.Ibound || operation === CoreOperation.Ubound) {
+            readSlot(use code, Gpr.Rax, second);
+            if (operation === CoreOperation.Ibound) { boundSigned(use code, third, range); }
+            else if (third === 64) {
+                aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+                branch(use code, Condition.Sign, range);
+            } else { boundUnsigned(use code, third, range); }
+            writeSlot(use code, Gpr.Rax, first);
+            return true;
+        }
+
+        const action = integerAction(operation);
+        const bitwise = operation === CoreOperation.Uand || operation === CoreOperation.Uor || operation === CoreOperation.Uxor;
+        const shift = operation === CoreOperation.Ushl || operation === CoreOperation.Ushr;
+        const comparison = operation === CoreOperation.Ult;
+        if (action === IntegerAction.None && !bitwise && !shift && !comparison) { return false; }
+        readSlot(use code, Gpr.Rax, second);
+        readSlot(use code, Gpr.Rcx, third);
+        if (action !== IntegerAction.None) {
+            emitTypedArithmetic(use code, action, operation, first, entries);
+            return true;
+        }
+        if (bitwise) { aluRegister(use code, bitwiseAlu(operation), Gpr.Rax, Gpr.Rcx); }
+        else if (shift) {
+            aluImmediate(use code, Alu.Compare, Gpr.Rcx, 64);
+            branch(use code, Condition.AboveOrEqual, range);
+            shiftByCl(use code, Gpr.Rax, operation === CoreOperation.Ushr);
+        } else {
+            aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+            movImmediate(use code, Gpr.Rax, 0);
+            setAccumulatorByte(use code, Condition.Below);
+        }
+        writeSlot(use code, Gpr.Rax, first);
+        return true;
+    }
