@@ -308,7 +308,7 @@ def check_lowered(profile, work, catalog):
         (("ioargs", 0, 1, 107), b"invalid operands"),
         (("recordio", 0, 1, 108), b"invalid operands"),
         (("file_call", 0, 1, -1), b"invalid operands"),
-        (("file_call", 0, 1, 15), b"invalid operands"),
+        (("file_call", 0, 1, 32), b"invalid operands"),
         (("file_call", 0, 61, 5), b"invalid operands"),
         (("socket_call", 0, 1, -1), b"invalid operands"),
         (("socket_call", 0, 1, 20), b"invalid operands"),
@@ -406,6 +406,18 @@ def check_native_buffer(profile, work, verifier, opcodes):
         limit = 128 * 1024 * 1024
         expect(run(image, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"AB")
     print(f"{profile}: native buffer checks handles and preserves data on rejected growth PASS", flush=True)
+
+    read_pipe = 31
+    arguments = lower_arguments(opcodes, ("lit", 4, 3), ("buffer_call", 2, 4, allocate),
+                                ("lit", 3, 65), ("buffer_call", 4, 2, append),
+                                ("lit", 1, 0), ("lit", 3, 2), ("file_call", 4, 1, read_pipe),
+                                ("buffer_call", 4, 2, freeze),
+                                ("lit", 3, 0), ("bytes_at", 1, 4, 3), ("write", 1),
+                                ("lit", 3, 1), ("bytes_at", 1, 4, 3), ("write", 1),
+                                ("lit", 3, 2), ("bytes_at", 1, 4, 3), ("write", 1), "halt")
+    expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(image, input=b"BC"), 0, stdout=b"ABC")
+    print(f"{profile}: pipe read appends to the existing native buffer PASS", flush=True)
 
 
 def check_native_invocation(profile, work, verifier, opcodes):
@@ -536,6 +548,7 @@ def check_source(profile, work, compiler):
     check_text_sources(profile, work, compiler, flags)
     check_buffer_sources(profile, work, compiler, flags)
     check_file_sources(profile, work, compiler, flags)
+    check_directory_sources(profile, work, compiler, flags)
     check_socket_sources(profile, work, compiler, flags)
     check_sequence_sources(profile, work, compiler, flags)
     check_table_sources(profile, work, compiler, flags)
@@ -2406,6 +2419,111 @@ write(65);
                 assert (directory / "output").read_bytes() == output
 
     print(f"{profile}: {len(cases)} differential file programs, file contents and descriptor cleanup PASS", flush=True)
+
+
+def check_directory_sources(profile, work, compiler, flags):
+    seed = work / "seed"
+    reference = work / "reference-directories"
+    binary = work / "directories"
+    suite = ROOT.parent / "stdlib/tests/directory.aila"
+    expect(run(seed, *flags, suite, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", suite, binary), 0)
+    for image in (reference, binary):
+        expect(run(image, cwd=ROOT.parent / "stdlib"), 0)
+
+    source = work / "directory-operations.aila"
+    source.write_text('''
+import { appendBytes, close, freeze, openRead, readInto, writeBytes } from "std/bytes";
+import { AtomicWrite, Directory, DirectoryContents, TemporaryDirectoryWork } from "std/directory";
+import { EntryName } from "std/path";
+import { Writer } from "std/stream";
+
+class Publish {
+    reject: bool;
+    init(reject: bool) { self.reject = reject; }
+
+    public method run(use self, take destination: Writer) io {
+        const data = Buffer.bytes(3);
+        appendBytes(use data, Bytes("new"));
+        if ((use destination).write(use data, 0, 3) !== 3) { fail(); }
+        if (self.reject) { throw -29; }
+    }
+}
+impl AtomicWrite for Publish;
+
+class Temporary {
+    failure: bool;
+    init(failure: bool) { self.failure = failure; }
+
+    public method run(use self, use directory: DirectoryContents, view name: EntryName) io {
+        const base = (use directory).metadata();
+        if (!base.directory() || base.permissions() !== 448) { fail(); }
+        const childName = new EntryName(Bytes("child"));
+        const child = (use directory).makeChild(view childName);
+        const named = (use directory).metadataAt(view childName);
+        const held = (use child).metadata();
+        if (!named.sameEntry(view held)) { fail(); }
+        const leaf = new EntryName(Bytes("file"));
+        const file = (use child).createFile(view leaf);
+        if (writeBytes(use file, Bytes("data"), 0, 4) !== 4 || close(give file) !== 0) { fail(); }
+        const item = (use child).metadataAt(view leaf);
+        if (!item.regularFile() || item.size() !== 4 || !base.directory() ||
+            item.modificationNanoseconds() < 0 || item.modificationNanoseconds() >= 1000000000) { fail(); }
+        while (true) {
+            const entry = (use directory).next();
+            if (!entry.present()) { break; }
+        }
+        if (self.failure) { throw 0; }
+    }
+}
+impl TemporaryDirectoryWork for Temporary;
+
+const root = openRead(Bytes("."));
+const directory = new Directory(give root);
+const original = new EntryName(Bytes("published"));
+const moved = new EntryName(Bytes("moved"));
+const link = new EntryName(Bytes("link"));
+const target = (use directory).metadataAt(view original);
+const linkInfo = (use directory).metadataAt(view link);
+if (!target.regularFile() || target.size() !== 8 || !linkInfo.symbolicLink() ||
+    linkInfo.sameEntry(view target)) { fail(); }
+
+const failing = new Publish(true);
+try { (use directory).atomicWrite(view original, use failing); fail(); }
+catch (reason) { if (reason !== -29) { fail(); } }
+const unchanged = (use directory).metadataAt(view original);
+if (!target.sameEntry(view unchanged)) { fail(); }
+const success = new Publish(false);
+if ((use directory).atomicWritePermissions(view original, use success, 416) !== 0) { fail(); }
+const replaced = (use directory).metadataAt(view original);
+if (target.sameEntry(view replaced) || replaced.permissions() !== 416 || replaced.size() !== 3) { fail(); }
+(use directory).rename(view original, view moved);
+try { const missing = (use directory).metadataAt(view original); fail(); }
+catch (reason) { if (reason !== -2) { fail(); } }
+const reopened = openRead(Bytes("moved"));
+const bytes = Buffer.bytes(3);
+if (readInto(use reopened, use bytes, 3) !== 3 || freeze(give bytes) !== Bytes("new")) { fail(); }
+(use directory).unlink(view link);
+
+const normal = new Temporary(false);
+(use directory).withTemporaryDirectory(use normal);
+const aborting = new Temporary(true);
+try { (use directory).withTemporaryDirectory(use aborting); fail(); }
+catch (reason) { if (reason !== 0) { fail(); } }
+write(65);
+''')
+    expect(run(seed, *flags, source, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", source, binary), 0)
+    for image in (reference, binary):
+        folder = work / (image.name + "-sandbox")
+        folder.mkdir()
+        (folder / "published").write_bytes(b"original")
+        (folder / "link").symlink_to("published")
+        expect(run(image, cwd=folder), 0, stdout=b"A")
+        assert sorted(path.name for path in folder.iterdir()) == ["moved"]
+        assert (folder / "moved").read_bytes() == b"new"
+        assert stat.S_IMODE((folder / "moved").stat().st_mode) == 0o640
+    print(f"{profile}: directory iteration, metadata, atomic replacement and scoped cleanup match the reference PASS", flush=True)
 
 
 def check_socket_sources(profile, work, compiler, flags):

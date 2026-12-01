@@ -1,0 +1,164 @@
+import { Alu, Condition, Gpr, address, aluImmediate, branch, call, jump, load, movImmediate, movRegister,
+    popRegister, pushRegister, returnFromCall, store } from "../../backend/x86-64/encode.aila";
+import { bytesLengthOffset, bytesPayloadOffset } from "../../core/byte_values.aila";
+import { fileCreateEntryOperation, fileEntryMetadataOperation, fileEntryModeOperation, fileMakeDirectoryOperation,
+    fileMetadataOperation, fileModeOperation, fileOpenDirectoryOperation, fileOpenScopedDirectoryOperation,
+    fileRemoveDirectoryOperation, fileRenameEntryOperation, fileSetModeOperation, fileSyncStatusOperation,
+    fileUnlinkEntryOperation } from "../../core/file_operations.aila";
+import { recordAccessError } from "../../core/faults.aila";
+import { coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { emitByteAllocation } from "./bytes.aila";
+import { closeOnExec, createFile, directoryOnly, emitCheckStatus, emitLinuxCall, emitLinuxService, emitOpenFileAt,
+    emitPreparePath, exclusive, linuxFstat, linuxFsync, noFollow, statDeviceOffset, statInodeOffset, statModeOffset,
+    statModifiedNanosOffset, statModifiedSecondsOffset, statSizeOffset, writeOnly } from "./file_system.aila";
+import { descriptorAuxiliary, descriptorScratch } from "./layout.aila";
+import { emitArenaPointer } from "./records.aila";
+
+function linuxFchmod() -> i64 { return 91; }
+function linuxMkdirAt() -> i64 { return 258; }
+function linuxStatAt() -> i64 { return 262; }
+function linuxUnlinkAt() -> i64 { return 263; }
+function linuxRenameAt() -> i64 { return 264; }
+function noFollowStat() -> i64 { return 256; }
+function removeDirectoryFlag() -> i64 { return 512; }
+function ownerDirectoryMode() -> i64 { return 448; } // 0700 before umask
+function directoryOpenFlags() -> i64 { return directoryOnly() + closeOnExec() + noFollow(); }
+
+// RAX and RDX are the owned directory and the name. Preserve RSI (rename's
+// second name). Return the fd in RDI and the terminated path in primary scratch.
+function emitRelativePath(use code: MachineCode, descriptor: i64, invalid: i64) {
+    call(use code, descriptor);
+    movRegister(use code, Gpr.Rbx, Gpr.Rdi);
+    movRegister(use code, Gpr.Rax, Gpr.Rdx);
+    emitPreparePath(use code, descriptorScratch(), invalid);
+    movRegister(use code, Gpr.Rdi, Gpr.Rbx);
+}
+
+function emitOpenEntry(use code: MachineCode, descriptor: i64, allocate: i64, invalid: i64, raise: i64, flags: i64, scoped: bool) {
+    emitRelativePath(use code, descriptor, invalid);
+    movImmediate(use code, Gpr.Rdx, flags);
+    emitOpenFileAt(use code, allocate, raise, scoped);
+}
+
+// Copy the named fields into the SDK's immutable metadata snapshot. The
+// native struct and all ABI-dependent offsets stay inside this runtime.
+function emitMetadataSnapshot(use code: MachineCode, allocate: i64) {
+    const word = coreSlotBytes();
+    const size = 6 * word;
+    pushRegister(use code, Gpr.Rsi);
+    movImmediate(use code, Gpr.Rax, size);
+    emitByteAllocation(use code, allocate);
+    popRegister(use code, Gpr.Rsi);
+    emitArenaPointer(use code, Gpr.Rbx, Gpr.Rax);
+    movImmediate(use code, Gpr.R8, size);
+    store(use code, Gpr.R8, Gpr.Rbx, bytesLengthOffset());
+    const data = bytesPayloadOffset();
+    load(use code, Gpr.R8, Gpr.Rsi, statModeOffset());
+    aluImmediate(use code, Alu.And, Gpr.R8, 0xffff); // st_mode's type and permission bits
+    store(use code, Gpr.R8, Gpr.Rbx, data);
+    load(use code, Gpr.R8, Gpr.Rsi, statDeviceOffset());
+    store(use code, Gpr.R8, Gpr.Rbx, data + word);
+    load(use code, Gpr.R8, Gpr.Rsi, statInodeOffset());
+    store(use code, Gpr.R8, Gpr.Rbx, data + 2 * word);
+    load(use code, Gpr.R8, Gpr.Rsi, statSizeOffset());
+    store(use code, Gpr.R8, Gpr.Rbx, data + 3 * word);
+    load(use code, Gpr.R8, Gpr.Rsi, statModifiedSecondsOffset());
+    store(use code, Gpr.R8, Gpr.Rbx, data + 4 * word);
+    load(use code, Gpr.R8, Gpr.Rsi, statModifiedNanosOffset());
+    store(use code, Gpr.R8, Gpr.Rbx, data + 5 * word);
+    returnFromCall(use code);
+}
+
+function emitStatEntries(use code: MachineCode, first: i64, descriptor: i64, allocate: i64, invalid: i64, raise: i64) {
+    const descriptorStat = (use code).newLabel();
+    const relativeStat = (use code).newLabel();
+    const mode = (use code).newLabel();
+    const snapshot = (use code).newLabel();
+    (use code).bind(first + fileModeOperation());
+    call(use code, descriptorStat);
+    jump(use code, mode);
+    (use code).bind(first + fileMetadataOperation());
+    call(use code, descriptorStat);
+    jump(use code, snapshot);
+    (use code).bind(first + fileEntryModeOperation());
+    call(use code, relativeStat);
+    jump(use code, mode);
+    (use code).bind(first + fileEntryMetadataOperation());
+    call(use code, relativeStat);
+    (use code).bind(snapshot);
+    emitMetadataSnapshot(use code, allocate);
+    (use code).bind(mode);
+    load(use code, Gpr.Rax, Gpr.Rsi, statModeOffset());
+    aluImmediate(use code, Alu.And, Gpr.Rax, 0xffff);
+    returnFromCall(use code);
+    (use code).bind(descriptorStat);
+    call(use code, descriptor);
+    address(use code, Gpr.Rsi, Gpr.R15, descriptorAuxiliary());
+    emitLinuxCall(use code, linuxFstat());
+    emitCheckStatus(use code, raise);
+    returnFromCall(use code);
+    (use code).bind(relativeStat);
+    emitRelativePath(use code, descriptor, invalid);
+    address(use code, Gpr.Rsi, Gpr.R15, descriptorScratch());
+    address(use code, Gpr.Rdx, Gpr.R15, descriptorAuxiliary());
+    movImmediate(use code, Gpr.R10, noFollowStat());
+    emitLinuxCall(use code, linuxStatAt());
+    emitCheckStatus(use code, raise);
+    movRegister(use code, Gpr.Rsi, Gpr.Rdx);
+    returnFromCall(use code);
+}
+
+function emitRelativeChange(use code: MachineCode, descriptor: i64, invalid: i64, service: i64, flags: i64) {
+    emitRelativePath(use code, descriptor, invalid);
+    address(use code, Gpr.Rsi, Gpr.R15, descriptorScratch());
+    movImmediate(use code, Gpr.Rdx, flags);
+    emitLinuxService(use code, service);
+    returnFromCall(use code);
+}
+
+export function emitDirectoryRuntime(use code: MachineCode, first: i64, descriptor: i64, allocate: i64, raise: i64) {
+    const invalid = (use code).newLabel();
+    const invalidStatus = (use code).newLabel();
+    (use code).bind(first + fileOpenDirectoryOperation());
+    emitOpenEntry(use code, descriptor, allocate, invalid, raise, directoryOpenFlags(), false);
+    (use code).bind(first + fileOpenScopedDirectoryOperation());
+    emitOpenEntry(use code, descriptor, allocate, invalid, raise, directoryOpenFlags(), true);
+    (use code).bind(first + fileCreateEntryOperation());
+    const createFlags = closeOnExec() + noFollow() + writeOnly() + createFile() + exclusive();
+    emitOpenEntry(use code, descriptor, allocate, invalid, raise, createFlags, false);
+    emitStatEntries(use code, first, descriptor, allocate, invalid, raise);
+    (use code).bind(first + fileMakeDirectoryOperation());
+    emitRelativeChange(use code, descriptor, invalidStatus, linuxMkdirAt(), ownerDirectoryMode());
+    (use code).bind(first + fileRemoveDirectoryOperation());
+    emitRelativeChange(use code, descriptor, invalidStatus, linuxUnlinkAt(), removeDirectoryFlag());
+    (use code).bind(first + fileUnlinkEntryOperation());
+    emitRelativeChange(use code, descriptor, invalidStatus, linuxUnlinkAt(), 0);
+    (use code).bind(first + fileRenameEntryOperation());
+    emitRelativePath(use code, descriptor, invalidStatus);
+    movRegister(use code, Gpr.Rax, Gpr.Rsi);
+    emitPreparePath(use code, descriptorAuxiliary(), invalidStatus);
+    movRegister(use code, Gpr.Rdi, Gpr.Rbx);
+    movRegister(use code, Gpr.Rdx, Gpr.Rbx);
+    address(use code, Gpr.Rsi, Gpr.R15, descriptorScratch());
+    address(use code, Gpr.R10, Gpr.R15, descriptorAuxiliary());
+    emitLinuxService(use code, linuxRenameAt());
+    returnFromCall(use code);
+    (use code).bind(first + fileSetModeOperation());
+    call(use code, descriptor);
+    aluImmediate(use code, Alu.Compare, Gpr.Rdx, 4095); // permission and special mode bits
+    branch(use code, Condition.Above, invalidStatus);
+    movRegister(use code, Gpr.Rsi, Gpr.Rdx);
+    emitLinuxCall(use code, linuxFchmod());
+    returnFromCall(use code);
+    (use code).bind(first + fileSyncStatusOperation());
+    call(use code, descriptor);
+    emitLinuxCall(use code, linuxFsync());
+    returnFromCall(use code);
+    (use code).bind(invalid);
+    movImmediate(use code, Gpr.Rax, recordAccessError());
+    jump(use code, raise);
+    (use code).bind(invalidStatus);
+    movImmediate(use code, Gpr.Rax, recordAccessError());
+    returnFromCall(use code);
+}
