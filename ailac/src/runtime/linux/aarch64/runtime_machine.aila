@@ -1,16 +1,18 @@
 import { byteLength } from "std/bytes";
 import { Arithmetic, Condition, addOffset, arithmetic, branch as emitBranch, branchTo,
-    compare as compareRegisters, compareImmediate as compareConstant, labelAddress, load as loadWord, loadByteIndexed, move as moveRegister,
-    moveImmediate, returnFromCall, store as storeWord, subtractOffset } from "../../../backend/aarch64/encode.aila";
+    compare as compareRegisters, compareImmediate as compareConstant, labelAddress, load as loadWord, loadByte, loadByteIndexed, move as moveRegister,
+    moveImmediate, returnFromCall, store as storeWord, storeByte, storeByteIndexed, storeUnscaled, subtractOffset, subtractOffsetWithFlags } from "../../../backend/aarch64/encode.aila";
 import { callNative, popNative, pushNative } from "../../../backend/aarch64/native_stack.aila";
 import { snapshotRegister, stackAlignment, stackRegister, stateRegister } from "../../../backend/aarch64/registers.aila";
+import { coreSlotBytes } from "../../../core/slots.aila";
 import { MachineCode } from "../../../machine/code.aila";
 import { RuntimeCondition, RuntimeMachine, RuntimeRegister } from "../runtime_machine.aila";
 import { invokeLinux, linuxWrite } from "./abi.aila";
+import { emitByteAllocation, emitByteSpan } from "./bytes.aila";
 import { emitCloseDescriptor } from "./descriptors.aila";
 import { emitRecordAddress } from "./records.aila";
 
-function physical(role: RuntimeRegister) -> i64 {
+export function armRegister(role: RuntimeRegister) -> i64 {
     if (role === RuntimeRegister.Value) { return 0; }
     if (role === RuntimeRegister.Argument) { return 1; }
     if (role === RuntimeRegister.Next) { return 2; }
@@ -37,57 +39,130 @@ function nativeCondition(condition: RuntimeCondition) -> Condition {
     return Condition.GreaterOrEqual;
 }
 
+// Only the two pointers, the remaining length and X4/X5 may be clobbered.
+function emitCopyForward(use code: MachineCode) {
+    const words = (use code).newLabel();
+    const bytes = (use code).newLabel();
+    const done = (use code).newLabel();
+    const source = armRegister(RuntimeRegister.Scope);
+    const destination = armRegister(RuntimeRegister.Parent);
+    const remaining = armRegister(RuntimeRegister.Count);
+    const word = coreSlotBytes();
+    arithmetic(use code, Arithmetic.Subtract, 4, destination, source);
+    compareConstant(use code, 4, word);
+    // A close forward overlap repeats freshly written bytes. Copy one at a time.
+    emitBranch(use code, Condition.UnsignedBelow, bytes);
+    (use code).bind(words);
+    compareConstant(use code, remaining, word);
+    emitBranch(use code, Condition.UnsignedBelow, bytes);
+    loadWord(use code, 5, source, 0);
+    storeWord(use code, 5, destination, 0);
+    addOffset(use code, source, source, word);
+    addOffset(use code, destination, destination, word);
+    subtractOffset(use code, remaining, remaining, word);
+    branchTo(use code, words);
+    (use code).bind(bytes);
+    compareConstant(use code, remaining, 0);
+    emitBranch(use code, Condition.Equal, done);
+    loadByte(use code, 5, source, 0);
+    storeByte(use code, 5, destination, 0);
+    addOffset(use code, source, source, 1);
+    addOffset(use code, destination, destination, 1);
+    subtractOffset(use code, remaining, remaining, 1);
+    branchTo(use code, bytes);
+    (use code).bind(done);
+}
+
+function emitCompareForward(use code: MachineCode) {
+    const words = (use code).newLabel();
+    const bytes = (use code).newLabel();
+    const done = (use code).newLabel();
+    const left = armRegister(RuntimeRegister.Scope);
+    const right = armRegister(RuntimeRegister.Parent);
+    const remaining = armRegister(RuntimeRegister.Count);
+    const word = coreSlotBytes();
+    (use code).bind(words);
+    compareConstant(use code, remaining, word);
+    emitBranch(use code, Condition.UnsignedBelow, bytes);
+    loadWord(use code, 4, left, 0);
+    loadWord(use code, 5, right, 0);
+    compareRegisters(use code, 4, 5);
+    emitBranch(use code, Condition.NotEqual, done);
+    addOffset(use code, left, left, word);
+    addOffset(use code, right, right, word);
+    subtractOffset(use code, remaining, remaining, word);
+    branchTo(use code, words);
+    (use code).bind(bytes);
+    compareConstant(use code, remaining, 0);
+    emitBranch(use code, Condition.Equal, done);
+    loadByte(use code, 4, left, 0);
+    loadByte(use code, 5, right, 0);
+    compareRegisters(use code, 4, 5);
+    emitBranch(use code, Condition.NotEqual, done);
+    addOffset(use code, left, left, 1);
+    addOffset(use code, right, right, 1);
+    subtractOffset(use code, remaining, remaining, 1);
+    branchTo(use code, bytes);
+    (use code).bind(done);
+}
+
 export class ArmRuntimeMachine {
     init() {}
 
     public method move(view self, use code: MachineCode, target: RuntimeRegister, source: RuntimeRegister) {
-        moveRegister(use code, physical(target), physical(source));
+        moveRegister(use code, armRegister(target), armRegister(source));
     }
     public method immediate(view self, use code: MachineCode, target: RuntimeRegister, value: i64) {
-        moveImmediate(use code, physical(target), value);
+        moveImmediate(use code, armRegister(target), value);
     }
     public method load(view self, use code: MachineCode, target: RuntimeRegister, base: RuntimeRegister, offset: i64) {
-        loadWord(use code, physical(target), physical(base), offset);
+        loadWord(use code, armRegister(target), armRegister(base), offset);
     }
     public method loadByteAt(view self, use code: MachineCode, target: RuntimeRegister, base: RuntimeRegister, index: RuntimeRegister) {
-        loadByteIndexed(use code, physical(target), physical(base), physical(index));
+        loadByteIndexed(use code, armRegister(target), armRegister(base), armRegister(index));
     }
     public method store(view self, use code: MachineCode, source: RuntimeRegister, base: RuntimeRegister, offset: i64) {
-        storeWord(use code, physical(source), physical(base), offset);
+        if (offset < 0) { storeUnscaled(use code, armRegister(source), armRegister(base), offset); }
+        else { storeWord(use code, armRegister(source), armRegister(base), offset); }
     }
+    public method storeByteAt(view self, use code: MachineCode, value: RuntimeRegister, base: RuntimeRegister, index: RuntimeRegister) {
+        storeByteIndexed(use code, armRegister(value), armRegister(base), armRegister(index));
+    }
+    public method copyBytesForward(view self, use code: MachineCode) { emitCopyForward(use code); }
+    public method compareBytesForward(view self, use code: MachineCode) { emitCompareForward(use code); }
     public method add(view self, use code: MachineCode, target: RuntimeRegister, source: RuntimeRegister) {
-        arithmetic(use code, Arithmetic.Add, physical(target), physical(target), physical(source));
+        arithmetic(use code, Arithmetic.Add, armRegister(target), armRegister(target), armRegister(source));
     }
     public method addImmediate(view self, use code: MachineCode, target: RuntimeRegister, value: i64) {
-        addOffset(use code, physical(target), physical(target), value);
+        addOffset(use code, armRegister(target), armRegister(target), value);
     }
     public method subtract(view self, use code: MachineCode, target: RuntimeRegister, source: RuntimeRegister) {
-        arithmetic(use code, Arithmetic.SubtractWithFlags, physical(target), physical(target), physical(source));
+        arithmetic(use code, Arithmetic.SubtractWithFlags, armRegister(target), armRegister(target), armRegister(source));
     }
     public method subtractImmediate(view self, use code: MachineCode, target: RuntimeRegister, value: i64) {
-        subtractOffset(use code, physical(target), physical(target), value);
+        subtractOffsetWithFlags(use code, armRegister(target), armRegister(target), value);
     }
     public method shiftLeftByCount(view self, use code: MachineCode, target: RuntimeRegister) {
-        arithmetic(use code, Arithmetic.ShiftLeft, physical(target), physical(target), physical(RuntimeRegister.Count));
+        arithmetic(use code, Arithmetic.ShiftLeft, armRegister(target), armRegister(target), armRegister(RuntimeRegister.Count));
     }
     public method testBits(view self, use code: MachineCode, left: RuntimeRegister, right: RuntimeRegister) {
-        arithmetic(use code, Arithmetic.AndWithFlags, 31, physical(left), physical(right));
+        arithmetic(use code, Arithmetic.AndWithFlags, 31, armRegister(left), armRegister(right));
     }
     public method test(view self, use code: MachineCode, value: RuntimeRegister) {
-        compareConstant(use code, physical(value), 0);
+        compareConstant(use code, armRegister(value), 0);
     }
     public method testEither(view self, use code: MachineCode, target: RuntimeRegister, source: RuntimeRegister) {
-        arithmetic(use code, Arithmetic.Or, physical(target), physical(target), physical(source));
-        compareConstant(use code, physical(target), 0);
+        arithmetic(use code, Arithmetic.Or, armRegister(target), armRegister(target), armRegister(source));
+        compareConstant(use code, armRegister(target), 0);
     }
     public method compare(view self, use code: MachineCode, left: RuntimeRegister, right: RuntimeRegister) {
-        compareRegisters(use code, physical(left), physical(right));
+        compareRegisters(use code, armRegister(left), armRegister(right));
     }
     public method compareImmediate(view self, use code: MachineCode, left: RuntimeRegister, right: i64) {
-        if (right >= 0 && right < 4096) { compareConstant(use code, physical(left), right); }
+        if (right >= 0 && right < 4096) { compareConstant(use code, armRegister(left), right); }
         else {
             moveImmediate(use code, 4, right);
-            compareRegisters(use code, physical(left), 4);
+            compareRegisters(use code, armRegister(left), 4);
         }
     }
     public method branch(view self, use code: MachineCode, condition: RuntimeCondition, target: i64) {
@@ -96,17 +171,23 @@ export class ArmRuntimeMachine {
     public method jump(view self, use code: MachineCode, target: i64) { branchTo(use code, target); }
     public method call(view self, use code: MachineCode, target: i64) { callNative(use code, target); }
     public method returnToCaller(view self, use code: MachineCode) { returnFromCall(use code); }
-    public method push(view self, use code: MachineCode, value: RuntimeRegister) { pushNative(use code, physical(value)); }
-    public method pop(view self, use code: MachineCode, target: RuntimeRegister) { popNative(use code, physical(target)); }
+    public method push(view self, use code: MachineCode, value: RuntimeRegister) { pushNative(use code, armRegister(value)); }
+    public method pop(view self, use code: MachineCode, target: RuntimeRegister) { popNative(use code, armRegister(target)); }
     public method discard(view self, use code: MachineCode, count: i64) {
         addOffset(use code, stackRegister(), stackRegister(), count * stackAlignment());
     }
     public method peek(view self, use code: MachineCode, target: RuntimeRegister, slot: i64) {
-        loadWord(use code, physical(target), stackRegister(), slot * stackAlignment());
+        loadWord(use code, armRegister(target), stackRegister(), slot * stackAlignment());
     }
     public method recordAddress(view self, use code: MachineCode, invalid: i64) { emitRecordAddress(use code, invalid); }
+    public method allocateBytes(view self, use code: MachineCode, allocate: i64) { emitByteAllocation(use code, allocate); }
+    public method byteSpan(view self, use code: MachineCode, invalid: i64) {
+        emitByteSpan(use code, invalid);
+        moveRegister(use code, armRegister(RuntimeRegister.Next), 3);
+        moveRegister(use code, armRegister(RuntimeRegister.Frame), 4);
+    }
     public method closeDescriptor(view self, use code: MachineCode, base: RuntimeRegister) {
-        emitCloseDescriptor(use code, physical(base));
+        emitCloseDescriptor(use code, armRegister(base));
     }
     public method writeDiagnostic(view self, use code: MachineCode, message: Bytes) {
         const text = (use code).newLabel();

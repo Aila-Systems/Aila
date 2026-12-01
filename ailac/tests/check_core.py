@@ -405,7 +405,7 @@ def check_native_bytes(profile, work, verifier, opcodes, *, target=X86_TARGET, r
     print(f"{profile}: {len(cases)} checked byte span failure paths PASS", flush=True)
 
 
-def check_native_buffer(profile, work, verifier, opcodes):
+def check_native_buffer(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=()):
     import resource
 
     allocate, length, at, append, freeze, grow = 0, 1, 3, 5, 7, 8
@@ -419,16 +419,16 @@ def check_native_buffer(profile, work, verifier, opcodes):
          ("lit", 3, 0), ("bytes_at", 1, 4, 3), ("write", 1), ("write", 0), "halt"),
     )
     _, arguments = lower_sections(opcodes, *sections)
-    expect(run(verifier, "--link", X86_TARGET, image, "-1", "-1", "-1", *arguments), 0)
-    expect(run(image), 0, stdout=b"AB")
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image), 0, stdout=b"AB")
     sections = (
         ("main", ("record_allocate", 2, 2), ("lit", 3, 0),
          ("try", "catch", 0), ("buffer_call", 1, 2, at), "endtry", "fail"),
         ("catch", ("lit", 3, 2167), ("add", 0, 0, 3), ("write", 0), "halt"),
     )
     _, arguments = lower_sections(opcodes, *sections)
-    expect(run(verifier, "--link", X86_TARGET, image, "-1", "-1", "-1", *arguments), 0)
-    expect(run(image), 0, stdout=b"A")
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image), 0, stdout=b"A")
     for capacity, status in ((-1, -2101), (1024**3, -12)):
         sections = (
             ("main", *setup, ("lit", 3, capacity),
@@ -437,9 +437,9 @@ def check_native_buffer(profile, work, verifier, opcodes):
              ("buffer_call", 1, 2, at), ("write", 1), ("write", 0), "halt"),
         )
         _, arguments = lower_sections(opcodes, *sections)
-        expect(run(verifier, "--link", X86_TARGET, image, "-1", "-1", "-1", *arguments), 0)
-        limit = 128 * 1024 * 1024
-        expect(run(image, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"AB")
+        expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+        limit = 512 * 1024 * 1024
+        expect(run(*runner, image, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"AB")
     print(f"{profile}: native buffer checks handles and preserves data on rejected growth PASS", flush=True)
 
     read_pipe = 31
@@ -450,9 +450,29 @@ def check_native_buffer(profile, work, verifier, opcodes):
                                 ("lit", 3, 0), ("bytes_at", 1, 4, 3), ("write", 1),
                                 ("lit", 3, 1), ("bytes_at", 1, 4, 3), ("write", 1),
                                 ("lit", 3, 2), ("bytes_at", 1, 4, 3), ("write", 1), "halt")
-    expect(run(verifier, "--link", X86_TARGET, image, "-1", "-1", "-1", *arguments), 0)
-    expect(run(image, input=b"BC"), 0, stdout=b"ABC")
-    print(f"{profile}: pipe read appends to the existing native buffer PASS", flush=True)
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image, input=b"BC"), 0, stdout=b"ABC")
+    read_stdin, write_stdout = 13, 14
+    arguments = lower_arguments(opcodes, ("lit", 4, 3), ("buffer_call", 2, 4, allocate),
+                                ("lit", 3, 65), ("buffer_call", 0, 2, append),
+                                ("lit", 3, 2), ("file_call", 0, 2, read_stdin),
+                                ("lit", 3, 0), ("lit", 4, 3), ("file_call", 0, 2, write_stdout), "halt")
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image, input=b"BC"), 0, stdout=b"ABC")
+
+    open_read, close, read_directory = 0, 11, 24
+    sections = (
+        ("main", ("record_allocate", 1, 2), ("lit", 2, 1), ("record_put", 1, 2, 0),
+         ("lit", 2, ord(".")), ("record_put", 1, 2, 1), ("file_call", 1, 1, open_read),
+         ("lit", 3, 4096), ("buffer_call", 2, 3, allocate), ("file_call", 4, 1, read_directory),
+         ("jz", 4, "failed"), ("buffer_call", 5, 2, length), ("eq", 0, 4, 5), ("jz", 0, "failed"),
+         ("file_call", 0, 1, close), ("lit", 0, 65), ("write", 0), "halt"),
+        ("failed", "fail"),
+    )
+    _, arguments = lower_sections(opcodes, *sections)
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image, cwd=work), 0, stdout=b"A")
+    print(f"{profile}: buffered pipes, standard streams and directory reads match expected output PASS", flush=True)
 
 
 def check_native_invocation(profile, work, verifier, opcodes):
@@ -2260,7 +2280,7 @@ while (count >= 0) {
     print(f"{profile}: {len(expected)} immutable UTF-8 spans and safe SDK entry match the reference PASS", flush=True)
 
 
-def check_text_sources(profile, work, compiler, flags):
+def check_text_sources(profile, work, compiler, flags, *, target=(), runner=()):
     seed = work / "seed"
     binary = work / "sdk-test"
     reference = work / "reference-sdk-test"
@@ -2268,9 +2288,9 @@ def check_text_sources(profile, work, compiler, flags):
     for name in tests:
         source = ROOT.parent / "stdlib/tests" / (name + ".aila")
         expect(run(seed, *flags, source, "-o", reference), 0)
-        expect(run(compiler, "source", "compile", source, binary), 0)
-        for image in (reference, binary):
-            expect(run(image), 0)
+        expect(run(compiler, "source", "compile", source, binary, *target), 0)
+        expect(run(reference), 0)
+        expect(run(*runner, binary), 0)
 
     source = work / "utf8-corpus.aila"
     source.write_text('''
@@ -2294,9 +2314,9 @@ while (size >= 0) {
     input_bytes, expected = utf8_cases()
     expected = bytes(value for offset in expected for value in (offset, offset))
     expect(run(seed, *flags, source, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", source, binary), 0)
-    for image in (reference, binary):
-        expect(run(image, input=input_bytes), 0, stdout=expected)
+    expect(run(compiler, "source", "compile", source, binary, *target), 0)
+    expect(run(reference, input=input_bytes), 0, stdout=expected)
+    expect(run(*runner, binary, input=input_bytes), 0, stdout=expected)
 
     source = work / "exit.aila"
     source.write_text('''
@@ -2307,14 +2327,14 @@ try { processExit(77); } catch (reason) { fail(); }
 write(65);
 ''')
     expect(run(seed, *flags, source, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", source, binary), 0)
-    for image in (reference, binary):
-        expect(run(image), 77, b"written stderr")
+    expect(run(compiler, "source", "compile", source, binary, *target), 0)
+    expect(run(reference), 77, b"written stderr")
+    expect(run(*runner, binary), 77, b"written stderr")
 
     print(f"{profile}: {len(tests)} SDK tests, {len(expected) // 2} UTF-8 spans and explicit process exit PASS", flush=True)
 
 
-def check_buffer_sources(profile, work, compiler, flags):
+def check_buffer_sources(profile, work, compiler, flags, *, target=(), runner=()):
     source = work / "buffer-values.aila"
     binary = work / "buffer-values"
     reference = work / "reference-buffer-values"
@@ -2354,6 +2374,10 @@ appendBytes(use b, Bytes("AB"));
 appendBufferHistory(use b, 2, 4094);
 const part = bufferBytes(use b, 1, 4094);
 setBufferByte(use b, 1, 90);
+const far = Buffer.bytes(37);
+appendBytes(use far, Bytes("abcdefghijkl"));
+appendBufferHistory(use far, 12, 25);
+if (bufferBytes(use far, 0, 37) !== Bytes("abcdefghijklabcdefghijklabcdefghijkla")) { fail(); }
 if (byteLength(part) === 4094) { write(byteAt(part, 4093)); }
 write(byteAt(part, 0));
 ''', b"AB"),
@@ -2392,9 +2416,9 @@ write((use counter).item());
     for program, stdout in cases:
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
-        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(compiler, "source", "compile", source, binary, *target), 0)
         expect(run(reference), 0, stdout=stdout)
-        expect(run(binary), 0, stdout=stdout)
+        expect(run(*runner, binary), 0, stdout=stdout)
 
     errors = (
         ("function f(use x: Buffer<^i64>) {}", "OWN009 expected Buffer<Byte>"),
@@ -2416,12 +2440,12 @@ write((use counter).item());
         result = run(seed, *flags, "--check", source)
         assert result.returncode == 2 and result.stdout == b"", result
         assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
-        expect(run(compiler, "source", "compile", source, binary), 2, prefix + diagnostic)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential buffer programs and {len(errors)} diagnostics PASS", flush=True)
 
 
-def check_file_sources(profile, work, compiler, flags, *, target=(), runner=(), buffered=True):
+def check_file_sources(profile, work, compiler, flags, *, target=(), runner=()):
     import resource
 
     source = work / "file-values.aila"
@@ -2468,8 +2492,6 @@ try { readInto(use file, use buffer, 2); fail(); } catch (reason) { if (reason !
 if (readInto(use file, use buffer, 1) !== 1 || close(give file) !== 0) { fail(); }
 write(65);
 ''', b"A", None),
-    )
-    scalar_cases = (
         ('''import { openRead, openReadFollowing, openAppend, openCreate, writeBytes, fileByteLength, sync, close } from "std/bytes";
 const output = openCreate(Bytes("output"));
 if (writeBytes(use output, Bytes("xABy"), 1, 2) !== 2 || writeBytes(use output, Bytes(""), 0, 0) !== 0) { fail(); }
@@ -2514,7 +2536,6 @@ while (index < 64) {
 write(65);
 ''', b"A", None),
     )
-    cases = (cases if buffered else ()) + scalar_cases
     for index, (program, stdout, output) in enumerate(cases):
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
