@@ -139,6 +139,8 @@ def check_lowered(profile, work, catalog):
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     rows = [(row["name"], *[LOWERED_VALUES[row[f"lowered-{field}"]] for field in FIELDS]) for row in catalog]
     expect(run(verifier, *lower_arguments(opcodes, "halt", *rows)), 0, stdout=b"attach\ncleanup\ndetach\n")
+    signed_operand = ("add_immediate", 0, 1, -(2**31))
+    expect(run(verifier, *lower_arguments(opcodes, "halt", signed_operand, *(["halt"] * 2048))), 0)
     expect(run(verifier, *lower_arguments(
         opcodes, ("try", 7, 2), ("track_resource", 5, 2, 3), ("resource_call", 9),
         ("release_resource", 5, 2), ("release_scope", 2), "endtry", "halt", ("release_scope", 2), "halt", "ret",
@@ -167,6 +169,16 @@ def check_lowered(profile, work, catalog):
         expect(run(verifier, *lower_arguments(opcodes, "halt", instruction)), 2, b"lowered Core instruction 1: " + issue)
     expect(run(verifier, "41", "0", "0", "0"), 2, b"lowered Core instruction 0: unknown opcode")
     print(f"{profile}: {len(catalog)} lowered opcodes and {len(failures) + 1} lowered rejections PASS", flush=True)
+
+
+def check_storage(profile, work):
+    image = work / "core-storage"
+    flags = ("--release",) if profile == "release" else ()
+    build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
+                ROOT / "tests/core_storage.aila", "-o", image)
+    assert build.returncode == 0, (build.args, build.stderr)
+    expect(run(image), 0)
+    print(f"{profile}: four Core storage segments and exhaustion PASS", flush=True)
 
 
 def check_profile(profile, work, reference, catalog):
@@ -218,9 +230,17 @@ def check_profile(profile, work, reference, catalog):
             reason = b"target outside the instruction stream" if role == "target" else b"invalid operands"
             expect(run(compiler, "core", "check", fixture), 2, b"AILCORE instruction 0: " + reason)
             rejected += 1
-    corpus = HEADER + b"".join(instructions * 7)
+    records = instructions * 27
+    corpus = HEADER + b"".join(records)
     fixture.write_bytes(corpus)
     expect(run(compiler, "core", "roundtrip", fixture), 0, stdout=corpus)
+
+    forward_jump = flow_fixture(catalog, ("jmp", 2048), *(["halt"] * 2048), ("lit", 63, 2**32 - 1), "halt")
+    fixture.write_bytes(forward_jump)
+    expect(run(compiler, "core", "roundtrip", fixture), 0, stdout=forward_jump)
+    fixture.write_bytes(corpus + struct.pack("<IIII", 11, len(records) + 1, 0, 0))
+    diagnostic = f"AILCORE instruction {len(records)}: target outside the instruction stream".encode()
+    expect(run(compiler, "core", "roundtrip", fixture), 2, diagnostic)
 
     snapshot = REFERENCE / "tech_doc/compiler-robustness/v0.1.0.json"
     historical = bytes.fromhex(json.loads(snapshot.read_text())["core/wire-v1"])
@@ -229,6 +249,7 @@ def check_profile(profile, work, reference, catalog):
     print(f"{profile}: {serialized} wire opcodes, {rejected} operand rejections and byte-identical roundtrips PASS", flush=True)
     check_flow(profile, work, compiler, catalog)
     check_lowered(profile, work, catalog)
+    check_storage(profile, work)
 
 
 if __name__ == "__main__":
