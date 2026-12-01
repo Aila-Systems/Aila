@@ -4922,16 +4922,36 @@ def check_self_source_graph(profile, work, compiler, flags):
     source = ROOT / "src/main.aila"
     manifest = ROOT / "aila.toml"
     lowered_dependency = os.fsencode(ROOT.parent / "stdlib/src/internal/generic-collections.aila")
+    windows = "x86_64-pc-windows-msvc"
+    # The pinned seed's safe API allowlist predates the Windows filesystem
+    # adapter. Compare its import graph on identical sources in a raw copy,
+    # then check the original safe package with the new compiler below.
+    reference = work / "windows-reference"
+    shutil.copytree(source.parent, reference / "src")
+    reference_manifest = reference / "aila.toml"
+    configuration = manifest.read_text()
+    assert configuration.count('mode = "safe"') == 1
+    reference_manifest.write_text(configuration.replace('mode = "safe"', 'mode = "raw"'))
+    reference_prefix = os.fsencode(reference) + b"/"
+    source_prefix = os.fsencode(ROOT) + b"/"
     for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
-                   "x86_64-pc-windows-msvc", "aarch64-apple-darwin"):
+                   windows, "aarch64-apple-darwin"):
         options = ("--manifest-path", manifest, "--target", target)
-        old = run(work / "seed", *flags, "--dependencies", source, *options)
+        if target == windows:
+            old = run(work / "seed", *flags, "--dependencies", reference / "src/main.aila",
+                      "--manifest-path", reference_manifest, "--target", target)
+        else:
+            old = run(work / "seed", *flags, "--dependencies", source, *options)
         assert old.returncode == 0, old
         paths = reference_inputs(old)
         assert paths[-1:] == [lowered_dependency], old
+        if target == windows:
+            paths = [source_prefix + path.removeprefix(reference_prefix) if path.startswith(reference_prefix) else path
+                     for path in paths]
+            expect(run(compiler, *flags, "--check", "--package", *options), 0)
         expected = b"\0".join(paths[:-1]) + b"\0"
         expect(run(compiler, "source", "dependencies", source, *options), 0, stdout=expected)
-    print(f"{profile}: all five self-host source dependency graphs match explicit reference inputs PASS", flush=True)
+    print(f"{profile}: all five source graphs match explicit reference inputs, Windows safe package checked PASS", flush=True)
 
 
 def check_import_syntax(profile, work, compiler, flags):
