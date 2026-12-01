@@ -2913,7 +2913,7 @@ if (!result.started() || result.error() || result.exitCode() !== 0 ||
     print(f"{profile}: child-capture launch, streams, environment, timeout, cleanup and safe grant PASS", flush=True)
 
 
-def check_socket_sources(profile, work, compiler, flags):
+def check_socket_sources(profile, work, compiler, flags, *, target=(), runner=()):
     import resource
 
     seed = work / "seed"
@@ -3043,9 +3043,9 @@ write(65);
     for program in cases:
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
-        expect(run(compiler, "source", "compile", source, binary), 0)
-        for executable in (reference, binary):
-            expect(run(executable, cwd=work,
+        expect(run(compiler, "source", "compile", source, binary, *target), 0)
+        for executable in ((reference,), (*runner, binary)):
+            expect(run(*executable, cwd=work,
                        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))), 0, stdout=b"A")
     print(f"{profile}: {len(cases)} differential socket programs, loopback traffic and descriptor cleanup PASS", flush=True)
 
