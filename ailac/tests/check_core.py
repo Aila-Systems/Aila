@@ -341,6 +341,77 @@ def check_source(profile, work, compiler):
     print(f"{profile}: {len(positive)} source accepts, {len(negative)} matching diagnostic locations, syntax tree and UTF-8 PASS", flush=True)
     check_conditionals(profile, work, compiler, flags)
     check_import_syntax(profile, work, compiler, flags)
+    check_dependencies(profile, work, compiler, flags)
+
+
+def check_dependencies(profile, work, compiler, flags):
+    root = work / "unit graph ё"
+    sources = root / "sources"
+    links = root / "links"
+    sources.mkdir(parents=True, exist_ok=True)
+    links.mkdir(exist_ok=True)
+    main = root / "main.aila"
+    facade = sources / "facade.aila"
+    leaf = sources / "leaf.aila"
+    linux = root / "linux.aila"
+    windows = root / "windows.aila"
+    facade_alias = links / "facade.aila"
+    main_alias = root / "entry.aila"
+    if not facade_alias.is_symlink():
+        (sources / "nested").mkdir()
+        (links / "directory").symlink_to("../sources/nested", target_is_directory=True)
+        facade_alias.symlink_to("../sources/facade.aila")
+        main_alias.symlink_to("main.aila")
+    leaf.write_text("export function marker() { return 65; }\n")
+    facade.write_text("export { marker } from './leaf.aila';\n")
+    linux.write_text("import { marker } from './sources/leaf.aila';\nexport function selected() { return marker() + 1; }\n")
+    windows.write_text("export function selected() { return 67; }\n")
+    main.write_text('''import { marker } from "./links/facade.aila";
+import { marker as sameUnit } from "./links/directory/../facade.aila";
+#[if target=linux]
+import { selected } from "./linux.aila";
+#[elif target=windows]
+import { selected } from "./windows.aila";
+#[else]
+import { selected } from "./absent.aila";
+#[endif]
+write(marker() + sameUnit() - selected());
+''')
+    host = "x86_64-unknown-linux-gnu"
+    for target, selected in ((host, linux), ("x86_64-pc-windows-msvc", windows)):
+        expected = b"".join(os.fsencode(path) + b"\0" for path in (main, facade, selected, leaf))
+        for entry in (main, main_alias):
+            expect(run(compiler, "source", "dependencies", entry, "--target", target), 0, stdout=expected)
+        reference = run(work / "seed", *flags, "--dependencies", main, "--target", target)
+        assert reference.returncode == 0 and not reference.stderr, reference
+        local = [path for path in reference.stdout.split(b"\0") if path.startswith(os.fsencode(root) + b"/")]
+        assert b"\0".join(local) + b"\0" == expected, reference
+
+    invalid = root / "invalid.aila"
+    fifo = sources / "pipe.aila"
+    if not fifo.exists():
+        os.mkfifo(fifo)
+    for specifier, diagnostic in (
+        ("./missing.aila", b"cannot open imported source"),
+        ("./sources/pipe.aila", b"cannot open imported source"),
+        ("./wrong.ail", b"expected a relative .aila source path"),
+        ("package", b"package imports require a package resolver"),
+    ):
+        invalid.write_text(f'import {{ marker }} from "{specifier}";\n')
+        expect(run(compiler, "source", "dependencies", invalid), 2,
+               os.fsencode(invalid) + b":1:24: " + diagnostic)
+
+    invalid.write_text("import { marker } from './sources/leaf.aila';\n")
+    leaf.write_text("write(65);\n")
+    expect(run(compiler, "source", "dependencies", invalid), 2,
+           os.fsencode(leaf) + b":1:1: imported unit may contain only declarations")
+    leaf.write_text("import { marker } from '../entry.aila';\n")
+    cycle = run(compiler, "source", "dependencies", main)
+    expect(cycle, 2, os.fsencode(leaf) + b":1:10: cyclic unit import")
+    assert cycle.stderr.splitlines()[1] == b"  " + b" -> ".join(map(os.fsencode, (main, facade, leaf, main))), cycle
+    reference = run(work / "seed", *flags, "--check", main)
+    assert reference.returncode == 2 and reference.stderr.splitlines()[:2] == cycle.stderr.splitlines()[:2], reference
+    print(f"{profile}: ordered dependency graph matches the reference, with symlinks, target branches and cycles PASS", flush=True)
 
 
 def check_import_syntax(profile, work, compiler, flags):
