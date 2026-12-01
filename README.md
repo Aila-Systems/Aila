@@ -41,7 +41,7 @@ const title = (give builder).finish();
 | `use builder` | Modify the builder for the duration of `append` | A builder I can still append to |
 | `give builder` | Take ownership of the builder and finish the string | The finished `title` |
 
-The method declares `finish(take self)`. For the demo, I added one more `append` after `finish`. The compiler reported `OWN007` and pointed to both lines, the one where I handed over the builder and the one where I went back for it. At least the compiler keeps minutes. Once Aila is installed, you can save the snippet as `title.aila`, add the extra call, and run `native/aila run title.aila`. [StringBuilder implementation](stdlib/src/string.aila) · [Ownership rules](tech_doc/Aila-ownership-memory-v0.1.md)
+The method declares `finish(take self)`. For the demo, I added one more `append` after `finish`. The compiler reported `OWN007` and pointed to both lines, the one where I handed over the builder and the one where I went back for it. At least the compiler keeps minutes. Once Aila is installed, you can save the snippet as `title.aila`, add the extra call, and run `native/aila run title.aila`. [StringBuilder implementation](stdlib/src/string.aila) · [Ownership rules](tech_doc/Aila-ownership-memory.md)
 
 ## First run
 

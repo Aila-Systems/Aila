@@ -207,7 +207,7 @@ def check_elf(image):
     assert entry + 7 + displacement == rw[3]
 
 
-def check_native(profile, work, compiler, linker, catalog):
+def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     flags = ("--release",) if profile == "release" else ()
     encoder = work / "x86-encoding"
     build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
@@ -219,8 +219,6 @@ def check_native(profile, work, compiler, linker, catalog):
     def core(*instructions):
         return flow_fixture(catalog, *instructions)
 
-    reference_snapshot = REFERENCE / "tech_doc/compiler-robustness/v0.1.0.json"
-    recorded_calls = bytes.fromhex(json.loads(reference_snapshot.read_text())["core/wire-v1"])
     assembled_echo = run(work / "core-assembler", input=(REFERENCE / "examples/core/echo.aila").read_bytes())
     assert assembled_echo.returncode == 0, assembled_echo.stderr
     echo_data = bytes(range(256)) * 67
@@ -348,7 +346,7 @@ def check_profile(profile, work, reference, linker, catalog):
     diagnostic = f"AILCORE instruction {len(records)}: target outside the instruction stream".encode()
     expect(run(compiler, "core", "roundtrip", fixture), 2, diagnostic)
 
-    snapshot = REFERENCE / "tech_doc/compiler-robustness/v0.1.0.json"
+    snapshot = ROOT.parent / "tech_doc/compiler-robustness/release-observations.json"
     historical = bytes.fromhex(json.loads(snapshot.read_text())["core/wire-v1"])
     fixture.write_bytes(historical)
     expect(run(compiler, "core", "roundtrip", fixture), 0, stdout=historical)
@@ -356,7 +354,7 @@ def check_profile(profile, work, reference, linker, catalog):
     check_flow(profile, work, compiler, catalog)
     check_lowered(profile, work, catalog)
     check_storage(profile, work)
-    check_native(profile, work, compiler, linker, catalog)
+    check_native(profile, work, compiler, linker, catalog, historical)
 
 
 if __name__ == "__main__":

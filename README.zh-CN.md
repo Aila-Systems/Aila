@@ -41,7 +41,7 @@ const title = (give builder).finish();
 | `use builder` | 在 `append` 调用期间修改字符串构建器 | 还能继续追加文本的构建器 |
 | `give builder` | 接收构建器的所有权并生成最终字符串 | 已经生成的 `title` |
 
-方法声明写的是 `finish(take self)`。为了演示，我在 `finish` 之后又加了一个 `append`。编译器报了 `OWN007`，把我交出构建器的那一行和我又伸手去拿的那一行都指出来了。好在编译器还知道做会议记录。安装后，可以把这段代码保存为 `title.aila`，加上那次调用，再运行 `native/aila run title.aila`。 [StringBuilder 实现](stdlib/src/string.aila) · [所有权规则](tech_doc/Aila-ownership-memory-v0.1.md)
+方法声明写的是 `finish(take self)`。为了演示，我在 `finish` 之后又加了一个 `append`。编译器报了 `OWN007`，把我交出构建器的那一行和我又伸手去拿的那一行都指出来了。好在编译器还知道做会议记录。安装后，可以把这段代码保存为 `title.aila`，加上那次调用，再运行 `native/aila run title.aila`。 [StringBuilder 实现](stdlib/src/string.aila) · [所有权规则](tech_doc/Aila-ownership-memory.md)
 
 ## 首次运行
 

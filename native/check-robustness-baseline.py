@@ -13,8 +13,8 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = "0692d4a955bac5c5a4632a3d00e3b37e4e2393b0"
-EXPECTED = ROOT / "tech_doc/compiler-robustness/v0.1.0.json"
-FIXTURES = ROOT / "native/fixtures/robustness-v0.1.0.tar.gz"
+EXPECTED = ROOT / "tech_doc/compiler-robustness/release-observations.json"
+FIXTURES = ROOT / "native/fixtures/release-inputs.tar.gz"
 NATIVE_CASES = (
     "unsigned", "signed-widths", "floats", "ownership", "release-call-frames",
     "release-take-inline", "try", "state-permissions",
@@ -127,7 +127,7 @@ def collect(repository, compiler, release, work, reference_core=None):
         )
 
     core = source(
-        "call-v1",
+        "call-frames",
         "lit 1 65\ncall update\nwrite 1\napply framed\nwrite 1\nwrite 0\nhalt\n"
         "rule update\nlit 1 66\nret\nrule framed\nlit 1 68\nlit 0 67\nret\n",
     )

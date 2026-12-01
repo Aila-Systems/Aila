@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
-SNAPSHOT = ROOT / "tech_doc/compiler-robustness/v0.1.0.json"
+SNAPSHOT = ROOT / "tech_doc/compiler-robustness/release-observations.json"
 TARGETS = {
     "x86_64-unknown-linux-gnu": (62, None),
     "x86_64-pc-windows-msvc": (0x8664, "AILA_WINDOWS_RUNNER"),
