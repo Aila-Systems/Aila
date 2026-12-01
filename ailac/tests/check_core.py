@@ -3946,7 +3946,7 @@ write("export function value() { return 65; }\\n");
 
     invalid_source("AIL037", b"generated unit requires aila build or check")
     main.write_text(original.replace("generated/policy.aila", "generated/extra.aila"))
-    invalid_source("AIL036", b"undeclared generated unit", "--generated-dir", stage)
+    invalid_source("AIL036", b"undeclared generated unit 'generated/extra.aila'", "--generated-dir", stage)
     main.write_text(original)
     saved = generated[0].with_name("saved.aila")
     generated[0].rename(saved)
