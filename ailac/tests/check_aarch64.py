@@ -2,13 +2,17 @@
 
 import argparse
 import csv
+import json
 import os
 import shutil
 import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from check_core import ROOT, check_raw_arenas, check_raw_files, check_raw_process, check_stream_paths, expect, flow_fixture, run
+from check_core import (
+    ROOT, build_lowered_verifier, check_byte_sources, check_float_sources, check_native_bytes, check_native_records, check_raw_arenas,
+    check_raw_files, check_raw_process, check_record_sources, check_stream_paths, expect, flow_fixture, run,
+)
 
 
 ARM = "aarch64-unknown-linux-gnu"
@@ -25,6 +29,43 @@ def check_elf(image):
         assert position % alignment == address % alignment == 0
     assert image.stat().st_mode & 0o777 == 0o755, image
     return data
+
+
+def check_value_runtime(profile, work, compiler, runner, flags, catalog):
+    verifier = build_lowered_verifier(work, flags)
+    opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
+    check_native_records(profile, work, verifier, opcodes, target=ARM, runner=(runner,))
+    check_native_bytes(profile, work, verifier, opcodes, target=ARM, runner=(runner,))
+    for check_sources in (check_float_sources, check_record_sources, check_byte_sources):
+        check_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
+
+
+def check_arm_builder(profile, work, compiler, runner, flags, manifest):
+    builder = work / "arm-aila-build"
+    expect(run(compiler, "--package", "--manifest-path", manifest, "--target", ARM, "-o", builder, *flags), 0)
+    check_elf(builder)
+    invoke = (runner, builder, compiler)
+    expect(run(*invoke, "new", "arm-builder-app", cwd=work), 0)
+    project = work / "arm-builder-app"
+    plan = run(*invoke, "plan", "--target", ARM, *flags, cwd=project)
+    assert plan.returncode == 0 and not plan.stderr, plan
+    metadata = json.loads(plan.stdout)
+    assert metadata["profile"] == profile and metadata["target"] == ARM, metadata
+    assert [step["kind"] for step in metadata["steps"]] == ["compile", "publish"], metadata
+    assert not (project / "target").exists()
+    checked = run(*invoke, "check", "--target", ARM, *flags, cwd=project)
+    assert checked.returncode == 0, checked
+    result = run(*invoke, "run", "--target", ARM, "--runner", runner, *flags, cwd=project)
+    assert result.returncode == 0 and result.stdout == b"Hello, Aila!\n", result
+    check_elf(project / "target" / ARM / profile / "arm-builder-app")
+    tests = project / "tests"
+    tests.mkdir()
+    (tests / "smoke.aila").write_text('record Number { value: i64 }\n'
+                                     'if ((Number { value: 42 }).value !== 42) { fail(); }\n')
+    tested = run(*invoke, "test", "--target", ARM, "--runner", runner, *flags, cwd=project)
+    expect(tested, 0, b"PASS smoke.aila")
+    assert tested.stderr.splitlines()[-1] == b"1 passed, 0 failed", tested
+    print(f"{profile}: AArch64-built aila-build creates, plans, checks, runs and tests a package PASS", flush=True)
 
 
 def check(compiler, runner, profile):
@@ -162,6 +203,8 @@ write(recover(65)); write(memory[100]); writeError("handled\\n");
         check_raw_arenas(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
         check_stream_paths(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,),
                            reference_retains_output=True)
+        check_value_runtime(profile, work, compiler, runner, flags, catalog)
+        check_arm_builder(profile, work, compiler, runner, flags, builder_manifest)
         print(f"{profile}: AArch64 ELF, relocations, Core/source/package execution and atomic rejection PASS")
 
 

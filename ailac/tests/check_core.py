@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = Path(os.environ.get("AILA_REFERENCE_ROOT", ROOT.parent)).resolve()
+X86_TARGET = "x86_64-unknown-linux-gnu"
 HEADER = b"AILCORE\x01"
 FIELDS = ("first", "second", "third")
 VALID_WORDS = {"unused": 0, "slot": 63, "word": 2**32 - 1, "target": 0, "unsigned-width": 64, "signed-width": 32}
@@ -225,18 +226,18 @@ def check_lowered_native(profile, work, verifier, opcodes):
     for name, body, callbacks, expected in cases:
         labels, arguments = lower_sections(opcodes, *body, *callbacks)
         entries = [str(labels[key]) for key in ("attach", "detach", "drop")]
-        expect(run(verifier, "--link", image, *entries, *arguments), 0)
+        expect(run(verifier, "--link", X86_TARGET, image, *entries, *arguments), 0)
         check_elf(image.read_bytes())
         result = run(image)
         assert (result.returncode, result.stdout, result.stderr) == expected, (name, result)
     previous = image.read_bytes()
-    expect(run(verifier, "--link", image, "1", "1", "1", *lower_arguments(opcodes, "halt")), 2,
+    expect(run(verifier, "--link", X86_TARGET, image, "1", "1", "1", *lower_arguments(opcodes, "halt")), 2,
            b"Core flow instruction 1: entry outside the block layout")
     assert image.read_bytes() == previous
     print(f"{profile}: {len(cases)} native lowered resource scenarios and rejected helper entry PASS", flush=True)
 
 
-def check_native_records(profile, work, verifier, opcodes):
+def check_native_records(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=()):
     import resource
 
     image = work / "lowered-records"
@@ -245,8 +246,8 @@ def check_native_records(profile, work, verifier, opcodes):
          ("record_allocate", 3, 1100), ("record_get", 2, 1, 0), ("write", 2), "halt"),
     )
     _, arguments = lower_sections(opcodes, *reads)
-    expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
-    expect(run(image), 0, stdout=b"A")
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image), 0, stdout=b"A")
 
     cases = (
         ("unallocated", ("record_get", 3, 2, 0), -22),
@@ -268,19 +269,23 @@ def check_native_records(profile, work, verifier, opcodes):
              ("record_get", 3, 1, 0), ("write", 3), "halt"),
         )
         _, arguments = lower_sections(opcodes, *sections)
-        expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
-        limit = 128 * 1024 * 1024
-        expect(run(image, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"BA")
+        expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+        limit = 512 * 1024 * 1024
+        expect(run(*runner, image, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"BA")
     print(f"{profile}: native record growth and {len(cases)} checked failure paths PASS", flush=True)
 
 
-def check_lowered(profile, work, catalog):
+def build_lowered_verifier(work, flags):
     verifier = work / "verify-lowered"
-    flags = ("--release",) if profile == "release" else ()
     build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
                 ROOT / "tests/verify_lowered.aila", "-o", verifier)
     assert build.returncode == 0, (build.args, build.stderr)
+    return verifier
 
+
+def check_lowered(profile, work, catalog):
+    flags = ("--release",) if profile == "release" else ()
+    verifier = build_lowered_verifier(work, flags)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     rows = [(row["name"], *[LOWERED_VALUES[row[f"lowered-{field}"]] for field in FIELDS]) for row in catalog]
     windows = {"bytes_call": (61, 0), "raw_host_call": (62, 2)}
@@ -356,7 +361,7 @@ def check_lowered(profile, work, catalog):
     check_native_buffer(profile, work, verifier, opcodes)
 
 
-def check_native_bytes(profile, work, verifier, opcodes):
+def check_native_bytes(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=()):
     image = work / "byte-span-image"
     setup = (("record_allocate", 1, 2), ("lit", 2, 1), ("record_put", 1, 2, 0),
              ("lit", 2, 65), ("record_put", 1, 2, 1))
@@ -373,8 +378,8 @@ def check_native_bytes(profile, work, verifier, opcodes):
             ("catch", ("lit", 1, 65 - status), ("add", 0, 0, 1), ("write", 0), "halt"),
         )
         _, arguments = lower_sections(opcodes, *sections)
-        expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
-        expect(run(image), 0, stdout=b"A")
+        expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+        expect(run(*runner, image), 0, stdout=b"A")
     print(f"{profile}: {len(cases)} checked byte span failure paths PASS", flush=True)
 
 
@@ -392,7 +397,7 @@ def check_native_buffer(profile, work, verifier, opcodes):
          ("lit", 3, 0), ("bytes_at", 1, 4, 3), ("write", 1), ("write", 0), "halt"),
     )
     _, arguments = lower_sections(opcodes, *sections)
-    expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(verifier, "--link", X86_TARGET, image, "-1", "-1", "-1", *arguments), 0)
     expect(run(image), 0, stdout=b"AB")
     sections = (
         ("main", ("record_allocate", 2, 2), ("lit", 3, 0),
@@ -400,7 +405,7 @@ def check_native_buffer(profile, work, verifier, opcodes):
         ("catch", ("lit", 3, 2167), ("add", 0, 0, 3), ("write", 0), "halt"),
     )
     _, arguments = lower_sections(opcodes, *sections)
-    expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(verifier, "--link", X86_TARGET, image, "-1", "-1", "-1", *arguments), 0)
     expect(run(image), 0, stdout=b"A")
     for capacity, status in ((-1, -2101), (1024**3, -12)):
         sections = (
@@ -410,7 +415,7 @@ def check_native_buffer(profile, work, verifier, opcodes):
              ("buffer_call", 1, 2, at), ("write", 1), ("write", 0), "halt"),
         )
         _, arguments = lower_sections(opcodes, *sections)
-        expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+        expect(run(verifier, "--link", X86_TARGET, image, "-1", "-1", "-1", *arguments), 0)
         limit = 128 * 1024 * 1024
         expect(run(image, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"AB")
     print(f"{profile}: native buffer checks handles and preserves data on rejected growth PASS", flush=True)
@@ -423,7 +428,7 @@ def check_native_buffer(profile, work, verifier, opcodes):
                                 ("lit", 3, 0), ("bytes_at", 1, 4, 3), ("write", 1),
                                 ("lit", 3, 1), ("bytes_at", 1, 4, 3), ("write", 1),
                                 ("lit", 3, 2), ("bytes_at", 1, 4, 3), ("write", 1), "halt")
-    expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(verifier, "--link", X86_TARGET, image, "-1", "-1", "-1", *arguments), 0)
     expect(run(image, input=b"BC"), 0, stdout=b"ABC")
     print(f"{profile}: pipe read appends to the existing native buffer PASS", flush=True)
 
@@ -447,7 +452,7 @@ def check_native_invocation(profile, work, verifier, opcodes):
     image = work / "invoke-image"
     for *sections, expected in cases:
         _, arguments = lower_sections(opcodes, *sections)
-        expect(run(verifier, "--link", image, "-1", "-1", "-1", *arguments), 0)
+        expect(run(verifier, "--link", X86_TARGET, image, "-1", "-1", "-1", *arguments), 0)
         result = run(image)
         assert (result.returncode, result.stdout, result.stderr) == expected, result
     print(f"{profile}: overlapping Core argument window and framed unwind PASS", flush=True)
@@ -880,7 +885,7 @@ try { const bad = u64ShiftLeft(1u64, -1); fail(); } catch (code) { write(code + 
 
 
 
-def check_float_sources(profile, work, compiler, flags):
+def check_float_sources(profile, work, compiler, flags, *, target=(), runner=()):
     import ctypes
     from decimal import Decimal, localcontext
     from random import Random
@@ -891,10 +896,10 @@ def check_float_sources(profile, work, compiler, flags):
     reference = work / "reference-floating"
 
     def compile_and_run(path, stdout):
-        expect(run(compiler, "source", "compile", path, binary), 0)
+        expect(run(compiler, "source", "compile", path, binary, *target), 0)
         expect(run(seed, *flags, path, "-o", reference), 0)
-        for artifact in (binary, reference):
-            expect(run(artifact), 0, stdout=stdout)
+        expect(run(reference), 0, stdout=stdout)
+        expect(run(*runner, binary), 0, stdout=stdout)
 
     compile_and_run(REFERENCE / "tests/native/floats.aila", b"float ok\n")
     library = work / "float-library.aila"
@@ -954,7 +959,7 @@ def check_float_sources(profile, work, compiler, flags):
         before, after = marked.split("^")
         source.write_text(before + after)
         location = f"1:{len(before) + 1}: {message}".encode()
-        expect(run(compiler, "source", "compile", source, binary), 2, os.fsencode(source) + b":" + location)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2, os.fsencode(source) + b":" + location)
         expect(run(seed, *flags, "--check", source), 2, location)
         assert binary.read_bytes() == previous
     print(f"{profile}: float programs, {len(checks)} independently rounded literals and {len(errors)} diagnostics PASS", flush=True)
@@ -1274,7 +1279,7 @@ match not (Truth3.No and Truth3.Maybe or Truth3.No) {
     print(f"{profile}: all {len(checks)} Truth3 cases, short circuits and {len(errors)} diagnostics PASS", flush=True)
 
 
-def check_record_sources(profile, work, compiler, flags):
+def check_record_sources(profile, work, compiler, flags, *, target=(), runner=()):
     seed = work / "seed"
     source = work / "records.aila"
     binary = work / "records"
@@ -1354,9 +1359,9 @@ write(first.right.value);
     for program, stdout in cases:
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
-        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(compiler, "source", "compile", source, binary, *target), 0)
         expect(run(reference), 0, stdout=stdout)
-        expect(run(binary), 0, stdout=stdout)
+        expect(run(*runner, binary), 0, stdout=stdout)
 
     previous = binary.read_bytes()
     errors = (
@@ -1386,7 +1391,7 @@ write(first.right.value);
         result = run(seed, *flags, "--check", source)
         assert result.returncode == 2 and result.stdout == b"", result
         assert result.stderr.splitlines()[0].removeprefix(path_prefix) == diagnostic, (marked, result.stderr)
-        expect(run(compiler, "source", "compile", source, binary), 2, path_prefix + diagnostic)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2, path_prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential record programs and {len(errors)} diagnostics PASS", flush=True)
 
@@ -1963,7 +1968,7 @@ write(run(give second));
     print(f"{profile}: {len(cases)} differential object ownership programs and {len(errors)} diagnostics PASS", flush=True)
 
 
-def check_byte_sources(profile, work, compiler, flags):
+def check_byte_sources(profile, work, compiler, flags, *, target=(), runner=()):
     source = work / "byte-values.aila"
     binary = work / "byte-values"
     reference = work / "reference-byte-values"
@@ -2026,9 +2031,9 @@ write(byteAt(65));
     for program, stdout in cases:
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
-        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(compiler, "source", "compile", source, binary, *target), 0)
         expect(run(reference), 0, stdout=stdout)
-        expect(run(binary), 0, stdout=stdout)
+        expect(run(*runner, binary), 0, stdout=stdout)
 
     previous = binary.read_bytes()
     errors = (
@@ -2049,7 +2054,7 @@ write(byteAt(65));
         result = run(seed, *flags, "--check", source)
         assert result.returncode == 2 and result.stdout == b"", result
         assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
-        expect(run(compiler, "source", "compile", source, binary), 2, prefix + diagnostic)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential byte value programs and {len(errors)} diagnostics PASS", flush=True)
 
