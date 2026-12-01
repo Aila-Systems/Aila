@@ -1,0 +1,200 @@
+import { RawHostService } from "../../core/raw_host.aila";
+import { coreMemoryCells } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { FileKernelAbi, statSizeOffset } from "./file_abi.aila";
+import { appendMode, closeOnExec, createFile, currentDirectoryDescriptor, exclusive, lockExclusive, lockNonblocking,
+    nonblocking, ownerReadWriteMode, removeDirectoryFlag, writeOnly } from "./file_flags.aila";
+import { descriptorAuxiliary, descriptorScratch, descriptorScratchBytes } from "./layout.aila";
+import { guardRawRange, stageRawPath, transferRawBytes } from "./raw_memory.aila";
+import { RawHostRoutes } from "./raw_routes.aila";
+import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./runtime_machine.aila";
+import { LinuxSystemCall as SystemCall } from "./syscall_numbers.aila";
+import { emitSystemCallRetry } from "./system_call.aila";
+
+// Raw arguments arrive in Argument, Scope and Parent in that order.
+function emitOpen(use code: MachineCode, view machine: RuntimeMachine, use routes: RawHostRoutes, service: RawHostService, flags: i64, invalid: i64) {
+    (use routes).bind(use code, service);
+    if (service === RawHostService.Create) {
+        stageRawPath(use code, view machine, Register.Scope, descriptorScratch(), invalid);
+        (view machine).move(use code, Register.Parent, Register.Argument);
+    } else {
+        stageRawPath(use code, view machine, Register.Argument, descriptorScratch(), invalid);
+        (view machine).immediate(use code, Register.Parent, currentDirectoryDescriptor());
+    }
+    (view machine).address(use code, Register.Scope, Register.State, descriptorScratch());
+    (view machine).immediate(use code, Register.Argument, flags);
+    (view machine).immediate(use code, Register.Frame, ownerReadWriteMode());
+    emitSystemCallRetry(use code, view machine, SystemCall.OpenAt);
+    (view machine).returnToCaller(use code);
+}
+
+function emitReadCells(use code: MachineCode, view machine: RuntimeMachine, use routes: RawHostRoutes, service: RawHostService, invalid: i64) {
+    (use routes).bind(use code, service);
+    if (service === RawHostService.CurrentDirectory) {
+        (view machine).move(use code, Register.Parent, Register.Scope);
+        (view machine).move(use code, Register.Scope, Register.Argument);
+    }
+    guardRawRange(use code, view machine, Register.Scope, Register.Parent, coreMemoryCells(), descriptorScratchBytes(), invalid);
+    (view machine).move(use code, Register.Owner, Register.Scope);
+    if (service === RawHostService.ReadLink) {
+        stageRawPath(use code, view machine, Register.Argument, descriptorScratch(), invalid);
+        (view machine).move(use code, Register.Frame, Register.Parent);
+        (view machine).immediate(use code, Register.Parent, currentDirectoryDescriptor());
+        (view machine).address(use code, Register.Scope, Register.State, descriptorScratch());
+        (view machine).address(use code, Register.Argument, Register.State, descriptorAuxiliary());
+        (view machine).systemCall(use code, SystemCall.ReadLinkAt);
+    } else if (service === RawHostService.CurrentDirectory) {
+        (view machine).move(use code, Register.Scope, Register.Parent);
+        (view machine).address(use code, Register.Parent, Register.State, descriptorAuxiliary());
+        (view machine).systemCall(use code, SystemCall.CurrentDirectory);
+    } else {
+        (view machine).move(use code, Register.Next, Register.Argument);
+        (view machine).move(use code, Register.Argument, Register.Parent);
+        (view machine).move(use code, Register.Parent, Register.Next);
+        (view machine).address(use code, Register.Scope, Register.State, descriptorAuxiliary());
+        let kernel = SystemCall.Read;
+        if (service === RawHostService.ReadDirectory) { kernel = SystemCall.ReadDirectory; }
+        emitSystemCallRetry(use code, view machine, kernel);
+    }
+    (view machine).address(use code, Register.Temporary, Register.State, descriptorAuxiliary());
+    transferRawBytes(use code, view machine, false, invalid);
+    (view machine).returnToCaller(use code);
+}
+
+function emitWriteCells(use code: MachineCode, view machine: RuntimeMachine, use routes: RawHostRoutes, invalid: i64) {
+    (use routes).bind(use code, RawHostService.Write);
+    guardRawRange(use code, view machine, Register.Scope, Register.Parent, coreMemoryCells(), descriptorScratchBytes(), invalid);
+    (view machine).move(use code, Register.Owner, Register.Scope);
+    (view machine).move(use code, Register.Value, Register.Argument);
+    (view machine).move(use code, Register.Argument, Register.Parent);
+    (view machine).move(use code, Register.Parent, Register.Value);
+    (view machine).address(use code, Register.Temporary, Register.State, descriptorAuxiliary());
+    transferRawBytes(use code, view machine, true, invalid);
+    (view machine).address(use code, Register.Scope, Register.State, descriptorAuxiliary());
+    emitSystemCallRetry(use code, view machine, SystemCall.Write);
+    (view machine).returnToCaller(use code);
+}
+
+function emitStatField(use code: MachineCode, view machine: RuntimeMachine, view abi: FileKernelAbi, use routes: RawHostRoutes, service: RawHostService, invalid: i64) {
+    const done = (use code).newLabel();
+    (use routes).bind(use code, service);
+    if (service === RawHostService.PathMode) {
+        stageRawPath(use code, view machine, Register.Argument, descriptorScratch(), invalid);
+        (view machine).immediate(use code, Register.Parent, currentDirectoryDescriptor());
+        (view machine).address(use code, Register.Scope, Register.State, descriptorScratch());
+        (view machine).address(use code, Register.Argument, Register.State, descriptorAuxiliary());
+        (view machine).immediate(use code, Register.Frame, 0); // follow the final symlink
+        (view machine).systemCall(use code, SystemCall.FstatAt);
+    } else {
+        (view machine).move(use code, Register.Parent, Register.Argument);
+        (view machine).address(use code, Register.Scope, Register.State, descriptorAuxiliary());
+        emitSystemCallRetry(use code, view machine, SystemCall.Fstat);
+    }
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.NotEqual, done);
+    if (service === RawHostService.FileSize) {
+        (view machine).load(use code, Register.Value, Register.State, descriptorAuxiliary() + statSizeOffset());
+    } else {
+        // st_mode is 32 bits and its offset is word-aligned on the supported Linux ABIs.
+        (view machine).load(use code, Register.Value, Register.State, descriptorAuxiliary() + abi.statMode());
+        (view machine).immediate(use code, Register.Next, 0xffffffffi64);
+        (view machine).bitAnd(use code, Register.Value, Register.Next);
+    }
+    (use code).bind(done);
+    (view machine).returnToCaller(use code);
+}
+
+function emitDescriptorCall(use code: MachineCode, view machine: RuntimeMachine, use routes: RawHostRoutes, service: RawHostService, kernel: SystemCall) {
+    (use routes).bind(use code, service);
+    (view machine).move(use code, Register.Parent, Register.Argument);
+    if (service === RawHostService.TryLock) { (view machine).immediate(use code, Register.Scope, lockExclusive() + lockNonblocking()); }
+    if (service === RawHostService.WaitLock) { (view machine).immediate(use code, Register.Scope, lockExclusive()); }
+    if (service === RawHostService.Close) { (view machine).systemCall(use code, kernel); }
+    else { emitSystemCallRetry(use code, view machine, kernel); }
+    (view machine).returnToCaller(use code);
+}
+
+function emitUnlink(use code: MachineCode, view machine: RuntimeMachine, use routes: RawHostRoutes, service: RawHostService, invalid: i64) {
+    (use routes).bind(use code, service);
+    if (service === RawHostService.UnlinkEntry) {
+        stageRawPath(use code, view machine, Register.Scope, descriptorScratch(), invalid);
+        (view machine).move(use code, Register.Parent, Register.Argument);
+        (view machine).immediate(use code, Register.Argument, 0);
+    } else {
+        stageRawPath(use code, view machine, Register.Argument, descriptorScratch(), invalid);
+        (view machine).immediate(use code, Register.Parent, currentDirectoryDescriptor());
+        (view machine).immediate(use code, Register.Argument, removeDirectoryFlag());
+    }
+    (view machine).address(use code, Register.Scope, Register.State, descriptorScratch());
+    (view machine).systemCall(use code, SystemCall.UnlinkAt);
+    (view machine).returnToCaller(use code);
+}
+
+function emitRename(use code: MachineCode, view machine: RuntimeMachine, use routes: RawHostRoutes, service: RawHostService, invalid: i64) {
+    (use routes).bind(use code, service);
+    if (service === RawHostService.RenameEntry) {
+        stageRawPath(use code, view machine, Register.Scope, descriptorScratch(), invalid);
+        stageRawPath(use code, view machine, Register.Parent, descriptorAuxiliary(), invalid);
+        (view machine).move(use code, Register.Parent, Register.Argument);
+    } else {
+        stageRawPath(use code, view machine, Register.Argument, descriptorScratch(), invalid);
+        stageRawPath(use code, view machine, Register.Scope, descriptorAuxiliary(), invalid);
+        (view machine).immediate(use code, Register.Parent, currentDirectoryDescriptor());
+    }
+    (view machine).move(use code, Register.Argument, Register.Parent);
+    (view machine).address(use code, Register.Scope, Register.State, descriptorScratch());
+    (view machine).address(use code, Register.Frame, Register.State, descriptorAuxiliary());
+    (view machine).systemCall(use code, SystemCall.RenameAt);
+    (view machine).returnToCaller(use code);
+}
+
+function emitDirectoryPaths(use code: MachineCode, view machine: RuntimeMachine, use routes: RawHostRoutes, invalid: i64) {
+    (use routes).bind(use code, RawHostService.CreateDirectory);
+    stageRawPath(use code, view machine, Register.Argument, descriptorScratch(), invalid);
+    (view machine).move(use code, Register.Argument, Register.Scope);
+    (view machine).immediate(use code, Register.Parent, currentDirectoryDescriptor());
+    (view machine).address(use code, Register.Scope, Register.State, descriptorScratch());
+    (view machine).systemCall(use code, SystemCall.MakeDirectoryAt);
+    (view machine).returnToCaller(use code);
+    (use routes).bind(use code, RawHostService.ChangeDirectory);
+    stageRawPath(use code, view machine, Register.Argument, descriptorScratch(), invalid);
+    (view machine).address(use code, Register.Parent, Register.State, descriptorScratch());
+    (view machine).systemCall(use code, SystemCall.ChangeDirectory);
+    (view machine).returnToCaller(use code);
+    (use routes).bind(use code, RawHostService.SymbolicLink);
+    stageRawPath(use code, view machine, Register.Argument, descriptorScratch(), invalid);
+    stageRawPath(use code, view machine, Register.Scope, descriptorAuxiliary(), invalid);
+    (view machine).address(use code, Register.Parent, Register.State, descriptorScratch());
+    (view machine).immediate(use code, Register.Scope, currentDirectoryDescriptor());
+    (view machine).address(use code, Register.Argument, Register.State, descriptorAuxiliary());
+    (view machine).systemCall(use code, SystemCall.SymbolicLinkAt);
+    (view machine).returnToCaller(use code);
+}
+
+export function emitRawFiles(use code: MachineCode, view machine: RuntimeMachine, view abi: FileKernelAbi, use routes: RawHostRoutes, invalid: i64) {
+    const open = closeOnExec() + abi.noFollow();
+    emitOpen(use code, view machine, use routes, RawHostService.OpenRead, open, invalid);
+    emitOpen(use code, view machine, use routes, RawHostService.OpenAppend, open + writeOnly() + createFile() + appendMode(), invalid);
+    emitOpen(use code, view machine, use routes, RawHostService.OpenDirectory, open + abi.directoryOnly(), invalid);
+    emitOpen(use code, view machine, use routes, RawHostService.Create, open + writeOnly() + createFile() + exclusive(), invalid);
+    emitOpen(use code, view machine, use routes, RawHostService.OpenFollowing, closeOnExec() + nonblocking(), invalid);
+    emitReadCells(use code, view machine, use routes, RawHostService.Read, invalid);
+    emitReadCells(use code, view machine, use routes, RawHostService.ReadDirectory, invalid);
+    emitReadCells(use code, view machine, use routes, RawHostService.ReadLink, invalid);
+    emitReadCells(use code, view machine, use routes, RawHostService.CurrentDirectory, invalid);
+    emitWriteCells(use code, view machine, use routes, invalid);
+    emitStatField(use code, view machine, view abi, use routes, RawHostService.FileMode, invalid);
+    emitStatField(use code, view machine, view abi, use routes, RawHostService.PathMode, invalid);
+    emitStatField(use code, view machine, view abi, use routes, RawHostService.FileSize, invalid);
+    emitDescriptorCall(use code, view machine, use routes, RawHostService.Close, SystemCall.Close);
+    emitDescriptorCall(use code, view machine, use routes, RawHostService.Sync, SystemCall.Fsync);
+    emitDescriptorCall(use code, view machine, use routes, RawHostService.Truncate, SystemCall.Truncate);
+    emitDescriptorCall(use code, view machine, use routes, RawHostService.SetMode, SystemCall.Fchmod);
+    emitDescriptorCall(use code, view machine, use routes, RawHostService.TryLock, SystemCall.Lock);
+    emitDescriptorCall(use code, view machine, use routes, RawHostService.WaitLock, SystemCall.Lock);
+    emitUnlink(use code, view machine, use routes, RawHostService.UnlinkEntry, invalid);
+    emitUnlink(use code, view machine, use routes, RawHostService.RemoveDirectory, invalid);
+    emitRename(use code, view machine, use routes, RawHostService.RenameEntry, invalid);
+    emitRename(use code, view machine, use routes, RawHostService.RenamePath, invalid);
+    emitDirectoryPaths(use code, view machine, use routes, invalid);
+}

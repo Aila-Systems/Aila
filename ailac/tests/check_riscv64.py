@@ -9,10 +9,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_core import (
-    ROOT, check_directory_sources, check_file_sources, check_socket_sources,
+    ROOT, check_command_sources, check_directory_sources, check_file_sources, check_raw_arenas,
+    check_raw_files, check_raw_process, check_socket_sources,
     check_stream_paths, check_value_runtime, expect, flow_fixture, run,
 )
 from native_scalar_cases import SCALAR_CASES
+from native_sdk import check_builder, check_self_host
 
 
 RISCV = "riscv64-unknown-linux-gnu"
@@ -47,7 +49,7 @@ def check_wire(work, compiler, runner, catalog):
     assert check_elf(binary) == previous
 
 
-def check(compiler, runner, profile):
+def check(compiler, runner, profile, *, self_host=False):
     flags = ("--release",) if profile == "release" else ()
     target = ("--target", RISCV)
     with TemporaryDirectory(prefix="ailac-riscv64-") as directory:
@@ -77,11 +79,16 @@ def check(compiler, runner, profile):
             catalog = list(csv.DictReader(spec, delimiter="\t"))
         check_wire(work, compiler, runner, catalog)
         check_value_runtime(profile, work, compiler, flags, catalog, target=RISCV, runner=(runner,))
-        for check_sources in (check_file_sources, check_directory_sources, check_socket_sources):
+        checks = (check_raw_files, check_raw_process, check_raw_arenas, check_file_sources,
+                  check_directory_sources, check_socket_sources, check_command_sources)
+        for check_sources in checks:
             check_sources(profile, work, compiler, flags, target=target, runner=(runner,))
         check_stream_paths(profile, work, compiler, flags, target=target, runner=(runner,),
                            reference_retains_output=True)
-    print(f"{profile}: RISC-V ELF, scalar sources, values, I/O and AILCORE publication PASS", flush=True)
+        check_builder(profile, work, compiler, runner, flags, ROOT.parent / "tools/build/aila.toml", RISCV, check_elf)
+        print(f"{profile}: RISC-V ELF, scalar sources, values, I/O and AILCORE publication PASS", flush=True)
+        if self_host:
+            check_self_host(profile, work, compiler, runner, flags, RISCV, check_elf)
 
 
 if __name__ == "__main__":
@@ -89,5 +96,6 @@ if __name__ == "__main__":
     parser.add_argument("compiler", type=Path)
     parser.add_argument("runner", type=Path)
     parser.add_argument("--profile", choices=("debug", "release"), default="debug")
+    parser.add_argument("--self-host", action="store_true", help="also verify three matching RISC-V compiler images")
     args = parser.parse_args()
-    check(args.compiler.resolve(), args.runner.resolve(), args.profile)
+    check(args.compiler.resolve(), args.runner.resolve(), args.profile, self_host=args.self_host)

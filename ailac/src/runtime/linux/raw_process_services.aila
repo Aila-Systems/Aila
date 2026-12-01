@@ -1,0 +1,199 @@
+import { RawHostService, rawHostSelector } from "../../core/raw_host.aila";
+import { coreMemoryCells, coreSlotBytes } from "../../core/slots.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { emitInheritedEnvironment, emitProcessGroup, emitProcessSignal, emitProcessWait } from "./command_child.aila";
+import { emitClockMillis, emitPipe, emitPollTimeout } from "./command_pipes.aila";
+import { commandPayloadLimit, commandVectorLimit, coreMemoryOffset, rawArguments, rawPayload, rawPayloadLimit } from "./layout.aila";
+import { childExecFailure, monotonicClock, pollTimeoutLimit, rawPollEntryLimit, realtimeClock, setDescriptorFlags, signalChild } from "./process_flags.aila";
+import { guardRawRange, transferRawBytes } from "./raw_memory.aila";
+import { RawHostRoutes } from "./raw_routes.aila";
+import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./runtime_machine.aila";
+import { LinuxSystemCall as SystemCall } from "./syscall_numbers.aila";
+
+function emitPayloadCopy(use code: MachineCode, view machine: RuntimeMachine, packing: bool, invalid: i64) {
+    guardRawRange(use code, view machine, Register.Argument, Register.Parent, coreMemoryCells(), coreMemoryCells(), invalid);
+    guardRawRange(use code, view machine, Register.Scope, Register.Parent, rawPayloadLimit(), rawPayloadLimit(), invalid);
+    (view machine).move(use code, Register.Owner, Register.Argument);
+    (view machine).address(use code, Register.Temporary, Register.State, rawPayload());
+    (view machine).add(use code, Register.Temporary, Register.Scope);
+    (view machine).move(use code, Register.Argument, Register.Parent);
+    (view machine).move(use code, Register.Value, Register.Parent);
+    transferRawBytes(use code, view machine, packing, invalid);
+    (view machine).immediate(use code, Register.Value, 0);
+    (view machine).returnToCaller(use code);
+}
+
+function emitPipeCells(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    const make = (use code).newLabel();
+    const done = (use code).newLabel();
+    (view machine).compareImmediate(use code, Register.Argument, coreMemoryCells() - 2);
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).move(use code, Register.Owner, Register.Argument);
+    (view machine).call(use code, make);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, done);
+    (view machine).address(use code, Register.Frame, Register.State, coreMemoryOffset());
+    (view machine).move(use code, Register.Next, Register.Value);
+    (view machine).immediate(use code, Register.Count, 32);
+    (view machine).shiftRightByCount(use code, Register.Next);
+    (view machine).storeCellAt(use code, Register.Next, Register.Frame, Register.Owner);
+    (view machine).addImmediate(use code, Register.Owner, 1);
+    (view machine).immediate(use code, Register.Next, 0xffffffffi64);
+    (view machine).bitAnd(use code, Register.Value, Register.Next);
+    (view machine).storeCellAt(use code, Register.Value, Register.Frame, Register.Owner);
+    (view machine).immediate(use code, Register.Value, 0);
+    (use code).bind(done);
+    (view machine).returnToCaller(use code);
+    (use code).bind(make);
+    emitPipe(use code, view machine);
+}
+
+// Argument indexes the Core cells holding payload offsets, Scope is argc.
+function emitRawArguments(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    const next = (use code).newLabel();
+    (view machine).test(use code, Register.Scope);
+    (view machine).branch(use code, Condition.Equal, invalid);
+    guardRawRange(use code, view machine, Register.Argument, Register.Scope, coreMemoryCells(), commandVectorLimit(), invalid);
+    (view machine).address(use code, Register.Temporary, Register.State, rawPayload());
+    (view machine).immediate(use code, Register.Flags, 0);
+    (view machine).address(use code, Register.Frame, Register.Temporary, commandPayloadLimit() - 1);
+    (view machine).storeByte(use code, Register.Flags, Register.Frame, 0);
+    (view machine).address(use code, Register.Frame, Register.State, coreMemoryOffset());
+    (view machine).address(use code, Register.Parent, Register.State, rawArguments());
+    (view machine).immediate(use code, Register.Count, 0);
+    (use code).bind(next);
+    (view machine).loadCellAt(use code, Register.Next, Register.Frame, Register.Argument);
+    (view machine).compareImmediate(use code, Register.Next, commandPayloadLimit() - 1);
+    (view machine).branch(use code, Condition.AtLeast, invalid);
+    (view machine).add(use code, Register.Next, Register.Temporary);
+    (view machine).storeCellAt(use code, Register.Next, Register.Parent, Register.Count);
+    (view machine).addImmediate(use code, Register.Argument, 1);
+    (view machine).addImmediate(use code, Register.Count, 1);
+    (view machine).compare(use code, Register.Count, Register.Scope);
+    (view machine).branch(use code, Condition.Below, next);
+    (view machine).immediate(use code, Register.Next, 0);
+    (view machine).storeCellAt(use code, Register.Next, Register.Parent, Register.Count);
+}
+
+function emitRedirect(use code: MachineCode, view machine: RuntimeMachine, ready: i64, failed: i64) {
+    const same = (use code).newLabel();
+    (view machine).test(use code, Register.Owner);
+    (view machine).branch(use code, Condition.Negative, ready);
+    (view machine).move(use code, Register.Parent, Register.Owner);
+    (view machine).compare(use code, Register.Parent, Register.Scope);
+    (view machine).branch(use code, Condition.Equal, same);
+    (view machine).immediate(use code, Register.Argument, 0);
+    (view machine).systemCall(use code, SystemCall.DuplicateTo);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, failed);
+    (view machine).compareImmediate(use code, Register.Owner, 2);
+    (view machine).branch(use code, Condition.AtMost, ready);
+    (view machine).move(use code, Register.Parent, Register.Owner);
+    (view machine).systemCall(use code, SystemCall.Close);
+    (view machine).jump(use code, ready);
+
+    (use code).bind(same);
+    (view machine).immediate(use code, Register.Scope, setDescriptorFlags());
+    (view machine).immediate(use code, Register.Argument, 0);
+    (view machine).systemCall(use code, SystemCall.DescriptorControl);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, failed);
+}
+
+function emitExec(use code: MachineCode, view machine: RuntimeMachine) {
+    (view machine).address(use code, Register.Scope, Register.State, rawArguments());
+    (view machine).load(use code, Register.Parent, Register.Scope, 0);
+    emitInheritedEnvironment(use code, view machine);
+    (view machine).systemCall(use code, SystemCall.Exec);
+}
+
+function emitLaunch(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    const replace = (use code).newLabel();
+    const parent = (use code).newLabel();
+    const redirect = (use code).newLabel();
+    const redirectReady = (use code).newLabel();
+    const execute = (use code).newLabel();
+    const failed = (use code).newLabel();
+    (view machine).move(use code, Register.Owner, Register.Parent);
+    emitRawArguments(use code, view machine, invalid);
+    (view machine).compareImmediate(use code, Register.Value, rawHostSelector(RawHostService.Replace));
+    (view machine).branch(use code, Condition.Equal, replace);
+    (view machine).push(use code, Register.Value);
+    (view machine).immediate(use code, Register.Parent, signalChild());
+    (view machine).immediate(use code, Register.Scope, 0);
+    (view machine).immediate(use code, Register.Argument, 0);
+    (view machine).immediate(use code, Register.Frame, 0);
+    (view machine).immediate(use code, Register.Next, 0);
+    (view machine).systemCall(use code, SystemCall.Fork);
+    (view machine).pop(use code, Register.Next);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.NotEqual, parent);
+    (view machine).compareImmediate(use code, Register.Next, rawHostSelector(RawHostService.SpawnGroup));
+    (view machine).branch(use code, Condition.NotEqual, redirect);
+    emitProcessGroup(use code, view machine, failed);
+    (use code).bind(redirect);
+    (view machine).immediate(use code, Register.Scope, 1); // ordinary Spawn redirects stdout
+    (view machine).compareImmediate(use code, Register.Next, rawHostSelector(RawHostService.Spawn));
+    (view machine).branch(use code, Condition.Equal, redirectReady);
+    (view machine).immediate(use code, Register.Scope, 2); // group and diagnostics redirect stderr
+    (use code).bind(redirectReady);
+    emitRedirect(use code, view machine, execute, failed);
+    (use code).bind(execute);
+    emitExec(use code, view machine);
+    (use code).bind(failed);
+    (view machine).immediate(use code, Register.Parent, childExecFailure());
+    (view machine).systemCall(use code, SystemCall.Exit);
+    (view machine).returnToCaller(use code);
+
+    (use code).bind(replace);
+    emitExec(use code, view machine);
+    (use code).bind(parent);
+    (view machine).returnToCaller(use code);
+}
+
+function emitRawPoll(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    (view machine).compareImmediate(use code, Register.Argument, rawPollEntryLimit());
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).compareImmediate(use code, Register.Scope, pollTimeoutLimit());
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).move(use code, Register.Next, Register.Scope);
+    (view machine).move(use code, Register.Scope, Register.Argument);
+    (view machine).move(use code, Register.Argument, Register.Next);
+    (view machine).address(use code, Register.Parent, Register.State, rawPayload() + commandPayloadLimit());
+    emitPollTimeout(use code, view machine);
+}
+
+export function emitRawProcessServices(use code: MachineCode, view machine: RuntimeMachine, use routes: RawHostRoutes, invalid: i64) {
+    (use routes).bind(use code, RawHostService.PackPayload);
+    emitPayloadCopy(use code, view machine, true, invalid);
+    (use routes).bind(use code, RawHostService.UnpackPayload);
+    emitPayloadCopy(use code, view machine, false, invalid);
+    (use routes).bind(use code, RawHostService.Pipe);
+    emitPipeCells(use code, view machine, invalid);
+    (use routes).bind(use code, RawHostService.Spawn);
+    (use routes).bind(use code, RawHostService.Replace);
+    (use routes).bind(use code, RawHostService.SpawnGroup);
+    (use routes).bind(use code, RawHostService.SpawnDiagnostics);
+    emitLaunch(use code, view machine, invalid);
+
+    const wait = (use code).newLabel();
+    (use routes).bind(use code, RawHostService.Wait);
+    (view machine).move(use code, Register.Value, Register.Argument);
+    (view machine).immediate(use code, Register.Argument, 1);
+    (view machine).jump(use code, wait);
+    (use routes).bind(use code, RawHostService.WaitPending);
+    (view machine).move(use code, Register.Value, Register.Argument);
+    (view machine).immediate(use code, Register.Argument, 0);
+    (use code).bind(wait);
+    emitProcessWait(use code, view machine, invalid);
+    (use routes).bind(use code, RawHostService.Signal);
+    (view machine).move(use code, Register.Value, Register.Argument);
+    (view machine).move(use code, Register.Argument, Register.Scope);
+    emitProcessSignal(use code, view machine, invalid);
+    (use routes).bind(use code, RawHostService.Poll);
+    emitRawPoll(use code, view machine, invalid);
+    (use routes).bind(use code, RawHostService.MonotonicClock);
+    emitClockMillis(use code, view machine, monotonicClock());
+    (use routes).bind(use code, RawHostService.RealtimeClock);
+    emitClockMillis(use code, view machine, realtimeClock());
+}
