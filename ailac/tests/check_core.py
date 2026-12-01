@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import random
 import shutil
 import stat
 import struct
@@ -319,7 +320,7 @@ def check_lowered(profile, work, catalog):
         (("table_call", 0, 1, 12), b"invalid operands"),
         (("table_call", 0, 62, 5), b"invalid operands"),
         (("bytes_call", 0, 1, -1), b"invalid operands"),
-        (("bytes_call", 0, 1, 2), b"invalid operands"),
+        (("bytes_call", 0, 1, 4), b"invalid operands"),
         (("bytes_call", 0, 62, 0), b"invalid operands"),
         (("resource_call", 2), b"target outside the instruction stream"),
         (("invoke", 0, 0, 0), b"invalid operands"),
@@ -333,7 +334,7 @@ def check_lowered(profile, work, catalog):
         (("bytes_length", 0, 1, 1), b"invalid operands"),
         (("bytes_at", 0, 1, 64), b"invalid operands"),
         (("buffer_call", 0, 1, -1), b"invalid operands"),
-        (("buffer_call", 0, 1, 19), b"invalid operands"),
+        (("buffer_call", 0, 1, 25), b"invalid operands"),
         (("buffer_call", 0, 61, 11), b"invalid operands"),
     )
     for instruction, issue in failures:
@@ -532,6 +533,7 @@ def check_source(profile, work, compiler):
     check_object_ownership(profile, work, compiler, flags)
     check_byte_sources(profile, work, compiler, flags)
     check_argument_sources(profile, work, compiler, flags)
+    check_text_sources(profile, work, compiler, flags)
     check_buffer_sources(profile, work, compiler, flags)
     check_file_sources(profile, work, compiler, flags)
     check_socket_sources(profile, work, compiler, flags)
@@ -2128,6 +2130,79 @@ write(65);
         assert binary.read_bytes() == previous
     print(f"{profile}: atomic cells, argument boundaries, SDK byte spans, safe std/cli and {len(errors)} safe diagnostics PASS",
           flush=True)
+
+
+def check_text_sources(profile, work, compiler, flags):
+    seed = work / "seed"
+    binary = work / "sdk-test"
+    reference = work / "reference-sdk-test"
+    tests = ("string", "string-scalar-loop", "string-map", "binary", "float")
+    for name in tests:
+        source = ROOT.parent / "stdlib/tests" / (name + ".aila")
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        expect(run(compiler, "source", "compile", source, binary), 0)
+        for image in (reference, binary):
+            expect(run(image), 0)
+
+    source = work / "utf8-corpus.aila"
+    source.write_text('''
+import { appendByte, bufferBytes, clearBuffer } from "std/bytes";
+import { utf8BufferErrorOffset, utf8ErrorOffset } from "std/string";
+const buffer = Buffer.bytes(64);
+let size = read();
+while (size >= 0) {
+    clearBuffer(use buffer);
+    let index = 0;
+    while (index < size) {
+        appendByte(use buffer, read());
+        index = index + 1;
+    }
+    const bytes = bufferBytes(use buffer, 0, size);
+    write(utf8ErrorOffset(bytes) + 1);
+    write(utf8BufferErrorOffset(use buffer) + 1);
+    size = read();
+}
+''')
+    rng = random.Random(72)
+    corpus = [b"", b"01234567" * 7, b"\0" * 64, b"a" * 60 + b"\xf4\x8f\xbf\xbf"]
+    for prefix in range(25):
+        for sample in (b"\x80", b"\xc0\xbf", b"\xc2", b"\xe0\x80\xbf", b"\xed\xa0\x80",
+                       b"\xf0\x8f\xbf\xbf", b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80",
+                       b"\x00\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80\xf4\x8f\xbf\xbf"):
+            corpus.append(b"a" * prefix + sample)
+    for _ in range(900):
+        size = rng.randrange(1, 21)
+        corpus.append(b"a" * rng.randrange(33) + bytes(rng.randrange(256) for _ in range(size)))
+        scalars = [rng.randrange(0x110000) for _ in range(rng.randrange(1, 8))]
+        corpus.append("".join(chr(cp) for cp in scalars if not 0xD800 <= cp <= 0xDFFF).encode())
+    expected = bytearray()
+    for sample in corpus:
+        result = -1
+        try:
+            sample.decode()
+        except UnicodeDecodeError as error:
+            result = error.start
+        expected.extend([result + 1] * 2)
+    input_bytes = b"".join(bytes([len(sample)]) + sample for sample in corpus)
+    expect(run(seed, *flags, source, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", source, binary), 0)
+    for image in (reference, binary):
+        expect(run(image, input=input_bytes), 0, stdout=expected)
+
+    source = work / "exit.aila"
+    source.write_text('''
+import { processExit } from "std/process";
+write("buffered stdout");
+writeError("written stderr");
+try { processExit(77); } catch (reason) { fail(); }
+write(65);
+''')
+    expect(run(seed, *flags, source, "-o", reference), 0)
+    expect(run(compiler, "source", "compile", source, binary), 0)
+    for image in (reference, binary):
+        expect(run(image), 77, b"written stderr")
+
+    print(f"{profile}: {len(tests)} SDK tests, {len(corpus)} UTF-8 spans and explicit process exit PASS", flush=True)
 
 
 def check_buffer_sources(profile, work, compiler, flags):
