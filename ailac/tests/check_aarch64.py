@@ -2,16 +2,18 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import shutil
 import struct
+import subprocess
 from shlex import quote
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_core import (
-    ROOT, build_lowered_verifier, check_argument_sources, check_buffer_sources, check_byte_sources, check_directory_sources, check_file_sources, check_float_sources,
+    ROOT, build_lowered_verifier, check_argument_sources, check_buffer_sources, check_byte_sources, check_command_sources, check_directory_sources, check_file_sources, check_float_sources,
     check_immutable_utf8, check_native_buffer, check_native_bytes, check_native_records, check_owned_resource_diagnostics, check_raw_arenas,
     check_raw_files, check_raw_process, check_record_sources, check_sequence_sources, check_socket_sources, check_stream_paths, check_table_sources, check_text_sources, expect, flow_fixture, run,
 )
@@ -106,7 +108,48 @@ def check_arm_workspace(profile, work, compiler, runner, flags, builder):
     print(f"{profile}: AArch64-built aila-build plans and builds a workspace with two jobs PASS", flush=True)
 
 
-def check(compiler, runner, profile):
+def check_arm_self_host(profile, work, compiler, runner, flags):
+    manifest = ROOT / "aila.toml"
+    initial = work / "cross-ailac"
+    rebuilt = work / "rebuilt-ailac"
+    repeated = work / "repeated-ailac"
+
+    def compile_package(prefix, source, output, target):
+        result = subprocess.run(
+            [*prefix, "--package", "--manifest-path", source, "--target", target, "-o", output, *flags],
+            cwd=ROOT, capture_output=True, timeout=240,
+        )
+        expect(result, 0)
+
+    compile_package((compiler,), manifest, initial, ARM)
+    compile_package((runner, initial), manifest, rebuilt, ARM)
+    compile_package((runner, rebuilt), manifest, repeated, ARM)
+    image = check_elf(initial)
+    assert image == check_elf(rebuilt) == check_elf(repeated), "AArch64 self-hosted compiler images differ"
+
+    project = work / "self-host-app"
+    (project / "src").mkdir(parents=True)
+    package = project / "aila.toml"
+    package.write_text('[package]\nname = "arm-self-host-app"\nversion = "1"\nmode = "safe"\n')
+    (project / "src" / "message.aila").write_text('export function message() -> Bytes { return Bytes("self-hosted"); }\n')
+    (project / "src" / "main.aila").write_text(
+        'import { message } from "./message.aila";\n'
+        'import { utf8ErrorOffset } from "std/string";\n'
+        'if (utf8ErrorOffset(message()) !== -1) { fail(); }\n'
+        'write(65);\n'
+    )
+    for target, prefix in ((ARM, (runner,)), (X86, ())):
+        output = work / ("self-host-app-" + target)
+        compile_package((runner, repeated), package, output, target)
+        if target == ARM:
+            check_elf(output)
+        expect(run(*prefix, output), 0, stdout=b"A")
+    checksum = hashlib.sha256(image).hexdigest()
+    print(f"{profile}: AArch64 cross and self-hosted stages match ({len(image)} bytes, SHA-256 {checksum})", flush=True)
+    print(f"{profile}: AArch64 compiler builds and runs an independent SDK package for both Linux targets PASS", flush=True)
+
+
+def check(compiler, runner, profile, *, self_host=False):
     with TemporaryDirectory(prefix="ailac-aarch64-") as directory:
         work = Path(directory)
         seed = work / "seed"
@@ -245,8 +288,11 @@ write(recover(65)); write(memory[100]); writeError("handled\\n");
         check_file_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
         check_directory_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
         check_socket_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
+        check_command_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
         check_arm_builder(profile, work, compiler, runner, flags, builder_manifest)
         print(f"{profile}: AArch64 ELF, relocations, Core/source/package execution and atomic rejection PASS")
+        if self_host:
+            check_arm_self_host(profile, work, compiler, runner, flags)
 
 
 if __name__ == "__main__":
@@ -254,5 +300,6 @@ if __name__ == "__main__":
     parser.add_argument("compiler", type=Path)
     parser.add_argument("runner", type=Path)
     parser.add_argument("--profile", choices=("debug", "release"), default="debug")
+    parser.add_argument("--self-host", action="store_true", help="also verify three matching AArch64 compiler images")
     args = parser.parse_args()
-    check(args.compiler.resolve(), args.runner.resolve(), args.profile)
+    check(args.compiler.resolve(), args.runner.resolve(), args.profile, self_host=args.self_host)

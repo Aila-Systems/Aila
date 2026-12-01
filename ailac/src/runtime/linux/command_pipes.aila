@@ -1,113 +1,141 @@
-import { Alu, Condition, Gpr, address, aluImmediate, aluRegister, branch, divideSigned, load, movImmediate, movRegister,
-    multiply, returnFromCall, shiftByCl, store } from "../../backend/x86-64/encode.aila";
 import { commandClockOperation, commandCloseOperation, commandDuplicateOperation, commandNonblockingOperation,
     commandPauseOperation, commandPipeOperation, commandPollOperation } from "../../core/command_operations.aila";
 import { coreSlotBytes } from "../../core/slots.aila";
 import { MachineCode } from "../../machine/code.aila";
-import { linuxClose } from "./descriptors.aila";
-import { closeOnExec, emitLinuxService } from "./file_system.aila";
+import { closeOnExec, nonblocking } from "./file_flags.aila";
 import { commandPollTable } from "./layout.aila";
 import { monotonicClock } from "./process_flags.aila";
+import { RuntimeCondition, RuntimeMachine, RuntimeRegister } from "./runtime_machine.aila";
+import { LinuxSystemCall, x86SystemService } from "./syscall_numbers.aila";
 
-export function linuxPoll() -> i64 { return 7; }
-export function linuxFcntl() -> i64 { return 72; }
-function linuxClockGettime() -> i64 { return 228; }
-function linuxPipeWithFlags() -> i64 { return 293; }
-function duplicateCloseOnExec() -> i64 { return 1030; }
-function setStatusFlags() -> i64 { return 4; }
-function nonblocking() -> i64 { return 2048; }
+export function linuxPoll() -> i64 { return 7; } // the x86-64 raw host service uses poll
+export function linuxFcntl() -> i64 { return x86SystemService(LinuxSystemCall.DescriptorControl); }
+function duplicateCloseOnExec() -> i64 { return 1030; } // F_DUPFD_CLOEXEC
+function setStatusFlags() -> i64 { return 4; } // F_SETFL
+function millisecondsPerSecond() -> i64 { return 1000; }
+function nanosecondsPerMillisecond() -> i64 { return 1000000; }
+function descriptorBits() -> i64 { return 32; }
+function descriptorMask() -> i64 { return 0xffffffff; }
 
-// Return the two descriptors packed into RAX or a negative errno. Preserve R9.
-export function emitPipe(use code: MachineCode) {
+// Value receives a negative errno or the two descriptors packed into one cell
+// with the read end in its high word. Temporary is preserved for raw callers.
+export function emitPipe(use code: MachineCode, view machine: RuntimeMachine) {
     const done = (use code).newLabel();
     const word = coreSlotBytes();
-    aluImmediate(use code, Alu.Subtract, Gpr.Rsp, word);
-    movRegister(use code, Gpr.Rdi, Gpr.Rsp);
-    movImmediate(use code, Gpr.Rsi, closeOnExec());
-    emitLinuxService(use code, linuxPipeWithFlags());
-    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
-    branch(use code, Condition.Sign, done);
-    load(use code, Gpr.Rax, Gpr.Rsp, 0);
-    movRegister(use code, Gpr.R8, Gpr.Rax);
-    // The SDK pair has the read end in its high word.
-    movImmediate(use code, Gpr.Rcx, 32);
-    shiftByCl(use code, Gpr.Rax, false);
-    shiftByCl(use code, Gpr.R8, true);
-    aluRegister(use code, Alu.Or, Gpr.Rax, Gpr.R8);
+    (view machine).reserveStackFrame(use code, RuntimeRegister.Parent, word);
+    (view machine).immediate(use code, RuntimeRegister.Scope, closeOnExec());
+    (view machine).systemCall(use code, LinuxSystemCall.Pipe);
+    (view machine).test(use code, RuntimeRegister.Value);
+    (view machine).branch(use code, RuntimeCondition.Negative, done);
+    (view machine).load(use code, RuntimeRegister.Value, RuntimeRegister.Parent, 0);
+    (view machine).move(use code, RuntimeRegister.Next, RuntimeRegister.Value);
+    (view machine).immediate(use code, RuntimeRegister.Count, descriptorBits());
+    (view machine).shiftLeftByCount(use code, RuntimeRegister.Value);
+    (view machine).shiftRightByCount(use code, RuntimeRegister.Next);
+    (view machine).testEither(use code, RuntimeRegister.Value, RuntimeRegister.Next);
     (use code).bind(done);
-    aluImmediate(use code, Alu.Add, Gpr.Rsp, word);
-    returnFromCall(use code);
+    (view machine).releaseStackFrame(use code, word);
+    (view machine).returnToCaller(use code);
 }
 
-function emitPollEntry(use code: MachineCode, fd: Gpr, offset: i64) {
-    movRegister(use code, Gpr.R11, fd);
-    aluRegister(use code, Alu.And, Gpr.R11, Gpr.R8);
-    aluRegister(use code, Alu.Or, Gpr.R11, Gpr.R9);
-    store(use code, Gpr.R11, Gpr.R15, commandPollTable() + offset);
+function emitPollEntry(use code: MachineCode, view machine: RuntimeMachine, descriptor: RuntimeRegister, offset: i64) {
+    (view machine).move(use code, RuntimeRegister.Flags, descriptor);
+    (view machine).bitAnd(use code, RuntimeRegister.Flags, RuntimeRegister.Next);
+    (view machine).testEither(use code, RuntimeRegister.Flags, RuntimeRegister.Temporary);
+    (view machine).store(use code, RuntimeRegister.Flags, RuntimeRegister.State, commandPollTable() + offset);
 }
 
-function emitPoll(use code: MachineCode) {
+// Parent points to the pollfd array and Scope is its length. Preserve poll's
+// signed 32-bit timeout contract when converting milliseconds for ppoll.
+function emitPollTimeout(use code: MachineCode, view machine: RuntimeMachine) {
+    const wait = (use code).newLabel();
+    const infinite = (use code).newLabel();
     const word = coreSlotBytes();
-    movImmediate(use code, Gpr.R8, 4294967295i64);
-    movImmediate(use code, Gpr.R9, 4294967296i64); // POLLIN in events, revents cleared
-    emitPollEntry(use code, Gpr.Rax, 0);
-    emitPollEntry(use code, Gpr.Rdx, word);
-    emitPollEntry(use code, Gpr.Rsi, 2 * word);
-    movRegister(use code, Gpr.Rdx, Gpr.Rdi);
-    address(use code, Gpr.Rdi, Gpr.R15, commandPollTable());
-    movImmediate(use code, Gpr.Rsi, 3);
-    emitLinuxService(use code, linuxPoll());
-    returnFromCall(use code);
+    const timeBytes = 2 * word;
+    (view machine).reserveStackFrame(use code, RuntimeRegister.Frame, timeBytes);
+    (view machine).immediate(use code, RuntimeRegister.Temporary, descriptorMask());
+    (view machine).bitAnd(use code, RuntimeRegister.Argument, RuntimeRegister.Temporary);
+    (view machine).compareImmediate(use code, RuntimeRegister.Argument, 2147483647);
+    (view machine).branch(use code, RuntimeCondition.Above, infinite);
+    (view machine).move(use code, RuntimeRegister.Value, RuntimeRegister.Argument);
+    (view machine).immediate(use code, RuntimeRegister.Count, millisecondsPerSecond());
+    (view machine).divideRemainderByCount(use code);
+    (view machine).store(use code, RuntimeRegister.Value, RuntimeRegister.Frame, 0);
+    (view machine).immediate(use code, RuntimeRegister.Count, nanosecondsPerMillisecond());
+    (view machine).multiply(use code, RuntimeRegister.Argument, RuntimeRegister.Count);
+    (view machine).store(use code, RuntimeRegister.Argument, RuntimeRegister.Frame, word);
+    (view machine).move(use code, RuntimeRegister.Argument, RuntimeRegister.Frame);
+    (view machine).jump(use code, wait);
+    (use code).bind(infinite);
+    (view machine).immediate(use code, RuntimeRegister.Argument, 0);
+    (use code).bind(wait);
+    (view machine).immediate(use code, RuntimeRegister.Frame, 0); // keep the current signal mask
+    (view machine).immediate(use code, RuntimeRegister.Next, 0);
+    (view machine).systemCall(use code, LinuxSystemCall.Poll);
+    (view machine).releaseStackFrame(use code, timeBytes);
+    (view machine).returnToCaller(use code);
 }
 
-export function emitClockMillis(use code: MachineCode, clock: i64) {
+function emitPoll(use code: MachineCode, view machine: RuntimeMachine) {
+    const word = coreSlotBytes();
+    (view machine).immediate(use code, RuntimeRegister.Next, descriptorMask());
+    (view machine).immediate(use code, RuntimeRegister.Temporary, 4294967296i64); // POLLIN with revents cleared
+    emitPollEntry(use code, view machine, RuntimeRegister.Value, 0);
+    emitPollEntry(use code, view machine, RuntimeRegister.Argument, word);
+    emitPollEntry(use code, view machine, RuntimeRegister.Scope, 2 * word);
+    (view machine).move(use code, RuntimeRegister.Argument, RuntimeRegister.Parent);
+    (view machine).address(use code, RuntimeRegister.Parent, RuntimeRegister.State, commandPollTable());
+    (view machine).immediate(use code, RuntimeRegister.Scope, 3);
+    emitPollTimeout(use code, view machine);
+}
+
+export function emitClockMillis(use code: MachineCode, view machine: RuntimeMachine, clock: i64) {
     const done = (use code).newLabel();
     const word = coreSlotBytes();
-    aluImmediate(use code, Alu.Subtract, Gpr.Rsp, 2 * word);
-    movImmediate(use code, Gpr.Rdi, clock);
-    movRegister(use code, Gpr.Rsi, Gpr.Rsp);
-    emitLinuxService(use code, linuxClockGettime());
-    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
-    branch(use code, Condition.Sign, done);
-    load(use code, Gpr.R8, Gpr.Rsp, 0); // seconds
-    movImmediate(use code, Gpr.Rcx, 1000);
-    multiply(use code, Gpr.R8, Gpr.Rcx);
-    load(use code, Gpr.Rax, Gpr.Rsp, word); // nanoseconds within that second
-    movImmediate(use code, Gpr.Rcx, 1000000);
-    divideSigned(use code, Gpr.Rcx);
-    aluRegister(use code, Alu.Add, Gpr.Rax, Gpr.R8);
+    const timeBytes = 2 * word;
+    (view machine).reserveStackFrame(use code, RuntimeRegister.Scope, timeBytes);
+    (view machine).immediate(use code, RuntimeRegister.Parent, clock);
+    (view machine).systemCall(use code, LinuxSystemCall.Clock);
+    (view machine).test(use code, RuntimeRegister.Value);
+    (view machine).branch(use code, RuntimeCondition.Negative, done);
+    (view machine).load(use code, RuntimeRegister.Next, RuntimeRegister.Scope, 0); // seconds
+    (view machine).immediate(use code, RuntimeRegister.Count, millisecondsPerSecond());
+    (view machine).multiply(use code, RuntimeRegister.Next, RuntimeRegister.Count);
+    (view machine).load(use code, RuntimeRegister.Value, RuntimeRegister.Scope, word); // nanoseconds within that second
+    (view machine).immediate(use code, RuntimeRegister.Count, nanosecondsPerMillisecond());
+    (view machine).divideRemainderByCount(use code);
+    (view machine).add(use code, RuntimeRegister.Value, RuntimeRegister.Next);
     (use code).bind(done);
-    aluImmediate(use code, Alu.Add, Gpr.Rsp, 2 * word);
-    returnFromCall(use code);
+    (view machine).releaseStackFrame(use code, timeBytes);
+    (view machine).returnToCaller(use code);
 }
 
-function emitControl(use code: MachineCode, operation: i64, value: i64) {
-    movRegister(use code, Gpr.Rdi, Gpr.Rax);
-    movImmediate(use code, Gpr.Rsi, operation);
-    movImmediate(use code, Gpr.Rdx, value);
-    emitLinuxService(use code, linuxFcntl());
-    returnFromCall(use code);
+function emitControl(use code: MachineCode, view machine: RuntimeMachine, operation: i64, value: i64) {
+    (view machine).move(use code, RuntimeRegister.Parent, RuntimeRegister.Value);
+    (view machine).immediate(use code, RuntimeRegister.Scope, operation);
+    (view machine).immediate(use code, RuntimeRegister.Argument, value);
+    (view machine).systemCall(use code, LinuxSystemCall.DescriptorControl);
+    (view machine).returnToCaller(use code);
 }
 
-export function emitCommandPipes(use code: MachineCode, first: i64) {
+export function emitCommandPipes(use code: MachineCode, view machine: RuntimeMachine, first: i64) {
     (use code).bind(first + commandPipeOperation());
-    emitPipe(use code);
+    emitPipe(use code, view machine);
     (use code).bind(first + commandDuplicateOperation());
-    emitControl(use code, duplicateCloseOnExec(), 3); // exclude stdin, stdout and stderr
+    emitControl(use code, view machine, duplicateCloseOnExec(), 3); // exclude stdin, stdout and stderr
     (use code).bind(first + commandNonblockingOperation());
-    emitControl(use code, setStatusFlags(), nonblocking());
+    emitControl(use code, view machine, setStatusFlags(), nonblocking());
     (use code).bind(first + commandCloseOperation());
-    movRegister(use code, Gpr.Rdi, Gpr.Rax);
-    emitLinuxService(use code, linuxClose());
-    returnFromCall(use code);
+    (view machine).move(use code, RuntimeRegister.Parent, RuntimeRegister.Value);
+    (view machine).systemCall(use code, LinuxSystemCall.Close);
+    (view machine).returnToCaller(use code);
     (use code).bind(first + commandClockOperation());
-    emitClockMillis(use code, monotonicClock());
+    emitClockMillis(use code, view machine, monotonicClock());
     (use code).bind(first + commandPauseOperation());
-    movRegister(use code, Gpr.Rdx, Gpr.Rax);
-    movImmediate(use code, Gpr.Rdi, 0);
-    movImmediate(use code, Gpr.Rsi, 0);
-    emitLinuxService(use code, linuxPoll());
-    returnFromCall(use code);
+    (view machine).move(use code, RuntimeRegister.Argument, RuntimeRegister.Value);
+    (view machine).immediate(use code, RuntimeRegister.Parent, 0);
+    (view machine).immediate(use code, RuntimeRegister.Scope, 0);
+    emitPollTimeout(use code, view machine);
     (use code).bind(first + commandPollOperation());
-    emitPoll(use code);
+    emitPoll(use code, view machine);
 }

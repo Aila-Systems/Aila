@@ -2866,7 +2866,9 @@ write(65);
     print(f"{profile}: directory iteration, metadata, atomic replacement and scoped cleanup match the reference PASS", flush=True)
 
 
-def check_command_sources(profile, work, compiler, flags):
+def check_command_sources(profile, work, compiler, flags, *, target=(), runner=()):
+    from shlex import quote
+
     seed = work / "seed"
     example = ROOT.parent / "examples/child-capture"
     folder = work / "command"
@@ -2878,8 +2880,14 @@ def check_command_sources(profile, work, compiler, flags):
     expect(run(seed, *flags, example / "fixture.aila", "-o", fixture), 0)
     program = folder / "program"
     expect(run(compiler, "source", "compile", example / "src/main.aila", program,
-               "--manifest-path", example / "aila.toml"), 0)
-    check = run(sys.executable, example / "check.py", program, fixture, directory)
+               "--manifest-path", example / "aila.toml", *target), 0)
+    launcher = program
+    if runner:
+        launcher = folder / "launcher"
+        invocation = " ".join(quote(os.fsdecode(value)) for value in (*runner, program))
+        launcher.write_text(f'#!/bin/sh\nexec {invocation} "$@"\n')
+        launcher.chmod(0o755)
+    check = run(sys.executable, example / "check.py", launcher, fixture, directory)
     assert check.returncode == 0, (check.returncode, check.stdout, check.stderr)
 
     source = folder / "ungranted.aila"
@@ -2889,7 +2897,7 @@ def check_command_sources(profile, work, compiler, flags):
     diagnostic = os.fsencode(source) + b":1:10: SAFE003 adapter must be named in [package].trusted-adapters 'std/command'"
     previous = program.read_bytes()
     expect(run(seed, *flags, "--check", source, "--manifest-path", manifest), 2, diagnostic)
-    expect(run(compiler, "source", "compile", source, program, "--manifest-path", manifest), 2, diagnostic)
+    expect(run(compiler, "source", "compile", source, program, "--manifest-path", manifest, *target), 2, diagnostic)
     assert program.read_bytes() == previous
 
     source.write_text(r'''
@@ -2906,10 +2914,10 @@ if (!result.started() || result.error() || result.exitCode() !== 0 ||
 ''')
     reference = folder / "reference"
     expect(run(seed, *flags, source, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", source, program), 0)
+    expect(run(compiler, "source", "compile", source, program, *target), 0)
     environment = dict(os.environ, AILA_INHERITED="two words")
-    for image in (reference, program):
-        expect(run(image, env=environment), 0)
+    for image in ((reference,), (*runner, program)):
+        expect(run(*image, env=environment), 0)
     print(f"{profile}: child-capture launch, streams, environment, timeout, cleanup and safe grant PASS", flush=True)
 
 
