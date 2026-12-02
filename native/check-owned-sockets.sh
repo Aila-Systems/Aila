@@ -192,6 +192,9 @@ reject "SAFE002 standard library export has no safe interface 'tcpSocket'" <<'AI
 import { tcpSocket } from "std/net";
 tcpSocket();
 AILA
+reject "SAFE002 standard library export has no safe interface 'httpInitOwned'" <<'AILA'
+import { httpInitOwned } from "std/http";
+AILA
 reject "OWN001 a resource needs use or give and an owner for each result 'Socket'" <<'AILA'
 const socket = Socket(4);
 AILA

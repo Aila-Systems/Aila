@@ -1,63 +1,143 @@
-import { Alu, Condition, Gpr, aluImmediate, aluRegister, branch, divideUnsigned, load, loadByte, movImmediate,
-    movRegister, multiply, shiftByCl, store, storeByte } from "../../backend/x86-64/encode.aila";
+import { Alu, Condition, Gpr, ImmediateShift, address, aluImmediate, aluRegister, branch, jump, load, loadDword,
+    loadHalfword, movImmediate, movRegister, multiply, popRegister, pushRegister, shiftImmediate, store,
+    storeHalfword, divideUnsigned } from "../../backend/x86-64/encode.aila";
 import { coreSlotBytes } from "../../core/slots.aila";
 import { MachineCode } from "../../machine/code.aila";
+import { descriptorAuxiliary } from "../linux/layout.aila";
 import { WinFunction, WindowsApi, callWin } from "./abi.aila";
 import { emitSocketIntResult } from "./winsock_errors.aila";
 
 export function windowsSocketHandleBytes() -> i64 { return coreSlotBytes(); }
 
-// The shared poll request uses an OS-sized descriptor, portable event bits,
-// and a timespec. Translate the event bits and timeout for WSAPoll.
+function eventBit(use code: MachineCode, source: i64, target: i64) {
+    const next = (use code).newLabel();
+    movImmediate(use code, Gpr.Rcx, source);
+    aluRegister(use code, Alu.Test, Gpr.Rdx, Gpr.Rcx);
+    branch(use code, Condition.Equal, next);
+    aluImmediate(use code, Alu.Or, Gpr.R8, target);
+    (use code).bind(next);
+}
+
+function translateRequest(use code: MachineCode) {
+    movImmediate(use code, Gpr.R8, 0);
+    eventBit(use code, 1, 0x0100); // POLLIN to POLLRDNORM
+    eventBit(use code, 4, 0x0010); // POLLOUT to POLLWRNORM
+}
+
+function translateResult(use code: MachineCode) {
+    movRegister(use code, Gpr.R8, Gpr.Rdx);
+    aluImmediate(use code, Alu.And, Gpr.R8, 0x7); // POLLERR | POLLHUP | POLLNVAL
+    shiftImmediate(use code, ImmediateShift.Left, Gpr.R8, 3);
+    eventBit(use code, 0x0100, 1);
+    eventBit(use code, 0x0010, 4);
+}
+
+// SocketCall uses one private row with a full-width SOCKET and a timespec.
 export function emitWindowsSocketPoll(use code: MachineCode, view api: WindowsApi) {
-    const withoutRead = (use code).newLabel();
-    const withoutWrite = (use code).newLabel();
     const done = (use code).newLabel();
     const events = windowsSocketHandleBytes();
     const result = events + 2;
-    const seconds = events * 2;
-    const nanoseconds = seconds + coreSlotBytes();
-    loadByte(use code, Gpr.Rax, Gpr.Rdi, events);
-    movImmediate(use code, Gpr.R8, 0);
-    movImmediate(use code, Gpr.Rcx, 1);
-    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rcx);
-    branch(use code, Condition.Equal, withoutRead);
-    movImmediate(use code, Gpr.R8, 0x0100); // POLLRDNORM
-    (use code).bind(withoutRead);
-    movImmediate(use code, Gpr.Rcx, 4);
-    aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rcx);
-    branch(use code, Condition.Equal, withoutWrite);
-    aluImmediate(use code, Alu.Or, Gpr.R8, 0x0010); // POLLWRNORM
-    (use code).bind(withoutWrite);
+    movRegister(use code, Gpr.R10, Gpr.Rdx);
+    loadHalfword(use code, Gpr.Rdx, Gpr.Rdi, events);
+    translateRequest(use code);
     store(use code, Gpr.R8, Gpr.Rdi, events);
-    load(use code, Gpr.Rax, Gpr.Rdi, nanoseconds);
+    load(use code, Gpr.Rax, Gpr.R10, coreSlotBytes());
     movImmediate(use code, Gpr.Rdx, 0);
     movImmediate(use code, Gpr.Rcx, 1000000);
     divideUnsigned(use code, Gpr.Rcx);
-    load(use code, Gpr.R8, Gpr.Rdi, seconds);
+    load(use code, Gpr.R8, Gpr.R10, 0);
     movImmediate(use code, Gpr.Rcx, 1000);
     multiply(use code, Gpr.R8, Gpr.Rcx);
     aluRegister(use code, Alu.Add, Gpr.R8, Gpr.Rax);
-    movImmediate(use code, Gpr.Rdx, 1);
     movRegister(use code, Gpr.Rcx, Gpr.Rdi);
+    movImmediate(use code, Gpr.Rdx, 1);
     callWin(use code, api.slot(WinFunction.SocketPoll));
     emitSocketIntResult(use code, view api);
     aluImmediate(use code, Alu.Compare, Gpr.Rax, 0);
     branch(use code, Condition.LessOrEqual, done);
-    loadByte(use code, Gpr.Rdx, Gpr.Rdi, result);
+    loadHalfword(use code, Gpr.Rdx, Gpr.Rdi, result);
+    translateResult(use code);
+    storeHalfword(use code, Gpr.R8, Gpr.Rdi, result);
+    (use code).bind(done);
+}
+
+function endOfRawTable(use code: MachineCode) {
+    movRegister(use code, Gpr.R11, Gpr.Rsi);
+    shiftImmediate(use code, ImmediateShift.Left, Gpr.R11, 3);
+    aluRegister(use code, Alu.Add, Gpr.R11, Gpr.Rdi);
+}
+
+// RDI/RSI are the packed raw table and row count. RDX is a timeout in ms.
+// Compact active sockets into WSAPOLLFD rows, then copy back their revents.
+export function emitWindowsRawSocketPoll(use code: MachineCode, view api: WindowsApi) {
+    const stage = (use code).newLabel();
+    const stageNext = (use code).newLabel();
+    const staged = (use code).newLabel();
+    const idle = (use code).newLabel();
+    const publish = (use code).newLabel();
+    const publishNext = (use code).newLabel();
+    const done = (use code).newLabel();
+    const hostEvents = windowsSocketHandleBytes();
+    const hostStride = 2 * hostEvents;
+    const inputEvents = 4; // packed portable 32-bit descriptor
+    const inputStride = 2 * inputEvents;
+    const inputResult = inputEvents + 2;
+    const disabled = 0xffffffffi64;
+    pushRegister(use code, Gpr.Rdx);
+    address(use code, Gpr.R9, Gpr.R15, descriptorAuxiliary());
+    movRegister(use code, Gpr.R10, Gpr.Rdi);
+    endOfRawTable(use code);
+    (use code).bind(stage);
+    aluRegister(use code, Alu.Compare, Gpr.R10, Gpr.R11);
+    branch(use code, Condition.Equal, staged);
+    loadDword(use code, Gpr.Rdx, Gpr.R10, 0);
+    movImmediate(use code, Gpr.Rcx, disabled);
+    aluRegister(use code, Alu.Compare, Gpr.Rdx, Gpr.Rcx);
+    branch(use code, Condition.Equal, stageNext);
+    store(use code, Gpr.Rdx, Gpr.R9, 0);
+    loadHalfword(use code, Gpr.Rdx, Gpr.R10, inputEvents);
+    translateRequest(use code);
+    store(use code, Gpr.R8, Gpr.R9, hostEvents);
+    aluImmediate(use code, Alu.Add, Gpr.R9, hostStride);
+    (use code).bind(stageNext);
+    aluImmediate(use code, Alu.Add, Gpr.R10, inputStride);
+    jump(use code, stage);
+    (use code).bind(staged);
+    popRegister(use code, Gpr.Rdx);
     movRegister(use code, Gpr.R8, Gpr.Rdx);
-    aluImmediate(use code, Alu.And, Gpr.R8, 0x7); // POLLERR | POLLHUP | POLLNVAL
-    movImmediate(use code, Gpr.Rcx, 3);
-    shiftByCl(use code, Gpr.R8, false);
-    aluImmediate(use code, Alu.And, Gpr.Rdx, 0x10); // POLLWRNORM
-    movImmediate(use code, Gpr.Rcx, 2);
-    shiftByCl(use code, Gpr.Rdx, true);
-    aluRegister(use code, Alu.Or, Gpr.R8, Gpr.Rdx);
-    loadByte(use code, Gpr.Rdx, Gpr.Rdi, result + 1);
-    aluImmediate(use code, Alu.And, Gpr.Rdx, 1); // POLLRDNORM in high byte
-    aluRegister(use code, Alu.Or, Gpr.R8, Gpr.Rdx);
-    storeByte(use code, Gpr.R8, Gpr.Rdi, result);
-    movImmediate(use code, Gpr.Rdx, 0);
-    storeByte(use code, Gpr.Rdx, Gpr.Rdi, result + 1);
+    address(use code, Gpr.Rcx, Gpr.R15, descriptorAuxiliary());
+    movRegister(use code, Gpr.Rdx, Gpr.R9);
+    aluRegister(use code, Alu.Subtract, Gpr.Rdx, Gpr.Rcx);
+    branch(use code, Condition.Equal, idle);
+    shiftImmediate(use code, ImmediateShift.LogicalRight, Gpr.Rdx, 4);
+    callWin(use code, api.slot(WinFunction.SocketPoll));
+    emitSocketIntResult(use code, view api);
+    aluImmediate(use code, Alu.Compare, Gpr.Rax, 0);
+    branch(use code, Condition.Less, done);
+    const results = (use code).newLabel();
+    jump(use code, results);
+    (use code).bind(idle);
+    movRegister(use code, Gpr.Rcx, Gpr.R8);
+    callWin(use code, api.slot(WinFunction.Sleep));
+    movImmediate(use code, Gpr.Rax, 0);
+    (use code).bind(results);
+    address(use code, Gpr.R9, Gpr.R15, descriptorAuxiliary());
+    movRegister(use code, Gpr.R10, Gpr.Rdi);
+    endOfRawTable(use code);
+    (use code).bind(publish);
+    aluRegister(use code, Alu.Compare, Gpr.R10, Gpr.R11);
+    branch(use code, Condition.Equal, done);
+    movImmediate(use code, Gpr.R8, 0);
+    loadDword(use code, Gpr.Rdx, Gpr.R10, 0);
+    movImmediate(use code, Gpr.Rcx, disabled);
+    aluRegister(use code, Alu.Compare, Gpr.Rdx, Gpr.Rcx);
+    branch(use code, Condition.Equal, publishNext);
+    loadHalfword(use code, Gpr.Rdx, Gpr.R9, hostEvents + 2);
+    translateResult(use code);
+    aluImmediate(use code, Alu.Add, Gpr.R9, hostStride);
+    (use code).bind(publishNext);
+    storeHalfword(use code, Gpr.R8, Gpr.R10, inputResult);
+    aluImmediate(use code, Alu.Add, Gpr.R10, inputStride);
+    jump(use code, publish);
     (use code).bind(done);
 }

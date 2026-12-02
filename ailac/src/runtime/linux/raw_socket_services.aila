@@ -1,0 +1,170 @@
+import { RawHostService } from "../../core/raw_host.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { commandPayloadLimit, rawPayload } from "./layout.aila";
+import { RawHostRoutes } from "./raw_routes.aila";
+import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./runtime_machine.aila";
+import { datagramKind, emitAcceptKernelSocket, emitOpenKernelSocket, ipv4Family, ipv6Family,
+    payloadLimit, socketOptionBytes, streamKind, unixFamily } from "./socket_kernel.aila";
+import { LinuxSystemCall, linuxBindToDeviceOption, linuxSocketLevel } from "./syscall_numbers.aila";
+
+export function rawSocketControl() -> i64 { return rawPayload() + commandPayloadLimit(); }
+
+function maximumSocketAddressBytes() -> i64 { return 128; } // sockaddr_storage
+function rawAddressLength() -> i64 { return rawSocketControl() + maximumSocketAddressBytes(); }
+function maximumListenBacklog() -> i64 { return 4096; }
+function maximumInterfaceNameBytes() -> i64 { return 16; } // includes the terminator
+
+function emitRawFactory(use code: MachineCode, view machine: RuntimeMachine,
+    kind: i64, family: i64, transport: i64, open: i64) {
+        const next = (use code).newLabel();
+        (view machine).compareImmediate(use code, Register.Argument, kind);
+        (view machine).branch(use code, Condition.NotEqual, next);
+        (view machine).immediate(use code, Register.Parent, family);
+        (view machine).immediate(use code, Register.Scope, transport);
+        (view machine).jump(use code, open);
+        (use code).bind(next);
+    }
+
+function emitOpen(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    const open = (use code).newLabel();
+    emitRawFactory(use code, view machine, 1, unixFamily(), streamKind(), open);
+    emitRawFactory(use code, view machine, 2, ipv4Family(), streamKind(), open);
+    emitRawFactory(use code, view machine, 3, ipv4Family(), datagramKind(), open);
+    emitRawFactory(use code, view machine, 6, ipv6Family(), streamKind(), open);
+    emitRawFactory(use code, view machine, 7, ipv6Family(), datagramKind(), open);
+    (view machine).jump(use code, invalid);
+    (use code).bind(open);
+    emitOpenKernelSocket(use code, view machine);
+    (view machine).returnToCaller(use code);
+}
+
+function emitRawAddress(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    (view machine).compareImmediate(use code, Register.Scope, maximumSocketAddressBytes());
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).move(use code, Register.Parent, Register.Argument);
+    (view machine).move(use code, Register.Argument, Register.Scope);
+    (view machine).address(use code, Register.Scope, Register.State, rawSocketControl());
+}
+
+function emitPayloadArguments(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    (view machine).compareImmediate(use code, Register.Scope, payloadLimit());
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).move(use code, Register.Parent, Register.Argument);
+    (view machine).move(use code, Register.Argument, Register.Scope);
+    (view machine).address(use code, Register.Scope, Register.State, rawPayload());
+}
+
+function emitSend(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    const ready = (use code).newLabel();
+    (view machine).compareImmediate(use code, Register.Parent, maximumSocketAddressBytes());
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).move(use code, Register.Temporary, Register.Parent);
+    emitPayloadArguments(use code, view machine, invalid);
+    (view machine).immediate(use code, Register.Next, 0);
+    (view machine).test(use code, Register.Temporary);
+    (view machine).branch(use code, Condition.Equal, ready);
+    (view machine).address(use code, Register.Next, Register.State, rawSocketControl());
+    (use code).bind(ready);
+    (view machine).immediate(use code, Register.Frame, 0x4000); // MSG_NOSIGNAL
+    (view machine).systemCall(use code, LinuxSystemCall.SendTo);
+    (view machine).returnToCaller(use code);
+}
+
+function emitReceive(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    const ready = (use code).newLabel();
+    (view machine).compareImmediate(use code, Register.Parent, 1);
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).move(use code, Register.Flags, Register.Parent);
+    emitPayloadArguments(use code, view machine, invalid);
+    (view machine).immediate(use code, Register.Frame, 0);
+    (view machine).immediate(use code, Register.Next, 0);
+    (view machine).immediate(use code, Register.Temporary, 0);
+    (view machine).test(use code, Register.Flags);
+    (view machine).branch(use code, Condition.Equal, ready);
+    (view machine).immediate(use code, Register.Frame, 0x20); // MSG_TRUNC
+    (view machine).address(use code, Register.Next, Register.State, rawSocketControl());
+    (view machine).address(use code, Register.Temporary, Register.State, rawAddressLength());
+    (view machine).immediate(use code, Register.Count, maximumSocketAddressBytes());
+    (view machine).store(use code, Register.Count, Register.Temporary, 0);
+    (use code).bind(ready);
+    (view machine).systemCall(use code, LinuxSystemCall.ReceiveFrom);
+    (view machine).returnToCaller(use code);
+}
+
+function emitSocketError(use code: MachineCode, view machine: RuntimeMachine) {
+    const done = (use code).newLabel();
+    (view machine).move(use code, Register.Parent, Register.Argument);
+    (view machine).address(use code, Register.Frame, Register.State, rawSocketControl());
+    (view machine).address(use code, Register.Next, Register.State, rawAddressLength());
+    (view machine).immediate(use code, Register.Count, 0);
+    (view machine).store(use code, Register.Count, Register.Frame, 0);
+    (view machine).immediate(use code, Register.Count, socketOptionBytes());
+    (view machine).store(use code, Register.Count, Register.Next, 0);
+    (view machine).immediate(use code, Register.Scope, linuxSocketLevel());
+    (view machine).immediate(use code, Register.Argument, 4); // SO_ERROR
+    (view machine).systemCall(use code, LinuxSystemCall.GetOption);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, done);
+    (view machine).load(use code, Register.Argument, Register.Frame, 0);
+    (view machine).subtract(use code, Register.Value, Register.Argument);
+    (use code).bind(done);
+    (view machine).returnToCaller(use code);
+}
+
+export function emitRawSocketServices(use code: MachineCode, view machine: RuntimeMachine, use routes: RawHostRoutes, invalid: i64) {
+    (use routes).bind(use code, RawHostService.SocketOpen);
+    emitOpen(use code, view machine, invalid);
+    (use routes).bind(use code, RawHostService.SocketBind);
+    emitRawAddress(use code, view machine, invalid);
+    (view machine).systemCall(use code, LinuxSystemCall.Bind);
+    (view machine).returnToCaller(use code);
+    (use routes).bind(use code, RawHostService.SocketListen);
+    (view machine).compareImmediate(use code, Register.Scope, maximumListenBacklog());
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).move(use code, Register.Parent, Register.Argument);
+    (view machine).systemCall(use code, LinuxSystemCall.Listen);
+    (view machine).returnToCaller(use code);
+    (use routes).bind(use code, RawHostService.SocketAccept);
+    (view machine).move(use code, Register.Parent, Register.Argument);
+    emitAcceptKernelSocket(use code, view machine);
+    (view machine).returnToCaller(use code);
+    (use routes).bind(use code, RawHostService.SocketConnect);
+    emitRawAddress(use code, view machine, invalid);
+    (view machine).systemCall(use code, LinuxSystemCall.Connect);
+    (view machine).returnToCaller(use code);
+    (use routes).bind(use code, RawHostService.SocketSend);
+    emitSend(use code, view machine, invalid);
+    (use routes).bind(use code, RawHostService.SocketReceive);
+    emitReceive(use code, view machine, invalid);
+    (use routes).bind(use code, RawHostService.SocketError);
+    emitSocketError(use code, view machine);
+    (use routes).bind(use code, RawHostService.SocketName);
+    (view machine).move(use code, Register.Parent, Register.Argument);
+    (view machine).address(use code, Register.Scope, Register.State, rawSocketControl());
+    (view machine).address(use code, Register.Argument, Register.State, rawAddressLength());
+    (view machine).immediate(use code, Register.Count, maximumSocketAddressBytes());
+    (view machine).store(use code, Register.Count, Register.Argument, 0);
+    (view machine).immediate(use code, Register.Frame, ipv4Family()); // socketLocalIpv4 queries an IPv4 descriptor
+    (view machine).systemCall(use code, LinuxSystemCall.GetName);
+    (view machine).returnToCaller(use code);
+    (use routes).bind(use code, RawHostService.SocketShutdown);
+    (view machine).compareImmediate(use code, Register.Scope, 2);
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).move(use code, Register.Parent, Register.Argument);
+    (view machine).systemCall(use code, LinuxSystemCall.Shutdown);
+    (view machine).returnToCaller(use code);
+    (use routes).bind(use code, RawHostService.SocketBindDevice);
+    (view machine).compareImmediate(use code, Register.Scope, maximumInterfaceNameBytes());
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).move(use code, Register.Next, Register.Scope);
+    (view machine).move(use code, Register.Parent, Register.Argument);
+    (view machine).immediate(use code, Register.Scope, linuxSocketLevel());
+    (view machine).immediate(use code, Register.Argument, linuxBindToDeviceOption());
+    (view machine).address(use code, Register.Frame, Register.State, rawSocketControl());
+    (view machine).systemCall(use code, LinuxSystemCall.SetOption);
+    (view machine).returnToCaller(use code);
+    (use routes).bind(use code, RawHostService.SocketClose);
+    (view machine).move(use code, Register.Parent, Register.Argument);
+    (view machine).systemCall(use code, LinuxSystemCall.CloseSocket);
+    (view machine).returnToCaller(use code);
+}

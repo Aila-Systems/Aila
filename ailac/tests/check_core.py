@@ -5385,18 +5385,23 @@ close(give receiver);
 write(65);
 ''',
     )
-    fixtures = [(program, b"A") for program in cases]
-    ipv6 = ROOT.parent / "tests/native/owned-ipv6.aila"
-    fixtures.append((ipv6.read_text(), b"owned IPv6 sockets ok\n"))
-    for index, (program, expected) in enumerate(fixtures):
+    fixtures = [(program, b"A", 16) for program in cases]
+    for path, output, descriptors in (
+        ("tests/native/owned-ipv6.aila", b"owned IPv6 sockets ok\n", 16),
+        ("stdlib/tests/owned-http.aila", b"", 16),
+        # HTTP always passes all 17 rows to poll, including inactive slots.
+        ("tests/native/http-contexts.aila", b"http contexts ok\n", 32),
+    ):
+        fixtures.append(((ROOT.parent / path).read_text(), output, descriptors))
+    for index, (program, expected, descriptors) in enumerate(fixtures):
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
-        compile_runtime_fixture(compiler, source, binary, target, fixture_compile)
+        compile_runtime_fixture(compiler, source, binary, target, fixture_compile, *flags)
         for executable in ((reference,), (*runner, binary)):
             (work / "socket-address-fixture").unlink(missing_ok=True)
             limit = executable == (reference,) or descriptor_limit
             result = run(*executable, cwd=work, preexec_fn=(
-                (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))) if limit else None))
+                (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (descriptors, descriptors))) if limit else None))
             assert (result.returncode, result.stdout, result.stderr) == (0, expected, b""), (index, result)
     print(f"{profile}: {len(fixtures)} differential socket programs, loopback traffic and descriptor cleanup PASS", flush=True)
 

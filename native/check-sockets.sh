@@ -8,8 +8,7 @@ trap 'rm -rf -- "$work"' EXIT
 cp "$seed" "$work/ailac"
 cp -R stdlib "$work/stdlib"
 cp tests/native/sockets.aila "$work/sockets.aila"
-bwrap --unshare-all --die-with-parent --clearenv --bind "$work" / --chdir / \
-    /ailac /sockets.aila -o /sockets
+"$work/ailac" "$work/sockets.aila" -o "$work/sockets"
 
 unshare --user --map-root-user --net sh -c '
     set -eu

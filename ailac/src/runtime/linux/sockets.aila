@@ -6,26 +6,21 @@ import { coreSocketKind } from "../../core/resources.aila";
 import { socketAccept, socketBindIpv4, socketClose, socketCloseBorrowed, socketConnectIpv4, socketFinishConnect,
     socketListen, socketLocalPort, socketReceive, socketReceiveDatagram, socketSendBuffer, socketSendBytes, socketSendDatagram,
     socketShutdownWrite, socketTcpIpv4, socketTcpIpv6, socketUdpIpv4, socketUdpIpv6, socketUnixStream, socketWait } from "../../core/socket_operations.aila";
-import { socketBindAddress, socketBindDevice, socketCheckFamily, socketConnectAddress, socketReadIpv6Address,
+import { socketBindAddress, socketBindDevice, socketBorrowStreamDescriptor, socketCheckFamily, socketConnectAddress, socketIdentity, socketReadIpv6Address,
     socketReceiveDatagramFrom, socketSendDatagramTo } from "../../core/socket_operations.aila";
 import { coreSlotBytes } from "../../core/slots.aila";
 import { MachineCode } from "../../machine/code.aila";
 import { emitCloseOwner, emitDescriptorAddress, emitReadDescriptor } from "./descriptor_resources.aila";
 import { descriptorScratch, recordArenaBase } from "./layout.aila";
 import { RuntimeCondition, RuntimeMachine, RuntimeRegister, emitArenaAddress } from "./runtime_machine.aila";
+import { datagramKind, emitAcceptKernelSocket, emitOpenKernelSocket, ipv4Family, ipv6Family,
+    payloadLimit, socketOptionBytes, streamKind, unixFamily } from "./socket_kernel.aila";
 import { LinuxSystemCall, linuxBindToDeviceOption, linuxSocketLevel } from "./syscall_numbers.aila";
 import { emitCheckStatus, emitSystemCallRetry } from "./system_call.aila";
 
 record SocketRoutines { checked: i64; descriptor: i64; ipv4: i64; stream: i64; datagram: i64;
     buffer: i64; bounds: i64; invalid: i64; family: i64; transport: i64; raise: i64; }
 
-function unixFamily() -> i64 { return 1; }
-function ipv4Family() -> i64 { return 2; }
-function ipv6Family() -> i64 { return 10; }
-function streamKind() -> i64 { return 1; }
-function datagramKind() -> i64 { return 2; }
-function nonblockingFlags() -> i64 { return 0x80800; } // SOCK_NONBLOCK | SOCK_CLOEXEC
-function payloadLimit() -> i64 { return 32768; }
 function ipv4AddressBytes() -> i64 { return 16; }
 function ipv6AddressBytes() -> i64 { return 28; }
 function unixAddressMinBytes() -> i64 { return 4; }
@@ -33,7 +28,6 @@ function unixAddressMaxBytes() -> i64 { return 110; }
 function addressLengthOffset() -> i64 { return 32; }
 function portHighOffset() -> i64 { return 2; }
 function portLowOffset() -> i64 { return 3; }
-function socketOptionBytes() -> i64 { return 4; }
 function maximumInterfaceNameBytes() -> i64 { return 15; } // IFNAMSIZ includes the terminator.
 
 function emitCheckedReturn(use code: MachineCode, view machine: RuntimeMachine, service: LinuxSystemCall, raise: i64) {
@@ -65,8 +59,6 @@ function emitSavedSocket(use code: MachineCode, view machine: RuntimeMachine) {
 
 function emitOpen(use code: MachineCode, view machine: RuntimeMachine, first: i64, allocate: i64, raise: i64) {
     const open = (use code).newLabel();
-    const ready = (use code).newLabel();
-    const optionFailed = (use code).newLabel();
     emitFactory(use code, view machine, first + socketTcpIpv4(), open, ipv4Family(), streamKind());
     emitFactory(use code, view machine, first + socketUdpIpv4(), open, ipv4Family(), datagramKind());
     emitFactory(use code, view machine, first + socketTcpIpv6(), open, ipv6Family(), streamKind());
@@ -80,37 +72,9 @@ function emitOpen(use code: MachineCode, view machine: RuntimeMachine, first: i6
     (view machine).move(use code, RuntimeRegister.Owner, RuntimeRegister.Value);
     (view machine).pop(use code, RuntimeRegister.Scope);
     (view machine).pop(use code, RuntimeRegister.Parent);
-    (view machine).move(use code, RuntimeRegister.Next, RuntimeRegister.Parent);
-    (view machine).move(use code, RuntimeRegister.Temporary, RuntimeRegister.Scope);
-    (view machine).addImmediate(use code, RuntimeRegister.Scope, nonblockingFlags());
-    (view machine).immediate(use code, RuntimeRegister.Argument, 0);
-    (view machine).systemCall(use code, LinuxSystemCall.Socket);
+    emitOpenKernelSocket(use code, view machine);
     emitCheckStatus(use code, view machine, raise);
-    (view machine).compareImmediate(use code, RuntimeRegister.Next, ipv6Family());
-    (view machine).branch(use code, RuntimeCondition.NotEqual, ready);
-
-    // Restrict IPv6 descriptors to IPv6, as required by the SDK.
-    (view machine).push(use code, RuntimeRegister.Value);
-    (view machine).move(use code, RuntimeRegister.Parent, RuntimeRegister.Value);
-    (view machine).immediate(use code, RuntimeRegister.Scope, 41); // IPPROTO_IPV6
-    (view machine).immediate(use code, RuntimeRegister.Argument, 26); // IPV6_V6ONLY
-    (view machine).address(use code, RuntimeRegister.Frame, RuntimeRegister.State, descriptorScratch());
-    (view machine).immediate(use code, RuntimeRegister.Count, 1);
-    (view machine).store(use code, RuntimeRegister.Count, RuntimeRegister.Frame, 0);
-    (view machine).immediate(use code, RuntimeRegister.Next, socketOptionBytes());
-    (view machine).systemCall(use code, LinuxSystemCall.SetOption);
-    (view machine).pop(use code, RuntimeRegister.Parent);
-    (view machine).test(use code, RuntimeRegister.Value);
-    (view machine).branch(use code, RuntimeCondition.Negative, optionFailed);
-    (view machine).move(use code, RuntimeRegister.Value, RuntimeRegister.Parent);
-    (view machine).immediate(use code, RuntimeRegister.Next, ipv6Family());
-    (use code).bind(ready);
     emitSavedSocket(use code, view machine);
-    (use code).bind(optionFailed);
-    (view machine).push(use code, RuntimeRegister.Value);
-    (view machine).systemCall(use code, LinuxSystemCall.CloseSocket);
-    (view machine).pop(use code, RuntimeRegister.Value);
-    (view machine).jump(use code, raise);
 }
 
 function emitAccept(use code: MachineCode, view machine: RuntimeMachine, allocate: i64, routines: SocketRoutines) {
@@ -124,10 +88,7 @@ function emitAccept(use code: MachineCode, view machine: RuntimeMachine, allocat
     (view machine).pop(use code, RuntimeRegister.Parent);
     (view machine).pop(use code, RuntimeRegister.Next);
     (view machine).immediate(use code, RuntimeRegister.Temporary, streamKind());
-    (view machine).immediate(use code, RuntimeRegister.Scope, 0);
-    (view machine).immediate(use code, RuntimeRegister.Argument, 0);
-    (view machine).immediate(use code, RuntimeRegister.Frame, nonblockingFlags());
-    (view machine).systemCall(use code, LinuxSystemCall.Accept);
+    emitAcceptKernelSocket(use code, view machine);
     emitCheckStatus(use code, view machine, routines.raise);
     emitSavedSocket(use code, view machine);
 }
@@ -263,6 +224,7 @@ function emitLocalSocketName(use code: MachineCode, view machine: RuntimeMachine
     (view machine).address(use code, RuntimeRegister.Argument, RuntimeRegister.Scope, addressLengthOffset());
     (view machine).immediate(use code, RuntimeRegister.Next, ipv6AddressBytes());
     (view machine).store(use code, RuntimeRegister.Next, RuntimeRegister.Argument, 0);
+    (view machine).load(use code, RuntimeRegister.Frame, RuntimeRegister.Value, resourceFieldOffset(socketFamilyField()));
     (view machine).systemCall(use code, LinuxSystemCall.GetName);
     emitCheckStatus(use code, view machine, routines.raise);
     (view machine).load(use code, RuntimeRegister.Next, RuntimeRegister.Argument, 0);
@@ -631,6 +593,12 @@ export function emitSocketRuntime(use code: MachineCode, view machine: RuntimeMa
     emitReceive(use code, view machine, routines, true, true, allocate);
     (use code).bind(first + socketBindDevice());
     emitBindDevice(use code, view machine, routines);
+    (use code).bind(first + socketIdentity());
+    (view machine).returnToCaller(use code);
+    (use code).bind(first + socketBorrowStreamDescriptor());
+    (view machine).call(use code, routines.stream);
+    (view machine).move(use code, RuntimeRegister.Value, RuntimeRegister.Parent);
+    (view machine).returnToCaller(use code);
     emitSocketError(use code, view machine, badResource, invalidResourceError(), raise);
     emitSocketError(use code, view machine, closed, badDescriptor(), raise);
     emitSocketError(use code, view machine, routines.bounds, bytesBoundsError(), raise);
