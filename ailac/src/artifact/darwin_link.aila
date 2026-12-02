@@ -1,0 +1,152 @@
+import { appendByte, appendBytes, bufferByteAt, bufferBytes, bufferLength, byteLength, freeze, openReadFollowing } from "std/bytes";
+import { CaptureResult, Command, capture } from "std/command";
+import { AtomicWrite, Directory, DirectoryContents, EntryMetadata, TemporaryDirectoryWork } from "std/directory";
+import { EntryName } from "std/path";
+import { FileReader, Transfer, Writer, copyBounded } from "std/stream";
+import { packageProblem } from "../diagnostics/package.aila";
+import { InstalledSdk } from "../package/sdk.aila";
+import { joinedPath, regularSourcePath } from "../source/host_paths.aila";
+import { publishImage } from "./publish.aila";
+
+function scratchRoot() -> Bytes { return Bytes("/tmp"); }
+
+function linkerScript() -> Bytes {
+    const sdk = new InstalledSdk();
+    (use sdk).locate();
+    return regularSourcePath(joinedPath(sdk.root(), Bytes("native/link-macos.sh")));
+}
+
+function linkerCommand(script: Bytes) -> Command {
+    const command = new Command(Bytes("/bin/sh"));
+    (use command).addArgument(script);
+    return give command;
+}
+
+// Drain the process even if its output exceeds the diagnostic budget.
+class LinkerLog {
+    prefix: Buffer<Byte>;
+    capacity: i64;
+
+    init(capacity: i64) {
+        self.prefix = Buffer.bytes(capacity);
+        self.capacity = capacity;
+    }
+
+    public method write(use self, use source: Buffer<Byte>, offset: i64, count: i64) -> i64 {
+        let kept = self.capacity - bufferLength(use self.prefix);
+        if (count < kept) { kept = count; }
+        let index = 0;
+        while (index < kept) {
+            appendByte(use self.prefix, bufferByteAt(use source, offset + index));
+            index = index + 1;
+        }
+        return count;
+    }
+
+    public method bytes(use self) -> Bytes {
+        return bufferBytes(use self.prefix, 0, bufferLength(use self.prefix));
+    }
+}
+impl Writer for LinkerLog;
+
+function linkSucceeded(view result: CaptureResult) -> bool {
+    return result.started() && result.error() === 0 && result.exitCode() === 0;
+}
+
+export function darwinLinkerAvailable() -> bool {
+    #[if target=windows]
+        return false;
+    #[else]
+        let script = Bytes("");
+        try { script = linkerScript(); }
+        catch (error) {
+            if (error === -2 || error === -20 || error === -38) { return false; }
+            throw error;
+        }
+        const command = linkerCommand(script);
+        (use command).addArgument(Bytes("--probe"));
+        const output = new LinkerLog(0);
+        const errors = new LinkerLog(0);
+        const result: CaptureResult = capture(view command, use output, use errors, 10000);
+        return linkSucceeded(view result);
+    #[endif]
+}
+
+function linkerFailure(path: Bytes, json: bool, detail: Bytes) -> bool {
+    const summary = Bytes("ailac: macOS linker failed");
+    if (detail === Bytes("")) { return packageProblem(json, path, 0, 0, Bytes("CLI003"), summary, true); }
+    const message = Buffer.bytes(byteLength(summary) + 1 + byteLength(detail));
+    appendBytes(use message, summary);
+    appendByte(use message, 10);
+    appendBytes(use message, detail);
+    return packageProblem(json, path, 0, 0, Bytes("CLI003"), freeze(give message), true);
+}
+
+class LinkedExecutable {
+    path: Bytes;
+    size: i64;
+
+    init(path: Bytes, size: i64) { self.path = path; self.size = size; }
+
+    public method run(use self, take destination: Writer) io {
+        const file = openReadFollowing(self.path);
+        const input = new FileReader(give file);
+        const result: Transfer = copyBounded(use input, use destination, self.size);
+        if (result.error() !== 0) { throw result.error(); }
+        if (result.count() !== self.size) { throw -5; }
+    }
+}
+impl AtomicWrite for LinkedExecutable;
+
+class DarwinLinkWork {
+    object: AtomicWrite;
+    output: Bytes;
+    json: bool;
+    foreign: bool;
+    linked: bool;
+
+    init(take object: AtomicWrite, output: Bytes, json: bool, foreign: bool) {
+        self.object = give object;
+        self.output = output;
+        self.json = json;
+        self.foreign = foreign;
+        self.linked = false;
+    }
+
+    public method succeeded(view self) -> bool { return self.linked; }
+
+    public method run(use self, use directory: DirectoryContents, view name: EntryName) io {
+        const object = new EntryName(Bytes("program.o"));
+        const program = new EntryName(Bytes("program"));
+        const work = joinedPath(scratchRoot(), name.bytes());
+        const input = joinedPath(work, object.bytes());
+        const executable = joinedPath(work, program.bytes());
+        (use directory).atomicWrite(view object, use self.object);
+
+        const command = linkerCommand(linkerScript());
+        (use command).addArgument(input);
+        (use command).addArgument(executable);
+        if (self.foreign) { (use command).addArgument(Bytes("--ffi")); }
+        const output = new LinkerLog(0);
+        const errors = new LinkerLog(16384);
+        const result: CaptureResult = capture(view command, use output, use errors, 600000);
+        if (!linkSucceeded(view result)) {
+            linkerFailure(self.output, self.json, (use errors).bytes());
+            return;
+        }
+
+        const metadata: EntryMetadata = (use directory).metadataAt(view program);
+        if (!metadata.regularFile() || metadata.size() <= 0) { throw -5; }
+        const image: AtomicWrite = new LinkedExecutable(executable, metadata.size());
+        self.linked = publishImage(give image, self.output, self.json, 493); // 0755
+    }
+}
+impl TemporaryDirectoryWork for DarwinLinkWork;
+
+export function linkDarwinExecutable(take object: AtomicWrite, output: Bytes, json: bool, foreign: bool) -> bool {
+    const root = openReadFollowing(scratchRoot());
+    const directory = new Directory(give root);
+    const work = new DarwinLinkWork(give object, output, json, foreign);
+    (use directory).withTemporaryDirectory(use work);
+    return work.succeeded();
+}

@@ -27,9 +27,10 @@
 #include <dlfcn.h>
 #endif
 
-// The first two arguments describe the Linux-shaped argument table and the
-// workspace used by the shared AArch64 runtime. The entry never returns.
-_Noreturn void aila_darwin_start(const uintptr_t *arguments, void *workspace);
+// The entry installs its execution stack from a separate bootstrap stack so
+// the first bridge call can use the original C stack. The entry never returns.
+_Noreturn void aila_darwin_start(const uintptr_t *arguments, void *workspace,
+                                void *bootstrap_stack);
 
 static int linux_error(void)
 {
@@ -333,6 +334,8 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
         return status(setpgid((pid_t)a, (pid_t)b));
     case 172:
         return getpid();
+    case 215:
+        return status(munmap((void *)(intptr_t)a, (size_t)b));
     case 216:
         if (d != 1) return -22;
         return grow_buffer((void *)(intptr_t)a, (size_t)b, (size_t)c);
@@ -384,5 +387,7 @@ int main(int argc, char **argv, char **envp)
         arguments[index + 1] = (uintptr_t)argv[index];
     for (size_t index = 0; index < environment; index++)
         arguments[(size_t)argc + 2 + index] = (uintptr_t)envp[index];
-    aila_darwin_start(arguments, (void *)(intptr_t)workspace);
+    _Alignas(16) unsigned char bootstrap_stack[4096];
+    aila_darwin_start(arguments, (void *)(intptr_t)workspace,
+                      bootstrap_stack + sizeof(bootstrap_stack));
 }

@@ -1,11 +1,13 @@
 """Check Mach-O layout and exercise the same arm64 text via a POSIX ABI fixture."""
 
 import argparse
+import csv
 import json
 import os
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -34,23 +36,24 @@ def text_and_relocation(image):
             section = position + 72
             assert data[section:section + 6] == b"__text"
             length, start, alignment, table, count = struct.unpack_from("<Q4I", data, section + 40)
-            assert alignment == 2 and count == 1
+            assert alignment in (2, 12) and count == 1
             address, relocation = struct.unpack_from("<2I", data, table)
             assert relocation == 0x2D000001 and address + 4 < length
             assert struct.unpack_from("<I", data, start + address) == (0x94000000,)
-            assert start >= 32 + command_bytes and table == start + length
-            return data[start:table], address
+            assert start >= 32 + command_bytes and start % (1 << alignment) == 0
+            assert table == start + length
+            return data[start:table], address, alignment
         position += size
     raise AssertionError("Mach-O is missing its text segment")
 
 
-def linux_link(options, work, image, text, branch, ffi=False):
+def linux_link(options, work, image, text, branch, alignment, ffi=False):
     raw = work / "instructions.bin"
     raw.write_bytes(text)
     name = json.dumps(str(raw), ensure_ascii=False)
     assembly = work / "entry.S"
     assembly.write_text(
-        ".text\n.p2align 2\n.globl aila_darwin_start\n"
+        f".text\n.p2align {alignment}\n.globl aila_darwin_start\n"
         ".type aila_darwin_start,%function\naila_darwin_start:\n"
         f".incbin {name}, 0, {branch}\nbl aila_darwin_syscall\n"
         f'.incbin {name}, {branch + 4}\n.section .note.GNU-stack,"",%progbits\n'
@@ -82,8 +85,7 @@ def check_native_driver(options, compiler, work, hello):
     obj = sdk / "driver.o"
     invoke(compiler, "--emit-object", "--target", target, "--package",
            "--manifest-path", project / "compiler/aila.toml", "-o", obj)
-    text, branch = text_and_relocation(obj)
-    linux_link(options, work, driver, text, branch)
+    linux_link(options, work, driver, *text_and_relocation(obj))
     environment = dict(os.environ, DARWIN_ZIG=str(Path(options.zig).resolve()), QEMU_LD_PREFIX=options.sysroot)
     environment["ZIG_GLOBAL_CACHE_DIR"] = str(work / "zig-cache")
 
@@ -145,9 +147,8 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
         return obj
 
     def run_ffi(obj, folder, *arguments):
-        text, branch = text_and_relocation(obj)
         image = folder / "posix-program"
-        linux_link(options, work, image, text, branch, ffi=True)
+        linux_link(options, work, image, *text_and_relocation(obj), ffi=True)
         return invoke(options.qemu, "-L", options.sysroot, image, *arguments).stdout
 
     for profile in ((), ("--release",)):
@@ -172,9 +173,8 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
     builder_obj = sdk / "builder.o"
     invoke(compiler, "--emit-object", "--target", target, "--package",
            "--manifest-path", project / "tools/build/aila.toml", "-o", builder_obj)
-    text, branch = text_and_relocation(builder_obj)
     builder = sdk / "aila-build"
-    linux_link(options, work, builder, text, branch)
+    linux_link(options, work, builder, *text_and_relocation(builder_obj))
 
     def build(*flags, status=0):
         return invoke("sh", project / "native/with-linux-emulation.sh", "aarch64", options.qemu,
@@ -199,6 +199,68 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
     print("Darwin C/C++ and checked FFI calls passed via the POSIX fixture. Mach-O publication rejected an ELF dylib.")
 
 
+def check_rewrite(options, compiler, work):
+    sys.path.insert(0, str(project / "ailac/tests"))
+    from check_core import flow_fixture
+    from native_scalar_cases import SCALAR_CASES
+
+    hello = project / "examples/script/hello.aila"
+    source = work / "script.aila"
+    obj = work / "program.o"
+    output = work / "привет Mac"
+    posix = work / "posix-program"
+    environment = dict(os.environ, SDKROOT=str(work / "missing-sdk"))
+    environment.pop("DARWIN_ZIG", None)
+    probe = (compiler, "--target", target, "--require-target")
+    assert b"TARGET002" in invoke(*probe, "backend", status=2, env=environment).stderr
+    assert b"TARGET006" in invoke(*probe, "ffi", status=2, env=environment).stderr
+    assert invoke(*probe, "analysis", env=environment).stdout == target.encode() + b"\0"
+    build = (compiler, "--target", target)
+    for profile in ((), ("--release",)):
+        for case, body, args, stdin, status, stdout, stderr in SCALAR_CASES:
+            source.write_text(body)
+            invoke(*build, "--emit-object", source, "-o", obj, *profile, env=environment)
+            text, branch, alignment = text_and_relocation(obj)
+            assert alignment == 12, obj
+            linux_link(options, work, posix, text, branch, alignment)
+            result = invoke(options.qemu, "-L", options.sysroot, posix, *args, status=status, stdin=stdin, cwd=work)
+            assert (result.stdout, result.stderr) == (stdout, stderr), (case, result)
+
+    environment["DARWIN_ZIG"] = str(Path(options.zig).resolve())
+    for capability in ("backend", "ffi"):
+        assert invoke(*probe, capability, env=environment).stdout == target.encode() + b"\0"
+    for profile in ((), ("--release",)):
+        invoke(*build, hello, "-o", output, *profile, env=environment)
+        check_executable(output)
+        assert output.stat().st_mode & 0o777 == 0o755
+        image = output.read_bytes()
+        assert invoke(*build, hello, "-o", "-", *profile, env=environment).stdout == image
+        output.write_bytes(invoke(compiler, "source", "compile", hello, "-", "--target", target,
+                                  *profile, env=environment).stdout)
+        check_executable(output)
+
+    with (project / "ailac/spec/core.tsv").open(newline="") as spec:
+        catalog = list(csv.DictReader(spec, delimiter="\t"))
+    core = work / "program.alc"
+    core.write_bytes(flow_fixture(catalog, ("lit", 0, 65), ("write", 0), "halt"))
+    invoke(compiler, "core", "link", core, output, "--target", target, env=environment)
+    check_executable(output)
+    invoke(*build, "--ffi", project / "tests/native/ffi.aila", "-o", output, env=environment)
+    check_executable(output)
+    assert b"libaila-ffi.dylib\0" in output.read_bytes()
+
+    fake = work / "broken zig"
+    fake.write_text("#!/bin/sh\nprintf 'deliberate linker failure\\n' >&2\nhead -c 65536 /dev/zero >&2\nexit 17\n")
+    fake.chmod(0o755)
+    original = output.read_bytes()
+    rejected = invoke(*build, hello, "-o", output, "--diagnostics=json", status=2,
+                      env=dict(environment, DARWIN_ZIG=str(fake)))
+    log = json.loads(rejected.stderr)
+    assert log["code"] == "CLI003" and "deliberate linker failure" in log["message"], log
+    assert rejected.stdout == b"" and output.read_bytes() == original
+    print("ailac: Mach-O linking, backend probes and atomic publication passed; scalar code ran via the POSIX fixture.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=Path(os.environ.get("AILAC", "target/native/ailac")))
@@ -206,25 +268,32 @@ def main():
     parser.add_argument("--qemu", required=True)
     parser.add_argument("--sysroot", required=True)
     parser.add_argument("--clang", default="clang")
-    parser.add_argument("--macho-linker", required=True)
+    parser.add_argument("--macho-linker")
     parser.add_argument("--zig", help="also check the native compiler driver with actual Darwin libc")
+    parser.add_argument("--rewrite", action="store_true", help="check the compiler from ailac/ and scalar Darwin runtime")
     parser.add_argument("--ffi-sysroot")
     parser.add_argument("--linux-cxx")
     options = parser.parse_args()
+    if options.rewrite and not options.zig:
+        parser.error("--rewrite requires --zig")
+    if not options.rewrite and not options.macho_linker:
+        parser.error("the reference compiler check requires --macho-linker")
     if options.ffi_sysroot and (not options.zig or not options.linux_cxx):
         parser.error("--ffi-sysroot requires --zig and --linux-cxx")
     compiler = options.compiler.resolve()
 
     with TemporaryDirectory(prefix="aila darwin данные ") as directory:
         work = Path(directory)
+        if options.rewrite:
+            check_rewrite(options, compiler, work)
+            return
         obj = work / "program.o"
         image = work / "program"
         label = "Darwin arm64 text with Linux POSIX fixture"
 
         def build(source, output, *flags):
             invoke(compiler, "--emit-object", "--target", target, source, "-o", obj, *flags)
-            text, branch = text_and_relocation(obj)
-            linux_link(options, work, output, text, branch)
+            linux_link(options, work, output, *text_and_relocation(obj))
 
         def run(_runner, output, *arguments, status=0, cwd=None):
             return invoke(options.qemu, "-L", options.sysroot, output, *arguments, status=status, cwd=cwd)

@@ -1,11 +1,12 @@
-import { openReadFollowing } from "std/bytes";
-import { AtomicWrite, Directory } from "std/directory";
-import { Path } from "std/path";
-import { StdoutWriter, Writer } from "std/stream";
+import { AtomicWrite } from "std/directory";
+import { Writer } from "std/stream";
+import { darwinLinkerAvailable, linkDarwinExecutable } from "../artifact/darwin_link.aila";
 import { ElfLayout, ElfMachine } from "../artifact/elf.aila";
+import { MachObject } from "../artifact/macho.aila";
 import { preparePeImage, writePeExecutable } from "../artifact/pe.aila";
 import { PeImports } from "../artifact/pe_imports.aila";
-import { coreLinuxArmCodeCapacity, lowerCoreLinuxArm } from "../backend/aarch64/lower.aila";
+import { publishImage } from "../artifact/publish.aila";
+import { coreLinuxArmCodeCapacity, lowerCoreArm } from "../backend/aarch64/lower.aila";
 import { coreLinuxRiscvCodeCapacity, lowerCoreLinuxRiscv } from "../backend/riscv64/lower.aila";
 import { coreLinuxX86CodeCapacity, lowerCoreLinuxX86, lowerCoreWindowsX86 } from "../backend/x86-64/lower.aila";
 import { CallSlots } from "../core/call_slots.aila";
@@ -17,11 +18,31 @@ import { verifyLoweredCore } from "../core/verify.aila";
 import { CoreCheckReport, CoreCheckStage, rejectCoreInstruction } from "../diagnostics/core.aila";
 import { packageProblem } from "../diagnostics/package.aila";
 import { MachineCode, codeBufferCapacityError, maximumCodeBytes } from "../machine/code.aila";
+import { emitDarwinSystemBridge } from "../runtime/darwin/aarch64.aila";
 import { RuntimeEntry, reserveRuntimeEntries, runtimeEntry } from "../runtime/linux/entries.aila";
 import { stackFloor } from "../runtime/linux/layout.aila";
 import { WindowsApi } from "../runtime/windows/abi.aila";
 import { windowsStateBytes } from "../runtime/windows/layout.aila";
 import { TargetDescriptor } from "../targets/descriptor.aila";
+
+export class NativeOutput {
+    destination: Bytes;
+    diagnosticsJson: bool;
+    objectOnly: bool;
+    adapters: Bytes;
+
+    init(destination: Bytes, json: bool, objectOnly: bool, adapters: Bytes) {
+        self.destination = destination;
+        self.diagnosticsJson = json;
+        self.objectOnly = objectOnly;
+        self.adapters = adapters;
+    }
+
+    public method path(view self) -> Bytes { return self.destination; }
+    public method json(view self) -> bool { return self.diagnosticsJson; }
+    public method emitsObject(view self) -> bool { return self.objectOnly; }
+    public method foreignTable(view self) -> Bytes { return self.adapters; }
+}
 
 class CoreImage {
     code: MachineCode;
@@ -53,32 +74,24 @@ function publishExecutable(take code: MachineCode, entries: i64, machine: ElfMac
         if (dispatchSlot >= 0) { (use code).bindAt(dispatchSlot, elf.importCodeOffset()); }
         (use code).resolveAt(elf.codeAddress());
     }
-    const image = new CoreImage(give code, give elf, windows, give imports);
-    if (output === Bytes("-")) {
-        const writer: Writer = new StdoutWriter();
-        (use image).run(give writer);
-        return true;
-    }
+    const image: AtomicWrite = new CoreImage(give code, give elf, windows, give imports);
+    return publishImage(give image, output, json, 493); // 0755
+}
 
-    const path = new Path(output);
-    const parent = path.parent();
-    const name = path.name();
-    const file = openReadFollowing(parent.bytes());
-    const directory = new Directory(give file);
-    const executablePermissions = 493; // 0755
-    const durability = (use directory).atomicWritePermissions(view name, use image, executablePermissions);
-    if (durability > 0) {
-        return packageProblem(json, output, 0, 0, Bytes("CLI003"), Bytes("ailac: image replaced, directory sync failed"), false);
-    }
-    return true;
+export function nativeBackendAvailable(view target: TargetDescriptor) -> bool {
+    return target.hasBackend() && (target.os() !== Bytes("macos") || darwinLinkerAvailable());
 }
 
 function linkNativeCore(view program: CoreProgram, view hooks: CoreResourceHooks, view calls: CallSlots,
-    view target: TargetDescriptor, output: Bytes, stage: CoreCheckStage, json: bool, foreignTable: Bytes) -> bool {
+    view target: TargetDescriptor, view request: NativeOutput, stage: CoreCheckStage) -> bool {
     const count = program.instructionCount();
     const windows = target.os() === Bytes("windows");
+    const darwin = target.os() === Bytes("macos");
     const arm = target.arch() === Bytes("aarch64");
     const riscv = target.arch() === Bytes("riscv64");
+    const foreignTable = request.foreignTable();
+    const json = request.json();
+    const output = request.path();
     let machine = ElfMachine.X86;
     let capacity = coreLinuxX86CodeCapacity(count);
     if (arm) { machine = ElfMachine.Arm; capacity = coreLinuxArmCodeCapacity(count); }
@@ -88,19 +101,25 @@ function linkNativeCore(view program: CoreProgram, view hooks: CoreResourceHooks
         const entries = reserveRuntimeEntries(use code);
         const imports = new PeImports();
         let dispatchSlot = -1;
-        if (foreignTable !== Bytes("")) {
+        let systemBridge = -1;
+        if (darwin) {
+            systemBridge = (use code).newLabel();
+            (use code).routeSystemCalls(systemBridge);
+        } else if (foreignTable !== Bytes("")) {
             if (windows) { dispatchSlot = (use imports).symbol(use code, peBridgeLibrary(), foreignDispatchName()); }
             else { dispatchSlot = (use code).newLabel(); }
         }
         let unsupported = -1;
+        let darwinRelocation = -1;
         try {
             if (windows) {
                 const api = new WindowsApi(use code, use imports);
                 unsupported = lowerCoreWindowsX86(use code, view program, entries, give api, use imports, view calls, dispatchSlot);
-            } else if (arm) { unsupported = lowerCoreLinuxArm(use code, view program, entries, view calls, dispatchSlot); }
+            } else if (arm) { unsupported = lowerCoreArm(use code, view program, entries, view calls, dispatchSlot, darwin && foreignTable !== Bytes("")); }
             else if (riscv) { unsupported = lowerCoreLinuxRiscv(use code, view program, entries, view calls, dispatchSlot); }
             else { unsupported = lowerCoreLinuxX86(use code, view program, entries, view hooks, view calls, dispatchSlot); }
-            if (unsupported < 0 && dispatchSlot >= 0) {
+            if (unsupported < 0 && darwin) { darwinRelocation = emitDarwinSystemBridge(use code, systemBridge); }
+            if (unsupported < 0 && foreignTable !== Bytes("")) {
                 (use code).bind(runtimeEntry(entries, RuntimeEntry.ForeignAdapters));
                 (use code).putBytes(foreignTable);
             }
@@ -115,9 +134,16 @@ function linkNativeCore(view program: CoreProgram, view hooks: CoreResourceHooks
         if (unsupported >= 0) {
             let detail = Bytes("opcode unavailable in the Linux x86-64 backend");
             if (windows) { detail = Bytes("opcode unavailable in the Windows x86-64 backend"); }
+            else if (darwin) { detail = Bytes("opcode unavailable in the macOS AArch64 backend"); }
             else if (arm) { detail = Bytes("opcode unavailable in the Linux AArch64 backend"); }
             else if (riscv) { detail = Bytes("opcode unavailable in the Linux RISC-V backend"); }
             return rejectCoreInstruction(stage, unsupported, detail, Bytes("TARGET006"), json);
+        }
+        if (darwin) {
+            (use code).resolve();
+            const image: AtomicWrite = new MachObject(give code, darwinRelocation);
+            if (request.emitsObject()) { return publishImage(give image, output, json, 420); } // 0644
+            return linkDarwinExecutable(give image, output, json, foreignTable !== Bytes(""));
         }
         return publishExecutable(give code, entries, machine, windows, give imports, output, json, dispatchSlot);
     }
@@ -127,7 +153,8 @@ function linkNativeCore(view program: CoreProgram, view hooks: CoreResourceHooks
 export function linkCore(view program: CoreProgram, view target: TargetDescriptor, output: Bytes) -> bool {
     const hooks = new CoreResourceHooks(-1, -1, -1);
     const calls = new CallSlots();
-    return linkNativeCore(view program, view hooks, view calls, view target, output, CoreCheckStage.Link, false, Bytes(""));
+    const request = new NativeOutput(output, false, false, Bytes(""));
+    return linkNativeCore(view program, view hooks, view calls, view target, view request, CoreCheckStage.Link);
 }
 
 function verifyLinkEntries(view program: CoreProgram, view hooks: CoreResourceHooks, view entries: List<i64>) -> CoreCheckReport {
@@ -145,8 +172,8 @@ function verifyLinkEntries(view program: CoreProgram, view hooks: CoreResourceHo
 }
 
 export function linkLoweredCore(view program: CoreProgram, view hooks: CoreResourceHooks, view entries: List<i64>,
-    view calls: CallSlots, view target: TargetDescriptor, output: Bytes, json: bool, foreignTable: Bytes) -> bool {
+    view calls: CallSlots, view target: TargetDescriptor, view request: NativeOutput) -> bool {
         const report: CoreCheckReport = verifyLinkEntries(view program, view hooks, view entries);
-        if (!report.valid()) { return report.reject(json); }
-    return linkNativeCore(view program, view hooks, view calls, view target, output, CoreCheckStage.Lowered, json, foreignTable);
+        if (!report.valid()) { return report.reject(request.json()); }
+        return linkNativeCore(view program, view hooks, view calls, view target, view request, CoreCheckStage.Lowered);
     }

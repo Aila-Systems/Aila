@@ -1,0 +1,155 @@
+import { BinaryWriter } from "std/binary";
+import { appendByte, appendBytes, bufferLength, byteLength } from "std/bytes";
+import { AtomicWrite } from "std/directory";
+import { Transfer, Writer, writeAll } from "std/stream";
+import { MachineCode } from "../machine/code.aila";
+
+function headerBytes() -> i64 { return 32; }
+function segmentCommandBytes() -> i64 { return 152; }
+function buildVersionCommandBytes() -> i64 { return 24; }
+function symbolCommandBytes() -> i64 { return 24; }
+function dynamicSymbolCommandBytes() -> i64 { return 80; }
+function textAlignment() -> i64 { return 4096; }
+function textAlignmentExponent() -> u32 { return 12u32; }
+function relocationBytes() -> i64 { return 8; }
+function symbolBytes() -> i64 { return 16; }
+
+function align(end: i64, alignment: i64) -> i64 { return (end + alignment - 1) / alignment * alignment; }
+
+function zeros(use output: Buffer<Byte>, count: i64) {
+    let remaining = count;
+    while (remaining > 0) { appendByte(use output, 0); remaining = remaining - 1; }
+}
+
+function name(use output: Buffer<Byte>, value: Bytes) {
+    appendBytes(use output, value);
+    zeros(use output, 16 - byteLength(value));
+}
+
+function fileHeader(view bytes: BinaryWriter, use output: Buffer<Byte>, commandBytes: i64) {
+    bytes.writeU32(use output, 0xfeedfacfu32); // MH_MAGIC_64
+    bytes.writeU32(use output, 0x0100000cu32); // CPU_TYPE_ARM64
+    bytes.writeU32(use output, 0u32); // CPU_SUBTYPE_ARM64_ALL
+    bytes.writeU32(use output, 1u32); // MH_OBJECT
+    bytes.writeU32(use output, 4u32);
+    bytes.writeU32(use output, u32(commandBytes));
+    bytes.writeU32(use output, 0x2000u32); // MH_SUBSECTIONS_VIA_SYMBOLS
+    bytes.writeU32(use output, 0u32);
+}
+
+function textCommand(view bytes: BinaryWriter, use output: Buffer<Byte>, start: i64, size: i64, relocations: i64) {
+    bytes.writeU32(use output, 0x19u32); // LC_SEGMENT_64
+    bytes.writeU32(use output, u32(segmentCommandBytes()));
+    zeros(use output, 16); // unnamed object segment
+    bytes.writeI64(use output, 0);
+    bytes.writeI64(use output, size);
+    bytes.writeI64(use output, start);
+    bytes.writeI64(use output, size);
+    bytes.writeU32(use output, 7u32);
+    bytes.writeU32(use output, 7u32);
+    bytes.writeU32(use output, 1u32); // one section
+    bytes.writeU32(use output, 0u32);
+    name(use output, Bytes("__text"));
+    name(use output, Bytes("__TEXT"));
+    bytes.writeI64(use output, 0);
+    bytes.writeI64(use output, size);
+    bytes.writeU32(use output, u32(start));
+    bytes.writeU32(use output, textAlignmentExponent());
+    bytes.writeU32(use output, u32(relocations));
+    bytes.writeU32(use output, 1u32);
+    bytes.writeU32(use output, 0x80000400u32); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    zeros(use output, 12);
+}
+
+function buildVersion(view bytes: BinaryWriter, use output: Buffer<Byte>) {
+    bytes.writeU32(use output, 0x32u32); // LC_BUILD_VERSION
+    bytes.writeU32(use output, u32(buildVersionCommandBytes()));
+    bytes.writeU32(use output, 1u32); // PLATFORM_MACOS
+    bytes.writeU32(use output, 0x000b0000u32); // minimum macOS 11
+    bytes.writeU32(use output, 0u32);
+    bytes.writeU32(use output, 0u32);
+}
+
+function symbolCommands(view bytes: BinaryWriter, use output: Buffer<Byte>, symbols: i64, stringTable: i64, stringSize: i64) {
+    bytes.writeU32(use output, 2u32); // LC_SYMTAB
+    bytes.writeU32(use output, u32(symbolCommandBytes()));
+    bytes.writeU32(use output, u32(symbols));
+    bytes.writeU32(use output, 2u32);
+    bytes.writeU32(use output, u32(stringTable));
+    bytes.writeU32(use output, u32(stringSize));
+
+    bytes.writeU32(use output, 0xbu32); // LC_DYSYMTAB
+    bytes.writeU32(use output, u32(dynamicSymbolCommandBytes()));
+    bytes.writeU32(use output, 0u32); // first local symbol
+    bytes.writeU32(use output, 0u32);
+    bytes.writeU32(use output, 0u32); // first external definition
+    bytes.writeU32(use output, 1u32);
+    bytes.writeU32(use output, 1u32); // first undefined symbol
+    bytes.writeU32(use output, 1u32);
+    zeros(use output, 48);
+}
+
+function symbol(view bytes: BinaryWriter, use output: Buffer<Byte>, stringIndex: i64, flags: i64, section: i64) {
+    bytes.writeU32(use output, u32(stringIndex));
+    appendByte(use output, flags);
+    appendByte(use output, section);
+    bytes.writeU16(use output, 0u16);
+    bytes.writeI64(use output, 0);
+}
+
+function publishBuffer(use output: Writer, use buffer: Buffer<Byte>) {
+    const size = bufferLength(use buffer);
+    const result: Transfer = writeAll(use output, use buffer, 0, size);
+    if (result.error() !== 0) { throw result.error(); }
+}
+
+export class MachObject {
+    code: MachineCode;
+    serviceCall: i64;
+
+    init(take code: MachineCode, serviceCall: i64) {
+        self.code = give code;
+        self.serviceCall = serviceCall;
+    }
+
+    public method run(use self, take output: Writer) io {
+        const entry = Bytes("_aila_darwin_start");
+        const service = Bytes("_aila_darwin_syscall");
+        const entryName = 1;
+        const serviceName = entryName + byteLength(entry) + 1;
+        const stringLength = serviceName + byteLength(service) + 1;
+        const stringSize = align(stringLength, 8);
+        const commands = segmentCommandBytes() + buildVersionCommandBytes() + symbolCommandBytes() + dynamicSymbolCommandBytes();
+        // ADRP pairs in this text atom are resolved on a 4 KiB boundary.
+        const text = align(headerBytes() + commands, textAlignment());
+        const codeSize = (use self.code).size();
+        const textSize = align(codeSize, 4);
+        const relocations = text + textSize;
+        const symbols = relocations + relocationBytes();
+        const strings = symbols + 2 * symbolBytes();
+        const bytes = new BinaryWriter(true);
+        const header = Buffer.bytes(text);
+        fileHeader(view bytes, use header, commands);
+        textCommand(view bytes, use header, text, textSize, relocations);
+        buildVersion(view bytes, use header);
+        symbolCommands(view bytes, use header, symbols, strings, stringSize);
+        zeros(use header, text - bufferLength(use header));
+        publishBuffer(use output, use header);
+        (use self.code).writeTo(use output);
+
+        const tail = Buffer.bytes(textSize - codeSize + relocationBytes() + 2 * symbolBytes() + stringSize);
+        zeros(use tail, textSize - codeSize);
+        bytes.writeU32(use tail, u32(self.serviceCall));
+        bytes.writeU32(use tail, 0x2d000001u32); // ARM64_RELOC_BRANCH26, external symbol 1
+        symbol(view bytes, use tail, entryName, 0x0f, 1); // N_SECT | N_EXT
+        symbol(view bytes, use tail, serviceName, 0x01, 0); // N_UNDF | N_EXT
+        appendByte(use tail, 0);
+        appendBytes(use tail, entry);
+        appendByte(use tail, 0);
+        appendBytes(use tail, service);
+        appendByte(use tail, 0);
+        zeros(use tail, stringSize - stringLength);
+        publishBuffer(use output, use tail);
+    }
+}
+impl AtomicWrite for MachObject;
