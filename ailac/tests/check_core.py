@@ -4773,6 +4773,67 @@ match spawn worker() {
           f"{len(cases)} checked task executions and {len(errors)} ownership diagnostics PASS", flush=True)
 
 
+def check_safe_sources(profile, work, compiler, flags):
+    with TemporaryDirectory(prefix="safe-mode-", dir=work) as directory:
+        package = Path(directory)
+        manifest = package / "aila.toml"
+        source = package / "main.aila"
+        helper = package / "helper.aila"
+        image = package / "program"
+        seed = work / "seed"
+        raw = '[package]\nname = "safe-mode"\nversion = "0.1.0"\nmode = "raw"\n'
+        manifest.write_text(raw)
+        image.write_bytes(b"previous image")
+        helper.write_text('export function readCell() { return memory[0]; }\n')
+        cases = (
+            ("memory[0] = 65;", "SAFE001", "memory", source),
+            ("const value = memory[0];", "SAFE001", "memory", source),
+            ("atomicAdd(0, 1);", "SAFE001", "atomicAdd", source),
+            ('import { readCell } from "./helper.aila"; readCell();', "SAFE001", "memory", helper),
+            ('import { bytesFromCells } from "std/bytes";', "SAFE002", "bytesFromCells", source),
+            ('import { ffiPointer } from "std/ffi";', "SAFE002", "ffiPointer", source),
+            ('import { openRead } from "std/bytes";', "SAFE003", "std/bytes", source),
+            ('import { tcp4 } from "std/socket";', "SAFE003", "std/socket", source),
+            ('import { capture } from "std/command";', "SAFE003", "std/command", source),
+        )
+        for program, code, name, path in cases:
+            source.write_text(program)
+            reference = run(seed, *flags, "--safe", "--check", "--diagnostics=json", source)
+            assert reference.returncode == 2 and not reference.stdout, reference
+            expected = json.loads(reference.stderr)
+            assert expected["code"] == code and name in expected["message"], expected
+            for target in (X86_TARGET, "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+                           "x86_64-pc-windows-msvc", "aarch64-apple-darwin"):
+                current = run(compiler, *flags, "--target", target, "--safe", "--check", "--diagnostics=json", source)
+                assert current.returncode == 2 and not current.stdout, current
+                diagnostic = json.loads(current.stderr)
+                assert diagnostic["path"] == str(path), diagnostic
+                for field in ("code", "message"):
+                    assert diagnostic[field] == expected[field], (program, diagnostic, expected)
+                assert diagnostic["range"]["start"] == expected["range"]["start"], (program, diagnostic, expected)
+        source.write_text("memory[0] = 65; write(memory[0]);")
+        rejected = run(compiler, *flags, "--safe", "--manifest-path", manifest,
+                       "--diagnostics=json", source, "-o", image)
+        assert rejected.returncode == 2 and json.loads(rejected.stderr)["code"] == "SAFE001", rejected
+        assert image.read_bytes() == b"previous image"
+        expect(run(compiler, *flags, "--manifest-path", manifest, source, "-o", image), 0)
+        expect(run(image), 0, stdout=b"A")
+        manifest.write_text(raw.replace('mode = "raw"', 'mode = "safe"'))
+        rejected = run(compiler, *flags, "--manifest-path", manifest, "--check", "--diagnostics=json", source)
+        assert rejected.returncode == 2 and json.loads(rejected.stderr)["code"] == "SAFE001", rejected
+
+        manifest.write_text(raw + 'trusted-adapters = ["std/bytes"]\n')
+        source.write_text('import { openRead } from "std/bytes"; import { tcp4 } from "std/socket";')
+        rejected = run(compiler, *flags, "--safe", "--manifest-path", manifest, "--check", "--diagnostics=json", source)
+        assert rejected.returncode == 2, rejected
+        diagnostic = json.loads(rejected.stderr)
+        assert diagnostic["code"] == "SAFE003" and "std/socket" in diagnostic["message"], diagnostic
+        manifest.write_text(raw + 'trusted-adapters = ["std/bytes", "std/socket"]\n')
+        expect(run(compiler, *flags, "--safe", "--manifest-path", manifest, "--check", source), 0)
+    print(f"{profile}: safe flag and manifest enforcement, SDK adapters and reference diagnostics on five targets PASS",
+          flush=True)
+
+
 def check_source_tasks(profile, work, compiler, flags, *, target=(), runner=()):
     threaded = ROOT.parent / "tests/native/threads.aila"
     source = work / "source-tasks.aila"
@@ -4870,6 +4931,7 @@ write(checked(1, 2, 3, 4, 5, 6, 7, 8));
         assert image.read_bytes() == previous, result
     if not target and not runner:
         check_task_syntax(profile, work, compiler, flags)
+        check_safe_sources(profile, work, compiler, flags)
     check_task_output_exhaustion(work, compiler, flags, target=target, runner=runner)
     check_checked_scalar_tasks(profile, work, compiler, flags, target=target, runner=runner)
     check_task_values(profile, work, compiler, flags, target=target, runner=runner)
