@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from check_core import (
     ROOT, check_command_sources, check_directory_sources, check_file_sources, check_raw_arenas,
     check_compact_calls, check_signed_power_division,
-    check_raw_files, check_raw_process, check_socket_sources, check_source_tasks, check_state_snapshots, check_state_transitions, check_replay_reports, check_trace_inputs, check_trace_migrations, check_trace_outputs,
+    check_raw_files, check_raw_process, check_socket_sources, check_source_tasks, check_state_snapshots, check_state_transitions, check_replay_reports, check_property_capture, check_trace_inputs, check_trace_migrations, check_trace_outputs,
     check_stream_paths, check_value_runtime, expect, flow_fixture, run,
 )
 from native_scalar_cases import SCALAR_CASES
@@ -94,6 +94,7 @@ def check(compiler, runner, profile, *, self_host=False):
         check_trace_inputs(profile, work, compiler, flags, target=target, runner=(runner,))
         check_trace_migrations(profile, work, compiler, flags, target=target, runner=(runner,))
         check_replay_reports(profile, work, compiler, flags, target=target, runner=(runner,))
+        check_property_capture(profile, work, compiler, flags, target=target, runner=(runner,))
         check_value_runtime(profile, work, compiler, flags, catalog, target=RISCV, runner=(runner,))
         checks = (check_raw_files, check_raw_process, check_raw_arenas, check_file_sources,
                   check_directory_sources, check_socket_sources, check_command_sources)

@@ -1,0 +1,180 @@
+import { appendByte, appendBytes, byteLength, freeze, growBuffer } from "std/bytes";
+import { Path } from "std/path";
+import { propertyBytesKind, propertyRecordKind, propertyScalarKind, propertySchemaKind, propertyWordWidth } from "../core/property_wire.aila";
+import { ScalarFacts } from "../semantics/scalar_facts.aila";
+import { nameBytes } from "../semantics/unit_symbols.aila";
+import { SourceFile } from "../source/files.aila";
+import { stateUnitLabel } from "../source/state_units.aila";
+import { SourceUnits } from "../source/units.aila";
+import { SyntaxKind, SyntaxTree, enumDeclaration, transitionDeclaration } from "../syntax/tree.aila";
+import { ScalarType, scalarTypeName } from "../types/scalars.aila";
+import { SumKind, firstSumTag, isSumApplication, secondSumTag } from "../types/sums.aila";
+import { truthDeclaration } from "../types/truth.aila";
+
+record PropertyName { unit: Bytes; name: Bytes; }
+
+export function appendPropertyWord(use buffer: Buffer<Byte>, value: i64) {
+    let remaining = propertyWordWidth();
+    let bits = u64FromBits(value);
+    while (remaining > 0) {
+        appendByte(use buffer, i64(u64And(bits, 255u64)));
+        bits = u64ShiftRight(bits, 8);
+        remaining = remaining - 1;
+    }
+}
+
+export function appendPropertyText(use buffer: Buffer<Byte>, value: Bytes) {
+    appendPropertyWord(use buffer, byteLength(value));
+    appendBytes(use buffer, value);
+}
+
+function appendTypePart(take buffer: Buffer<Byte>, length: i64, data: Bytes) -> Buffer<Byte> {
+    const expanded = growBuffer(give buffer, length + byteLength(data));
+    appendBytes(use expanded, data);
+    return give expanded;
+}
+
+export function propertyValueKind(view tree: SyntaxTree, view facts: ScalarFacts, representation: ScalarType, identity: i64) -> i64 {
+    if (representation === ScalarType.ByteString) { return propertyBytesKind(); }
+    if (isSumApplication(identity)) { return propertyRecordKind(); }
+    if (identity >= 0 && tree.kind(identity) === SyntaxKind.Record) {
+        if (facts.schemaIndex(identity) >= 0) { return propertySchemaKind(); }
+        return propertyRecordKind();
+    }
+    return propertyScalarKind();
+}
+
+export class PropertyTypes {
+    names: HashMap<i64, PropertyName>;
+    transitions: List<i64>;
+    states: List<i64>;
+
+    init(view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts) {
+        const count = tree.count();
+        self.names = new HashMap<i64, PropertyName> (count);
+        self.transitions = new List<i64> (count);
+        self.states = new List<i64> (count);
+        const entry: SourceFile = units.source(0);
+        const entryPath = new Path(entry.path());
+        const directory: Path = entryPath.parent();
+        let unit = 0;
+        while (unit < units.count()) {
+            if (facts.usesNativeUnit(unit)) {
+                const file: SourceFile = units.source(unit);
+                let label = Bytes("");
+                if (unit !== 0) { label = stateUnitLabel(directory.bytes(), file.path()); }
+                let node = tree.first(units.root(unit));
+                while (node >= 0) {
+                    const kind = tree.kind(node);
+                    if (kind === SyntaxKind.State) { (use self.states).append(node); }
+                    if (transitionDeclaration(kind)) { (use self.transitions).append(node); }
+                    if (kind === SyntaxKind.State || kind === SyntaxKind.Record || kind === SyntaxKind.DistinctType ||
+                        enumDeclaration(kind) || transitionDeclaration(kind)) {
+                            (use self.names).put(node, PropertyName { unit: label, name: nameBytes(view file, view units, unit, tree.first(node)) });
+                        }
+                    let field = -1;
+                    if (kind === SyntaxKind.Record) { field = tree.third(node); }
+                    if (enumDeclaration(kind)) { field = tree.second(node); }
+                    while (field >= 0) {
+                        (use self.names).put(field, PropertyName { unit: label, name: nameBytes(view file, view units, unit, tree.first(field)) });
+                        field = tree.next(field);
+                    }
+                    node = tree.next(node);
+                }
+            }
+            unit = unit + 1;
+        }
+    }
+
+    method entry(view self, declaration: i64) -> PropertyName {
+        match self.names.get(declaration) {
+            Some(info) { return info; }
+            None { throw -22; }
+        }
+    }
+
+    public method siteName(view self, declaration: i64) -> Bytes { return self.entry(declaration).name; }
+    public method siteUnit(view self, declaration: i64) -> Bytes { return self.entry(declaration).unit; }
+    public method transitionCount(view self) -> i64 { return self.transitions.length(); }
+    public method transitionAt(view self, index: i64) -> i64 { return self.transitions.at(index); }
+    public method stateCount(view self) -> i64 { return self.states.length(); }
+    public method stateAt(view self, index: i64) -> i64 { return self.states.at(index); }
+
+    method enumName(view self, view tree: SyntaxTree, identity: i64) -> Bytes {
+        if (identity === truthDeclaration()) { return Bytes("enum:Truth3/No/Maybe/Yes"); }
+        const name = self.siteName(identity);
+        let capacity = 5 + byteLength(name);
+        let variant = tree.second(identity);
+        while (variant >= 0) {
+            capacity = capacity + 1 + byteLength(self.siteName(variant));
+            variant = tree.next(variant);
+        }
+        const text = Buffer.bytes(capacity);
+        appendBytes(use text, Bytes("enum:"));
+        appendBytes(use text, name);
+        variant = tree.second(identity);
+        while (variant >= 0) {
+            appendByte(use text, 47);
+            appendBytes(use text, self.siteName(variant));
+            variant = tree.next(variant);
+        }
+        return freeze(give text);
+    }
+
+    method scalarName(view self, view tree: SyntaxTree, view facts: ScalarFacts, representation: ScalarType, identity: i64) -> Bytes {
+        if (identity === truthDeclaration() || (identity >= 0 && enumDeclaration(tree.kind(identity)))) {
+            return self.enumName(view tree, identity);
+        }
+        let length = 0;
+        let name = Buffer.bytes(0);
+        let declaration = identity;
+        while (declaration >= 0) {
+            const prefix = self.siteName(declaration);
+            name = appendTypePart(give name, length, prefix);
+            length = length + byteLength(prefix);
+            name = appendTypePart(give name, length, Bytes("/"));
+            length = length + 1;
+            const base = tree.second(declaration);
+            declaration = -1;
+            if (base >= 0) { declaration = facts.typeIdentity(base); }
+        }
+        if (representation !== ScalarType.I64) {
+            const primitive = scalarTypeName(representation);
+            name = appendTypePart(give name, length, primitive);
+            length = length + byteLength(primitive);
+            name = appendTypePart(give name, length, Bytes("/"));
+            length = length + 1;
+        }
+        name = appendTypePart(give name, length, Bytes("i64"));
+        return freeze(give name);
+    }
+
+    public method typeName(view self, view tree: SyntaxTree, view facts: ScalarFacts, representation: ScalarType, identity: i64) -> Bytes {
+        const kind = propertyValueKind(view tree, view facts, representation, identity);
+        if (kind === propertyBytesKind()) { return Bytes("Bytes"); }
+        if (kind === propertySchemaKind()) { return facts.schemaAt(facts.schemaIndex(identity)).name; }
+        if (isSumApplication(identity)) {
+            const sum = facts.sumKind(identity);
+            const first = self.typeName(view tree, view facts, facts.sumPayloadType(identity, firstSumTag()), facts.sumPayloadIdentity(identity, firstSumTag()));
+            let second = Bytes("");
+            let prefix = Bytes("Option<");
+            if (sum === SumKind.Result) {
+                prefix = Bytes("Result<");
+                second = self.typeName(view tree, view facts, facts.sumPayloadType(identity, secondSumTag()), facts.sumPayloadIdentity(identity, secondSumTag()));
+            }
+            const result = Buffer.bytes(byteLength(prefix) + byteLength(first) + byteLength(second) + 2);
+            appendBytes(use result, prefix);
+            appendBytes(use result, first);
+            if (sum === SumKind.Result) { appendByte(use result, 44); appendBytes(use result, second); }
+            appendByte(use result, 62);
+            return freeze(give result);
+        }
+        if (kind === propertyRecordKind()) { return self.siteName(identity); }
+        return self.scalarName(view tree, view facts, representation, identity);
+    }
+
+    public method typeUnit(view self, view tree: SyntaxTree, view facts: ScalarFacts, representation: ScalarType, identity: i64) -> Bytes {
+        if (identity < 0 || propertyValueKind(view tree, view facts, representation, identity) === propertySchemaKind()) { return Bytes(""); }
+        return self.siteUnit(identity);
+    }
+}

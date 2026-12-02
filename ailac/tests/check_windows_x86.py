@@ -13,7 +13,7 @@ from check_core import (
     check_directory_entry_sources, check_file_sources, check_float_sources, check_native_command_pipe,
     check_native_file_streams, check_owned_resource_diagnostics,
     check_checked_scalar_tasks, check_compact_calls, check_shared_cell_runtime, check_signed_power_division,
-    check_source_queues, check_task_values, check_state_capture, check_state_commit, check_state_snapshots, check_state_transitions, check_replay_reports, check_trace_inputs, check_trace_migrations, check_trace_outputs,
+    check_source_queues, check_task_values, check_state_capture, check_state_commit, check_state_snapshots, check_state_transitions, check_replay_reports, check_property_capture, check_trace_inputs, check_trace_migrations, check_trace_outputs,
     check_raw_arenas, check_raw_file_runtime, check_raw_process_runtime, check_raw_stream_calls, check_socket_sources,
     expect, flow_fixture, run,
 )
@@ -398,6 +398,7 @@ def check(compiler, runner, profile, *, self_host=False):
         check_trace_inputs(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         check_trace_migrations(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         check_replay_reports(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
+        check_property_capture(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         print(f"{profile}: PE headers, imports, AILCORE publication and rejection PASS", flush=True)
         check_values(work, compiler, runner, flags)
         print(f"{profile}: record arena growth, bytes, buffers, collections and UTF-8 PASS", flush=True)

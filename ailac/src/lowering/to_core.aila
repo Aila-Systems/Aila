@@ -5,7 +5,6 @@ import { deniedStateKey, duplicateStateKey, failedStateProperty, stateBeforeHasO
 import { stateEntryBefore, stateEntryField, stateEntryKey, stateEntryReplacement, transactionErrorField,
     transactionHeadField } from "../core/state_transaction.aila";
 import { byteAt, byteLength } from "std/bytes";
-import { bytesLengthField, bytesPayloadField, bytesStorageFields } from "../core/byte_values.aila";
 import { FloatAction, floatCoreOperation } from "../core/float_operations.aila";
 import { CoreOperation, instructionOpcode } from "../core/instructions.aila";
 import { IntegerAction, integerCoreOperation } from "../core/integer_operations.aila";
@@ -13,7 +12,7 @@ import { CoreProgram } from "../core/program.aila";
 import { optionPayloadField, resultPayloadField, resultTagField } from "../core/record_values.aila";
 import { coreFileKind, coreObjectKind, coreSocketKind } from "../core/resources.aila";
 import { resourceHeaderFields, resourceTagField } from "../core/resource_layout.aila";
-import { coreFirstArgumentSlot, coreResultSlot, coreSlotBytes, isCoreSlot } from "../core/slots.aila";
+import { coreFirstArgumentSlot, coreResultSlot, isCoreSlot } from "../core/slots.aila";
 import { taskBufferShape, taskBytesShape, taskFileShape, taskLayoutChildField, taskOptionLayout, taskRecordLayout,
     taskResultLayout, taskScalarShape, taskShapeStart, taskSignatureArgumentField, taskSignatureResultField,
     taskSocketShape } from "../core/task_values.aila";
@@ -32,10 +31,14 @@ import { SumKind, firstSumTag, isSumApplication, secondSumTag, sumHasPayload, su
 import { truthMaybeTag, truthNoTag, truthYesTag } from "../types/truth.aila";
 import { CoreBranches } from "./branches.aila";
 import { StateDependencyLowering } from "./state_dependencies.aila";
+import { emitByteLiteral } from "./value_literals.aila";
 import { TraceOutput } from "./trace_output.aila";
 import { TraceInputLowering } from "./trace_input.aila";
 import { ObservationReports } from "./replay_observations.aila";
 import { emitReplayNumber } from "./replay_text.aila";
+import { PropertyCapture } from "./property_capture.aila";
+import { ReplayMode } from "./replay_mode.aila";
+import { replayLiteral } from "./replay_text.aila";
 import { StateReplayCatalog } from "./replay_state.aila";
 import { beginStateTransaction, checkReadCaptureClosed, checkStateTransaction, emitStateObserver, requireStateValue as requireVisibleState,
     stateVisibleValue } from "./state_transactions.aila";
@@ -56,6 +59,9 @@ class ScalarLowering {
     traceOutput: TraceOutput;
     traceInput: TraceInputLowering;
     reportReplay: bool;
+    captureProperties: bool;
+    capturePath: Bytes;
+    propertyCaptures: HashMap<i64, i64>;
     replayNumber: i64;
     replayState: i64;
     observations: ObservationReports;
@@ -70,7 +76,7 @@ class ScalarLowering {
     trackResources: bool;
     ownerScopes: HashMap<i64, i64>;
 
-    init(nodes: i64, base: i64, resources: bool, tracksReads: bool, reportReplay: bool) {
+    init(nodes: i64, base: i64, resources: bool, tracksReads: bool, replay: ReplayMode, capturePath: Bytes) {
         const branches = new CoreBranches();
         const functions = new HashMap<i64, i64> (nodes);
         const taskShapes = new HashMap<i64, i64> (nodes);
@@ -86,8 +92,12 @@ class ScalarLowering {
         self.observer = -1;
         self.stateDependencies = new StateDependencyLowering();
         self.traceOutput = new TraceOutput(nodes);
+        const reportReplay = replay !== ReplayMode.Plain;
         self.traceInput = new TraceInputLowering(nodes, reportReplay);
         self.reportReplay = reportReplay;
+        self.captureProperties = replay === ReplayMode.Capture;
+        self.capturePath = capturePath;
+        self.propertyCaptures = new HashMap<i64, i64> (nodes);
         self.replayNumber = -1;
         self.replayState = -1;
         self.observations = new ObservationReports(nodes);
@@ -293,6 +303,28 @@ class ScalarLowering {
         emit(use core, CoreOperation.Throw, saved, 0, 0);
     }
 
+    public method captureDraft(use self, use core: CoreProgram, node: i64, count: i64, saved: i64) {
+        if (!self.captureProperties) { return; }
+        const label = (use self.branches).newLabel();
+        (use self.propertyCaptures).put(node, label);
+        const failed = (use self.branches).newLabel();
+        const active = (use self.branches).newLabel();
+        const done = (use self.branches).newLabel();
+        emit(use core, CoreOperation.Mov, saved, coreResultSlot(), 0);
+        emit(use core, CoreOperation.RecordGet, coreResultSlot(), self.stateSlot, transactionErrorField());
+        (use self.branches).jumpIfZero(use core, coreResultSlot(), active);
+        (use self.branches).jump(use core, done);
+        (use self.branches).bind(view core, active);
+        (use self.branches).openHandler(use core, failed, 1);
+        (use self.branches).invoke(use core, label, coreFirstArgumentSlot(), count);
+        emit(use core, CoreOperation.Endtry, 0, 0, 0);
+        (use self.branches).jump(use core, done);
+        (use self.branches).bind(view core, failed);
+        replayLiteral(use core, coreResultSlot(), Bytes("AILPROPERTY_CAPTURE_FAILED\n"));
+        (use self.branches).bind(view core, done);
+        emit(use core, CoreOperation.Mov, coreResultSlot(), saved, 0);
+    }
+
     public method finishReplay(use self, view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts,
         use core: CoreProgram, use entries: List<i64>) {
             if (self.replayNumber < 0) { return; }
@@ -301,6 +333,10 @@ class ScalarLowering {
             if (self.replayState >= 0) {
                 const catalog = new StateReplayCatalog(view units, view tree, view facts, self.replayState, self.replayNumber);
                 (use catalog).finish(view tree, view facts, view self.functions, use core, use self.branches, use entries);
+            }
+            if (self.propertyCaptures.length() > 0) {
+                const capture = new PropertyCapture(view units, view tree, view facts, use self.branches);
+                (use capture).finish(view tree, view facts, view self.propertyCaptures, use core, use self.branches, use entries, self.capturePath);
             }
         }
 
@@ -770,26 +806,9 @@ function bitOperation(kind: ScalarCall) -> CoreOperation {
 function lowerBytesLiteral(view file: SourceFile, view tree: SyntaxTree, use lowering: ScalarLowering, use core: CoreProgram,
     node: i64, target: i64) {
         const bytes = literalBytes(view file, view tree, node);
-        const length = byteLength(bytes);
         const scratch = target + 1;
         (use lowering).requireSlot(scratch, node);
-        emit(use core, CoreOperation.RecordAllocate, target, bytesStorageFields(length), 0);
-        emit(use core, CoreOperation.Lit, scratch, length, 0);
-        emit(use core, CoreOperation.RecordPut, target, scratch, bytesLengthField());
-        let offset = 0;
-        let field = bytesPayloadField();
-        while (offset < length) {
-            let packed = 0u64;
-            let byte = 0;
-            while (byte < coreSlotBytes() && offset < length) {
-                packed = u64Or(packed, u64ShiftLeft(u64(byteAt(bytes, offset)), byte * 8));
-                offset = offset + 1;
-                byte = byte + 1;
-            }
-            emit(use core, CoreOperation.Lit, scratch, u64Bits(packed), 0);
-            emit(use core, CoreOperation.RecordPut, target, scratch, field);
-            field = field + 1;
-        }
+        emitByteLiteral(use core, bytes, target, scratch);
 }
 
 // Checked stores preserve the copied prefix if a later byte crosses the
@@ -1780,6 +1799,7 @@ function lowerProperty(view file: SourceFile, view units: SourceUnits, view tree
 function lowerTransitionEpilogue(view facts: ScalarFacts, use lowering: ScalarLowering, use core: CoreProgram, node: i64, scratch: i64) {
     (use lowering).bind(view core, lowering.transitionExit());
     (use lowering).requireSlot(scratch, node);
+    (use lowering).captureDraft(use core, node, facts.parameterCount(node) + 1, scratch);
     let property = facts.firstProperty(node);
     if (property >= 0) {
         emit(use core, CoreOperation.Mov, scratch, coreResultSlot(), 0);
@@ -1896,11 +1916,11 @@ function lowerNativeWorker(view facts: ScalarFacts, use core: CoreProgram, decla
 }
 
 export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts,
-    use core: CoreProgram, use entries: List<i64>, reportReplay: bool) -> UnitDiagnostic {
+    use core: CoreProgram, use entries: List<i64>, replay: ReplayMode, capturePath: Bytes) -> UnitDiagnostic {
         let base = 0;
         if (usesResultSlot(view tree, view facts)) { base = coreFirstArgumentSlot(); }
         const lowering = new ScalarLowering(tree.count() + facts.protocolTargetCount(), base, usesDescriptorRuntime(view tree, view facts),
-            facts.tracksStateReads(), reportReplay);
+            facts.tracksStateReads(), replay, capturePath);
         const nativeWorkers = new List<i64> (tree.count());
         const noLoop = LoopLabels { head: -1, exit: -1, handlers: 0, scope: 0 };
         let unit = 0;
@@ -1912,7 +1932,7 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                 if (tree.kind(comparison) === SyntaxKind.StateDraft && facts.draftReference(comparison) >= 0) {
                     declareCompositeEquality(view tree, view facts, use lowering, facts.typeIdentity(comparison));
                 }
-                if (reportReplay && tree.kind(comparison) === SyntaxKind.State) {
+                if (replay !== ReplayMode.Plain && tree.kind(comparison) === SyntaxKind.State) {
                     const identity = facts.typeIdentity(tree.third(comparison));
                     if (identity >= 0) { declareCompositeEquality(view tree, view facts, use lowering, identity); }
                 }

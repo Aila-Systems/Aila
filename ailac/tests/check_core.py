@@ -657,7 +657,7 @@ def check_lowered(profile, work, catalog):
         (("trace_input", 0, 0, 1), b"invalid operands"),
         (("trace_input", 0, 3), b"invalid operands"),
         (("file_call", 0, 1, -1), b"invalid operands"),
-        (("file_call", 0, 1, 32), b"invalid operands"),
+        (("file_call", 0, 1, 33), b"invalid operands"),
         (("file_call", 0, 61, 5), b"invalid operands"),
         (("socket_call", 0, 1, -1), b"invalid operands"),
         (("socket_call", 0, 1, 20), b"invalid operands"),
@@ -1714,6 +1714,140 @@ trace.observe(trace.read(Incoming));
     print(f"{profile} {target[-1] if target else X86_TARGET}: replay observations, commits, aborts and stream positions PASS", flush=True)
 
 
+def check_property_capture(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    import re
+
+    seed = work / "seed"
+    source = work / "main.aila"
+    transport = work / "transport.aila"
+    gps = ROOT.parent / "examples/state-transport/src"
+    fixture = gps / "main.aila"
+    writer = work / "property-trace-writer"
+    oracle = work / "property-reference-checker"
+    reference = work / "property-reference-capture"
+    image = work / f"property-candidate{suffix}"
+    pipe = work / "property-channel"
+    saved = work / "property output"
+    source.write_text(fixture.read_text())
+    original = (gps / "transport.aila").read_text()
+    without_property = re.sub(
+        r"^property equal_time_keeps_point[^\n]*\n(?:[^\n]*\n)*?^[ \t]+require [^\n]*\n", "", original, flags=re.M
+    )
+    assert without_property != original
+    transport.write_text(without_property.replace("fix.measured_at > position.measured_at",
+                                                   "fix.measured_at >= position.measured_at"))
+    expect(run(seed, *flags, fixture, "-o", writer), 0)
+    recorded = run(writer, "--emit")
+    assert recorded.returncode == 0 and not recorded.stderr, recorded
+    expect(run(seed, *flags, "--property-oracle", fixture, "-o", oracle), 0)
+    expect(run(seed, *flags, "--property-input", source, "-o", reference), 0)
+
+    def invoke_channel(command):
+        return run("sh", "-c", 'channel=$1; shift; exec "$@" 3> "$channel"', "capture", pipe,
+                   *command, input=recorded.stdout)
+
+    legacy = invoke_channel((reference,))
+    content = pipe.read_bytes()
+    assert legacy.returncode == 0 and len(content) > 1024, legacy
+    verdict = run(oracle, input=content)
+    assert verdict.returncode == 0 and b"StateProperty: equal_time_keeps_point\n" in verdict.stderr, verdict
+    assert b"AILPROPERTY\t2\t532\tviolated\t-2205\ttransport.aila\taccept_fix\n" in verdict.stderr, verdict
+
+    expect(run(compiler, *flags, *target, "--property-input", "--property-output", saved, source, "-o", image), 0)
+    capture = run(*runner, image, input=recorded.stdout)
+    assert (capture.returncode, capture.stdout, capture.stderr) == (0, legacy.stdout, legacy.stderr), (capture, legacy)
+    assert saved.read_bytes() == content, (len(saved.read_bytes()), len(content))
+    expect(run(oracle, input=saved.read_bytes()), 0, message=b"AILPROPERTY\t1\t266\tpassed\t0\ttransport.aila\taccept_fix")
+
+    if suffix != ".exe":
+        expect(run(compiler, *flags, *target, "--property-input", source, "-o", image), 0)
+        capture = invoke_channel((*runner, image))
+        assert (capture.returncode, capture.stdout, capture.stderr) == (0, legacy.stdout, legacy.stderr), (capture, legacy)
+        assert pipe.read_bytes() == content, (len(pipe.read_bytes()), len(content))
+
+    # The baseline can observe a row that was never read in the candidate's
+    # transaction. Verify that projecting that row still succeeds.
+    more_reads = original.replace("reads Latest[fix.vehicle]", "reads Latest[fix.vehicle], Latest[VehicleId(8)]", 1)
+    more_reads += """
+property other_vehicle_keeps_confirmation on accept_fix(fix)
+    given fix.vehicle === VehicleId(7)
+    require before.Latest[VehicleId(8)].confirmed === after.Latest[VehicleId(8)].confirmed;
+"""
+    transport.write_text(more_reads)
+    expect(run(seed, *flags, "--property-oracle", source, "-o", oracle), 0)
+    verdict = run(oracle, input=content)
+    assert verdict.returncode == 0 and b"\tunchecked\t" not in verdict.stderr, verdict
+
+    if not target:
+        # Capture failures are observable while the transition still follows
+        # its own return/commit behavior.
+        failed = run(image, input=recorded.stdout)
+        assert failed.returncode == 0 and failed.stdout == legacy.stdout, failed
+        assert failed.stderr.count(b"AILPROPERTY_CAPTURE_FAILED\n") == 4, failed
+    (work / "answers.aila").write_text("export enum Answer { Yes, No }\n")
+    source.write_text("""
+import { Answer } from "./answers.aila";
+record Reply schema "offer.reply" version 1 { offer @1: i64, answer @2: Answer }
+record Saved { answer: Answer, text: Bytes }
+state Latest[i64]: Saved;
+transition receive(reply: Reply)
+    reads Latest[reply.offer]
+    inserts Latest[reply.offer]
+{
+    Latest.insert(reply.offer, Saved { answer: reply.answer, text: Bytes("ok ✓") });
+}
+property preserves_answer on receive(reply)
+    given !before.Latest.has(reply.offer)
+    require after.Latest.has(reply.offer) && after.Latest[reply.offer].answer === reply.answer;
+receive(Reply { offer: 7, answer: Answer.No });
+""")
+    expect(run(seed, *flags, "--property-oracle", source, "-o", oracle), 0)
+    expect(run(seed, *flags, "--property-input", source, "-o", reference), 0)
+    legacy_insert = run("sh", "-c", 'exec "$1" 3> "$2"', "capture", reference, pipe)
+    expected_insert = pipe.read_bytes()
+    expect(run(oracle, input=expected_insert), 0, message=b"AILPROPERTY\t0\t0\tpassed\t0\t\treceive")
+
+    typed_output = work / "typed capture"
+    expect(run(compiler, *flags, *target, "--property-input", "--property-output", typed_output, source, "-o", image), 0)
+    result = run(*runner, image)
+    assert (result.returncode, result.stdout, result.stderr) == (0, legacy_insert.stdout, legacy_insert.stderr), (
+        result, legacy_insert
+    )
+    assert typed_output.read_bytes() == expected_insert, (typed_output.read_bytes(), expected_insert)
+
+    source.write_text("""
+transition note(option: Option<i64>, result: Result<i64, i64>) {
+    let first = 0;
+    match option { Some(value) { first = value; } None { first = 45; } }
+    match result { Ok(value) { return first + value; } Err(value) { return first - value; } }
+}
+const first = note(Option<i64>.Some(65), Result<i64, i64>.Ok(66));
+const second = note(Option<i64>.None, Result<i64, i64>.Err(67));
+if (first !== 131 || second !== -22) { fail(); }
+""")
+    def word(value):
+        return struct.pack("<q", value)
+
+    def wire_text(value):
+        return word(len(value)) + value
+
+    def variant(name, field=b"", payload=0):
+        prefix = b"\x02" + wire_text(name) + wire_text(b"")
+        if not field:
+            return prefix + word(0)
+        return prefix + word(1) + word(0) + wire_text(field) + b"\x00" + wire_text(b"i64") + word(0) + word(payload)
+
+    frame = b"\x01" + word(0) + word(0) + wire_text(b"") + wire_text(b"note") + word(2)
+    sum_output = work / "sum capture"
+    expect(run(compiler, *flags, *target, "--property-input", "--property-output", sum_output, source, "-o", image), 0)
+    result = run(*runner, image)
+    assert result.returncode == 0 and result.stderr.count(b"AILSTATE\t") == 2, result
+    expected_sums = (frame + variant(b"Option<i64>", b"Some", 65) + variant(b"Result<i64,i64>", b"Ok", 66) + b"\x00"
+                     + frame + variant(b"Option<i64>") + variant(b"Result<i64,i64>", b"Err", 67) + b"\x00")
+    assert sum_output.read_bytes() == expected_sums, (sum_output.read_bytes(), expected_sums)
+    print(f"{profile} {target[-1] if target else X86_TARGET}: typed draft capture matches the reference stream PASS", flush=True)
+
+
 def check_state_pressure(profile, work, compiler, flags):
     import resource
     import select
@@ -1977,6 +2111,7 @@ def check_source(profile, work, compiler):
     check_trace_migrations(profile, work, compiler, flags)
     check_transition_contracts(profile, work, compiler, flags)
     check_replay_reports(profile, work, compiler, flags)
+    check_property_capture(profile, work, compiler, flags)
     check_state_pressure(profile, work, compiler, flags)
     check_state_storage_reuse(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)
