@@ -685,7 +685,8 @@ def check_lowered(profile, work, catalog):
         (("file_call", 0, 1, 33), b"invalid operands"),
         (("file_call", 0, 61, 5), b"invalid operands"),
         (("socket_call", 0, 1, -1), b"invalid operands"),
-        (("socket_call", 0, 1, 24), b"invalid operands"),
+        (("socket_call", 0, 1, 26), b"invalid operands"),
+        (("socket_call", 0, 60, 24), b"invalid operands"),
         (("socket_call", 0, 61, 13), b"invalid operands"),
         (("sequence_call", 0, 1, -1), b"invalid operands"),
         (("sequence_call", 0, 1, 2**31 - 1), b"invalid operands"),
@@ -5321,8 +5322,38 @@ close(give unixClient);
 close(give unixListener);
 write(65);
 ''',
+        '''import { udp4, bindIpv4, localPort, sendToIpv4, receiveFromIpv4, waitSocket, close } from "std/socket";
+import { appendByte, bufferLength, freeze } from "std/bytes";
+const ip = 2130706433;
+const sender = udp4();
+const receiver = udp4();
+bindIpv4(use sender, ip, 0);
+bindIpv4(use receiver, ip, 0);
+const sourcePort = localPort(use sender);
+const port = localPort(use receiver);
+const input = Bytes("<abcd>");
+const output = Buffer.bytes(3);
+appendByte(use output, 90);
+try { receiveFromIpv4(use receiver, use output, 2); fail(); }
+catch (reason) { if (reason !== -11 || bufferLength(use output) !== 1) { throw reason; } }
+if (sendToIpv4(use sender, input, 1, 4, ip, port) !== 4 || waitSocket(use receiver, 1, 2000) === 0) { fail(); }
+try { receiveFromIpv4(use receiver, use output, 3); fail(); }
+catch (reason) { if (reason !== -2101 || bufferLength(use output) !== 1) { throw reason; } }
+const packet = receiveFromIpv4(use receiver, use output, 2);
+if (packet.address !== ip || packet.port !== sourcePort || packet.size !== 4 || packet.copied !== 2
+    || freeze(give output) !== Bytes("Zab")) { fail(); }
+const empty = Buffer.bytes(0);
+if (sendToIpv4(use sender, input, 0, 3, ip, port) !== 3 || waitSocket(use receiver, 1, 2000) === 0) { fail(); }
+const discarded = receiveFromIpv4(use receiver, use empty, 0);
+if (discarded.address !== ip || discarded.port !== sourcePort || discarded.size !== 3 || discarded.copied !== 0) { fail(); }
+if (close(give sender) !== 0 || close(give receiver) !== 0) { fail(); }
+write(65);
+''',
     )
-    for index, program in enumerate(cases):
+    fixtures = [(program, b"A") for program in cases]
+    ipv6 = ROOT.parent / "tests/native/owned-ipv6.aila"
+    fixtures.append((ipv6.read_text(), b"owned IPv6 sockets ok\n"))
+    for index, (program, expected) in enumerate(fixtures):
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
         compile_runtime_fixture(compiler, source, binary, target, fixture_compile)
@@ -5331,8 +5362,8 @@ write(65);
             limit = executable == (reference,) or descriptor_limit
             result = run(*executable, cwd=work, preexec_fn=(
                 (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))) if limit else None))
-            assert (result.returncode, result.stdout, result.stderr) == (0, b"A", b""), (index, result)
-    print(f"{profile}: {len(cases)} differential socket programs, loopback traffic and descriptor cleanup PASS", flush=True)
+            assert (result.returncode, result.stdout, result.stderr) == (0, expected, b""), (index, result)
+    print(f"{profile}: {len(fixtures)} differential socket programs, loopback traffic and descriptor cleanup PASS", flush=True)
 
 
 def check_sequence_sources(profile, work, compiler, flags, *, target=(), runner=()):

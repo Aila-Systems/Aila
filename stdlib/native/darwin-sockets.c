@@ -97,7 +97,7 @@ static int64_t open_socket(int64_t family, int64_t flags, int64_t protocol)
     return result;
 }
 
-static int64_t endpoint_call(int fd, const void *input, int64_t size, bool connect_socket)
+static int read_endpoint(const void *input, int64_t size, union host_socket_address *host)
 {
     if (size < (int64_t)sizeof(uint16_t))
         return -22;
@@ -119,25 +119,30 @@ static int64_t endpoint_call(int fd, const void *input, int64_t size, bool conne
             return -22;
     }
 
-    union host_socket_address host = {0};
-    memcpy(&host, input, (size_t)size);
-    host.address.sa_family = native_family;
+    memcpy(host, input, (size_t)size);
+    host->address.sa_family = native_family;
 #if defined(__APPLE__)
-    host.address.sa_len = (uint8_t)size;
+    host->address.sa_len = (uint8_t)size;
 #endif
+    return 0;
+}
+
+static int64_t endpoint_call(int fd, const void *input, int64_t size, bool connect_socket)
+{
+    union host_socket_address host = {0};
+    const int converted = read_endpoint(input, size, &host);
+    if (converted < 0)
+        return converted;
     if (connect_socket)
         return status(connect(fd, &host.address, (socklen_t)size));
     return status(bind(fd, &host.address, (socklen_t)size));
 }
 
-static int64_t local_endpoint(int fd, void *output, uint32_t *capacity)
+static int write_ip_endpoint(union host_socket_address *host, socklen_t size,
+                             void *output, uint32_t *capacity)
 {
-    union host_socket_address host = {0};
-    socklen_t size = sizeof(host);
-    if (getsockname(fd, &host.address, &size) < 0)
-        return linux_error();
     uint16_t family;
-    switch (host.address.sa_family) {
+    switch (host->address.sa_family) {
     case AF_INET: family = linux_ipv4; break;
     case AF_INET6: family = linux_ipv6; break;
     default: return -97;
@@ -146,11 +151,20 @@ static int64_t local_endpoint(int fd, void *output, uint32_t *capacity)
         return -5;
     // Darwin places the length and family in single bytes. The emitter
     // expects a 16-bit family followed by the same port and address fields.
-    memcpy(&host, &family, sizeof(family));
+    memcpy(host, &family, sizeof(family));
     const size_t copied = size < *capacity ? size : *capacity;
-    memcpy(output, &host, copied);
+    memcpy(output, host, copied);
     *capacity = size;
     return 0;
+}
+
+static int64_t local_endpoint(int fd, void *output, uint32_t *capacity)
+{
+    union host_socket_address host = {0};
+    socklen_t size = sizeof(host);
+    if (getsockname(fd, &host.address, &size) < 0)
+        return linux_error();
+    return write_ip_endpoint(&host, size, output, capacity);
 }
 
 static int64_t pending_socket_error(int fd, int *output, uint32_t *capacity)
@@ -168,7 +182,21 @@ static int64_t pending_socket_error(int fd, int *output, uint32_t *capacity)
     return 0;
 }
 
-static int64_t receive_datagram(int fd, void *output, size_t count)
+static int64_t send_datagram(int fd, const void *data, size_t count, const void *address, int64_t length)
+{
+    if (address == NULL) {
+        if (length != 0)
+            return -22;
+        return status(send(fd, data, count, MSG_NOSIGNAL));
+    }
+    union host_socket_address host = {0};
+    const int converted = read_endpoint(address, length, &host);
+    if (converted < 0)
+        return converted;
+    return status(sendto(fd, data, count, MSG_NOSIGNAL, &host.address, (socklen_t)length));
+}
+
+static int64_t receive_datagram(int fd, void *output, size_t count, void *address, uint32_t *capacity)
 {
     // The full UDP length is needed even when the caller only wants a prefix.
     // Read one packet into two spans so a concurrent reader cannot change
@@ -180,12 +208,22 @@ static int64_t receive_datagram(int fd, void *output, size_t count)
         { .iov_base = output, .iov_len = count },
         { .iov_base = discarded, .iov_len = sizeof(discarded) - count }
     };
+    union host_socket_address host = {0};
     struct msghdr packet = { .msg_iov = pieces, .msg_iovlen = 2 };
+    if (address != NULL) {
+        packet.msg_name = &host.address;
+        packet.msg_namelen = sizeof(host);
+    }
     const ssize_t received = recvmsg(fd, &packet, 0);
     if (received < 0)
         return linux_error();
     if ((packet.msg_flags & MSG_TRUNC) != 0)
         return -90;
+    if (address != NULL) {
+        const int converted = write_ip_endpoint(&host, packet.msg_namelen, address, capacity);
+        if (converted < 0)
+            return converted;
+    }
     return received;
 }
 
@@ -203,13 +241,14 @@ int64_t aila_darwin_socket_call(int64_t a, int64_t b, int64_t c, int64_t d,
         return status(listen(fd, (int)b));
     case 204: // getsockname
         return local_endpoint(fd, (void *)(intptr_t)b, (uint32_t *)(intptr_t)c);
-    case 206: // connected sendto
-        if (d != linux_msg_nosignal || e != 0 || f != 0) return -22;
-        return status(send(fd, (const void *)(intptr_t)b, (size_t)c, MSG_NOSIGNAL));
-    case 207: // connected recvfrom
-        if (e != 0 || f != 0) return -22;
-        if (d == linux_msg_trunc) return receive_datagram(fd, (void *)(intptr_t)b, (size_t)c);
-        if (d == 0) return status(recv(fd, (void *)(intptr_t)b, (size_t)c, 0));
+    case 206: // sendto
+        if (d != linux_msg_nosignal) return -22;
+        return send_datagram(fd, (const void *)(intptr_t)b, (size_t)c, (const void *)(intptr_t)e, f);
+    case 207: // recvfrom
+        if ((e == 0) != (f == 0)) return -22;
+        if (d == linux_msg_trunc)
+            return receive_datagram(fd, (void *)(intptr_t)b, (size_t)c, (void *)(intptr_t)e, (uint32_t *)(intptr_t)f);
+        if (d == 0 && e == 0) return status(recv(fd, (void *)(intptr_t)b, (size_t)c, 0));
         return -22;
     case 208: // setsockopt
         if (b != linux_ipproto_ipv6 || c != linux_ipv6_v6only || e != sizeof(int)) return -22;
