@@ -39,6 +39,7 @@ import { ObjectAccess, ScalarCall, ScalarFacts, nativeWindowCall, rawMemoryCall,
 import { StateKeyForm, StateKeyRelation, contractGrants, coversStateCall, coversStateImplementation, hasStateContext,
     stateGrantMatches, stateHelperDeclaration, stateKeyForm, stateKeyRelation, stateReadOnlyContract } from "./state_contracts.aila";
 import { StateEffects } from "./state_effects.aila";
+import { verifyTraceSchema, verifyTraceSchemaHistory } from "./trace_schemas.aila";
 import { UnitSymbols, nameBytes } from "./unit_symbols.aila";
 import { ScalarType, floatingType, integerWidth, nonScalarBuiltinAt, scalarTypeAt, scalarTypeName, signedMagnitude, unsignedType, wordCompatible } from "../types/scalars.aila";
 import { SequenceKind, sequenceType } from "../types/sequences.aila";
@@ -259,9 +260,6 @@ class ScalarAnalysis {
     public method nextRecordField(view self) -> i64 { return self.records.nextField(); }
     public method appendRecordField(use self, name: Bytes, field: i64) { (use self.records).appendField(name, field); }
     public method defineRecord(use self, declaration: i64, first: i64) { (use self.records).define(declaration, first); }
-    public method publishRecord(use self, schema: Bytes, revision: u64) -> bool {
-        return (use self.records).publish(schema, revision);
-    }
 
     public method classContext(view self) -> i64 { return self.currentClass; }
     public method inConstructor(view self) -> bool { return self.currentConstructor; }
@@ -1150,6 +1148,32 @@ function checkStateMethod(view file: SourceFile, view units: SourceUnits, view t
     return primitiveType(ScalarType.I64);
 }
 
+function checkTraceOutput(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+    use facts: ScalarFacts, node: i64, operation: ScalarCall) -> ValueType {
+    const operand = tree.second(node);
+    if (operand < 0) {
+        const close = tree.end(node) - 1;
+        (use analysis).reject(SourceIssue.ExpectedExpression, close, close + 1);
+    }
+    if (tree.next(operand) >= 0) { rejectStateCallTail(view units, view tree, use analysis, node, operand); }
+    const value = checkNumeric(view file, view units, view tree, use analysis, use facts, operand);
+    if (facts.schemaIndex(value.identity) < 0) {
+        const start = tree.start(node);
+        (use analysis).rejectSubject(SourceIssue.UnpublishedTraceRecord, start, start + 1, analysis.typeName(value));
+    }
+    const problem = verifyTraceSchema(view tree, use facts, value.identity);
+    if (problem.field >= 0) {
+        const token = tree.first(problem.field);
+        (use analysis).enterUnit(problem.unit);
+        (use analysis).rejectSubject(problem.issue, units.tokenStart(problem.unit, token), units.tokenEnd(problem.unit, token),
+            facts.publishedField(problem.field).name);
+    }
+    (use analysis).recordExternalEffect();
+    (use facts).setCall(node, operation);
+    (use facts).bindCall(node, value.identity);
+    return primitiveType(ScalarType.I64);
+}
+
 function checkCall(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
     use facts: ScalarFacts, node: i64) -> ValueType {
         const callee = tree.first(node);
@@ -1174,6 +1198,16 @@ function checkCall(view file: SourceFile, view units: SourceUnits, view tree: Sy
             if (state >= 0) { return checkStateMethod(view file, view units, view tree, use analysis, use facts, state, node, qualifier); }
             const member = tree.second(callee);
             const unit = analysis.unit();
+            if (tree.kind(base) === SyntaxKind.Name && file.matches(tree.start(base), tree.end(base), Bytes("trace"))) {
+                const start = units.tokenStart(unit, member);
+                const end = units.tokenEnd(unit, member);
+                if (file.matches(start, end, Bytes("write"))) {
+                    return checkTraceOutput(view file, view units, view tree, use analysis, use facts, node, ScalarCall.TraceWrite);
+                }
+                if (file.matches(start, end, Bytes("observe"))) {
+                    return checkTraceOutput(view file, view units, view tree, use analysis, use facts, node, ScalarCall.TraceObserve);
+                }
+            }
             if (tree.kind(base) === SyntaxKind.Name && file.matches(tree.start(base), tree.end(base), Bytes("state"))) {
                 const operation = dependencyOperation(nameBytes(view file, view units, unit, member));
                 if (operation >= 0) {
@@ -2615,20 +2649,81 @@ function collectState(view file: SourceFile, view units: SourceUnits, view tree:
         setValueType(use facts, valueType, value);
     }
 
-function schemaInteger(view file: SourceFile, view units: SourceUnits, unit: i64, token: i64) -> u64 {
-    let start = units.tokenStart(unit, token);
-    const end = units.tokenEnd(unit, token);
+function schemaDigits(view file: SourceFile, start: i64, end: i64) -> u64 {
+    let offset = start;
     let base = 10u64;
     if (file.at(start) === 48 && (file.at(start + 1) === 120 || file.at(start + 1) === 88)) {
         base = 16u64;
-        start = start + 2;
+        offset = offset + 2;
     }
     let result = 0u64;
-    while (start < end) {
-        result = result * base + u64(digitValue(file.at(start)));
-        start = start + 1;
+    while (offset < end) {
+        result = result * base + u64(digitValue(file.at(offset)));
+        offset = offset + 1;
     }
     return result;
+}
+
+function schemaInteger(view file: SourceFile, view units: SourceUnits, unit: i64, token: i64) -> u64 {
+    return schemaDigits(view file, units.tokenStart(unit, token), units.tokenEnd(unit, token));
+}
+
+function traceScalarName(view tree: SyntaxTree, view analysis: ScalarAnalysis, view facts: ScalarFacts, kind: ValueType) -> Bytes {
+    if (enumType(view tree, kind)) {
+        const name = analysis.typeName(kind);
+        const prefix = Bytes("enum:");
+        const count = analysis.enumSize(kind.identity);
+        let length = byteLength(prefix) + byteLength(name);
+        let tag = 1;
+        while (tag <= count) {
+            length = length + 1 + byteLength(analysis.enumVariantName(kind.identity, tag));
+            tag = tag + 1;
+        }
+        const result = Buffer.bytes(length);
+        appendBytes(use result, prefix);
+        appendBytes(use result, name);
+        tag = 1;
+        while (tag <= count) {
+            appendBytes(use result, Bytes("/"));
+            appendBytes(use result, analysis.enumVariantName(kind.identity, tag));
+            tag = tag + 1;
+        }
+        return freeze(give result);
+    }
+    if (recordType(view tree, kind) || kind.representation === ScalarType.ByteString || isSumApplication(kind.identity)) { return Bytes(""); }
+    if (isPrimitive(kind, ScalarType.I64)) { return Bytes("i64"); }
+    const name = analysis.typeName(kind);
+    let tail = Bytes("i64");
+    if (namedType(kind)) { tail = traceScalarName(view tree, view analysis, view facts, distinctBase(view tree, view facts, kind.identity)); }
+    const result = Buffer.bytes(byteLength(name) + 1 + byteLength(tail));
+    appendBytes(use result, name);
+    appendBytes(use result, Bytes("/"));
+    appendBytes(use result, tail);
+    return freeze(give result);
+}
+
+function schemaDefault(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+    value: i64, kind: ValueType) -> i64 {
+    if (value < 0) { return 0; }
+    const start = tree.start(value);
+    const end = tree.end(value);
+    const member = tree.kind(value) === SyntaxKind.Member;
+    if (enumType(view tree, kind)) {
+        let matches: bool = false;
+        if (member) {
+            const name = tree.first(value);
+            matches = file.matches(tree.start(name), tree.end(name), analysis.typeName(kind));
+        }
+        if (!matches) { (use analysis).reject(SourceIssue.EnumFieldDefault, start, end); }
+        return variantTag(view file, view units, use analysis, kind.identity, tree.second(value));
+    }
+    if (member || recordType(view tree, kind) || kind.representation === ScalarType.ByteString || isSumApplication(kind.identity)) {
+        (use analysis).reject(SourceIssue.InvalidFieldDefault, start, end);
+    }
+    if (tree.kind(value) === SyntaxKind.Unary) {
+        return 0 - u64Bits(schemaDigits(view file, tree.start(tree.second(value)), end));
+    }
+    return u64Bits(schemaDigits(view file, start, end));
 }
 
 function collectRecord(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
@@ -2639,7 +2734,7 @@ function collectRecord(view file: SourceFile, view units: SourceUnits, view tree
             const token = tree.first(schema);
             const name = decodeSourceString(view file, units.tokenStart(unit, token), units.tokenEnd(unit, token));
             const revision = schemaInteger(view file, view units, unit, tree.second(schema));
-            if (!(use analysis).publishRecord(name, revision)) {
+            if (!(use facts).publishSchema(declaration, unit, name, revision)) {
                 const declarationName = tree.first(declaration);
                 (use analysis).rejectSubject(SourceIssue.DuplicateSchemaVersion, units.tokenStart(unit, declarationName),
                     units.tokenEnd(unit, declarationName), name);
@@ -2655,8 +2750,9 @@ function collectRecord(view file: SourceFile, view units: SourceUnits, view tree
             const name = nameBytes(view file, view units, unit, token);
             let unique = (use names).add(name);
             const metadata = tree.third(field);
+            let number = 0u64;
             if (metadata >= 0) {
-                const number = schemaInteger(view file, view units, unit, tree.first(metadata));
+                number = schemaInteger(view file, view units, unit, tree.first(metadata));
                 unique = (use numbers).add(number) && unique;
             }
             if (!unique) {
@@ -2667,6 +2763,14 @@ function collectRecord(view file: SourceFile, view units: SourceUnits, view tree
                 (use analysis).reject(SourceIssue.RecordResourceField, units.tokenStart(unit, token), units.tokenEnd(unit, token));
             }
             setValueType(use facts, field, kind);
+            if (schema >= 0) {
+                const value = tree.second(metadata);
+                const initial = schemaDefault(view file, view units, view tree, use analysis, value, kind);
+                let variants = 0;
+                if (enumType(view tree, kind)) { variants = analysis.enumSize(kind.identity); }
+                const scalar = traceScalarName(view tree, view analysis, view facts, kind);
+                (use facts).setPublishedField(field, number, name, initial, value >= 0, scalar, variants);
+            }
             (use facts).setLiteral(field, ordinal);
             (use analysis).appendRecordField(name, field);
             ordinal = ordinal + 1;
@@ -3043,6 +3147,8 @@ export function checkScalarProgram(view graph: DependencyGraph, view units: Sour
                 }
                 unit = unit + 1;
             }
+            const history: UnitDiagnostic = verifyTraceSchemaHistory(view units, view tree, view facts);
+            if (!history.valid()) { return give history; }
             if (analysis.stateEffectsEnabled()) { checkProgramGrants(view graph, view units, view tree, view symbols, use analysis, use facts); }
             unit = 0;
             while (unit < units.count()) {

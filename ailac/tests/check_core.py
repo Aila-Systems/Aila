@@ -1152,6 +1152,83 @@ property increments_on_return on increment(alias)
     print(f"{profile}: {len(cases)} state use diagnostics match the pinned compiler PASS", flush=True)
 
 
+def check_trace_outputs(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    seed = work / "seed"
+    image = work / f"trace-output{suffix}"
+    typed = work / "trace-scalars.aila"
+    (work / "trace-enum.aila").write_text("export enum Status { Ready, Waiting }\n")
+    typed.write_text("""
+import { Status as Phase } from "./trace-enum.aila";
+type Small = distinct u8;
+enum Answer { Yes, No }
+record Empty schema "trace.empty" version 4 {}
+record Sample schema "датчик" version 2 {
+    boolean @2: bool, small @1: Small, unsigned @3: u64,
+    real @4: f64, fraction @5: f32, negative @6: i64 = -17,
+    truth @7: Truth3 = Truth3.Maybe, answer @8: Answer = Answer.No,
+    phase @9: Phase, empty @10: Empty
+}
+trace.write(sample(Truth3.No, Phase.Waiting));
+trace.write(sample(Truth3.Maybe, Phase.Ready));
+trace.write(sample(Truth3.Yes, Phase.Waiting));
+if (trace.observe(observe()) !== 0) { fail(); }
+
+function sample(truth: Truth3, phase: Phase) -> Sample {
+    return Sample { boolean: true, small: Small(255u8), unsigned: 18446744073709551615u64,
+        real: 1.25, fraction: -0.5f32, negative: 0 - 2147483648 * 4294967295 - 2147483647 - 1,
+        truth: truth, answer: Answer.Yes, phase: phase, empty: Empty {} };
+}
+function observe() -> Sample { write(79); return sample(Truth3.Yes, Phase.Ready); }
+""")
+    for source in (ROOT.parent / "tests/native/trace-write.aila", typed):
+        expect(run(seed, *flags, "--safe", source, "-o", image), 0)
+        reference = run(image)
+        assert reference.returncode == 0 and not reference.stderr and reference.stdout.startswith(b"AILTR\x01"), reference
+        if source == typed:
+            assert reference.stdout.endswith(b"O"), reference
+        expect(run(compiler, *flags, *target, "--safe", source, "-o", image), 0)
+        candidate = run(*runner, image)
+        assert (candidate.returncode, candidate.stdout, candidate.stderr) == (0, reference.stdout, b""), (source, candidate)
+
+    print(f"{profile} {target[-1] if target else X86_TARGET}: AILTR writers and ordinary observations match the oracle byte for byte PASS", flush=True)
+    if target:
+        return
+
+    cases = (
+        ("trace.write(1);", "SCHEMA004"),
+        ("trace.observe(1);", "SCHEMA004"),
+        ("trace.write();", "AIL004"),
+        ("trace.observe(1, 2);", "AIL002"),
+        ("record Hidden { x:i64 }\ntrace.write(Hidden { x:1 });", "SCHEMA004"),
+        ('record Hidden { x:i64 }\nrecord Public schema "child" version 1 { point @1: Hidden }\n'
+         'trace.write(Public { point: Hidden { x: 1 } });', "SCHEMA004"),
+        ('record Public schema "child" version 1 { content @1: Bytes }\n'
+         'trace.write(Public { content: Bytes("a") });', "SCHEMA010"),
+        ('record Old schema "field" version 1 { amount @1: i64 }\n'
+         'record New schema "field" version 2 { amount @1: u32 }', "SCHEMA002"),
+        ('record New schema "field" version 3 { again @1: i64 }\n'
+         'record Middle schema "field" version 2 { keep @2: i64 }\n'
+         'record Old schema "field" version 1 { amount @1: i64 }', "SCHEMA003"),
+        ('enum Family { A, B }\nrecord Public schema "child" version 1 { value @1: Family = 1 }', "ENUM005"),
+        ('enum Family { A, B }\nrecord Public schema "child" version 1 { value @1: Family = Family.Z }', "ENUM001"),
+        ('enum Family { A, B }\nrecord Public schema "child" version 1 { value @1: i64 = Family.A }', "SCHEMA001"),
+        ('record Public schema "child" version 1 { value @1: i64 }\n'
+         'transition block() { trace.observe(Public { value: 1 }); }', "STATE011"),
+    )
+    for program, code in cases:
+        typed.write_text(program + "\n")
+        results = []
+        for tool in (seed, compiler):
+            image.write_bytes(b"previous output")
+            refused = run(tool, *flags, "--safe", "--diagnostics=json", typed, "-o", image)
+            assert refused.returncode == 2 and not refused.stdout and image.read_bytes() == b"previous output", refused
+            diagnostic = json.loads(refused.stderr)
+            assert diagnostic["code"] == code and diagnostic["path"] == str(typed), (program, diagnostic)
+            results.append((diagnostic["range"]["start"], diagnostic["message"]))
+        assert results[0] == results[1], (program, results)
+    print(f"{profile}: {len(cases)} matching trace schema and output diagnostics PASS", flush=True)
+
+
 def check_state_pressure(profile, work, compiler, flags):
     import resource
     import select
@@ -1410,6 +1487,7 @@ def check_source(profile, work, compiler):
     check_state_sources(profile, work, compiler, flags)
     check_state_snapshots(profile, work, compiler, flags)
     check_state_transitions(profile, work, compiler, flags)
+    check_trace_outputs(profile, work, compiler, flags)
     check_state_pressure(profile, work, compiler, flags)
     check_state_storage_reuse(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)
