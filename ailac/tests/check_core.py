@@ -366,7 +366,7 @@ def check_compact_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
     print(f"{target}: compact masks preserve high slots, allow an empty frame and respect the depth guard PASS", flush=True)
 
 
-def check_shared_cell_runtime(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=()):
+def check_shared_cell_runtime(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
     acquire, release, reserve, read, write, revision, notify, wait = range(8)
     steps = []
     for operation, operands, expected in (
@@ -376,13 +376,15 @@ def check_shared_cell_runtime(profile, work, verifier, opcodes, *, target=X86_TA
         (reserve, (1024,), 0), (read, (511,), 65), (read, (1023,), 0),
         (write, (-1, 0), -22), (release, (), 0), (release, (), -22),
         (read, (511,), -22), (revision, (), 0), (notify, (), 0),
-        (revision, (), 1), (wait, (0, 0), -11), (wait, (1, 1), -110),
+        (revision, (), 1), (wait, (1, -1), -22), (wait, (0, 0), -11),
+        (wait, (0, 2**32), -11), (wait, (1, 0), -110),
+        (wait, (2**32 + 1, 1), -110),
     ):
         steps.extend(("lit", 1 + index, value) for index, value in enumerate(operands))
         steps.extend((("shared_cell_call", 0, 1, operation), ("lit", 3, expected),
                       ("eq", 0, 0, 3), ("jz", 0, "bad")))
     _, arguments = lower_sections(opcodes, ("main", *steps, "halt"), ("bad", "fail"))
-    image = work / "shared-cells"
+    image = work / f"shared-cells{suffix}"
     expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
     expect(run(*runner, image), 0)
 

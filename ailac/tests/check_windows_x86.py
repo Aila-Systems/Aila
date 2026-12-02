@@ -12,7 +12,8 @@ from check_core import (
     ROOT, build_lowered_verifier, check_command_children_sources, check_command_transfers, check_compact_call_frames, check_dead_slots,
     check_directory_entry_sources, check_file_sources, check_float_sources, check_native_command_pipe,
     check_native_file_streams, check_owned_resource_diagnostics,
-    check_checked_scalar_tasks, check_compact_calls, check_signed_power_division, check_task_values,
+    check_checked_scalar_tasks, check_compact_calls, check_shared_cell_runtime, check_signed_power_division,
+    check_source_queues, check_task_values,
     check_raw_arenas, check_raw_file_runtime, check_raw_process_runtime, check_raw_stream_calls, check_socket_sources,
     expect, flow_fixture, run,
 )
@@ -385,6 +386,10 @@ def check(compiler, runner, profile, *, self_host=False):
             catalog = list(csv.DictReader(spec, delimiter="\t"))
         check_wire(work, compiler, runner, catalog)
         check_tasks(profile, work, compiler, runner, flags)
+        opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
+        verifier = build_lowered_verifier(work, flags)
+        check_shared_cell_runtime(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
+        check_source_queues(profile, work, compiler, flags, target=target, runner=(runner,))
         print(f"{profile}: PE headers, imports, AILCORE publication and rejection PASS", flush=True)
         check_values(work, compiler, runner, flags)
         print(f"{profile}: record arena growth, bytes, buffers, collections and UTF-8 PASS", flush=True)
@@ -414,8 +419,6 @@ def check(compiler, runner, profile, *, self_host=False):
                              descriptor_limit=False, suffix=".exe")
         check_command_transfers(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         check_command_children_sources(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
-        verifier = build_lowered_verifier(work, flags)
-        opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
         if profile == "release":
             check_compact_call_frames(work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
             check_dead_slots(work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")

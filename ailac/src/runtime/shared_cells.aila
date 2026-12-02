@@ -1,35 +1,39 @@
 import { sharedAcquireOperation, sharedNotifyOperation, sharedReadOperation, sharedReleaseOperation,
-    sharedReserveOperation, sharedRevisionOperation, sharedWaitOperation, sharedWriteOperation } from "../../core/shared_cell_operations.aila";
-import { recordAccessError } from "../../core/faults.aila";
-import { coreSlotBytes } from "../../core/slots.aila";
-import { MachineCode } from "../../machine/code.aila";
-import { LinuxArenaAllocator } from "./arena_allocator.aila";
-import { millisecondsPerSecond, nanosecondsPerMillisecond } from "./command_pipes.aila";
-import { sharedCellRuntimeEntry } from "./entries.aila";
-import { coreMemoryBase, coreMemoryOffset } from "./layout.aila";
-import { RawArenaAllocator, emitAccessArena, emitReserveArena } from "./raw_arena_services.aila";
-import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./runtime_machine.aila";
-import { LinuxSystemCall } from "./syscall_numbers.aila";
-import { interruptedSystemCall } from "./system_call.aila";
-import { taskTableEnd } from "../tasks/layout.aila";
+    sharedReserveOperation, sharedRevisionOperation, sharedWaitOperation, sharedWriteOperation } from "../core/shared_cell_operations.aila";
+import { recordAccessError } from "../core/faults.aila";
+import { coreSlotBytes } from "../core/slots.aila";
+import { MachineCode } from "../machine/code.aila";
+import { sharedCellRuntimeEntry } from "./linux/entries.aila";
+import { coreMemoryBase, coreMemoryOffset } from "./linux/layout.aila";
+import { RawArenaAllocator, emitAccessArena, emitReserveArena } from "./linux/raw_arena_services.aila";
+import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./linux/runtime_machine.aila";
+import { taskTableEnd } from "./tasks/layout.aila";
 
-// The process context owns the mapping row and futex words. Each thread
+// The process context owns the mapping row and synchronization words. Each thread
 // has its own lock flag at the same offset in its private context.
 function ownsSharedLock() -> i64 { return taskTableEnd(); }
 function sharedArenaRow() -> i64 { return ownsSharedLock() + coreSlotBytes(); }
 function sharedLockWord() -> i64 { return sharedArenaRow() + 2 * coreSlotBytes(); }
 function sharedRevisionWord() -> i64 { return sharedLockWord() + coreSlotBytes(); }
-function futexWaitPrivate() -> i64 { return 128; }
-function futexWakePrivate() -> i64 { return 129; }
-function futexWouldBlock() -> i64 { return -11; }
-function wakeAll() -> i64 { return 2147483647i64; }
+
+export function sharedWaitInterrupted() -> i64 { return -4; }
+export function sharedWaitChanged() -> i64 { return -11; }
+export function sharedWaitTimedOut() -> i64 { return -110; }
+
+export protocol SharedCellPlatform {
+    // Parent holds the address. Argument holds the expected 32-bit word.
+    // Timed waits receive a relative delay in milliseconds in Value.
+    // Return the status in Value and preserve Parent for lock retries.
+    method waitForWord(view self, use code: MachineCode, view machine: RuntimeMachine, timed: bool);
+    method wakeWord(view self, use code: MachineCode, view machine: RuntimeMachine, all: bool);
+}
 
 function addressShared(use code: MachineCode, view machine: RuntimeMachine, target: Register, offset: i64) {
     (view machine).load(use code, target, Register.State, coreMemoryBase());
     (view machine).address(use code, target, target, offset - coreMemoryOffset());
 }
 
-function emitAcquire(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+function emitAcquire(use code: MachineCode, view machine: RuntimeMachine, view platform: SharedCellPlatform, invalid: i64) {
     const retry = (use code).newLabel();
     const held = (use code).newLabel();
     (view machine).load(use code, Register.Count, Register.State, ownsSharedLock());
@@ -41,13 +45,11 @@ function emitAcquire(use code: MachineCode, view machine: RuntimeMachine, invali
     (view machine).atomic32(use code, Register.Parent, Register.Value, true);
     (view machine).test(use code, Register.Value);
     (view machine).branch(use code, Condition.Equal, held);
-    (view machine).immediate(use code, Register.Scope, futexWaitPrivate());
     (view machine).immediate(use code, Register.Argument, 1);
-    (view machine).immediate(use code, Register.Frame, 0);
-    (view machine).systemCall(use code, LinuxSystemCall.Futex);
-    (view machine).compareImmediate(use code, Register.Value, interruptedSystemCall());
+    platform.waitForWord(use code, view machine, false);
+    (view machine).compareImmediate(use code, Register.Value, sharedWaitInterrupted());
     (view machine).branch(use code, Condition.Equal, retry);
-    (view machine).compareImmediate(use code, Register.Value, futexWouldBlock());
+    (view machine).compareImmediate(use code, Register.Value, sharedWaitChanged());
     (view machine).branch(use code, Condition.Equal, retry);
     (view machine).test(use code, Register.Value);
     (view machine).branch(use code, Condition.Nonnegative, retry);
@@ -65,41 +67,25 @@ function requireLock(use code: MachineCode, view machine: RuntimeMachine, invali
     (view machine).branch(use code, Condition.Equal, invalid);
 }
 
-function emitWake(use code: MachineCode, view machine: RuntimeMachine, count: i64) {
-    (view machine).immediate(use code, Register.Scope, futexWakePrivate());
-    (view machine).immediate(use code, Register.Argument, count);
-    (view machine).systemCall(use code, LinuxSystemCall.Futex);
-}
-
-function emitRelease(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+function emitRelease(use code: MachineCode, view machine: RuntimeMachine, view platform: SharedCellPlatform, invalid: i64) {
     requireLock(use code, view machine, invalid);
     (view machine).immediate(use code, Register.Value, 0);
     (view machine).store(use code, Register.Value, Register.State, ownsSharedLock());
     addressShared(use code, view machine, Register.Parent, sharedLockWord());
     (view machine).atomic32(use code, Register.Parent, Register.Value, true);
-    emitWake(use code, view machine, 1);
+    platform.wakeWord(use code, view machine, false);
     (view machine).immediate(use code, Register.Value, 0);
     (view machine).returnToCaller(use code);
 }
 
-function emitWait(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+function emitWait(use code: MachineCode, view machine: RuntimeMachine, view platform: SharedCellPlatform, invalid: i64) {
     (view machine).test(use code, Register.Argument);
     (view machine).branch(use code, Condition.Negative, invalid);
-    const timespecBytes = 2 * coreSlotBytes();
-    (view machine).move(use code, Register.Flags, Register.Value);
+    (view machine).move(use code, Register.Count, Register.Value);
     (view machine).move(use code, Register.Value, Register.Argument);
-    (view machine).reserveStackFrame(use code, Register.Frame, timespecBytes);
-    (view machine).immediate(use code, Register.Count, millisecondsPerSecond());
-    (view machine).divideRemainderByCount(use code);
-    (view machine).store(use code, Register.Value, Register.Frame, 0);
-    (view machine).immediate(use code, Register.Count, nanosecondsPerMillisecond());
-    (view machine).multiply(use code, Register.Argument, Register.Count);
-    (view machine).store(use code, Register.Argument, Register.Frame, coreSlotBytes());
+    (view machine).move(use code, Register.Argument, Register.Count);
     addressShared(use code, view machine, Register.Parent, sharedRevisionWord());
-    (view machine).immediate(use code, Register.Scope, futexWaitPrivate());
-    (view machine).move(use code, Register.Argument, Register.Flags);
-    (view machine).systemCall(use code, LinuxSystemCall.Futex);
-    (view machine).releaseStackFrame(use code, timespecBytes);
+    platform.waitForWord(use code, view machine, true);
     (view machine).returnToCaller(use code);
 }
 
@@ -109,15 +95,14 @@ function prepareArena(use code: MachineCode, view machine: RuntimeMachine, inval
     (view machine).move(use code, Register.Scope, Register.Value);
 }
 
-export function emitSharedCells(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
+export function emitSharedCells(use code: MachineCode, view machine: RuntimeMachine, view platform: SharedCellPlatform, view allocator: RawArenaAllocator, entries: i64) {
     const invalid = (use code).newLabel();
     (use code).bind(sharedCellRuntimeEntry(entries, sharedAcquireOperation()));
-    emitAcquire(use code, view machine, invalid);
+    emitAcquire(use code, view machine, view platform, invalid);
     (use code).bind(sharedCellRuntimeEntry(entries, sharedReleaseOperation()));
-    emitRelease(use code, view machine, invalid);
+    emitRelease(use code, view machine, view platform, invalid);
     (use code).bind(sharedCellRuntimeEntry(entries, sharedReserveOperation()));
     prepareArena(use code, view machine, invalid);
-    const allocator: RawArenaAllocator = new LinuxArenaAllocator();
     emitReserveArena(use code, view machine, view allocator, invalid);
     (use code).bind(sharedCellRuntimeEntry(entries, sharedReadOperation()));
     prepareArena(use code, view machine, invalid);
@@ -135,10 +120,11 @@ export function emitSharedCells(use code: MachineCode, view machine: RuntimeMach
     addressShared(use code, view machine, Register.Parent, sharedRevisionWord());
     (view machine).immediate(use code, Register.Value, 1);
     (view machine).atomic32(use code, Register.Parent, Register.Value, false);
-    emitWake(use code, view machine, wakeAll());
+    platform.wakeWord(use code, view machine, true);
+    (view machine).immediate(use code, Register.Value, 0);
     (view machine).returnToCaller(use code);
     (use code).bind(sharedCellRuntimeEntry(entries, sharedWaitOperation()));
-    emitWait(use code, view machine, invalid);
+    emitWait(use code, view machine, view platform, invalid);
 
     (use code).bind(invalid);
     (view machine).immediate(use code, Register.Value, recordAccessError());
