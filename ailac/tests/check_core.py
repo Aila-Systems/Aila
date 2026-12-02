@@ -369,6 +369,62 @@ def check_compact_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
             expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
             expect(run(*runner, image), status)
     print(f"{target}: compact masks preserve high slots, allow an empty frame and respect the depth guard PASS", flush=True)
+    check_guarded_call_frames(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
+
+
+def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    high_slot = -(1 << 63)
+    cases = (
+        # The outer mask must include writes made by the checked leaf.
+        (
+            (("main", ("lit", 1, 7), ("lit", 63, 41)),
+             ("outer_call", ("invoke", "outer", 1, 1), ("add", 0, 0, 63), ("process_exit", 0)),
+             ("outer",), ("first_inner", ("invoke", "leaf", 1, 1)),
+             ("second_inner", ("invoke", "leaf", 1, 1)),
+             ("last_inner", ("invoke", "leaf", 1, 1), "ret"),
+             ("leaf", ("lit", 63, 99), ("ubound", 0, 1, 64), "ret")),
+            ("outer", "leaf"),
+            (("outer_call", high_slot), ("first_inner", high_slot),
+             ("second_inner", high_slot), ("last_inner", high_slot)), 48,
+        ),
+        # A plain call creates no snapshot between the caller's handler and
+        # the guarded Invoke. Its cold path must restore the overwritten slot.
+        (
+            (("main", ("lit", 1, -1), ("lit", 63, 42), ("try", "recover", 0), ("call", "outer"), "endtry", "fail"),
+             ("recover", ("lit", 5, -34), ("eq", 6, 0, 5), ("jz", 6, "bad"), ("process_exit", 63)),
+             ("bad", "fail"),
+             ("outer",), ("inner_call", ("invoke", "leaf", 1, 1), "ret"),
+             ("leaf", ("lit", 63, 99), ("ubound", 0, 1, 64), "ret")),
+            ("outer", "leaf"), (("inner_call", high_slot),), 42,
+        ),
+        # A cyclic summary covers both body writes and moved arguments.
+        (
+            (("main", ("lit", 1, 3), ("lit", 63, 41)),
+             ("first_call", ("invoke", "recur", 1, 1), ("add", 0, 0, 63), ("process_exit", 0)),
+             ("recur", ("jz", 1, "base"), ("lit", 2, 1), ("sub", 2, 1, 2)),
+             ("recursive_call", ("invoke", "recur", 2, 1), "ret"),
+             ("base", ("lit", 63, 99), ("lit", 0, 10), "ret")),
+            ("recur",), (("first_call", high_slot), ("recursive_call", high_slot + 6)), 51,
+        ),
+        # Unknown effects force a full snapshot for the whole call path.
+        (
+            (("main", ("lit", 1, 0), ("lit", 63, 42), ("invoke", "outer", 1, 1), ("process_exit", 63)),
+             ("outer", ("invoke", "effect", 1, 1), "ret"),
+             ("effect", ("lit", 63, 99), ("load", 0, 1), "ret")),
+            ("outer", "effect"), (), 42,
+        ),
+    )
+    image = work / f"guarded-call-frames{suffix}"
+    for sections, entries, plans, status in cases:
+        labels, arguments = lower_sections(opcodes, *sections)
+        for entry in entries:
+            arguments.extend(("--entry", str(labels[entry])))
+        expected = "".join(f"guarded {labels[site]} {mask}\n" for site, mask in plans).encode()
+        expect(run(verifier, "--optimize", *arguments), 0, stdout=expected)
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image), status)
+    print(f"{target}: guarded frames preserve caller slots, recursive clobbers and inherited exceptions PASS", flush=True)
 
 
 def check_shared_cell_runtime(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):

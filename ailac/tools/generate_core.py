@@ -73,6 +73,8 @@ SLOT_EFFECTS = {
     "write-first": ("WriteFirst", (0,)),
     "unary": ("Unary", (0, 1)),
     "binary": ("Binary", (0, 1, 2)),
+    "checked-unary": ("CheckedUnary", (0, 1)),
+    "checked-binary": ("CheckedBinary", (0, 1, 2)),
 }
 
 
@@ -121,8 +123,11 @@ def load_catalog():
                 raise ValueError(f"invalid ownership effect for {name}: {ownership}")
             if slot_effect not in SLOT_EFFECTS:
                 raise ValueError(f"invalid slot effect for {name}: {slot_effect}")
-            if slot_effect != "opaque" and (may_raise != "no" or ownership != "none"):
+            checked_slots = slot_effect in {"checked-unary", "checked-binary"}
+            if slot_effect != "opaque" and (checked_slots != (may_raise == "yes") or ownership != "none"):
                 raise ValueError(f"slot effects must account for exceptional and ownership edges for {name}")
+            if checked_slots and transfer != "next":
+                raise ValueError(f"checked slot writes must fall through on success: {name}")
             if slot_effect in {"write-first", "unary", "binary"} and transfer != "next":
                 raise ValueError(f"removable instruction changes control flow: {name}")
             expected_slots = SLOT_EFFECTS[slot_effect][1]

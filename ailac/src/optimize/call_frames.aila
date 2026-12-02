@@ -1,0 +1,154 @@
+import { maxU64 } from "std/u64";
+import { CallSlots, compactCallPlan } from "../core/call_slots.aila";
+import { collectionMaximumLength } from "../core/collection_layout.aila";
+import { CoreBlocks, targetInstruction } from "../core/flow.aila";
+import { HandlerAnalysis, localHandlerTarget } from "../core/handlers.aila";
+import { CoreOperation, CoreSlotEffect, CoreTransfer, instructionMayRaise, instructionOpcode, instructionSlotEffect,
+    instructionTransfer } from "../core/instructions.aila";
+import { CoreOperandField, CoreProgram } from "../core/program.aila";
+import { coreFirstArgumentSlot } from "../core/slots.aila";
+import { slotWrites } from "./dead_slots.aila";
+
+record Caller { functionIndex: i64; next: i64; }
+record BodySlots { writes: u64; mayRaise: bool; }
+
+function argumentClobbers(view program: CoreProgram, instruction: i64) -> u64 {
+    const first = program.operand(instruction, CoreOperandField.Second);
+    const count = program.operand(instruction, CoreOperandField.Third);
+    if (count === 0 || first === coreFirstArgumentSlot()) { return 0u64; }
+    return u64ShiftLeft(u64ShiftLeft(1u64, count) - 1u64, coreFirstArgumentSlot());
+}
+
+// Use only self-contained intervals. Any unmodelled effect, including resource
+// registration, keeps the full snapshot for the function and its callers.
+function describeBody(view program: CoreProgram, first: i64, limit: i64, index: i64,
+    view indices: HashMap<i64, i64>, use heads: List<i64>, use callers: List<Caller>) -> BodySlots {
+        const ret = instructionOpcode(CoreOperation.Ret);
+        const invoke = instructionOpcode(CoreOperation.Invoke);
+        const failure = BodySlots { writes: maxU64(), mayRaise: true };
+        let writes = 0u64;
+        let mayRaise: bool = false;
+        let instruction = first;
+        while (instruction < limit) {
+            const opcode = program.opcode(instruction);
+            const transfer = instructionTransfer(opcode);
+            const effect = instructionSlotEffect(opcode);
+            if (opcode === invoke) {
+                const callee = indices.get(targetInstruction(view program, instruction));
+                match callee {
+                    Some(target) {
+                        const link = Caller { functionIndex: index, next: heads.at(target) };
+                        (use heads).set(target, callers.length());
+                        (use callers).append(link);
+                    }
+                    None { return failure; }
+                }
+                writes = u64Or(writes, argumentClobbers(view program, instruction));
+            } else if (opcode !== ret && transfer !== CoreTransfer.Raise && effect === CoreSlotEffect.Opaque) {
+                return failure;
+            }
+            if (transfer === CoreTransfer.Jump || transfer === CoreTransfer.Branch) {
+                const destination = targetInstruction(view program, instruction);
+                if (destination < first || destination >= limit) { return failure; }
+            } else if (opcode !== ret && opcode !== invoke && transfer !== CoreTransfer.Raise && transfer !== CoreTransfer.Next) {
+                return failure;
+            }
+            if (instruction + 1 === limit && opcode !== ret && transfer !== CoreTransfer.Jump && transfer !== CoreTransfer.Raise) {
+                return failure;
+            }
+            writes = u64Or(writes, slotWrites(view program, instruction, effect));
+            mayRaise = mayRaise || instructionMayRaise(opcode);
+            instruction = instruction + 1;
+        }
+        return BodySlots { writes: writes, mayRaise: mayRaise };
+    }
+
+function notQueued() -> i64 { return -2; }
+
+// Propagate clobbers through all known Invoke edges, including recursive
+// cycles. Adding bits is monotone, so even mutual recursion converges.
+function includeCalleeWrites(use masks: List<u64>, view heads: List<i64>, view callers: List<Caller>) {
+    const queued = new List<i64> (masks.length());
+    let index = 0;
+    while (index < masks.length()) {
+        (use queued).append(index - 1);
+        index = index + 1;
+    }
+    let head = masks.length() - 1;
+    while (head >= 0) {
+        index = head;
+        head = queued.at(index);
+        (use queued).set(index, notQueued());
+        const writes = masks.at(index);
+        let edge = heads.at(index);
+        while (edge >= 0) {
+            const caller = callers.at(edge);
+            const previous = masks.at(caller.functionIndex);
+            const merged = u64Or(previous, writes);
+            if (merged !== previous) {
+                (use masks).set(caller.functionIndex, merged);
+                if (queued.at(caller.functionIndex) === notQueued()) {
+                    (use queued).set(caller.functionIndex, head);
+                    head = caller.functionIndex;
+                }
+            }
+            edge = caller.next;
+        }
+    }
+}
+
+export function planCallFrames(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
+    view entries: List<i64>, view incoming: List<u64>, use plans: CallSlots) {
+        const count = entries.length();
+        if (count === 0) { return; }
+        const indices = new HashMap<i64, i64> (count);
+        const heads = new List<i64> (count);
+        let entry = 0;
+        let previous = 0;
+        while (entry < count) {
+            const first = entries.at(entry);
+            if (first <= previous || first >= program.instructionCount()) { return; }
+            (use indices).put(first, entry);
+            (use heads).append(-1);
+            previous = first;
+            entry = entry + 1;
+        }
+        const callers = new List<Caller> (collectionMaximumLength());
+        const bodies = new List<BodySlots> (count);
+        const masks = new List<u64> (count);
+        entry = 0;
+        while (entry < count) {
+            let limit = program.instructionCount();
+            if (entry + 1 < count) { limit = entries.at(entry + 1); }
+            const body = describeBody(view program, entries.at(entry), limit, entry, view indices, use heads, use callers);
+            (use bodies).append(body);
+            (use masks).append(body.writes);
+            entry = entry + 1;
+        }
+        includeCalleeWrites(use masks, view heads, view callers);
+
+        const all = maxU64();
+        const invoke = instructionOpcode(CoreOperation.Invoke);
+        let block = 0;
+        while (block < blocks.count()) {
+            const instruction = blocks.end(block) - 1;
+            if (program.opcode(instruction) === invoke) {
+                const callee = indices.get(targetInstruction(view program, instruction));
+                match callee {
+                    Some(target) {
+                        const writes = masks.at(target);
+                        const body = bodies.at(target);
+                        if (writes !== all && (!body.mayRaise ||
+                            localHandlerTarget(view program, view blocks, view handlers, instruction) < 0)) {
+                                let live = all;
+                                if (block + 1 < blocks.count()) { live = incoming.at(block + 1); }
+                                const clobbers = u64Or(writes, argumentClobbers(view program, instruction));
+                                (use plans).save(instruction, compactCallPlan(u64And(live, clobbers), body.mayRaise));
+                            }
+                    }
+                    None {}
+                }
+            }
+            block = block + 1;
+        }
+    }
