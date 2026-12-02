@@ -1,0 +1,155 @@
+import { byteAt, byteLength } from "std/bytes";
+import { CoreOperation } from "../core/instructions.aila";
+import { CoreProgram } from "../core/program.aila";
+import { coreFirstArgumentSlot } from "../core/slots.aila";
+import { traceNextBoundaryOperation } from "../core/trace_format.aila";
+import { ScalarFacts } from "../semantics/scalar_facts.aila";
+import { traceNestedRecord } from "../semantics/trace_schemas.aila";
+import { SyntaxTree } from "../syntax/tree.aila";
+import { CoreBranches } from "./branches.aila";
+import { emitReplayInstruction as emit, replayByte, replayLiteral, replayNumber, replayPosition, replayText, replayTextRange } from "./replay_text.aila";
+
+record ReplayRecord { recordNode: i64; label: i64; }
+
+function nextField(view tree: SyntaxTree, view facts: ScalarFacts, recordNode: i64, after: u64) -> i64 {
+    let candidate = -1;
+    let number = 0u64;
+    let field = tree.third(recordNode);
+    while (field >= 0) {
+        const published = facts.publishedField(field).number;
+        if (published > after && (candidate < 0 || published < number)) {
+            candidate = field;
+            number = published;
+        }
+        field = tree.next(field);
+    }
+    return candidate;
+}
+
+function renderEnum(use core: CoreProgram, use branches: CoreBranches, words: Bytes, value: i64, number: i64) {
+    const scratch = value + 1;
+    const done = (use branches).newLabel();
+    let start = 0;
+    let tag = 0;
+    let end = 0;
+    while (end <= byteLength(words)) {
+        if (end === byteLength(words) || byteAt(words, end) === 47) {
+            if (tag > 0) {
+                const advance = (use branches).newLabel();
+                emit(use core, CoreOperation.Lit, scratch, tag, 0);
+                emit(use core, CoreOperation.Eq, scratch, scratch, value);
+                (use branches).jumpIfZero(use core, scratch, advance);
+                replayTextRange(use core, scratch, words, start, end);
+                (use branches).jump(use core, done);
+                (use branches).bind(view core, advance);
+            }
+            tag = tag + 1;
+            start = end + 1;
+        }
+        end = end + 1;
+    }
+    replayNumber(use core, use branches, number, value);
+    (use branches).bind(view core, done);
+}
+
+export class ObservationReports {
+    observers: HashMap<i64, i64>;
+    renderers: HashMap<i64, i64>;
+    pendingObservers: List<ReplayRecord>;
+    pendingRenderers: List<ReplayRecord>;
+
+    init(nodes: i64) {
+        self.observers = new HashMap<i64, i64> (nodes);
+        self.renderers = new HashMap<i64, i64> (nodes);
+        self.pendingObservers = new List<ReplayRecord> (nodes);
+        self.pendingRenderers = new List<ReplayRecord> (nodes);
+    }
+
+    public method observer(use self, use branches: CoreBranches, declaration: i64) -> i64 {
+        match self.observers.get(declaration) {
+            Some(label) { return label; }
+            None {}
+        }
+        const label = (use branches).newLabel();
+        (use self.observers).put(declaration, label);
+        (use self.pendingObservers).append(ReplayRecord { recordNode: declaration, label: label });
+        return label;
+    }
+
+    method renderer(use self, use branches: CoreBranches, declaration: i64) -> i64 {
+        match self.renderers.get(declaration) {
+            Some(label) { return label; }
+            None {}
+        }
+        const label = (use branches).newLabel();
+        (use self.renderers).put(declaration, label);
+        (use self.pendingRenderers).append(ReplayRecord { recordNode: declaration, label: label });
+        return label;
+    }
+
+    method emitObserver(use self, view facts: ScalarFacts, use core: CoreProgram, use branches: CoreBranches, number: i64, declaration: i64) {
+        const value = coreFirstArgumentSlot();
+        const scratch = value + 1;
+        const boundary = scratch + 1;
+        const schema = facts.schemaAt(facts.schemaIndex(declaration));
+        emit(use core, CoreOperation.TraceInput, boundary, traceNextBoundaryOperation(), 0);
+        replayLiteral(use core, scratch, Bytes("AILOBS\t"));
+        replayPosition(use core, use branches, number, scratch, boundary);
+        replayText(use core, scratch, schema.name);
+        replayByte(use core, scratch, 9);
+        emit(use core, CoreOperation.Lit, scratch, u64Bits(schema.revision), 0);
+        replayNumber(use core, use branches, number, scratch);
+        replayByte(use core, scratch, 9);
+        const render = (use self).renderer(use branches, declaration);
+        (use branches).invoke(use core, render, value, 1);
+        replayByte(use core, scratch, 10);
+        emit(use core, CoreOperation.Ret, 0, 0, 0);
+    }
+
+    method emitRenderer(use self, view tree: SyntaxTree, view facts: ScalarFacts,
+        use core: CoreProgram, use branches: CoreBranches, number: i64, declaration: i64) {
+            const value = coreFirstArgumentSlot();
+            const scratch = value + 1;
+            let previous = 0u64;
+            let field = nextField(view tree, view facts, declaration, previous);
+            replayByte(use core, scratch, 123);
+            while (field >= 0) {
+                if (previous !== 0u64) { replayLiteral(use core, scratch, Bytes(", ")); }
+                const shape = facts.publishedField(field);
+                replayText(use core, scratch, shape.name);
+                replayByte(use core, scratch, 61);
+                emit(use core, CoreOperation.RecordGet, scratch, value, facts.literal(field));
+                const nested = traceNestedRecord(view tree, view facts, field);
+                if (nested >= 0) {
+                    const target = (use self).renderer(use branches, nested);
+                    (use branches).invoke(use core, target, scratch, 1);
+                } else if (shape.variants > 0) {
+                    renderEnum(use core, use branches, shape.scalar, scratch, number);
+                } else { replayNumber(use core, use branches, number, scratch); }
+                previous = shape.number;
+                field = nextField(view tree, view facts, declaration, previous);
+            }
+            replayByte(use core, scratch, 125);
+            emit(use core, CoreOperation.Ret, 0, 0, 0);
+        }
+
+    public method finish(use self, view tree: SyntaxTree, view facts: ScalarFacts,
+        use core: CoreProgram, use branches: CoreBranches, use entries: List<i64>, number: i64) {
+            let at = 0;
+            while (at < self.pendingObservers.length()) {
+                const item = self.pendingObservers.at(at);
+                (use entries).append(core.instructionCount());
+                (use branches).bind(view core, item.label);
+                (use self).emitObserver(view facts, use core, use branches, number, item.recordNode);
+                at = at + 1;
+            }
+            at = 0;
+            while (at < self.pendingRenderers.length()) {
+                const item = self.pendingRenderers.at(at);
+                (use entries).append(core.instructionCount());
+                (use branches).bind(view core, item.label);
+                (use self).emitRenderer(view tree, view facts, use core, use branches, number, item.recordNode);
+                at = at + 1;
+            }
+        }
+}

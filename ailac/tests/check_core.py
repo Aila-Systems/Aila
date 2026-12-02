@@ -617,7 +617,8 @@ def check_lowered(profile, work, catalog):
     verifier = build_lowered_verifier(work, flags)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     rows = [(row["name"], *[LOWERED_VALUES[row[f"lowered-{field}"]] for field in FIELDS]) for row in catalog]
-    windows = {"bytes_call": (61, 0), "raw_host_call": (62, 2), "state_read": (62, 0), "state_seed": (61, 8)}
+    windows = {"bytes_call": (61, 0), "raw_host_call": (62, 2), "state_read": (62, 0), "state_seed": (61, 8),
+               "trace_input": (0, 0)}
     rows = [(name, first, *windows.get(name, (second, third))) for name, first, second, third in rows]
     expect(run(verifier, *lower_arguments(opcodes, "halt", *rows)), 0, stdout=b"attach\ncleanup\ndetach\n")
     signed_operand = ("add_immediate", 0, 1, -(2**31))
@@ -652,7 +653,9 @@ def check_lowered(profile, work, catalog):
         (("state_capture", 0, 63, 0), b"invalid operands"),
         (("state_capture", 0, 1, 1), b"invalid operands"),
         (("state_commit", 0, 1, 1), b"invalid operands"),
-        (("trace_input", 0, 2), b"invalid operands"),
+        (("trace_input", 0, 9), b"invalid operands"),
+        (("trace_input", 0, 0, 1), b"invalid operands"),
+        (("trace_input", 0, 3), b"invalid operands"),
         (("file_call", 0, 1, -1), b"invalid operands"),
         (("file_call", 0, 1, 32), b"invalid operands"),
         (("file_call", 0, 61, 5), b"invalid operands"),
@@ -1562,6 +1565,155 @@ leaf-transition.aila::leaf reads Values[3]
     print(f"{profile}: transition contracts, property names and package output match the oracle on five analysis targets PASS", flush=True)
 
 
+def check_replay_reports(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    seed = work / "seed"
+    source = work / "replay-report.aila"
+    reference = work / "replay-report-reference"
+    image = work / f"replay-report-candidate{suffix}"
+    ordinary = work / f"replay-ordinary{suffix}"
+    gps = ROOT.parent / "examples/state-transport/src"
+    gps_source = gps / "main.aila"
+
+    def compare(path, data, *, require=(), arguments=(), plain=False):
+        for tool, target_flags, executable in ((seed, (), reference), (compiler, target, image)):
+            expect(run(tool, *flags, *target_flags, "--transition-report", path, "-o", executable), 0)
+        expected = run(reference, *arguments, input=data)
+        assert all(fragment in expected.stderr for fragment in require), expected
+        result = run(*runner, image, *arguments, input=data)
+        assert (result.returncode, result.stdout, result.stderr) == (expected.returncode, expected.stdout, expected.stderr), (
+            path, result, expected
+        )
+        if plain:
+            expect(run(compiler, *flags, *target, path, "-o", ordinary), 0)
+            result = run(*runner, ordinary, *arguments, input=data)
+            assert result.returncode == expected.returncode and result.stdout == expected.stdout, (path, result, expected)
+            assert b"AILSTATE\t" not in result.stderr and b"AILOBS\t" not in result.stderr, result
+        return expected
+
+    expect(run(seed, *flags, gps_source, "-o", reference), 0)
+    recorded = run(reference, "--emit")
+    assert recorded.returncode == 0 and not recorded.stderr, recorded
+    compare(gps_source, recorded.stdout, require=(
+        b"AILSTATE\t1\t266\t1\taccept_fix\tresult\t0\tcommitted\tstate-demo.fix\t1\n",
+        b"\tdelta\tLatest\tPosition\t0\t7\t1\tpoint\t[0,0]\t[70,1]\n",
+    ), plain=True)
+
+    (work / "transport.aila").write_text((gps / "transport.aila").read_text().replace(
+        "fix.measured_at > position.measured_at", "fix.measured_at >= position.measured_at"
+    ))
+    source.write_text(gps_source.read_text())
+    compare(source, recorded.stdout, require=(
+        b"StateProperty: equal_time_keeps_point\n",
+        b"AILSTATE\t2\t532\t2\taccept_fix\tresult\t-2205\taborted\tstate-demo.fix\t1\n",
+        b"\tdraft\tLatest\tPosition\t0\t7\t2\tpoint\t[70,1]\t[99,1]\n",
+    ), plain=True)
+
+    source.write_text("""
+record Detail { z: i64, a: i64 }
+record Reading { text: Bytes, value: Detail }
+state Latest[i64]: Reading;
+transition store(accepted: bool) -> i64
+    reads Latest[1]
+    writes Latest[1].{text,value}
+{
+    change Latest[1] as draft {
+        draft.text = Bytes("Bc");
+        draft.value = Detail { z: 0 - 2147483648 * 65536 * 65536, a: 2 };
+    }
+    if (!accepted) { throw -778; }
+    return 88;
+}
+Latest.seed(1, Reading { text: Bytes("A"), value: Detail { z: 1, a: 2 } });
+try { store(false); fail(); } catch (reason) { if (reason !== -778) { throw reason; } }
+write(store(true));
+""")
+    compare(source, b"", require=(
+        b"AILSTATE\t0\t0\t1\tstore\tresult\t-778\taborted\n",
+        b"\tdraft\tLatest\tReading\t0\t1\t1\ttext\t[65]\t[66,99]\n",
+        b"\tdelta\tLatest\tReading\t0\t1\t1\tvalue\t[2,1]\t[2,-9223372036854775808]\n",
+    ), plain=True)
+    if not target:
+        # Diagnostic failure cannot replace the original abort or the next
+        # committed return. Both attempts exercise the report lock.
+        with open("/dev/full", "wb") as failing_diagnostics:
+            result = subprocess.run([image], input=b"", stdout=subprocess.PIPE, stderr=failing_diagnostics, timeout=10)
+        assert result.returncode == 0 and result.stdout == b"X", result
+
+    declarations = """
+enum Outcome { Rejected, Accepted }
+record Decision schema "input.decision" version 1 { outcome @1: Outcome }
+record Incoming schema "input.event" version 1 { late @2: i64, decision @1: Decision }
+"""
+    source.write_text(declarations + """
+trace.write(Incoming { late: -4, decision: Decision { outcome: Outcome.Accepted } });
+""")
+    expect(run(seed, *flags, source, "-o", reference), 0)
+    frame = run(reference).stdout
+    assert frame.startswith(b"AILTR"), frame
+    report_values = """
+record OutcomeView schema "output.event" version 3 { late @2: i64, decision @1: Decision }
+const initialObservation = OutcomeView { late: 0, decision: Decision { outcome: Outcome.Rejected } };
+"""
+    source.write_text(declarations + report_values + """
+trace.observe(initialObservation);
+if (!trace.more() || !trace.more() || read() !== 90) { fail(); }
+const event = trace.read(Incoming);
+trace.observe(OutcomeView { late: event.late, decision: event.decision });
+write(65);
+""")
+    compare(source, frame[:1] + b"Z" + frame[1:], require=(
+        b"AILOBS\t0\t0\t1\toutput.event\t3\t{decision={outcome=Rejected}, late=0}\n",
+        f"AILOBS\t1\t{len(frame) + 1}\t2\toutput.event\t3\t{{decision={{outcome=Accepted}}, late=-4}}\n".encode(),
+    ), plain=True)
+
+    source.write_text(declarations + """
+const complete = trace.read(Incoming);
+trace.observe(complete);
+try { trace.read(Incoming); fail(); } catch (reason) { if (reason !== -2001) { throw reason; } }
+trace.observe(complete);
+""")
+    compare(source, frame + frame[:-1], require=(
+        f"AILOBS\t1\t{len(frame)}\t1\tinput.event\t1\t".encode(),
+        f"AILOBS\t1\t{len(frame)}\t2\tinput.event\t1\t".encode(),
+    ), plain=True)
+
+    source.write_text(declarations + """
+record Current schema "input.event" version 2 { late @2: i64, decision @1: Decision, quality @3: i64 }
+migrate Incoming -> Current using upgrade;
+function upgrade(old: Incoming) -> Current {
+    return Current { late: old.late, decision: old.decision, quality: 4 };
+}
+transition consume(current: Current) { if (current.quality !== 4) { throw -779; } }
+consume(trace.read(Current));
+""")
+    compare(source, frame, require=(
+        b"migration input.event@1->2:upgrade\n",
+        f"AILSTATE\t1\t{len(frame)}\t1\tconsume\tresult\t0\tcommitted\tinput.event\t1\n".encode(),
+    ), plain=True)
+
+    # A replacement stream starts at byte zero on every target. The legacy
+    # Linux emitter only counted bytes read from descriptor zero.
+    saved = work / "redirected replay"
+    saved.write_bytes(frame)
+    source.write_text(declarations + """
+const previous = trace.read(Incoming);
+trace.observe(previous);
+if (!trace.more() || argument(1, 1000) <= 0) { fail(); }
+inputFrom(1000);
+trace.observe(previous);
+trace.observe(trace.read(Incoming));
+""")
+    expect(run(compiler, *flags, *target, "--transition-report", source, "-o", image), 0)
+    value = b"input.event\t1\t{decision={outcome=Accepted}, late=-4}\n"
+    switched = run(*runner, image, saved, input=frame + b"X")
+    assert (switched.returncode, switched.stdout, switched.stderr) == (0, b"", (
+        f"AILOBS\t1\t{len(frame)}\t1\t".encode() + value
+        + b"AILOBS\t0\t0\t2\t" + value
+        + f"AILOBS\t1\t{len(frame)}\t3\t".encode() + value
+    )), switched
+    print(f"{profile} {target[-1] if target else X86_TARGET}: replay observations, commits, aborts and stream positions PASS", flush=True)
+
+
 def check_state_pressure(profile, work, compiler, flags):
     import resource
     import select
@@ -1824,6 +1976,7 @@ def check_source(profile, work, compiler):
     check_trace_inputs(profile, work, compiler, flags)
     check_trace_migrations(profile, work, compiler, flags)
     check_transition_contracts(profile, work, compiler, flags)
+    check_replay_reports(profile, work, compiler, flags)
     check_state_pressure(profile, work, compiler, flags)
     check_state_storage_reuse(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)

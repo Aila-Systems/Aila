@@ -1,5 +1,5 @@
 import { intersectsKeysOperation, watchesKeyOperation } from "../core/state_dependencies.aila";
-import { traceMoreOperation } from "../core/trace_format.aila";
+import { traceCountedReadOperation, traceMoreOperation, traceResetSourceOperation } from "../core/trace_format.aila";
 import { deniedStateKey, duplicateStateKey, failedStateProperty, stateBeforeHasOperation, stateBeforeSnapshotOperation,
     stateHasOperation, stateInsertOperation, stateSeedOperation } from "../core/state_operations.aila";
 import { stateEntryBefore, stateEntryField, stateEntryKey, stateEntryReplacement, transactionErrorField,
@@ -34,6 +34,9 @@ import { CoreBranches } from "./branches.aila";
 import { StateDependencyLowering } from "./state_dependencies.aila";
 import { TraceOutput } from "./trace_output.aila";
 import { TraceInputLowering } from "./trace_input.aila";
+import { ObservationReports } from "./replay_observations.aila";
+import { emitReplayNumber } from "./replay_text.aila";
+import { StateReplayCatalog } from "./replay_state.aila";
 import { beginStateTransaction, checkReadCaptureClosed, checkStateTransaction, emitStateObserver, requireStateValue as requireVisibleState,
     stateVisibleValue } from "./state_transactions.aila";
 
@@ -52,6 +55,10 @@ class ScalarLowering {
     stateDependencies: StateDependencyLowering;
     traceOutput: TraceOutput;
     traceInput: TraceInputLowering;
+    reportReplay: bool;
+    replayNumber: i64;
+    replayState: i64;
+    observations: ObservationReports;
     tracksReads: bool;
     overflow: i64;
     scopeDepth: i64;
@@ -63,7 +70,7 @@ class ScalarLowering {
     trackResources: bool;
     ownerScopes: HashMap<i64, i64>;
 
-    init(nodes: i64, base: i64, resources: bool, tracksReads: bool) {
+    init(nodes: i64, base: i64, resources: bool, tracksReads: bool, reportReplay: bool) {
         const branches = new CoreBranches();
         const functions = new HashMap<i64, i64> (nodes);
         const taskShapes = new HashMap<i64, i64> (nodes);
@@ -79,7 +86,11 @@ class ScalarLowering {
         self.observer = -1;
         self.stateDependencies = new StateDependencyLowering();
         self.traceOutput = new TraceOutput(nodes);
-        self.traceInput = new TraceInputLowering(nodes);
+        self.traceInput = new TraceInputLowering(nodes, reportReplay);
+        self.reportReplay = reportReplay;
+        self.replayNumber = -1;
+        self.replayState = -1;
+        self.observations = new ObservationReports(nodes);
         self.tracksReads = tracksReads;
         self.overflow = -1;
         self.scopeDepth = 0;
@@ -225,6 +236,74 @@ class ScalarLowering {
     public method finishTraceInput(use self, view tree: SyntaxTree, view facts: ScalarFacts, use core: CoreProgram, use entries: List<i64>) {
         (use self.traceInput).emitReaders(view tree, view facts, view self.functions, use core, use self.branches, use entries);
     }
+    public method requireSlot(use self, slot: i64, node: i64) {
+        if (!isCoreSlot(slot)) { self.overflow = node; throw -34; }
+    }
+
+    public method reportsReplay(view self) -> bool { return self.reportReplay; }
+
+    method requireReplayNumber(use self) -> i64 {
+        if (self.replayNumber < 0) { self.replayNumber = (use self.branches).newLabel(); }
+        return self.replayNumber;
+    }
+
+    public method observeTrace(use self, use core: CoreProgram, declaration: i64, value: i64) {
+        if (!self.reportReplay) { return; }
+        (use self).requireReplayNumber();
+        const label = (use self.observations).observer(use self.branches, declaration);
+        (use self.branches).invoke(use core, label, value, 1);
+    }
+
+    public method beginReportedTransition(use self, use core: CoreProgram) -> i64 {
+        // This handler survives source return statements and includes commit.
+        if (!self.reportReplay) { return -1; }
+        const aborted = (use self.branches).newLabel();
+        (use self.branches).openHandler(use core, aborted, 1);
+        return aborted;
+    }
+
+    method reportTransition(use self, use core: CoreProgram, node: i64, saved: i64, failed: bool) {
+        (use self).requireReplayNumber();
+        if (self.replayState < 0) { self.replayState = (use self.branches).newLabel(); }
+        (use self).requireSlot(saved + 4, node);
+        emit(use core, CoreOperation.Mov, saved, coreResultSlot(), 0);
+        const reported = (use self.branches).newLabel();
+        (use self.branches).openHandler(use core, reported, 1);
+        emit(use core, CoreOperation.Mov, saved + 1, self.stateSlot, 0);
+        if (failed) {
+            emit(use core, CoreOperation.Mov, saved + 2, saved, 0);
+            emit(use core, CoreOperation.Lit, saved + 3, 1, 0);
+        } else {
+            emit(use core, CoreOperation.Lit, saved + 2, 0, 0);
+            emit(use core, CoreOperation.Lit, saved + 3, 0, 0);
+        }
+        emit(use core, CoreOperation.Lit, saved + 4, node, 0);
+        (use self.branches).invoke(use core, self.replayState, saved + 1, 4);
+        emit(use core, CoreOperation.Endtry, 0, 0, 0);
+        (use self.branches).bind(view core, reported);
+    }
+
+    public method endReportedTransition(use self, use core: CoreProgram, node: i64, saved: i64, aborted: i64) {
+        emit(use core, CoreOperation.Endtry, 0, 0, 0);
+        (use self).reportTransition(use core, node, saved, false);
+        emit(use core, CoreOperation.Mov, coreResultSlot(), saved, 0);
+        emit(use core, CoreOperation.Ret, 0, 0, 0);
+        (use self.branches).bind(view core, aborted);
+        (use self).reportTransition(use core, node, saved, true);
+        emit(use core, CoreOperation.Throw, saved, 0, 0);
+    }
+
+    public method finishReplay(use self, view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts,
+        use core: CoreProgram, use entries: List<i64>) {
+            if (self.replayNumber < 0) { return; }
+            emitReplayNumber(use core, use self.branches, self.replayNumber, use entries);
+            (use self.observations).finish(view tree, view facts, use core, use self.branches, use entries, self.replayNumber);
+            if (self.replayState >= 0) {
+                const catalog = new StateReplayCatalog(view units, view tree, view facts, self.replayState, self.replayNumber);
+                (use catalog).finish(view tree, view facts, view self.functions, use core, use self.branches, use entries);
+            }
+        }
+
     public method visibleState(use self, use core: CoreProgram, entry: i64, target: i64) {
         stateVisibleValue(use core, use self.branches, entry, target);
     }
@@ -234,10 +313,6 @@ class ScalarLowering {
     public method assertTransaction(use self, use core: CoreProgram, scratch: i64) {
         checkStateTransaction(use core, use self.branches, self.stateSlot, scratch);
     }
-    public method requireSlot(use self, slot: i64, node: i64) {
-        if (!isCoreSlot(slot)) { self.overflow = node; throw -34; }
-    }
-
     public method returnFromCallable(use self, use core: CoreProgram) {
         if (self.stateExit >= 0) { (use self.branches).jump(use core, self.stateExit); }
         else { emit(use core, CoreOperation.Ret, 0, 0, 0); }
@@ -963,6 +1038,7 @@ function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: Sca
         if (kind === ScalarCall.TraceWrite || kind === ScalarCall.TraceObserve) {
             lowerValue(view file, view tree, view facts, use lowering, use core, tree.second(node), target);
             if (kind === ScalarCall.TraceWrite) { (use lowering).writeTrace(use core, facts.callTarget(node), target); }
+            else { (use lowering).observeTrace(use core, facts.callTarget(node), target); }
             emit(use core, CoreOperation.Lit, target, 0, 0);
             return;
         }
@@ -972,7 +1048,12 @@ function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: Sca
             return;
         }
 
-        if (kind === ScalarCall.Read) { emit(use core, CoreOperation.Read, target, 0, 0); return; }
+        if (kind === ScalarCall.Read) {
+            if (lowering.reportsReplay()) {
+                emit(use core, CoreOperation.TraceInput, target, traceCountedReadOperation(), 0);
+            } else { emit(use core, CoreOperation.Read, target, 0, 0); }
+            return;
+        }
         if (kind === ScalarCall.ProcessId) { emit(use core, CoreOperation.ProcessId, target, 0, 0); return; }
         if (kind === ScalarCall.Fail) {
             emit(use core, CoreOperation.Fail, 0, 0, 0);
@@ -986,7 +1067,9 @@ function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: Sca
             if (kind === ScalarCall.OutputTo) { operation = CoreOperation.Out; }
             lowerValue(view file, view tree, view facts, use lowering, use core, argumentNode, target);
             emit(use core, operation, target, 0, 0);
-            emit(use core, CoreOperation.Lit, target, 0, 0);
+            if (kind === ScalarCall.InputFrom && lowering.reportsReplay()) {
+                emit(use core, CoreOperation.TraceInput, target, traceResetSourceOperation(), 0);
+            } else { emit(use core, CoreOperation.Lit, target, 0, 0); }
             return;
         }
         if (kind === ScalarCall.RawHostCall) {
@@ -1736,11 +1819,13 @@ function lowerCallable(view file: SourceFile, view tree: SyntaxTree, view facts:
         }
         let firstTemporary = coreFirstArgumentSlot() + facts.parameterCount(node);
         const transition = transitionDeclaration(tree.kind(node));
+        let aborted = -1;
         if (transition || stateHelperDeclaration(view tree, node)) {
             (use lowering).enterStateCallable(node, firstTemporary, transition);
             if (transition) {
                 (use lowering).requireSlot(firstTemporary + 1, node);
                 beginStateTransaction(use core, firstTemporary, firstTemporary + 1);
+                aborted = (use lowering).beginReportedTransition(use core);
             }
             firstTemporary = firstTemporary + 1;
         }
@@ -1748,8 +1833,9 @@ function lowerCallable(view file: SourceFile, view tree: SyntaxTree, view facts:
         emit(use core, CoreOperation.Lit, coreResultSlot(), 0, 0);
         (use lowering).finishReturn(view core, node);
         if (transition) { lowerTransitionEpilogue(view facts, use lowering, use core, node, firstTemporary); }
+        if (aborted >= 0) { (use lowering).endReportedTransition(use core, node, firstTemporary, aborted); }
+        else { emit(use core, CoreOperation.Ret, 0, 0, 0); }
         (use lowering).enterStateCallable(-1, -1, false);
-        emit(use core, CoreOperation.Ret, 0, 0, 0);
         (use lowering).constructorBody(false);
     }
 
@@ -1810,11 +1896,11 @@ function lowerNativeWorker(view facts: ScalarFacts, use core: CoreProgram, decla
 }
 
 export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts,
-    use core: CoreProgram, use entries: List<i64>) -> UnitDiagnostic {
+    use core: CoreProgram, use entries: List<i64>, reportReplay: bool) -> UnitDiagnostic {
         let base = 0;
         if (usesResultSlot(view tree, view facts)) { base = coreFirstArgumentSlot(); }
         const lowering = new ScalarLowering(tree.count() + facts.protocolTargetCount(), base, usesDescriptorRuntime(view tree, view facts),
-            facts.tracksStateReads());
+            facts.tracksStateReads(), reportReplay);
         const nativeWorkers = new List<i64> (tree.count());
         const noLoop = LoopLabels { head: -1, exit: -1, handlers: 0, scope: 0 };
         let unit = 0;
@@ -1825,6 +1911,10 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                 if (identity !== -1) { declareCompositeEquality(view tree, view facts, use lowering, identity); }
                 if (tree.kind(comparison) === SyntaxKind.StateDraft && facts.draftReference(comparison) >= 0) {
                     declareCompositeEquality(view tree, view facts, use lowering, facts.typeIdentity(comparison));
+                }
+                if (reportReplay && tree.kind(comparison) === SyntaxKind.State) {
+                    const identity = facts.typeIdentity(tree.third(comparison));
+                    if (identity >= 0) { declareCompositeEquality(view tree, view facts, use lowering, identity); }
                 }
                 if (facts.callKind(comparison) === ScalarCall.ObjectMethod) {
                     const callee = facts.callTarget(comparison);
@@ -1924,6 +2014,7 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
             (use lowering).finishStateDependencies(use core, use entries);
             (use lowering).finishTraceOutput(view tree, view facts, use core, use entries);
             (use lowering).finishTraceInput(view tree, view facts, use core, use entries);
+            (use lowering).finishReplay(view units, view tree, view facts, use core, use entries);
             lowering.resolve(use core);
             return lowering.checkOwners(view units, view tree, view core, view entries);
         } catch (error) {
