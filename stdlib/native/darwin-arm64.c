@@ -9,7 +9,9 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -227,6 +229,17 @@ struct directory_reader {
 };
 
 static struct directory_reader *directories;
+static atomic_flag directory_lock = ATOMIC_FLAG_INIT;
+static atomic_flag descriptor_lock = ATOMIC_FLAG_INIT;
+
+static void lock_flag(atomic_flag *lock)
+{
+    while (atomic_flag_test_and_set_explicit(lock, memory_order_acquire))
+        sched_yield();
+}
+
+void aila_lock_descriptors(void) { lock_flag(&descriptor_lock); }
+void aila_unlock_descriptors(void) { atomic_flag_clear_explicit(&descriptor_lock, memory_order_release); }
 
 static struct directory_reader *directory_reader(int fd)
 {
@@ -304,7 +317,7 @@ static int64_t read_directory(int fd, unsigned char *output, size_t capacity)
     }
 }
 
-static int64_t open_pipe(int *ends, int64_t flags)
+static int64_t open_pipe_locked(int *ends, int64_t flags)
 {
     if (flags != 0x80000)
         return -22;
@@ -316,6 +329,26 @@ static int64_t open_pipe(int *ends, int64_t flags)
     close(ends[0]);
     close(ends[1]);
     return error;
+}
+
+static int64_t open_pipe(int *ends, int64_t flags)
+{
+    aila_lock_descriptors();
+    const int64_t result = open_pipe_locked(ends, flags);
+    aila_unlock_descriptors();
+    return result;
+}
+
+static int64_t fork_command(void)
+{
+    // The child can only inherit descriptors whose close-on-exec setup
+    // already completed. Both flags are held by the thread calling fork.
+    aila_lock_descriptors();
+    lock_flag(&directory_lock);
+    const int64_t result = status(fork());
+    atomic_flag_clear_explicit(&directory_lock, memory_order_release);
+    aila_unlock_descriptors();
+    return result;
 }
 
 static int64_t descriptor_control(int fd, int64_t operation, int64_t value)
@@ -487,13 +520,21 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
         return status(fchmod((int)a, (mode_t)b));
     case 56:
         return open_path(a, (const char *)(intptr_t)b, c, (mode_t)d);
-    case 57:
+    case 57: {
+        lock_flag(&directory_lock);
         close_directory((int)a);
-        return status(close((int)a));
+        const int64_t result = status(close((int)a));
+        atomic_flag_clear_explicit(&directory_lock, memory_order_release);
+        return result;
+    }
     case 59:
         return open_pipe((int *)(intptr_t)a, b);
-    case 61:
-        return read_directory((int)a, (void *)(intptr_t)b, (size_t)c);
+    case 61: {
+        lock_flag(&directory_lock);
+        const int64_t result = read_directory((int)a, (void *)(intptr_t)b, (size_t)c);
+        atomic_flag_clear_explicit(&directory_lock, memory_order_release);
+        return result;
+    }
     case 63:
         return status(read((int)a, (void *)(intptr_t)b, (size_t)c));
     case 64:
@@ -527,6 +568,9 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
         _exit((int)a); // child setup failed after fork
     case 94:
         exit((int)a);
+    case 98:
+        return aila_darwin_wait_word((const void *)(intptr_t)a, b, c,
+                                     (const struct timespec *)(intptr_t)d);
     case 101:
         return status(nanosleep((const struct timespec *)(intptr_t)a, NULL));
     case 113:
@@ -545,7 +589,7 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
         return grow_buffer((void *)(intptr_t)a, (size_t)b, (size_t)c);
     case 220:
         if (a != 17 || b || c || d || e) return -22;
-        return status(fork());
+        return fork_command();
     case 221:
         return status(execve((const char *)(intptr_t)a, (char *const *)(intptr_t)b, (char *const *)(intptr_t)c));
     case 222:
@@ -563,6 +607,13 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
         const int size = aila_resolve_host_path((const char *)(intptr_t)a, (char *)(intptr_t)b, (size_t)c);
         return size < 0 ? linux_error() : size + 1;
     }
+    case 1004:
+        return aila_darwin_start_worker((uintptr_t)a, (void *)(intptr_t)b,
+                                        (void *)(intptr_t)c, (uintptr_t *)(intptr_t)d);
+    case 1005:
+        return aila_darwin_wait_worker((uintptr_t)a);
+    case 1006:
+        return aila_darwin_retire_worker((uintptr_t)a);
 #if defined(AILA_DARWIN_FFI)
     case 1002:
         return ffi_call(a, b, c, (int64_t *)(intptr_t)d);

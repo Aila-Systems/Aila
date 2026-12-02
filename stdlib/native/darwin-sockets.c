@@ -77,11 +77,17 @@ static int64_t open_socket(int64_t family, int64_t flags, int64_t protocol)
     const int host_family = host_socket_family(family);
     if (host_family < 0)
         return host_family;
+    int type;
     if (flags == (linux_nonblocking_cloexec | linux_stream))
-        return configure_socket(socket(host_family, SOCK_STREAM, 0));
-    if (flags == (linux_nonblocking_cloexec | linux_datagram))
-        return configure_socket(socket(host_family, SOCK_DGRAM, 0));
-    return -22;
+        type = SOCK_STREAM;
+    else if (flags == (linux_nonblocking_cloexec | linux_datagram))
+        type = SOCK_DGRAM;
+    else
+        return -22;
+    aila_lock_descriptors();
+    const int64_t result = configure_socket(socket(host_family, type, 0));
+    aila_unlock_descriptors();
+    return result;
 }
 
 static int64_t endpoint_call(int fd, const void *input, int64_t size, bool connect_socket)
@@ -195,9 +201,13 @@ int64_t aila_darwin_socket_call(int64_t a, int64_t b, int64_t c, int64_t d,
     case 210: // shutdown
         if (b != 1) return -22;
         return status(shutdown(fd, SHUT_WR));
-    case 242: // accept4
+    case 242: { // accept4
         if (b != 0 || c != 0 || d != linux_nonblocking_cloexec) return -22;
-        return configure_socket(accept(fd, NULL, NULL));
+        aila_lock_descriptors();
+        const int64_t result = configure_socket(accept(fd, NULL, NULL));
+        aila_unlock_descriptors();
+        return result;
+    }
     default:
         return -38;
     }

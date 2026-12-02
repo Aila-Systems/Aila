@@ -5743,7 +5743,7 @@ match spawn worker(give left, give right) {
     print(f"{profile}: checked task arm syntax on five targets and {len(cases)} reference diagnostics PASS", flush=True)
 
 
-def check_task_output_exhaustion(work, compiler, flags, *, target, runner):
+def check_task_output_exhaustion(work, compiler, flags, *, target, runner, fixture_compile=None):
     import resource
     import select
 
@@ -5768,7 +5768,7 @@ try { join(worker); fail(); }
 catch (error) { if (error !== -22) { throw error; } }
 write(join(spawn nextByte()));
 """)
-    expect(run(compiler, *target, *flags, source, "-o", image), 0)
+    compile_runtime_fixture(compiler, source, image, target, fixture_compile, *flags)
     with subprocess.Popen([*runner, image], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         try:
             assert select.select([child.stderr], [], [], 5)[0], child.poll()
@@ -5783,7 +5783,7 @@ write(join(spawn nextByte()));
                 child.kill()
 
 
-def check_task_values(profile, work, compiler, flags, *, target, runner):
+def check_task_values(profile, work, compiler, flags, *, target, runner, fixture_compile=None):
     manifest = work / "task-values.toml"
     manifest.write_text('[package]\nname = "task-values"\nversion = "0.1.0"\nmode = "safe"\n'
                         'trusted-adapters = ["std/bytes"]\n')
@@ -5791,7 +5791,10 @@ def check_task_values(profile, work, compiler, flags, *, target, runner):
     shutil.copyfile(ROOT / "tests/task_values.aila", source)
     image = work / "task-values"
     for tool, target_args, prefix in ((work / "seed", (), ()), (compiler, target, runner)):
-        expect(run(tool, *target_args, *flags, "--manifest-path", manifest, source, "-o", image), 0)
+        if fixture_compile is not None and tool == compiler:
+            fixture_compile(tool, source, image, *flags, "--manifest-path", manifest)
+        else:
+            expect(run(tool, *target_args, *flags, "--manifest-path", manifest, source, "-o", image), 0)
         expect(run(*prefix, image), 0, stdout=b"payloads ok\n")
 
     rejected = (
@@ -5811,7 +5814,7 @@ def check_task_values(profile, work, compiler, flags, *, target, runner):
     print(f"{profile} {target[-1] if target else X86_TARGET}: Bytes, Buffer, record and sum snapshots, restoration and ownership PASS", flush=True)
 
 
-def check_task_value_pressure(work, compiler, flags, *, target, runner):
+def check_task_value_pressure(work, compiler, flags, *, target, runner, fixture_compile=None):
     import resource
     import select
 
@@ -5860,7 +5863,7 @@ write(join(spawn idle()));
     # With a native thread, each empty clone contributes just one worker
     # context mapping. A QEMU host thread can reserve additional mappings.
     if not runner:
-        expect(run(compiler, *target, *flags, source, "-o", image), 0)
+        compile_runtime_fixture(compiler, source, image, target, fixture_compile, *flags)
         limited(1, b"+", b"AB")
 
     source.write_text("""\
@@ -5890,12 +5893,12 @@ match spawn produced() {
     NotStarted(reason) { throw reason; }
 }
 """)
-    expect(run(compiler, *target, *flags, source, "-o", image), 0)
+    compile_runtime_fixture(compiler, source, image, target, fixture_compile, *flags)
     limited(0, b"+", b"")
     limited(0, b"-", b"")
 
 
-def check_task_descriptor_lifetimes(profile, work, compiler, flags, *, target, runner):
+def check_task_descriptor_lifetimes(profile, work, compiler, flags, *, target, runner, fixture_compile=None):
     import select
 
     with TemporaryDirectory(prefix="task-descriptors-", dir=work) as directory:
@@ -5916,9 +5919,12 @@ def check_task_descriptor_lifetimes(profile, work, compiler, flags, *, target, r
             return {entry.name: os.readlink(entry) for entry in Path(f"/proc/{child.pid}/fd").iterdir()}
 
         for tool, target_args, prefix in ((work / "seed", (), ()), (compiler, target, runner)):
-            built = run(tool, *target_args, *flags, "--manifest-path", manifest, source, "-o", image)
-            assert built.returncode == 0 and not built.stdout, built
-            assert set(built.stderr.splitlines()) <= {b"Trusted adapter: std/bytes", b"Trusted adapter: std/socket"}, built
+            if fixture_compile is not None and tool == compiler:
+                fixture_compile(tool, source, image, *flags, "--manifest-path", manifest)
+            else:
+                built = run(tool, *target_args, *flags, "--manifest-path", manifest, source, "-o", image)
+                assert built.returncode == 0 and not built.stdout, built
+                assert set(built.stderr.splitlines()) <= {b"Trusted adapter: std/bytes", b"Trusted adapter: std/socket"}, built
             with subprocess.Popen([*prefix, image], cwd=fixture, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as child:
                 try:
@@ -5943,7 +5949,7 @@ def check_task_descriptor_lifetimes(profile, work, compiler, flags, *, target, r
     print(f"{profile} {target[-1] if target else X86_TARGET}: descriptor roundtrips and grouped cleanup PASS", flush=True)
 
 
-def check_task_descriptor_pressure(work, compiler, flags, *, target, runner):
+def check_task_descriptor_pressure(work, compiler, flags, *, target, runner, fixture_compile=None):
     import resource
     import select
 
@@ -5975,7 +5981,7 @@ match spawn produceFile() {
 writeError("file retired\\n");
 if (read() !== 43) { fail(); }
 """)
-    expect(run(compiler, *target, *flags, source, "-o", image), 0)
+    compile_runtime_fixture(compiler, source, image, target, fixture_compile, *flags)
 
     def marker(child, expected):
         assert select.select([child.stderr], [], [], 5)[0], child.poll()
@@ -6007,7 +6013,7 @@ if (read() !== 43) { fail(); }
                     child.kill()
 
 
-def check_checked_scalar_tasks(profile, work, compiler, flags, *, target, runner):
+def check_checked_scalar_tasks(profile, work, compiler, flags, *, target, runner, fixture_compile=None):
     seed = work / "seed"
     source = work / "checked-scalar-tasks.aila"
     image = work / "checked-scalar-tasks"
@@ -6141,7 +6147,10 @@ match spawn worker() {
     for name, mode, stdout, stderr, text in cases:
         source.write_text(text)
         for tool, target_args, prefix in ((seed, (), ()), (compiler, target, runner)):
-            expect(run(tool, *mode, *target_args, *flags, source, "-o", image), 0)
+            if fixture_compile is not None and tool == compiler:
+                fixture_compile(tool, source, image, *mode, *flags)
+            else:
+                expect(run(tool, *mode, *target_args, *flags, source, "-o", image), 0)
             result = run(*prefix, image)
             assert (result.returncode, result.stdout, result.stderr) == (0, stdout, stderr), (name, result)
 
@@ -6248,7 +6257,7 @@ def check_safe_sources(profile, work, compiler, flags):
           flush=True)
 
 
-def check_source_queues(profile, work, compiler, flags, *, target=(), runner=()):
+def check_source_queues(profile, work, compiler, flags, *, target=(), runner=(), fixture_compile=None):
     with TemporaryDirectory(prefix="queue-sdk-", dir=work) as directory:
         package = Path(directory)
         manifest = package / "aila.toml"
@@ -6258,12 +6267,15 @@ def check_source_queues(profile, work, compiler, flags, *, target=(), runner=())
         for name in ("job-queue", "semaphore"):
             shutil.copyfile(ROOT.parent / f"stdlib/tests/{name}.aila", source)
             for tool, target_args, prefix in ((work / "seed", (), ()), (compiler, target, runner)):
-                expect(run(tool, *target_args, *flags, "--manifest-path", manifest, source, "-o", image), 0)
+                if fixture_compile is not None and tool == compiler:
+                    fixture_compile(tool, source, image, *flags, "--manifest-path", manifest)
+                else:
+                    expect(run(tool, *target_args, *flags, "--manifest-path", manifest, source, "-o", image), 0)
                 expect(run(*prefix, image), 0)
     print(f"{profile} {target[-1] if target else X86_TARGET}: SDK queue and semaphore behavior matches the reference", flush=True)
 
 
-def check_source_tasks(profile, work, compiler, flags, *, target=(), runner=()):
+def check_source_tasks(profile, work, compiler, flags, *, target=(), runner=(), fixture_compile=None):
     threaded = ROOT.parent / "tests/native/threads.aila"
     source = work / "source-tasks.aila"
     worker = work / "source-tasks-worker.aila"
@@ -6279,7 +6291,10 @@ def check_source_tasks(profile, work, compiler, flags, *, target=(), runner=()):
 
     def execute(path, expected, *arguments):
         for tool, target_args, prefix in ((seed, (), ()), (compiler, target, runner)):
-            expect(run(tool, *target_args, *flags, path, "-o", image), 0)
+            if fixture_compile is not None and tool == compiler:
+                fixture_compile(tool, path, image, *flags)
+            else:
+                expect(run(tool, *target_args, *flags, path, "-o", image), 0)
             result = run(*prefix, image, *arguments)
             assert (result.returncode, result.stdout, result.stderr) == expected, result
 
@@ -6348,25 +6363,25 @@ write(checked(1, 2, 3, 4, 5, 6, 7, 8));
     source.write_text("function worker() { return 65; } write(join(spawn worker()));")
     previous = b"previous executable"
     image.write_bytes(previous)
-    for unavailable, code in (
-        ("aarch64-apple-darwin", "TARGET002"),
-    ):
-        for tool in (seed, compiler):
-            expect(run(tool, *flags, "--target", unavailable, "--check", source), 0)
-        result = run(compiler, *flags, "--target", unavailable, "--diagnostics=json", source, "-o", image)
-        assert result.returncode == 2 and not result.stdout, result
-        assert json.loads(result.stderr)["code"] == code, result
-        assert image.read_bytes() == previous, result
+    darwin = "aarch64-apple-darwin"
+    unconfigured = dict(os.environ, SDKROOT=str(work / "missing-sdk"))
+    unconfigured.pop("DARWIN_ZIG", None)
+    for tool in (seed, compiler):
+        expect(run(tool, *flags, "--target", darwin, "--check", source), 0)
+    result = run(compiler, *flags, "--target", darwin, "--diagnostics=json", source, "-o", image, env=unconfigured)
+    assert result.returncode == 2 and not result.stdout, result
+    assert json.loads(result.stderr)["code"] == "TARGET002", result
+    assert image.read_bytes() == previous, result
     if not target and not runner:
         check_task_syntax(profile, work, compiler, flags)
         check_safe_sources(profile, work, compiler, flags)
-    check_task_output_exhaustion(work, compiler, flags, target=target, runner=runner)
-    check_checked_scalar_tasks(profile, work, compiler, flags, target=target, runner=runner)
-    check_task_values(profile, work, compiler, flags, target=target, runner=runner)
-    check_task_value_pressure(work, compiler, flags, target=target, runner=runner)
-    check_task_descriptor_lifetimes(profile, work, compiler, flags, target=target, runner=runner)
-    check_task_descriptor_pressure(work, compiler, flags, target=target, runner=runner)
-    check_source_queues(profile, work, compiler, flags, target=target, runner=runner)
+    check_task_output_exhaustion(work, compiler, flags, target=target, runner=runner, fixture_compile=fixture_compile)
+    check_checked_scalar_tasks(profile, work, compiler, flags, target=target, runner=runner, fixture_compile=fixture_compile)
+    check_task_values(profile, work, compiler, flags, target=target, runner=runner, fixture_compile=fixture_compile)
+    check_task_value_pressure(work, compiler, flags, target=target, runner=runner, fixture_compile=fixture_compile)
+    check_task_descriptor_lifetimes(profile, work, compiler, flags, target=target, runner=runner, fixture_compile=fixture_compile)
+    check_task_descriptor_pressure(work, compiler, flags, target=target, runner=runner, fixture_compile=fixture_compile)
+    check_source_queues(profile, work, compiler, flags, target=target, runner=runner, fixture_compile=fixture_compile)
     print(f"{profile} {target[-1] if target else X86_TARGET}: raw source tasks, staged arguments and {len(errors)} diagnostics PASS", flush=True)
 
 
