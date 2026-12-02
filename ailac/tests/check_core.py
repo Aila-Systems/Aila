@@ -2261,6 +2261,7 @@ def check_source(profile, work, compiler):
     check_class_sources(profile, work, compiler, flags)
     check_inheritance_sources(profile, work, compiler, flags)
     check_protocol_sources(profile, work, compiler, flags)
+    check_object_api_reports(profile, work, compiler, flags)
     check_method_effects(profile, work, compiler, flags)
     check_object_ownership(profile, work, compiler, flags)
     check_byte_sources(profile, work, compiler, flags)
@@ -3600,6 +3601,92 @@ class Child extends Base { init() { super.init(); } public override method run(v
         assert actual["range"]["start"] == expected["range"]["start"], (program, actual, expected)
         assert binary.read_bytes() == previous, binary
     print(f"{profile}: {len(errors)} matching inheritance diagnostics PASS", flush=True)
+
+
+def check_object_api_reports(profile, work, compiler, flags):
+    seed = work / "seed"
+    source = work / "object-api.aila"
+    base = work / "object-api-base"
+    app = work / "object-api-app"
+    for package in (base, app):
+        (package / "src").mkdir(parents=True, exist_ok=True)
+    (base / "aila.toml").write_text('[package]\nname = "api-base"\nversion = "0.1.0"\n')
+    (base / "src/lib.aila").write_text("""export protocol Measure {
+    method value(view self) -> i64;
+}
+export open class Base {
+    init() {}
+    public virtual method value(view self) -> i64 { return 65; }
+}
+impl Measure for Base;
+""")
+    manifest = app / "aila.toml"
+    manifest.write_text('[package]\nname = "api-client"\nversion = "0.1.0"\n'
+                        '[dependencies]\nbase = { path = "../object-api-base" }\n')
+    (app / "src/main.aila").write_text("""import { Base as Parent, Measure as Scale } from "base";
+class Child extends Parent {
+    init() { super.init(); }
+    public override method value(view self) -> i64 { return super.value() + 1; }
+    public method viewBase(view self, view value: Parent) -> i64 { return value.value(); }
+}
+function throughProtocol(view value: Scale) -> i64 { return value.value(); }
+const a: Child = new Child();
+const b: Parent = new Parent();
+write(a.viewBase(view b));
+write(throughProtocol(view a));
+""")
+    typed = """id Key;
+record Pair { key: Key, cell: i64 }
+state Rows[Key]: Pair;
+protocol Check {
+    method observe(view self, input: Pair, n: i64, v: Result<i64, Bytes>) -> Option<Pair>;
+}
+open class Empty {}
+class Item extends Empty {
+    init() { super.init(); }
+    method privatePart(view self) -> i64 { return 65; }
+    public method check(view self, input: Pair, other: Key) -> i64
+        reads Rows[input.key], Rows[other], Rows[Key(-5)] writes Rows[input.key].{key, cell}
+    { return Rows.has(other); }
+    public method types(view self, use b: Buffer<Byte>, use list: List<i64>, view keys: HashMap<Bytes, i32>) -> Result<i64, Bytes> {
+        return Result<i64, Bytes>.Ok(self.privatePart());
+    }
+    public method report(view self, letter: i64) io { write(letter); }
+}
+#[if target=windows]
+class WindowsProbe { public method value(view self) -> i64 { return 66; } }
+#[else]
+class PosixProbe { public method value(view self) -> i64 { return 65; } }
+#[endif]
+"""
+    future_base = """class Early extends Later { init() { super.init(); } }
+open class Later { public virtual method ping(view self) { return 65; } }
+const a = new Early();
+write(a.ping());
+"""
+    targets = (X86_TARGET, "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+               "x86_64-pc-windows-msvc", "aarch64-apple-darwin")
+
+    def rows(result):
+        assert result.returncode == 0 and not result.stderr, result
+        report = [json.loads(line) for line in result.stdout.splitlines()]
+        assert all(row["version"] == 1 for row in report), report
+        return sorted(json.dumps(row, sort_keys=True) for row in report)
+
+    def compare(arguments, run_targets):
+        for target in run_targets:
+            command = (*flags, "--target", target, "--object-api", *arguments)
+            expected = rows(run(seed, *command))
+            actual = rows(run(compiler, *command))
+            assert actual == expected, (arguments, target, sorted(set(actual) - set(expected)),
+                                        sorted(set(expected) - set(actual)))
+
+    for program in (typed, future_base, "write(65);"):
+        source.write_text(program)
+        compare((source,), targets)
+    compare((ROOT.parent / "tests/native/object-state.aila",), targets)
+    compare(("--package", "--manifest-path", manifest), targets)
+    print(f"{profile}: object API rows match for five programs and five analysis targets PASS", flush=True)
 
 
 def check_method_effects(profile, work, compiler, flags):
