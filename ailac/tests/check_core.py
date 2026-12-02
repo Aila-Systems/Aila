@@ -4373,6 +4373,177 @@ write(join(spawn nextByte()));
                 child.kill()
 
 
+def check_checked_scalar_tasks(profile, work, compiler, flags, *, target, runner):
+    seed = work / "seed"
+    source = work / "checked-scalar-tasks.aila"
+    image = work / "checked-scalar-tasks"
+    manifest = work / "checked-scalar-tasks.toml"
+    manifest.write_text('[package]\nname = "checked-scalar-tasks"\nversion = "0.1.0"\nmode = "safe"\n')
+    safe = ("--manifest-path", manifest)
+    cases = (
+        ("typed result, nested launch rejection and loop exit", safe, b'AB', b'', """\
+enum Mark { Empty, Ready }
+function leaf(value: i16) -> i16 { return value + 1i16; }
+function mark(value: Mark) -> Mark { return value; }
+function worker(value: i16) -> i16 {
+    match spawn leaf(value) {
+        Started(inner) { return join(give inner); }
+        NotStarted(reason) {
+            if (reason !== -1014) { throw reason; }
+            return value;
+        }
+    }
+}
+function checked() -> i16 {
+    match spawn worker(65i16) {
+        Started(job) {
+            while (true) { break; }
+            return join(give job);
+        }
+        NotStarted(reason) { throw reason; }
+    }
+}
+write(i64(checked()));
+match spawn mark(Mark.Ready) {
+    Started(job) {
+        match join(give job) {
+            Mark.Empty { fail(); }
+            Mark.Ready { write(66); }
+        }
+    }
+    NotStarted(reason) { throw reason; }
+}
+type Stamp = distinct u64;
+function echoStamp(value: Stamp) -> Stamp { return value; }
+match spawn echoStamp(Stamp(0xffffffffffffffffu64)) {
+    Started(job) {
+        const result = join(give job);
+        if ((result as u64) !== 0xffffffffffffffffu64) { fail(); }
+    }
+    NotStarted(reason) { throw reason; }
+}
+function echoReal(value: f64) -> f64 { return value; }
+match spawn echoReal(41.5) {
+    Started(job) { if (join(give job) !== 41.5) { fail(); } }
+    NotStarted(reason) { throw reason; }
+}
+"""),
+        ("ordered wait and unwind", safe, b'DEF', b'error discarding a task during cleanup: -9223372036854775808\n', """\
+function worker(value) {
+    if (value === 1) { throw 0; }
+    if (value === 2) { throw 99; }
+    if (value === 3) { throw -9223372036854775808i64; }
+    write(64 + value);
+    return value;
+}
+function argumentFault() { throw 38; }
+try {
+    match spawn worker(argumentFault()) {
+        Started(task) { join(give task); fail(); }
+        NotStarted(reason) { writeError("must bypass NotStarted\\n"); throw reason; }
+    }
+    fail();
+} catch (reason) { if (reason !== 38) { throw reason; } }
+try {
+    match spawn worker(1) {
+        Started(first) {
+            match spawn worker(4) {
+                Started(second) {
+                    match spawn worker(2) {
+                        Started(third) { join all(give first, give second, give third); fail(); }
+                        NotStarted(reason) { throw reason; }
+                    }
+                }
+                NotStarted(reason) { throw reason; }
+            }
+        }
+        NotStarted(reason) { throw reason; }
+    }
+} catch (reason) { if (reason !== 0) { throw reason; } }
+try {
+    match spawn worker(3) {
+        Started(task) { throw 41; }
+        NotStarted(reason) { throw reason; }
+    }
+} catch (reason) {
+    if (reason !== 41) { throw reason; }
+    write(69);
+}
+match spawn worker(6) {
+    Started(task) {
+        if (join all(give task) !== 0) { fail(); }
+    }
+    NotStarted(reason) { throw reason; }
+}
+match spawn worker(1) {
+    Started(task) {
+        try { const ignored = join(give task); fail(); }
+        catch (reason) { if (reason !== 0) { throw reason; } }
+    }
+    NotStarted(reason) { throw reason; }
+}
+"""),
+        ("recoverable refusal and reuse", (), b'A', b'', """\
+function worker() { return 65; }
+let slot = 0;
+while (slot < 64) {
+    memory[slot] = spawn worker();
+    slot = slot + 1;
+}
+match spawn worker() {
+    Started(task) { join(give task); fail(); }
+    NotStarted(reason) { if (reason !== -11) { throw reason; } }
+}
+while (slot > 0) {
+    slot = slot - 1;
+    join(memory[slot]);
+}
+match spawn worker() {
+    Started(task) { write(join(give task)); }
+    NotStarted(reason) { throw reason; }
+}
+"""),
+    )
+    for name, mode, stdout, stderr, text in cases:
+        source.write_text(text)
+        for tool, target_args, prefix in ((seed, (), ()), (compiler, target, runner)):
+            expect(run(tool, *mode, *target_args, *flags, source, "-o", image), 0)
+            result = run(*prefix, image)
+            assert (result.returncode, result.stdout, result.stderr) == (0, stdout, stderr), (name, result)
+
+    definition = "function worker() { return 65; }\n"
+    errors = (
+        (definition + "match spawn worker() { Started(job) { if (read() === 0) { join(give job); } } NotStarted(reason) { throw reason; } }", "TASK002"),
+        (definition + "function abandon() { match spawn worker() { Started(job) { return 9; } NotStarted(reason) { throw reason; } } }", "TASK002"),
+        (definition + "while (true) { match spawn worker() { Started(job) { break; } NotStarted(reason) { throw reason; } } }", "TASK002"),
+        (definition + "while (true) { match spawn worker() { Started(job) { continue; } NotStarted(reason) { throw reason; } } }", "TASK002"),
+        (definition + "match spawn worker() { Started(job) { join(give job); join(give job); } NotStarted(reason) { throw reason; } }", "OWN007"),
+        (definition + "match spawn worker() { Started(job) { join all(give job, give job); } NotStarted(reason) { throw reason; } }", "OWN007"),
+        (definition + "match spawn worker() { Started(job) { const other = give job; } NotStarted(reason) { throw reason; } }", "TASK003"),
+        (definition + "match spawn worker() { Started(job) { join all(use job); } NotStarted(reason) { throw reason; } }", "TASK006"),
+        ("join all();", "TASK006"),
+        (definition + "match spawn worker() { Started(job) { join(give job); } "
+         "NotStarted(reason, extra) { throw reason; } }", "AIL002"),
+        ("match spawn missing() { Started(job) { join(give job); } NotStarted(reason) { throw reason; } }", "AIL011"),
+        ("const bytes = Buffer.bytes(1); join all(give bytes);", "TASK006"),
+        ("function work(use bytes: Buffer<Byte>) {} const bytes = Buffer.bytes(1); "
+         "match spawn work(use bytes) { Started(job) { join(give job); } NotStarted(reason) { throw reason; } }", "TASK004"),
+    )
+    for text, code in errors:
+        source.write_text(text)
+        reports = []
+        for tool in (seed, compiler):
+            result = run(tool, *flags, *safe, "--check", "--diagnostics=json", source)
+            assert result.returncode == 2 and not result.stdout, result
+            diagnostic = json.loads(result.stderr)
+            assert diagnostic["code"] == code, (text, diagnostic)
+            reports.append((diagnostic["range"]["start"], diagnostic["message"]))
+        assert reports[0] == reports[1], (text, reports)
+
+    print(f"{profile} {target[-1] if target else X86_TARGET}: "
+          f"{len(cases)} checked task executions and {len(errors)} ownership diagnostics PASS", flush=True)
+
+
 def check_source_tasks(profile, work, compiler, flags, *, target=(), runner=()):
     threaded = ROOT.parent / "tests/native/threads.aila"
     source = work / "source-tasks.aila"
@@ -4471,6 +4642,7 @@ write(checked(1, 2, 3, 4, 5, 6, 7, 8));
     if not target and not runner:
         check_task_syntax(profile, work, compiler, flags)
     check_task_output_exhaustion(work, compiler, flags, target=target, runner=runner)
+    check_checked_scalar_tasks(profile, work, compiler, flags, target=target, runner=runner)
     print(f"{profile} {target[-1] if target else X86_TARGET}: raw source tasks, staged arguments and {len(errors)} diagnostics PASS", flush=True)
 
 

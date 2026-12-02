@@ -8,6 +8,7 @@ import { mapPrivateAnonymous, mapReadWrite } from "./mapping_flags.aila";
 import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./runtime_machine.aila";
 import { LinuxSystemCall } from "./syscall_numbers.aila";
 import { interruptedSystemCall } from "./system_call.aila";
+import { emitDiscardError } from "./task_diagnostic.aila";
 import { LinuxTaskAbi } from "./task_abi.aila";
 import { liveTasks, nextTaskHandle, taskContextField, taskHandleField, taskRowBytes, taskTable, taskTableEnd, taskThreadField,
     workerContext, workerFailed, workerMappingBytes, workerResult } from "./task_layout.aila";
@@ -245,16 +246,14 @@ function emitReleaseWorker(use code: MachineCode, view machine: RuntimeMachine) 
     (view machine).store(use code, Register.Count, Register.State, liveTasks());
 }
 
-function emitJoin(use code: MachineCode, view machine: RuntimeMachine, view abi: LinuxTaskAbi, entries: i64) {
+// Waits for the kernel's acquire-visible TID clear. Value is zero and
+// Owner names the task row on success. A negative status leaves state intact.
+function emitWait(use code: MachineCode, view machine: RuntimeMachine, view abi: LinuxTaskAbi, entry: i64) {
     const search = (use code).newLabel();
     const invalid = (use code).newLabel();
     const wait = (use code).newLabel();
     const ready = (use code).newLabel();
-    const outputFailed = (use code).newLabel();
-    const dispose = (use code).newLabel();
-    const raise = runtimeEntry(entries, RuntimeEntry.Throw);
-    (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskJoin));
-    emitRequireMainThread(use code, view machine, entries);
+    (use code).bind(entry);
     (view machine).test(use code, Register.Value);
     (view machine).branch(use code, Condition.Equal, invalid);
     (view machine).address(use code, Register.Owner, Register.State, taskTable());
@@ -268,7 +267,7 @@ function emitJoin(use code: MachineCode, view machine: RuntimeMachine, view abi:
     (view machine).branch(use code, Condition.Below, search);
     (use code).bind(invalid);
     (view machine).immediate(use code, Register.Value, invalidTask());
-    (view machine).jump(use code, raise);
+    (view machine).returnToCaller(use code);
 
     (use code).bind(wait);
     (view machine).address(use code, Register.Parent, Register.Owner, taskThreadField());
@@ -284,9 +283,23 @@ function emitJoin(use code: MachineCode, view machine: RuntimeMachine, view abi:
     (view machine).branch(use code, Condition.Equal, wait);
     (view machine).test(use code, Register.Value);
     (view machine).branch(use code, Condition.Nonnegative, wait);
-    (view machine).jump(use code, raise);
+    (view machine).returnToCaller(use code);
 
     (use code).bind(ready);
+    (view machine).immediate(use code, Register.Value, 0);
+    (view machine).returnToCaller(use code);
+}
+
+// Value carries the result or error. Argument is zero for success, one
+// for a task error and negative for a failure appending the worker's stdout.
+function emitCollect(use code: MachineCode, view machine: RuntimeMachine, entries: i64, wait: i64, disposeWorker: i64) {
+    const waitFailed = (use code).newLabel();
+    const outputFailed = (use code).newLabel();
+    const dispose = (use code).newLabel();
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskCollect));
+    (view machine).call(use code, wait);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, waitFailed);
     (view machine).load(use code, Register.Temporary, Register.Owner, taskContextField());
     (view machine).push(use code, Register.Temporary);
     emitAppendWorkerOutput(use code, view machine, entries);
@@ -298,23 +311,69 @@ function emitJoin(use code: MachineCode, view machine: RuntimeMachine, view abi:
     (view machine).jump(use code, dispose);
     (use code).bind(outputFailed);
     (view machine).move(use code, Register.Argument, Register.Value);
+    const fault: CoreFaultDetail = coreFault(CoreFault.BufferFailure);
+    (view machine).immediate(use code, Register.Value, fault.value());
     (use code).bind(dispose);
     (view machine).push(use code, Register.Value);
     (view machine).push(use code, Register.Argument);
-    emitReleaseWorker(use code, view machine);
+    (view machine).call(use code, disposeWorker);
+    (view machine).pop(use code, Register.Argument);
+    (view machine).pop(use code, Register.Value);
+    (view machine).returnToCaller(use code);
+
+    (use code).bind(waitFailed);
+    (view machine).immediate(use code, Register.Argument, 1);
+    (view machine).returnToCaller(use code);
+}
+
+function emitJoin(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskJoin));
+    emitRequireMainThread(use code, view machine, entries);
+    (view machine).call(use code, runtimeEntry(entries, RuntimeEntry.TaskCollect));
+    (view machine).test(use code, Register.Argument);
+    (view machine).branch(use code, Condition.Negative, runtimeEntry(entries, RuntimeEntry.BufferFailure));
+    (view machine).branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.Throw));
+    (view machine).returnToCaller(use code);
+}
+
+function emitDiscard(use code: MachineCode, view machine: RuntimeMachine, entries: i64, wait: i64, disposeWorker: i64) {
+    const done = (use code).newLabel();
+    const report = (use code).newLabel();
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskDiscard));
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Equal, done);
+    (view machine).call(use code, wait);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, report);
+    (view machine).load(use code, Register.Temporary, Register.Owner, taskContextField());
+    (view machine).load(use code, Register.Value, Register.Temporary, workerResult());
+    (view machine).push(use code, Register.Value);
+    (view machine).load(use code, Register.Argument, Register.Temporary, workerFailed());
+    (view machine).push(use code, Register.Argument);
+    (view machine).call(use code, disposeWorker);
     (view machine).pop(use code, Register.Argument);
     (view machine).pop(use code, Register.Value);
     (view machine).test(use code, Register.Argument);
-    (view machine).branch(use code, Condition.Negative, runtimeEntry(entries, RuntimeEntry.BufferFailure));
-    (view machine).branch(use code, Condition.NotEqual, raise);
+    (view machine).branch(use code, Condition.NotEqual, report);
+    (use code).bind(done);
     (view machine).returnToCaller(use code);
+    (use code).bind(report);
+    emitDiscardError(use code, view machine);
 }
 
 export function emitTaskRuntime(use code: MachineCode, view machine: RuntimeMachine, view abi: LinuxTaskAbi, entries: i64) {
     const finish = (use code).newLabel();
     emitSpawn(use code, view machine, view abi, entries, finish);
     emitWorkerExit(use code, view machine, entries, finish);
-    emitJoin(use code, view machine, view abi, entries);
+    const wait = (use code).newLabel();
+    const dispose = (use code).newLabel();
+    emitWait(use code, view machine, view abi, wait);
+    (use code).bind(dispose);
+    emitReleaseWorker(use code, view machine);
+    (view machine).returnToCaller(use code);
+    emitCollect(use code, view machine, entries, wait, dispose);
+    emitDiscard(use code, view machine, entries, wait, dispose);
+    emitJoin(use code, view machine, entries);
     (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskMainOnly));
     const fault: CoreFaultDetail = coreFault(CoreFault.MainThreadOnly);
     (view machine).immediate(use code, Register.Value, fault.value());

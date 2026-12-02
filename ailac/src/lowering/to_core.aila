@@ -29,6 +29,7 @@ class ScalarLowering {
     overflow: i64;
     scopeDepth: i64;
     activeHandlers: i64;
+    activeTaskScopes: i64;
     ownership: OwnershipPlan;
     unitId: i64;
     constructing: bool;
@@ -46,6 +47,7 @@ class ScalarLowering {
         self.overflow = -1;
         self.scopeDepth = 0;
         self.activeHandlers = 0;
+        self.activeTaskScopes = 0;
         self.ownership = give ownership;
         self.unitId = 0;
         self.constructing = false;
@@ -74,13 +76,29 @@ class ScalarLowering {
     public method enterUnit(use self, unit: i64) { self.unitId = unit; }
     public method constructorBody(use self, active: bool) { self.constructing = active; }
     public method startOwner(use self, view core: CoreProgram, binding: i64, field: bool) {
-        (use self.ownership).start(core.instructionCount(), binding, self.unitId, field);
+        (use self.ownership).start(core.instructionCount(), binding, self.unitId, field, 0);
+    }
+    public method enterTaskScope(use self, view core: CoreProgram, binding: i64) {
+        (use self).enterScope();
+        self.activeTaskScopes = self.activeTaskScopes + 1;
+        (use self.ownership).start(core.instructionCount(), binding, self.unitId, false, self.scopeDepth);
+        (use self.ownership).mark(core.instructionCount(), binding, binding, OwnerAction.Define);
+    }
+    public method leaveTaskScope(use self) {
+        self.activeTaskScopes = self.activeTaskScopes - 1;
+        (use self).leaveScope();
+    }
+    public method checkTaskExit(use self, view core: CoreProgram, scope: i64, node: i64) {
+        if (self.activeTaskScopes > 0) {
+            (use self.ownership).mark(core.instructionCount(), scope, node, OwnerAction.CheckTaskExit);
+        }
     }
     public method ownerEvent(use self, view core: CoreProgram, binding: i64, node: i64, action: OwnerAction) {
         if (binding >= 0) { (use self.ownership).mark(core.instructionCount(), binding, node, action); }
     }
-    public method finishConstructor(use self, view core: CoreProgram, node: i64) {
-        if (self.constructing) { (use self.ownership).mark(core.instructionCount(), -1, node, OwnerAction.FinishConstructor); }
+    public method finishReturn(use self, view core: CoreProgram, node: i64) {
+        if (self.constructing) { (use self.ownership).mark(core.instructionCount(), 1, node, OwnerAction.FinishConstructor); }
+        else { (use self).checkTaskExit(view core, 1, node); }
     }
     public method checkOwners(view self, view units: SourceUnits, view tree: SyntaxTree, view core: CoreProgram,
         view entries: List<i64>) -> UnitDiagnostic {
@@ -435,8 +453,8 @@ function lowerUserCall(view file: SourceFile, view tree: SyntaxTree, view facts:
         trackResource(view lowering, use core, target, resourceKind(view tree, view facts, node), lowering.scope());
     }
 
-function lowerSpawn(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
-    use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
+function lowerSpawnArguments(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) -> i64 {
         let operand = tree.second(node);
         let count = 0;
         while (operand >= 0) {
@@ -444,8 +462,54 @@ function lowerSpawn(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
             operand = tree.next(operand);
             count = count + 1;
         }
+        return count;
+    }
+
+function lowerSpawn(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
+        const count = lowerSpawnArguments(view file, view tree, view facts, use lowering, use core, node, target);
         (use lowering).startTask(use core, facts.callTarget(node), target, count);
         emit(use core, CoreOperation.Mov, target, coreResultSlot(), 0);
+    }
+
+function lowerTaskMove(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
+    use core: CoreProgram, operand: i64, target: i64) {
+        let move = operand;
+        while (tree.kind(move) === SyntaxKind.Group) { move = tree.first(move); }
+        const place = tree.second(move);
+        const slot = lowering.localSlot(facts.localIndex(place));
+        (use lowering).ownerEvent(view core, facts.ownerBinding(move), move, OwnerAction.Give);
+        emit(use core, CoreOperation.Mov, target, slot, 0);
+        emit(use core, CoreOperation.Lit, slot, 0, 0);
+    }
+
+function lowerTaskGroup(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
+    use core: CoreProgram, node: i64, target: i64) {
+        const failed = target + 1;
+        const result = target + 2;
+        const status = target + 3;
+        (use lowering).requireSlot(status, node);
+        emit(use core, CoreOperation.Lit, target, 0, 0);
+        emit(use core, CoreOperation.Lit, failed, 0, 0);
+        let member = tree.first(node);
+        while (member >= 0) {
+            const next = (use lowering).label();
+            const firstError = (use lowering).label();
+            lowerTaskMove(view tree, view facts, use lowering, use core, member, result);
+            emit(use core, CoreOperation.CollectTask, result, result, status);
+            (use lowering).jumpIfZero(use core, status, next);
+            (use lowering).jumpIfZero(use core, failed, firstError);
+            (use lowering).jump(use core, next);
+            (use lowering).bind(view core, firstError);
+            emit(use core, CoreOperation.Mov, target, result, 0);
+            emit(use core, CoreOperation.Lit, failed, 1, 0);
+            (use lowering).bind(view core, next);
+            member = tree.next(member);
+        }
+        const done = (use lowering).label();
+        (use lowering).jumpIfZero(use core, failed, done);
+        emit(use core, CoreOperation.Throw, target, 0, 0);
+        (use lowering).bind(view core, done);
     }
 
 function lowerConversion(view facts: ScalarFacts, use lowering: ScalarLowering, use core: CoreProgram,
@@ -642,6 +706,11 @@ function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: Sca
             return;
         }
 
+        if (kind === ScalarCall.CheckedTaskJoin) {
+            lowerTaskMove(view tree, view facts, use lowering, use core, argumentNode, target);
+            emit(use core, CoreOperation.Join, target, target, 0);
+            return;
+        }
         lowerValue(view file, view tree, view facts, use lowering, use core, argumentNode, target);
         if (kind === ScalarCall.TaskJoin) {
             emit(use core, CoreOperation.Join, target, target, 0);
@@ -768,6 +837,8 @@ function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
             lowerCall(view file, view tree, view facts, use lowering, use core, node, target);
         } else if (kind === SyntaxKind.Spawn) {
             lowerSpawn(view file, view tree, view facts, use lowering, use core, node, target);
+        } else if (kind === SyntaxKind.TaskGroup) {
+            lowerTaskGroup(view tree, view facts, use lowering, use core, node, target);
         } else {
             const operator = facts.operator(node);
             if (kind === SyntaxKind.Binary) {
@@ -885,6 +956,48 @@ function lowerMatch(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
         (use lowering).bind(view core, done);
     }
 
+function lowerTaskMatch(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, locals: i64, loop: LoopLabels) {
+        const launch = tree.first(node);
+        const started = tree.second(node);
+        const notStarted = tree.third(node);
+        const task = tree.first(started);
+        const arguments = locals + 1;
+        (use lowering).requireSlot(arguments, launch);
+        const count = lowerSpawnArguments(view file, view tree, view facts, use lowering, use core, launch, arguments);
+        emit(use core, CoreOperation.Lit, locals, 0, 0);
+        const cleanup = (use lowering).label();
+        const failed = (use lowering).label();
+        const done = (use lowering).label();
+        // Install cleanup before launching anything. Only the launch itself
+        // belongs to the recoverable NotStarted edge.
+        (use lowering).beginHandler(use core, cleanup);
+        (use lowering).beginHandler(use core, failed);
+        (use lowering).startTask(use core, facts.callTarget(launch), arguments, count);
+        (use lowering).endHandler(use core);
+        (use lowering).enterTaskScope(view core, task);
+        emit(use core, CoreOperation.Mov, locals, coreResultSlot(), 0);
+        lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(started), arguments, loop);
+        (use lowering).checkTaskExit(view core, lowering.scope(), task);
+        (use lowering).leaveTaskScope();
+        (use lowering).endHandler(use core);
+        (use lowering).jump(use core, done);
+
+        (use lowering).bind(view core, cleanup);
+        emit(use core, CoreOperation.Mov, arguments, coreResultSlot(), 0);
+        (use lowering).ownerEvent(view core, task, task, OwnerAction.DiscardTask);
+        emit(use core, CoreOperation.DiscardTask, locals, 0, 0);
+        emit(use core, CoreOperation.Throw, arguments, 0, 0);
+
+        (use lowering).bind(view core, failed);
+        // Throw already popped the launch handler. On this edge the outer
+        // cleanup handler is still installed and no task was started.
+        emit(use core, CoreOperation.Endtry, 0, 0, 0);
+        emit(use core, CoreOperation.Mov, locals, coreResultSlot(), 0);
+        lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(notStarted), arguments, loop);
+        (use lowering).bind(view core, done);
+    }
+
 function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, locals: i64, loop: LoopLabels) {
         const kind = tree.kind(node);
@@ -932,9 +1045,12 @@ function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts
             lowerTry(view file, view tree, view facts, use lowering, use core, node, locals, loop);
         } else if (kind === SyntaxKind.Match) {
             lowerMatch(view file, view tree, view facts, use lowering, use core, node, locals, loop);
+        } else if (kind === SyntaxKind.TaskMatch) {
+            lowerTaskMatch(view file, view tree, view facts, use lowering, use core, node, locals, loop);
         } else if (kind === SyntaxKind.Break || kind === SyntaxKind.Continue) {
             lowering.emitHandlerExits(use core, loop.handlers);
             releaseScope(view lowering, use core, loop.scope + 1);
+            (use lowering).checkTaskExit(view core, loop.scope + 1, node);
             if (kind === SyntaxKind.Break) { (use lowering).jump(use core, loop.exit); }
             else { (use lowering).jump(use core, loop.head); }
         } else if (kind === SyntaxKind.Expression) {
@@ -954,7 +1070,7 @@ function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts
                 if (resource !== 0) { emit(use core, CoreOperation.ReleaseResource, coreResultSlot(), resource, 0); }
             }
             releaseScope(view lowering, use core, 1);
-            (use lowering).finishConstructor(view core, node);
+            (use lowering).finishReturn(view core, node);
             emit(use core, CoreOperation.Ret, 0, 0, 0);
         } else if (!functionDeclaration(kind) && kind !== SyntaxKind.DistinctType && kind !== SyntaxKind.Record &&
             !enumDeclaration(kind) && !classDeclaration(kind) && !protocolDeclaration(kind) &&
@@ -1104,7 +1220,7 @@ function lowerCallable(view file: SourceFile, view tree: SyntaxTree, view facts:
         const firstTemporary = coreFirstArgumentSlot() + facts.parameterCount(node);
         lowerStatement(view file, view tree, view facts, use lowering, use core, tree.third(node), firstTemporary, loop);
         emit(use core, CoreOperation.Lit, coreResultSlot(), 0, 0);
-        (use lowering).finishConstructor(view core, node);
+        (use lowering).finishReturn(view core, node);
         emit(use core, CoreOperation.Ret, 0, 0, 0);
         (use lowering).constructorBody(false);
     }
