@@ -1,20 +1,12 @@
+import { CoreProgram } from "../core/program.aila";
 import { sharedAcquireOperation, sharedReleaseOperation } from "../core/shared_cell_operations.aila";
-import { coreSlotBytes } from "../core/slots.aila";
 import { duplicateStateKey, missingStateKey, stateCaptureOperation, stateHasOperation, stateSeedOperation, stateVersionOperation } from "../core/state_operations.aila";
 import { MachineCode } from "../machine/code.aila";
 import { RuntimeEntry, runtimeEntry, sharedCellRuntimeEntry, stateRuntimeEntry } from "./linux/entries.aila";
-import { recordArenaBase } from "./linux/layout.aila";
 import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./linux/runtime_machine.aila";
-import { StateStorage, stateArena, stateRootField } from "./state_storage.aila";
-
-// Rows refer to packed snapshots by offset within the process mapping.
-function rowLink() -> i64 { return 0; }
-function rowStore() -> i64 { return rowLink() + coreSlotBytes(); }
-function rowKey() -> i64 { return rowStore() + coreSlotBytes(); }
-function rowVersion() -> i64 { return rowKey() + coreSlotBytes(); }
-function rowSnapshot() -> i64 { return rowVersion() + coreSlotBytes(); }
-function rowShape() -> i64 { return rowSnapshot() + coreSlotBytes(); }
-function rowBytes() -> i64 { return rowShape() + coreSlotBytes(); }
+import { emitStateCommit } from "./state_commit.aila";
+import { emitFindStateRow, emitPublishStateRow, rowBytes, rowShape, rowSnapshot, rowVersion } from "./state_rows.aila";
+import { StateStorage } from "./state_storage.aila";
 
 // At dispatch, the stack holds the store, key, value, shape and operation.
 function storeSlot() -> i64 { return 0; }
@@ -24,58 +16,10 @@ function shapeSlot() -> i64 { return 3; }
 function operationSlot() -> i64 { return 4; }
 function argumentSlots() -> i64 { return operationSlot() + 1; }
 
-// Match the exact representation of the key, including float bits. Return
-// a row offset in Value and its address in Parent, or a zero offset if absent.
-function emitFindRow(use code: MachineCode, view machine: RuntimeMachine, find: i64) {
-    const next = (use code).newLabel();
-    const advance = (use code).newLabel();
-    const done = (use code).newLabel();
-    (use code).bind(find);
-    stateArena(use code, view machine, Register.Owner);
-    (view machine).move(use code, Register.Temporary, Register.Value);
-    (view machine).load(use code, Register.Value, Register.Owner, stateRootField());
-    (view machine).load(use code, Register.Scope, Register.Owner, recordArenaBase());
-    (use code).bind(next);
-    (view machine).test(use code, Register.Value);
-    (view machine).branch(use code, Condition.Equal, done);
-    (view machine).address(use code, Register.Parent, Register.Scope, 0);
-    (view machine).add(use code, Register.Parent, Register.Value);
-    (view machine).load(use code, Register.Count, Register.Parent, rowStore());
-    (view machine).compare(use code, Register.Count, Register.Temporary);
-    (view machine).branch(use code, Condition.NotEqual, advance);
-    (view machine).load(use code, Register.Count, Register.Parent, rowKey());
-    (view machine).compare(use code, Register.Count, Register.Argument);
-    (view machine).branch(use code, Condition.Equal, done);
-    (use code).bind(advance);
-    (view machine).load(use code, Register.Value, Register.Parent, rowLink());
-    (view machine).jump(use code, next);
-    (use code).bind(done);
-    (view machine).returnToCaller(use code);
-}
-
 function cloneRow(use code: MachineCode, view machine: RuntimeMachine, view storage: StateStorage) {
     (view machine).load(use code, Register.Value, Register.Parent, rowSnapshot());
     (view machine).load(use code, Register.Frame, Register.Parent, rowShape());
     (view machine).call(use code, storage.clone());
-}
-
-// Next is the row offset, Parent the prepared snapshot block. The caller
-// reserved both before updating the registry head.
-function publishRow(use code: MachineCode, view machine: RuntimeMachine) {
-    (view machine).load(use code, Register.Frame, Register.Owner, recordArenaBase());
-    (view machine).add(use code, Register.Frame, Register.Next);
-    (view machine).load(use code, Register.Count, Register.Owner, stateRootField());
-    (view machine).store(use code, Register.Count, Register.Frame, rowLink());
-    (view machine).peek(use code, Register.Count, storeSlot());
-    (view machine).store(use code, Register.Count, Register.Frame, rowStore());
-    (view machine).peek(use code, Register.Count, keySlot());
-    (view machine).store(use code, Register.Count, Register.Frame, rowKey());
-    (view machine).immediate(use code, Register.Count, 1);
-    (view machine).store(use code, Register.Count, Register.Frame, rowVersion());
-    (view machine).store(use code, Register.Parent, Register.Frame, rowSnapshot());
-    (view machine).peek(use code, Register.Count, shapeSlot());
-    (view machine).store(use code, Register.Count, Register.Frame, rowShape());
-    (view machine).store(use code, Register.Next, Register.Owner, stateRootField());
 }
 
 function emitSeed(use code: MachineCode, view machine: RuntimeMachine, view storage: StateStorage, finish: i64) {
@@ -98,7 +42,10 @@ function emitSeed(use code: MachineCode, view machine: RuntimeMachine, view stor
     (view machine).test(use code, Register.Value);
     (view machine).branch(use code, Condition.Negative, allocationFailed);
     (view machine).move(use code, Register.Next, Register.Value);
-    publishRow(use code, view machine);
+    (view machine).peek(use code, Register.Temporary, storeSlot());
+    (view machine).peek(use code, Register.Argument, keySlot());
+    (view machine).peek(use code, Register.Scope, shapeSlot());
+    emitPublishStateRow(use code, view machine);
     (view machine).immediate(use code, Register.Value, 0);
     (view machine).jump(use code, finish);
     (use code).bind(allocationFailed);
@@ -130,7 +77,7 @@ function emitCapture(use code: MachineCode, view machine: RuntimeMachine, entrie
     (view machine).jump(use code, returnStatus);
 }
 
-export function emitStateRuntime(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
+export function emitStateRuntime(use code: MachineCode, view machine: RuntimeMachine, view program: CoreProgram, entries: i64, commits: bool) {
     const storage = new StateStorage(use code, view machine, entries);
     const dispatch = (use code).newLabel();
     const find = (use code).newLabel();
@@ -197,5 +144,6 @@ export function emitStateRuntime(use code: MachineCode, view machine: RuntimeMac
     (view machine).test(use code, Register.Value);
     (view machine).branch(use code, Condition.Negative, runtimeEntry(entries, RuntimeEntry.Throw));
     (view machine).returnToCaller(use code);
-    emitFindRow(use code, view machine, find);
+    emitFindStateRow(use code, view machine, find);
+    if (commits) { emitStateCommit(use code, view machine, view program, view storage, entries, find); }
 }

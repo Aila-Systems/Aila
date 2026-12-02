@@ -1,0 +1,363 @@
+import { recordAccessError, recordAllocationError } from "../core/faults.aila";
+import { CoreProgram } from "../core/program.aila";
+import { sharedAcquireOperation, sharedReleaseOperation } from "../core/shared_cell_operations.aila";
+import { coreSlotBytes } from "../core/slots.aila";
+import { maximumStateVersion, stateCommitOperation, stateVersionConflict, stateVersionOverflow } from "../core/state_operations.aila";
+import { stateEntryBytes, stateEntryFields, stateEntryKey, stateEntryLink, stateEntryReplacement, stateEntryShape,
+    stateEntryStore, stateEntryVersion } from "../core/state_transaction.aila";
+import { firstCompositeShape } from "../core/task_values.aila";
+import { MachineCode } from "../machine/code.aila";
+import { RuntimeEntry, runtimeEntry, sharedCellRuntimeEntry, stateRuntimeEntry } from "./linux/entries.aila";
+import { recordArenaBase, recordArenaEnd } from "./linux/layout.aila";
+import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register, emitArenaAddress } from "./linux/runtime_machine.aila";
+import { emitPublishStateRow, rowBytes, rowShape, rowSnapshot, rowVersion } from "./state_rows.aila";
+import { StateStorage, stateArena } from "./state_storage.aila";
+
+// Native frame fields. The journal lives past the private arena's cursor and
+// does not advance it. The source arena cannot move after reserving the journal.
+function head() -> i64 { return 0; }
+function current() -> i64 { return head() + coreSlotBytes(); }
+function changes() -> i64 { return current() + coreSlotBytes(); }
+function journalStart() -> i64 { return changes() + coreSlotBytes(); }
+function journalEnd() -> i64 { return journalStart() + coreSlotBytes(); }
+function newRows() -> i64 { return journalEnd() + coreSlotBytes(); }
+function frameBytes() -> i64 { return newRows() + coreSlotBytes(); }
+
+function journalEntry() -> i64 { return 0; }
+function journalRow() -> i64 { return journalEntry() + coreSlotBytes(); }
+function journalSnapshot() -> i64 { return journalRow() + coreSlotBytes(); }
+function journalStride() -> i64 { return journalSnapshot() + coreSlotBytes(); }
+
+function readFrame(use code: MachineCode, view machine: RuntimeMachine, target: Register, offset: i64) {
+    (view machine).reserveStackFrame(use code, Register.Flags, 0);
+    (view machine).load(use code, target, Register.Flags, offset);
+}
+
+function writeFrame(use code: MachineCode, view machine: RuntimeMachine, value: Register, offset: i64) {
+    (view machine).reserveStackFrame(use code, Register.Flags, 0);
+    (view machine).store(use code, value, Register.Flags, offset);
+}
+
+function currentEntry(use code: MachineCode, view machine: RuntimeMachine, target: Register) {
+    readFrame(use code, view machine, Register.Next, current());
+    emitArenaAddress(use code, view machine, target, Register.Next);
+}
+
+function nextEntry(use code: MachineCode, view machine: RuntimeMachine) {
+    currentEntry(use code, view machine, Register.Scope);
+    (view machine).load(use code, Register.Value, Register.Scope, stateEntryLink());
+    writeFrame(use code, view machine, Register.Value, current());
+}
+
+// The entry address is in Value. Return a row offset in Value (zero if
+// absent) and the address in Parent, using the same lookup as Store.seed.
+function findEntryRow(use code: MachineCode, view machine: RuntimeMachine, find: i64) {
+    (view machine).load(use code, Register.Argument, Register.Value, stateEntryKey());
+    (view machine).load(use code, Register.Value, Register.Value, stateEntryStore());
+    (view machine).call(use code, find);
+}
+
+function emitValidate(use code: MachineCode, view machine: RuntimeMachine, find: i64, invalid: i64, conflict: i64) {
+    const next = (use code).newLabel();
+    const rowFound = (use code).newLabel();
+    const versionReady = (use code).newLabel();
+    const validLink = (use code).newLabel();
+    const advance = (use code).newLabel();
+    const done = (use code).newLabel();
+    (use code).bind(next);
+    readFrame(use code, view machine, Register.Value, current());
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Equal, done);
+    (view machine).recordAddress(use code, invalid);
+    (view machine).compareImmediate(use code, Register.Count, stateEntryFields());
+    (view machine).branch(use code, Condition.NotEqual, invalid);
+    (view machine).load(use code, Register.Temporary, Register.Value, stateEntryLink());
+    readFrame(use code, view machine, Register.Next, current());
+    (view machine).subtractImmediate(use code, Register.Next, stateEntryBytes());
+    // Zero terminates the list. A lower nonzero offset must end before this
+    // entry. This rejects cycles and bounds the size of the private journal.
+    (view machine).test(use code, Register.Temporary);
+    (view machine).branch(use code, Condition.Equal, validLink);
+    (view machine).branch(use code, Condition.Negative, invalid);
+    (view machine).test(use code, Register.Next);
+    (view machine).branch(use code, Condition.Negative, invalid);
+    (view machine).compare(use code, Register.Temporary, Register.Next);
+    (view machine).branch(use code, Condition.Above, invalid);
+    (use code).bind(validLink);
+    findEntryRow(use code, view machine, find);
+    currentEntry(use code, view machine, Register.Scope);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.NotEqual, rowFound);
+    (view machine).immediate(use code, Register.Count, 0);
+    (view machine).jump(use code, versionReady);
+    (use code).bind(rowFound);
+    (view machine).load(use code, Register.Count, Register.Parent, rowVersion());
+    (use code).bind(versionReady);
+    (view machine).load(use code, Register.Argument, Register.Scope, stateEntryVersion());
+    (view machine).compare(use code, Register.Count, Register.Argument);
+    (view machine).branch(use code, Condition.NotEqual, conflict);
+    (view machine).load(use code, Register.Argument, Register.Scope, stateEntryReplacement());
+    (view machine).test(use code, Register.Argument);
+    (view machine).branch(use code, Condition.Equal, advance);
+    readFrame(use code, view machine, Register.Value, changes());
+    (view machine).addImmediate(use code, Register.Value, 1);
+    writeFrame(use code, view machine, Register.Value, changes());
+    (use code).bind(advance);
+    nextEntry(use code, view machine);
+    (view machine).jump(use code, next);
+    (use code).bind(done);
+}
+
+// The compiler coalesces writes to the same key. Reject duplicate writes
+// from another Core producer before they can release the same snapshot twice.
+function emitCheckUniqueWrite(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    const next = (use code).newLabel();
+    const advance = (use code).newLabel();
+    const done = (use code).newLabel();
+    currentEntry(use code, view machine, Register.Scope);
+    (view machine).load(use code, Register.Count, Register.Scope, stateEntryStore());
+    (view machine).load(use code, Register.Argument, Register.Scope, stateEntryKey());
+    readFrame(use code, view machine, Register.Next, journalStart());
+    readFrame(use code, view machine, Register.Temporary, journalEnd());
+    (use code).bind(next);
+    (view machine).compare(use code, Register.Next, Register.Temporary);
+    (view machine).branch(use code, Condition.Equal, done);
+    (view machine).load(use code, Register.Value, Register.Next, journalEntry());
+    emitArenaAddress(use code, view machine, Register.Frame, Register.Value);
+    (view machine).load(use code, Register.Value, Register.Frame, stateEntryStore());
+    (view machine).compare(use code, Register.Value, Register.Count);
+    (view machine).branch(use code, Condition.NotEqual, advance);
+    (view machine).load(use code, Register.Value, Register.Frame, stateEntryKey());
+    (view machine).compare(use code, Register.Value, Register.Argument);
+    (view machine).branch(use code, Condition.Equal, invalid);
+    (use code).bind(advance);
+    (view machine).addImmediate(use code, Register.Next, journalStride());
+    (view machine).jump(use code, next);
+    (use code).bind(done);
+}
+
+record PrepareChecks { find: i64; shapeTable: i64; shapeLimit: i64; invalid: i64; overflow: i64; failed: i64; }
+
+// Keep Value (the observed row offset) for the journal after checking the
+// replacement's shape and ensuring the version can advance.
+function emitCheckReplacement(use code: MachineCode, view machine: RuntimeMachine, checks: PrepareChecks) {
+    const validShape = (use code).newLabel();
+    currentEntry(use code, view machine, Register.Scope);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Equal, validShape);
+    (view machine).load(use code, Register.Count, Register.Parent, rowVersion());
+    (view machine).immediate(use code, Register.Frame, maximumStateVersion());
+    (view machine).compare(use code, Register.Count, Register.Frame);
+    (view machine).branch(use code, Condition.Equal, checks.overflow);
+    (view machine).load(use code, Register.Argument, Register.Scope, stateEntryShape());
+    (view machine).load(use code, Register.Count, Register.Parent, rowShape());
+    (view machine).compare(use code, Register.Count, Register.Argument);
+    (view machine).branch(use code, Condition.NotEqual, checks.invalid);
+    (use code).bind(validShape);
+    (view machine).load(use code, Register.Argument, Register.Scope, stateEntryShape());
+    (view machine).compareImmediate(use code, Register.Argument, checks.shapeLimit);
+    (view machine).branch(use code, Condition.AtLeast, checks.invalid);
+    (view machine).addressOfLabel(use code, Register.Frame, checks.shapeTable);
+    (view machine).loadByteAt(use code, Register.Count, Register.Frame, Register.Argument);
+    (view machine).test(use code, Register.Count);
+    (view machine).branch(use code, Condition.Equal, checks.invalid);
+}
+
+function emitPrepare(use code: MachineCode, view machine: RuntimeMachine, view storage: StateStorage, checks: PrepareChecks) {
+    const next = (use code).newLabel();
+    const advance = (use code).newLabel();
+    const found = (use code).newLabel();
+    const done = (use code).newLabel();
+    readFrame(use code, view machine, Register.Value, head());
+    writeFrame(use code, view machine, Register.Value, current());
+    (use code).bind(next);
+    readFrame(use code, view machine, Register.Value, current());
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Equal, done);
+    currentEntry(use code, view machine, Register.Scope);
+    (view machine).load(use code, Register.Value, Register.Scope, stateEntryReplacement());
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Equal, advance);
+    emitCheckUniqueWrite(use code, view machine, checks.invalid);
+    currentEntry(use code, view machine, Register.Value);
+    findEntryRow(use code, view machine, checks.find);
+    emitCheckReplacement(use code, view machine, checks);
+    readFrame(use code, view machine, Register.Parent, journalEnd());
+    readFrame(use code, view machine, Register.Next, current());
+    (view machine).store(use code, Register.Next, Register.Parent, journalEntry());
+    (view machine).store(use code, Register.Value, Register.Parent, journalRow());
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.NotEqual, found);
+    readFrame(use code, view machine, Register.Value, newRows());
+    (view machine).addImmediate(use code, Register.Value, rowBytes());
+    writeFrame(use code, view machine, Register.Value, newRows());
+    (use code).bind(found);
+    currentEntry(use code, view machine, Register.Scope);
+    (view machine).load(use code, Register.Value, Register.Scope, stateEntryReplacement());
+    (view machine).load(use code, Register.Frame, Register.Scope, stateEntryShape());
+    (view machine).call(use code, storage.prepare());
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, checks.failed);
+    readFrame(use code, view machine, Register.Parent, journalEnd());
+    (view machine).store(use code, Register.Value, Register.Parent, journalSnapshot());
+    (view machine).addImmediate(use code, Register.Parent, journalStride());
+    writeFrame(use code, view machine, Register.Parent, journalEnd());
+    (use code).bind(advance);
+    nextEntry(use code, view machine);
+    (view machine).jump(use code, next);
+    (use code).bind(done);
+    readFrame(use code, view machine, Register.Value, newRows());
+    (view machine).test(use code, Register.Value);
+    const reserved = (use code).newLabel();
+    (view machine).branch(use code, Condition.Equal, reserved);
+    (view machine).call(use code, storage.appendBlock());
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, checks.failed);
+    writeFrame(use code, view machine, Register.Value, newRows());
+    (use code).bind(reserved);
+}
+
+// All required space is reserved and the same lock still protects the rows.
+// This pass cannot fail, including recycling snapshots replaced by the batch.
+function emitPublish(use code: MachineCode, view machine: RuntimeMachine, view storage: StateStorage) {
+    const next = (use code).newLabel();
+    const insert = (use code).newLabel();
+    const done = (use code).newLabel();
+    readFrame(use code, view machine, Register.Value, journalStart());
+    writeFrame(use code, view machine, Register.Value, current());
+    (use code).bind(next);
+    readFrame(use code, view machine, Register.Value, current());
+    readFrame(use code, view machine, Register.Count, journalEnd());
+    (view machine).compare(use code, Register.Value, Register.Count);
+    (view machine).branch(use code, Condition.Equal, done);
+    (view machine).address(use code, Register.Next, Register.Value, journalStride());
+    writeFrame(use code, view machine, Register.Next, current());
+    (view machine).load(use code, Register.Next, Register.Value, journalRow());
+    (view machine).load(use code, Register.Parent, Register.Value, journalSnapshot());
+    stateArena(use code, view machine, Register.Owner);
+    (view machine).test(use code, Register.Next);
+    (view machine).branch(use code, Condition.Equal, insert);
+    (view machine).load(use code, Register.Frame, Register.Owner, recordArenaBase());
+    (view machine).add(use code, Register.Frame, Register.Next);
+    (view machine).load(use code, Register.Value, Register.Frame, rowSnapshot());
+    (view machine).load(use code, Register.Count, Register.Frame, rowVersion());
+    (view machine).addImmediate(use code, Register.Count, 1);
+    (view machine).store(use code, Register.Count, Register.Frame, rowVersion());
+    (view machine).store(use code, Register.Parent, Register.Frame, rowSnapshot());
+    (view machine).call(use code, storage.release());
+    (view machine).jump(use code, next);
+    (use code).bind(insert);
+    (view machine).load(use code, Register.Count, Register.Value, journalEntry());
+    emitArenaAddress(use code, view machine, Register.Value, Register.Count);
+    (view machine).load(use code, Register.Temporary, Register.Value, stateEntryStore());
+    (view machine).load(use code, Register.Argument, Register.Value, stateEntryKey());
+    (view machine).load(use code, Register.Scope, Register.Value, stateEntryShape());
+    readFrame(use code, view machine, Register.Next, newRows());
+    emitPublishStateRow(use code, view machine);
+    (view machine).addImmediate(use code, Register.Next, rowBytes());
+    writeFrame(use code, view machine, Register.Next, newRows());
+    (view machine).jump(use code, next);
+    (use code).bind(done);
+}
+
+function emitRollback(use code: MachineCode, view machine: RuntimeMachine, view storage: StateStorage) {
+    const next = (use code).newLabel();
+    const done = (use code).newLabel();
+    writeFrame(use code, view machine, Register.Value, changes());
+    (use code).bind(next);
+    readFrame(use code, view machine, Register.Next, journalEnd());
+    readFrame(use code, view machine, Register.Count, journalStart());
+    (view machine).compare(use code, Register.Next, Register.Count);
+    (view machine).branch(use code, Condition.Equal, done);
+    (view machine).subtractImmediate(use code, Register.Next, journalStride());
+    writeFrame(use code, view machine, Register.Next, journalEnd());
+    (view machine).load(use code, Register.Value, Register.Next, journalSnapshot());
+    (view machine).call(use code, storage.release());
+    (view machine).jump(use code, next);
+    (use code).bind(done);
+    readFrame(use code, view machine, Register.Value, changes());
+}
+
+export function emitStateCommit(use code: MachineCode, view machine: RuntimeMachine, view program: CoreProgram, view storage: StateStorage, entries: i64, find: i64) {
+    const shapeTable = (use code).newLabel();
+    const shapeLimit = firstCompositeShape() + program.taskLayoutLength();
+    const acquireFailed = (use code).newLabel();
+    const invalid = (use code).newLabel();
+    const conflict = (use code).newLabel();
+    const overflow = (use code).newLabel();
+    const noMemory = (use code).newLabel();
+    const badWrite = (use code).newLabel();
+    const failed = (use code).newLabel();
+    const success = (use code).newLabel();
+    const finish = (use code).newLabel();
+    const checks = PrepareChecks { find: find, shapeTable: shapeTable, shapeLimit: shapeLimit,
+        invalid: badWrite, overflow: overflow, failed: failed };
+    (use code).bind(stateRuntimeEntry(entries, stateCommitOperation()));
+    (view machine).push(use code, Register.Value);
+    (view machine).call(use code, sharedCellRuntimeEntry(entries, sharedAcquireOperation()));
+    (view machine).pop(use code, Register.Argument);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, acquireFailed);
+    (view machine).reserveStackFrame(use code, Register.Frame, frameBytes());
+    (view machine).store(use code, Register.Argument, Register.Frame, head());
+    (view machine).store(use code, Register.Argument, Register.Frame, current());
+    (view machine).store(use code, Register.Value, Register.Frame, changes());
+    (view machine).store(use code, Register.Value, Register.Frame, newRows());
+    emitValidate(use code, view machine, find, invalid, conflict);
+    readFrame(use code, view machine, Register.Value, changes());
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Equal, success);
+    (view machine).immediate(use code, Register.Count, journalStride());
+    (view machine).multiply(use code, Register.Value, Register.Count);
+    (view machine).load(use code, Register.Count, Register.State, recordArenaEnd());
+    (view machine).add(use code, Register.Value, Register.Count);
+    (view machine).move(use code, Register.Owner, Register.State);
+    (view machine).call(use code, runtimeEntry(entries, RuntimeEntry.TryReserveRecordArena));
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.NotEqual, noMemory);
+    (view machine).load(use code, Register.Value, Register.State, recordArenaBase());
+    (view machine).load(use code, Register.Count, Register.State, recordArenaEnd());
+    (view machine).add(use code, Register.Value, Register.Count);
+    writeFrame(use code, view machine, Register.Value, journalStart());
+    writeFrame(use code, view machine, Register.Value, journalEnd());
+    emitPrepare(use code, view machine, view storage, checks);
+    emitPublish(use code, view machine, view storage);
+    (use code).bind(success);
+    readFrame(use code, view machine, Register.Value, changes());
+    (view machine).jump(use code, finish);
+    (use code).bind(overflow);
+    (view machine).immediate(use code, Register.Value, stateVersionOverflow());
+    (view machine).jump(use code, failed);
+    (use code).bind(badWrite);
+    (view machine).immediate(use code, Register.Value, recordAccessError());
+    (use code).bind(failed);
+    emitRollback(use code, view machine, view storage);
+    (view machine).jump(use code, finish);
+    (use code).bind(invalid);
+    (view machine).immediate(use code, Register.Value, recordAccessError());
+    (view machine).jump(use code, finish);
+    (use code).bind(conflict);
+    (view machine).immediate(use code, Register.Value, stateVersionConflict());
+    (view machine).jump(use code, finish);
+    (use code).bind(noMemory);
+    (view machine).immediate(use code, Register.Value, recordAllocationError());
+    (use code).bind(finish);
+    (view machine).releaseStackFrame(use code, frameBytes());
+    (view machine).push(use code, Register.Value);
+    (view machine).call(use code, sharedCellRuntimeEntry(entries, sharedReleaseOperation()));
+    (view machine).pop(use code, Register.Value);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, acquireFailed);
+    (view machine).returnToCaller(use code);
+    (use code).bind(acquireFailed);
+    (view machine).jump(use code, runtimeEntry(entries, RuntimeEntry.Throw));
+
+    (use code).bind(shapeTable);
+    let shape = 0;
+    while (shape < shapeLimit) {
+        let allowed = 0;
+        if (program.isRecordShape(shape)) { allowed = 1; }
+        (use code).putByte(allowed);
+        shape = shape + 1;
+    }
+}

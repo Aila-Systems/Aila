@@ -473,6 +473,142 @@ def check_state_capture(profile, work, verifier, opcodes, *, target=X86_TARGET, 
     print(f"{profile} {target}: failed state capture releases the lock and keeps the published version PASS", flush=True)
 
 
+def state_commit_entry(dest, link, key, version, replacement=None, *, store=7, shape=10):
+    fields = (("lit", 48, 0) if link is None else ("mov", 48, link), ("lit", 48, store),
+              ("lit", 48, key), ("lit", 48, version),
+              ("lit", 48, 0) if replacement is None else ("mov", 48, replacement), ("lit", 48, shape))
+    return (("record_allocate", dest, len(fields)),
+            *(instruction for index, value in enumerate(fields) for instruction in (value, ("record_put", dest, 48, index))))
+
+
+def state_scalar_record(slot, value):
+    return (("record_allocate", slot, 1), ("lit", 48, value), ("record_put", slot, 48, 0))
+
+
+def state_commit_assert(slot, value):
+    return (("lit", 49, value), ("eq", 49, slot, 49), ("jz", 49, "bad"))
+
+
+def check_state_commit(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"state-commit{suffix}"
+    scalar_shape = 10
+    init = (("lit", 1, 7), ("lit", 2, 8), *state_scalar_record(3, 65), ("state_seed", 0, 1, scalar_shape))
+    replacement = (*state_scalar_record(10, 66), *state_commit_entry(20, None, 8, 1, 10))
+    _, batch = lower_sections(
+        opcodes,
+        ("main", *init, ("state_commit", 6, 0), *state_commit_assert(6, 0),
+         *state_commit_entry(20, None, 8, 1), ("state_commit", 6, 20), *state_commit_assert(6, 0),
+         *replacement, *state_scalar_record(11, 67), *state_commit_entry(21, 20, 9, 0, 11),
+         *state_scalar_record(12, 68), *state_commit_entry(22, 21, 10, 0, 12, store=77),
+         *state_commit_entry(23, 22, 90, 0), ("state_commit", 23, 23), *state_commit_assert(23, 3),
+         ("state_capture", 6, 1), *state_commit_assert(7, 2), ("record_get", 6, 6, 0), ("write", 6),
+         ("lit", 2, 9), ("state_capture", 6, 1), *state_commit_assert(7, 1), ("record_get", 6, 6, 0), ("write", 6),
+         ("lit", 1, 77), ("lit", 2, 10), ("state_capture", 6, 1), *state_commit_assert(7, 1),
+         ("record_get", 6, 6, 0), ("write", 6),
+         *state_commit_entry(24, None, 8, 1), *state_commit_entry(25, 24, 11, 0, 11),
+         ("try", "conflict"), ("state_commit", 6, 25), "endtry", "fail"),
+        ("conflict", *state_commit_assert(0, -2202), ("lit", 1, 7), ("lit", 2, 11),
+         ("state_read", 6, 1, 2), *state_commit_assert(6, 0),
+         *state_commit_entry(24, None, 9, 0), ("try", "missing-conflict"), ("state_commit", 6, 24), "endtry", "fail"),
+        ("missing-conflict", *state_commit_assert(0, -2202), ("lit", 10, -1),
+         *state_commit_entry(24, None, 8, 2, 10), *state_commit_entry(25, 24, 11, 0, 11),
+         ("try", "bad-replacement"), ("state_commit", 6, 25), "endtry", "fail"),
+        ("bad-replacement", *state_commit_assert(0, -22), ("state_read", 6, 1, 2), *state_commit_assert(6, 0),
+         *state_commit_entry(26, 25, 11, 0, 11), ("try", "duplicate"), ("state_commit", 6, 26), "endtry", "fail"),
+        ("duplicate", *state_commit_assert(0, -22), ("state_read", 6, 1, 2), *state_commit_assert(6, 0),
+         ("record_put", 26, 26, 0), ("try", "cyclic"), ("state_commit", 6, 26), "endtry", "fail"),
+        ("cyclic", *state_commit_assert(0, -22),
+         *state_commit_entry(26, None, 11, 0, 11, shape=2**31 - 1),
+         ("try", "bad-shape"), ("state_commit", 6, 26), "endtry", "fail"),
+        ("bad-shape", *state_commit_assert(0, -22),
+         ("shared_cell_call", 0, 0, 0), ("try", "busy"), ("state_commit", 6, 0), "endtry", "fail"),
+        ("busy", *state_commit_assert(0, -22), ("shared_cell_call", 0, 0, 1), *state_commit_assert(0, 0),
+         *state_commit_entry(26, None, 11, 0, 11), ("state_commit", 6, 26), *state_commit_assert(6, 1),
+         ("state_capture", 6, 1), *state_commit_assert(7, 1), ("record_get", 6, 6, 0), ("write", 6),
+         ("lit", 2, 8), ("state_capture", 6, 1), *state_commit_assert(7, 2),
+         ("record_get", 6, 6, 0), ("write", 6), "halt"),
+        ("bad", "fail"),
+    )
+    _, race = lower_sections(
+        opcodes,
+        ("main", *init, ("spawn", "worker"), ("mov", 30, 0), ("spawn", "worker"), ("mov", 31, 0),
+         ("join", 30, 30), ("join", 31, 31), ("add", 6, 30, 31), *state_commit_assert(6, 1),
+         ("state_capture", 6, 1), *state_commit_assert(7, 2), ("record_get", 6, 6, 0), ("write", 6), "halt"),
+        ("worker", *replacement, ("try", "worker-conflict"), ("state_commit", 0, 20), "endtry", "ret"),
+        ("worker-conflict", *state_commit_assert(0, -2202), ("lit", 0, 0), "ret"),
+        ("bad", "fail"),
+    )
+    # Force the private journal and shared state mapping to grow in one
+    # commit. The earliest row and the first prepared snapshot must survive.
+    _, growth = lower_sections(
+        opcodes,
+        ("main", *init, *replacement, ("lit", 8, 100), ("lit", 9, 220), ("lit", 11, 1)),
+        ("stage", *state_commit_entry(21, 20, 0, 0, 10), ("record_put", 21, 8, 2), ("mov", 20, 21),
+         ("add", 8, 8, 11), ("lt", 12, 8, 9), ("jz", 12, "commit"), ("jmp", "stage")),
+        ("commit", ("state_commit", 6, 20), *state_commit_assert(6, 121),
+         ("state_capture", 6, 1), *state_commit_assert(7, 2), ("record_get", 6, 6, 0), ("write", 6),
+         ("lit", 2, 100), ("state_capture", 6, 1), *state_commit_assert(7, 1), ("record_get", 6, 6, 0), ("write", 6),
+         ("lit", 2, 219), ("state_capture", 6, 1), *state_commit_assert(7, 1), ("record_get", 6, 6, 0), ("write", 6), "halt"),
+        ("bad", "fail"),
+    )
+    for link in ("--link", "--link-optimized"):
+        for arguments, output in ((batch, b"BCDCB"), (race, b"B"), (growth, b"BBB")):
+            expect(run(verifier, link, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image), 0, stdout=output)
+    print(f"{profile} {target}: state batches publish atomically, treat read conflicts separately and serialize racing commits PASS", flush=True)
+    if not runner:
+        check_state_commit_pressure(profile, work, verifier, opcodes)
+
+
+def check_state_commit_pressure(profile, work, verifier, opcodes):
+    import resource
+    import select
+
+    image = work / "state-commit-pressure"
+    # Forty-one scalar rows allow preparing all three snapshots but leave no
+    # space for two new rows. With forty-two rows, the second snapshot fails.
+    for seeded_rows in (41, 42):
+        if seeded_rows == 41:
+            # The journal prepared three blocks. With no room to append, three
+            # replacements can succeed only if the failed batch freed all three.
+            retry = (("lit", 6, 9), ("record_put", 20, 6, 2), ("lit", 6, 10), ("record_put", 21, 6, 2),
+                     ("lit", 6, 1), ("record_put", 20, 6, 3), ("record_put", 21, 6, 3))
+            changed = 3
+        else:
+            retry = (("lit", 6, 0), ("record_put", 22, 6, 0))
+            changed = 1
+        _, arguments = lower_sections(
+            opcodes,
+            ("main", ("lit", 1, 7), ("lit", 2, seeded_rows), ("lit", 4, 1), *state_scalar_record(3, 65)),
+            ("seed", ("state_seed", 0, 1, 10), ("sub", 2, 2, 4), ("jz", 2, "prepare"), ("jmp", "seed")),
+            ("prepare", *state_scalar_record(10, 66), *state_commit_entry(20, None, 101, 0, 10),
+             *state_commit_entry(21, 20, 102, 0, 10), *state_commit_entry(22, 21, 8, 1, 10),
+             ("lit", 6, 82), ("diag", 6), ("read", 6), ("try", "refused"), ("state_commit", 6, 22), "endtry", "fail"),
+            ("refused", *state_commit_assert(0, -12), ("lit", 2, 101), ("state_read", 6, 1, 2), *state_commit_assert(6, 0),
+             ("lit", 2, 102), ("state_read", 6, 1, 2), *state_commit_assert(6, 0),
+             ("lit", 2, 8), ("state_capture", 6, 1), *state_commit_assert(7, 1), ("record_get", 6, 6, 0),
+             *state_commit_assert(6, 65), *retry,
+             ("state_commit", 6, 22), *state_commit_assert(6, changed), ("state_capture", 6, 1), *state_commit_assert(7, 2),
+             ("record_get", 6, 6, 0), *state_commit_assert(6, 66), "halt"),
+            ("bad", "fail"),
+        )
+        expect(run(verifier, "--link", X86_TARGET, image, "-1", "-1", "-1", *arguments), 0)
+        with subprocess.Popen([image], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as child:
+            try:
+                assert select.select([child.stderr], [], [], 5)[0], child.poll()
+                assert child.stderr.read(1) == b"R", child.poll()
+                pages = int(Path(f"/proc/{child.pid}/statm").read_text().split()[0])
+                cap = pages * os.sysconf("SC_PAGE_SIZE")
+                resource.prlimit(child.pid, resource.RLIMIT_AS, (cap, cap))
+                stdout, stderr = child.communicate(b"+", timeout=8)
+                assert (child.returncode, stdout, stderr) == (0, b"", b""), (seeded_rows, child.returncode, stdout, stderr)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+    print(f"{profile} {X86_TARGET}: failed snapshot and row allocations roll back all writes and recycle the prepared blocks PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
@@ -512,6 +648,7 @@ def check_lowered(profile, work, catalog):
         (("state_capture", 63, 1, 0), b"invalid operands"),
         (("state_capture", 0, 63, 0), b"invalid operands"),
         (("state_capture", 0, 1, 1), b"invalid operands"),
+        (("state_commit", 0, 1, 1), b"invalid operands"),
         (("file_call", 0, 1, -1), b"invalid operands"),
         (("file_call", 0, 1, 32), b"invalid operands"),
         (("file_call", 0, 61, 5), b"invalid operands"),
@@ -573,6 +710,7 @@ def check_lowered(profile, work, catalog):
     check_lowered_native(profile, work, verifier, opcodes)
     check_shared_cell_runtime(profile, work, verifier, opcodes)
     check_state_capture(profile, work, verifier, opcodes)
+    check_state_commit(profile, work, verifier, opcodes)
     check_native_invocation(profile, work, verifier, opcodes)
     check_native_records(profile, work, verifier, opcodes)
     if profile == "release":
@@ -6925,6 +7063,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_native_buffer(profile, work, verifier, opcodes, target=target, runner=runner)
     check_shared_cell_runtime(profile, work, verifier, opcodes, target=target, runner=runner)
     check_state_capture(profile, work, verifier, opcodes, target=target, runner=runner)
+    check_state_commit(profile, work, verifier, opcodes, target=target, runner=runner)
     check_owned_resource_diagnostics(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_command(profile, work, verifier, opcodes, target=target, runner=runner)
     check_argument_sources(profile, work, compiler, flags, target=("--target", target), runner=runner, typed=False)
@@ -6978,6 +7117,7 @@ def check_profile(profile, work, reference, linker, catalog):
         (HEADER + struct.pack("<IIII", 2, 64, 65, 0), b"AILCORE input instruction 0: invalid operands for serialized instruction"),
         (data + struct.pack("<IIII", 16, 0, 1, 0), b"AILCORE input instruction 4: invalid operands for serialized instruction"),
         (HEADER + struct.pack("<IIII", 35, 0, 0, 0), b"AILCORE input instruction 0: unknown or non-serialized opcode"),
+        (HEADER + struct.pack("<IIII", 142, 0, 0, 0), b"AILCORE input instruction 0: unknown or non-serialized opcode"),
         (HEADER + struct.pack("<IIII", 2**32 - 1, 0, 0, 0), b"AILCORE input instruction 0: unknown or non-serialized opcode"),
         (HEADER + struct.pack("<IIII", 11, 1, 0, 0), b"AILCORE input instruction 0: invalid operands for serialized instruction"),
     )
