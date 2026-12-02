@@ -7,8 +7,11 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -294,6 +297,90 @@ static int64_t open_pipe(int *ends, int64_t flags)
     return error;
 }
 
+static int64_t descriptor_control(int fd, int64_t operation, int64_t value)
+{
+    enum {
+        linux_set_descriptor_flags = 2,
+        linux_set_status_flags = 4,
+        linux_duplicate_cloexec = 1030,
+        linux_nonblocking = 0x800
+    };
+    switch (operation) {
+    case linux_set_descriptor_flags:
+        if (value == 0) return status(fcntl(fd, F_SETFD, 0));
+        break;
+    case linux_set_status_flags:
+        if (value == linux_nonblocking) return status(fcntl(fd, F_SETFL, O_NONBLOCK));
+        break;
+    case linux_duplicate_cloexec:
+        if (value >= 0 && value <= INT_MAX)
+            return status(fcntl(fd, F_DUPFD_CLOEXEC, (int)value));
+        break;
+    }
+    return -22;
+}
+
+static int64_t wait_for_descriptors(struct pollfd *descriptors, int64_t count,
+                                    const struct timespec *interval)
+{
+    _Static_assert(sizeof(struct pollfd) == 8 && offsetof(struct pollfd, fd) == 0 &&
+                   offsetof(struct pollfd, events) == 4 && offsetof(struct pollfd, revents) == 6,
+                   "pollfd must match the shared AArch64 ABI");
+    _Static_assert(POLLIN == 1 && POLLPRI == 2 && POLLOUT == 4 &&
+                   POLLERR == 8 && POLLHUP == 16 && POLLNVAL == 32,
+                   "poll event bits must match the shared AArch64 ABI");
+    if (count < 0 || count > 128)
+        return -22;
+
+    int timeout = -1;
+    if (interval != NULL) {
+        const int64_t seconds = interval->tv_sec;
+        const int64_t nanos = interval->tv_nsec;
+        if (seconds < 0 || seconds > INT_MAX / 1000 || nanos < 0 || nanos >= 1000000000)
+            return -22;
+        // poll takes milliseconds. Round up so an interval never expires early.
+        const int64_t millis = seconds * 1000 + (nanos + 999999) / 1000000;
+        if (millis > INT_MAX)
+            return -22;
+        timeout = (int)millis;
+    }
+    return status(poll(descriptors, (nfds_t)count, timeout));
+}
+
+static int runtime_signal(int signal)
+{
+    switch (signal) {
+    case SIGBUS: return 7;
+    case SIGUSR1: return 10;
+    case SIGUSR2: return 12;
+    case SIGCHLD: return 17;
+    case SIGCONT: return 18;
+    case SIGSTOP: return 19;
+    case SIGTSTP: return 20;
+    case SIGURG: return 23;
+    case SIGIO: return 29;
+    case SIGSYS: return 31;
+    default: return signal;
+    }
+}
+
+static int64_t wait_for_child(pid_t child, int *result, int64_t flags)
+{
+    if (flags != 0 && flags != 1)
+        return -22;
+    int native_status = 0;
+    const pid_t waited = waitpid(child, &native_status, flags ? WNOHANG : 0);
+    if (waited > 0) {
+        if (WIFEXITED(native_status))
+            *result = WEXITSTATUS(native_status) << 8;
+        else if (WIFSIGNALED(native_status))
+            *result = runtime_signal(WTERMSIG(native_status));
+        else
+            *result = native_status;
+    }
+    return status(waited);
+}
+
 static int64_t executable_path(char *output, size_t capacity)
 {
     if (capacity == 0)
@@ -356,8 +443,7 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
         if (c != 0 || a == b) return -22;
         return status(dup2((int)a, (int)b));
     case 25:
-        if (b != 2 || c != 0) return -22;
-        return status(fcntl((int)a, F_SETFD, 0));
+        return descriptor_control((int)a, b, c);
     case 32:
         if (b != 2 && b != 6) return -22;
         return status(flock((int)a, b == 2 ? LOCK_EX : LOCK_EX | LOCK_NB));
@@ -393,6 +479,10 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
         return status(write((int)a, (const void *)(intptr_t)b, (size_t)c));
     case 67:
         return status(pread((int)a, (void *)(intptr_t)b, (size_t)c, (off_t)d));
+    case 73:
+        if (d != 0) return -22; // runtime requests the current signal mask
+        return wait_for_descriptors((struct pollfd *)(intptr_t)a, b,
+                                    (const struct timespec *)(intptr_t)c);
     case 78:
         return status(readlinkat(directory_fd(a), (const char *)(intptr_t)b, (char *)(intptr_t)c, (size_t)d));
     case 79: {
@@ -413,6 +503,7 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
     case 82:
         return status(fsync((int)a));
     case 93:
+        _exit((int)a); // child setup failed after fork
     case 94:
         exit((int)a);
     case 101:
@@ -440,8 +531,8 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
         if (a || c != 3 || d != 0x22 || e != -1 || f) return -22;
         return map_buffer((size_t)b);
     case 260:
-        if ((c != 0 && c != 1) || d) return -22;
-        return status(waitpid((pid_t)a, (int *)(intptr_t)b, c ? WNOHANG : 0));
+        if (d != 0) return -22; // no rusage requested
+        return wait_for_child((pid_t)a, (int *)(intptr_t)b, c);
     case 437:
         return open_scoped_directory((int)a, (const char *)(intptr_t)b,
                                      (const struct arm64_open_how *)(intptr_t)c, (size_t)d);

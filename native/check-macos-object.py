@@ -201,7 +201,7 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
 
 def check_rewrite(options, compiler, work):
     sys.path.insert(0, str(project / "ailac/tests"))
-    from check_core import check_directory_sources, check_file_sources, flow_fixture
+    from check_core import check_command_sources, check_directory_sources, check_file_sources, check_raw_process, flow_fixture
     from native_scalar_cases import SCALAR_CASES
 
     hello = project / "examples/script/hello.aila"
@@ -234,8 +234,9 @@ def check_rewrite(options, compiler, work):
         (files / "stdlib").symlink_to(project / "stdlib", target_is_directory=True)
         flags = ("--release",) if profile == "release" else ()
 
-        def compile_for_runner(selected, source, output):
-            invoke(selected, "--target", target, "--emit-object", source, "-o", obj, *flags, env=environment)
+        def compile_for_runner(selected, source, output, *arguments):
+            options_and_profile = arguments if "--release" in arguments else (*arguments, *flags)
+            invoke(selected, "--target", target, "--emit-object", source, "-o", obj, *options_and_profile, env=environment)
             linux_link(options, work, output, *text_and_relocation(obj))
 
         check_file_sources(profile, files, compiler, flags, runner=runner, fixture_compile=compile_for_runner)
@@ -246,6 +247,9 @@ def check_rewrite(options, compiler, work):
         result = invoke(*runner, posix, cwd=raw_work)
         assert result.stdout == b"raw files ok\n" and not result.stderr
         assert not list(raw_work.iterdir())
+        check_raw_process(profile, files, compiler, flags, runner=runner, fixture_compile=compile_for_runner)
+        check_command_sources(profile, files, compiler, flags, target=("--target", target),
+                              runner=runner, fixture_compile=compile_for_runner)
 
     environment["DARWIN_ZIG"] = str(Path(options.zig).resolve())
     for capability in ("backend", "ffi"):
@@ -279,7 +283,7 @@ def check_rewrite(options, compiler, work):
     log = json.loads(rejected.stderr)
     assert log["code"] == "CLI003" and "deliberate linker failure" in log["message"], log
     assert rejected.stdout == b"" and output.read_bytes() == original
-    print("ailac: Mach-O linking, backend probes and atomic publication passed; scalar and file code ran via the POSIX fixture.")
+    print("ailac: Mach-O linking, backend probes and atomic publication passed; scalar, file and process code ran via the POSIX fixture.")
 
 
 def main():

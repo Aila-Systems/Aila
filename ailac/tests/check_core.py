@@ -4152,11 +4152,11 @@ write((use counter).item());
     print(f"{profile}: {len(cases)} differential buffer programs and {len(errors)} diagnostics PASS", flush=True)
 
 
-def compile_runtime_fixture(compiler, source, image, target, fixture_compile):
+def compile_runtime_fixture(compiler, source, image, target, fixture_compile, *options, message=b""):
     if fixture_compile is None:
-        expect(run(compiler, "source", "compile", source, image, *target), 0)
+        expect(run(compiler, "source", "compile", source, image, *options, *target), 0, message)
     else:
-        fixture_compile(compiler, source, image)
+        fixture_compile(compiler, source, image, *options)
 
 
 def check_file_sources(profile, work, compiler, flags, *, target=(), runner=(), descriptor_limit=True,
@@ -4456,12 +4456,12 @@ def check_raw_files(profile, work, compiler, flags, *, target=(), runner=()):
     check_raw_file_runtime(profile, work, compiler, flags, target=target, runner=runner)
 
 
-def check_raw_process(profile, work, compiler, flags, *, target=(), runner=()):
+def check_raw_process(profile, work, compiler, flags, *, target=(), runner=(), fixture_compile=None):
     source = ROOT / "tests/raw_process.aila"
     reference = work / "reference-raw-process"
     image = work / "native-raw-process"
     expect(run(work / "seed", *flags, source, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", source, image, *target), 0)
+    compile_runtime_fixture(compiler, source, image, target, fixture_compile)
     environment = {**os.environ, "AILA_RAW_TEST": "héllo"}
     # The reference x86-64 backend implements the whole raw poll and payload ABI.
     for command in ((reference,), (*runner, image)):
@@ -4471,10 +4471,11 @@ def check_raw_process(profile, work, compiler, flags, *, target=(), runner=()):
         expect(run(*command, "replace", env=environment, cwd=scratch), 11, stdout=b"replacement")
         assert not list(scratch.iterdir())
     print(f"{profile}: raw process capture, exec, redirection, timeout and wait match the reference PASS", flush=True)
-    check_raw_process_runtime(profile, work, compiler, flags, target=target, runner=runner)
+    check_raw_process_runtime(profile, work, compiler, flags, target=target, runner=runner,
+                              fixture_compile=fixture_compile)
 
 
-def check_raw_process_runtime(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+def check_raw_process_runtime(profile, work, compiler, flags, *, target=(), runner=(), suffix="", fixture_compile=None):
     fixture = work / "raw-process-runtime"
     fixture.mkdir()
     child = fixture / f"child probe{suffix}"
@@ -4482,7 +4483,7 @@ def check_raw_process_runtime(profile, work, compiler, flags, *, target=(), runn
     # QEMU user-mode parents can exec a host binary without binfmt registration.
     host = target if suffix == ".exe" else ()
     expect(run(compiler, ROOT / "tests/command_child.aila", "-o", child, *host, *flags), 0)
-    expect(run(compiler, ROOT / "tests/raw_process_runtime.aila", "-o", driver, *target, *flags), 0)
+    compile_runtime_fixture(compiler, ROOT / "tests/raw_process_runtime.aila", driver, target, fixture_compile, *flags)
     invocation = (*runner, driver, "./" + child.name)
     expect(run(*invocation, cwd=fixture), 0, stdout=b"A")
     expect(run(*invocation, "replace", cwd=fixture), 7, stdout=b"capture")
@@ -4970,7 +4971,7 @@ write(65);
                                   fixture_compile=fixture_compile)
 
 
-def check_command_transfers(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+def check_command_transfers(profile, work, compiler, flags, *, target=(), runner=(), suffix="", fixture_compile=None):
     sdk = work / "command-transfer-sdk"
     shutil.copytree(ROOT.parent / "stdlib/src", sdk / "stdlib/src")
     shutil.copy2(ROOT.parent / "stdlib/aila.toml", sdk / "stdlib/aila.toml")
@@ -5021,13 +5022,13 @@ write(65);
 ''')
     (work / "command-input").write_bytes(b"AB")
     expect(run(sdk / "seed", *flags, source, "-o", reference), 0)
-    expect(run(sdk / "ailac", "source", "compile", source, binary, *target), 0)
+    compile_runtime_fixture(sdk / "ailac", source, binary, target, fixture_compile)
     for image, prefix in ((reference, ()), (binary, runner)):
         expect(run(*prefix, image, cwd=work), 0, stdout=b"A")
     print(f"{profile}: command preparation, descriptor duplication, timeout, empty pipe and EOF PASS", flush=True)
 
 
-def check_command_children_sources(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+def check_command_children_sources(profile, work, compiler, flags, *, target=(), runner=(), suffix="", fixture_compile=None):
     fixture = work / "public-command"
     fixture.mkdir()
     directory = fixture / "рабочий каталог"
@@ -5041,13 +5042,13 @@ def check_command_children_sources(profile, work, compiler, flags, *, target=(),
     # QEMU user-mode parents can exec a host binary without binfmt registration.
     child_target = target if suffix == ".exe" else ()
     expect(run(compiler, cases / "command_child.aila", "-o", child, *child_target, *flags), 0)
-    expect(run(compiler, cases / "command_capture.aila", "-o", driver, *target, *flags), 0)
+    compile_runtime_fixture(compiler, cases / "command_capture.aila", driver, target, fixture_compile, *flags)
     expect(run(*runner, driver, child.name, directory.name, cwd=fixture), 0, stdout=b"A")
     print(f"{profile}: public capture of Unicode arguments, two streams, launch errors, exits and group cleanup PASS",
           flush=True)
 
 
-def check_command_sources(profile, work, compiler, flags, *, target=(), runner=()):
+def check_command_sources(profile, work, compiler, flags, *, target=(), runner=(), fixture_compile=None):
     from shlex import quote
 
     seed = work / "seed"
@@ -5060,8 +5061,8 @@ def check_command_sources(profile, work, compiler, flags, *, target=(), runner=(
     fixture = folder / "fixture"
     expect(run(seed, *flags, example / "fixture.aila", "-o", fixture), 0)
     program = folder / "program"
-    expect(run(compiler, "source", "compile", example / "src/main.aila", program,
-               "--manifest-path", example / "aila.toml", *target), 0)
+    compile_runtime_fixture(compiler, example / "src/main.aila", program, target, fixture_compile,
+                            "--manifest-path", example / "aila.toml", message=b"Trusted adapter: std/command")
     launcher = program
     if runner:
         launcher = folder / "launcher"
@@ -5078,7 +5079,11 @@ def check_command_sources(profile, work, compiler, flags, *, target=(), runner=(
     diagnostic = os.fsencode(source) + b":1:10: SAFE003 adapter must be named in [package].trusted-adapters 'std/command'"
     previous = program.read_bytes()
     expect(run(seed, *flags, "--check", source, "--manifest-path", manifest), 2, diagnostic)
-    expect(run(compiler, "source", "compile", source, program, "--manifest-path", manifest, *target), 2, diagnostic)
+    if fixture_compile is None:
+        rejected = run(compiler, "source", "compile", source, program, "--manifest-path", manifest, *target)
+    else:
+        rejected = run(compiler, "--check", source, "--manifest-path", manifest, *target)
+    expect(rejected, 2, diagnostic)
     assert program.read_bytes() == previous
 
     source.write_text(r'''
@@ -5095,13 +5100,15 @@ if (!result.started() || result.error() || result.exitCode() !== 0 ||
 ''')
     reference = folder / "reference"
     expect(run(seed, *flags, source, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", source, program, *target), 0)
+    compile_runtime_fixture(compiler, source, program, target, fixture_compile)
     environment = dict(os.environ, AILA_INHERITED="two words")
     for image in ((reference,), (*runner, program)):
         expect(run(*image, env=environment), 0)
     print(f"{profile}: child-capture launch, streams, environment, timeout, cleanup and safe grant PASS", flush=True)
-    check_command_transfers(profile, work, compiler, flags, target=target, runner=runner)
-    check_command_children_sources(profile, work, compiler, flags, target=target, runner=runner)
+    check_command_transfers(profile, work, compiler, flags, target=target, runner=runner,
+                            fixture_compile=fixture_compile)
+    check_command_children_sources(profile, work, compiler, flags, target=target, runner=runner,
+                                   fixture_compile=fixture_compile)
 
 
 def check_socket_sources(profile, work, compiler, flags, *, target=(), runner=(), descriptor_limit=True, suffix=""):
