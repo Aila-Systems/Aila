@@ -17,7 +17,7 @@ import { taskBufferShape, taskBytesShape, taskFileShape, taskLayoutChildField, t
 import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
 import { OwnerAction, OwnershipPlan, verifyOwnership } from "../semantics/ownership_flow.aila";
 import { ObjectAccess, ScalarCall, ScalarFacts, nativeWindowCall, rawMemoryCall, streamRedirectCall } from "../semantics/scalar_facts.aila";
-import { StateKeyRelation, contractGrants, stateGrantMatches, stateKeyRelation } from "../semantics/state_contracts.aila";
+import { StateKeyRelation, contractGrants, stateGrantMatches, stateHelperDeclaration, stateKeyRelation } from "../semantics/state_contracts.aila";
 import { SourceFile } from "../source/files.aila";
 import { SourceUnits, UnitDiagnostic } from "../source/units.aila";
 import { decodeSourceString } from "../syntax/literals.aila";
@@ -38,8 +38,9 @@ class ScalarLowering {
     functions: HashMap<i64, i64>;
     taskShapes: HashMap<i64, i64>;
     firstLocal: i64;
-    transitionNode: i64;
+    stateCallable: i64;
     stateSlot: i64;
+    ownsTransaction: bool;
     observer: i64;
     overflow: i64;
     scopeDepth: i64;
@@ -61,8 +62,9 @@ class ScalarLowering {
         self.functions = give functions;
         self.taskShapes = give taskShapes;
         self.firstLocal = base;
-        self.transitionNode = -1;
+        self.stateCallable = -1;
         self.stateSlot = -1;
+        self.ownsTransaction = false;
         self.observer = -1;
         self.overflow = -1;
         self.scopeDepth = 0;
@@ -150,11 +152,12 @@ class ScalarLowering {
         return slot;
     }
 
-    public method enterTransition(use self, node: i64, slot: i64) {
-        self.transitionNode = node;
+    public method enterStateCallable(use self, node: i64, slot: i64, owns: bool) {
+        self.stateCallable = node;
         self.stateSlot = slot;
+        self.ownsTransaction = owns;
     }
-    public method transition(view self) -> i64 { return self.transitionNode; }
+    public method stateContext(view self) -> i64 { return self.stateCallable; }
     public method transactionSlot(view self) -> i64 { return self.stateSlot; }
     public method observeState(use self, use core: CoreProgram, first: i64) {
         if (self.observer < 0) { self.observer = (use self.branches).newLabel(); }
@@ -175,8 +178,13 @@ class ScalarLowering {
     public method assertTransaction(use self, use core: CoreProgram, scratch: i64) {
         checkStateTransaction(use core, use self.branches, self.stateSlot, scratch);
     }
-    public method commitTransition(use self, use core: CoreProgram, scratch: i64) {
-        if (self.stateSlot < 0) { return; }
+    public method requireSlot(use self, slot: i64, node: i64) {
+        if (!isCoreSlot(slot)) { self.overflow = node; throw -34; }
+    }
+
+    public method commitTransition(use self, use core: CoreProgram, scratch: i64, node: i64) {
+        if (!self.ownsTransaction) { return; }
+        (use self).requireSlot(scratch, node);
         (use self).assertTransaction(use core, scratch);
         emit(use core, CoreOperation.RecordGet, scratch, self.stateSlot, transactionHeadField());
         emit(use core, CoreOperation.StateCommit, scratch, scratch, 0);
@@ -224,9 +232,6 @@ class ScalarLowering {
 
     public method resolve(view self, use core: CoreProgram) { self.branches.resolve(use core); }
 
-    public method requireSlot(use self, slot: i64, node: i64) {
-        if (!isCoreSlot(slot)) { self.overflow = node; throw -34; }
-    }
     public method exhaustedNode(view self) -> i64 { return self.overflow; }
 }
 
@@ -511,6 +516,11 @@ function lowerUserCall(view file: SourceFile, view tree: SyntaxTree, view facts:
             const direct = facts.uniqueProtocolTarget(callee);
             if (direct >= 0) { callee = direct; }
         }
+        if (stateHelperDeclaration(view tree, callee)) {
+            (use lowering).requireSlot(target + count, node);
+            emit(use core, CoreOperation.Mov, target + count, lowering.transactionSlot(), 0);
+            count = count + 1;
+        }
         (use lowering).invoke(use core, callee, target, count);
         emit(use core, CoreOperation.Mov, target, coreResultSlot(), 0);
         trackResource(view lowering, use core, target, resourceKind(view tree, view facts, node), lowering.scope());
@@ -713,7 +723,7 @@ function lowerNativeCall(view file: SourceFile, view tree: SyntaxTree, view fact
 
 function lowerStatePermission(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, access: StateAccess, keySlot: i64, scratch: i64) {
-    const callable = lowering.transition();
+    const callable = lowering.stateContext();
     const parameters = facts.parameterCount(callable);
     let grant = contractGrants(view tree, callable);
     while (grant >= 0) {
@@ -1430,8 +1440,7 @@ function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts
             }
             releaseScope(view lowering, use core, 1);
             (use lowering).finishReturn(view core, node);
-            if (lowering.transactionSlot() >= 0) { (use lowering).requireSlot(locals, node); }
-            (use lowering).commitTransition(use core, locals);
+            (use lowering).commitTransition(use core, locals, node);
             emit(use core, CoreOperation.Ret, 0, 0, 0);
         } else if (!functionDeclaration(kind) && kind !== SyntaxKind.DistinctType && kind !== SyntaxKind.Record &&
             !enumDeclaration(kind) && !classDeclaration(kind) && !protocolDeclaration(kind) &&
@@ -1579,25 +1588,29 @@ function lowerCallable(view file: SourceFile, view tree: SyntaxTree, view facts:
             parameter = tree.next(parameter);
         }
         let firstTemporary = coreFirstArgumentSlot() + facts.parameterCount(node);
-        if (transitionDeclaration(tree.kind(node))) {
-            (use lowering).enterTransition(node, firstTemporary);
-            (use lowering).requireSlot(firstTemporary + 1, node);
-            beginStateTransaction(use core, firstTemporary, firstTemporary + 1);
+        const transition = transitionDeclaration(tree.kind(node));
+        if (transition || stateHelperDeclaration(view tree, node)) {
+            (use lowering).enterStateCallable(node, firstTemporary, transition);
+            if (transition) {
+                (use lowering).requireSlot(firstTemporary + 1, node);
+                beginStateTransaction(use core, firstTemporary, firstTemporary + 1);
+            }
             firstTemporary = firstTemporary + 1;
         }
         lowerStatement(view file, view tree, view facts, use lowering, use core, tree.third(node), firstTemporary, loop);
         emit(use core, CoreOperation.Lit, coreResultSlot(), 0, 0);
         (use lowering).finishReturn(view core, node);
-        (use lowering).commitTransition(use core, firstTemporary);
-        (use lowering).enterTransition(-1, -1);
+        (use lowering).commitTransition(use core, firstTemporary, node);
+        (use lowering).enterStateCallable(-1, -1, false);
         emit(use core, CoreOperation.Ret, 0, 0, 0);
         (use lowering).constructorBody(false);
     }
 
-function lowerProtocolDispatch(view facts: ScalarFacts, use lowering: ScalarLowering, use core: CoreProgram, method: i64) {
+function lowerProtocolDispatch(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering, use core: CoreProgram, method: i64) {
     const first = coreFirstArgumentSlot();
     const count = facts.parameterCount(method);
-    const tag = first + count;
+    let tag = first + count;
+    if (stateHelperDeclaration(view tree, method)) { tag = tag + 1; }
     const scratch = tag + 1;
     emit(use core, CoreOperation.RecordGet, tag, first, resourceTagField());
     let index = 0;
@@ -1605,7 +1618,10 @@ function lowerProtocolDispatch(view facts: ScalarFacts, use lowering: ScalarLowe
         if (facts.protocolSelector(index) === method) {
             const next = (use lowering).label();
             branchIfDifferent(use lowering, use core, tag, scratch, facts.protocolClass(index), next);
-            (use lowering).invoke(use core, facts.protocolImplementation(index), first, count);
+            const implementation = facts.protocolImplementation(index);
+            let arguments = count;
+            if (stateHelperDeclaration(view tree, implementation)) { arguments = arguments + 1; }
+            (use lowering).invoke(use core, implementation, first, arguments);
             emit(use core, CoreOperation.Ret, 0, 0, 0);
             (use lowering).bind(view core, next);
         }
@@ -1726,7 +1742,7 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                             if (lowering.hasFunction(method)) {
                                 (use lowering).beginFunction(view core, method);
                                 (use entries).append(core.instructionCount());
-                                lowerProtocolDispatch(view facts, use lowering, use core, method);
+                                lowerProtocolDispatch(view tree, view facts, use lowering, use core, method);
                             }
                             method = tree.next(method);
                         }

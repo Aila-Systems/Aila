@@ -33,6 +33,7 @@ LOWERED_VALUES = {
     "record-io": 107,
     "division-shift": 62,
     "argument-count": 1,
+    "invoke-argument-count": 1,
     "task-signature": 0,
     "result-tag": 1,
     "record-layout": 1,
@@ -675,7 +676,8 @@ def check_lowered(profile, work, catalog):
         (("resource_call", 2), b"target outside the instruction stream"),
         (("invoke", 0, 0, 0), b"invalid operands"),
         (("invoke", 0, 1, -1), b"invalid operands"),
-        (("invoke", 0, 1, 9), b"invalid operands"),
+        (("invoke", 0, 1, 10), b"invalid operands"),
+        (("invoke", 0, 56, 9), b"invalid operands"),
         (("invoke", 0, 63, 2), b"invalid operands"),
         (("invoke", 2, 1, 1), b"target outside the instruction stream"),
         (("spawn", 0, 0, 1), b"invalid operands"),
@@ -865,6 +867,13 @@ def check_native_invocation(profile, work, verifier, opcodes):
             ("catch", ("write", 1), ("write", 0), "halt"),
             (0, b"AB", b""),
         ),
+        (
+            ("main", ("lit", 1, 65), ("lit", 55, 66), ("lit", 63, 67), ("try", "catch"),
+             ("invoke", "body", 55, 9), "endtry", "fail"),
+            ("body", ("diag", 1), ("throw", 9)),
+            ("catch", ("write", 1), ("write", 0), "halt"),
+            (0, b"AC", b"B"),
+        ),
     )
     image = work / "invoke-image"
     for *sections, expected in cases:
@@ -1031,6 +1040,7 @@ def check_state_transitions(profile, work, compiler, flags, *, target=(), runner
     image = work / f"state-transition{suffix}"
     sources = (
         (ROOT / "tests/state_transitions.aila", b"state transitions ok\n"),
+        (ROOT / "tests/state_helpers.aila", b"state helpers ok\n"),
         (ROOT.parent / "tests/native/state-permissions.aila", b"state permissions ok\n"),
     )
     unit = work / "transition-unit.aila"
@@ -1053,7 +1063,7 @@ export transition increment(key: i64) -> i64
         expect(run(image), 0, stdout=output)
         expect(run(compiler, *flags, *target, "--safe", source, "-o", image), 0)
         expect(run(*runner, image), 0, stdout=output)
-    print(f"{profile} {target[-1] if target else X86_TARGET}: source transitions match the oracle for commit, permission denial and rollback PASS",
+    print(f"{profile} {target[-1] if target else X86_TARGET}: source transitions and helpers match the oracle for commit, delegated rights and rollback PASS",
           flush=True)
     if target:
         return
@@ -1070,6 +1080,21 @@ export transition increment(key: i64) -> i64
          "{ change Items[key] as draft { const snapshot = draft; } }", "STATE009"),
         ("transition update() { external(); }\nfunction external() { write(65); }", "STATE011"),
         ("transition update() { further(); }\nfunction further() { inner(); }\ntransition inner() {}", "STATE011"),
+        ("function inspect(key) reads Items[key] { return Items[key].count; }\ninspect(1);", "STATE013"),
+        ("function inspect(key) reads Items[key] { return Items[key].count; }\n"
+         "const worker = spawn inspect(1);\njoin(worker);", "STATE013"),
+        ("transition update(key) reads Items[key] writes Items[key].count { stage(key); }\n"
+         "function stage(key) reads Items[key] writes Items[key].point { change Items[key] as draft { draft.point = 2; } }", "STATE014"),
+        ("record Keys { first: i64, second: i64 }\ntransition update(keys: Keys) reads Items[keys.first] { inspect(keys); }\n"
+         "function inspect(keys: Keys) reads Items[keys.second] { return Items[keys.second].count; }", "STATE014"),
+        ("transition update(key) reads Items[key] { inspect(key + 0); }\n"
+         "function inspect(key) reads Items[key] { return Items[key].count; }", "STATE014"),
+        ("function inspect(key) reads Items[key] { write(65); }", "STATE011"),
+        ("class Reader { init() {} public method inspect(view self, key: i64) reads Items[key] { return Items[key].count; } }\n"
+         "const reader = new Reader();\nreader.inspect(1);", "STATE013"),
+        ("protocol Reader { method inspect(view self, key: i64); }\n"
+         "class RecordReader { init() {} public method inspect(view self, key: i64) reads Items[key] { return Items[key].count; } }\n"
+         "impl Reader for RecordReader;", "OOP035"),
     )
     for body, code in cases:
         main.write_text(prefix + body + "\n")
@@ -1083,7 +1108,7 @@ export transition increment(key: i64) -> i64
             assert report["code"] == code and report["path"] == str(main), (body, report)
             messages.append((report["range"]["start"], report["message"]))
         assert messages[0] == messages[1], (body, messages)
-    print(f"{profile}: {len(cases)} source transition diagnostics match the pinned compiler PASS", flush=True)
+    print(f"{profile}: {len(cases)} state transition and helper diagnostics match the pinned compiler PASS", flush=True)
 
 
 def check_state_pressure(profile, work, compiler, flags):
@@ -1269,7 +1294,6 @@ write(58 + state + property + transition(change(1)));
             expect(run(compiler, "source", "check", path, "--target", triple), 0)
 
     for body in (
-        "function edit() reads Latest[1] { }",
         "property valid on edit() require true;",
     ):
         source.write_text(state + "state Latest[i64]: Position;\n" + body)

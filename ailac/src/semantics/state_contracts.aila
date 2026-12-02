@@ -1,9 +1,13 @@
 import { SyntaxOperator } from "../syntax/operators.aila";
-import { SyntaxKind, SyntaxTree } from "../syntax/tree.aila";
+import { SyntaxKind, SyntaxTree, transitionDeclaration } from "../syntax/tree.aila";
 import { ScalarCall, ScalarFacts } from "./scalar_facts.aila";
 
 export enum StateKeyForm { Invalid, Constant, Parameter, Field }
 export enum StateKeyRelation { Equal, Disjoint, Runtime }
+
+record KeyPlan { form: StateKeyForm; base: i64; member: i64; }
+record RequiredGrant { state: i64; action: SyntaxKind; field: i64; key: KeyPlan; }
+record StateCall { caller: i64; firstArgument: i64; receiverCount: i64; }
 
 export function contractGrants(view tree: SyntaxTree, callable: i64) -> i64 {
     const signature = tree.second(callable);
@@ -11,51 +15,56 @@ export function contractGrants(view tree: SyntaxTree, callable: i64) -> i64 {
     return -1;
 }
 
-export function stateKeyForm(view tree: SyntaxTree, view facts: ScalarFacts, node: i64, parameters: i64) -> StateKeyForm {
+export function stateHelperDeclaration(view tree: SyntaxTree, callable: i64) -> bool {
+    return !transitionDeclaration(tree.kind(callable)) && contractGrants(view tree, callable) >= 0;
+}
+
+export function hasStateContext(view tree: SyntaxTree, callable: i64) -> bool {
+    return transitionDeclaration(tree.kind(callable)) || stateHelperDeclaration(view tree, callable);
+}
+
+function invalidKey() -> KeyPlan { return KeyPlan { form: StateKeyForm.Invalid, base: -1, member: -1 }; }
+
+function keyPlan(view tree: SyntaxTree, view facts: ScalarFacts, node: i64, parameters: i64) -> KeyPlan {
     const kind = tree.kind(node);
-    if (kind === SyntaxKind.Group) { return stateKeyForm(view tree, view facts, tree.first(node), parameters); }
-    if (kind === SyntaxKind.Name && facts.localIndex(node) < parameters) { return StateKeyForm.Parameter; }
+    if (kind === SyntaxKind.Group) { return keyPlan(view tree, view facts, tree.first(node), parameters); }
+    if (kind === SyntaxKind.Name && facts.localIndex(node) < parameters) {
+        return KeyPlan { form: StateKeyForm.Parameter, base: facts.localIndex(node), member: -1 };
+    }
     if (kind === SyntaxKind.Member) {
         const receiver = tree.first(node);
         const identity = facts.typeIdentity(receiver);
         if (tree.kind(receiver) === SyntaxKind.Name && facts.localIndex(receiver) < parameters &&
-            identity >= 0 && tree.kind(identity) === SyntaxKind.Record) { return StateKeyForm.Field; }
+            identity >= 0 && tree.kind(identity) === SyntaxKind.Record) {
+                return KeyPlan { form: StateKeyForm.Field, base: facts.localIndex(receiver), member: facts.literal(node) };
+            }
     }
     let value = node;
     while (tree.kind(value) === SyntaxKind.Call && facts.callKind(value) === ScalarCall.DistinctConstructor) {
         value = tree.second(value);
     }
     if (tree.kind(value) === SyntaxKind.Unary && facts.operator(value) === SyntaxOperator.Subtract) { value = tree.second(value); }
-    if (tree.kind(value) === SyntaxKind.Integer) { return StateKeyForm.Constant; }
-    return StateKeyForm.Invalid;
+    if (tree.kind(value) === SyntaxKind.Integer) {
+        // The integer's bits already include its sign after numeric checking.
+        return KeyPlan { form: StateKeyForm.Constant, base: facts.literal(value), member: -1 };
+    }
+    return invalidKey();
 }
 
-function ungroupKey(view tree: SyntaxTree, node: i64) -> i64 {
-    let value = node;
-    while (tree.kind(value) === SyntaxKind.Group) { value = tree.first(value); }
-    return value;
+export function stateKeyForm(view tree: SyntaxTree, view facts: ScalarFacts, node: i64, parameters: i64) -> StateKeyForm {
+    const plan = keyPlan(view tree, view facts, node, parameters);
+    return plan.form;
 }
 
-function keyConstant(view tree: SyntaxTree, view facts: ScalarFacts, node: i64) -> i64 {
-    let value = node;
-    while (tree.kind(value) === SyntaxKind.Call) { value = tree.second(value); }
-    // The integer's bits already include its sign after numeric checking.
-    if (tree.kind(value) === SyntaxKind.Unary) { value = tree.second(value); }
-    return facts.literal(value);
+function sameKey(first: KeyPlan, second: KeyPlan) -> bool {
+    return first.form !== StateKeyForm.Invalid && first.form === second.form && first.base === second.base && first.member === second.member;
 }
 
 export function stateKeyRelation(view tree: SyntaxTree, view facts: ScalarFacts, left: i64, right: i64, parameters: i64) -> StateKeyRelation {
-    const first = ungroupKey(view tree, left);
-    const second = ungroupKey(view tree, right);
-    const leftForm = stateKeyForm(view tree, view facts, first, parameters);
-    if (leftForm !== stateKeyForm(view tree, view facts, second, parameters)) { return StateKeyRelation.Runtime; }
-    if (leftForm === StateKeyForm.Constant) {
-        if (keyConstant(view tree, view facts, first) === keyConstant(view tree, view facts, second)) { return StateKeyRelation.Equal; }
-        return StateKeyRelation.Disjoint;
-    }
-    if (leftForm === StateKeyForm.Parameter && facts.localIndex(first) === facts.localIndex(second)) { return StateKeyRelation.Equal; }
-    if (leftForm === StateKeyForm.Field && facts.localIndex(tree.first(first)) === facts.localIndex(tree.first(second)) &&
-        facts.literal(first) === facts.literal(second)) { return StateKeyRelation.Equal; }
+    const first = keyPlan(view tree, view facts, left, parameters);
+    const second = keyPlan(view tree, view facts, right, parameters);
+    if (sameKey(first, second)) { return StateKeyRelation.Equal; }
+    if (first.form === StateKeyForm.Constant && second.form === StateKeyForm.Constant) { return StateKeyRelation.Disjoint; }
     return StateKeyRelation.Runtime;
 }
 
@@ -68,4 +77,71 @@ export function stateGrantMatches(view tree: SyntaxTree, view facts: ScalarFacts
         member = tree.next(member);
     }
     return false;
+}
+
+function coversGrant(view tree: SyntaxTree, view facts: ScalarFacts, callable: i64, required: RequiredGrant) -> bool {
+    const parameters = facts.parameterCount(callable);
+    let available = contractGrants(view tree, callable);
+    while (available >= 0) {
+        if (stateGrantMatches(view tree, view facts, available, required.state, required.action, required.field) &&
+            sameKey(keyPlan(view tree, view facts, tree.second(available), parameters), required.key)) { return true; }
+        available = tree.next(available);
+    }
+    return false;
+}
+
+function coversFields(view tree: SyntaxTree, view facts: ScalarFacts, callable: i64, grant: i64, key: KeyPlan) -> bool {
+    const state = facts.callTarget(grant);
+    const action = tree.kind(grant);
+    if (action !== SyntaxKind.StateWrite) {
+        return coversGrant(view tree, view facts, callable, RequiredGrant { state: state, action: action, field: -1, key: key });
+    }
+    let field = tree.third(grant);
+    while (field >= 0) {
+        const required = RequiredGrant { state: state, action: action, field: facts.literal(field), key: key };
+        if (!coversGrant(view tree, view facts, callable, required)) { return false; }
+        field = tree.next(field);
+    }
+    return true;
+}
+
+function substituteKey(view tree: SyntaxTree, view facts: ScalarFacts, written: KeyPlan, call: StateCall) -> KeyPlan {
+    if (written.form === StateKeyForm.Constant) { return written; }
+    let index = call.receiverCount;
+    let operand = call.firstArgument;
+    while (operand >= 0 && index < written.base) {
+        operand = tree.next(operand);
+        index = index + 1;
+    }
+    if (operand < 0 || index !== written.base) { return invalidKey(); }
+    const actual = keyPlan(view tree, view facts, operand, facts.parameterCount(call.caller));
+    if (written.form === StateKeyForm.Parameter) { return actual; }
+    if (written.form === StateKeyForm.Field && actual.form === StateKeyForm.Parameter) {
+        return KeyPlan { form: StateKeyForm.Field, base: actual.base, member: written.member };
+    }
+    return invalidKey();
+}
+
+export function coversStateCall(view tree: SyntaxTree, view facts: ScalarFacts, caller: i64, callee: i64, firstArgument: i64, receiverCount: i64) -> bool {
+    const call = StateCall { caller: caller, firstArgument: firstArgument, receiverCount: receiverCount };
+    const parameters = facts.parameterCount(callee);
+    let grant = contractGrants(view tree, callee);
+    while (grant >= 0) {
+        const written = keyPlan(view tree, view facts, tree.second(grant), parameters);
+        const key = substituteKey(view tree, view facts, written, call);
+        if (!coversFields(view tree, view facts, caller, grant, key)) { return false; }
+        grant = tree.next(grant);
+    }
+    return true;
+}
+
+export function coversStateImplementation(view tree: SyntaxTree, view facts: ScalarFacts, requirement: i64, implementation: i64) -> bool {
+    const parameters = facts.parameterCount(implementation);
+    let grant = contractGrants(view tree, implementation);
+    while (grant >= 0) {
+        const key = keyPlan(view tree, view facts, tree.second(grant), parameters);
+        if (!coversFields(view tree, view facts, requirement, grant, key)) { return false; }
+        grant = tree.next(grant);
+    }
+    return true;
 }
