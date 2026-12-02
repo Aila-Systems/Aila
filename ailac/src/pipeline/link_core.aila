@@ -2,7 +2,7 @@ import { openReadFollowing } from "std/bytes";
 import { AtomicWrite, Directory } from "std/directory";
 import { Path } from "std/path";
 import { StdoutWriter, Writer } from "std/stream";
-import { ElfMachine, elfCodeAddress, elfStateCodeOffset, writeElfExecutable } from "../artifact/elf.aila";
+import { ElfLayout, ElfMachine } from "../artifact/elf.aila";
 import { preparePeImage, writePeExecutable } from "../artifact/pe.aila";
 import { PeImports } from "../artifact/pe_imports.aila";
 import { coreLinuxArmCodeCapacity, lowerCoreLinuxArm } from "../backend/aarch64/lower.aila";
@@ -10,6 +10,7 @@ import { coreLinuxRiscvCodeCapacity, lowerCoreLinuxRiscv } from "../backend/risc
 import { coreLinuxX86CodeCapacity, lowerCoreLinuxX86, lowerCoreWindowsX86 } from "../backend/x86-64/lower.aila";
 import { CallSlots } from "../core/call_slots.aila";
 import { bytesBoundsError } from "../core/faults.aila";
+import { foreignDispatchName, peBridgeLibrary } from "../core/foreign.aila";
 import { CoreProgram } from "../core/program.aila";
 import { CoreResourceHooks } from "../core/resources.aila";
 import { verifyLoweredCore } from "../core/verify.aila";
@@ -24,34 +25,35 @@ import { TargetDescriptor } from "../targets/descriptor.aila";
 
 class CoreImage {
     code: MachineCode;
-    machine: ElfMachine;
+    elf: ElfLayout;
     windows: bool;
     imports: PeImports;
 
-    init(take code: MachineCode, machine: ElfMachine, windows: bool, take imports: PeImports) {
+    init(take code: MachineCode, take elf: ElfLayout, windows: bool, take imports: PeImports) {
         self.code = give code;
-        self.machine = machine;
+        self.elf = give elf;
         self.windows = windows;
         self.imports = give imports;
     }
 
     public method run(use self, take destination: Writer) io {
         if (self.windows) { writePeExecutable(use self.code, use destination, view self.imports, windowsStateBytes()); }
-        else { writeElfExecutable(use self.code, use destination, stackFloor(), self.machine); }
+        else { (use self.elf).write(use self.code, use destination, stackFloor()); }
     }
 }
 impl AtomicWrite for CoreImage;
 
 function publishExecutable(take code: MachineCode, entries: i64, machine: ElfMachine, windows: bool,
-    take imports: PeImports, output: Bytes, json: bool) -> bool {
+    take imports: PeImports, output: Bytes, json: bool, dispatchSlot: i64) -> bool {
     const stateLabel = runtimeEntry(entries, RuntimeEntry.State);
+    const elf = new ElfLayout(machine, (use code).size(), !windows && dispatchSlot >= 0);
     if (windows) { preparePeImage(use code, view imports, stateLabel, windowsStateBytes()); }
     else {
-        const state = elfStateCodeOffset((use code).size(), machine);
-        (use code).bindAt(stateLabel, state);
-        (use code).resolveAt(elfCodeAddress());
+        (use code).bindAt(stateLabel, elf.stateCodeOffset());
+        if (dispatchSlot >= 0) { (use code).bindAt(dispatchSlot, elf.importCodeOffset()); }
+        (use code).resolveAt(elf.codeAddress());
     }
-    const image = new CoreImage(give code, machine, windows, give imports);
+    const image = new CoreImage(give code, give elf, windows, give imports);
     if (output === Bytes("-")) {
         const writer: Writer = new StdoutWriter();
         (use image).run(give writer);
@@ -72,7 +74,7 @@ function publishExecutable(take code: MachineCode, entries: i64, machine: ElfMac
 }
 
 function linkNativeCore(view program: CoreProgram, view hooks: CoreResourceHooks, view calls: CallSlots,
-    view target: TargetDescriptor, output: Bytes, stage: CoreCheckStage, json: bool) -> bool {
+    view target: TargetDescriptor, output: Bytes, stage: CoreCheckStage, json: bool, foreign: bool) -> bool {
     const count = program.instructionCount();
     const windows = target.os() === Bytes("windows");
     const arm = target.arch() === Bytes("aarch64");
@@ -85,14 +87,19 @@ function linkNativeCore(view program: CoreProgram, view hooks: CoreResourceHooks
         const code = new MachineCode(count, capacity);
         const entries = reserveRuntimeEntries(use code);
         const imports = new PeImports();
+        let dispatchSlot = -1;
+        if (foreign) {
+            if (windows) { dispatchSlot = (use imports).symbol(use code, peBridgeLibrary(), foreignDispatchName()); }
+            else { dispatchSlot = (use code).newLabel(); }
+        }
         let unsupported = -1;
         try {
             if (windows) {
                 const api = new WindowsApi(use code, use imports);
-                unsupported = lowerCoreWindowsX86(use code, view program, entries, give api, use imports, view calls);
-            } else if (arm) { unsupported = lowerCoreLinuxArm(use code, view program, entries, view calls); }
-            else if (riscv) { unsupported = lowerCoreLinuxRiscv(use code, view program, entries, view calls); }
-            else { unsupported = lowerCoreLinuxX86(use code, view program, entries, view hooks, view calls); }
+                unsupported = lowerCoreWindowsX86(use code, view program, entries, give api, use imports, view calls, dispatchSlot);
+            } else if (arm) { unsupported = lowerCoreLinuxArm(use code, view program, entries, view calls, dispatchSlot); }
+            else if (riscv) { unsupported = lowerCoreLinuxRiscv(use code, view program, entries, view calls, dispatchSlot); }
+            else { unsupported = lowerCoreLinuxX86(use code, view program, entries, view hooks, view calls, dispatchSlot); }
         } catch (reason) {
             const outOfSpace = reason === codeBufferCapacityError() || (reason === bytesBoundsError() && (use code).full());
             if (!outOfSpace) { throw reason; }
@@ -108,7 +115,7 @@ function linkNativeCore(view program: CoreProgram, view hooks: CoreResourceHooks
             else if (riscv) { detail = Bytes("opcode unavailable in the Linux RISC-V backend"); }
             return rejectCoreInstruction(stage, unsupported, detail, Bytes("TARGET006"), json);
         }
-        return publishExecutable(give code, entries, machine, windows, give imports, output, json);
+        return publishExecutable(give code, entries, machine, windows, give imports, output, json, dispatchSlot);
     }
     return packageProblem(json, Bytes(""), 0, 0, Bytes("AIL000"), Bytes("ailac: machine code exceeds the image size limit"), false);
 }
@@ -116,7 +123,7 @@ function linkNativeCore(view program: CoreProgram, view hooks: CoreResourceHooks
 export function linkCore(view program: CoreProgram, view target: TargetDescriptor, output: Bytes) -> bool {
     const hooks = new CoreResourceHooks(-1, -1, -1);
     const calls = new CallSlots();
-    return linkNativeCore(view program, view hooks, view calls, view target, output, CoreCheckStage.Link, false);
+    return linkNativeCore(view program, view hooks, view calls, view target, output, CoreCheckStage.Link, false, false);
 }
 
 function verifyLinkEntries(view program: CoreProgram, view hooks: CoreResourceHooks, view entries: List<i64>) -> CoreCheckReport {
@@ -134,8 +141,8 @@ function verifyLinkEntries(view program: CoreProgram, view hooks: CoreResourceHo
 }
 
 export function linkLoweredCore(view program: CoreProgram, view hooks: CoreResourceHooks, view entries: List<i64>,
-    view calls: CallSlots, view target: TargetDescriptor, output: Bytes, json: bool) -> bool {
+    view calls: CallSlots, view target: TargetDescriptor, output: Bytes, json: bool, foreign: bool) -> bool {
         const report: CoreCheckReport = verifyLinkEntries(view program, view hooks, view entries);
         if (!report.valid()) { return report.reject(json); }
-        return linkNativeCore(view program, view hooks, view calls, view target, output, CoreCheckStage.Lowered, json);
+    return linkNativeCore(view program, view hooks, view calls, view target, output, CoreCheckStage.Lowered, json, foreign);
     }

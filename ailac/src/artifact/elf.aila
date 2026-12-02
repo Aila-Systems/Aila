@@ -1,7 +1,8 @@
 import { BinaryWriter } from "std/binary";
-import { appendByte, appendBytes, bufferLength } from "std/bytes";
+import { appendByte, appendBytes, bufferLength, byteLength } from "std/bytes";
 import { Transfer, Writer, writeAll } from "std/stream";
 import { MachineCode } from "../machine/code.aila";
+import { appendElfBridge, elfBridgeDataCapacity, elfBridgeDynamicBytes } from "./elf_bridge.aila";
 
 function imageBase() -> i64 { return 0x400000; }
 export enum ElfMachine { X86, Arm, Riscv }
@@ -18,18 +19,19 @@ function machineCode(machine: ElfMachine) -> u16 {
 }
 function fileHeaderBytes() -> i64 { return 64; }
 function programHeaderBytes() -> i64 { return 56; }
-function programHeaders() -> i64 { return 3; }
-function headersBytes() -> i64 { return fileHeaderBytes() + programHeaderBytes() * programHeaders(); }
+function headersBytes(programs: i64) -> i64 { return fileHeaderBytes() + programHeaderBytes() * programs; }
+function align(end: i64, alignment: i64) -> i64 { return (end + alignment - 1) / alignment * alignment; }
 
-function stateOffset(codeSize: i64, alignment: i64) -> i64 {
-    const end = headersBytes() + codeSize;
-    return (end + alignment - 1) / alignment * alignment;
+function interpreterFor(machine: ElfMachine) -> Bytes {
+    if (machine === ElfMachine.Arm) { return Bytes("/lib/ld-linux-aarch64.so.1"); }
+    if (machine === ElfMachine.Riscv) { return Bytes("/lib/ld-linux-riscv64-lp64d.so.1"); }
+    return Bytes("/lib64/ld-linux-x86-64.so.2");
 }
 
-export function elfCodeAddress() -> i64 { return imageBase() + headersBytes(); }
-
-export function elfStateCodeOffset(codeSize: i64, machine: ElfMachine) -> i64 {
-    return stateOffset(codeSize, segmentAlignment(machine)) - headersBytes();
+function importRelocation(machine: ElfMachine) -> u32 {
+    if (machine === ElfMachine.Arm) { return 1025u32; } // R_AARCH64_GLOB_DAT
+    if (machine === ElfMachine.Riscv) { return 2u32; } // R_RISCV_64
+    return 6u32; // R_X86_64_GLOB_DAT
 }
 
 function zeros(use buffer: Buffer<Byte>, count: i64) {
@@ -58,7 +60,7 @@ function programHeader(view bytes: BinaryWriter, use output: Buffer<Byte>, heade
     bytes.writeI64(use output, header.alignment);
 }
 
-function fileHeader(view bytes: BinaryWriter, use header: Buffer<Byte>, machine: ElfMachine) {
+function fileHeader(view bytes: BinaryWriter, use header: Buffer<Byte>, machine: ElfMachine, entry: i64, programs: i64) {
     appendByte(use header, 0x7f);
     appendBytes(use header, Bytes("ELF"));
     appendByte(use header, 2); // ELFCLASS64
@@ -68,7 +70,7 @@ function fileHeader(view bytes: BinaryWriter, use header: Buffer<Byte>, machine:
     bytes.writeU16(use header, 2u16); // ET_EXEC
     bytes.writeU16(use header, machineCode(machine));
     bytes.writeU32(use header, 1u32); // EV_CURRENT
-    bytes.writeI64(use header, elfCodeAddress());
+    bytes.writeI64(use header, entry);
     bytes.writeI64(use header, fileHeaderBytes());
     bytes.writeI64(use header, 0); // no section headers
     let flags = 0u32;
@@ -76,7 +78,7 @@ function fileHeader(view bytes: BinaryWriter, use header: Buffer<Byte>, machine:
     bytes.writeU32(use header, flags);
     bytes.writeU16(use header, u16(fileHeaderBytes()));
     bytes.writeU16(use header, u16(programHeaderBytes()));
-    bytes.writeU16(use header, u16(programHeaders()));
+    bytes.writeU16(use header, u16(programs));
     zeros(use header, 6);
 }
 
@@ -86,29 +88,98 @@ function publishBuffer(use output: Writer, use buffer: Buffer<Byte>) {
     if (result.error() !== 0) { throw result.error(); }
 }
 
-export function writeElfExecutable(use code: MachineCode, use output: Writer, stateBytes: i64, machine: ElfMachine) {
-    const codeSize = (use code).size();
-    const alignment = segmentAlignment(machine);
-    const state = stateOffset(codeSize, alignment);
-    const textEnd = headersBytes() + codeSize;
-    const bytes = new BinaryWriter(true);
-    const header = Buffer.bytes(headersBytes());
-    fileHeader(view bytes, use header, machine);
-    programHeader(view bytes, use header, ProgramHeader {
-        kind: 1u32, flags: 5u32, offset: 0, start: imageBase(),
-        fileSize: textEnd, memorySize: textEnd, alignment: alignment,
-    }); // PT_LOAD R|X
-    programHeader(view bytes, use header, ProgramHeader {
-        kind: 1u32, flags: 6u32, offset: state, start: imageBase() + state,
-        fileSize: 0, memorySize: stateBytes, alignment: alignment,
-    }); // PT_LOAD R|W
-    programHeader(view bytes, use header, ProgramHeader {
-        kind: 0x6474e551u32, flags: 6u32, offset: 0, start: 0,
-        fileSize: 0, memorySize: 0, alignment: 16,
-    }); // PT_GNU_STACK R|W
-    publishBuffer(use output, use header);
-    (use code).writeTo(use output);
-    const padding = Buffer.bytes(state - textEnd);
-    zeros(use padding, state - textEnd);
-    publishBuffer(use output, use padding);
+export class ElfLayout {
+    machine: ElfMachine;
+    interpreter: Bytes;
+    programs: i64;
+    codeStart: i64;
+    codeEnd: i64;
+    writable: i64;
+    dynamic: i64;
+    dataLength: i64;
+    data: Buffer<Byte>;
+
+    init(machine: ElfMachine, codeSize: i64, importBridge: bool) {
+        let interpreter = Bytes("");
+        let programs = 3;
+        let capacity = 0;
+        if (importBridge) {
+            interpreter = interpreterFor(machine);
+            programs = 6;
+            capacity = elfBridgeDataCapacity();
+        }
+        let codeStart = headersBytes(programs);
+        if (importBridge) { codeStart = align(codeStart + byteLength(interpreter) + 1, 16); }
+        const codeEnd = codeStart + codeSize;
+        const writable = align(codeEnd, segmentAlignment(machine));
+        const data = Buffer.bytes(capacity);
+        let dynamic = 0;
+        if (importBridge) {
+            dynamic = appendElfBridge(use data, imageBase() + writable, importRelocation(machine));
+            const length = bufferLength(use data);
+            zeros(use data, align(length, 16) - length);
+        }
+        self.machine = machine;
+        self.interpreter = interpreter;
+        self.programs = programs;
+        self.codeStart = codeStart;
+        self.codeEnd = codeEnd;
+        self.writable = writable;
+        self.dynamic = dynamic;
+        self.dataLength = bufferLength(use data);
+        self.data = give data;
+    }
+
+    public method codeAddress(view self) -> i64 { return imageBase() + self.codeStart; }
+    public method stateCodeOffset(view self) -> i64 { return self.writable + self.dataLength - self.codeStart; }
+    public method importCodeOffset(view self) -> i64 { return self.writable - self.codeStart; }
+
+    public method write(use self, use code: MachineCode, use output: Writer, stateBytes: i64) io {
+        const bytes = new BinaryWriter(true);
+        const header = Buffer.bytes(self.codeStart);
+        const programs = self.programs;
+        const interpreter = self.interpreter;
+        const linked = interpreter !== Bytes("");
+        const alignment = segmentAlignment(self.machine);
+        fileHeader(view bytes, use header, self.machine, (view self).codeAddress(), programs);
+        if (linked) {
+            const tableBytes = programs * programHeaderBytes();
+            const interpreterSize = byteLength(interpreter) + 1;
+            programHeader(view bytes, use header, ProgramHeader {
+                kind: 6u32, flags: 4u32, offset: fileHeaderBytes(), start: imageBase() + fileHeaderBytes(),
+                fileSize: tableBytes, memorySize: tableBytes, alignment: 8,
+            }); // PT_PHDR
+            programHeader(view bytes, use header, ProgramHeader {
+                kind: 3u32, flags: 4u32, offset: headersBytes(programs), start: imageBase() + headersBytes(programs),
+                fileSize: interpreterSize, memorySize: interpreterSize, alignment: 1,
+            }); // PT_INTERP
+        }
+        programHeader(view bytes, use header, ProgramHeader {
+            kind: 1u32, flags: 5u32, offset: 0, start: imageBase(),
+            fileSize: self.codeEnd, memorySize: self.codeEnd, alignment: alignment,
+        }); // PT_LOAD R|X
+        programHeader(view bytes, use header, ProgramHeader {
+            kind: 1u32, flags: 6u32, offset: self.writable, start: imageBase() + self.writable,
+            fileSize: self.dataLength, memorySize: self.dataLength + stateBytes, alignment: alignment,
+        }); // PT_LOAD R|W
+        if (linked) {
+            const dynamic = self.writable + self.dynamic;
+            programHeader(view bytes, use header, ProgramHeader {
+                kind: 2u32, flags: 6u32, offset: dynamic, start: imageBase() + dynamic,
+                fileSize: elfBridgeDynamicBytes(), memorySize: elfBridgeDynamicBytes(), alignment: 8,
+            }); // PT_DYNAMIC
+        }
+        programHeader(view bytes, use header, ProgramHeader {
+            kind: 0x6474e551u32, flags: 6u32, offset: 0, start: 0,
+            fileSize: 0, memorySize: 0, alignment: 16,
+        }); // PT_GNU_STACK R|W
+        if (linked) { appendBytes(use header, interpreter); appendByte(use header, 0); }
+        zeros(use header, self.codeStart - bufferLength(use header));
+        publishBuffer(use output, use header);
+        (use code).writeTo(use output);
+        const padding = Buffer.bytes(self.writable - self.codeEnd);
+        zeros(use padding, self.writable - self.codeEnd);
+        publishBuffer(use output, use padding);
+        if (linked) { publishBuffer(use output, use self.data); }
+    }
 }

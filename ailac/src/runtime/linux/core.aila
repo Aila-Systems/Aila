@@ -4,6 +4,7 @@ import { emitFaults } from "../x86-64/diagnostics.aila";
 import { X86Memory } from "../x86-64/memory.aila";
 import { RuntimeRequirements, emitValues } from "../x86-64/values.aila";
 import { emitBufferedWrite } from "../output_buffer.aila";
+import { emitForeignExit, emitForeignStartup } from "../foreign.aila";
 import { emitRaise } from "../../backend/x86-64/frames.aila";
 import { CoreResourceHooks } from "../../core/resources.aila";
 import { MachineCode } from "../../machine/code.aila";
@@ -14,7 +15,7 @@ import { emitArgument } from "./arguments.aila";
 import { x86FileKernelAbi } from "./file_abi.aila";
 import { emitFileRuntime } from "./files.aila";
 import { emitOwnedResources } from "./owned_resources.aila";
-import { RuntimeMachine } from "./runtime_machine.aila";
+import { RuntimeMachine, RuntimeRegister } from "./runtime_machine.aila";
 import { linuxX86Machine } from "./x86_host.aila";
 import { emitSocketRuntime, linuxSocketHandleBytes } from "./sockets.aila";
 import { emitCommandRuntime } from "./command_runtime.aila";
@@ -27,7 +28,7 @@ import { LinuxTaskEntry } from "./task_abi.aila";
 import { emitTaskRuntime, emitUncaughtTaskExit } from "../tasks/emit.aila";
 import { X86TaskAbi } from "./x86_task_abi.aila";
 
-record StreamUsage { inputPaths: bool; outputPaths: bool; }
+record ConsoleOptions { inputPaths: bool; outputPaths: bool; bridge: i64; }
 
 function linuxRead() -> i64 { return 0; }
 function linuxWrite() -> i64 { return 1; }
@@ -40,12 +41,18 @@ function invokeLinux(use code: MachineCode, service: i64) {
     syscall(use code);
 }
 
-export function emitRuntimePrologue(use code: MachineCode, entries: i64) {
+export function emitRuntimePrologue(use code: MachineCode, entries: i64, bridge: i64) {
     ripAddress(use code, Gpr.R15, runtimeEntry(entries, RuntimeEntry.State));
     store(use code, Gpr.Rsp, Gpr.R15, initialArgumentsBase());
     address(use code, Gpr.R12, Gpr.R15, coreMemoryOffset());
     store(use code, Gpr.R12, Gpr.R15, coreMemoryBase());
     const machine: RuntimeMachine = linuxX86Machine();
+    if (bridge >= 0) {
+        movImmediate(use code, Gpr.R13, 0);
+        movImmediate(use code, Gpr.R14, 0);
+        movImmediate(use code, Gpr.Rbp, 0);
+        emitForeignStartup(use code, view machine, bridge, RuntimeRegister.Argument, runtimeEntry(entries, RuntimeEntry.Throw));
+    }
     emitStartStack(use code, view machine);
     movRegister(use code, Gpr.Rsp, Gpr.Rsi);
     movImmediate(use code, Gpr.R13, 0); // Core call depth
@@ -92,7 +99,7 @@ function emitDiag(use code: MachineCode, entries: i64) {
     returnFromCall(use code);
 }
 
-function emitExit(use code: MachineCode, entries: i64, raise: i64, streams: StreamUsage, tasks: bool) {
+function emitExit(use code: MachineCode, entries: i64, raise: i64, options: ConsoleOptions, tasks: bool, view machine: RuntimeMachine) {
     const flush = (use code).newLabel();
     const exit = (use code).newLabel();
     const writeFailed = (use code).newLabel();
@@ -100,7 +107,7 @@ function emitExit(use code: MachineCode, entries: i64, raise: i64, streams: Stre
     (use code).bind(runtimeEntry(entries, RuntimeEntry.Halt));
     if (tasks) { call(use code, runtimeEntry(entries, RuntimeEntry.TaskHaltCheck)); }
     movImmediate(use code, Gpr.Rbx, 0);
-    if (streams.outputPaths) { emitOutputDestination(use code, runtimeEntry(entries, RuntimeEntry.OpenFailure)); }
+    if (options.outputPaths) { emitOutputDestination(use code, runtimeEntry(entries, RuntimeEntry.OpenFailure)); }
     else { movImmediate(use code, Gpr.Rdi, 1); }
     load(use code, Gpr.Rsi, Gpr.R15, outputPointer());
     load(use code, Gpr.Rdx, Gpr.R15, outputLength());
@@ -125,6 +132,7 @@ function emitExit(use code: MachineCode, entries: i64, raise: i64, streams: Stre
     // Explicit process termination preserves stderr already written and
     // discards pending stdout, as in the original host adapter.
     (use code).bind(runtimeEntry(entries, RuntimeEntry.ProcessExit));
+    emitForeignExit(use code, view machine, options.bridge, RuntimeRegister.Parent);
     invokeLinux(use code, linuxExitGroup());
 
     (use code).bind(report);
@@ -132,15 +140,15 @@ function emitExit(use code: MachineCode, entries: i64, raise: i64, streams: Stre
     movImmediate(use code, Gpr.Rbx, 2);
     jump(use code, flush);
 
-    emitFaults(use code, entries, raise, report, streams.inputPaths || streams.outputPaths);
+    emitFaults(use code, entries, raise, report, options.inputPaths || options.outputPaths);
 }
 
-export function streamUsage(inputPaths: bool, outputPaths: bool) -> StreamUsage {
-    return StreamUsage { inputPaths: inputPaths, outputPaths: outputPaths };
+export function consoleOptions(inputPaths: bool, outputPaths: bool, bridge: i64) -> ConsoleOptions {
+    return ConsoleOptions { inputPaths: inputPaths, outputPaths: outputPaths, bridge: bridge };
 }
 
 export function emitCoreRuntime(use code: MachineCode, entries: i64, view hooks: CoreResourceHooks,
-    view required: RuntimeRequirements, text: bool, directories: bool, commands: bool, streams: StreamUsage) {
+    view required: RuntimeRequirements, text: bool, directories: bool, commands: bool, streams: ConsoleOptions) {
     const raise = (use code).newLabel();
     const descriptors = required.files() || required.sockets();
     let cleanup = -1;
@@ -164,7 +172,7 @@ export function emitCoreRuntime(use code: MachineCode, entries: i64, view hooks:
     (use code).bind(runtimeEntry(entries, RuntimeEntry.ProcessId));
     invokeLinux(use code, linuxGetPid());
     returnFromCall(use code);
-    emitExit(use code, entries, raise, streams, required.tasks());
+    emitExit(use code, entries, raise, streams, required.tasks(), view machine);
     if (descriptors) {
         cleanup = runtimeEntry(entries, RuntimeEntry.ResourceCleanup);
         emitOwnedResources(use code, view machine, runtimeEntry(entries, RuntimeEntry.ResourceAttach), runtimeEntry(entries, RuntimeEntry.ResourceDetach),

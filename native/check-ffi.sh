@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+case "${1:-}" in
+    '') raw_only=0 ;;
+    --raw-only) raw_only=1 ;;
+    *) printf '%s\n' 'usage: sh native/check-ffi.sh [--raw-only]' >&2; exit 2 ;;
+esac
+if [ "$#" -gt 1 ]; then exit 2; fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -20,6 +26,28 @@ sed -n '/^<!-- aila-test: ffi-raw -->$/,/^```$/p' tech_doc/FFI.md | sed '1,2d;$d
 grep -Fq 'const strlen' "$work/documented.aila"
 native/aila ffi compile "$work/documented.aila" "$work/documented"
 "$work/documented"
+
+printf '%s\n' 'if (ffiVoid() !== 0 || fileClose(-1) !== -9) { fail(); }' > "$work/prelude.aila"
+native/aila ffi compile "$work/prelude.aila" "$work/prelude"
+"$work/prelude"
+
+printf '%s\n' 'if (linuxIo(39, 0) !== -38) { fail(); }' > "$work/static.aila"
+native/aila compile "$work/static.aila" "$work/static"
+"$work/static"
+readelf -lW "$work/static" > "$work/headers"
+if grep -q INTERP "$work/headers"; then exit 1; fi
+
+cp "$work/static" "$work/preserved"
+status=0
+native/aila compile "$work/static.aila" "$work/static" --safe --ffi --diagnostics=json 2> "$work/error" || status=$?
+[ "$status" = 2 ]
+grep -Fq '"code":"SAFE004"' "$work/error"
+cmp "$work/preserved" "$work/static"
+
+if [ "$raw_only" = 1 ]; then
+    printf '%s\n' 'C and C++ FFI, prelude, safe rejection and static isolation verified.'
+    exit 0
+fi
 
 mkdir -p "$work/package/src" "$work/package/native" "$work/package/tests"
 cp tests/native/ffi.aila "$work/package/src/main.aila"
@@ -141,13 +169,4 @@ sed -i 's|bridge = "toolchain"|bridge = "native/bridge.so"|' "$manifest"
 CC=false native/aila run --manifest-path "$manifest" -- '$ORIGIN/libfixture.so' > "$work/actual"
 cmp "$work/expected" "$work/actual"
 
-printf '%s\n' 'if (ffiVoid() !== 0 || fileClose(-1) !== -9) { fail(); }' > "$work/legacy.aila"
-native/aila ffi compile "$work/legacy.aila" "$work/legacy"
-"$work/legacy"
-
-printf '%s\n' 'if (linuxIo(39, 0) !== -38) { fail(); }' > "$work/static.aila"
-native/aila compile "$work/static.aila" "$work/static"
-"$work/static"
-readelf -lW "$work/static" > "$work/headers"
-if grep -q INTERP "$work/headers"; then exit 1; fi
 printf '%s\n' 'C and C++ FFI, package bundles, cache repair, failed builds and static isolation verified.'
