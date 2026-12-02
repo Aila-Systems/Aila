@@ -1,0 +1,230 @@
+import { appendBytes, appendBytesRange, byteAt, byteLength, findByte, freeze } from "std/bytes";
+import { namedPackageProblem, packageProblem } from "../diagnostics/package.aila";
+import { SourceFile, SourcePosition } from "../source/files.aila";
+import { joinedPath, pathInside, regularSourcePath } from "../source/host_paths.aila";
+import { ForeignDeclaration, PackageManifest, packageNameByte } from "./manifest.aila";
+import { InstalledSdk } from "./sdk.aila";
+import { metadataField, metadataNumber } from "./wire.aila";
+
+record ForeignLibrary { name: Bytes, path: Bytes, sourcePrefix: Bytes, offset: i64 }
+
+function suffix(value: Bytes, ending: Bytes) -> bool {
+    const remaining = byteLength(value) - byteLength(ending);
+    if (remaining < 0) { return false; }
+    let index = 0;
+    while (index < byteLength(ending)) {
+        if (byteAt(value, remaining + index) !== byteAt(ending, index)) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function lowercase(byte: i64) -> i64 {
+    if (byte >= 65 && byte <= 90) { return byte + 32; }
+    return byte;
+}
+
+function sameFilename(left: Bytes, right: Bytes, folded: bool) -> bool {
+    if (!folded) { return left === right; }
+    if (byteLength(left) !== byteLength(right)) { return false; }
+    let index = 0;
+    while (index < byteLength(left)) {
+        if (lowercase(byteAt(left, index)) !== lowercase(byteAt(right, index))) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function filename(path: Bytes) -> Bytes {
+    const length = byteLength(path);
+    let start = length;
+    while (start > 0 && byteAt(path, start - 1) !== 47) { start = start - 1; }
+    const result = Buffer.bytes(length - start);
+    appendBytesRange(use result, path, start, length - start);
+    return freeze(give result);
+}
+
+function dllName(name: Bytes) -> bool {
+    const size = byteLength(name);
+    return size >= 5 && byteAt(name, size - 4) === 46 && lowercase(byteAt(name, size - 3)) === 100
+        && lowercase(byteAt(name, size - 2)) === 108 && lowercase(byteAt(name, size - 1)) === 108;
+}
+
+function validFilename(name: Bytes, platformExtension: bool) -> bool {
+    const length = byteLength(name);
+    if (length < 4 || length > 128 || byteAt(name, 0) === 46) { return false; }
+    let shared: bool = platformExtension;
+    let index = 0;
+    while (index < length) {
+        const byte = byteAt(name, index);
+        if (!packageNameByte(byte) && byte !== 46) { return false; }
+        if (byte === 46 && index + 3 <= length && byteAt(name, index + 1) === 115 && byteAt(name, index + 2) === 111
+            && (index + 3 === length || byteAt(name, index + 3) === 46)) { shared = true; }
+        index = index + 1;
+    }
+    return shared;
+}
+
+function reservedFilename(name: Bytes) -> bool {
+    return name === Bytes("libaila-ffi.so") || sameFilename(name, Bytes("libaila-ffi.dll"), true)
+        || sameFilename(name, Bytes("libaila-ffi.dylib"), true);
+}
+
+function packageFile(root: Bytes, relative: Bytes) -> Bytes {
+    if (relative === Bytes("") || byteAt(relative, 0) === 47 || byteAt(relative, 0) === 92 || findByte(relative, 0, 0) >= 0) {
+        return Bytes("");
+    }
+    try {
+        const path = regularSourcePath(joinedPath(root, relative));
+        if (pathInside(root, path)) { return path; }
+    } catch (error) {
+        if (error === -38 || error === -12) { throw error; }
+    }
+    return Bytes("");
+}
+
+function invalidLibrary(view file: SourceFile, offset: i64, path: Bytes, json: bool) -> bool {
+    const position: SourcePosition = file.position(offset);
+    return namedPackageProblem(json, file.path(), position.line(), position.column(), Bytes("PKG022"),
+        Bytes("FFI library must be a regular file inside the package"), path);
+}
+
+export class ForeignPackage {
+    bridge: Bytes;
+    toolchain: bool;
+    libraries: List<ForeignLibrary>;
+
+    init() {
+        self.bridge = Bytes("");
+        self.toolchain = false;
+        const libraries = new List<ForeignLibrary> (16);
+        self.libraries = give libraries;
+    }
+
+    method addLibrary(use self, view file: SourceFile, offset: i64, view declaration: ForeignDeclaration, json: bool) -> bool io {
+        const name = filename(declaration.library());
+        const folded = dllName(name) || suffix(name, Bytes(".dylib"));
+        const position: SourcePosition = file.position(offset);
+        if (!validFilename(name, folded) || reservedFilename(name)) {
+            return namedPackageProblem(json, file.path(), position.line(), position.column(), Bytes("PKG006"), Bytes("invalid manifest value"), name);
+        }
+        let prior = 0;
+        while (prior < self.libraries.length()) {
+            const existing: ForeignLibrary = self.libraries.at(prior);
+            if (sameFilename(name, existing.name, folded)) {
+                return namedPackageProblem(json, file.path(), position.line(), position.column(), Bytes("PKG003"),
+                    Bytes("duplicate manifest section or key"), name);
+            }
+            prior = prior + 1;
+        }
+        let relative = declaration.library();
+        let prefix = Bytes("");
+        if (declaration.source() !== Bytes("")) {
+            relative = declaration.source();
+            if (suffix(relative, Bytes(".c"))) { prefix = Bytes("c:"); }
+            else { prefix = Bytes("x:"); }
+        }
+        (use self.libraries).append(ForeignLibrary { name: name, path: relative, sourcePrefix: prefix, offset: offset });
+        return true;
+    }
+
+    method resolveLibraries(use self, view file: SourceFile, root: Bytes, json: bool) -> bool io {
+        let index = 0;
+        while (index < self.libraries.length()) {
+            const library: ForeignLibrary = self.libraries.at(index);
+            const path = packageFile(root, library.path);
+            if (path === Bytes("")) { return invalidLibrary(view file, library.offset, library.path, json); }
+            (use self.libraries).set(index, ForeignLibrary {
+                name: library.name, path: path, sourcePrefix: library.sourcePrefix, offset: library.offset,
+            });
+            index = index + 1;
+        }
+        return true;
+    }
+
+    public method resolve(use self, view manifest: PackageManifest, view file: SourceFile, root: Bytes, safe: bool, json: bool) -> bool io {
+        const configured = manifest.foreignBridge();
+        const rawCount = manifest.foreignRawCount();
+        const count = manifest.foreignCount();
+        const position: SourcePosition = file.position(manifest.foreignPosition());
+        self.toolchain = configured === Bytes("toolchain");
+        if (count > rawCount && !self.toolchain) {
+            const adapterPosition: SourcePosition = file.position(manifest.foreignAdapterPosition());
+            return packageProblem(json, file.path(), adapterPosition.line(), adapterPosition.column(), Bytes("PKG026"),
+                Bytes("[ffi.adapters] requires [ffi] bridge = \"toolchain\""), false);
+        }
+        if (count > 16) {
+            const adapterPosition: SourcePosition = file.position(manifest.foreignAdapterPosition());
+            return packageProblem(json, file.path(), adapterPosition.line(), adapterPosition.column(), Bytes("PKG021"),
+                Bytes("[ffi] requires a bridge and accepts at most 16 libraries"), false);
+        }
+        if (configured === Bytes("")) { return true; }
+        // Raw entries come first in the package report regardless of section order.
+        let group = 0;
+        while (group < 2) {
+            let index = 0;
+            while (index < count) {
+                const declaration: ForeignDeclaration = manifest.foreignDeclaration(index);
+                const raw = declaration.alias() === Bytes("");
+                if (raw === (group === 0)) {
+                    let offset = declaration.position();
+                    if (raw) { offset = manifest.foreignPosition(); }
+                    if (!(use self).addLibrary(view file, offset, view declaration, json)) { return false; }
+                }
+                index = index + 1;
+            }
+            group = group + 1;
+        }
+        if (safe) {
+            if (rawCount > 0 || count === 0) {
+                return packageProblem(json, file.path(), position.line(), position.column(), Bytes("SAFE004"),
+                    Bytes("safe compilation rejects the raw FFI bridge"), true);
+            }
+            if (!manifest.trustsForeignAdapter()) {
+                return namedPackageProblem(json, file.path(), position.line(), position.column(), Bytes("SAFE003"),
+                    Bytes("adapter must be named in [package].trusted-adapters"), Bytes("std/ffi-bytes"));
+            }
+        }
+        if (!self.toolchain) {
+            self.bridge = packageFile(root, configured);
+            if (self.bridge === Bytes("")) { return invalidLibrary(view file, manifest.foreignPosition(), configured, json); }
+        }
+        return (use self).resolveLibraries(view file, root, json);
+    }
+
+    public method writeMetadata(view self, json: bool) -> bool io {
+        if (self.toolchain) {
+            let script = Bytes("");
+            let source = Bytes("");
+            try {
+                const sdk = new InstalledSdk();
+                (use sdk).locate();
+                script = joinedPath(sdk.root(), Bytes("native/build-ffi.sh"));
+                source = joinedPath(sdk.root(), Bytes("native/ffi.c"));
+                regularSourcePath(script);
+                regularSourcePath(source);
+            } catch (error) {
+                if (error === -12) { throw error; }
+                return packageProblem(json, Bytes(""), 0, 0, Bytes("PKG022"),
+                    Bytes("missing FFI bridge sources in the installed Aila SDK"), false);
+            }
+            metadataField(script);
+            metadataField(source);
+        } else {
+            metadataField(self.bridge);
+            metadataField(Bytes(""));
+        }
+        metadataNumber(self.libraries.length());
+        let index = 0;
+        while (index < self.libraries.length()) {
+            const library: ForeignLibrary = self.libraries.at(index);
+            metadataField(library.name);
+            const input = Buffer.bytes(byteLength(library.path) + byteLength(library.sourcePrefix));
+            appendBytes(use input, library.sourcePrefix);
+            appendBytes(use input, library.path);
+            metadataField(freeze(give input));
+            index = index + 1;
+        }
+        return true;
+    }
+}
