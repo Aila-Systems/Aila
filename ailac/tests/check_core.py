@@ -4298,6 +4298,81 @@ match hash.get(equalKey) { None { fail(); } Some(value) { write(value); } }
     print(f"{profile}: {len(cases)} differential SortedMap programs and {len(errors)} diagnostics PASS", flush=True)
 
 
+def check_task_syntax(profile, work, compiler, flags):
+    source = work / "checked-task-syntax.aila"
+    seed = work / "seed"
+    source.write_text("""\
+function worker(take left: Buffer<Byte>, take right: Buffer<Byte>) { return 7; }
+const left = Buffer.bytes(1);
+const right = Buffer.bytes(1);
+match spawn worker(give left, give right) {
+    Started(task) { join all(give task); }
+    NotStarted(error, first, second) { throw error; }
+}
+""")
+    for target in (X86_TARGET, "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+                   "x86_64-pc-windows-msvc", "aarch64-apple-darwin"):
+        expect(run(compiler, "source", "check", source, "--target", target), 0)
+        expect(run(seed, *flags, "--target", target, "--check", source), 0)
+
+    cases = (
+        ("NotStarted(error) { throw error; } Started(task) { join(give task); }", "TASK001"),
+        ("Started(task) { join(give task); }", "TASK001"),
+        ("Started(task, other) { join(give task); } NotStarted(error) { throw error; }", "AIL002"),
+    )
+    for arms, code in cases:
+        source.write_text(f"function worker() {{ return 7; }}\nmatch spawn worker() {{ {arms} }}\n")
+        old = run(seed, *flags, "--check", "--diagnostics=json", source)
+        current = run(compiler, "source", "check", source, "--diagnostics=json")
+        assert old.returncode == current.returncode == 2 and not old.stdout and not current.stdout, (old, current)
+        expected = json.loads(old.stderr)
+        actual = json.loads(current.stderr)
+        assert actual["code"] == expected["code"] == code, (old, current)
+        assert actual["range"]["start"] == expected["range"]["start"], (old, current)
+        assert actual["message"] == expected["message"], (old, current)
+    print(f"{profile}: checked task arm syntax on five targets and {len(cases)} reference diagnostics PASS", flush=True)
+
+
+def check_task_output_exhaustion(work, compiler, flags, *, target, runner):
+    import resource
+    import select
+
+    source = work / "task-output-exhaustion.aila"
+    image = work / "task-output-exhaustion"
+    source.write_text("""\
+function output() {
+    let count = 0;
+    while (count < 262144) { write(65); count = count + 1; }
+    atomicAdd(42, 1);
+    return 17;
+}
+function nextByte() { return 81; }
+write(80);
+const worker = spawn output();
+while (atomicAdd(42, 0) === 0) {}
+writeError("worker output ready\\n");
+if (read() !== 43) { fail(); }
+try { join(worker); fail(); }
+catch (error) { if (error !== -1009) { throw error; } }
+try { join(worker); fail(); }
+catch (error) { if (error !== -22) { throw error; } }
+write(join(spawn nextByte()));
+""")
+    expect(run(compiler, *target, *flags, source, "-o", image), 0)
+    with subprocess.Popen([*runner, image], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            assert select.select([child.stderr], [], [], 5)[0], child.poll()
+            assert child.stderr.readline() == b"worker output ready\n", child.poll()
+            pages = int(Path(f"/proc/{child.pid}/statm").read_text().split()[0])
+            cap = pages * os.sysconf("SC_PAGE_SIZE")
+            resource.prlimit(child.pid, resource.RLIMIT_AS, (cap, cap))
+            output, errors = child.communicate(b"+", timeout=8)
+            assert (child.returncode, output, errors) == (0, b"PQ", b""), (child.returncode, output, errors)
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
 def check_source_tasks(profile, work, compiler, flags, *, target=(), runner=()):
     threaded = ROOT.parent / "tests/native/threads.aila"
     source = work / "source-tasks.aila"
@@ -4393,6 +4468,9 @@ write(checked(1, 2, 3, 4, 5, 6, 7, 8));
         assert result.returncode == 2 and not result.stdout, result
         assert json.loads(result.stderr)["code"] == code, result
         assert image.read_bytes() == previous, result
+    if not target and not runner:
+        check_task_syntax(profile, work, compiler, flags)
+    check_task_output_exhaustion(work, compiler, flags, target=target, runner=runner)
     print(f"{profile} {target[-1] if target else X86_TARGET}: raw source tasks, staged arguments and {len(errors)} diagnostics PASS", flush=True)
 
 
