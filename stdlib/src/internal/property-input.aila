@@ -1,0 +1,264 @@
+import { appendByte, byteAt, byteLength, freeze, growBuffer } from "../bytes.aila";
+import { StringBuilder } from "../string.aila";
+
+// Initialized by the compiler from the same format as the capture writer.
+record PropertyWire {
+    wordWidth: i64; caseMarker: i64; existingRow: i64; absentRow: i64; rowsEnd: i64;
+    scalarKind: i64; bytesKind: i64; schemaKind: i64; malformed: i64; incompatible: i64;
+    passed: i64; violated: i64;
+}
+
+record WireValue { kind: i64; name: Bytes; unit: Bytes; word: i64; text: Bytes; firstField: i64; fields: i64; }
+record WireField { number: i64; name: Bytes; value: i64; next: i64; }
+record WireRow { unit: Bytes; name: Bytes; key: i64; before: i64; after: i64; }
+record PropertyFrame { number: i64; offset: i64; unit: Bytes; transition: Bytes; arity: i64; }
+record PropertySnapshots { before: i64; after: i64; }
+
+function readByte(wire: PropertyWire) -> i64 {
+    const byte = read();
+    if (byte < 0) { throw wire.malformed; }
+    return byte;
+}
+
+function readWord(wire: PropertyWire) -> i64 {
+    let bits = 0u64;
+    let index = 0;
+    while (index < wire.wordWidth) {
+        bits = u64Or(bits, u64ShiftLeft(u64(readByte(wire)), index * 8));
+        index = index + 1;
+    }
+    return u64Bits(bits);
+}
+
+function readText(wire: PropertyWire) -> Bytes {
+    const size = readWord(wire);
+    if (size < 0 || size > 4294967295i64) { throw wire.malformed; }
+    let capacity = size;
+    if (capacity > 4096) { capacity = 4096; }
+    let text = Buffer.bytes(capacity);
+    let index = 0;
+    while (index < size) {
+        const byte = readByte(wire);
+        if (index === capacity) {
+            capacity = capacity * 2;
+            if (capacity > size) { capacity = size; }
+            text = growBuffer(give text, capacity);
+        }
+        appendByte(use text, byte);
+        index = index + 1;
+    }
+    return freeze(give text);
+}
+
+export class PropertyInput {
+    wire: PropertyWire;
+    values: List<WireValue>;
+    fields: List<WireField>;
+    rows: List<WireRow>;
+    arguments: List<i64>;
+    current: PropertyFrame;
+
+    init(wire: PropertyWire) {
+        self.wire = wire;
+        self.values = new List<WireValue> (1073741824i64);
+        self.fields = new List<WireField> (1073741824i64);
+        self.rows = new List<WireRow> (1073741824i64);
+        self.arguments = new List<i64> (8);
+        self.current = PropertyFrame { number: 0, offset: 0, unit: Bytes(""), transition: Bytes(""), arity: 0 };
+    }
+
+    method readValue(use self) -> i64 io {
+        const kind = readByte(self.wire);
+        if (kind < self.wire.scalarKind || kind > self.wire.schemaKind) { throw self.wire.malformed; }
+        const name = readText(self.wire);
+        const unit = readText(self.wire);
+        let word = 0;
+        let text = Bytes("");
+        let count = 0;
+        let head = 0;
+        if (kind === self.wire.scalarKind) { word = readWord(self.wire); }
+        else if (kind === self.wire.bytesKind) { text = readText(self.wire); }
+        else {
+            count = readWord(self.wire);
+            if (count < 0 || count > 1073741824i64) { throw self.wire.malformed; }
+            let index = 0;
+            while (index < count) {
+                const number = readWord(self.wire);
+                const fieldName = readText(self.wire);
+                const value = (use self).readValue();
+                (use self.fields).append(WireField { number: number, name: fieldName, value: value, next: head });
+                head = self.fields.length();
+                index = index + 1;
+            }
+        }
+        (use self.values).append(WireValue { kind: kind, name: name, unit: unit, word: word, text: text,
+            firstField: head, fields: count });
+        return self.values.length();
+    }
+
+    public method next(use self) -> bool io {
+        const marker = read();
+        if (marker === -1) { return false; }
+        if (marker !== self.wire.caseMarker) { throw self.wire.malformed; }
+        while (self.values.length() > 0) { (use self.values).pop(); }
+        while (self.fields.length() > 0) { (use self.fields).pop(); }
+        while (self.rows.length() > 0) { (use self.rows).pop(); }
+        while (self.arguments.length() > 0) { (use self.arguments).pop(); }
+        const number = readWord(self.wire);
+        const offset = readWord(self.wire);
+        const unit = readText(self.wire);
+        const transition = readText(self.wire);
+        const arity = readWord(self.wire);
+        if (arity < 0 || arity > 8) { throw self.wire.malformed; }
+        self.current = PropertyFrame { number: number, offset: offset, unit: unit, transition: transition, arity: arity };
+        let index = 0;
+        while (index < arity) {
+            const value = (use self).readValue();
+            (use self.arguments).append(value);
+            index = index + 1;
+        }
+        let row = readByte(self.wire);
+        while (row !== self.wire.rowsEnd) {
+            if (row !== self.wire.existingRow && row !== self.wire.absentRow) { throw self.wire.malformed; }
+            const stateUnit = readText(self.wire);
+            const stateName = readText(self.wire);
+            const key = (use self).readValue();
+            let before = 0;
+            if (row === self.wire.existingRow) { before = (use self).readValue(); }
+            let after = before;
+            const changed = readByte(self.wire);
+            if (changed === 1) { after = (use self).readValue(); }
+            else if (changed !== 0) { throw self.wire.malformed; }
+            (use self.rows).append(WireRow { unit: stateUnit, name: stateName, key: key, before: before, after: after });
+            row = readByte(self.wire);
+        }
+        return true;
+    }
+
+    public method format(view self) -> PropertyWire { return self.wire; }
+
+    public method frame(view self) -> PropertyFrame { return self.current; }
+
+    public method argument(view self, index: i64) -> i64 {
+        if (index < 0 || index >= self.arguments.length()) { throw self.wire.incompatible; }
+        return self.arguments.at(index);
+    }
+
+    public method requireType(view self, handle: i64, kind: i64, name: Bytes, unit: Bytes) {
+        const value: WireValue = self.values.at(handle - 1);
+        if (value.kind !== kind || value.name !== name || value.unit !== unit) { throw self.wire.incompatible; }
+    }
+
+    public method scalar(view self, handle: i64, variants: i64) -> i64 {
+        const value: WireValue = self.values.at(handle - 1);
+        if (variants > 0 && (value.word <= 0 || value.word > variants)) { throw self.wire.incompatible; }
+        return value.word;
+    }
+
+    public method bytes(view self, handle: i64) -> Bytes {
+        const value: WireValue = self.values.at(handle - 1);
+        return value.text;
+    }
+
+    public method fieldCount(view self, handle: i64) -> i64 {
+        const value: WireValue = self.values.at(handle - 1);
+        return value.fields;
+    }
+
+    public method field(view self, handle: i64, number: i64, name: Bytes) -> i64 {
+        const value: WireValue = self.values.at(handle - 1);
+        let field = value.firstField;
+        let found = 0;
+        while (field !== 0) {
+            const item: WireField = self.fields.at(field - 1);
+            if (item.number === number && (number !== 0 || item.name === name)) { found = item.value; }
+            field = item.next;
+        }
+        return found;
+    }
+
+    public method snapshots(view self, unit: Bytes, name: Bytes, keyName: Bytes, keyUnit: Bytes, key: i64) -> PropertySnapshots {
+        let index = self.rows.length();
+        while (index > 0) {
+            index = index - 1;
+            const row: WireRow = self.rows.at(index);
+            if (row.unit === unit && row.name === name) {
+                const value: WireValue = self.values.at(row.key - 1);
+                if (value.kind === self.wire.scalarKind && value.word === key && value.name === keyName && value.unit === keyUnit) {
+                    return PropertySnapshots { before: row.before, after: row.after };
+                }
+            }
+        }
+        throw self.wire.incompatible;
+    }
+}
+
+// The compiler calls these entries from its generated checker.
+export function newPropertyInput(wire: PropertyWire) -> PropertyInput {
+    const input = new PropertyInput(wire);
+    return give input;
+}
+
+export function nextPropertyFrame(use input: PropertyInput) -> bool { return (use input).next(); }
+export function propertyFrame(view input: PropertyInput) -> PropertyFrame { return input.frame(); }
+export function propertyArgument(view input: PropertyInput, index: i64) -> i64 { return input.argument(index); }
+export function propertyType(view input: PropertyInput, handle: i64, kind: i64, name: Bytes, unit: Bytes) {
+    input.requireType(handle, kind, name, unit);
+}
+export function propertyScalar(view input: PropertyInput, handle: i64, variants: i64) -> i64 {
+    return input.scalar(handle, variants);
+}
+export function propertyBytes(view input: PropertyInput, handle: i64) -> Bytes { return input.bytes(handle); }
+export function propertyFieldCount(view input: PropertyInput, handle: i64) -> i64 { return input.fieldCount(handle); }
+export function propertyField(view input: PropertyInput, handle: i64, number: i64, name: Bytes) -> i64 {
+    return input.field(handle, number, name);
+}
+export function propertySnapshots(view input: PropertyInput, unit: Bytes, name: Bytes, keyName: Bytes, keyUnit: Bytes,
+    key: i64) -> PropertySnapshots {
+        return input.snapshots(unit, name, keyName, keyUnit, key);
+    }
+
+function writeReportText(text: Bytes) {
+    const hex = Bytes("0123456789abcdef");
+    let index = 0;
+    while (index < byteLength(text)) {
+        const byte = byteAt(text, index);
+        if (byte < 32 || byte > 126 || byte === 92) {
+            writeError("\\x");
+            writeError(byteAt(hex, byte / 16));
+            writeError(byteAt(hex, byte % 16));
+        } else { writeError(byte); }
+        index = index + 1;
+    }
+}
+
+function writeReportNumber(value: i64) {
+    const digits = new StringBuilder(20);
+    (use digits).appendI64(value);
+    const result = (give digits).finish();
+    let index = 0;
+    while (index < result.byteLength()) {
+        writeError(result.byteAt(index));
+        index = index + 1;
+    }
+}
+
+export function reportPropertyResult(view input: PropertyInput, verdict: i64, status: i64) {
+    const frame: PropertyFrame = input.frame();
+    const wire: PropertyWire = input.format();
+    writeError("AILPROPERTY\t");
+    writeReportNumber(frame.number);
+    writeError(9);
+    writeReportNumber(frame.offset);
+    writeError(9);
+    if (verdict === wire.passed) { writeError("passed"); }
+    else if (verdict === wire.violated) { writeError("violated"); }
+    else { writeError("unchecked"); }
+    writeError(9);
+    writeReportNumber(status);
+    writeError(9);
+    writeReportText(frame.unit);
+    writeError(9);
+    writeReportText(frame.transition);
+    writeError(10);
+}

@@ -1724,6 +1724,7 @@ def check_property_capture(profile, work, compiler, flags, *, target=(), runner=
     fixture = gps / "main.aila"
     writer = work / "property-trace-writer"
     oracle = work / "property-reference-checker"
+    checker = work / f"property-rewrite-checker{suffix}"
     reference = work / "property-reference-capture"
     image = work / f"property-candidate{suffix}"
     pipe = work / "property-channel"
@@ -1752,6 +1753,11 @@ def check_property_capture(profile, work, compiler, flags, *, target=(), runner=
     verdict = run(oracle, input=content)
     assert verdict.returncode == 0 and b"StateProperty: equal_time_keeps_point\n" in verdict.stderr, verdict
     assert b"AILPROPERTY\t2\t532\tviolated\t-2205\ttransport.aila\taccept_fix\n" in verdict.stderr, verdict
+    expect(run(compiler, *flags, *target, "--property-oracle", fixture, "-o", checker), 0)
+    checked = run(*runner, checker, input=content)
+    assert (checked.returncode, checked.stdout, checked.stderr) == (0, verdict.stdout, verdict.stderr), checked
+    malformed = run(*runner, checker, input=content[:-1])
+    assert malformed.returncode != 0 and b"-2250" in malformed.stderr, malformed
 
     expect(run(compiler, *flags, *target, "--property-input", "--property-output", saved, source, "-o", image), 0)
     capture = run(*runner, image, input=recorded.stdout)
@@ -1777,6 +1783,9 @@ property other_vehicle_keeps_confirmation on accept_fix(fix)
     expect(run(seed, *flags, "--property-oracle", source, "-o", oracle), 0)
     verdict = run(oracle, input=content)
     assert verdict.returncode == 0 and b"\tunchecked\t" not in verdict.stderr, verdict
+    expect(run(compiler, *flags, *target, "--property-oracle", source, "-o", checker), 0)
+    checked = run(*runner, checker, input=content)
+    assert (checked.returncode, checked.stdout, checked.stderr) == (0, verdict.stdout, verdict.stderr), checked
 
     if not target:
         # Capture failures are observable while the transition still follows
@@ -1814,6 +1823,8 @@ receive(Reply { offer: 7, answer: Answer.No });
         result, legacy_insert
     )
     assert typed_output.read_bytes() == expected_insert, (typed_output.read_bytes(), expected_insert)
+    expect(run(compiler, *flags, *target, "--property-oracle", source, "-o", checker), 0)
+    expect(run(*runner, checker, input=expected_insert), 0, message=b"AILPROPERTY\t0\t0\tpassed\t0\t\treceive")
 
     source.write_text("""
 transition note(option: Option<i64>, result: Result<i64, i64>) {
@@ -1821,6 +1832,18 @@ transition note(option: Option<i64>, result: Result<i64, i64>) {
     match option { Some(value) { first = value; } None { first = 45; } }
     match result { Ok(value) { return first + value; } Err(value) { return first - value; } }
 }
+function correctResult(option: Option<i64>, result: Result<i64, i64>) -> bool {
+    match option {
+        Some(value) {
+            match result { Ok(output) { return value === 65 && output === 66; } Err(error) { return false; } }
+        }
+        None {
+            match result { Ok(output) { return false; } Err(error) { return error === 67; } }
+        }
+    }
+}
+property arguments_are_preserved on note(option, result)
+    require correctResult(option, result);
 const first = note(Option<i64>.Some(65), Result<i64, i64>.Ok(66));
 const second = note(Option<i64>.None, Result<i64, i64>.Err(67));
 if (first !== 131 || second !== -22) { fail(); }
@@ -1845,7 +1868,11 @@ if (first !== 131 || second !== -22) { fail(); }
     expected_sums = (frame + variant(b"Option<i64>", b"Some", 65) + variant(b"Result<i64,i64>", b"Ok", 66) + b"\x00"
                      + frame + variant(b"Option<i64>") + variant(b"Result<i64,i64>", b"Err", 67) + b"\x00")
     assert sum_output.read_bytes() == expected_sums, (sum_output.read_bytes(), expected_sums)
-    print(f"{profile} {target[-1] if target else X86_TARGET}: typed draft capture matches the reference stream PASS", flush=True)
+    expect(run(compiler, *flags, *target, "--property-oracle", source, "-o", checker), 0)
+    checked = run(*runner, checker, input=expected_sums)
+    assert checked.returncode == 0 and not checked.stdout, checked
+    assert checked.stderr == b"AILPROPERTY\t0\t0\tpassed\t0\t\tnote\n" * 2, checked
+    print(f"{profile} {target[-1] if target else X86_TARGET}: draft capture and baseline property checking PASS", flush=True)
 
 
 def check_state_pressure(profile, work, compiler, flags):
@@ -7116,11 +7143,12 @@ def check_sdk_dependencies(profile, work, compiler, flags):
            stdout=paths(sdk / "aila.toml", source, module))
 
     for specifier, diagnostic in (
-        ("std/", b"invalid standard library import"),
-        ("std/internal/buffers", b"invalid standard library import"),
-        ("std//int", b"invalid standard library import"),
-        ("std/int/../int", b"invalid standard library import"),
-        ("std/int.aila", b"invalid standard library import"),
+        ("std/", b"invalid standard library unit name 'std/'"),
+        ("std/internal/buffers", b"invalid standard library unit name 'std/internal/buffers'"),
+        ("std/internal/property-input", b"invalid standard library unit name 'std/internal/property-input'"),
+        ("std//int", b"invalid standard library unit name 'std//int'"),
+        ("std/int/../int", b"invalid standard library unit name 'std/int/../int'"),
+        ("std/int.aila", b"invalid standard library unit name 'std/int.aila'"),
         ("std/unavailable-test-module", b"cannot open imported source"),
     ):
         source.write_text(f'import {{ marker }} from "{specifier}";\n')

@@ -1,0 +1,273 @@
+import { CoreOperation } from "../core/instructions.aila";
+import { CoreProgram } from "../core/program.aila";
+import { propertyAbsentRow, propertyBytesKind, propertyCaseMarker, propertyExistingRow,
+    propertyIncompatibleValue, propertyMalformedInput, propertyPassed, propertyRowsEnd,
+    propertyScalarKind, propertySchemaKind, propertyUnchecked, propertyViolated, propertyWordWidth } from "../core/property_wire.aila";
+import { coreArgumentLimit, coreFirstArgumentSlot, coreResultSlot } from "../core/slots.aila";
+import { failedStateProperty } from "../core/state_operations.aila";
+import { stateEntryBefore, stateEntryField, stateEntryFields, stateEntryKey, stateEntryReplacement,
+    transactionCaptureField } from "../core/state_transaction.aila";
+import { ScalarFacts } from "../semantics/scalar_facts.aila";
+import { SourceUnits } from "../source/units.aila";
+import { SyntaxTree, callableSignature } from "../syntax/tree.aila";
+import { CoreBranches } from "./branches.aila";
+import { OracleBindings, OracleFunction, oracleEntry } from "./property_bindings.aila";
+import { PropertyProjection, rejectProjection } from "./property_projection.aila";
+import { PropertyTypes } from "./property_types.aila";
+import { emitReplayInstruction as emit } from "./replay_text.aila";
+import { beginStateTransaction, checkStateTransaction } from "./state_transactions.aila";
+import { emitByteLiteral } from "./value_literals.aila";
+
+// Field order of PropertyFrame and PropertySnapshots in the SDK input unit.
+function frameUnit() -> i64 { return 2; }
+function frameTransition() -> i64 { return 3; }
+function frameArity() -> i64 { return 4; }
+function snapshotBefore() -> i64 { return 0; }
+function snapshotAfter() -> i64 { return 1; }
+
+function putWord(use core: CoreProgram, recordSlot: i64, scratch: i64, field: i64, value: i64) {
+    emit(use core, CoreOperation.Lit, scratch, value, 0);
+    emit(use core, CoreOperation.RecordPut, recordSlot, scratch, field);
+}
+
+// The SDK parses a PropertyWire value supplied by this image. Both the
+// capture writer and the reader therefore use these same format constants.
+function emitWireFormat(use core: CoreProgram, recordSlot: i64, scratch: i64) {
+    emit(use core, CoreOperation.RecordAllocate, recordSlot, 12, 0);
+    putWord(use core, recordSlot, scratch, 0, propertyWordWidth());
+    putWord(use core, recordSlot, scratch, 1, propertyCaseMarker());
+    putWord(use core, recordSlot, scratch, 2, propertyExistingRow());
+    putWord(use core, recordSlot, scratch, 3, propertyAbsentRow());
+    putWord(use core, recordSlot, scratch, 4, propertyRowsEnd());
+    putWord(use core, recordSlot, scratch, 5, propertyScalarKind());
+    putWord(use core, recordSlot, scratch, 6, propertyBytesKind());
+    putWord(use core, recordSlot, scratch, 7, propertySchemaKind());
+    putWord(use core, recordSlot, scratch, 8, propertyMalformedInput());
+    putWord(use core, recordSlot, scratch, 9, propertyIncompatibleValue());
+    putWord(use core, recordSlot, scratch, 10, propertyPassed());
+    putWord(use core, recordSlot, scratch, 11, propertyViolated());
+}
+
+export class PropertyOracle {
+    types: PropertyTypes;
+    projections: PropertyProjection;
+    start: i64;
+    next: i64;
+    frame: i64;
+    argumentLabel: i64;
+    snapshots: i64;
+    report: i64;
+
+    init(view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts, view bindings: OracleBindings,
+        view functions: HashMap<i64, i64>) {
+            self.types = new PropertyTypes(view units, view tree, view facts);
+            self.projections = new PropertyProjection(tree.count(), view bindings, view functions);
+            self.start = bindings.label(view functions, OracleFunction.Start);
+            self.next = bindings.label(view functions, OracleFunction.Next);
+            self.frame = bindings.label(view functions, OracleFunction.Frame);
+            self.argumentLabel = bindings.label(view functions, OracleFunction.Argument);
+            self.snapshots = bindings.label(view functions, OracleFunction.Snapshots);
+            self.report = bindings.label(view functions, OracleFunction.Report);
+        }
+
+    method emitCase(use self, view tree: SyntaxTree, view facts: ScalarFacts, use core: CoreProgram,
+        use branches: CoreBranches, view functions: HashMap<i64, i64>, transition: i64) {
+            const input = coreFirstArgumentSlot();
+            const frame = input + 1;
+            const args = frame + 1;
+            const count = facts.parameterCount(transition);
+            const transaction = args + count;
+            const window = args + coreArgumentLimit() + 1;
+            const verdict = window + 1;
+            const status = verdict + 1;
+            const caught = (use branches).newLabel();
+            const rejected = (use branches).newLabel();
+            const incompatible = (use branches).newLabel();
+            const report = (use branches).newLabel();
+            const closed = (use branches).newLabel();
+            (use branches).openHandler(use core, caught, 1);
+            emit(use core, CoreOperation.RecordGet, window, frame, frameArity());
+            emit(use core, CoreOperation.Lit, verdict, count, 0);
+            emit(use core, CoreOperation.Eq, window, window, verdict);
+            (use branches).jumpIfZero(use core, window, incompatible);
+            beginStateTransaction(use core, transaction, window);
+            emit(use core, CoreOperation.RecordPut, transaction, input, transactionCaptureField());
+            let parameter = tree.first(callableSignature(view tree, transition));
+            let index = 0;
+            while (parameter >= 0) {
+                emit(use core, CoreOperation.Mov, window, input, 0);
+                emit(use core, CoreOperation.Lit, window + 1, index, 0);
+                (use branches).invoke(use core, self.argumentLabel, window, 2);
+                const projection = (use self.projections).declare(use branches, facts.representation(parameter), facts.typeIdentity(parameter));
+                emit(use core, CoreOperation.Mov, window + 1, coreResultSlot(), 0);
+                (use branches).invoke(use core, projection, window, 2);
+                emit(use core, CoreOperation.Mov, args + index, coreResultSlot(), 0);
+                index = index + 1;
+                parameter = tree.next(parameter);
+            }
+            let property = facts.firstProperty(transition);
+            while (property >= 0) {
+                const passed = (use branches).newLabel();
+                (use branches).invoke(use core, oracleEntry(view functions, property), args, count + 1);
+                (use branches).jumpIfZero(use core, coreResultSlot(), passed);
+                (use branches).jump(use core, rejected);
+                (use branches).bind(view core, passed);
+                property = facts.nextProperty(property);
+            }
+            emit(use core, CoreOperation.Lit, verdict, propertyPassed(), 0);
+            emit(use core, CoreOperation.Lit, status, 0, 0);
+            (use branches).jump(use core, closed);
+            (use branches).bind(view core, rejected);
+            emit(use core, CoreOperation.Lit, verdict, propertyViolated(), 0);
+            emit(use core, CoreOperation.Lit, status, failedStateProperty(), 0);
+            (use branches).bind(view core, closed);
+            emit(use core, CoreOperation.Endtry, 0, 0, 0);
+            (use branches).jump(use core, report);
+            (use branches).bind(view core, incompatible);
+            rejectProjection(use core, window);
+            (use branches).bind(view core, caught);
+            emit(use core, CoreOperation.Lit, verdict, propertyUnchecked(), 0);
+            emit(use core, CoreOperation.Mov, status, coreResultSlot(), 0);
+            (use branches).bind(view core, report);
+            emit(use core, CoreOperation.Mov, window, input, 0);
+            (use branches).invoke(use core, self.report, window, 3);
+            emit(use core, CoreOperation.Ret, 0, 0, 0);
+        }
+
+    public method emitLoop(use self, view tree: SyntaxTree, view facts: ScalarFacts, use core: CoreProgram,
+        use branches: CoreBranches, view functions: HashMap<i64, i64>, use entries: List<i64>) {
+            const input = coreFirstArgumentSlot();
+            const frame = input + 1;
+            const value = frame + 1;
+            const expected = value + 1;
+            const scratch = expected + 1;
+            const loop = (use branches).newLabel();
+            const done = (use branches).newLabel();
+            const cases = new List<i64> (self.types.transitionCount());
+            emitWireFormat(use core, input, scratch);
+            (use branches).invoke(use core, self.start, input, 1);
+            emit(use core, CoreOperation.Mov, input, coreResultSlot(), 0);
+            (use branches).bind(view core, loop);
+            (use branches).invoke(use core, self.next, input, 1);
+            (use branches).jumpIfZero(use core, coreResultSlot(), done);
+            (use branches).invoke(use core, self.frame, input, 1);
+            emit(use core, CoreOperation.Mov, frame, coreResultSlot(), 0);
+            let index = 0;
+            while (index < self.types.transitionCount()) {
+                const transition = self.types.transitionAt(index);
+                let entry = -1;
+                if (facts.firstProperty(transition) >= 0) {
+                    const another = (use branches).newLabel();
+                    entry = (use branches).newLabel();
+                    emit(use core, CoreOperation.RecordGet, value, frame, frameUnit());
+                    emitByteLiteral(use core, self.types.siteUnit(transition), expected, scratch);
+                    emit(use core, CoreOperation.BytesEqual, value, value, expected);
+                    (use branches).jumpIfZero(use core, value, another);
+                    emit(use core, CoreOperation.RecordGet, value, frame, frameTransition());
+                    emitByteLiteral(use core, self.types.siteName(transition), expected, scratch);
+                    emit(use core, CoreOperation.BytesEqual, value, value, expected);
+                    (use branches).jumpIfZero(use core, value, another);
+                    (use branches).invoke(use core, entry, input, 2);
+                    (use branches).jump(use core, loop);
+                    (use branches).bind(view core, another);
+                }
+                (use cases).append(entry);
+                index = index + 1;
+            }
+            (use branches).jump(use core, loop);
+            (use branches).bind(view core, done);
+            emit(use core, CoreOperation.Halt, 0, 0, 0);
+            index = 0;
+            while (index < cases.length()) {
+                const entry = cases.at(index);
+                if (entry >= 0) {
+                    (use entries).append(core.instructionCount());
+                    (use branches).bind(view core, entry);
+                    (use self).emitCase(view tree, view facts, use core, use branches, view functions, self.types.transitionAt(index));
+                }
+                index = index + 1;
+            }
+        }
+
+    method emitSnapshot(use self, view tree: SyntaxTree, view facts: ScalarFacts, use core: CoreProgram,
+        use branches: CoreBranches, state: i64) {
+            const transaction = coreFirstArgumentSlot();
+            const key = transaction + 2;
+            const window = key + 2;
+            const unit = window + 1;
+            const name = unit + 1;
+            const keyName = name + 1;
+            const keyUnit = keyName + 1;
+            const keyBits = keyUnit + 1;
+            const snapshots = keyBits + 1;
+            const result = snapshots + 1;
+            const rawBefore = result + 1;
+            const rawAfter = rawBefore + 1;
+            const before = rawAfter + 1;
+            const after = before + 1;
+            const noBefore = (use branches).newLabel();
+            const noChange = (use branches).newLabel();
+            const keyType = tree.second(state);
+            const keyRep = facts.representation(keyType);
+            const keyIdentity = facts.typeIdentity(keyType);
+            emit(use core, CoreOperation.RecordGet, window, transaction, transactionCaptureField());
+            emitByteLiteral(use core, self.types.siteUnit(state), unit, snapshots);
+            emitByteLiteral(use core, self.types.siteName(state), name, snapshots);
+            emitByteLiteral(use core, self.types.typeName(view tree, view facts, keyRep, keyIdentity), keyName, snapshots);
+            emitByteLiteral(use core, self.types.typeUnit(view tree, view facts, keyRep, keyIdentity), keyUnit, snapshots);
+            emit(use core, CoreOperation.Mov, keyBits, key, 0);
+            (use branches).invoke(use core, self.snapshots, window, 6);
+            emit(use core, CoreOperation.Mov, snapshots, coreResultSlot(), 0);
+            emit(use core, CoreOperation.RecordGet, rawBefore, snapshots, snapshotBefore());
+            emit(use core, CoreOperation.RecordGet, rawAfter, snapshots, snapshotAfter());
+            const valueType = tree.third(state);
+            const projection = (use self.projections).declare(use branches, facts.representation(valueType), facts.typeIdentity(valueType));
+            emit(use core, CoreOperation.Lit, before, 0, 0);
+            emit(use core, CoreOperation.Lit, after, 0, 0);
+            (use branches).jumpIfZero(use core, rawBefore, noBefore);
+            emit(use core, CoreOperation.Mov, unit, rawBefore, 0);
+            (use branches).invoke(use core, projection, window, 2);
+            emit(use core, CoreOperation.Mov, before, coreResultSlot(), 0);
+            (use branches).bind(view core, noBefore);
+            emit(use core, CoreOperation.Eq, snapshots, rawBefore, rawAfter);
+            const changed = (use branches).newLabel();
+            (use branches).jumpIfZero(use core, snapshots, changed);
+            (use branches).jump(use core, noChange);
+            (use branches).bind(view core, changed);
+            emit(use core, CoreOperation.Mov, unit, rawAfter, 0);
+            (use branches).invoke(use core, projection, window, 2);
+            emit(use core, CoreOperation.Mov, after, coreResultSlot(), 0);
+            (use branches).bind(view core, noChange);
+            emit(use core, CoreOperation.RecordAllocate, result, stateEntryFields(), 0);
+            emit(use core, CoreOperation.RecordPut, result, key, stateEntryField(stateEntryKey()));
+            emit(use core, CoreOperation.RecordPut, result, before, stateEntryField(stateEntryBefore()));
+            emit(use core, CoreOperation.RecordPut, result, after, stateEntryField(stateEntryReplacement()));
+            emit(use core, CoreOperation.Mov, coreResultSlot(), result, 0);
+            emit(use core, CoreOperation.Ret, 0, 0, 0);
+        }
+
+    public method finish(use self, view tree: SyntaxTree, view facts: ScalarFacts, use core: CoreProgram,
+        use branches: CoreBranches, use entries: List<i64>, observer: i64) {
+            if (observer >= 0) {
+                (use entries).append(core.instructionCount());
+                (use branches).bind(view core, observer);
+                const transaction = coreFirstArgumentSlot();
+                const store = transaction + 1;
+                const scratch = transaction + 4;
+                checkStateTransaction(use core, use branches, transaction, scratch);
+                let index = 0;
+                while (index < self.types.stateCount()) {
+                    const state = self.types.stateAt(index);
+                    const another = (use branches).newLabel();
+                    emit(use core, CoreOperation.Lit, scratch, state, 0);
+                    emit(use core, CoreOperation.Eq, scratch, scratch, store);
+                    (use branches).jumpIfZero(use core, scratch, another);
+                    (use self).emitSnapshot(view tree, view facts, use core, use branches, state);
+                    (use branches).bind(view core, another);
+                    index = index + 1;
+                }
+                rejectProjection(use core, scratch);
+            }
+            (use self.projections).finish(view self.types, view tree, view facts, use core, use branches, use entries);
+        }
+}
