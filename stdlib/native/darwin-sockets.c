@@ -7,6 +7,7 @@
 #include "darwin-runtime.h"
 
 #include <fcntl.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -28,6 +29,8 @@ enum {
     linux_msg_nosignal = 0x4000,
     linux_sol_socket = 1,
     linux_so_error = 4,
+    linux_bind_to_device = 25,
+    portable_interface_name_capacity = 16,
     linux_ipproto_ipv6 = 41,
     linux_ipv6_v6only = 26,
     ipv4_address_size = 16,
@@ -196,6 +199,25 @@ static int64_t send_datagram(int fd, const void *data, size_t count, const void 
     return status(sendto(fd, data, count, MSG_NOSIGNAL, &host.address, (socklen_t)length));
 }
 
+static int64_t bind_device(int fd, const char *name, int64_t length)
+{
+    if (length < 2 || length > portable_interface_name_capacity ||
+        memchr(name, '\0', (size_t)length) != name + length - 1)
+        return -22;
+#if defined(__APPLE__)
+    errno = 0;
+    unsigned int index = if_nametoindex(name);
+    if (index == 0)
+        return errno == 0 || errno == ENXIO ? -ENODEV : linux_error();
+    int result = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index));
+    if (result < 0 && errno == ENXIO)
+        return -ENODEV; // The interface disappeared between lookup and setsockopt.
+    return status(result);
+#else
+    return status(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, name, (socklen_t)length));
+#endif
+}
+
 static int64_t receive_datagram(int fd, void *output, size_t count, void *address, uint32_t *capacity)
 {
     // The full UDP length is needed even when the caller only wants a prefix.
@@ -251,6 +273,7 @@ int64_t aila_darwin_socket_call(int64_t a, int64_t b, int64_t c, int64_t d,
         if (d == 0 && e == 0) return status(recv(fd, (void *)(intptr_t)b, (size_t)c, 0));
         return -22;
     case 208: // setsockopt
+        if (b == linux_sol_socket && c == linux_bind_to_device) return bind_device(fd, (const char *)(intptr_t)d, e);
         if (b != linux_ipproto_ipv6 || c != linux_ipv6_v6only || e != sizeof(int)) return -22;
         return status(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const void *)(intptr_t)d, sizeof(int)));
     case 209: // getsockopt

@@ -685,7 +685,8 @@ def check_lowered(profile, work, catalog):
         (("file_call", 0, 1, 33), b"invalid operands"),
         (("file_call", 0, 61, 5), b"invalid operands"),
         (("socket_call", 0, 1, -1), b"invalid operands"),
-        (("socket_call", 0, 1, 26), b"invalid operands"),
+        (("socket_call", 0, 1, 27), b"invalid operands"),
+        (("socket_call", 0, 63, 26), b"invalid operands"),
         (("socket_call", 0, 60, 24), b"invalid operands"),
         (("socket_call", 0, 61, 13), b"invalid operands"),
         (("sequence_call", 0, 1, -1), b"invalid operands"),
@@ -5349,6 +5350,40 @@ if (discarded.address !== ip || discarded.port !== sourcePort || discarded.size 
 if (close(give sender) !== 0 || close(give receiver) !== 0) { fail(); }
 write(65);
 ''',
+        '''import { tcp6, udp4, bindDevice, bindIpv4, localPort, sendToIpv4, receiveFromIpv4, close, waitSocket } from "std/socket";
+import { freeze } from "std/bytes";
+const receiver = udp4();
+try { bindDevice(use receiver, Bytes("")); fail(); }
+catch (reason) { if (reason !== -22) { throw reason; } }
+try { bindDevice(use receiver, Bytes("1234567890123456")); fail(); }
+catch (reason) { if (reason !== -22) { throw reason; } }
+try { bindDevice(use receiver, Bytes("lo\\0other")); fail(); }
+catch (reason) { if (reason !== -22) { throw reason; } }
+const ipv6 = tcp6();
+try { bindDevice(use ipv6, Bytes("")); fail(); }
+catch (reason) { if (reason !== -97) { throw reason; } }
+close(give ipv6);
+#[if target=windows]
+    try { bindDevice(use receiver, Bytes("lo")); fail(); }
+    catch (reason) { if (reason !== -95) { throw reason; } }
+#[else]
+    try { bindDevice(use receiver, Bytes("aila-no-device")); fail(); }
+    catch (reason) { if (reason !== -19) { throw reason; } }
+    if (bindDevice(use receiver, Bytes("lo")) !== 0) { fail(); }
+#[endif]
+const ip = 2130706433;
+bindIpv4(use receiver, ip, 0);
+const sender = udp4();
+bindIpv4(use sender, ip, 0);
+if (sendToIpv4(use sender, Bytes("X"), 0, 1, ip, localPort(use receiver)) !== 1
+    || waitSocket(use receiver, 1, 2000) === 0) { fail(); }
+const output = Buffer.bytes(1);
+const packet = receiveFromIpv4(use receiver, use output, 1);
+if (packet.size !== 1 || packet.port !== localPort(use sender) || freeze(give output) !== Bytes("X")) { fail(); }
+close(give sender);
+close(give receiver);
+write(65);
+''',
     )
     fixtures = [(program, b"A") for program in cases]
     ipv6 = ROOT.parent / "tests/native/owned-ipv6.aila"
@@ -6309,6 +6344,10 @@ def check_safe_sources(profile, work, compiler, flags):
             ('import { parseIpv4 } from "std/socket";', "SAFE003", "std/socket", source),
             ('import { bindIpv6 } from "std/socket";', "SAFE003", "std/socket", source),
             ('import { capture } from "std/command";', "SAFE003", "std/command", source),
+            ('const socket = Socket(missing());', "OWN001", "Socket", source),
+            ('const file = File(4);', "OWN001", "File", source),
+            ('const buffer = Buffer(4);', "OWN001", "Buffer", source),
+            ('function Socket(x) { return x; }', "AIL041", "Socket", source),
         )
         for program, code, name, path in cases:
             source.write_text(program)
@@ -6325,6 +6364,8 @@ def check_safe_sources(profile, work, compiler, flags):
                 for field in ("code", "message"):
                     assert diagnostic[field] == expected[field], (program, diagnostic, expected)
                 assert diagnostic["range"]["start"] == expected["range"]["start"], (program, diagnostic, expected)
+                if code in {"OWN001", "AIL041"}:
+                    assert diagnostic["range"] == expected["range"], (program, diagnostic, expected)
         source.write_text("memory[0] = 65; write(memory[0]);")
         rejected = run(compiler, *flags, "--safe", "--manifest-path", manifest,
                        "--diagnostics=json", source, "-o", image)
