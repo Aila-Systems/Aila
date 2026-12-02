@@ -19,8 +19,8 @@ target = "aarch64-apple-darwin"
 runtime = project / "stdlib/native/darwin-arm64.c"
 
 
-def invoke(*command, status=0, cwd=None, stdin=None, env=None):
-    result = subprocess.run(command, capture_output=True, timeout=100, cwd=cwd, input=stdin, env=env)
+def invoke(*command, status=0, cwd=None, stdin=None, env=None, timeout=100):
+    result = subprocess.run(command, capture_output=True, timeout=timeout, cwd=cwd, input=stdin, env=env)
     assert result.returncode == status, (command, result)
     return result
 
@@ -199,6 +199,85 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
     print("Darwin C/C++ and checked FFI calls passed via the POSIX fixture. Mach-O publication rejected an ELF dylib.")
 
 
+def check_rewrite_driver(options, compiler, work, environment):
+    sdk = work / "SDK для Darwin"
+    sdk.mkdir()
+    (sdk / "stdlib").symlink_to(project / "stdlib", target_is_directory=True)
+    driver = sdk / "ailac"
+    obj = work / "driver.o"
+    invoke(compiler, "--emit-object", "--target", target, "--package",
+           "--manifest-path", project / "ailac/aila.toml", "-o", obj)
+    linux_link(options, work, driver, *text_and_relocation(obj))
+    alias = work / "SDK alias"
+    alias.mkdir()
+    (alias / "ailac").symlink_to(driver)
+    command = (options.qemu, "-L", options.sysroot, alias / "ailac")
+
+    package = work / "пакет с пробелами"
+    sources = package / "src"
+    sources.mkdir(parents=True)
+    manifest = package / "aila.toml"
+    manifest.write_text('[package]\nname = "darwin-host-probe"\nversion = "1"\nmode = "safe"\n')
+    (sources / "value.aila").write_text('export function banner() -> Bytes { return Bytes("Aila эхо"); }\n')
+    main = sources / "main.aila"
+    main.write_text('import { utf8ErrorOffset } from "std/string";\n'
+                    'import { banner } from "./relative.aila";\n'
+                    'if (utf8ErrorOffset(banner()) !== -1) { fail(); }\nwrite("Darwin host\\n");\n')
+    (sources / "relative.aila").symlink_to("value.aila")
+    package_alias = work / "project alias"
+    package_alias.symlink_to(package, target_is_directory=True)
+    selected = ("--package", "--manifest-path", package_alias / manifest.name)
+    dependencies = invoke(*command, "--dependencies", *selected, cwd="/", env=environment).stdout.split(b"\0")
+    assert os.fsencode(sources / "value.aila") in dependencies, dependencies
+    assert os.fsencode(project / "stdlib/src/string.aila") in dependencies, dependencies
+
+    linux_image = work / "host-package"
+    invoke(*command, *selected, "--target", "x86_64-unknown-linux-gnu", "-o", linux_image, cwd="/", env=environment)
+    assert invoke(linux_image).stdout == b"Darwin host\n"
+    mach_image = work / "linked-from-darwin"
+    invoke(*command, *selected, "-o", mach_image, cwd="/", env=environment)
+    check_executable(mach_image)
+
+    outside = work / "external.aila"
+    outside.write_bytes((sources / "value.aila").read_bytes())
+    relative = sources / "relative.aila"
+    relative.unlink()
+    relative.symlink_to(outside)
+    previous = linux_image.read_bytes()
+    rejected = invoke(*command, *selected, "--target", "x86_64-unknown-linux-gnu", "-o", linux_image,
+                      "--diagnostics=json", status=2, cwd="/", env=environment)
+    assert "package" in json.loads(rejected.stderr)["message"], rejected
+    assert linux_image.read_bytes() == previous
+    print("ailac Darwin host paths, symlinked SDK and independent native cross-builds passed via the POSIX fixture.")
+    if options.self_host:
+        check_rewrite_self_host(options, work, sdk, command, environment)
+
+
+def check_rewrite_self_host(options, work, sdk, command, environment):
+    from hashlib import sha256
+
+    rebuilt_obj = work / "rebuilt.o"
+    repeated_obj = work / "repeated.o"
+    rebuilt_driver = sdk / "rebuilt-ailac"
+    rebuild = ("--target", target, "--emit-object", "--release", "--package",
+               "--manifest-path", project / "ailac/aila.toml")
+    invoke(*command, *rebuild, "-o", rebuilt_obj, cwd="/", env=environment, timeout=900)
+    linux_link(options, work, rebuilt_driver, *text_and_relocation(rebuilt_obj))
+    invoke(options.qemu, "-L", options.sysroot, rebuilt_driver, *rebuild,
+           "-o", repeated_obj, cwd="/", env=environment, timeout=900)
+    assert rebuilt_obj.read_bytes() == repeated_obj.read_bytes()
+
+    linker = project / "native/link-macos.sh"
+    rebuilt = work / "rebuilt-macho"
+    repeated = work / "repeated-macho"
+    for obj, image in ((rebuilt_obj, rebuilt), (repeated_obj, repeated)):
+        invoke("sh", linker, obj, image, env=environment)
+        check_executable(image)
+    result = repeated.read_bytes()
+    assert rebuilt.read_bytes() == result
+    print(f"Darwin release self-host via POSIX fixture: stages 2 and 3 match ({len(result)} bytes, SHA-256 {sha256(result).hexdigest()}).")
+
+
 def check_rewrite(options, compiler, work):
     sys.path.insert(0, str(project / "ailac/tests"))
     from check_core import check_command_sources, check_directory_sources, check_file_sources, check_raw_process, flow_fixture
@@ -284,6 +363,7 @@ def check_rewrite(options, compiler, work):
     assert log["code"] == "CLI003" and "deliberate linker failure" in log["message"], log
     assert rejected.stdout == b"" and output.read_bytes() == original
     print("ailac: Mach-O linking, backend probes and atomic publication passed; scalar, file and process code ran via the POSIX fixture.")
+    check_rewrite_driver(options, compiler, work, environment)
 
 
 def main():
@@ -296,9 +376,12 @@ def main():
     parser.add_argument("--macho-linker")
     parser.add_argument("--zig", help="also check the native compiler driver with actual Darwin libc")
     parser.add_argument("--rewrite", action="store_true", help="check the compiler from ailac/ and the Darwin runtime")
+    parser.add_argument("--self-host", action="store_true", help="also compare stages 2 and 3 through the Darwin POSIX fixture")
     parser.add_argument("--ffi-sysroot")
     parser.add_argument("--linux-cxx")
     options = parser.parse_args()
+    if options.self_host and not options.rewrite:
+        parser.error("--self-host requires --rewrite")
     if options.rewrite and not options.zig:
         parser.error("--rewrite requires --zig")
     if not options.rewrite and not options.macho_linker:

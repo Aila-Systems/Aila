@@ -23,9 +23,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#if defined(__APPLE__)
 #include "darwin-path.h"
-#endif
 #if defined(AILA_DARWIN_FFI)
 #include <dlfcn.h>
 #endif
@@ -389,15 +387,15 @@ static int64_t executable_path(char *output, size_t capacity)
     const int size = aila_darwin_executable(output, capacity);
     return size < 0 ? linux_error() : size + 1;
 #else
-    if (capacity < 2)
-        return -36;
-    const ssize_t read_size = readlink("/proc/self/exe", output, capacity);
+    char image[4096];
+    const ssize_t read_size = readlink("/proc/self/exe", image, sizeof(image));
     if (read_size < 0)
         return linux_error();
-    const size_t size = (size_t)read_size;
-    if (size < capacity)
-        output[size] = '\0';
-    return size < capacity ? (int64_t)size + 1 : -36;
+    if ((size_t)read_size >= sizeof(image))
+        return -36;
+    image[read_size] = '\0';
+    const int size = aila_resolve_host_path(image, output, capacity);
+    return size < 0 ? linux_error() : size + 1;
 #endif
 }
 
@@ -538,6 +536,10 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
                                      (const struct arm64_open_how *)(intptr_t)c, (size_t)d);
     case 1001: // Portable executable location on the Darwin backend.
         return executable_path((char *)(intptr_t)a, (size_t)b);
+    case 1003: {
+        const int size = aila_resolve_host_path((const char *)(intptr_t)a, (char *)(intptr_t)b, (size_t)c);
+        return size < 0 ? linux_error() : size + 1;
+    }
 #if defined(AILA_DARWIN_FFI)
     case 1002:
         return ffi_call(a, b, c, (int64_t *)(intptr_t)d);
