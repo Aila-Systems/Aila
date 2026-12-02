@@ -1,16 +1,13 @@
-import { recordAllocationError } from "../core/faults.aila";
 import { sharedAcquireOperation, sharedReleaseOperation } from "../core/shared_cell_operations.aila";
 import { coreSlotBytes } from "../core/slots.aila";
-import { duplicateStateKey, missingStateKey, stateHasOperation, stateSeedOperation, stateVersionOperation } from "../core/state_operations.aila";
+import { duplicateStateKey, missingStateKey, stateCaptureOperation, stateHasOperation, stateSeedOperation, stateVersionOperation } from "../core/state_operations.aila";
 import { MachineCode } from "../machine/code.aila";
 import { RuntimeEntry, runtimeEntry, sharedCellRuntimeEntry, stateRuntimeEntry } from "./linux/entries.aila";
-import { coreMemoryBase, coreMemoryOffset, recordArenaBase, recordArenaCapacity, recordArenaEnd } from "./linux/layout.aila";
+import { recordArenaBase } from "./linux/layout.aila";
 import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./linux/runtime_machine.aila";
-import { sharedCellsEnd } from "./shared_cells.aila";
+import { StateStorage, stateArena, stateRootField } from "./state_storage.aila";
 
-// The process context carries one record arena for state rows and snapshots.
-// A row and its immutable value remain reachable by offsets after arena growth.
-function stateRootField() -> i64 { return recordArenaCapacity() + coreSlotBytes(); }
+// Rows refer to packed snapshots by offset within the process mapping.
 function rowLink() -> i64 { return 0; }
 function rowStore() -> i64 { return rowLink() + coreSlotBytes(); }
 function rowKey() -> i64 { return rowStore() + coreSlotBytes(); }
@@ -26,12 +23,6 @@ function valueSlot() -> i64 { return 2; }
 function shapeSlot() -> i64 { return 3; }
 function operationSlot() -> i64 { return 4; }
 function argumentSlots() -> i64 { return operationSlot() + 1; }
-
-function stateArena(use code: MachineCode, view machine: RuntimeMachine, target: Register) {
-    const arenaOffset = sharedCellsEnd() - coreMemoryOffset() - recordArenaBase();
-    (view machine).load(use code, target, Register.State, coreMemoryBase());
-    (view machine).address(use code, target, target, arenaOffset);
-}
 
 // Match the exact representation of the key, including float bits. Return
 // a row offset in Value and its address in Parent, or a zero offset if absent.
@@ -62,32 +53,14 @@ function emitFindRow(use code: MachineCode, view machine: RuntimeMachine, find: 
     (view machine).returnToCaller(use code);
 }
 
-// Copy into Scope from Argument. Both callers save the destination cursor
-// across the copy so a failed nested allocation can restore it.
-function copySnapshot(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
-    (view machine).addressOfLabel(use code, Register.Next, runtimeEntry(entries, RuntimeEntry.TaskLayouts));
-    (view machine).call(use code, runtimeEntry(entries, RuntimeEntry.CopyArenaValue));
-}
-
-function emitReadSnapshot(use code: MachineCode, view machine: RuntimeMachine, entries: i64, finish: i64) {
-    const copied = (use code).newLabel();
+function cloneRow(use code: MachineCode, view machine: RuntimeMachine, view storage: StateStorage) {
     (view machine).load(use code, Register.Value, Register.Parent, rowSnapshot());
     (view machine).load(use code, Register.Frame, Register.Parent, rowShape());
-    (view machine).load(use code, Register.Count, Register.State, recordArenaEnd());
-    (view machine).push(use code, Register.Count);
-    (view machine).move(use code, Register.Argument, Register.Owner);
-    (view machine).move(use code, Register.Scope, Register.State);
-    copySnapshot(use code, view machine, entries);
-    (view machine).pop(use code, Register.Count);
-    (view machine).test(use code, Register.Value);
-    (view machine).branch(use code, Condition.Nonnegative, copied);
-    (view machine).store(use code, Register.Count, Register.State, recordArenaEnd());
-    (use code).bind(copied);
-    (view machine).jump(use code, finish);
+    (view machine).call(use code, storage.clone());
 }
 
-// Next is the row offset, Parent the copied snapshot. Publish the link only
-// after every field and the final arena cursor have been written.
+// Next is the row offset, Parent the prepared snapshot block. The caller
+// reserved both before updating the registry head.
 function publishRow(use code: MachineCode, view machine: RuntimeMachine) {
     (view machine).load(use code, Register.Frame, Register.Owner, recordArenaBase());
     (view machine).add(use code, Register.Frame, Register.Next);
@@ -102,15 +75,12 @@ function publishRow(use code: MachineCode, view machine: RuntimeMachine) {
     (view machine).store(use code, Register.Parent, Register.Frame, rowSnapshot());
     (view machine).peek(use code, Register.Count, shapeSlot());
     (view machine).store(use code, Register.Count, Register.Frame, rowShape());
-    (view machine).address(use code, Register.Count, Register.Next, rowBytes());
-    (view machine).store(use code, Register.Count, Register.Owner, recordArenaEnd());
     (view machine).store(use code, Register.Next, Register.Owner, stateRootField());
 }
 
-function emitSeed(use code: MachineCode, view machine: RuntimeMachine, entries: i64, finish: i64) {
+function emitSeed(use code: MachineCode, view machine: RuntimeMachine, view storage: StateStorage, finish: i64) {
     const absent = (use code).newLabel();
     const allocationFailed = (use code).newLabel();
-    const rollback = (use code).newLabel();
     (view machine).test(use code, Register.Value);
     (view machine).branch(use code, Condition.Equal, absent);
     (view machine).immediate(use code, Register.Value, duplicateStateKey());
@@ -118,47 +88,61 @@ function emitSeed(use code: MachineCode, view machine: RuntimeMachine, entries: 
     (use code).bind(absent);
     (view machine).peek(use code, Register.Value, valueSlot());
     (view machine).peek(use code, Register.Frame, shapeSlot());
-    (view machine).load(use code, Register.Count, Register.Owner, recordArenaEnd());
-    (view machine).push(use code, Register.Count);
-    (view machine).move(use code, Register.Argument, Register.State);
-    (view machine).move(use code, Register.Scope, Register.Owner);
-    copySnapshot(use code, view machine, entries);
+    (view machine).call(use code, storage.prepare());
     (view machine).test(use code, Register.Value);
-    (view machine).branch(use code, Condition.Negative, rollback);
+    (view machine).branch(use code, Condition.Negative, finish);
     (view machine).push(use code, Register.Value);
-    (view machine).load(use code, Register.Next, Register.Owner, recordArenaEnd());
-    (view machine).push(use code, Register.Next);
-    (view machine).address(use code, Register.Value, Register.Next, rowBytes());
-    (view machine).call(use code, runtimeEntry(entries, RuntimeEntry.TryReserveRecordArena));
-    (view machine).test(use code, Register.Value);
-    (view machine).branch(use code, Condition.NotEqual, allocationFailed);
-    (view machine).pop(use code, Register.Next);
+    (view machine).immediate(use code, Register.Value, rowBytes());
+    (view machine).call(use code, storage.appendBlock());
     (view machine).pop(use code, Register.Parent);
-    (view machine).discard(use code, 1);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, allocationFailed);
+    (view machine).move(use code, Register.Next, Register.Value);
     publishRow(use code, view machine);
     (view machine).immediate(use code, Register.Value, 0);
     (view machine).jump(use code, finish);
     (use code).bind(allocationFailed);
-    (view machine).discard(use code, 2);
-    (view machine).immediate(use code, Register.Value, recordAllocationError());
-    (use code).bind(rollback);
-    (view machine).pop(use code, Register.Count);
-    stateArena(use code, view machine, Register.Owner);
-    (view machine).store(use code, Register.Count, Register.Owner, recordArenaEnd());
+    (view machine).push(use code, Register.Value);
+    (view machine).move(use code, Register.Value, Register.Parent);
+    (view machine).call(use code, storage.release());
+    (view machine).pop(use code, Register.Value);
     (view machine).jump(use code, finish);
 }
 
+function emitCapture(use code: MachineCode, view machine: RuntimeMachine, entries: i64, view storage: StateStorage, returnStatus: i64) {
+    const absent = (use code).newLabel();
+    const release = (use code).newLabel();
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Equal, absent);
+    (view machine).load(use code, Register.Count, Register.Parent, rowVersion());
+    (view machine).push(use code, Register.Count);
+    cloneRow(use code, view machine, view storage);
+    (view machine).pop(use code, Register.Argument);
+    (view machine).jump(use code, release);
+    (use code).bind(absent);
+    (view machine).immediate(use code, Register.Argument, 0);
+    (use code).bind(release);
+    (view machine).push(use code, Register.Argument);
+    (view machine).push(use code, Register.Value);
+    (view machine).call(use code, sharedCellRuntimeEntry(entries, sharedReleaseOperation()));
+    (view machine).pop(use code, Register.Value);
+    (view machine).pop(use code, Register.Argument);
+    (view machine).jump(use code, returnStatus);
+}
+
 export function emitStateRuntime(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
+    const storage = new StateStorage(use code, view machine, entries);
     const dispatch = (use code).newLabel();
     const find = (use code).newLabel();
     const has = (use code).newLabel();
     const missing = (use code).newLabel();
     const version = (use code).newLabel();
     const seed = (use code).newLabel();
+    const capture = (use code).newLabel();
     const finish = (use code).newLabel();
     const returnStatus = (use code).newLabel();
     let operation = 0;
-    while (operation <= stateSeedOperation()) {
+    while (operation <= stateCaptureOperation()) {
         (use code).bind(stateRuntimeEntry(entries, operation));
         (view machine).immediate(use code, Register.Temporary, operation);
         (view machine).jump(use code, dispatch);
@@ -179,13 +163,16 @@ export function emitStateRuntime(use code: MachineCode, view machine: RuntimeMac
     (view machine).peek(use code, Register.Count, operationSlot());
     (view machine).compareImmediate(use code, Register.Count, stateSeedOperation());
     (view machine).branch(use code, Condition.Equal, seed);
+    (view machine).compareImmediate(use code, Register.Count, stateCaptureOperation());
+    (view machine).branch(use code, Condition.Equal, capture);
     (view machine).compareImmediate(use code, Register.Count, stateHasOperation());
     (view machine).branch(use code, Condition.Equal, has);
     (view machine).test(use code, Register.Value);
     (view machine).branch(use code, Condition.Equal, missing);
     (view machine).compareImmediate(use code, Register.Count, stateVersionOperation());
     (view machine).branch(use code, Condition.Equal, version);
-    emitReadSnapshot(use code, view machine, entries, finish);
+    cloneRow(use code, view machine, view storage);
+    (view machine).jump(use code, finish);
     (use code).bind(version);
     (view machine).load(use code, Register.Value, Register.Parent, rowVersion());
     (view machine).jump(use code, finish);
@@ -198,7 +185,9 @@ export function emitStateRuntime(use code: MachineCode, view machine: RuntimeMac
     (view machine).immediate(use code, Register.Value, missingStateKey());
     (view machine).jump(use code, finish);
     (use code).bind(seed);
-    emitSeed(use code, view machine, entries, finish);
+    emitSeed(use code, view machine, view storage, finish);
+    (use code).bind(capture);
+    emitCapture(use code, view machine, entries, view storage, returnStatus);
     (use code).bind(finish);
     (view machine).push(use code, Register.Value);
     (view machine).call(use code, sharedCellRuntimeEntry(entries, sharedReleaseOperation()));

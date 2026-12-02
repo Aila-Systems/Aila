@@ -1,0 +1,210 @@
+import { recordAllocationError } from "../core/faults.aila";
+import { firstRecordHandle } from "../core/record_values.aila";
+import { coreSlotBytes, coreSlotShift } from "../core/slots.aila";
+import { MachineCode } from "../machine/code.aila";
+import { RuntimeEntry, runtimeEntry } from "./linux/entries.aila";
+import { coreMemoryBase, coreMemoryOffset, recordArenaBase, recordArenaCapacity, recordArenaEnd } from "./linux/layout.aila";
+import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./linux/runtime_machine.aila";
+import { sharedCellsEnd } from "./shared_cells.aila";
+
+// State rows and snapshot blocks share a mapping. The staging arena has its
+// own descriptor and retains capacity across copies under the process lock.
+export function stateRootField() -> i64 { return recordArenaCapacity() + coreSlotBytes(); }
+function freeSnapshotsField() -> i64 { return stateRootField() + coreSlotBytes(); }
+function stagingArenaOffset() -> i64 { return freeSnapshotsField() + coreSlotBytes() - recordArenaBase(); }
+
+function blockLink() -> i64 { return 0; }
+function blockCapacity() -> i64 { return blockLink() + coreSlotBytes(); }
+function blockLength() -> i64 { return blockCapacity() + coreSlotBytes(); }
+function blockData() -> i64 { return blockLength() + coreSlotBytes(); }
+
+export function stateArena(use code: MachineCode, view machine: RuntimeMachine, target: Register) {
+    const offset = sharedCellsEnd() - coreMemoryOffset() - recordArenaBase();
+    (view machine).load(use code, target, Register.State, coreMemoryBase());
+    (view machine).address(use code, target, target, offset);
+}
+
+function stagingArena(use code: MachineCode, view machine: RuntimeMachine, target: Register) {
+    stateArena(use code, view machine, target);
+    (view machine).addImmediate(use code, target, stagingArenaOffset());
+}
+
+// Value is a size in bytes. Return the reserved offset or an error. The
+// end pointer advances only after the mapping has room for the whole block.
+function emitAppendBlock(use code: MachineCode, view machine: RuntimeMachine, entries: i64, appendBlock: i64) {
+    const haveCursor = (use code).newLabel();
+    const failed = (use code).newLabel();
+    const overflow = (use code).newLabel();
+    (use code).bind(appendBlock);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, overflow);
+    stateArena(use code, view machine, Register.Owner);
+    (view machine).load(use code, Register.Next, Register.Owner, recordArenaEnd());
+    (view machine).test(use code, Register.Next);
+    (view machine).branch(use code, Condition.NotEqual, haveCursor);
+    (view machine).immediate(use code, Register.Next, firstRecordHandle());
+    (use code).bind(haveCursor);
+    (view machine).add(use code, Register.Value, Register.Next);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, overflow);
+    (view machine).push(use code, Register.Next);
+    (view machine).push(use code, Register.Value);
+    (view machine).call(use code, runtimeEntry(entries, RuntimeEntry.TryReserveRecordArena));
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.NotEqual, failed);
+    (view machine).pop(use code, Register.Count);
+    (view machine).store(use code, Register.Count, Register.Owner, recordArenaEnd());
+    (view machine).pop(use code, Register.Value);
+    (view machine).returnToCaller(use code);
+    (use code).bind(failed);
+    (view machine).discard(use code, 2);
+    (use code).bind(overflow);
+    (view machine).immediate(use code, Register.Value, recordAllocationError());
+    (view machine).returnToCaller(use code);
+}
+
+// Value is the packed payload size. A free block can be detached only
+// after its capacity has been checked. The list stores relative offsets.
+function emitReserveSnapshot(use code: MachineCode, view machine: RuntimeMachine, reserve: i64, appendBlock: i64) {
+    const next = (use code).newLabel();
+    const reuse = (use code).newLabel();
+    const append = (use code).newLabel();
+    const done = (use code).newLabel();
+    (use code).bind(reserve);
+    stateArena(use code, view machine, Register.Owner);
+    (view machine).load(use code, Register.Scope, Register.Owner, recordArenaBase());
+    (view machine).address(use code, Register.Parent, Register.Owner, freeSnapshotsField());
+    (use code).bind(next);
+    (view machine).load(use code, Register.Next, Register.Parent, 0);
+    (view machine).test(use code, Register.Next);
+    (view machine).branch(use code, Condition.Equal, append);
+    (view machine).move(use code, Register.Frame, Register.Scope);
+    (view machine).add(use code, Register.Frame, Register.Next);
+    (view machine).load(use code, Register.Count, Register.Frame, blockCapacity());
+    (view machine).compare(use code, Register.Count, Register.Value);
+    (view machine).branch(use code, Condition.AtLeast, reuse);
+    (view machine).address(use code, Register.Parent, Register.Frame, blockLink());
+    (view machine).jump(use code, next);
+    (use code).bind(reuse);
+    (view machine).load(use code, Register.Count, Register.Frame, blockLink());
+    (view machine).store(use code, Register.Count, Register.Parent, 0);
+    (view machine).move(use code, Register.Value, Register.Next);
+    (view machine).returnToCaller(use code);
+    (use code).bind(append);
+    (view machine).push(use code, Register.Value);
+    (view machine).addImmediate(use code, Register.Value, blockData());
+    (view machine).call(use code, appendBlock);
+    (view machine).pop(use code, Register.Count);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, done);
+    (view machine).load(use code, Register.Parent, Register.Owner, recordArenaBase());
+    (view machine).add(use code, Register.Parent, Register.Value);
+    (view machine).store(use code, Register.Count, Register.Parent, blockCapacity());
+    (use code).bind(done);
+    (view machine).returnToCaller(use code);
+}
+
+function emitReleaseSnapshot(use code: MachineCode, view machine: RuntimeMachine, release: i64) {
+    (use code).bind(release);
+    stateArena(use code, view machine, Register.Owner);
+    (view machine).load(use code, Register.Parent, Register.Owner, recordArenaBase());
+    (view machine).add(use code, Register.Parent, Register.Value);
+    (view machine).load(use code, Register.Count, Register.Owner, freeSnapshotsField());
+    (view machine).store(use code, Register.Count, Register.Parent, blockLink());
+    (view machine).store(use code, Register.Value, Register.Owner, freeSnapshotsField());
+    (view machine).returnToCaller(use code);
+}
+
+function copyArenaValue(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
+    (view machine).addressOfLabel(use code, Register.Next, runtimeEntry(entries, RuntimeEntry.TaskLayouts));
+    (view machine).call(use code, runtimeEntry(entries, RuntimeEntry.CopyArenaValue));
+}
+
+// Copy the native record in Value and its declared shape in Frame into the
+// staging arena. Nested handles are relative to that block from the start.
+function emitPrepareSnapshot(use code: MachineCode, view machine: RuntimeMachine, entries: i64, prepare: i64, reserve: i64) {
+    const done = (use code).newLabel();
+    (use code).bind(prepare);
+    stagingArena(use code, view machine, Register.Scope);
+    (view machine).immediate(use code, Register.Count, 0);
+    (view machine).store(use code, Register.Count, Register.Scope, recordArenaEnd());
+    (view machine).move(use code, Register.Argument, Register.State);
+    copyArenaValue(use code, view machine, entries);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, done);
+    (view machine).load(use code, Register.Value, Register.Owner, recordArenaEnd());
+    (view machine).call(use code, reserve);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, done);
+    stagingArena(use code, view machine, Register.Scope);
+    (view machine).load(use code, Register.Temporary, Register.Scope, recordArenaEnd());
+    (view machine).load(use code, Register.Scope, Register.Scope, recordArenaBase());
+    (view machine).load(use code, Register.Parent, Register.Owner, recordArenaBase());
+    (view machine).add(use code, Register.Parent, Register.Value);
+    (view machine).store(use code, Register.Temporary, Register.Parent, blockLength());
+    (view machine).addImmediate(use code, Register.Parent, blockData());
+    (view machine).immediate(use code, Register.Count, coreSlotShift());
+    (view machine).shiftRightByCount(use code, Register.Temporary);
+    (view machine).move(use code, Register.Count, Register.Temporary);
+    (view machine).copyCellsForward(use code);
+    (use code).bind(done);
+    (view machine).returnToCaller(use code);
+}
+
+// The packed block at Value acts as a read-only arena. Frame is its shape.
+// A temporary context describes just the base and end needed by the copier.
+function emitCloneSnapshot(use code: MachineCode, view machine: RuntimeMachine, entries: i64, clone: i64) {
+    const copied = (use code).newLabel();
+    const descriptorBytes = 2 * coreSlotBytes();
+    (use code).bind(clone);
+    (view machine).load(use code, Register.Count, Register.State, recordArenaEnd());
+    (view machine).push(use code, Register.Count);
+    stateArena(use code, view machine, Register.Owner);
+    (view machine).load(use code, Register.Parent, Register.Owner, recordArenaBase());
+    (view machine).add(use code, Register.Parent, Register.Value);
+    (view machine).reserveStackFrame(use code, Register.Argument, descriptorBytes);
+    (view machine).load(use code, Register.Count, Register.Parent, blockLength());
+    (view machine).store(use code, Register.Count, Register.Argument, coreSlotBytes());
+    (view machine).addImmediate(use code, Register.Parent, blockData());
+    (view machine).store(use code, Register.Parent, Register.Argument, 0);
+    (view machine).subtractImmediate(use code, Register.Argument, recordArenaBase());
+    (view machine).move(use code, Register.Scope, Register.State);
+    (view machine).immediate(use code, Register.Value, firstRecordHandle());
+    copyArenaValue(use code, view machine, entries);
+    (view machine).releaseStackFrame(use code, descriptorBytes);
+    (view machine).pop(use code, Register.Count);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Nonnegative, copied);
+    (view machine).store(use code, Register.Count, Register.State, recordArenaEnd());
+    (use code).bind(copied);
+    (view machine).returnToCaller(use code);
+}
+
+export class StateStorage {
+    appendEntry: i64;
+    prepareEntry: i64;
+    releaseEntry: i64;
+    cloneEntry: i64;
+
+    init(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
+        const appendBlock = (use code).newLabel();
+        const prepare = (use code).newLabel();
+        const release = (use code).newLabel();
+        const clone = (use code).newLabel();
+        const reserve = (use code).newLabel();
+        emitAppendBlock(use code, view machine, entries, appendBlock);
+        emitReserveSnapshot(use code, view machine, reserve, appendBlock);
+        emitPrepareSnapshot(use code, view machine, entries, prepare, reserve);
+        emitReleaseSnapshot(use code, view machine, release);
+        emitCloneSnapshot(use code, view machine, entries, clone);
+        self.appendEntry = appendBlock;
+        self.prepareEntry = prepare;
+        self.releaseEntry = release;
+        self.cloneEntry = clone;
+    }
+
+    public method appendBlock(view self) -> i64 { return self.appendEntry; }
+    public method prepare(view self) -> i64 { return self.prepareEntry; }
+    public method release(view self) -> i64 { return self.releaseEntry; }
+    public method clone(view self) -> i64 { return self.cloneEntry; }
+}

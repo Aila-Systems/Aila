@@ -46,6 +46,7 @@ OPERANDS = {
     "shared-cell-operation": "SharedCellOperation",
     "state-read-operation": "StateReadOperation",
     "record-shape": "RecordShape",
+    "slot-pair": "SlotPair",
 }
 TRANSFERS = {
     "next": "Next",

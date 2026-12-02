@@ -46,6 +46,7 @@ LOWERED_VALUES = {
     "shared-cell-operation": 0,
     "state-read-operation": 0,
     "record-shape": 8,
+    "slot-pair": 62,
 }
 
 
@@ -410,6 +411,68 @@ def check_shared_cell_runtime(profile, work, verifier, opcodes, *, target=X86_TA
     print(f"{profile} {target}: shared cell bounds, lock ownership, growth and revision waits PASS", flush=True)
 
 
+def check_state_capture(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    # The verifier provides empty and one-field scalar record shapes.
+    scalar_shape = 10
+    image = work / f"state-capture{suffix}"
+    _, arguments = lower_sections(
+        opcodes,
+        ("main", ("lit", 1, 7), ("lit", 2, 8), ("state_capture", 4, 1),
+         ("uor", 6, 4, 5), ("jz", 6, "absent"), "fail"),
+        ("absent", ("record_allocate", 3, 1), ("lit", 6, 65), ("record_put", 3, 6, 0),
+         ("state_seed", 0, 1, scalar_shape), ("state_capture", 1, 1),
+         ("lit", 6, 1), ("eq", 6, 2, 6), ("jz", 6, "bad"),
+         ("record_get", 1, 1, 0), ("write", 1),
+         ("shared_cell_call", 0, 0, 0), ("try", "busy", 1),
+         ("state_capture", 6, 1), "endtry", "fail"),
+        ("busy", ("lit", 3, -22), ("eq", 3, 0, 3), ("jz", 3, "bad"),
+         ("shared_cell_call", 0, 0, 1), ("jz", 0, "released"), "fail"),
+        ("released", ("lit", 1, 7), ("lit", 2, 8), ("state_capture", 62, 1),
+         ("lit", 3, 1), ("eq", 3, 63, 3), ("jz", 3, "bad"),
+         ("record_get", 62, 62, 0), ("write", 62), "halt"),
+        ("bad", "fail"),
+    )
+    for link in ("--link", "--link-optimized"):
+        expect(run(verifier, link, target, image, "-1", "-1", "-1", *arguments), 0)
+        expect(run(*runner, image), 0, stdout=b"AA")
+    print(f"{profile} {target}: state capture returns the observed version and snapshot or an absent pair PASS", flush=True)
+    if runner:
+        return
+
+    import resource
+    import select
+
+    # Fill the private arena's first page after seeding the shared state.
+    # The capture must fail to grow the private arena and still release the lock.
+    _, pressure = lower_sections(
+        opcodes,
+        ("main", ("lit", 1, 7), ("lit", 2, 8), ("record_allocate", 3, 1),
+         ("lit", 6, 65), ("record_put", 3, 6, 0), ("state_seed", 0, 1, scalar_shape),
+         ("lit", 6, 254), ("lit", 7, 1)),
+        ("fill", ("record_allocate", 3, 1), ("sub", 6, 6, 7), ("jz", 6, "ready"), ("jmp", "fill")),
+        ("ready", ("record_allocate", 3, 0), ("lit", 6, 82), ("diag", 6), ("read", 6),
+         ("try", "failed", 1), ("state_capture", 4, 1), "endtry", "fail"),
+        ("failed", ("lit", 3, -12), ("eq", 3, 0, 3), ("jz", 3, "bad"),
+         ("state_read", 4, 1, 1), ("lit", 3, 1), ("eq", 3, 4, 3), ("jz", 3, "bad"), "halt"),
+        ("bad", "fail"),
+    )
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *pressure), 0)
+    with subprocess.Popen([image], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as child:
+        try:
+            assert select.select([child.stderr], [], [], 5)[0], child.poll()
+            assert child.stderr.read(1) == b"R", child.poll()
+            pages = int(Path(f"/proc/{child.pid}/statm").read_text().split()[0])
+            cap = pages * os.sysconf("SC_PAGE_SIZE")
+            resource.prlimit(child.pid, resource.RLIMIT_AS, (cap, cap))
+            stdout, stderr = child.communicate(b"+", timeout=8)
+            assert (child.returncode, stdout, stderr) == (0, b"", b""), (child.returncode, stdout, stderr)
+        finally:
+            if child.poll() is None:
+                child.kill()
+    print(f"{profile} {target}: failed state capture releases the lock and keeps the published version PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
@@ -446,6 +509,9 @@ def check_lowered(profile, work, catalog):
         (("state_read", 0, 1, 3), b"invalid operands"),
         (("state_seed", 0, 62, 8), b"invalid operands"),
         (("state_seed", 0, 1, 9), b"invalid operands"),
+        (("state_capture", 63, 1, 0), b"invalid operands"),
+        (("state_capture", 0, 63, 0), b"invalid operands"),
+        (("state_capture", 0, 1, 1), b"invalid operands"),
         (("file_call", 0, 1, -1), b"invalid operands"),
         (("file_call", 0, 1, 32), b"invalid operands"),
         (("file_call", 0, 61, 5), b"invalid operands"),
@@ -506,6 +572,7 @@ def check_lowered(profile, work, catalog):
     expect(run(task_image), 0, stdout=b"AZ")
     check_lowered_native(profile, work, verifier, opcodes)
     check_shared_cell_runtime(profile, work, verifier, opcodes)
+    check_state_capture(profile, work, verifier, opcodes)
     check_native_invocation(profile, work, verifier, opcodes)
     check_native_records(profile, work, verifier, opcodes)
     if profile == "release":
@@ -861,7 +928,53 @@ if (Values[1] !== small || Values[2] !== small || Values.version(2) !== 1) { fai
         finally:
             if child.poll() is None:
                 child.kill()
-    print(f"{profile}: failed state snapshot allocations roll back the shared arena and release the lock PASS", flush=True)
+    print(f"{profile}: failed state snapshot allocations preserve published rows and release the lock PASS", flush=True)
+
+
+def check_state_storage_reuse(profile, work, compiler, flags):
+    import resource
+    import select
+
+    source = work / "state-storage-reuse.aila"
+    image = work / "state-storage-reuse"
+    # The packed scalar snapshot and its row consume 96 bytes after the sentinel.
+    # The 43rd snapshot fits in the first page, but its row requires growth.
+    source.write_text(r"""
+record Fact { value: i64 }
+state Facts[i64]: Fact;
+const fact = Fact { value: 65 };
+let key = 1;
+while (key <= 42) { Facts.seed(key, fact); key = key + 1; }
+writeError("one page\n");
+if (read() !== 43) { fail(); }
+try { Facts.seed(key, fact); fail(); }
+catch (error) { if (error !== -12 || Facts.has(key)) { throw error; } }
+writeError("block released\n");
+if (read() !== 43) { fail(); }
+while (key <= 85) { Facts.seed(key, fact); key = key + 1; }
+if (Facts[1] !== fact || Facts[43] !== fact || Facts[85] !== fact || Facts.version(85) !== 1) { fail(); }
+""")
+    expect(run(compiler, *flags, "--safe", source, "-o", image), 0)
+    page = os.sysconf("SC_PAGE_SIZE")
+    with subprocess.Popen([image], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            assert select.select([child.stderr], [], [], 5)[0], child.poll()
+            assert child.stderr.readline() == b"one page\n", child.poll()
+            pages = int(Path(f"/proc/{child.pid}/statm").read_text().split()[0])
+            cap = pages * page
+            _, hard = resource.prlimit(child.pid, resource.RLIMIT_AS)
+            resource.prlimit(child.pid, resource.RLIMIT_AS, (cap, hard))
+            child.stdin.write(b"+")
+            child.stdin.flush()
+            assert select.select([child.stderr], [], [], 5)[0], child.poll()
+            assert child.stderr.readline() == b"block released\n", child.poll()
+            resource.prlimit(child.pid, resource.RLIMIT_AS, (cap + page, hard))
+            stdout, stderr = child.communicate(b"+", timeout=8)
+            assert (child.returncode, stdout, stderr) == (0, b"", b""), (child.returncode, stdout, stderr)
+        finally:
+            if child.poll() is None:
+                child.kill()
+    print(f"{profile}: a block prepared before failed row allocation is reused within the next page PASS", flush=True)
 
 
 def check_state_sources(profile, work, compiler, flags):
@@ -1043,6 +1156,7 @@ def check_source(profile, work, compiler):
     check_state_sources(profile, work, compiler, flags)
     check_state_snapshots(profile, work, compiler, flags)
     check_state_pressure(profile, work, compiler, flags)
+    check_state_storage_reuse(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)
     check_class_sources(profile, work, compiler, flags)
     check_protocol_sources(profile, work, compiler, flags)
@@ -6810,6 +6924,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_native_bytes(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_buffer(profile, work, verifier, opcodes, target=target, runner=runner)
     check_shared_cell_runtime(profile, work, verifier, opcodes, target=target, runner=runner)
+    check_state_capture(profile, work, verifier, opcodes, target=target, runner=runner)
     check_owned_resource_diagnostics(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_command(profile, work, verifier, opcodes, target=target, runner=runner)
     check_argument_sources(profile, work, compiler, flags, target=("--target", target), runner=runner, typed=False)
