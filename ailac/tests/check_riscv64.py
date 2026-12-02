@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from check_core import (
     ROOT, check_command_sources, check_directory_sources, check_file_sources, check_raw_arenas,
     check_compact_calls, check_signed_power_division,
-    check_raw_files, check_raw_process, check_socket_sources, check_source_tasks,
+    check_raw_files, check_raw_process, check_socket_sources, check_source_tasks, check_state_snapshots,
     check_stream_paths, check_value_runtime, expect, flow_fixture, run,
 )
 from native_scalar_cases import SCALAR_CASES
@@ -88,6 +88,7 @@ def check(compiler, runner, profile, *, self_host=False):
             catalog = list(csv.DictReader(spec, delimiter="\t"))
         check_wire(work, compiler, runner, catalog)
         check_source_tasks(profile, work, compiler, flags, target=target, runner=(runner,))
+        check_state_snapshots(profile, work, compiler, flags, target=target, runner=(runner,))
         check_value_runtime(profile, work, compiler, flags, catalog, target=RISCV, runner=(runner,))
         checks = (check_raw_files, check_raw_process, check_raw_arenas, check_file_sources,
                   check_directory_sources, check_socket_sources, check_command_sources)

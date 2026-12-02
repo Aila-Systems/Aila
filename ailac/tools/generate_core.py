@@ -44,6 +44,8 @@ OPERANDS = {
     "bytes-operation": "BytesOperation",
     "command-operation": "CommandOperation",
     "shared-cell-operation": "SharedCellOperation",
+    "state-read-operation": "StateReadOperation",
+    "record-shape": "RecordShape",
 }
 TRANSFERS = {
     "next": "Next",

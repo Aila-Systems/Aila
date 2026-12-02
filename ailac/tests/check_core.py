@@ -44,6 +44,8 @@ LOWERED_VALUES = {
     "bytes-operation": 0,
     "command-operation": 0,
     "shared-cell-operation": 0,
+    "state-read-operation": 0,
+    "record-shape": 8,
 }
 
 
@@ -413,7 +415,7 @@ def check_lowered(profile, work, catalog):
     verifier = build_lowered_verifier(work, flags)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     rows = [(row["name"], *[LOWERED_VALUES[row[f"lowered-{field}"]] for field in FIELDS]) for row in catalog]
-    windows = {"bytes_call": (61, 0), "raw_host_call": (62, 2)}
+    windows = {"bytes_call": (61, 0), "raw_host_call": (62, 2), "state_read": (62, 0), "state_seed": (61, 8)}
     rows = [(name, first, *windows.get(name, (second, third))) for name, first, second, third in rows]
     expect(run(verifier, *lower_arguments(opcodes, "halt", *rows)), 0, stdout=b"attach\ncleanup\ndetach\n")
     signed_operand = ("add_immediate", 0, 1, -(2**31))
@@ -440,6 +442,10 @@ def check_lowered(profile, work, catalog):
         (("return_result", 2), b"invalid operands"),
         (("ioargs", 0, 1, 107), b"invalid operands"),
         (("recordio", 0, 1, 108), b"invalid operands"),
+        (("state_read", 0, 63, 0), b"invalid operands"),
+        (("state_read", 0, 1, 3), b"invalid operands"),
+        (("state_seed", 0, 62, 8), b"invalid operands"),
+        (("state_seed", 0, 1, 9), b"invalid operands"),
         (("file_call", 0, 1, -1), b"invalid operands"),
         (("file_call", 0, 1, 32), b"invalid operands"),
         (("file_call", 0, 61, 5), b"invalid operands"),
@@ -790,6 +796,74 @@ def check_source_json(work, command, *, seed=None):
           flush=True)
 
 
+def check_state_snapshots(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    source = ROOT / "tests/state_snapshots.aila"
+    image = work / f"state-snapshots{suffix}"
+    for tool, target_args, prefix in ((work / "seed", (), ()), (compiler, target, runner)):
+        expect(run(tool, *flags, *target_args, "--safe", source, "-o", image), 0)
+        expect(run(*prefix, image), 0, stdout=b"state snapshots ok\n")
+
+    main = work / "state-main.aila"
+    unit = work / "state-unit.aila"
+    declaration = "record Fact { value: i64 } state Facts[i64]: Fact;\n"
+    unit.write_text(declaration + """
+export function save(value: i64) { Facts.seed(1, Fact { value: value }); }
+export function load() -> i64 { return Facts[1].value; }
+""")
+    main.write_text('import { save, load } from "./state-unit.aila";\n' + declaration + """
+Facts.seed(1, Fact { value: 30 });
+save(35);
+write(Facts[1].value + load());
+""")
+    for tool, target_args, prefix in ((work / "seed", (), ()), (compiler, target, runner)):
+        expect(run(tool, *flags, *target_args, "--safe", main, "-o", image), 0)
+        expect(run(*prefix, image), 0, stdout=b"A")
+    print(f"{profile} {target[-1] if target else X86_TARGET}: shared state, copied snapshots and unit identity PASS", flush=True)
+
+
+def check_state_pressure(profile, work, compiler, flags):
+    import resource
+    import select
+
+    source = work / "state-pressure.aila"
+    image = work / "state-pressure"
+    source.write_text(r"""
+import { appendByte, freeze } from "std/bytes";
+record Payload { prefix: Bytes; body: Bytes }
+state Values[i64]: Payload;
+const data = Buffer.bytes(32768);
+let at = 0;
+while (at < 32768) { appendByte(use data, 65); at = at + 1; }
+const large = Payload { prefix: Bytes("small"), body: freeze(give data) };
+const small = Payload { prefix: Bytes("a"), body: Bytes("b") };
+Values.seed(1, small);
+writeError("state ready\n");
+if (read() !== 43) { fail(); }
+at = 0;
+while (at < 512) {
+    try { Values.seed(2, large); fail(); }
+    catch (error) { if (error !== -12 || Values.has(2)) { throw error; } }
+    at = at + 1;
+}
+Values.seed(2, small);
+if (Values[1] !== small || Values[2] !== small || Values.version(2) !== 1) { fail(); }
+""")
+    expect(run(compiler, *flags, "--safe", source, "-o", image), 0)
+    with subprocess.Popen([image], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            assert select.select([child.stderr], [], [], 5)[0], child.poll()
+            assert child.stderr.readline() == b"state ready\n", child.poll()
+            pages = int(Path(f"/proc/{child.pid}/statm").read_text().split()[0])
+            cap = pages * os.sysconf("SC_PAGE_SIZE")
+            resource.prlimit(child.pid, resource.RLIMIT_AS, (cap, cap))
+            stdout, stderr = child.communicate(b"+", timeout=8)
+            assert (child.returncode, stdout, stderr) == (0, b"", b""), (child.returncode, stdout, stderr)
+        finally:
+            if child.poll() is None:
+                child.kill()
+    print(f"{profile}: failed state snapshot allocations roll back the shared arena and release the lock PASS", flush=True)
+
+
 def check_state_sources(profile, work, compiler, flags):
     source = work / "state-declarations.aila"
     seed = work / "seed"
@@ -841,6 +915,18 @@ write(58 + state + property + transition(change(1)));
         (state + "state Latest[i64]: Position;\nfunction Latest() {}", "STATE001"),
         (state + "state Latest[i64]: Position;\nrecord Latest { x: i64 }", "STATE001"),
         (state + "state Latest[i64]: Position;\nchange Latest[1] as draft { draft.x = 2; }", "STATE005"),
+    ))
+    typed = "id Key;\n" + state + "record Other { x: i64 }\nstate Latest[Key]: Position;\n"
+    negative.extend((
+        (typed + "Latest.insert(Key(1), Position { x: 65 });", "STATE005"),
+        (typed + "Latest.remove(Key(1));", "STATE004"),
+        (typed + "Latest.version(1);", "TYPE001"),
+        (typed + "Latest.seed(Key(1), Other { x: 65 });", "TYPE001"),
+        (typed + "const present: bool = Latest.has(Key(1));", "TYPE001"),
+        (typed + "Latest.has();", "AIL004"),
+        (typed + "Latest.seed(Key(1));", "AIL002"),
+        (typed + "Latest.version(Key(1)   , Key(2));", "AIL002"),
+        (typed + "Latest[Key(1)] = Position { x: 65 };", "AIL014"),
     ))
     previous = b"previous executable"
     for body, code in negative:
@@ -955,6 +1041,8 @@ def check_source(profile, work, compiler):
     check_truth_sources(profile, work, compiler, flags)
     check_record_sources(profile, work, compiler, flags)
     check_state_sources(profile, work, compiler, flags)
+    check_state_snapshots(profile, work, compiler, flags)
+    check_state_pressure(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)
     check_class_sources(profile, work, compiler, flags)
     check_protocol_sources(profile, work, compiler, flags)

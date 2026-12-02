@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from check_core import (
     ROOT, check_command_sources, check_directory_sources, check_file_sources, check_raw_arenas,
     check_compact_calls, check_signed_power_division,
-    check_raw_files, check_raw_process, check_socket_sources, check_source_tasks, check_stream_paths, check_value_runtime,
+    check_raw_files, check_raw_process, check_socket_sources, check_source_tasks, check_state_snapshots, check_stream_paths, check_value_runtime,
     expect, flow_fixture, run,
 )
 from native_scalar_cases import SCALAR_CASES
@@ -95,6 +95,7 @@ def check(compiler, runner, profile, *, self_host=False):
         expect(run(compiler, "core", "link", bytecode, arm, "--target", ARM), 0)
         expect(run(runner, arm), 0, stdout=b"A")
         check_source_tasks(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
+        check_state_snapshots(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
 
         builder = work / "aila-build"
         builder_manifest = ROOT.parent / "tools/build/aila.toml"

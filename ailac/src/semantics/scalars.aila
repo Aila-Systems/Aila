@@ -10,6 +10,7 @@ import { fileArgumentCount, fileBufferArgument, fileCloseOperation, fileEntryMet
     fileReadStdinOperation, fileRenameEntryOperation, fileWriteByTokenOperation, fileWriteBytesOperation,
     fileWriteStdoutOperation } from "../core/file_operations.aila";
 import { sharedArgumentCount } from "../core/shared_cell_operations.aila";
+import { stateHasOperation, stateSeedOperation, stateSnapshotOperation, stateVersionOperation } from "../core/state_operations.aila";
 import { coreArgumentLimit } from "../core/slots.aila";
 import { dequeAllocate, dequeAt, dequeClear, dequeGet, dequeLength, dequePopBack, dequePopFront, dequePushBack, dequePushFront,
     dequeRemoveAt, dequeSet } from "../core/sequence_operations.aila";
@@ -823,6 +824,58 @@ function checkTaskGroup(view file: SourceFile, view units: SourceUnits, view tre
         }
     }
 
+function namedState(view file: SourceFile, view tree: SyntaxTree, view analysis: ScalarAnalysis, receiver: i64) -> i64 {
+    if (tree.kind(receiver) !== SyntaxKind.Name) { return -1; }
+    const start = tree.start(receiver);
+    const declaration = analysis.findDefinition(view file, start, tree.end(receiver));
+    if (visiblePrivateType(view tree, declaration, start, SyntaxKind.State)) { return declaration; }
+    return -1;
+}
+
+function checkStateKey(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis, use facts: ScalarFacts, state: i64, key: i64) {
+    const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, key);
+    requireType(view units, view tree, use analysis, view facts, key, typeOf(view facts, tree.second(state)), actual);
+}
+
+function checkStateMethod(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis, use facts: ScalarFacts, state: i64, node: i64) -> ValueType {
+    const member = tree.second(tree.first(node));
+    const start = units.tokenStart(analysis.unit(), member);
+    const end = units.tokenEnd(analysis.unit(), member);
+    const inserts = file.matches(start, end, Bytes("insert"));
+    let operation = stateHasOperation();
+    if (inserts || file.matches(start, end, Bytes("seed"))) { operation = stateSeedOperation(); }
+    else if (file.matches(start, end, Bytes("version"))) { operation = stateVersionOperation(); }
+    else if (file.matches(start, end, Bytes("watches"))) { rejectNode(use analysis, view tree, node, SourceIssue.UnsupportedScalarSource); }
+    else if (!file.matches(start, end, Bytes("has"))) { (use analysis).reject(SourceIssue.InvalidStateAccess, start, end); }
+    const key = tree.second(node);
+    const close = tree.end(node) - 1;
+    if (key < 0) { (use analysis).reject(SourceIssue.ExpectedExpression, close, close + 1); }
+    const value = tree.next(key);
+    let last = key;
+    if (operation === stateSeedOperation()) {
+        if (value < 0) { (use analysis).reject(SourceIssue.ExpectedToken, close, close + 1); }
+        last = value;
+    }
+    if (tree.next(last) >= 0) {
+        const unit = analysis.unit();
+        let token = member + 1;
+        while (units.tokenStart(unit, token) < tree.end(last)) { token = token + 1; }
+        (use analysis).reject(SourceIssue.ExpectedToken, units.tokenStart(unit, token), units.tokenEnd(unit, token));
+    }
+    if (inserts) {
+        const receiver = tree.first(tree.first(node));
+        (use analysis).reject(SourceIssue.StateOperationContext, tree.start(receiver), tree.end(receiver));
+    }
+    checkStateKey(view file, view units, view tree, use analysis, use facts, state, key);
+    if (value >= 0) {
+        const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, value);
+        requireType(view units, view tree, use analysis, view facts, value, typeOf(view facts, tree.third(state)), actual);
+    }
+    (use facts).bindNativeCall(node, ScalarCall.StateAccess, operation);
+    (use facts).bindCall(node, state);
+    return primitiveType(ScalarType.I64);
+}
+
 function checkCall(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
     use facts: ScalarFacts, node: i64) -> ValueType {
         const callee = tree.first(node);
@@ -838,6 +891,8 @@ function checkCall(view file: SourceFile, view units: SourceUnits, view tree: Sy
         }
         if (tree.kind(callee) === SyntaxKind.Member) {
             const base = tree.first(callee);
+            const state = namedState(view file, view tree, view analysis, base);
+            if (state >= 0) { return checkStateMethod(view file, view units, view tree, use analysis, use facts, state, node); }
             const member = tree.second(callee);
             const unit = analysis.unit();
             if (tree.kind(base) === SyntaxKind.Name && file.matches(tree.start(base), tree.end(base), Bytes("Buffer")) &&
@@ -1461,7 +1516,13 @@ function checkValue(view file: SourceFile, view units: SourceUnits, view tree: S
         else if (kind === SyntaxKind.Group) {
             valueType = checkValue(view file, view units, view tree, use analysis, use facts, tree.first(node));
         } else if (kind === SyntaxKind.Index) {
-            checkMemoryIndex(view file, view units, view tree, use analysis, use facts, node);
+            const state = namedState(view file, view tree, view analysis, tree.first(node));
+            if (state >= 0) {
+                checkStateKey(view file, view units, view tree, use analysis, use facts, state, tree.second(node));
+                (use facts).bindNativeCall(node, ScalarCall.StateAccess, stateSnapshotOperation());
+                (use facts).bindCall(node, state);
+                valueType = typeOf(view facts, tree.third(state));
+            } else { checkMemoryIndex(view file, view units, view tree, use analysis, use facts, node); }
         } else if (kind === SyntaxKind.Member) {
             valueType = checkMember(view file, view units, view tree, use analysis, use facts, node);
             requireValue(view tree, use analysis, node, valueType);
@@ -1662,6 +1723,9 @@ function checkAssignment(view file: SourceFile, view units: SourceUnits, view tr
         const value = tree.second(node);
         const kind = tree.kind(place);
         if (kind === SyntaxKind.Index) {
+            if (namedState(view file, view tree, view analysis, tree.first(place)) >= 0) {
+                rejectNode(use analysis, view tree, place, SourceIssue.ImmutableRecordField);
+            }
             checkMemoryIndex(view file, view units, view tree, use analysis, use facts, place);
             checkWord(view file, view units, view tree, use analysis, use facts, value);
             return;
