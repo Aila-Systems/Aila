@@ -4980,7 +4980,6 @@ write(checked(1, 2, 3, 4, 5, 6, 7, 8));
     previous = b"previous executable"
     image.write_bytes(previous)
     for unavailable, code in (
-        ("x86_64-pc-windows-msvc", "TARGET006"),
         ("aarch64-apple-darwin", "TARGET002"),
     ):
         for tool in (seed, compiler):

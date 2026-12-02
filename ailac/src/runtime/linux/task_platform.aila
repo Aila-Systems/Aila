@@ -1,0 +1,106 @@
+import { MachineCode } from "../../machine/code.aila";
+import { TaskPlatform } from "../tasks/platform.aila";
+import { inputDescriptor, stackBoundary, stackFloor, stackTop } from "./layout.aila";
+import { mappingPageBytes, mapPrivateAnonymous, mapReadWrite } from "./mapping_flags.aila";
+import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./runtime_machine.aila";
+import { interruptedSystemCall } from "./system_call.aila";
+import { LinuxSystemCall } from "./syscall_numbers.aila";
+import { LinuxTaskEntry } from "./task_abi.aila";
+import { taskThreadField, workerEntry } from "../tasks/layout.aila";
+import { coreSlotBytes } from "../../core/slots.aila";
+
+// The TID word is shared with the Linux kernel. The stack is part of the
+// worker mapping, so the parent reclaims it after the acquire-visible clear.
+function threadCloneFlags() -> i64 { return 0x350f00; } // CLONE_VM, FS, FILES, SIGHAND, THREAD, SYSVSEM, PARENT_SETTID, CHILD_CLEARTID
+
+function workerMappingBytes() -> i64 {
+    const page = mappingPageBytes();
+    return (stackTop() + page - 1) / page * page;
+}
+
+export class LinuxTaskPlatform {
+    entry: LinuxTaskEntry;
+
+    init(take entry: LinuxTaskEntry) { self.entry = give entry; }
+
+    public method allocateWorker(view self, use code: MachineCode, view machine: RuntimeMachine) {
+        (view machine).immediate(use code, Register.Parent, 0);
+        (view machine).immediate(use code, Register.Scope, workerMappingBytes());
+        (view machine).immediate(use code, Register.Argument, mapReadWrite());
+        (view machine).immediate(use code, Register.Frame, mapPrivateAnonymous());
+        (view machine).immediate(use code, Register.Next, -1);
+        (view machine).immediate(use code, Register.Temporary, 0);
+        (view machine).systemCall(use code, LinuxSystemCall.Map);
+    }
+
+    public method prepareWorker(view self, use code: MachineCode, view machine: RuntimeMachine) {
+        (view machine).address(use code, Register.Count, Register.Next, stackFloor());
+        (view machine).store(use code, Register.Count, Register.Next, stackBoundary());
+    }
+
+    public method startWorker(view self, use code: MachineCode, view machine: RuntimeMachine, child: i64) {
+        (view machine).address(use code, Register.Scope, Register.Next, workerMappingBytes() - 2 * coreSlotBytes());
+        (view machine).store(use code, Register.Next, Register.Scope, 0);
+        (view machine).load(use code, Register.Value, Register.Next, workerEntry());
+        (view machine).store(use code, Register.Value, Register.Scope, coreSlotBytes());
+        (view machine).address(use code, Register.Argument, Register.Owner, taskThreadField());
+        (view machine).move(use code, Register.Frame, Register.Argument);
+        (view machine).immediate(use code, Register.Next, 0); // TLS is unused by freestanding Core.
+        (view machine).immediate(use code, Register.Parent, threadCloneFlags());
+        (view machine).systemCall(use code, LinuxSystemCall.CloneThread);
+        (view machine).test(use code, Register.Value);
+        (view machine).branch(use code, Condition.Equal, child);
+    }
+
+    public method runWorker(view self, use code: MachineCode) { (view self.entry).runWorker(use code); }
+
+    public method waitWorker(view self, use code: MachineCode, view machine: RuntimeMachine) {
+        const wait = (use code).newLabel();
+        const ready = (use code).newLabel();
+        (use code).bind(wait);
+        (view machine).address(use code, Register.Parent, Register.Owner, taskThreadField());
+        (view machine).loadAcquire32(use code, Register.Argument, Register.Parent);
+        (view machine).test(use code, Register.Argument);
+        (view machine).branch(use code, Condition.Equal, ready);
+        (view machine).immediate(use code, Register.Scope, 0); // FUTEX_WAIT
+        (view machine).immediate(use code, Register.Frame, 0); // no timeout
+        (view machine).systemCall(use code, LinuxSystemCall.Futex);
+        (view machine).compareImmediate(use code, Register.Value, interruptedSystemCall());
+        (view machine).branch(use code, Condition.Equal, wait);
+        (view machine).compareImmediate(use code, Register.Value, -11);
+        (view machine).branch(use code, Condition.Equal, wait);
+        (view machine).test(use code, Register.Value);
+        (view machine).branch(use code, Condition.Nonnegative, wait);
+        (view machine).returnToCaller(use code);
+
+        (use code).bind(ready);
+        (view machine).immediate(use code, Register.Value, 0);
+        (view machine).returnToCaller(use code);
+    }
+
+    public method finishWorker(view self, use code: MachineCode, view machine: RuntimeMachine) {
+        const exit = (use code).newLabel();
+        (view machine).load(use code, Register.Parent, Register.State, inputDescriptor());
+        (view machine).compareImmediate(use code, Register.Parent, 2);
+        (view machine).branch(use code, Condition.AtMost, exit);
+        (view machine).systemCall(use code, LinuxSystemCall.Close);
+        (use code).bind(exit);
+        (view machine).immediate(use code, Register.Parent, 0);
+        (view machine).systemCall(use code, LinuxSystemCall.Exit);
+        (view machine).jump(use code, exit);
+    }
+
+    public method retireThread(view self, use code: MachineCode) {}
+
+    public method freeWorker(view self, use code: MachineCode, view machine: RuntimeMachine) {
+        (view machine).move(use code, Register.Parent, Register.Temporary);
+        (view machine).immediate(use code, Register.Scope, workerMappingBytes());
+        (view machine).systemCall(use code, LinuxSystemCall.Unmap);
+    }
+
+    public method writeErrorBuffer(view self, use code: MachineCode, view machine: RuntimeMachine) {
+        (view machine).immediate(use code, Register.Parent, 2);
+        (view machine).systemCall(use code, LinuxSystemCall.Write);
+    }
+}
+impl TaskPlatform for LinuxTaskPlatform;

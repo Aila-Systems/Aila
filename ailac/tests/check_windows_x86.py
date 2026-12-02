@@ -12,7 +12,7 @@ from check_core import (
     ROOT, build_lowered_verifier, check_command_children_sources, check_command_transfers, check_compact_call_frames, check_dead_slots,
     check_directory_entry_sources, check_file_sources, check_float_sources, check_native_command_pipe,
     check_native_file_streams, check_owned_resource_diagnostics,
-    check_compact_calls, check_signed_power_division,
+    check_checked_scalar_tasks, check_compact_calls, check_signed_power_division, check_task_values,
     check_raw_arenas, check_raw_file_runtime, check_raw_process_runtime, check_raw_stream_calls, check_socket_sources,
     expect, flow_fixture, run,
 )
@@ -96,9 +96,14 @@ def check_wire(work, compiler, runner, catalog):
     previous = check_pe(binary)
     expect(run(compiler, "core", "link", fixture, "-", "--target", WINDOWS), 0, stdout=previous)
     expect(run(runner, binary), 0, stdout=b"AB")
-    fixture.write_bytes(flow_fixture(catalog, ("spawn", 1), "halt"))
+    fixture.write_bytes(flow_fixture(catalog, ("spawn", 4), ("join", 0, 0), ("write", 0), "halt",
+                                     ("lit", 0, 65), "ret"))
+    expect(run(compiler, "core", "link", fixture, binary, "--target", WINDOWS), 0)
+    expect(run(runner, binary), 0, stdout=b"A")
+    previous = check_pe(binary)
+    fixture.write_bytes(flow_fixture(catalog, ("spawn", 1, 1, 1), "halt"))
     expect(run(compiler, "core", "link", fixture, binary, "--target", WINDOWS), 2,
-           b"AILCORE instruction 0: opcode unavailable in the Windows x86-64 backend")
+           b"AILCORE input instruction 0: invalid operands for serialized instruction")
     assert check_pe(binary) == previous
 
 
@@ -288,6 +293,74 @@ def check_builder_scaffold(profile, work, compiler, runner, flags):
           flush=True)
 
 
+def check_tasks(profile, work, compiler, runner, flags):
+    target = ("--target", WINDOWS)
+    image = work / "native-threads.exe"
+    seed = work / "seed"
+    for tool, target_args, prefix in ((seed, (), ()), (compiler, target, (runner,))):
+        source = ROOT.parent / "tests/native/threads.aila"
+        expect(run(tool, *target_args, *flags, source, "-o", image), 0)
+        (work / "task A").write_bytes(b"A")
+        (work / "task B").write_bytes(b"B")
+        expect(run(*prefix, image, "task A", "task B", cwd=work), 0,
+               stdout=b"B" * 5000 + b"\n" + b"A" * 5000 + b"\nthreads ok\n")
+
+    source = work / "task-exit.aila"
+    for tool, target_args, prefix in ((seed, (), ()), (compiler, target, (runner,))):
+        source.write_text("function worker() { return 65; } spawn worker();")
+        expect(run(tool, *target_args, *flags, source, "-o", image), 0)
+        expect(run(*prefix, image), 2, b"main exited with unjoined tasks")
+        source.write_text(r"""
+function worker() {
+    copyBytes(1000, "worker-output.txt\0");
+    try { outputTo(1000); fail(); }
+    catch (reason) { return reason; }
+}
+if (join(spawn worker()) !== -1014) { fail(); }
+write(65);
+""")
+        expect(run(tool, *target_args, *flags, source, "-o", image), 0)
+        expect(run(*prefix, image, cwd=work), 0, stdout=b"A")
+        assert not (work / "worker-output.txt").exists()
+    check_checked_scalar_tasks(profile, work, compiler, flags, target=target, runner=(runner,))
+    check_task_values(profile, work, compiler, flags, target=target, runner=(runner,))
+
+    source = work / "task-descriptors.aila"
+    shutil.copyfile(ROOT / "tests/task_descriptors.aila", source)
+    imports, body = source.read_text().split("\n\n", 1)
+    source.write_text(imports + """
+
+function createBoundSocket() -> Socket {
+    const listener = tcp4();
+    if (bindIpv4(use listener, 2130706433, 0) !== 0) { fail(); }
+    return give listener;
+}
+
+match spawn createBoundSocket() {
+    Started(task) {
+        const accepted = join(give task);
+        if (localPort(use accepted) <= 0 || closeSocket(give accepted) !== 0) { fail(); }
+    }
+    NotStarted(reason) { throw reason; }
+}
+
+""" + body)
+    manifest = work / "task-descriptors.toml"
+    manifest.write_text('[package]\nname = "task-descriptors"\nversion = "0.1.0"\nmode = "safe"\n'
+                        'trusted-adapters = ["std/bytes", "std/socket"]\n')
+    (work / "fixture").write_bytes(b"task data")
+    for tool, target_args, prefix in ((seed, (), ()), (compiler, target, (runner,))):
+        emitted = run(tool, *target_args, *flags, "--manifest-path", manifest, source, "-o", image)
+        assert emitted.returncode == 0 and not emitted.stdout, emitted
+        notes = b"Trusted adapter: std/bytes\nTrusted adapter: std/socket\n" if tool == seed else b""
+        assert emitted.stderr == notes, emitted
+        outcome = run(*prefix, image, cwd=work, input=b"+++")
+        assert (outcome.returncode, outcome.stdout, outcome.stderr) == (
+            0, b"file socket\n", b"before group\nmembers live\nafter group\n",
+        ), outcome
+    print(f"{profile}: Win32 threads, task ownership, redirected input and ordered join PASS", flush=True)
+
+
 def check(compiler, runner, profile, *, self_host=False):
     flags = ("--release",) if profile == "release" else ()
     target = ("--target", WINDOWS)
@@ -311,6 +384,7 @@ def check(compiler, runner, profile, *, self_host=False):
         with (ROOT / "spec/core.tsv").open(newline="") as spec:
             catalog = list(csv.DictReader(spec, delimiter="\t"))
         check_wire(work, compiler, runner, catalog)
+        check_tasks(profile, work, compiler, runner, flags)
         print(f"{profile}: PE headers, imports, AILCORE publication and rejection PASS", flush=True)
         check_values(work, compiler, runner, flags)
         print(f"{profile}: record arena growth, bytes, buffers, collections and UTF-8 PASS", flush=True)

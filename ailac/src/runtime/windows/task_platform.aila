@@ -1,0 +1,156 @@
+import { Alu, Condition, Gpr, address, aluRegister, branch, callRegister, jump, load, movImmediate, movRegister,
+    popRegister, pushRegister, returnFromCall, ripAddress, store } from "../../backend/x86-64/encode.aila";
+import { MachineCode } from "../../machine/code.aila";
+import { RuntimeMachine } from "../linux/runtime_machine.aila";
+import { coreMemoryBase, inputDescriptor, preferredStackBytes, stackBoundary } from "../linux/layout.aila";
+import { taskThreadField, workerEntry } from "../tasks/layout.aila";
+import { TaskPlatform } from "../tasks/platform.aila";
+import { WinFunction, WindowsApi, beginWinCall, callPreparedWin, callWin, winStackImmediate } from "./abi.aila";
+import { emitTransfer } from "./file_api.aila";
+import { argumentVector, originalInput, ownsInput, processHeap, standardError, standardOutput,
+    windowsStateBytes, winsockActive } from "./layout.aila";
+
+function reserveStackFlag() -> i64 { return 0x10000; } // STACK_SIZE_PARAM_IS_A_RESERVATION
+function reserveAndCommit() -> i64 { return 0x3000; } // MEM_RESERVE | MEM_COMMIT
+function releaseMapping() -> i64 { return 0x8000; } // MEM_RELEASE
+function pageReadWrite() -> i64 { return 4; } // PAGE_READWRITE
+
+function inheritField(use code: MachineCode, field: i64) {
+    load(use code, Gpr.Rax, Gpr.R15, field);
+    store(use code, Gpr.Rax, Gpr.R8, field);
+}
+
+function taskApiSlot(view api: WindowsApi, procedure: WinFunction, enabled: bool) -> i64 {
+    if (!enabled) { return -1; }
+    return api.slot(procedure);
+}
+
+export class WindowsTaskPlatform {
+    allocateSlot: i64;
+    releaseSlot: i64;
+    createSlot: i64;
+    waitSlot: i64;
+    closeSlot: i64;
+    finishSlot: i64;
+    localFreeSlot: i64;
+    writeSlot: i64;
+
+    init(view api: WindowsApi, enabled: bool) {
+        self.allocateSlot = taskApiSlot(view api, WinFunction.VirtualAllocate, enabled);
+        self.releaseSlot = taskApiSlot(view api, WinFunction.VirtualRelease, enabled);
+        self.createSlot = taskApiSlot(view api, WinFunction.CreateThread, enabled);
+        self.waitSlot = taskApiSlot(view api, WinFunction.WaitObject, enabled);
+        self.closeSlot = taskApiSlot(view api, WinFunction.CloseHandle, enabled);
+        self.finishSlot = taskApiSlot(view api, WinFunction.ExitThread, enabled);
+        self.localFreeSlot = taskApiSlot(view api, WinFunction.LocalFree, enabled);
+        self.writeSlot = taskApiSlot(view api, WinFunction.WriteFile, enabled);
+    }
+
+    public method allocateWorker(view self, use code: MachineCode, view machine: RuntimeMachine) {
+        const ready = (use code).newLabel();
+        movImmediate(use code, Gpr.Rcx, 0);
+        movImmediate(use code, Gpr.Rdx, windowsStateBytes());
+        movImmediate(use code, Gpr.R8, reserveAndCommit());
+        movImmediate(use code, Gpr.R9, pageReadWrite());
+        callWin(use code, self.allocateSlot);
+        aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+        branch(use code, Condition.NotEqual, ready);
+        movImmediate(use code, Gpr.Rax, -12);
+        (use code).bind(ready);
+    }
+
+    public method prepareWorker(view self, use code: MachineCode, view machine: RuntimeMachine) {
+        inheritField(use code, processHeap());
+        inheritField(use code, standardOutput());
+        inheritField(use code, standardError());
+        inheritField(use code, originalInput());
+        store(use code, Gpr.Rax, Gpr.R8, inputDescriptor());
+        inheritField(use code, winsockActive());
+    }
+
+    public method startWorker(view self, use code: MachineCode, view machine: RuntimeMachine, child: i64) {
+        const started = (use code).newLabel();
+        const done = (use code).newLabel();
+        movRegister(use code, Gpr.R9, Gpr.R8); // Worker context for ThreadProc.
+        movImmediate(use code, Gpr.Rcx, 0); // Default non-inheritable thread security.
+        movImmediate(use code, Gpr.Rdx, preferredStackBytes());
+        ripAddress(use code, Gpr.R8, child);
+        beginWinCall(use code);
+        winStackImmediate(use code, 4, reserveStackFlag());
+        winStackImmediate(use code, 5, 0); // Thread ID storage is optional.
+        callPreparedWin(use code, self.createSlot);
+        aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+        branch(use code, Condition.NotEqual, started);
+        movImmediate(use code, Gpr.Rax, -11);
+        jump(use code, done);
+        (use code).bind(started);
+        store(use code, Gpr.Rax, Gpr.Rbx, taskThreadField());
+        movImmediate(use code, Gpr.Rax, 0);
+        (use code).bind(done);
+    }
+
+    public method runWorker(view self, use code: MachineCode) {
+        movRegister(use code, Gpr.R15, Gpr.Rcx);
+        load(use code, Gpr.R12, Gpr.R15, coreMemoryBase());
+        address(use code, Gpr.Rax, Gpr.Rsp, 0 - preferredStackBytes() / 2);
+        store(use code, Gpr.Rax, Gpr.R15, stackBoundary());
+        movImmediate(use code, Gpr.R13, 1); // Core call depth
+        movImmediate(use code, Gpr.R14, 0); // framed call chain
+        movImmediate(use code, Gpr.Rbp, 0); // exception handler chain
+        load(use code, Gpr.Rax, Gpr.R15, workerEntry());
+        callRegister(use code, Gpr.Rax);
+    }
+
+    public method waitWorker(view self, use code: MachineCode, view machine: RuntimeMachine) {
+        const completed = (use code).newLabel();
+        load(use code, Gpr.Rcx, Gpr.Rbx, taskThreadField());
+        movImmediate(use code, Gpr.Rdx, 0xffffffffi64); // INFINITE
+        callWin(use code, self.waitSlot);
+        aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+        branch(use code, Condition.Equal, completed); // WAIT_OBJECT_0
+        movImmediate(use code, Gpr.Rax, -5);
+        (use code).bind(completed);
+        returnFromCall(use code);
+    }
+
+    public method finishWorker(view self, use code: MachineCode, view machine: RuntimeMachine) {
+        const freeArguments = (use code).newLabel();
+        const exit = (use code).newLabel();
+        load(use code, Gpr.Rcx, Gpr.R15, ownsInput());
+        aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+        branch(use code, Condition.Equal, freeArguments);
+        load(use code, Gpr.Rcx, Gpr.R15, inputDescriptor());
+        callWin(use code, self.closeSlot);
+        (use code).bind(freeArguments);
+        load(use code, Gpr.Rcx, Gpr.R15, argumentVector());
+        aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+        branch(use code, Condition.Equal, exit);
+        callWin(use code, self.localFreeSlot);
+        (use code).bind(exit);
+        movImmediate(use code, Gpr.Rcx, 0);
+        callWin(use code, self.finishSlot);
+        jump(use code, exit);
+    }
+
+    public method retireThread(view self, use code: MachineCode) {
+        pushRegister(use code, Gpr.R9);
+        load(use code, Gpr.Rcx, Gpr.Rbx, taskThreadField());
+        callWin(use code, self.closeSlot);
+        popRegister(use code, Gpr.R9);
+    }
+
+    public method freeWorker(view self, use code: MachineCode, view machine: RuntimeMachine) {
+        movRegister(use code, Gpr.Rcx, Gpr.R9);
+        movImmediate(use code, Gpr.Rdx, 0);
+        movImmediate(use code, Gpr.R8, releaseMapping());
+        callWin(use code, self.releaseSlot);
+    }
+
+    public method writeErrorBuffer(view self, use code: MachineCode, view machine: RuntimeMachine) {
+        load(use code, Gpr.Rcx, Gpr.R15, standardError());
+        movRegister(use code, Gpr.R8, Gpr.Rdx);
+        movRegister(use code, Gpr.Rdx, Gpr.Rsi);
+        emitTransfer(use code, self.writeSlot);
+    }
+}
+impl TaskPlatform for WindowsTaskPlatform;
