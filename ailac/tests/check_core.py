@@ -426,10 +426,10 @@ def check_lowered(profile, work, catalog):
         (("spawn", 0, 0, 1), b"invalid operands"),
         (("spawn", 0, 1, 9), b"invalid operands"),
         (("spawn", 0, 63, 2), b"invalid operands"),
-        (("spawn_values", 0, 63, 2), b"invalid operands"),
-        (("spawn_values", 0, 1, 9), b"invalid operands"),
-        (("spawn_values", 0, 1, 5 * 16), b"invalid operands"),
-        (("spawn_values", 0, 1, 16 * 16), b"invalid operands"),
+        (("spawn_values", 0, 0, 0), b"invalid operands"),
+        (("spawn_values", 0, -1, 0), b"invalid operands"),
+        (("spawn_values", 0, 1, -1), b"invalid operands"),
+        (("spawn_values", 0, 1, 1), b"invalid operands"),
         (("record_allocate", 0, -1), b"invalid operands"),
         (("record_get", 0, 1, 2**31), b"invalid operands"),
         (("record_put", 0, 64, 0), b"invalid operands"),
@@ -4403,7 +4403,7 @@ def check_task_values(profile, work, compiler, flags, *, target, runner):
             result = run(tool, *flags, "--manifest-path", manifest, "--check", "--diagnostics=json", source)
             assert result.returncode == 2 and not result.stdout, result
             assert json.loads(result.stderr)["code"] == code, result
-    print(f"{profile} {target[-1] if target else X86_TARGET}: Bytes and Buffer snapshots, restoration and ownership PASS", flush=True)
+    print(f"{profile} {target[-1] if target else X86_TARGET}: Bytes, Buffer, record and sum snapshots, restoration and ownership PASS", flush=True)
 
 
 def check_task_value_pressure(work, compiler, flags, *, target, runner):
@@ -4460,19 +4460,24 @@ write(join(spawn idle()));
 
     source.write_text("""\
 import { appendByte, freeze } from "std/bytes";
-function produced() -> Bytes {
+record Report { prefix: Bytes, content: Bytes }
+function produced() -> Report {
     const data = Buffer.bytes(16384);
     let at = 0;
     while (at < 16384) { appendByte(use data, 65); at = at + 1; }
-    const result = freeze(give data);
+    const result = Report { prefix: Bytes("small"), content: freeze(give data) };
     writeError("worker ready\\n");
     return result;
 }
+const retained = Bytes("retained");
 match spawn produced() {
     Started(task) {
         if (read() === 43) {
             try { join(give task); fail(); }
-            catch (reason) { if (reason !== -12) { throw reason; } }
+            catch (reason) {
+                if (reason !== -12) { throw reason; }
+                if (retained !== Bytes("retained")) { fail(); }
+            }
         } else {
             if (join all(give task) !== 0) { fail(); }
         }

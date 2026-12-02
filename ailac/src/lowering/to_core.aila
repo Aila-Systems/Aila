@@ -4,10 +4,13 @@ import { FloatAction, floatCoreOperation } from "../core/float_operations.aila";
 import { CoreOperation, instructionOpcode } from "../core/instructions.aila";
 import { IntegerAction, integerCoreOperation } from "../core/integer_operations.aila";
 import { CoreProgram } from "../core/program.aila";
+import { optionPayloadField, resultPayloadField, resultTagField } from "../core/record_values.aila";
 import { coreFileKind, coreObjectKind, coreSocketKind } from "../core/resources.aila";
 import { resourceHeaderFields, resourceTagField } from "../core/resource_layout.aila";
 import { coreFirstArgumentSlot, coreResultSlot, coreSlotBytes, isCoreSlot } from "../core/slots.aila";
-import { taskBufferShape, taskBytesShape, taskFileShape, taskScalarShape, taskShapeRadix, taskSocketShape } from "../core/task_values.aila";
+import { taskBufferShape, taskBytesShape, taskFileShape, taskLayoutChildField, taskOptionLayout, taskRecordLayout,
+    taskResultLayout, taskScalarShape, taskShapeStart, taskSignatureArgumentField, taskSignatureResultField,
+    taskSocketShape } from "../core/task_values.aila";
 import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
 import { OwnerAction, OwnershipPlan, verifyOwnership } from "../semantics/ownership_flow.aila";
 import { ObjectAccess, ScalarCall, ScalarFacts, nativeWindowCall, rawMemoryCall, streamRedirectCall } from "../semantics/scalar_facts.aila";
@@ -26,6 +29,7 @@ record LoopLabels { head: i64; exit: i64; handlers: i64; scope: i64; }
 class ScalarLowering {
     branches: CoreBranches;
     functions: HashMap<i64, i64>;
+    taskShapes: HashMap<i64, i64>;
     firstLocal: i64;
     overflow: i64;
     scopeDepth: i64;
@@ -40,10 +44,12 @@ class ScalarLowering {
     init(nodes: i64, base: i64, resources: bool) {
         const branches = new CoreBranches(nodes);
         const functions = new HashMap<i64, i64> (nodes);
+        const taskShapes = new HashMap<i64, i64> (nodes);
         const ownership = new OwnershipPlan(nodes);
         const ownerScopes = new HashMap<i64, i64> (nodes);
         self.branches = give branches;
         self.functions = give functions;
+        self.taskShapes = give taskShapes;
         self.firstLocal = base;
         self.overflow = -1;
         self.scopeDepth = 0;
@@ -126,6 +132,15 @@ class ScalarLowering {
     }
 
     public method localSlot(view self, index: i64) -> i64 { return self.firstLocal + index; }
+
+    public method taskShape(view self, identity: i64) -> i64 {
+        match self.taskShapes.get(identity) {
+            Some(shape) { return shape; }
+            None { return -1; }
+        }
+    }
+
+    public method rememberTaskShape(use self, identity: i64, shape: i64) { (use self.taskShapes).put(identity, shape); }
 
     public method declareFunction(use self, identity: i64) {
         const label = (use self.branches).newLabel();
@@ -342,11 +357,9 @@ function compositeType(view tree: SyntaxTree, identity: i64) -> bool {
 }
 
 function sumPayloadField(kind: SumKind) -> i64 {
-    if (kind === SumKind.Option) { return 0; }
-    return 1;
+    if (kind === SumKind.Option) { return optionPayloadField(); }
+    return resultPayloadField();
 }
-
-function resultTagField() -> i64 { return 0; }
 
 function readSumTag(use core: CoreProgram, kind: SumKind, handle: i64, destination: i64) {
     if (kind === SumKind.Option) {
@@ -972,25 +985,61 @@ function lowerMatch(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
         (use lowering).bind(view core, done);
     }
 
-function taskValueShape(kind: ScalarType) -> i64 {
-    if (kind === ScalarType.ByteString) { return taskBytesShape(); }
-    if (kind === ScalarType.ByteBuffer) { return taskBufferShape(); }
-    if (kind === ScalarType.FileHandle) { return taskFileShape(); }
-    if (kind === ScalarType.SocketHandle) { return taskSocketShape(); }
-    return taskScalarShape();
-}
-
-function taskSignature(view tree: SyntaxTree, view facts: ScalarFacts, launch: i64, count: i64) -> i64 {
-    let radix = taskShapeRadix();
-    let signature = count + radix * taskValueShape(facts.representation(facts.callTarget(launch)));
-    let operand = tree.second(launch);
-    while (operand >= 0) {
-        radix = radix * taskShapeRadix();
-        signature = signature + radix * taskValueShape(facts.representation(operand));
-        operand = tree.next(operand);
+function taskValueShape(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
+    use core: CoreProgram, kind: ScalarType, identity: i64) -> i64 {
+        if (kind === ScalarType.ByteString) { return taskBytesShape(); }
+        if (kind === ScalarType.ByteBuffer) { return taskBufferShape(); }
+        if (kind === ScalarType.FileHandle) { return taskFileShape(); }
+        if (kind === ScalarType.SocketHandle) { return taskSocketShape(); }
+        if (!compositeType(view tree, identity)) { return taskScalarShape(); }
+        const known = lowering.taskShape(identity);
+        if (known >= 0) { return known; }
+        if (isSumApplication(identity)) {
+            const sum = facts.sumKind(identity);
+            let shape = -1;
+            if (sum === SumKind.Option) { shape = (use core).addTaskShape(taskOptionLayout(), optionPayloadField() + 1, 1); }
+            else { shape = (use core).addTaskShape(taskResultLayout(), resultPayloadField() + 1, 2); }
+            (use lowering).rememberTaskShape(identity, shape);
+            const first = taskShapeStart(shape) + taskLayoutChildField();
+            let tag = firstSumTag();
+            while (sumHasPayload(sum, tag)) {
+                const child = taskValueShape(view tree, view facts, use lowering, use core,
+                    facts.sumPayloadType(identity, tag), facts.sumPayloadIdentity(identity, tag));
+                (use core).setTaskShapeReference(first + tag, child);
+                if (tag === secondSumTag()) { break; }
+                tag = secondSumTag();
+            }
+            return shape;
+        }
+        const fields = facts.literal(identity);
+        const shape = (use core).addTaskShape(taskRecordLayout(), fields, fields);
+        (use lowering).rememberTaskShape(identity, shape);
+        const first = taskShapeStart(shape) + taskLayoutChildField();
+        let field = tree.third(identity);
+        while (field >= 0) {
+            const child = taskValueShape(view tree, view facts, use lowering, use core, facts.representation(field), facts.typeIdentity(field));
+            (use core).setTaskShapeReference(first + facts.literal(field), child);
+            field = tree.next(field);
+        }
+        return shape;
     }
-    return signature;
-}
+
+function taskSignature(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
+    use core: CoreProgram, launch: i64, count: i64) -> i64 {
+        const signature = (use core).addTaskSignature(count);
+        const worker = facts.callTarget(launch);
+        const result = taskValueShape(view tree, view facts, use lowering, use core, facts.representation(worker), facts.typeIdentity(worker));
+        (use core).setTaskShapeReference(signature + taskSignatureResultField(), result);
+        let at = signature + taskSignatureArgumentField();
+        let operand = tree.second(launch);
+        while (operand >= 0) {
+            const shape = taskValueShape(view tree, view facts, use lowering, use core, facts.representation(operand), facts.typeIdentity(operand));
+            (use core).setTaskShapeReference(at, shape);
+            at = at + 1;
+            operand = tree.next(operand);
+        }
+        return signature;
+    }
 
 function giveTaskArguments(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
     use core: CoreProgram, launch: i64, first: i64) {
@@ -1061,7 +1110,8 @@ function lowerTaskMatch(view file: SourceFile, view tree: SyntaxTree, view facts
         (use lowering).beginHandler(use core, cleanup);
         (use lowering).beginHandler(use core, failed);
         giveTaskArguments(view tree, view facts, use lowering, use core, launch, arguments);
-        (use lowering).startTask(use core, facts.callTarget(launch), arguments, taskSignature(view tree, view facts, launch, count), true);
+        const signature = taskSignature(view tree, view facts, use lowering, use core, launch, count);
+        (use lowering).startTask(use core, facts.callTarget(launch), arguments, signature, true);
         (use lowering).endHandler(use core);
         (use lowering).enterTaskScope(view core, task);
         emit(use core, CoreOperation.Mov, locals, coreResultSlot(), 0);
