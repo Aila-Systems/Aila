@@ -1,4 +1,5 @@
-import { deniedStateKey, duplicateStateKey, stateHasOperation, stateInsertOperation, stateSeedOperation } from "../core/state_operations.aila";
+import { deniedStateKey, duplicateStateKey, failedStateProperty, stateBeforeHasOperation, stateBeforeSnapshotOperation,
+    stateHasOperation, stateInsertOperation, stateSeedOperation } from "../core/state_operations.aila";
 import { stateEntryBefore, stateEntryField, stateEntryKey, stateEntryReplacement, transactionErrorField,
     transactionHeadField } from "../core/state_transaction.aila";
 import { byteAt, byteLength } from "std/bytes";
@@ -17,6 +18,7 @@ import { taskBufferShape, taskBytesShape, taskFileShape, taskLayoutChildField, t
 import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
 import { OwnerAction, OwnershipPlan, verifyOwnership } from "../semantics/ownership_flow.aila";
 import { ObjectAccess, ScalarCall, ScalarFacts, nativeWindowCall, rawMemoryCall, streamRedirectCall } from "../semantics/scalar_facts.aila";
+import { nameBytes } from "../semantics/unit_symbols.aila";
 import { StateKeyRelation, contractGrants, stateGrantMatches, stateHelperDeclaration, stateKeyRelation } from "../semantics/state_contracts.aila";
 import { SourceFile } from "../source/files.aila";
 import { SourceUnits, UnitDiagnostic } from "../source/units.aila";
@@ -40,7 +42,7 @@ class ScalarLowering {
     firstLocal: i64;
     stateCallable: i64;
     stateSlot: i64;
-    ownsTransaction: bool;
+    stateExit: i64;
     observer: i64;
     overflow: i64;
     scopeDepth: i64;
@@ -64,7 +66,7 @@ class ScalarLowering {
         self.firstLocal = base;
         self.stateCallable = -1;
         self.stateSlot = -1;
-        self.ownsTransaction = false;
+        self.stateExit = -1;
         self.observer = -1;
         self.overflow = -1;
         self.scopeDepth = 0;
@@ -155,10 +157,13 @@ class ScalarLowering {
     public method enterStateCallable(use self, node: i64, slot: i64, owns: bool) {
         self.stateCallable = node;
         self.stateSlot = slot;
-        self.ownsTransaction = owns;
+        self.stateExit = -1;
+        if (owns) { self.stateExit = (use self.branches).newLabel(); }
     }
     public method stateContext(view self) -> i64 { return self.stateCallable; }
     public method transactionSlot(view self) -> i64 { return self.stateSlot; }
+    public method transitionExit(view self) -> i64 { return self.stateExit; }
+    public method unit(view self) -> i64 { return self.unitId; }
     public method observeState(use self, use core: CoreProgram, first: i64) {
         if (self.observer < 0) { self.observer = (use self.branches).newLabel(); }
         (use self.branches).invoke(use core, self.observer, first, 4);
@@ -182,12 +187,9 @@ class ScalarLowering {
         if (!isCoreSlot(slot)) { self.overflow = node; throw -34; }
     }
 
-    public method commitTransition(use self, use core: CoreProgram, scratch: i64, node: i64) {
-        if (!self.ownsTransaction) { return; }
-        (use self).requireSlot(scratch, node);
-        (use self).assertTransaction(use core, scratch);
-        emit(use core, CoreOperation.RecordGet, scratch, self.stateSlot, transactionHeadField());
-        emit(use core, CoreOperation.StateCommit, scratch, scratch, 0);
+    public method returnFromCallable(use self, use core: CoreProgram) {
+        if (self.stateExit >= 0) { (use self.branches).jump(use core, self.stateExit); }
+        else { emit(use core, CoreOperation.Ret, 0, 0, 0); }
     }
 
     public method taskShape(view self, identity: i64) -> i64 {
@@ -482,9 +484,7 @@ function literalBytes(view file: SourceFile, view tree: SyntaxTree, node: i64) -
     return decodeSourceString(view file, tree.start(literal), tree.end(literal));
 }
 
-function writeLiteral(view file: SourceFile, view tree: SyntaxTree, use core: CoreProgram, node: i64,
-    target: i64, operation: CoreOperation) {
-        const bytes = literalBytes(view file, view tree, node);
+function writeLiteralBytes(use core: CoreProgram, bytes: Bytes, target: i64, operation: CoreOperation) {
         let offset = 0;
         while (offset < byteLength(bytes)) {
             emit(use core, CoreOperation.Lit, target, byteAt(bytes, offset), 0);
@@ -492,6 +492,11 @@ function writeLiteral(view file: SourceFile, view tree: SyntaxTree, use core: Co
             offset = offset + 1;
         }
     }
+
+function writeLiteral(view file: SourceFile, view tree: SyntaxTree, use core: CoreProgram, node: i64,
+    target: i64, operation: CoreOperation) {
+    writeLiteralBytes(use core, literalBytes(view file, view tree, node), target, operation);
+}
 
 function lowerUserCall(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
@@ -777,7 +782,9 @@ function lowerTransactionAccess(view file: SourceFile, view tree: SyntaxTree, vi
     if (inserting) { lowerValue(view file, view tree, view facts, use lowering, use core, tree.next(key), target + 4); }
     observeState(view tree, view facts, use lowering, use core, state, target);
     const entry = coreResultSlot();
-    (use lowering).visibleState(use core, entry, target);
+    if (operation === stateBeforeSnapshotOperation() || operation === stateBeforeHasOperation()) {
+        emit(use core, CoreOperation.RecordGet, target, entry, stateEntryField(stateEntryBefore()));
+    } else { (use lowering).visibleState(use core, entry, target); }
     if (inserting) {
         const absent = (use lowering).label();
         (use lowering).jumpIfZero(use core, target, absent);
@@ -786,7 +793,7 @@ function lowerTransactionAccess(view file: SourceFile, view tree: SyntaxTree, vi
         (use lowering).bind(view core, absent);
         emit(use core, CoreOperation.RecordPut, entry, target + 4, stateEntryField(stateEntryReplacement()));
         emit(use core, CoreOperation.Lit, target, 0, 0);
-    } else if (operation === stateHasOperation()) {
+    } else if (operation === stateHasOperation() || operation === stateBeforeHasOperation()) {
         invert(use core, target, target + 1);
         invert(use core, target, target + 1);
     } else { (use lowering).requireStateValue(use core, target, target + 1); }
@@ -1440,11 +1447,10 @@ function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts
             }
             releaseScope(view lowering, use core, 1);
             (use lowering).finishReturn(view core, node);
-            (use lowering).commitTransition(use core, locals, node);
-            emit(use core, CoreOperation.Ret, 0, 0, 0);
+            (use lowering).returnFromCallable(use core);
         } else if (!functionDeclaration(kind) && kind !== SyntaxKind.DistinctType && kind !== SyntaxKind.Record &&
             !enumDeclaration(kind) && !classDeclaration(kind) && !protocolDeclaration(kind) &&
-            kind !== SyntaxKind.Implementation && kind !== SyntaxKind.State &&
+            kind !== SyntaxKind.Implementation && kind !== SyntaxKind.State && kind !== SyntaxKind.StateProperty &&
             kind !== SyntaxKind.Import && kind !== SyntaxKind.Reexport) {
                 throw -22;
             }
@@ -1566,6 +1572,58 @@ function lowerSumEquality(view tree: SyntaxTree, view facts: ScalarFacts, use lo
         emit(use core, CoreOperation.Ret, 0, 0, 0);
     }
 
+function lowerProperty(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, use entries: List<i64>, node: i64) {
+    (use lowering).beginFunction(view core, node);
+    (use entries).append(core.instructionCount());
+    const transitionNode = facts.callTarget(node);
+    const transaction = coreFirstArgumentSlot() + facts.parameterCount(transitionNode);
+    (use lowering).enterStateCallable(transitionNode, transaction, false);
+    const value = transaction + 1;
+    const predicate = tree.third(node);
+    const done = (use lowering).label();
+    const guard = tree.first(predicate);
+    if (guard >= 0) {
+        lowerValue(view file, view tree, view facts, use lowering, use core, guard, value);
+        (use lowering).jumpIfZero(use core, value, done);
+    }
+    lowerValue(view file, view tree, view facts, use lowering, use core, tree.second(predicate), value);
+    const rejected = (use lowering).label();
+    (use lowering).jumpIfZero(use core, value, rejected);
+    (use lowering).jump(use core, done);
+    (use lowering).bind(view core, rejected);
+    const name = nameBytes(view file, view units, lowering.unit(), tree.first(node));
+    writeLiteralBytes(use core, Bytes("StateProperty: "), value, CoreOperation.Diag);
+    writeLiteralBytes(use core, name, value, CoreOperation.Diag);
+    writeLiteralBytes(use core, Bytes("\n"), value, CoreOperation.Diag);
+    emit(use core, CoreOperation.Lit, value, failedStateProperty(), 0);
+    emit(use core, CoreOperation.Throw, value, 0, 0);
+    (use lowering).bind(view core, done);
+    emit(use core, CoreOperation.Ret, 0, 0, 0);
+    (use lowering).enterStateCallable(-1, -1, false);
+}
+
+// Normal returns meet here after their lexical handlers have been closed.
+// A property uses the same transaction, and any newly observed key is checked
+// by the final StateCommit along with reads made by the transition body.
+function lowerTransitionEpilogue(view facts: ScalarFacts, use lowering: ScalarLowering, use core: CoreProgram, node: i64, scratch: i64) {
+    (use lowering).bind(view core, lowering.transitionExit());
+    (use lowering).requireSlot(scratch, node);
+    let property = facts.firstProperty(node);
+    if (property >= 0) {
+        emit(use core, CoreOperation.Mov, scratch, coreResultSlot(), 0);
+        const count = facts.parameterCount(node) + 1;
+        while (property >= 0) {
+            (use lowering).invoke(use core, property, coreFirstArgumentSlot(), count);
+            property = facts.nextProperty(property);
+        }
+        emit(use core, CoreOperation.Mov, coreResultSlot(), scratch, 0);
+    }
+    (use lowering).assertTransaction(use core, scratch);
+    emit(use core, CoreOperation.RecordGet, scratch, lowering.transactionSlot(), transactionHeadField());
+    emit(use core, CoreOperation.StateCommit, scratch, scratch, 0);
+}
+
 function lowerCallable(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, use entries: List<i64>, node: i64, loop: LoopLabels) {
         (use lowering).beginFunction(view core, node);
@@ -1600,7 +1658,7 @@ function lowerCallable(view file: SourceFile, view tree: SyntaxTree, view facts:
         lowerStatement(view file, view tree, view facts, use lowering, use core, tree.third(node), firstTemporary, loop);
         emit(use core, CoreOperation.Lit, coreResultSlot(), 0, 0);
         (use lowering).finishReturn(view core, node);
-        (use lowering).commitTransition(use core, firstTemporary, node);
+        if (transition) { lowerTransitionEpilogue(view facts, use lowering, use core, node, firstTemporary); }
         (use lowering).enterStateCallable(-1, -1, false);
         emit(use core, CoreOperation.Ret, 0, 0, 0);
         (use lowering).constructorBody(false);
@@ -1701,6 +1759,7 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                     if (functionDeclaration(tree.kind(node)) && facts.callKind(node) === ScalarCall.UserFunction) {
                         (use lowering).declareFunction(node);
                     }
+                    else if (tree.kind(node) === SyntaxKind.StateProperty) { (use lowering).declareFunction(node); }
                     else if (classDeclaration(tree.kind(node))) {
                         let member = tree.third(node);
                         while (member >= 0) {
@@ -1724,6 +1783,8 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                 while (node >= 0) {
                     if (functionDeclaration(tree.kind(node)) && facts.callKind(node) === ScalarCall.UserFunction) {
                         lowerCallable(view source, view tree, view facts, use lowering, use core, use entries, node, noLoop);
+                    } else if (tree.kind(node) === SyntaxKind.StateProperty) {
+                        lowerProperty(view source, view units, view tree, view facts, use lowering, use core, use entries, node);
                     } else if (classDeclaration(tree.kind(node))) {
                         let member = tree.third(node);
                         while (member >= 0) {

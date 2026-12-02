@@ -1039,9 +1039,13 @@ def check_state_transitions(profile, work, compiler, flags, *, target=(), runner
     seed = work / "seed"
     image = work / f"state-transition{suffix}"
     sources = (
-        (ROOT / "tests/state_transitions.aila", b"state transitions ok\n"),
-        (ROOT / "tests/state_helpers.aila", b"state helpers ok\n"),
-        (ROOT.parent / "tests/native/state-permissions.aila", b"state permissions ok\n"),
+        (ROOT / "tests/state_transitions.aila", b"state transitions ok\n", b""),
+        (ROOT / "tests/state_helpers.aila", b"state helpers ok\n", b""),
+        (ROOT / "tests/state_properties.aila", b"state properties ok\n",
+         b"StateProperty: position_stays_fresh\nStateProperty: point_is_bounded\n"
+         b"StateProperty: positive_insert\nStateProperty: reject_after_denied_change\n"),
+        (ROOT.parent / "tests/native/state-permissions.aila", b"state permissions ok\n", b""),
+        (ROOT.parent / "tests/native/state-helpers.aila", b"helper rights ok\n", b""),
     )
     unit = work / "transition-unit.aila"
     unit.write_text("""
@@ -1055,16 +1059,19 @@ export transition increment(key: i64) -> i64
     change Items[key] as draft { draft.value = draft.value + 1; }
     return Items[key].value;
 }
+property increments_on_return on increment(alias)
+    require after.Items[alias].value === before.Items[alias].value + 1;
 """)
     main = work / "transition-main.aila"
     main.write_text('import { seedItem, increment } from "./transition-unit.aila";\nseedItem(); write(increment(1));\n')
-    for source, output in (*sources, (main, b"A")):
+    for source, output, diagnostic in (*sources, (main, b"A", b"")):
         expect(run(seed, *flags, "--safe", source, "-o", image), 0)
-        expect(run(image), 0, stdout=output)
+        reference = run(image)
+        assert (reference.returncode, reference.stdout, reference.stderr) == (0, output, diagnostic), (source, reference)
         expect(run(compiler, *flags, *target, "--safe", source, "-o", image), 0)
-        expect(run(*runner, image), 0, stdout=output)
-    print(f"{profile} {target[-1] if target else X86_TARGET}: source transitions and helpers match the oracle for commit, delegated rights and rollback PASS",
-          flush=True)
+        candidate = run(*runner, image)
+        assert (candidate.returncode, candidate.stdout, candidate.stderr) == (0, output, diagnostic), (source, candidate)
+    print(f"{profile} {target[-1] if target else X86_TARGET}: transitions, helpers and properties match the oracle PASS", flush=True)
     if target:
         return
 
@@ -1095,6 +1102,23 @@ export transition increment(key: i64) -> i64
         ("protocol Reader { method inspect(view self, key: i64); }\n"
          "class RecordReader { init() {} public method inspect(view self, key: i64) reads Items[key] { return Items[key].count; } }\n"
          "impl Reader for RecordReader;", "OOP035"),
+        ("property valid on missing(k) require true;", "STATE012"),
+        ("function zero(k) {}\nproperty valid on zero(k) require true;", "STATE012"),
+        ("property valid on update(k) require true;\ntransition update(key) {}", "STATE012"),
+        ("transition update(key) {}\nproperty valid on update() require true;", "AIL003"),
+        ("transition update(key) {}\nproperty valid on update(k, extra) require true;", "AIL002"),
+        ("transition update(first, second) {}\nproperty valid on update(k, k) require true;", "AIL009"),
+        ("transition update(key) {}\nproperty valid on update(k) require true;\n"
+         "property valid on update(k) require true;", "AIL010"),
+        ("transition update(key) {}\nproperty valid on update(k) require before.Unknown.has(k);", "STATE007"),
+        ("transition update(key) {}\nproperty valid on update(k) require before.Items.has(k);", "STATE008"),
+        ("transition update(key) reads Items[key] {}\nproperty valid on update(k) require before.Items.version(k) === 0;", "STATE004"),
+        ("transition update(key) {}\nproperty valid on update(k) require external();\n"
+         "function external() { write(65); return true; }", "STATE011"),
+        ("transition update(key) reads Items[key] writes Items[key].count {}\n"
+         "function mutate(k) writes Items[k].count { return 1; }\nproperty valid on update(k) require mutate(k);", "STATE014"),
+        ("transition update(key) inserts Items[key] {}\n"
+         "property valid on update(k) require Items.insert(k, Item { count: 1, point: 1 });", "STATE005"),
     )
     for body, code in cases:
         main.write_text(prefix + body + "\n")
@@ -1108,7 +1132,7 @@ export transition increment(key: i64) -> i64
             assert report["code"] == code and report["path"] == str(main), (body, report)
             messages.append((report["range"]["start"], report["message"]))
         assert messages[0] == messages[1], (body, messages)
-    print(f"{profile}: {len(cases)} state transition and helper diagnostics match the pinned compiler PASS", flush=True)
+    print(f"{profile}: {len(cases)} state transition, helper and property diagnostics match the pinned compiler PASS", flush=True)
 
 
 def check_state_pressure(profile, work, compiler, flags):
@@ -1293,14 +1317,6 @@ write(58 + state + property + transition(change(1)));
                        "x86_64-pc-windows-msvc", "aarch64-apple-darwin"):
             expect(run(compiler, "source", "check", path, "--target", triple), 0)
 
-    for body in (
-        "property valid on edit() require true;",
-    ):
-        source.write_text(state + "state Latest[i64]: Position;\n" + body)
-        image.write_bytes(previous)
-        result = run(compiler, *flags, "--diagnostics=json", source, "-o", image)
-        assert result.returncode == 2 and json.loads(result.stderr)["code"] == "SRC001", result
-        assert image.read_bytes() == previous
     print(f"{profile}: state syntax on five targets, unit visibility and {len(negative)} matching state diagnostics PASS", flush=True)
 
 
