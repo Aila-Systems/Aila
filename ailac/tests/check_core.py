@@ -476,7 +476,7 @@ def check_state_capture(profile, work, verifier, opcodes, *, target=X86_TARGET, 
 def state_commit_entry(dest, link, key, version, replacement=None, *, store=7, shape=10):
     fields = (("lit", 48, 0) if link is None else ("mov", 48, link), ("lit", 48, store),
               ("lit", 48, key), ("lit", 48, version),
-              ("lit", 48, 0) if replacement is None else ("mov", 48, replacement), ("lit", 48, shape))
+              ("lit", 48, 0) if replacement is None else ("mov", 48, replacement), ("lit", 48, shape), ("lit", 48, 0))
     return (("record_allocate", dest, len(fields)),
             *(instruction for index, value in enumerate(fields) for instruction in (value, ("record_put", dest, 48, index))))
 
@@ -1026,6 +1026,66 @@ write(Facts[1].value + load());
     print(f"{profile} {target[-1] if target else X86_TARGET}: shared state, copied snapshots and unit identity PASS", flush=True)
 
 
+def check_state_transitions(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    seed = work / "seed"
+    image = work / f"state-transition{suffix}"
+    sources = (
+        (ROOT / "tests/state_transitions.aila", b"state transitions ok\n"),
+        (ROOT.parent / "tests/native/state-permissions.aila", b"state permissions ok\n"),
+    )
+    unit = work / "transition-unit.aila"
+    unit.write_text("""
+record Item { value: i64 }
+state Items[i64]: Item;
+export function seedItem() { Items.seed(1, Item { value: 64 }); }
+export transition increment(key: i64) -> i64
+    reads Items[key]
+    writes Items[key].value
+{
+    change Items[key] as draft { draft.value = draft.value + 1; }
+    return Items[key].value;
+}
+""")
+    main = work / "transition-main.aila"
+    main.write_text('import { seedItem, increment } from "./transition-unit.aila";\nseedItem(); write(increment(1));\n')
+    for source, output in (*sources, (main, b"A")):
+        expect(run(seed, *flags, "--safe", source, "-o", image), 0)
+        expect(run(image), 0, stdout=output)
+        expect(run(compiler, *flags, *target, "--safe", source, "-o", image), 0)
+        expect(run(*runner, image), 0, stdout=output)
+    print(f"{profile} {target[-1] if target else X86_TARGET}: source transitions match the oracle for commit, permission denial and rollback PASS",
+          flush=True)
+    if target:
+        return
+
+    prefix = "record Item { count: i64, point: i64 }\nstate Items[i64]: Item;\n"
+    cases = (
+        ("transition update(key) reads Items[key + 1] {}", "STATE006"),
+        ("transition update(key) reads Unknown[key] {}", "STATE007"),
+        ("transition update(key) reads Items[key] writes Items[key].count\n"
+         "{ change Items[key] as draft { draft.point = 2; } }", "STATE008"),
+        ("transition update(key) writes Items[key].count\n"
+         "{ Items.insert(key, Item { count: 0, point: 0 }); }", "STATE008"),
+        ("transition update(key) reads Items[key] writes Items[key].count\n"
+         "{ change Items[key] as draft { const snapshot = draft; } }", "STATE009"),
+        ("transition update() { external(); }\nfunction external() { write(65); }", "STATE011"),
+        ("transition update() { further(); }\nfunction further() { inner(); }\ntransition inner() {}", "STATE011"),
+    )
+    for body, code in cases:
+        main.write_text(prefix + body + "\n")
+        messages = []
+        for tool in (seed, compiler):
+            previous = b"existing program"
+            image.write_bytes(previous)
+            result = run(tool, *flags, "--diagnostics=json", main, "-o", image)
+            assert result.returncode == 2 and not result.stdout and image.read_bytes() == previous, (body, result)
+            report = json.loads(result.stderr)
+            assert report["code"] == code and report["path"] == str(main), (body, report)
+            messages.append((report["range"]["start"], report["message"]))
+        assert messages[0] == messages[1], (body, messages)
+    print(f"{profile}: {len(cases)} source transition diagnostics match the pinned compiler PASS", flush=True)
+
+
 def check_state_pressure(profile, work, compiler, flags):
     import resource
     import select
@@ -1209,7 +1269,6 @@ write(58 + state + property + transition(change(1)));
             expect(run(compiler, "source", "check", path, "--target", triple), 0)
 
     for body in (
-        "transition edit() { }",
         "function edit() reads Latest[1] { }",
         "property valid on edit() require true;",
     ):
@@ -1293,6 +1352,7 @@ def check_source(profile, work, compiler):
     check_record_sources(profile, work, compiler, flags)
     check_state_sources(profile, work, compiler, flags)
     check_state_snapshots(profile, work, compiler, flags)
+    check_state_transitions(profile, work, compiler, flags)
     check_state_pressure(profile, work, compiler, flags)
     check_state_storage_reuse(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)

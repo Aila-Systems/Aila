@@ -10,7 +10,7 @@ import { fileArgumentCount, fileBufferArgument, fileCloseOperation, fileEntryMet
     fileReadStdinOperation, fileRenameEntryOperation, fileWriteByTokenOperation, fileWriteBytesOperation,
     fileWriteStdoutOperation } from "../core/file_operations.aila";
 import { sharedArgumentCount } from "../core/shared_cell_operations.aila";
-import { stateHasOperation, stateSeedOperation, stateSnapshotOperation, stateVersionOperation } from "../core/state_operations.aila";
+import { stateHasOperation, stateInsertOperation, stateSeedOperation, stateSnapshotOperation, stateVersionOperation } from "../core/state_operations.aila";
 import { coreArgumentLimit } from "../core/slots.aila";
 import { dequeAllocate, dequeAt, dequeClear, dequeGet, dequeLength, dequePopBack, dequePopFront, dequePushBack, dequePushFront,
     dequeRemoveAt, dequeSet } from "../core/sequence_operations.aila";
@@ -29,12 +29,14 @@ import { SourceFile } from "../source/files.aila";
 import { SourceUnits, UnitDiagnostic } from "../source/units.aila";
 import { decodeSourceString, digitValue } from "../syntax/literals.aila";
 import { SyntaxOperator, sourceOperator } from "../syntax/operators.aila";
-import { SyntaxKind, SyntaxTree, classDeclaration, enumDeclaration, functionDeclaration, methodDeclaration, objectDeclaration, protocolDeclaration } from "../syntax/tree.aila";
+import { SyntaxKind, SyntaxTree, callableSignature, classDeclaration, enumDeclaration, functionDeclaration, methodDeclaration, objectDeclaration, protocolDeclaration, transitionDeclaration } from "../syntax/tree.aila";
 import { ClassCatalog } from "./classes.aila";
 import { EnumCatalog } from "./enums.aila";
 import { NameBindings } from "./names.aila";
 import { RecordCatalog } from "./records.aila";
 import { ObjectAccess, ScalarCall, ScalarFacts, nativeWindowCall, rawMemoryCall, streamRedirectCall } from "./scalar_facts.aila";
+import { StateKeyForm, StateKeyRelation, contractGrants, stateGrantMatches, stateKeyForm, stateKeyRelation } from "./state_contracts.aila";
+import { StateEffects } from "./state_effects.aila";
 import { UnitSymbols, nameBytes } from "./unit_symbols.aila";
 import { ScalarType, floatingType, integerWidth, nonScalarBuiltinAt, scalarTypeAt, scalarTypeName, signedMagnitude, unsignedType, wordCompatible } from "../types/scalars.aila";
 import { SequenceKind, sequenceType } from "../types/sequences.aila";
@@ -45,6 +47,7 @@ import { TableKind, tableType } from "../types/tables.aila";
 // The identity distinguishes declarations and generic applications that
 // share the same machine representation.
 record ValueType { representation: ScalarType; identity: i64; }
+record StateRequest { state: i64; key: i64; action: SyntaxKind; field: i64; source: i64; }
 record CheckedCall { first: i64; parameter: i64; start: i64; end: i64; callStart: i64; receiver: i64; mode: ObjectAccess; }
 
 function primitiveType(kind: ScalarType) -> ValueType {
@@ -115,6 +118,8 @@ class ScalarAnalysis {
     records: RecordCatalog;
     classes: ClassCatalog;
     currentClass: i64;
+    transaction: i64;
+    effects: StateEffects;
     currentConstructor: bool;
     resultType: ValueType;
     unitId: i64;
@@ -142,7 +147,9 @@ class ScalarAnalysis {
         self.enums = give enums;
         self.records = give records;
         self.classes = give classes;
+        self.effects = new StateEffects(nodes);
         self.currentClass = -1;
+        self.transaction = -1;
         self.currentConstructor = false;
         self.resultType = primitiveType(ScalarType.I64);
         self.unitId = 0;
@@ -154,6 +161,20 @@ class ScalarAnalysis {
         self.expectedType = Bytes("");
         self.actualType = Bytes("");
         self.subjectName = Bytes("");
+    }
+
+    public method enableStateEffects(use self) { (use self.effects).enable(); }
+    public method recordExternalEffect(use self) { (use self.effects).addExternal(); }
+    public method recordCallEffect(use self, target: i64) { (use self.effects).addCall(target); }
+    public method recordProtocolEffect(use self, method: i64, target: i64) { (use self.effects).addEdge(method, target); }
+    public method permitsTransition(view self, view tree: SyntaxTree, node: i64) -> bool {
+        return self.effects.permits(view tree, node);
+    }
+    public method stateContext(view self) -> i64 { return self.transaction; }
+    public method enterCallable(use self, view tree: SyntaxTree, node: i64) {
+        (use self.effects).enter(node);
+        self.transaction = -1;
+        if (node >= 0 && transitionDeclaration(tree.kind(node))) { self.transaction = node; }
     }
 
     public method unit(view self) -> i64 { return self.unitId; }
@@ -511,6 +532,7 @@ function resolveObjectPlace(view file: SourceFile, view tree: SyntaxTree, use an
         const binding = analysis.declaration(local);
         const kind = typeOf(view facts, binding);
         (use facts).bindLocal(place, local);
+        if (tree.kind(binding) === SyntaxKind.StateDraft) { (use facts).bindDraft(place, binding); }
         if (facts.ownerBinding(binding) >= 0) { (use facts).bindOwner(place, binding); }
         setValueType(use facts, place, kind);
         return kind;
@@ -722,7 +744,7 @@ function checkUserCall(view units: SourceUnits, view tree: SyntaxTree, use analy
             rejectNode(use analysis, view tree, callee, SourceIssue.UnknownFunction);
         }
         if (count !== facts.parameterCount(declaration)) { rejectNode(use analysis, view tree, callee, SourceIssue.WrongScalarArity); }
-        const site = CheckedCall { first: tree.second(node), parameter: tree.first(tree.second(declaration)),
+        const site = CheckedCall { first: tree.second(node), parameter: tree.first(callableSignature(view tree, declaration)),
             start: tree.start(callee), end: tree.end(callee), callStart: tree.start(node), receiver: -1, mode: ObjectAccess.Value };
         checkCallParameters(view units, view tree, use analysis, view facts, site);
         (use facts).bindCall(node, declaration);
@@ -763,7 +785,7 @@ function checkRawSpawn(view file: SourceFile, view units: SourceUnits, view tree
         if (!isPrimitive(result, ScalarType.I64)) {
             (use analysis).rejectSubject(SourceIssue.RawTaskResult, start, end, nameBytes(view file, view units, analysis.unit(), token));
         }
-        let parameter = tree.first(tree.second(declaration));
+        let parameter = tree.first(callableSignature(view tree, declaration));
         while (parameter >= 0) {
             const type = typeOf(view facts, parameter);
             if (isPrimitive(type, ScalarType.ByteString) || recordType(view tree, type) ||
@@ -837,13 +859,137 @@ function checkStateKey(view file: SourceFile, view units: SourceUnits, view tree
     requireType(view units, view tree, use analysis, view facts, key, typeOf(view facts, tree.second(state)), actual);
 }
 
+function resolveStateToken(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis, token: i64) -> i64 {
+    const unit = analysis.unit();
+    const start = units.tokenStart(unit, token);
+    const end = units.tokenEnd(unit, token);
+    const state = analysis.findDefinition(view file, start, end);
+    if (!visiblePrivateType(view tree, state, start, SyntaxKind.State)) { (use analysis).reject(SourceIssue.UnknownState, start, end); }
+    return state;
+}
+
+function stateName(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, view analysis: ScalarAnalysis, state: i64) -> Bytes {
+    return nameBytes(view file, view units, analysis.unit(), tree.first(state));
+}
+
+function requireStateKeyForm(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+    view facts: ScalarFacts, state: i64, key: i64, parameters: i64) {
+    if (stateKeyForm(view tree, view facts, key, parameters) === StateKeyForm.Invalid) {
+        const start = diagnosticStart(view units, view tree, analysis.unit(), key);
+        (use analysis).rejectSubject(SourceIssue.StateKeyPath, start, tree.end(key), stateName(view file, view units, view tree, view analysis, state));
+    }
+}
+
+function requireStateGrant(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+    view facts: ScalarFacts, request: StateRequest) {
+    const state = request.state;
+    const key = request.key;
+    const field = request.field;
+    const source = request.source;
+    const callable = analysis.stateContext();
+    const parameters = facts.parameterCount(callable);
+    requireStateKeyForm(view file, view units, view tree, use analysis, view facts, state, key, parameters);
+    let grant = contractGrants(view tree, callable);
+    while (grant >= 0) {
+        if (stateGrantMatches(view tree, view facts, grant, state, request.action, field) &&
+            stateKeyRelation(view tree, view facts, tree.second(grant), key, parameters) !== StateKeyRelation.Disjoint) { return; }
+        grant = tree.next(grant);
+    }
+    const unit = analysis.unit();
+    let subject = stateName(view file, view units, view tree, view analysis, state);
+    let start = diagnosticStart(view units, view tree, unit, source);
+    if (field >= 0) {
+        const token = tree.second(source);
+        subject = nameBytes(view file, view units, unit, token);
+        start = units.tokenStart(unit, token - 1);
+    }
+    (use analysis).rejectSubject(SourceIssue.StateContractPath, start, tree.end(source), subject);
+}
+
+function checkStateGrants(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+    use facts: ScalarFacts, callable: i64) {
+    const parameters = facts.parameterCount(callable);
+    let grant = contractGrants(view tree, callable);
+    while (grant >= 0) {
+        const state = resolveStateToken(view file, view units, view tree, use analysis, tree.first(grant));
+        const key = tree.second(grant);
+        checkStateKey(view file, view units, view tree, use analysis, use facts, state, key);
+        requireStateKeyForm(view file, view units, view tree, use analysis, view facts, state, key, parameters);
+        (use facts).bindCall(grant, state);
+        if (tree.kind(grant) === SyntaxKind.StateWrite) {
+            const identity = facts.typeIdentity(tree.third(state));
+            let member = tree.third(grant);
+            while (member >= 0) {
+                const field = findRecordField(view file, view units, use analysis, identity, tree.first(member), tree.start(member));
+                (use facts).setLiteral(member, facts.literal(field));
+                member = tree.next(member);
+            }
+        }
+        grant = tree.next(grant);
+    }
+}
+
+function checkStateChange(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+    use facts: ScalarFacts, node: i64) {
+    const unit = analysis.unit();
+    const name = tree.first(node);
+    if (analysis.stateContext() < 0) { (use analysis).reject(SourceIssue.StateContext, units.tokenStart(unit, name), tree.end(node)); }
+    const state = resolveStateToken(view file, view units, view tree, use analysis, name);
+    const key = tree.second(node);
+    checkStateKey(view file, view units, view tree, use analysis, use facts, state, key);
+    // The change owns a scoped name for the entry, not a mutable record handle.
+    requireStateGrant(view file, view units, view tree, use analysis, view facts, StateRequest { state: state, key: key, action: SyntaxKind.StateRead, field: -1, source: key });
+    requireStateGrant(view file, view units, view tree, use analysis, view facts, StateRequest { state: state, key: key, action: SyntaxKind.StateWrite, field: -1, source: key });
+    const draft = tree.third(node);
+    const token = tree.first(draft);
+    const saved = analysis.locals();
+    const start = units.tokenStart(unit, token);
+    const end = units.tokenEnd(unit, token);
+    (use facts).bindCall(node, state);
+    (use facts).bindDraft(draft, node);
+    (use facts).bindLocal(draft, saved);
+    setValueType(use facts, draft, typeOf(view facts, tree.third(state)));
+    (use analysis).declare(start, end, draft);
+    checkBlock(view file, view units, view tree, use analysis, use facts, tree.second(draft), saved);
+    (use analysis).restore(saved);
+}
+
+function recordStateCallEffect(use analysis: ScalarAnalysis, view facts: ScalarFacts, node: i64) {
+    const call = facts.callKind(node);
+    if (call === ScalarCall.UserFunction || call === ScalarCall.ObjectMethod) {
+        (use analysis).recordCallEffect(facts.callTarget(node));
+    } else if (call === ScalarCall.Read || call === ScalarCall.Write || call === ScalarCall.WriteError || call === ScalarCall.FileCall ||
+        call === ScalarCall.SocketCall || call === ScalarCall.CommandCall || call === ScalarCall.RawHostCall || call === ScalarCall.ProcessExit ||
+        call === ScalarCall.ProcessId || call === ScalarCall.TaskJoin || call === ScalarCall.CheckedTaskJoin || call === ScalarCall.SharedCellCall ||
+        rawMemoryCall(call) || streamRedirectCall(call)) {
+            (use analysis).recordExternalEffect();
+        }
+}
+
+function checkTransitionEffects(view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis) {
+    let unit = 0;
+    while (unit < units.count()) {
+        let node = tree.first(units.root(unit));
+        while (node >= 0) {
+            if (transitionDeclaration(tree.kind(node)) && !analysis.permitsTransition(view tree, node)) {
+                (use analysis).enterUnit(unit);
+                const name = tree.first(node);
+                (use analysis).reject(SourceIssue.StateExternalEffect, units.tokenStart(unit, name), units.tokenEnd(unit, name));
+            }
+            node = tree.next(node);
+        }
+        unit = unit + 1;
+    }
+}
+
 function checkStateMethod(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis, use facts: ScalarFacts, state: i64, node: i64) -> ValueType {
     const member = tree.second(tree.first(node));
     const start = units.tokenStart(analysis.unit(), member);
     const end = units.tokenEnd(analysis.unit(), member);
     const inserts = file.matches(start, end, Bytes("insert"));
     let operation = stateHasOperation();
-    if (inserts || file.matches(start, end, Bytes("seed"))) { operation = stateSeedOperation(); }
+    if (inserts) { operation = stateInsertOperation(); }
+    else if (file.matches(start, end, Bytes("seed"))) { operation = stateSeedOperation(); }
     else if (file.matches(start, end, Bytes("version"))) { operation = stateVersionOperation(); }
     else if (file.matches(start, end, Bytes("watches"))) { rejectNode(use analysis, view tree, node, SourceIssue.UnsupportedScalarSource); }
     else if (!file.matches(start, end, Bytes("has"))) { (use analysis).reject(SourceIssue.InvalidStateAccess, start, end); }
@@ -852,7 +998,7 @@ function checkStateMethod(view file: SourceFile, view units: SourceUnits, view t
     if (key < 0) { (use analysis).reject(SourceIssue.ExpectedExpression, close, close + 1); }
     const value = tree.next(key);
     let last = key;
-    if (operation === stateSeedOperation()) {
+    if (operation === stateSeedOperation() || inserts) {
         if (value < 0) { (use analysis).reject(SourceIssue.ExpectedToken, close, close + 1); }
         last = value;
     }
@@ -862,11 +1008,17 @@ function checkStateMethod(view file: SourceFile, view units: SourceUnits, view t
         while (units.tokenStart(unit, token) < tree.end(last)) { token = token + 1; }
         (use analysis).reject(SourceIssue.ExpectedToken, units.tokenStart(unit, token), units.tokenEnd(unit, token));
     }
-    if (inserts) {
+    const inside = analysis.stateContext() >= 0;
+    if ((!inside && inserts) || (inside && (operation === stateSeedOperation() || operation === stateVersionOperation()))) {
         const receiver = tree.first(tree.first(node));
         (use analysis).reject(SourceIssue.StateOperationContext, tree.start(receiver), tree.end(receiver));
     }
     checkStateKey(view file, view units, view tree, use analysis, use facts, state, key);
+    if (inside) {
+        let requested = SyntaxKind.StateRead;
+        if (inserts) { requested = SyntaxKind.StateInsert; }
+        requireStateGrant(view file, view units, view tree, use analysis, view facts, StateRequest { state: state, key: key, action: requested, field: -1, source: tree.first(tree.first(node)) });
+    } else { (use analysis).recordExternalEffect(); }
     if (value >= 0) {
         const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, value);
         requireType(view units, view tree, use analysis, view facts, value, typeOf(view facts, tree.third(state)), actual);
@@ -1344,6 +1496,7 @@ function checkMemoryIndex(view file: SourceFile, view units: SourceUnits, view t
             rejectNode(use analysis, view tree, node, SourceIssue.UnsupportedScalarSource);
         }
         if (analysis.usesSafeMode()) { rejectNode(use analysis, view tree, base, SourceIssue.RawOperation); }
+        (use analysis).recordExternalEffect();
         checkWord(view file, view units, view tree, use analysis, use facts, tree.second(node));
     }
 
@@ -1493,9 +1646,11 @@ function checkValue(view file: SourceFile, view units: SourceUnits, view tree: S
         let valueType = primitiveType(ScalarType.I64);
         if (kind === SyntaxKind.Name) {
             const local = localReference(view file, view tree, use analysis, node);
-            valueType = typeOf(view facts, analysis.declaration(local));
+            const binding = analysis.declaration(local);
+            valueType = typeOf(view facts, binding);
             requireValue(view tree, use analysis, node, valueType);
             (use facts).bindLocal(node, local);
+            if (tree.kind(binding) === SyntaxKind.StateDraft) { rejectNode(use analysis, view tree, node, SourceIssue.StateDraftValue); }
         } else if (kind === SyntaxKind.Integer) {
             return checkInteger(view file, view tree, use analysis, use facts, node, false);
         } else if (kind === SyntaxKind.GeneratedWord) {
@@ -1518,7 +1673,11 @@ function checkValue(view file: SourceFile, view units: SourceUnits, view tree: S
         } else if (kind === SyntaxKind.Index) {
             const state = namedState(view file, view tree, view analysis, tree.first(node));
             if (state >= 0) {
-                checkStateKey(view file, view units, view tree, use analysis, use facts, state, tree.second(node));
+                const key = tree.second(node);
+                checkStateKey(view file, view units, view tree, use analysis, use facts, state, key);
+                if (analysis.stateContext() >= 0) {
+                    requireStateGrant(view file, view units, view tree, use analysis, view facts, StateRequest { state: state, key: key, action: SyntaxKind.StateRead, field: -1, source: tree.first(node) });
+                } else { (use analysis).recordExternalEffect(); }
                 (use facts).bindNativeCall(node, ScalarCall.StateAccess, stateSnapshotOperation());
                 (use facts).bindCall(node, state);
                 valueType = typeOf(view facts, tree.third(state));
@@ -1536,11 +1695,15 @@ function checkValue(view file: SourceFile, view units: SourceUnits, view tree: S
             valueType = checkVariantValue(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.NewObject) {
             valueType = checkNewObject(view file, view units, view tree, use analysis, use facts, node);
+            if (facts.callKind(node) === ScalarCall.UserFunction) { (use analysis).recordCallEffect(facts.callTarget(node)); }
         } else if (kind === SyntaxKind.Call) {
             valueType = checkCall(view file, view units, view tree, use analysis, use facts, node);
+            recordStateCallEffect(use analysis, view facts, node);
         } else if (kind === SyntaxKind.TaskGroup) {
+            (use analysis).recordExternalEffect();
             checkTaskGroup(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.Spawn) {
+            (use analysis).recordExternalEffect();
             valueType = checkRawSpawn(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.Unary || kind === SyntaxKind.Binary) {
             valueType = checkOperator(view file, view units, view tree, use analysis, use facts, node);
@@ -1757,6 +1920,20 @@ function checkAssignment(view file: SourceFile, view units: SourceUnits, view tr
                 requireType(view units, view tree, use analysis, view facts, value, expected, actual);
                 return;
             }
+            const draft = facts.draftReference(receiverNode);
+            if (draft >= 0) {
+                const field = findRecordField(view file, view units, use analysis, receiver.identity, tree.second(place), tree.start(place));
+                const ordinal = facts.literal(field);
+                const change = facts.draftReference(draft);
+                const state = facts.callTarget(change);
+                requireStateGrant(view file, view units, view tree, use analysis, view facts, StateRequest { state: state, key: tree.second(change),
+                    action: SyntaxKind.StateWrite, field: ordinal, source: place });
+                const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, value);
+                requireType(view units, view tree, use analysis, view facts, value, typeOf(view facts, field), actual);
+                (use facts).bindDraft(place, draft);
+                (use facts).setLiteral(place, ordinal);
+                return;
+            }
             if (recordType(view tree, receiver)) {
                 const dot = tree.second(place) - 1;
                 (use analysis).reject(SourceIssue.ImmutableRecordField, units.tokenStart(analysis.unit(), dot),
@@ -1770,7 +1947,9 @@ function checkAssignment(view file: SourceFile, view units: SourceUnits, view tr
             rejectNode(use analysis, view tree, place, SourceIssue.LiveOwnerAssignment);
         }
         const binding = tree.kind(declaration);
-        if (binding === SyntaxKind.Const || binding === SyntaxKind.Try || binding === SyntaxKind.Pattern || binding === SyntaxKind.TaskBinding) {
+        if (binding === SyntaxKind.StateDraft) { rejectNode(use analysis, view tree, place, SourceIssue.StateDraftValue); }
+        if (binding === SyntaxKind.Const || binding === SyntaxKind.Try || binding === SyntaxKind.Pattern || binding === SyntaxKind.TaskBinding ||
+            (binding === SyntaxKind.Parameter && analysis.stateContext() >= 0)) {
             rejectNode(use analysis, view tree, place, SourceIssue.AssignToConstant);
         }
         const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, value);
@@ -1991,6 +2170,7 @@ function checkStatement(view file: SourceFile, view units: SourceUnits, view tre
         } else if (kind === SyntaxKind.Match) {
             checkMatch(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.TaskMatch) {
+            (use analysis).recordExternalEffect();
             checkTaskMatch(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.If || kind === SyntaxKind.While) {
             const condition = tree.first(node);
@@ -2004,8 +2184,7 @@ function checkStatement(view file: SourceFile, view units: SourceUnits, view tre
             const value = checkNumeric(view file, view units, view tree, use analysis, use facts, expression);
             requireValue(view tree, use analysis, expression, value);
         } else if (kind === SyntaxKind.StateChange) {
-            const name = tree.first(node);
-            (use analysis).reject(SourceIssue.StateContext, units.tokenStart(analysis.unit(), name), tree.end(node));
+            checkStateChange(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.Throw) {
             checkWord(view file, view units, view tree, use analysis, use facts, tree.first(node));
         } else if (kind === SyntaxKind.Return) {
@@ -2027,9 +2206,11 @@ function checkStatement(view file: SourceFile, view units: SourceUnits, view tre
 
 function collectCallable(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
     use facts: ScalarFacts, node: i64, ownerType: i64) {
-        const signature = tree.second(node);
+        const signature = callableSignature(view tree, node);
         const kind = tree.kind(node);
-        if (kind === SyntaxKind.Transition || kind === SyntaxKind.ExportedTransition || tree.kind(signature) === SyntaxKind.StateSignature) {
+        const transactional = transitionDeclaration(kind);
+        if (transactional) { (use analysis).enableStateEffects(); }
+        else if (tree.kind(tree.second(node)) === SyntaxKind.StateSignature) {
             rejectNode(use analysis, view tree, node, SourceIssue.UnsupportedScalarSource);
         }
         let parameter = tree.first(signature);
@@ -2060,6 +2241,10 @@ function collectCallable(view file: SourceFile, view units: SourceUnits, view tr
                 const name = tree.first(parameter);
                 (use analysis).rejectAt(SourceIssue.ResourceParameter, units.tokenStart(unit, name), units.tokenEnd(unit, name), tree.start(parameter));
             }
+            if (transactional && mode !== ObjectAccess.Value) {
+                const name = tree.first(parameter);
+                (use analysis).rejectAt(SourceIssue.StateResourceSignature, units.tokenStart(unit, name), units.tokenEnd(unit, name), tree.start(parameter));
+            }
             setValueType(use facts, parameter, value);
             (use facts).setAccess(parameter, mode);
             if (mode === ObjectAccess.Take) { (use facts).bindOwner(parameter, parameter); }
@@ -2069,6 +2254,10 @@ function collectCallable(view file: SourceFile, view units: SourceUnits, view tr
         if (kind === SyntaxKind.Constructor) { (use facts).setType(node, ScalarType.I64, ownerType); }
         else {
             const result = scalarAnnotation(view file, view units, view tree, use analysis, use facts, tree.second(signature));
+            if (transactional && objectType(view tree, result)) {
+                const name = tree.first(node);
+                (use analysis).rejectAt(SourceIssue.StateResourceSignature, units.tokenStart(unit, name), units.tokenEnd(unit, name), tree.start(node));
+            }
             setValueType(use facts, node, result);
         }
         (use facts).setParameterCount(node, count);
@@ -2088,7 +2277,7 @@ function checkBufferSignature(view tree: SyntaxTree, view facts: ScalarFacts, us
         firstType = ScalarType.I64;
         mode = ObjectAccess.Value;
     }
-    let parameter = tree.first(tree.second(declaration));
+    let parameter = tree.first(callableSignature(view tree, declaration));
     if (facts.parameterCount(declaration) !== expected || !isPrimitive(typeOf(view facts, declaration), resultType) ||
         !isPrimitive(typeOf(view facts, parameter), firstType) || facts.access(parameter) !== mode) {
             rejectNode(use analysis, view tree, declaration, SourceIssue.UnsupportedScalarSource);
@@ -2121,7 +2310,7 @@ function checkFileSignature(view tree: SyntaxTree, view facts: ScalarFacts, use 
     if (operation === fileCloseOperation()) { firstMode = ObjectAccess.Take; }
     if (operation === fileReadStdinOperation() || operation === fileWriteStdoutOperation()) { firstType = ScalarType.ByteBuffer; }
     if (operation === fileWriteByTokenOperation() || operation === fileReadPipeOperation()) { firstType = ScalarType.I64; firstMode = ObjectAccess.Value; }
-    let parameter = tree.first(tree.second(declaration));
+    let parameter = tree.first(callableSignature(view tree, declaration));
     if (facts.parameterCount(declaration) !== expected || !isPrimitive(typeOf(view facts, declaration), resultType) ||
         !isPrimitive(typeOf(view facts, parameter), firstType) || facts.access(parameter) !== firstMode) {
             rejectNode(use analysis, view tree, declaration, SourceIssue.UnsupportedScalarSource);
@@ -2151,7 +2340,7 @@ function checkSocketSignature(view tree: SyntaxTree, view facts: ScalarFacts, us
     if (facts.parameterCount(declaration) !== expected || !isPrimitive(typeOf(view facts, declaration), resultType)) {
         rejectNode(use analysis, view tree, declaration, SourceIssue.UnsupportedScalarSource);
     }
-    let parameter = tree.first(tree.second(declaration));
+    let parameter = tree.first(callableSignature(view tree, declaration));
     let index = 0;
     while (index < expected) {
         let valueType = ScalarType.I64;
@@ -2182,7 +2371,7 @@ function checkCommandSignature(view tree: SyntaxTree, view facts: ScalarFacts, u
     if (facts.parameterCount(declaration) !== expected || !isPrimitive(typeOf(view facts, declaration), ScalarType.I64)) {
         rejectNode(use analysis, view tree, declaration, SourceIssue.UnsupportedScalarSource);
     }
-    let parameter = tree.first(tree.second(declaration));
+    let parameter = tree.first(callableSignature(view tree, declaration));
     let index = 0;
     while (index < expected) {
         let valueType = ScalarType.I64;
@@ -2206,7 +2395,7 @@ function checkSharedSignature(view tree: SyntaxTree, view facts: ScalarFacts, us
     if (facts.parameterCount(declaration) !== expected || !isPrimitive(typeOf(view facts, declaration), ScalarType.I64)) {
         rejectNode(use analysis, view tree, declaration, SourceIssue.UnsupportedScalarSource);
     }
-    let parameter = tree.first(tree.second(declaration));
+    let parameter = tree.first(callableSignature(view tree, declaration));
     while (parameter >= 0) {
         if (facts.access(parameter) !== ObjectAccess.Value || !isPrimitive(typeOf(view facts, parameter), ScalarType.I64)) {
             rejectNode(use analysis, view tree, declaration, SourceIssue.UnsupportedScalarSource);
@@ -2239,7 +2428,7 @@ function checkNativeSignature(view tree: SyntaxTree, view facts: ScalarFacts, us
         expected = bytesArgumentCount(selector);
         if (selector === bytesFromCellsOperation()) { resultType = ScalarType.ByteString; firstType = ScalarType.I64; }
     }
-    const first = tree.first(tree.second(declaration));
+    const first = tree.first(callableSignature(view tree, declaration));
     if (facts.parameterCount(declaration) !== expected || !isPrimitive(typeOf(view facts, declaration), resultType) ||
         !isPrimitive(typeOf(view facts, first), firstType) || facts.access(first) !== ObjectAccess.Value) {
             rejectNode(use analysis, view tree, declaration, SourceIssue.UnsupportedScalarSource);
@@ -2502,6 +2691,7 @@ function checkConformance(view graph: DependencyGraph, view file: SourceFile, vi
                 (use analysis).rejectSubject(SourceIssue.ProtocolIo, start, end, name);
             }
             (use facts).bindProtocolMethod(requirement, concrete.identity, implementation);
+            (use analysis).recordProtocolEffect(requirement, implementation);
             requirement = tree.next(requirement);
         }
         (use facts).addConformance(protocol.identity, concrete.identity, unit, start);
@@ -2509,12 +2699,13 @@ function checkConformance(view graph: DependencyGraph, view file: SourceFile, vi
 
 function checkCallableBody(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
     use facts: ScalarFacts, node: i64) {
+        (use analysis).enterCallable(view tree, node);
         if (analysis.inConstructor()) {
             // The constructor has no written receiver, but occupies the first parameter slot.
             const start = tree.start(node);
             (use analysis).declare(start, start, node);
         }
-        let parameter = tree.first(tree.second(node));
+        let parameter = tree.first(callableSignature(view tree, node));
         while (parameter >= 0) {
             const name = tree.first(parameter);
             const start = units.tokenStart(analysis.unit(), name);
@@ -2527,12 +2718,14 @@ function checkCallableBody(view file: SourceFile, view units: SourceUnits, view 
         if (!analysis.inConstructor()) { result = typeOf(view facts, node); }
         (use analysis).setReturnType(result);
         const body = tree.third(node);
+        if (analysis.stateContext() >= 0) { checkStateGrants(view file, view units, view tree, use analysis, use facts, node); }
         checkBlock(view file, view units, view tree, use analysis, use facts, body, 0);
         if (!isPrimitive(result, ScalarType.I64) && !terminatesBlock(view tree, body)) {
             const name = tree.first(node);
             (use analysis).reject(SourceIssue.IncompleteFunctionReturn, units.tokenStart(analysis.unit(), name), units.tokenEnd(analysis.unit(), name));
         }
         (use analysis).restore(0);
+        (use analysis).enterCallable(view tree, -1);
     }
 
 function checkClassBodies(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
@@ -2649,6 +2842,7 @@ export function checkScalarProgram(view graph: DependencyGraph, view units: Sour
                 if (unit === 0) { checkBlock(view source, view units, view tree, use analysis, use facts, root, 0); }
                 unit = unit + 1;
             }
+            checkTransitionEffects(view units, view tree, use analysis);
         } catch (error) {
             const report: SourceReport = analysis.report();
             if (report.valid()) { throw error; }
