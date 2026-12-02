@@ -4152,8 +4152,15 @@ write((use counter).item());
     print(f"{profile}: {len(cases)} differential buffer programs and {len(errors)} diagnostics PASS", flush=True)
 
 
+def compile_runtime_fixture(compiler, source, image, target, fixture_compile):
+    if fixture_compile is None:
+        expect(run(compiler, "source", "compile", source, image, *target), 0)
+    else:
+        fixture_compile(compiler, source, image)
+
+
 def check_file_sources(profile, work, compiler, flags, *, target=(), runner=(), descriptor_limit=True,
-                       suffix="", native_link=None):
+                       suffix="", native_link=None, fixture_compile=None):
     import resource
 
     source = work / "file-values.aila"
@@ -4256,7 +4263,7 @@ write(65);
     for index, (program, stdout, output) in enumerate(cases):
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
-        expect(run(compiler, "source", "compile", source, binary, *target), 0)
+        compile_runtime_fixture(compiler, source, binary, target, fixture_compile)
         for executable in (reference, binary):
             directory = work / f"{profile}-{executable.name}-files-{index}"
             directory.mkdir()
@@ -4523,7 +4530,7 @@ write(linuxIo(57, 0, 1023, 0));
 
 
 def check_directory_entry_sources(profile, work, compiler, flags, *, target=(), runner=(),
-                                  suffix="", native_link=None):
+                                  suffix="", native_link=None, fixture_compile=None):
     import select
 
     source = work / "directory-lookup.aila"
@@ -4637,7 +4644,7 @@ if (close(give child) !== 0 || close(give anchor) !== 0 || close(give root) !== 
 write(65);
 ''')
     expect(run(sdk / "seed", *flags, source, "-o", reference), 0)
-    expect(run(sdk / "ailac", "source", "compile", source, binary, *target), 0)
+    compile_runtime_fixture(sdk / "ailac", source, binary, target, fixture_compile)
     for image, prefix in ((reference, ()), (binary, runner)):
         fixture = work / f"{image.name}-lookup"
         fixture.mkdir()
@@ -4683,10 +4690,10 @@ write(65);
                 if child.poll() is None:
                     child.kill()
     print(f"{profile}: held directory lookup, metadata, atomic replacement, permissions and removal PASS", flush=True)
-    check_directory_iteration(profile, work, sdk, flags, target, runner, suffix, native_link)
+    check_directory_iteration(profile, work, sdk, flags, target, runner, suffix, native_link, fixture_compile)
 
 
-def check_directory_iteration(profile, work, sdk, flags, target, runner, suffix, native_link):
+def check_directory_iteration(profile, work, sdk, flags, target, runner, suffix, native_link, fixture_compile):
     import select
     import struct
 
@@ -4788,7 +4795,7 @@ if (files !== 1102 || children !== 1 || links !== 1 || close(give root) !== 0) {
 write(65);
 ''')
     expect(run(sdk / "seed", *flags, source, "-o", reference), 0)
-    expect(run(sdk / "ailac", "source", "compile", source, binary, *target), 0)
+    compile_runtime_fixture(sdk / "ailac", source, binary, target, fixture_compile)
     file_names = ["plain", "данные-文-🚀"] + [f"entry-{index:04d}-{36 * 'x'}" for index in range(1100)]
     expected = {name: 8 for name in file_names}
     expected.update({".": 4, "..": 4, "child": 4, "link": 10})
@@ -4856,13 +4863,13 @@ write(65);
     print(f"{profile}: directory record framing, small-buffer retry, independent cursors, Unicode across batches and durable publication PASS", flush=True)
 
 
-def check_directory_sources(profile, work, compiler, flags, *, target=(), runner=()):
+def check_directory_sources(profile, work, compiler, flags, *, target=(), runner=(), fixture_compile=None):
     seed = work / "seed"
     reference = work / "reference-directories"
     binary = work / "directories"
     suite = ROOT.parent / "stdlib/tests/directory.aila"
     expect(run(seed, *flags, suite, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", suite, binary, *target), 0)
+    compile_runtime_fixture(compiler, suite, binary, target, fixture_compile)
     for image, prefix in ((reference, ()), (binary, runner)):
         expect(run(*prefix, image, cwd=ROOT.parent / "stdlib"), 0)
 
@@ -4948,7 +4955,7 @@ catch (reason) { if (reason !== 0) { fail(); } }
 write(65);
 ''')
     expect(run(seed, *flags, source, "-o", reference), 0)
-    expect(run(compiler, "source", "compile", source, binary, *target), 0)
+    compile_runtime_fixture(compiler, source, binary, target, fixture_compile)
     for image, prefix in ((reference, ()), (binary, runner)):
         folder = work / (image.name + "-sandbox")
         folder.mkdir()
@@ -4959,7 +4966,8 @@ write(65);
         assert (folder / "moved").read_bytes() == b"new"
         assert stat.S_IMODE((folder / "moved").stat().st_mode) == 0o640
     print(f"{profile}: directory iteration, metadata, atomic replacement and scoped cleanup match the reference PASS", flush=True)
-    check_directory_entry_sources(profile, work, compiler, flags, target=target, runner=runner)
+    check_directory_entry_sources(profile, work, compiler, flags, target=target, runner=runner,
+                                  fixture_compile=fixture_compile)
 
 
 def check_command_transfers(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):

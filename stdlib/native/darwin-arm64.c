@@ -77,6 +77,72 @@ static int64_t open_path(int64_t fd, const char *path, int64_t flags, mode_t mod
     return status(openat(directory_fd(fd), path, options, mode));
 }
 
+// Wire layout used by the shared AArch64 emitter for OpenAtScoped.
+struct arm64_open_how {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+};
+
+static int64_t open_scoped_directory(int fd, const char *name,
+                                     const struct arm64_open_how *how, size_t size)
+{
+    const uint64_t directory_cloexec_nofollow = 0x8c000;
+    const uint64_t beneath_no_links_no_mounts = 0x0d;
+    if (size != sizeof(*how) || how->flags != directory_cloexec_nofollow ||
+        how->mode != 0 || how->resolve != beneath_no_links_no_mounts)
+        return -22;
+    // The SDK passes a validated EntryName or "." relative to an open directory.
+    if (name[0] == '/' || strcmp(name, "..") == 0)
+        return -18;
+    if (name[0] == '\0' || strchr(name, '/') != NULL)
+        return -22;
+
+    struct stat parent;
+    if (fstat(fd, &parent) < 0)
+        return linux_error();
+    int options = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+#if defined(__APPLE__)
+    options |= O_NOFOLLOW_ANY;
+#endif
+    const int child = openat(fd, name, options);
+    if (child < 0) {
+        const int error = linux_error();
+        // The scoped directory contract classifies a symlink as a non-directory.
+        return error == -40 ? -20 : error;
+    }
+
+    struct stat opened;
+    int error = 0;
+    if (fstat(child, &opened) < 0)
+        error = linux_error();
+    else if (parent.st_dev != opened.st_dev)
+        error = -18;
+    if (error != 0) {
+        close(child);
+        return error;
+    }
+    return child;
+}
+
+static int64_t unlink_path(int fd, const char *path, int64_t flags)
+{
+    const int linux_remove_directory = 0x200;
+    if (flags != 0 && flags != linux_remove_directory)
+        return -22;
+    const int selected = flags == linux_remove_directory ? AT_REMOVEDIR : 0;
+    if (unlinkat(fd, path, selected) == 0)
+        return 0;
+    const int error = linux_error();
+    // Darwin can report EPERM for unlinking a directory. Preserve EPERM for
+    // files and links, and use the runtime's EISDIR for an actual directory.
+    struct stat entry;
+    if (error == -1 && selected == 0 &&
+        fstatat(fd, path, &entry, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(entry.st_mode))
+        return -21;
+    return error;
+}
+
 static int64_t map_buffer(size_t length)
 {
     void *buffer = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -99,15 +165,33 @@ static int64_t grow_buffer(void *previous, size_t old_size, size_t new_size)
 
 static void copy_stat(const struct stat *source, unsigned char *destination)
 {
+    enum {
+        stat_wire_size = 128,
+        device_offset = 0,
+        inode_offset = 8,
+        mode_offset = 16,
+        size_offset = 48,
+        modified_seconds_offset = 88,
+        modified_nanos_offset = 96
+    };
     const uint64_t device = source->st_dev;
     const uint64_t inode = source->st_ino;
     const uint32_t mode = source->st_mode;
     const int64_t size = source->st_size;
-    memset(destination, 0, 128);
-    memcpy(destination, &device, sizeof(device));
-    memcpy(destination + 8, &inode, sizeof(inode));
-    memcpy(destination + 16, &mode, sizeof(mode));
-    memcpy(destination + 48, &size, sizeof(size));
+#if defined(__APPLE__)
+    const struct timespec modified = source->st_mtimespec;
+#else
+    const struct timespec modified = source->st_mtim;
+#endif
+    const int64_t seconds = modified.tv_sec;
+    const int64_t nanos = modified.tv_nsec;
+    memset(destination, 0, stat_wire_size);
+    memcpy(destination + device_offset, &device, sizeof(device));
+    memcpy(destination + inode_offset, &inode, sizeof(inode));
+    memcpy(destination + mode_offset, &mode, sizeof(mode));
+    memcpy(destination + size_offset, &size, sizeof(size));
+    memcpy(destination + modified_seconds_offset, &seconds, sizeof(seconds));
+    memcpy(destination + modified_nanos_offset, &nanos, sizeof(nanos));
 }
 
 struct directory_reader {
@@ -280,10 +364,14 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
     case 34:
         return status(mkdirat(directory_fd(a), (const char *)(intptr_t)b, (mode_t)c));
     case 35:
-        if (c != 0 && c != 512) return -22;
-        return status(unlinkat(directory_fd(a), (const char *)(intptr_t)b, c ? AT_REMOVEDIR : 0));
+        return unlink_path(directory_fd(a), (const char *)(intptr_t)b, c);
     case 36:
         return status(symlinkat((const char *)(intptr_t)a, directory_fd(b), (const char *)(intptr_t)c));
+    case 38: // renameat from the shared emitter
+    case 276: // renameat2 with flags zero from the reference compiler
+        if (number == 276 && e) return -22;
+        return status(renameat(directory_fd(a), (const char *)(intptr_t)b,
+                               directory_fd(c), (const char *)(intptr_t)d));
     case 46:
         return status(ftruncate((int)a, (off_t)b));
     case 49:
@@ -303,12 +391,16 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
         return status(read((int)a, (void *)(intptr_t)b, (size_t)c));
     case 64:
         return status(write((int)a, (const void *)(intptr_t)b, (size_t)c));
+    case 67:
+        return status(pread((int)a, (void *)(intptr_t)b, (size_t)c, (off_t)d));
     case 78:
         return status(readlinkat(directory_fd(a), (const char *)(intptr_t)b, (char *)(intptr_t)c, (size_t)d));
     case 79: {
         struct stat info;
-        if (d != 0) return -22;
-        if (fstatat(directory_fd(a), (const char *)(intptr_t)b, &info, 0) < 0) return linux_error();
+        const int linux_nofollow = 0x100;
+        if (d != 0 && d != linux_nofollow) return -22;
+        const int flags = d == linux_nofollow ? AT_SYMLINK_NOFOLLOW : 0;
+        if (fstatat(directory_fd(a), (const char *)(intptr_t)b, &info, flags) < 0) return linux_error();
         copy_stat(&info, (void *)(intptr_t)c);
         return 0;
     }
@@ -350,10 +442,9 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
     case 260:
         if ((c != 0 && c != 1) || d) return -22;
         return status(waitpid((pid_t)a, (int *)(intptr_t)b, c ? WNOHANG : 0));
-    case 276:
-        if (e) return -22;
-        return status(renameat(directory_fd(a), (const char *)(intptr_t)b,
-                               directory_fd(c), (const char *)(intptr_t)d));
+    case 437:
+        return open_scoped_directory((int)a, (const char *)(intptr_t)b,
+                                     (const struct arm64_open_how *)(intptr_t)c, (size_t)d);
     case 1001: // Portable executable location on the Darwin backend.
         return executable_path((char *)(intptr_t)a, (size_t)b);
 #if defined(AILA_DARWIN_FFI)

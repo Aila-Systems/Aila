@@ -201,7 +201,7 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
 
 def check_rewrite(options, compiler, work):
     sys.path.insert(0, str(project / "ailac/tests"))
-    from check_core import flow_fixture
+    from check_core import check_directory_sources, check_file_sources, flow_fixture
     from native_scalar_cases import SCALAR_CASES
 
     hello = project / "examples/script/hello.aila"
@@ -216,6 +216,7 @@ def check_rewrite(options, compiler, work):
     assert b"TARGET006" in invoke(*probe, "ffi", status=2, env=environment).stderr
     assert invoke(*probe, "analysis", env=environment).stdout == target.encode() + b"\0"
     build = (compiler, "--target", target)
+    runner = (options.qemu, "-L", options.sysroot)
     for profile in ((), ("--release",)):
         for case, body, args, stdin, status, stdout, stderr in SCALAR_CASES:
             source.write_text(body)
@@ -223,8 +224,28 @@ def check_rewrite(options, compiler, work):
             text, branch, alignment = text_and_relocation(obj)
             assert alignment == 12, obj
             linux_link(options, work, posix, text, branch, alignment)
-            result = invoke(options.qemu, "-L", options.sysroot, posix, *args, status=status, stdin=stdin, cwd=work)
+            result = invoke(*runner, posix, *args, status=status, stdin=stdin, cwd=work)
             assert (result.stdout, result.stderr) == (stdout, stderr), (case, result)
+
+    for profile in ("debug", "release"):
+        files = work / profile
+        files.mkdir()
+        shutil.copy2(project / "bootstrap/seed/ailac-linux-x86_64", files / "seed")
+        (files / "stdlib").symlink_to(project / "stdlib", target_is_directory=True)
+        flags = ("--release",) if profile == "release" else ()
+
+        def compile_for_runner(selected, source, output):
+            invoke(selected, "--target", target, "--emit-object", source, "-o", obj, *flags, env=environment)
+            linux_link(options, work, output, *text_and_relocation(obj))
+
+        check_file_sources(profile, files, compiler, flags, runner=runner, fixture_compile=compile_for_runner)
+        check_directory_sources(profile, files, compiler, flags, runner=runner, fixture_compile=compile_for_runner)
+        raw_work = files / "raw"
+        raw_work.mkdir()
+        compile_for_runner(compiler, project / "ailac/tests/raw_files.aila", posix)
+        result = invoke(*runner, posix, cwd=raw_work)
+        assert result.stdout == b"raw files ok\n" and not result.stderr
+        assert not list(raw_work.iterdir())
 
     environment["DARWIN_ZIG"] = str(Path(options.zig).resolve())
     for capability in ("backend", "ffi"):
@@ -258,7 +279,7 @@ def check_rewrite(options, compiler, work):
     log = json.loads(rejected.stderr)
     assert log["code"] == "CLI003" and "deliberate linker failure" in log["message"], log
     assert rejected.stdout == b"" and output.read_bytes() == original
-    print("ailac: Mach-O linking, backend probes and atomic publication passed; scalar code ran via the POSIX fixture.")
+    print("ailac: Mach-O linking, backend probes and atomic publication passed; scalar and file code ran via the POSIX fixture.")
 
 
 def main():
@@ -270,7 +291,7 @@ def main():
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--macho-linker")
     parser.add_argument("--zig", help="also check the native compiler driver with actual Darwin libc")
-    parser.add_argument("--rewrite", action="store_true", help="check the compiler from ailac/ and scalar Darwin runtime")
+    parser.add_argument("--rewrite", action="store_true", help="check the compiler from ailac/ and the Darwin runtime")
     parser.add_argument("--ffi-sysroot")
     parser.add_argument("--linux-cxx")
     options = parser.parse_args()
