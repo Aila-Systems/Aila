@@ -492,6 +492,28 @@ def state_commit_assert(slot, value):
     return (("lit", 49, value), ("eq", 49, slot, 49), ("jz", 49, "bad"))
 
 
+def check_record_scope(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"record-scope{suffix}"
+    _, arguments = lower_sections(
+        opcodes,
+        ("main", *state_scalar_record(2, 65), ("record_mark", 1), *state_scalar_record(3, 90),
+         ("record_rewind", 1), ("try", "expired"), ("record_get", 4, 3, 0), "endtry", "fail"),
+        ("expired", *state_commit_assert(0, -22), ("record_allocate", 4, 1),
+         ("eq", 5, 3, 4), ("jz", 5, "bad"),
+         ("record_get", 5, 4, 0), *state_commit_assert(5, 0),
+         ("lit", 6, 1), ("add", 6, 1, 6), ("try", "misaligned"), ("record_rewind", 6), "endtry", "fail"),
+        ("misaligned", *state_commit_assert(0, -22), ("lit", 6, -8),
+         ("try", "out-of-range"), ("record_rewind", 6), "endtry", "fail"),
+        ("out-of-range", *state_commit_assert(0, -22),
+         ("record_get", 5, 2, 0), ("write", 5), "halt"),
+        ("bad", "fail"),
+    )
+    for link in ("--link", "--link-optimized"):
+        expect(run(verifier, link, target, image, "-1", "-1", "-1", *arguments), 0)
+        expect(run(*runner, image), 0, stdout=b"A")
+    print(f"{profile} {target}: record rewind retains earlier values and clears reused cells PASS", flush=True)
+
+
 def check_state_commit(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
     image = work / f"state-commit{suffix}"
     scalar_shape = 10
@@ -653,6 +675,8 @@ def check_lowered(profile, work, catalog):
         (("state_capture", 0, 63, 0), b"invalid operands"),
         (("state_capture", 0, 1, 1), b"invalid operands"),
         (("state_commit", 0, 1, 1), b"invalid operands"),
+        (("record_mark", 64), b"invalid operands"),
+        (("record_rewind", 0, 1), b"invalid operands"),
         (("trace_input", 0, 9), b"invalid operands"),
         (("trace_input", 0, 0, 1), b"invalid operands"),
         (("trace_input", 0, 3), b"invalid operands"),
@@ -719,6 +743,7 @@ def check_lowered(profile, work, catalog):
     check_shared_cell_runtime(profile, work, verifier, opcodes)
     check_state_capture(profile, work, verifier, opcodes)
     check_state_commit(profile, work, verifier, opcodes)
+    check_record_scope(profile, work, verifier, opcodes)
     check_native_invocation(profile, work, verifier, opcodes)
     check_native_records(profile, work, verifier, opcodes)
     if profile == "release":
@@ -1756,6 +1781,11 @@ def check_property_capture(profile, work, compiler, flags, *, target=(), runner=
     expect(run(compiler, *flags, *target, "--property-oracle", fixture, "-o", checker), 0)
     checked = run(*runner, checker, input=content)
     assert (checked.returncode, checked.stdout, checked.stderr) == (0, verdict.stdout, verdict.stderr), checked
+    unknown = content.replace(b"accept_fix", b"unobserved")
+    checked = run(*runner, checker, input=unknown + content)
+    assert (checked.returncode, checked.stdout, checked.stderr) == (0, verdict.stdout, verdict.stderr), checked
+    if not target:
+        check_property_memory(checker, content, verdict.stderr)
     malformed = run(*runner, checker, input=content[:-1])
     assert malformed.returncode != 0 and b"-2250" in malformed.stderr, malformed
 
@@ -1873,6 +1903,30 @@ if (first !== 131 || second !== -22) { fail(); }
     assert checked.returncode == 0 and not checked.stdout, checked
     assert checked.stderr == b"AILPROPERTY\t0\t0\tpassed\t0\t\tnote\n" * 2, checked
     print(f"{profile} {target[-1] if target else X86_TARGET}: draft capture and baseline property checking PASS", flush=True)
+
+
+def check_property_memory(checker, content, expected):
+    import resource
+    import select
+
+    # Allow two MiB above the first frame's mappings, then read enough further
+    # cases to exhaust that space if the checker retains its temporary records.
+    with subprocess.Popen([checker], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, bufsize=0) as child:
+        try:
+            assert child.stdin.write(content) == len(content)
+            assert select.select([child.stderr], [], [], 5)[0], child.poll()
+            first = child.stderr.readline()
+            assert first == expected.splitlines(keepends=True)[0], (first, child.poll())
+            pages = int(Path(f"/proc/{child.pid}/statm").read_text().split()[0])
+            cap = pages * os.sysconf("SC_PAGE_SIZE") + 2 * 1024 * 1024
+            resource.prlimit(child.pid, resource.RLIMIT_AS, (cap, cap))
+            repeats = 256
+            stdout, stderr = child.communicate(content * (repeats - 1), timeout=30)
+            assert (child.returncode, stdout, first + stderr) == (0, b"", expected * repeats)
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
 def check_state_pressure(profile, work, compiler, flags):
@@ -7911,6 +7965,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_shared_cell_runtime(profile, work, verifier, opcodes, target=target, runner=runner)
     check_state_capture(profile, work, verifier, opcodes, target=target, runner=runner)
     check_state_commit(profile, work, verifier, opcodes, target=target, runner=runner)
+    check_record_scope(profile, work, verifier, opcodes, target=target, runner=runner)
     check_owned_resource_diagnostics(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_command(profile, work, verifier, opcodes, target=target, runner=runner)
     check_argument_sources(profile, work, compiler, flags, target=("--target", target), runner=runner, typed=False)
