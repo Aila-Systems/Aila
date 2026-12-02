@@ -33,6 +33,7 @@ LOWERED_VALUES = {
     "record-io": 107,
     "division-shift": 62,
     "argument-count": 1,
+    "task-signature": 0,
     "result-tag": 1,
     "record-layout": 1,
     "buffer-operation": 0,
@@ -425,6 +426,10 @@ def check_lowered(profile, work, catalog):
         (("spawn", 0, 0, 1), b"invalid operands"),
         (("spawn", 0, 1, 9), b"invalid operands"),
         (("spawn", 0, 63, 2), b"invalid operands"),
+        (("spawn_values", 0, 63, 2), b"invalid operands"),
+        (("spawn_values", 0, 1, 9), b"invalid operands"),
+        (("spawn_values", 0, 1, 3 * 16), b"invalid operands"),
+        (("spawn_values", 0, 1, 16 * 16), b"invalid operands"),
         (("record_allocate", 0, -1), b"invalid operands"),
         (("record_get", 0, 1, 2**31), b"invalid operands"),
         (("record_put", 0, 64, 0), b"invalid operands"),
@@ -4373,6 +4378,113 @@ write(join(spawn nextByte()));
                 child.kill()
 
 
+def check_task_values(profile, work, compiler, flags, *, target, runner):
+    manifest = work / "task-values.toml"
+    manifest.write_text('[package]\nname = "task-values"\nversion = "0.1.0"\nmode = "safe"\n'
+                        'trusted-adapters = ["std/bytes"]\n')
+    source = work / "task-values.aila"
+    shutil.copyfile(ROOT / "tests/task_values.aila", source)
+    image = work / "task-values"
+    for tool, target_args, prefix in ((work / "seed", (), ()), (compiler, target, runner)):
+        expect(run(tool, *target_args, *flags, "--manifest-path", manifest, source, "-o", image), 0)
+        expect(run(*prefix, image), 0, stdout=b"payloads ok\n")
+
+    rejected = (
+        ('function relay(take data: Buffer<Byte>) -> Buffer<Byte> { return give data; } '
+         'const data = Buffer.bytes(32); match spawn relay(give data) { '
+         'Started(task) { freeze(give data); const result = join(give task); } NotStarted(reason, saved) { throw reason; } }', "OWN007"),
+        ('function relay(take data: Buffer<Byte>) -> Buffer<Byte> { return give data; } '
+         'const data = Buffer.bytes(32); match spawn relay(give data) { '
+         'Started(task) { const result = join(give task); } NotStarted(reason) { throw reason; } }', "AIL002"),
+    )
+    for text, code in rejected:
+        source.write_text('import { freeze } from "std/bytes";\n' + text)
+        for tool in (work / "seed", compiler):
+            result = run(tool, *flags, "--manifest-path", manifest, "--check", "--diagnostics=json", source)
+            assert result.returncode == 2 and not result.stdout, result
+            assert json.loads(result.stderr)["code"] == code, result
+    print(f"{profile} {target[-1] if target else X86_TARGET}: Bytes and Buffer snapshots, restoration and ownership PASS", flush=True)
+
+
+def check_task_value_pressure(work, compiler, flags, *, target, runner):
+    import resource
+    import select
+
+    source = work / "checked-task-pressure.aila"
+    image = work / "checked-task-pressure"
+    source.write_text("""\
+import { appendBytes, freeze } from "std/bytes";
+function idle() { return 66; }
+function relay(prefix: Bytes, take data: Buffer<Byte>) -> Buffer<Byte> {
+    appendBytes(use data, prefix);
+    return give data;
+}
+
+const data = Buffer.bytes(131072);
+appendBytes(use data, Bytes("retained"));
+const prefix = Bytes("small");
+const calibrated = spawn idle();
+writeError("worker ready\\n");
+if (read() !== 43 || join(calibrated) !== 66) { fail(); }
+// One page is available for staging prefix. The larger buffer cannot fit.
+match spawn relay(prefix, give data) {
+    Started(task) { const result = join(give task); fail(); }
+    NotStarted(reason, restored) {
+        if (reason !== -12 || freeze(give restored) !== Bytes("retained")) { fail(); }
+        write(65);
+    }
+}
+write(join(spawn idle()));
+""")
+
+    def limited(extra_pages, input_byte, expected):
+        with subprocess.Popen([*runner, image], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as child:
+            try:
+                assert select.select([child.stderr], [], [], 5)[0], child.poll()
+                assert child.stderr.readline() == b"worker ready\n", child.poll()
+                pages = int(Path(f"/proc/{child.pid}/statm").read_text().split()[0])
+                cap = (pages + extra_pages) * os.sysconf("SC_PAGE_SIZE")
+                resource.prlimit(child.pid, resource.RLIMIT_AS, (cap, cap))
+                stdout, stderr = child.communicate(input_byte, timeout=8)
+                assert (child.returncode, stdout, stderr) == (0, expected, b""), (child.returncode, stdout, stderr)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+    # With a native thread, each empty clone contributes just one worker
+    # context mapping. A QEMU host thread can reserve additional mappings.
+    if not runner:
+        expect(run(compiler, *target, *flags, source, "-o", image), 0)
+        limited(1, b"+", b"AB")
+
+    source.write_text("""\
+import { appendByte, freeze } from "std/bytes";
+function produced() -> Bytes {
+    const data = Buffer.bytes(16384);
+    let at = 0;
+    while (at < 16384) { appendByte(use data, 65); at = at + 1; }
+    const result = freeze(give data);
+    writeError("worker ready\\n");
+    return result;
+}
+match spawn produced() {
+    Started(task) {
+        if (read() === 43) {
+            try { join(give task); fail(); }
+            catch (reason) { if (reason !== -12) { throw reason; } }
+        } else {
+            if (join all(give task) !== 0) { fail(); }
+        }
+    }
+    NotStarted(reason) { throw reason; }
+}
+""")
+    expect(run(compiler, *target, *flags, source, "-o", image), 0)
+    limited(0, b"+", b"")
+    limited(0, b"-", b"")
+
+
 def check_checked_scalar_tasks(profile, work, compiler, flags, *, target, runner):
     seed = work / "seed"
     source = work / "checked-scalar-tasks.aila"
@@ -4643,6 +4755,8 @@ write(checked(1, 2, 3, 4, 5, 6, 7, 8));
         check_task_syntax(profile, work, compiler, flags)
     check_task_output_exhaustion(work, compiler, flags, target=target, runner=runner)
     check_checked_scalar_tasks(profile, work, compiler, flags, target=target, runner=runner)
+    check_task_values(profile, work, compiler, flags, target=target, runner=runner)
+    check_task_value_pressure(work, compiler, flags, target=target, runner=runner)
     print(f"{profile} {target[-1] if target else X86_TARGET}: raw source tasks, staged arguments and {len(errors)} diagnostics PASS", flush=True)
 
 

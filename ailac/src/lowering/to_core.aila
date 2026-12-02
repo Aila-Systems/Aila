@@ -7,6 +7,7 @@ import { CoreProgram } from "../core/program.aila";
 import { coreFileKind, coreObjectKind, coreSocketKind } from "../core/resources.aila";
 import { resourceHeaderFields, resourceTagField } from "../core/resource_layout.aila";
 import { coreFirstArgumentSlot, coreResultSlot, coreSlotBytes, isCoreSlot } from "../core/slots.aila";
+import { taskBufferShape, taskBytesShape, taskScalarShape, taskShapeRadix } from "../core/task_values.aila";
 import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
 import { OwnerAction, OwnershipPlan, verifyOwnership } from "../semantics/ownership_flow.aila";
 import { ObjectAccess, ScalarCall, ScalarFacts, nativeWindowCall, rawMemoryCall, streamRedirectCall } from "../semantics/scalar_facts.aila";
@@ -152,9 +153,9 @@ class ScalarLowering {
         (use self.branches).invoke(use core, label, first, count);
     }
 
-    public method startTask(use self, use core: CoreProgram, identity: i64, first: i64, count: i64) {
+    public method startTask(use self, use core: CoreProgram, identity: i64, first: i64, count: i64, checked: bool) {
         const label = self.functionLabel(identity);
-        (use self.branches).startTask(use core, label, first, count);
+        (use self.branches).startTask(use core, label, first, count, checked);
     }
 
     public method resolve(view self, use core: CoreProgram) { self.branches.resolve(use core); }
@@ -453,12 +454,27 @@ function lowerUserCall(view file: SourceFile, view tree: SyntaxTree, view facts:
         trackResource(view lowering, use core, target, resourceKind(view tree, view facts, node), lowering.scope());
     }
 
+function spawnMove(view tree: SyntaxTree, operand: i64) -> i64 {
+    let move = operand;
+    while (tree.kind(move) === SyntaxKind.Group) { move = tree.first(move); }
+    return move;
+}
+
 function lowerSpawnArguments(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
-    use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) -> i64 {
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64, checked: bool) -> i64 {
         let operand = tree.second(node);
         let count = 0;
         while (operand >= 0) {
-            lowerValue(view file, view tree, view facts, use lowering, use core, operand, target + count);
+            if (checked && facts.access(operand) === ObjectAccess.Take) {
+                const move = spawnMove(view tree, operand);
+                const place = tree.second(move);
+                const source = lowering.localSlot(facts.localIndex(place));
+                (use lowering).requireSlot(target + count, operand);
+                (use lowering).ownerEvent(view core, facts.ownerBinding(move), move, OwnerAction.Read);
+                emit(use core, CoreOperation.Mov, target + count, source, 0);
+            } else {
+                lowerValue(view file, view tree, view facts, use lowering, use core, operand, target + count);
+            }
             operand = tree.next(operand);
             count = count + 1;
         }
@@ -467,15 +483,14 @@ function lowerSpawnArguments(view file: SourceFile, view tree: SyntaxTree, view 
 
 function lowerSpawn(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
-        const count = lowerSpawnArguments(view file, view tree, view facts, use lowering, use core, node, target);
-        (use lowering).startTask(use core, facts.callTarget(node), target, count);
+        const count = lowerSpawnArguments(view file, view tree, view facts, use lowering, use core, node, target, false);
+        (use lowering).startTask(use core, facts.callTarget(node), target, count, false);
         emit(use core, CoreOperation.Mov, target, coreResultSlot(), 0);
     }
 
 function lowerTaskMove(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
     use core: CoreProgram, operand: i64, target: i64) {
-        let move = operand;
-        while (tree.kind(move) === SyntaxKind.Group) { move = tree.first(move); }
+        const move = spawnMove(view tree, operand);
         const place = tree.second(move);
         const slot = lowering.localSlot(facts.localIndex(place));
         (use lowering).ownerEvent(view core, facts.ownerBinding(move), move, OwnerAction.Give);
@@ -956,6 +971,58 @@ function lowerMatch(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
         (use lowering).bind(view core, done);
     }
 
+function taskValueShape(kind: ScalarType) -> i64 {
+    if (kind === ScalarType.ByteString) { return taskBytesShape(); }
+    if (kind === ScalarType.ByteBuffer) { return taskBufferShape(); }
+    return taskScalarShape();
+}
+
+function taskSignature(view tree: SyntaxTree, view facts: ScalarFacts, launch: i64, count: i64) -> i64 {
+    let radix = taskShapeRadix();
+    let signature = count + radix * taskValueShape(facts.representation(facts.callTarget(launch)));
+    let operand = tree.second(launch);
+    while (operand >= 0) {
+        radix = radix * taskShapeRadix();
+        signature = signature + radix * taskValueShape(facts.representation(operand));
+        operand = tree.next(operand);
+    }
+    return signature;
+}
+
+function giveTaskArguments(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
+    use core: CoreProgram, launch: i64, first: i64) {
+        let operand = tree.second(launch);
+        let slot = first;
+        while (operand >= 0) {
+            if (facts.access(operand) === ObjectAccess.Take) {
+                const move = spawnMove(view tree, operand);
+                (use lowering).ownerEvent(view core, facts.ownerBinding(move), move, OwnerAction.Give);
+                emit(use core, CoreOperation.Mov, slot, slot, 0);
+            }
+            operand = tree.next(operand);
+            slot = slot + 1;
+        }
+    }
+
+function restoreTaskArguments(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering,
+    use core: CoreProgram, launch: i64, failed: i64, first: i64) -> i64 {
+        let slot = first;
+        let next = first;
+        let operand = tree.second(launch);
+        let restored = tree.next(tree.first(failed));
+        while (operand >= 0) {
+            if (facts.access(operand) === ObjectAccess.Take) {
+                emit(use core, CoreOperation.Mov, next, slot, 0);
+                bindOwner(view tree, view facts, use lowering, use core, restored, next, lowering.scope());
+                next = next + 1;
+                restored = tree.next(restored);
+            }
+            operand = tree.next(operand);
+            slot = slot + 1;
+        }
+        return next;
+    }
+
 function lowerTaskMatch(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, locals: i64, loop: LoopLabels) {
         const launch = tree.first(node);
@@ -964,7 +1031,7 @@ function lowerTaskMatch(view file: SourceFile, view tree: SyntaxTree, view facts
         const task = tree.first(started);
         const arguments = locals + 1;
         (use lowering).requireSlot(arguments, launch);
-        const count = lowerSpawnArguments(view file, view tree, view facts, use lowering, use core, launch, arguments);
+        const count = lowerSpawnArguments(view file, view tree, view facts, use lowering, use core, launch, arguments, true);
         emit(use core, CoreOperation.Lit, locals, 0, 0);
         const cleanup = (use lowering).label();
         const failed = (use lowering).label();
@@ -973,7 +1040,8 @@ function lowerTaskMatch(view file: SourceFile, view tree: SyntaxTree, view facts
         // belongs to the recoverable NotStarted edge.
         (use lowering).beginHandler(use core, cleanup);
         (use lowering).beginHandler(use core, failed);
-        (use lowering).startTask(use core, facts.callTarget(launch), arguments, count);
+        giveTaskArguments(view tree, view facts, use lowering, use core, launch, arguments);
+        (use lowering).startTask(use core, facts.callTarget(launch), arguments, taskSignature(view tree, view facts, launch, count), true);
         (use lowering).endHandler(use core);
         (use lowering).enterTaskScope(view core, task);
         emit(use core, CoreOperation.Mov, locals, coreResultSlot(), 0);
@@ -994,7 +1062,11 @@ function lowerTaskMatch(view file: SourceFile, view tree: SyntaxTree, view facts
         // cleanup handler is still installed and no task was started.
         emit(use core, CoreOperation.Endtry, 0, 0, 0);
         emit(use core, CoreOperation.Mov, locals, coreResultSlot(), 0);
-        lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(notStarted), arguments, loop);
+        (use lowering).enterScope();
+        const restored = restoreTaskArguments(view tree, view facts, use lowering, use core, launch, notStarted, arguments);
+        lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(notStarted), restored, loop);
+        releaseScope(view lowering, use core, lowering.scope());
+        (use lowering).leaveScope();
         (use lowering).bind(view core, done);
     }
 

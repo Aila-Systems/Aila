@@ -33,6 +33,7 @@ OPERANDS = {
     "record-io": "RecordIo",
     "division-shift": "DivisionShift",
     "argument-count": "ArgumentCount",
+    "task-signature": "TaskSignature",
     "result-tag": "ResultTag",
     "record-layout": "RecordLayout",
     "buffer-operation": "BufferOperation",

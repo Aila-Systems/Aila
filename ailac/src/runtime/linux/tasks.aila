@@ -1,17 +1,19 @@
 import { CoreFault, CoreFaultDetail, coreFault } from "../../core/faults.aila";
 import { coreArgumentLimit, coreFirstArgumentSlot, coreSlotBytes } from "../../core/slots.aila";
+import { taskShapeRadix, taskSignatureCount, taskSignatureShapes } from "../../core/task_values.aila";
 import { MachineCode } from "../../machine/code.aila";
 import { RuntimeEntry, runtimeEntry } from "./entries.aila";
 import { coreMemoryBase, initialArgumentsBase, inputDescriptor, outputCapacity, outputLength, outputPointer,
-    rawArenaCount, rawArenaRowBytes, rawArenaTable, recordArenaBase, recordArenaCapacity, stackBoundary, stackFloor } from "./layout.aila";
+    rawArenaCount, rawArenaRowBytes, rawArenaTable, recordArenaBase, recordArenaCapacity, recordArenaEnd, stackBoundary, stackFloor } from "./layout.aila";
 import { mapPrivateAnonymous, mapReadWrite } from "./mapping_flags.aila";
 import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./runtime_machine.aila";
 import { LinuxSystemCall } from "./syscall_numbers.aila";
 import { interruptedSystemCall } from "./system_call.aila";
+import { emitCopyTaskValue } from "./task_values.aila";
 import { emitDiscardError } from "./task_diagnostic.aila";
 import { LinuxTaskAbi } from "./task_abi.aila";
 import { liveTasks, nextTaskHandle, taskContextField, taskHandleField, taskRowBytes, taskTable, taskTableEnd, taskThreadField,
-    workerContext, workerFailed, workerMappingBytes, workerResult } from "./task_layout.aila";
+    workerContext, workerFailed, workerMappingBytes, workerResult, workerResultShape } from "./task_layout.aila";
 
 // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
 // CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID.
@@ -25,6 +27,12 @@ export function emitTaskArguments(use code: MachineCode, view machine: RuntimeMa
     if (source === 0) { source = coreFirstArgumentSlot(); length = coreArgumentLimit(); }
     (view machine).address(use code, Register.Argument, Register.State, source * coreSlotBytes());
     (view machine).immediate(use code, Register.Frame, length);
+    (view machine).immediate(use code, Register.Temporary, 0);
+}
+
+export function emitTaskValueArguments(use code: MachineCode, view machine: RuntimeMachine, first: i64, signature: i64) {
+    emitTaskArguments(use code, view machine, first, taskSignatureCount(signature));
+    (view machine).immediate(use code, Register.Temporary, taskSignatureShapes(signature));
 }
 
 export function emitRequireMainThread(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
@@ -75,7 +83,61 @@ function emitInitializeWorker(use code: MachineCode, view machine: RuntimeMachin
     (view machine).address(use code, Register.Parent, Register.Next, coreFirstArgumentSlot() * coreSlotBytes());
     (view machine).peek(use code, Register.Count, 2);
     (view machine).copyCellsForward(use code);
+}
 
+// Owner holds the parent row, Next the worker context and Temporary the
+// transfer signature. Stage each copied value in the final argument slot
+// before clone makes the context visible to the worker.
+function emitStageValues(use code: MachineCode, view machine: RuntimeMachine, copyValue: i64, failure: i64) {
+    const next = (use code).newLabel();
+    const advance = (use code).newLabel();
+    const failed = (use code).newLabel();
+    const restored = (use code).newLabel();
+    const done = (use code).newLabel();
+    (view machine).test(use code, Register.Temporary);
+    (view machine).branch(use code, Condition.Equal, done);
+    (view machine).push(use code, Register.Owner);
+    (view machine).push(use code, Register.Next);
+    (view machine).move(use code, Register.Value, Register.Temporary);
+    (view machine).immediate(use code, Register.Count, taskShapeRadix());
+    (view machine).divideRemainderByCount(use code);
+    (view machine).store(use code, Register.Argument, Register.Next, workerResultShape());
+    (view machine).address(use code, Register.Parent, Register.Next, coreFirstArgumentSlot() * coreSlotBytes());
+    (use code).bind(next);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Equal, restored);
+    (view machine).immediate(use code, Register.Count, taskShapeRadix());
+    (view machine).divideRemainderByCount(use code);
+    (view machine).test(use code, Register.Argument);
+    (view machine).branch(use code, Condition.Equal, advance);
+    (view machine).push(use code, Register.Value);
+    (view machine).push(use code, Register.Parent);
+    (view machine).move(use code, Register.Frame, Register.Argument);
+    (view machine).move(use code, Register.Argument, Register.State);
+    (view machine).peek(use code, Register.Scope, 2);
+    (view machine).load(use code, Register.Value, Register.Parent, 0);
+    (view machine).call(use code, copyValue);
+    (view machine).pop(use code, Register.Parent);
+    (view machine).test(use code, Register.Value);
+    (view machine).branch(use code, Condition.Negative, failed);
+    (view machine).store(use code, Register.Value, Register.Parent, 0);
+    (view machine).pop(use code, Register.Value);
+    (use code).bind(advance);
+    (view machine).addImmediate(use code, Register.Parent, coreSlotBytes());
+    (view machine).jump(use code, next);
+    (use code).bind(failed);
+    (view machine).discard(use code, 1);
+    (view machine).pop(use code, Register.Next);
+    (view machine).pop(use code, Register.Owner);
+    (view machine).jump(use code, failure);
+    (use code).bind(restored);
+    (view machine).pop(use code, Register.Next);
+    (view machine).pop(use code, Register.Owner);
+    (use code).bind(done);
+}
+
+// Next holds the staged worker context and Owner its parent row.
+function emitCloneArguments(use code: MachineCode, view machine: RuntimeMachine) {
     (view machine).address(use code, Register.Scope, Register.Next, workerMappingBytes() - 2 * coreSlotBytes());
     (view machine).store(use code, Register.Next, Register.Scope, 0);
     (view machine).peek(use code, Register.Value, 0);
@@ -96,7 +158,7 @@ function emitMapWorker(use code: MachineCode, view machine: RuntimeMachine) {
     (view machine).systemCall(use code, LinuxSystemCall.Map);
 }
 
-function emitSpawn(use code: MachineCode, view machine: RuntimeMachine, view abi: LinuxTaskAbi, entries: i64, finish: i64) {
+function emitSpawn(use code: MachineCode, view machine: RuntimeMachine, view abi: LinuxTaskAbi, entries: i64, finish: i64, copyValue: i64) {
     const search = (use code).newLabel();
     const available = (use code).newLabel();
     const child = (use code).newLabel();
@@ -118,6 +180,7 @@ function emitSpawn(use code: MachineCode, view machine: RuntimeMachine, view abi
     (view machine).jump(use code, raise);
 
     (use code).bind(available);
+    (view machine).push(use code, Register.Temporary);
     (view machine).push(use code, Register.Frame);
     (view machine).push(use code, Register.Argument);
     (view machine).push(use code, Register.Value);
@@ -127,12 +190,15 @@ function emitSpawn(use code: MachineCode, view machine: RuntimeMachine, view abi
     (view machine).move(use code, Register.Next, Register.Value);
     (view machine).store(use code, Register.Next, Register.Owner, taskContextField());
     emitInitializeWorker(use code, view machine);
+    (view machine).peek(use code, Register.Temporary, 3);
+    emitStageValues(use code, view machine, copyValue, cloneFailed);
+    emitCloneArguments(use code, view machine);
     (view machine).systemCall(use code, LinuxSystemCall.CloneThread);
     (view machine).test(use code, Register.Value);
     (view machine).branch(use code, Condition.Equal, child);
     (view machine).branch(use code, Condition.Negative, cloneFailed);
 
-    (view machine).discard(use code, 3);
+    (view machine).discard(use code, 4);
     (view machine).load(use code, Register.Value, Register.State, nextTaskHandle());
     (view machine).addImmediate(use code, Register.Value, 1);
     (view machine).store(use code, Register.Value, Register.State, nextTaskHandle());
@@ -144,14 +210,16 @@ function emitSpawn(use code: MachineCode, view machine: RuntimeMachine, view abi
 
     (use code).bind(cloneFailed);
     (view machine).push(use code, Register.Value);
-    (view machine).load(use code, Register.Parent, Register.Owner, taskContextField());
+    (view machine).load(use code, Register.Temporary, Register.Owner, taskContextField());
+    emitUnmapWorkerArea(use code, view machine, recordArenaBase(), recordArenaCapacity());
+    (view machine).move(use code, Register.Parent, Register.Temporary);
     (view machine).immediate(use code, Register.Scope, workerMappingBytes());
     (view machine).systemCall(use code, LinuxSystemCall.Unmap);
     (view machine).immediate(use code, Register.Count, 0);
     (view machine).store(use code, Register.Count, Register.Owner, taskContextField());
     (view machine).pop(use code, Register.Value);
     (use code).bind(mapFailed);
-    (view machine).discard(use code, 3);
+    (view machine).discard(use code, 4);
     (view machine).jump(use code, raise);
 
     (use code).bind(child);
@@ -292,44 +360,90 @@ function emitWait(use code: MachineCode, view machine: RuntimeMachine, view abi:
 
 // Value carries the result or error. Argument is zero for success, one
 // for a task error and negative for a failure appending the worker's stdout.
-function emitCollect(use code: MachineCode, view machine: RuntimeMachine, entries: i64, wait: i64, disposeWorker: i64) {
-    const waitFailed = (use code).newLabel();
-    const outputFailed = (use code).newLabel();
-    const dispose = (use code).newLabel();
-    (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskCollect));
-    (view machine).call(use code, wait);
-    (view machine).test(use code, Register.Value);
-    (view machine).branch(use code, Condition.Negative, waitFailed);
-    (view machine).load(use code, Register.Temporary, Register.Owner, taskContextField());
-    (view machine).push(use code, Register.Temporary);
-    emitAppendWorkerOutput(use code, view machine, entries);
-    (view machine).pop(use code, Register.Temporary);
-    (view machine).test(use code, Register.Value);
-    (view machine).branch(use code, Condition.Negative, outputFailed);
-    (view machine).load(use code, Register.Value, Register.Temporary, workerResult());
-    (view machine).load(use code, Register.Argument, Register.Temporary, workerFailed());
-    (view machine).jump(use code, dispose);
-    (use code).bind(outputFailed);
-    (view machine).move(use code, Register.Argument, Register.Value);
-    const fault: CoreFaultDetail = coreFault(CoreFault.BufferFailure);
-    (view machine).immediate(use code, Register.Value, fault.value());
-    (use code).bind(dispose);
-    (view machine).push(use code, Register.Value);
-    (view machine).push(use code, Register.Argument);
-    (view machine).call(use code, disposeWorker);
-    (view machine).pop(use code, Register.Argument);
-    (view machine).pop(use code, Register.Value);
-    (view machine).returnToCaller(use code);
+function emitCollect(use code: MachineCode, view machine: RuntimeMachine, entries: i64, wait: i64,
+    disposeWorker: i64, collectResult: i64, copyValue: i64) {
+        const collect = (use code).newLabel();
+        const waitFailed = (use code).newLabel();
+        const appendOutput = (use code).newLabel();
+        const transferFailed = (use code).newLabel();
+        const outputFailed = (use code).newLabel();
+        const dispose = (use code).newLabel();
+        (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskCollect));
+        (view machine).immediate(use code, Register.Frame, 0);
+        (view machine).jump(use code, collect);
+        (use code).bind(collectResult);
+        (view machine).immediate(use code, Register.Frame, 1);
+        (use code).bind(collect);
+        (view machine).push(use code, Register.Frame);
+        (view machine).call(use code, wait);
+        (view machine).pop(use code, Register.Frame);
+        (view machine).test(use code, Register.Value);
+        (view machine).branch(use code, Condition.Negative, waitFailed);
+        (view machine).load(use code, Register.Temporary, Register.Owner, taskContextField());
+        (view machine).push(use code, Register.Owner);
+        (view machine).push(use code, Register.Temporary);
+        (view machine).load(use code, Register.Count, Register.State, recordArenaEnd());
+        (view machine).push(use code, Register.Count);
+        (view machine).load(use code, Register.Value, Register.Temporary, workerResult());
+        (view machine).load(use code, Register.Argument, Register.Temporary, workerFailed());
+        (view machine).test(use code, Register.Argument);
+        (view machine).branch(use code, Condition.NotEqual, dispose);
+        (view machine).test(use code, Register.Frame);
+        (view machine).branch(use code, Condition.Equal, appendOutput);
+        (view machine).load(use code, Register.Frame, Register.Temporary, workerResultShape());
+        (view machine).test(use code, Register.Frame);
+        (view machine).branch(use code, Condition.Equal, appendOutput);
+        (view machine).move(use code, Register.Argument, Register.Temporary);
+        (view machine).move(use code, Register.Scope, Register.State);
+        (view machine).call(use code, copyValue);
+        (view machine).test(use code, Register.Value);
+        (view machine).branch(use code, Condition.Negative, transferFailed);
 
-    (use code).bind(waitFailed);
-    (view machine).immediate(use code, Register.Argument, 1);
-    (view machine).returnToCaller(use code);
-}
+        (use code).bind(appendOutput);
+        (view machine).push(use code, Register.Value);
+        (view machine).peek(use code, Register.Temporary, 2);
+        (view machine).push(use code, Register.Temporary);
+        emitAppendWorkerOutput(use code, view machine, entries);
+        (view machine).discard(use code, 1);
+        (view machine).pop(use code, Register.Frame);
+        (view machine).test(use code, Register.Value);
+        (view machine).branch(use code, Condition.Negative, outputFailed);
+        (view machine).move(use code, Register.Value, Register.Frame);
+        (view machine).immediate(use code, Register.Argument, 0);
+        (view machine).jump(use code, dispose);
 
-function emitJoin(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
+        (use code).bind(outputFailed);
+        (view machine).peek(use code, Register.Count, 0);
+        (view machine).store(use code, Register.Count, Register.State, recordArenaEnd());
+        (view machine).move(use code, Register.Argument, Register.Value);
+        const fault: CoreFaultDetail = coreFault(CoreFault.BufferFailure);
+        (view machine).immediate(use code, Register.Value, fault.value());
+        (view machine).jump(use code, dispose);
+
+        (use code).bind(transferFailed);
+        (view machine).peek(use code, Register.Count, 0);
+        (view machine).store(use code, Register.Count, Register.State, recordArenaEnd());
+        (view machine).immediate(use code, Register.Argument, 1);
+        (use code).bind(dispose);
+        (view machine).discard(use code, 1);
+        (view machine).pop(use code, Register.Temporary);
+        (view machine).pop(use code, Register.Owner);
+        (view machine).push(use code, Register.Value);
+        (view machine).push(use code, Register.Argument);
+        (view machine).call(use code, disposeWorker);
+        (view machine).pop(use code, Register.Argument);
+        (view machine).pop(use code, Register.Value);
+        (view machine).returnToCaller(use code);
+
+        (use code).bind(waitFailed);
+        (view machine).immediate(use code, Register.Argument, 1);
+        (view machine).returnToCaller(use code);
+    }
+
+function emitJoin(use code: MachineCode, view machine: RuntimeMachine, entries: i64, collectResult: i64) {
     (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskJoin));
     emitRequireMainThread(use code, view machine, entries);
-    (view machine).call(use code, runtimeEntry(entries, RuntimeEntry.TaskCollect));
+    (view machine).call(use code, collectResult);
     (view machine).test(use code, Register.Argument);
     (view machine).branch(use code, Condition.Negative, runtimeEntry(entries, RuntimeEntry.BufferFailure));
     (view machine).branch(use code, Condition.NotEqual, runtimeEntry(entries, RuntimeEntry.Throw));
@@ -363,7 +477,10 @@ function emitDiscard(use code: MachineCode, view machine: RuntimeMachine, entrie
 
 export function emitTaskRuntime(use code: MachineCode, view machine: RuntimeMachine, view abi: LinuxTaskAbi, entries: i64) {
     const finish = (use code).newLabel();
-    emitSpawn(use code, view machine, view abi, entries, finish);
+    const copyValue = (use code).newLabel();
+    const collectResult = (use code).newLabel();
+    emitSpawn(use code, view machine, view abi, entries, finish, copyValue);
+    emitCopyTaskValue(use code, view machine, copyValue);
     emitWorkerExit(use code, view machine, entries, finish);
     const wait = (use code).newLabel();
     const dispose = (use code).newLabel();
@@ -371,9 +488,9 @@ export function emitTaskRuntime(use code: MachineCode, view machine: RuntimeMach
     (use code).bind(dispose);
     emitReleaseWorker(use code, view machine);
     (view machine).returnToCaller(use code);
-    emitCollect(use code, view machine, entries, wait, dispose);
+    emitCollect(use code, view machine, entries, wait, dispose, collectResult, copyValue);
     emitDiscard(use code, view machine, entries, wait, dispose);
-    emitJoin(use code, view machine, entries);
+    emitJoin(use code, view machine, entries, collectResult);
     (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskMainOnly));
     const fault: CoreFaultDetail = coreFault(CoreFault.MainThreadOnly);
     (view machine).immediate(use code, Register.Value, fault.value());
