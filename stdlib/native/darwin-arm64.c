@@ -24,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "darwin-path.h"
+#include "darwin-runtime.h"
 #if defined(AILA_DARWIN_FFI)
 #include <dlfcn.h>
 #endif
@@ -33,25 +34,47 @@
 _Noreturn void aila_darwin_start(const uintptr_t *arguments, void *workspace,
                                 void *bootstrap_stack);
 
-static int linux_error(void)
+int aila_linux_errno(int error)
 {
-    if (errno == EAGAIN) return -11;
-    if (errno == EDEADLK) return -35;
-    if (errno == ENAMETOOLONG) return -36;
-    if (errno == ENOSYS) return -38;
-    if (errno == ENOTEMPTY) return -39;
-    if (errno == ELOOP) return -40;
-    if (errno == EOVERFLOW) return -75;
-    if (errno == ENOTSUP || errno == EOPNOTSUPP) return -95;
-    if (errno == ETIMEDOUT) return -110;
-    if (errno == EINPROGRESS) return -115;
-    if (errno >= 1 && errno <= 34) return -errno;
-    return -5;
-}
-
-static int64_t status(int64_t result)
-{
-    return result < 0 ? linux_error() : result;
+    if (error == ENOTSUP || error == EOPNOTSUPP) return 95;
+    switch (error) {
+    case EAGAIN: return 11;
+    case EDEADLK: return 35;
+    case ENAMETOOLONG: return 36;
+    case ENOSYS: return 38;
+    case ENOTEMPTY: return 39;
+    case ELOOP: return 40;
+    case EPROTO: return 71;
+    case EOVERFLOW: return 75;
+    case ENOTSOCK: return 88;
+    case EDESTADDRREQ: return 89;
+    case EMSGSIZE: return 90;
+    case EPROTOTYPE: return 91;
+    case ENOPROTOOPT: return 92;
+    case EPROTONOSUPPORT: return 93;
+    case ESOCKTNOSUPPORT: return 94;
+    case EPFNOSUPPORT: return 96;
+    case EAFNOSUPPORT: return 97;
+    case EADDRINUSE: return 98;
+    case EADDRNOTAVAIL: return 99;
+    case ENETDOWN: return 100;
+    case ENETUNREACH: return 101;
+    case ENETRESET: return 102;
+    case ECONNABORTED: return 103;
+    case ECONNRESET: return 104;
+    case ENOBUFS: return 105;
+    case EISCONN: return 106;
+    case ENOTCONN: return 107;
+    case ESHUTDOWN: return 108;
+    case ETOOMANYREFS: return 109;
+    case ETIMEDOUT: return 110;
+    case ECONNREFUSED: return 111;
+    case EHOSTDOWN: return 112;
+    case EHOSTUNREACH: return 113;
+    case EALREADY: return 114;
+    case EINPROGRESS: return 115;
+    default: return error >= 0 && error <= 34 ? error : 5;
+    }
 }
 
 static int directory_fd(int64_t fd)
@@ -545,7 +568,7 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
         return ffi_call(a, b, c, (int64_t *)(intptr_t)d);
 #endif
     default:
-        return -38;
+        return aila_darwin_socket_call(a, b, c, d, e, f, number);
     }
 }
 

@@ -5111,7 +5111,8 @@ if (!result.started() || result.error() || result.exitCode() !== 0 ||
                                    fixture_compile=fixture_compile)
 
 
-def check_socket_sources(profile, work, compiler, flags, *, target=(), runner=(), descriptor_limit=True, suffix=""):
+def check_socket_sources(profile, work, compiler, flags, *, target=(), runner=(), descriptor_limit=True, suffix="",
+                         fixture_compile=None):
     import resource
 
     seed = work / "seed"
@@ -5138,6 +5139,8 @@ if (waitSocket(use listener, 1, 1000) !== 1) { fail(); }
 const server = accept(use listener);
 if (localPort(use server) !== port || waitSocket(use server, 1, 1) !== 0) { fail(); }
 if (sendBytes(use client, Bytes("xABy"), 1, 2) !== 2 || shutdownWrite(use client) !== 0) { fail(); }
+try { sendBytes(use client, Bytes("x"), 0, 1); fail(); }
+catch (reason) { if (reason !== -32) { throw reason; } }
 const received = Buffer.bytes(3);
 let count = 0;
 while (count < 2) {
@@ -5165,10 +5168,12 @@ try { waitSocket(use receiver, 1, -1); fail(); } catch (reason) { if (reason !==
 try { connectIpv4(use sender, 4294967296i64, port); fail(); } catch (reason) { if (reason !== -22) { fail(); } }
 const message = Buffer.bytes(4);
 appendBytes(use message, Bytes("zABz"));
-if (sendDatagram(use sender, use message, 0, 4) !== 4 || sendDatagram(use sender, use message, 0, 0) !== 0) { fail(); }
+if (sendDatagram(use sender, use message, 0, 4) !== 4 || sendDatagram(use sender, use message, 0, 0) !== 0 ||
+    sendDatagram(use sender, use message, 1, 2) !== 2) { fail(); }
 const received = Buffer.bytes(2);
 if (waitSocket(use receiver, 1, 1000) !== 1 || receiveDatagram(use receiver, use received, 2) !== 4) { fail(); }
 if (waitSocket(use receiver, 1, 1000) !== 1 || receiveDatagram(use receiver, use received, 0) !== 0) { fail(); }
+if (waitSocket(use receiver, 1, 1000) !== 1 || receiveDatagram(use receiver, use received, 0) !== 2) { fail(); }
 if (freeze(give received) !== Bytes("zA") || close(give sender) !== 0 || close(give receiver) !== 0) { fail(); }
 write(65);
 ''',
@@ -5255,7 +5260,7 @@ write(65);
     for index, program in enumerate(cases):
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
-        expect(run(compiler, "source", "compile", source, binary, *target), 0)
+        compile_runtime_fixture(compiler, source, binary, target, fixture_compile)
         for executable in ((reference,), (*runner, binary)):
             limit = executable == (reference,) or descriptor_limit
             result = run(*executable, cwd=work, preexec_fn=(

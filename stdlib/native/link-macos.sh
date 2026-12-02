@@ -23,5 +23,5 @@ set --
 if [ "$ffi" = --ffi ]; then set -- -DAILA_DARWIN_FFI; fi
 # The linker debug map would embed the random staging paths in every image.
 macos_compile c "$@" -std=c11 -O2 -g0 -Wall -Wextra -Werror -Wl,-S \
-    "$object" "$native/darwin-arm64.c" -o "$stage/program"
+    "$object" "$native/darwin-arm64.c" "$native/darwin-sockets.c" -o "$stage/program"
 mv -- "$stage/program" "$output"

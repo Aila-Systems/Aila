@@ -60,7 +60,7 @@ def linux_link(options, work, image, text, branch, alignment, ffi=False):
     )
     flags = ("-DAILA_DARWIN_FFI",) if ffi else ()
     invoke(options.linux_cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", *flags,
-           runtime, assembly, "-o", image)
+           runtime, runtime.with_name("darwin-sockets.c"), assembly, "-o", image)
 
 
 def check_executable(image):
@@ -280,7 +280,10 @@ def check_rewrite_self_host(options, work, sdk, command, environment):
 
 def check_rewrite(options, compiler, work):
     sys.path.insert(0, str(project / "ailac/tests"))
-    from check_core import check_command_sources, check_directory_sources, check_file_sources, check_raw_process, flow_fixture
+    from check_core import (
+        check_command_sources, check_directory_sources, check_file_sources, check_raw_process,
+        check_socket_sources, flow_fixture,
+    )
     from native_scalar_cases import SCALAR_CASES
 
     hello = project / "examples/script/hello.aila"
@@ -329,6 +332,7 @@ def check_rewrite(options, compiler, work):
         check_raw_process(profile, files, compiler, flags, runner=runner, fixture_compile=compile_for_runner)
         check_command_sources(profile, files, compiler, flags, target=("--target", target),
                               runner=runner, fixture_compile=compile_for_runner)
+        check_socket_sources(profile, files, compiler, flags, runner=runner, fixture_compile=compile_for_runner)
 
     environment["DARWIN_ZIG"] = str(Path(options.zig).resolve())
     for capability in ("backend", "ffi"):
@@ -362,7 +366,7 @@ def check_rewrite(options, compiler, work):
     log = json.loads(rejected.stderr)
     assert log["code"] == "CLI003" and "deliberate linker failure" in log["message"], log
     assert rejected.stdout == b"" and output.read_bytes() == original
-    print("ailac: Mach-O linking, backend probes and atomic publication passed; scalar, file and process code ran via the POSIX fixture.")
+    print("ailac: Mach-O linking and atomic publication passed; scalar, file, process and socket code ran via the POSIX fixture.")
     check_rewrite_driver(options, compiler, work, environment)
 
 
