@@ -29,15 +29,11 @@ int64_t aila_windows_fs(int64_t operation, const int64_t *args, int64_t *core);
 #define AILA_FFI_EXPORT __attribute__((visibility("default")))
 #endif
 
-#if defined(__APPLE__)
+// These errors are part of the Aila bridge ABI. The values in errno.h vary
+// with the C runtime that builds the bridge.
 #define AILA_ENAMETOOLONG 36
 #define AILA_ENOSYS 38
 #define AILA_EOVERFLOW 75
-#else
-#define AILA_ENAMETOOLONG ENAMETOOLONG
-#define AILA_ENOSYS ENOSYS
-#define AILA_EOVERFLOW EOVERFLOW
-#endif
 
 enum {
     CORE_CELLS = 1048572,
@@ -585,6 +581,19 @@ static int load_bytes_adapter(const char *path, bytes_transform *transform)
     return 0;
 }
 
+static int64_t transform_bytes(const char *path, const uint8_t *input, size_t count,
+                               uint8_t *output, size_t capacity)
+{
+    bytes_transform transform;
+    int64_t result = load_bytes_adapter(path, &transform);
+    if (result < 0)
+        return result;
+    result = transform(input, count, output, capacity);
+    if (result >= 0 && (uint64_t)result > capacity)
+        return -AILA_EOVERFLOW;
+    return result;
+}
+
 static int64_t invoke_bytes(const struct bytes_request *request, const char *table)
 {
     const int64_t frame = request->frame;
@@ -620,13 +629,7 @@ static int64_t invoke_bytes(const struct bytes_request *request, const char *tab
         }
         input[index] = (uint8_t)value;
     }
-    bytes_transform transform;
-    result = load_bytes_adapter(path, &transform);
-    if (result < 0)
-        goto done;
-    result = transform(input, (size_t)input_size, output, (size_t)output_capacity);
-    if (result > output_capacity)
-        result = -AILA_EOVERFLOW;
+    result = transform_bytes(path, input, (size_t)input_size, output, (size_t)output_capacity);
     for (int64_t index = 0; index < result; index++) {
         const int64_t pair = output_start + index * 2;
         arena[pair] = 0;
@@ -634,6 +637,50 @@ static int64_t invoke_bytes(const struct bytes_request *request, const char *tab
     }
 
 done:
+    free(output);
+    free(input);
+    return result;
+}
+
+// Layout shared with ailac/src/runtime/foreign_bytes.aila. The caller has
+// already checked these spans against the live packed values.
+struct packed_bytes_request {
+    const uint8_t *alias;
+    size_t alias_size;
+    const uint8_t *input;
+    size_t input_size;
+    uint8_t *output;
+    size_t output_capacity;
+};
+
+_Static_assert(sizeof(struct packed_bytes_request) == 6 * sizeof(int64_t), "packed byte request uses six native words");
+
+static const char *packed_adapter_path(const struct packed_bytes_request *request, const char *table)
+{
+    while (*table != '\0') {
+        const size_t size = strlen(table);
+        const char *path = table + size + 1;
+        if (request->alias_size == size && memcmp(request->alias, table, size) == 0)
+            return path;
+        table = path + strlen(path) + 1;
+    }
+    return NULL;
+}
+
+static int64_t invoke_packed_bytes(const struct packed_bytes_request *request, const char *table)
+{
+    const char *path = packed_adapter_path(request, table);
+    if (path == NULL)
+        return -ENOENT;
+    uint8_t *input = malloc(request->input_size > 0 ? request->input_size : 1);
+    uint8_t *output = calloc(request->output_capacity > 0 ? request->output_capacity : 1, 1);
+    int64_t result = -ENOMEM;
+    if (input != NULL && output != NULL) {
+        memcpy(input, request->input, request->input_size);
+        result = transform_bytes(path, input, request->input_size, output, request->output_capacity);
+        if (result > 0)
+            memcpy(request->output, output, (size_t)result);
+    }
     free(output);
     free(input);
     return result;
@@ -678,6 +725,8 @@ int64_t aila_ffi_dispatch(int64_t operation, int64_t first, int64_t second, int6
         return result == -38 ? aila_windows_fs(first, args, core) : result;
     }
 #endif
+    case 16: return invoke_packed_bytes((const struct packed_bytes_request *)(uintptr_t)second,
+                                       (const char *)(uintptr_t)first);
     default: return -AILA_ENOSYS;
     }
 }

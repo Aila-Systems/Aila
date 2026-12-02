@@ -107,6 +107,10 @@ cat > "$safe/native code/upper.c" <<'C'
 __declspec(dllexport) int64_t aila_bytes_v1(
     const uint8_t *input, size_t size, uint8_t *output, size_t capacity)
 {
+    if (size > 0 && input[0] == '!') {
+        if (capacity > 0) output[0] = 'X';
+        return (int64_t)capacity + 1;
+    }
     if (size > capacity) return -28;
     for (size_t index = 0; index < size; index++)
         output[index] = (uint8_t)(input[index] - 'a' + 'A');
@@ -136,6 +140,8 @@ try { callBytes(Bytes("upper"), source, 2, 2, use output, 2); fail(); }
 catch (error) { if (error !== -2101 || bufferLength(use output) !== 0) { fail(); } }
 try { callBytes(Bytes("unknown"), source, 0, 1, use output, 1); fail(); }
 catch (error) { if (error !== -2 || bufferLength(use output) !== 0) { fail(); } }
+try { callBytes(Bytes("upper"), Bytes("!"), 0, 1, use output, 1); fail(); }
+catch (error) { if (error !== -75 || bufferLength(use output) !== 0) { throw error; } }
 if (callBytes(Bytes("upper"), source, 0, 3, use output, 3) !== 3
     || callBytes(Bytes("suffix"), source, 0, 1, use output, 1) !== 1) { fail(); }
 const result = freeze(give output);

@@ -645,6 +645,7 @@ def check_lowered(profile, work, catalog):
     expect(run(verifier, *lower_arguments(opcodes, "halt", *rows)), 0, stdout=b"attach\ncleanup\ndetach\n")
     signed_operand = ("add_immediate", 0, 1, -(2**31))
     expect(run(verifier, *lower_arguments(opcodes, "halt", signed_operand, *(["halt"] * 2048))), 0)
+    expect(run(verifier, *lower_arguments(opcodes, "halt", ("buffer_call", 0, 58, 25), ("buffer_call", 0, 58, 26))), 0)
     expect(run(verifier, *lower_arguments(
         opcodes, ("try", 7, 2), ("track_resource", 5, 2, 3), ("resource_call", 9),
         ("release_resource", 5, 2), ("release_scope", 2), "endtry", "halt", ("release_scope", 2), "halt", "ret",
@@ -723,7 +724,9 @@ def check_lowered(profile, work, catalog):
         (("bytes_length", 0, 1, 1), b"invalid operands"),
         (("bytes_at", 0, 1, 64), b"invalid operands"),
         (("buffer_call", 0, 1, -1), b"invalid operands"),
-        (("buffer_call", 0, 1, 25), b"invalid operands"),
+        (("buffer_call", 0, 1, 27), b"invalid operands"),
+        (("buffer_call", 0, 59, 25), b"invalid operands"),
+        (("buffer_call", 0, 59, 26), b"invalid operands"),
         (("buffer_call", 0, 61, 11), b"invalid operands"),
     )
     for instruction, issue in failures:

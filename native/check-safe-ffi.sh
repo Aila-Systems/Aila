@@ -148,6 +148,9 @@ reject() {
 printf '%s\n' 'import { ffiPointer } from "std/ffi"; ffiPointer();' > "$pkg/src/main.aila"
 reject "SAFE002 standard library export has no safe interface 'ffiPointer'"
 cp "$work/main.aila" "$pkg/src/main.aila"
+sed '/^\[ffi\]/,$d' "$work/manifest" > "$manifest"
+reject 'FFI001 byte calls require a named library in [ffi.adapters]'
+cp "$work/manifest" "$manifest"
 sed -i '/bridge =/a libraries = ["native/libupper.so"]' "$manifest"
 reject "duplicate manifest section or key 'libupper.so'"
 sed -i 's@libraries = .*@libraries = ["native/libextra.so"]@' "$manifest"

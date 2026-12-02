@@ -1,0 +1,145 @@
+import { bufferForeignBufferOperation, bufferForeignBytesOperation, bufferForeignOperation } from "../core/buffer_operations.aila";
+import { bytesLengthFromPayload } from "../core/byte_values.aila";
+import { CoreFault, CoreFaultDetail, bytesBoundsError, coreFault, recordAccessError } from "../core/faults.aila";
+import { foreignPackedBytesOperation } from "../core/foreign.aila";
+import { CoreOperation, instructionOperation } from "../core/instructions.aila";
+import { CoreOperandField, CoreProgram } from "../core/program.aila";
+import { coreSlotBytes } from "../core/slots.aila";
+import { MachineCode } from "../machine/code.aila";
+import { RuntimeEntry, bufferRuntimeEntry, runtimeEntry } from "./linux/entries.aila";
+import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./linux/runtime_machine.aila";
+import { workerContext } from "./tasks/layout.aila";
+
+// The first six words agree with packed_bytes_request in the C bridge.
+function aliasData() -> i64 { return 0; }
+function aliasLength() -> i64 { return coreSlotBytes(); }
+function inputData() -> i64 { return 2 * coreSlotBytes(); }
+function inputLength() -> i64 { return 3 * coreSlotBytes(); }
+function outputData() -> i64 { return 4 * coreSlotBytes(); }
+function outputCapacity() -> i64 { return 5 * coreSlotBytes(); }
+function outputLengthAddress() -> i64 { return 6 * coreSlotBytes(); }
+function argumentsAddress() -> i64 { return 7 * coreSlotBytes(); }
+function usesBufferInput() -> i64 { return 8 * coreSlotBytes(); }
+function frameBytes() -> i64 { return 9 * coreSlotBytes(); }
+
+function needsForeignBytes(view program: CoreProgram) -> bool {
+    let index = 0;
+    while (index < program.instructionCount()) {
+        if (instructionOperation(program.opcode(index)) === CoreOperation.BufferCall &&
+            bufferForeignOperation(program.operand(index, CoreOperandField.Third))) { return true; }
+        index = index + 1;
+    }
+    return false;
+}
+
+function emitAlias(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    (view machine).load(use code, Register.Value, Register.Value, 0);
+    (view machine).byteSpan(use code, invalid);
+    (view machine).reserveStackFrame(use code, Register.Temporary, 0);
+    (view machine).store(use code, Register.Value, Register.Temporary, aliasData());
+    (view machine).store(use code, Register.Next, Register.Temporary, aliasLength());
+}
+
+function emitInput(use code: MachineCode, view machine: RuntimeMachine, bufferSpan: i64, invalid: i64, bounds: i64) {
+    const bytes = (use code).newLabel();
+    const validated = (use code).newLabel();
+    (view machine).load(use code, Register.Argument, Register.Temporary, argumentsAddress());
+    (view machine).load(use code, Register.Value, Register.Argument, coreSlotBytes());
+    (view machine).load(use code, Register.Count, Register.Temporary, usesBufferInput());
+    (view machine).test(use code, Register.Count);
+    (view machine).branch(use code, Condition.Equal, bytes);
+    (view machine).call(use code, bufferSpan);
+    (view machine).jump(use code, validated);
+    (use code).bind(bytes);
+    (view machine).byteSpan(use code, invalid);
+    (use code).bind(validated);
+    (view machine).reserveStackFrame(use code, Register.Temporary, 0);
+    (view machine).load(use code, Register.Argument, Register.Temporary, argumentsAddress());
+    (view machine).load(use code, Register.Scope, Register.Argument, 2 * coreSlotBytes());
+    (view machine).load(use code, Register.Count, Register.Argument, 3 * coreSlotBytes());
+    (view machine).compare(use code, Register.Scope, Register.Next);
+    (view machine).branch(use code, Condition.Above, bounds);
+    (view machine).subtract(use code, Register.Next, Register.Scope);
+    (view machine).compare(use code, Register.Count, Register.Next);
+    (view machine).branch(use code, Condition.Above, bounds);
+    (view machine).add(use code, Register.Value, Register.Scope);
+    (view machine).store(use code, Register.Value, Register.Temporary, inputData());
+    (view machine).store(use code, Register.Count, Register.Temporary, inputLength());
+}
+
+function emitOutput(use code: MachineCode, view machine: RuntimeMachine, bufferSpan: i64, bounds: i64) {
+    (view machine).load(use code, Register.Value, Register.Argument, 4 * coreSlotBytes());
+    (view machine).call(use code, bufferSpan);
+    (view machine).reserveStackFrame(use code, Register.Temporary, 0);
+    (view machine).load(use code, Register.Argument, Register.Temporary, argumentsAddress());
+    (view machine).load(use code, Register.Count, Register.Argument, 5 * coreSlotBytes());
+    (view machine).subtract(use code, Register.Flags, Register.Next);
+    (view machine).compare(use code, Register.Count, Register.Flags);
+    (view machine).branch(use code, Condition.Above, bounds);
+    (view machine).address(use code, Register.Argument, Register.Value, bytesLengthFromPayload());
+    (view machine).store(use code, Register.Argument, Register.Temporary, outputLengthAddress());
+    (view machine).add(use code, Register.Value, Register.Next);
+    (view machine).store(use code, Register.Value, Register.Temporary, outputData());
+    (view machine).store(use code, Register.Count, Register.Temporary, outputCapacity());
+}
+
+export function emitForeignBytesRuntime(use code: MachineCode, view machine: RuntimeMachine, view program: CoreProgram,
+    entries: i64, bridge: i64) {
+        if (!needsForeignBytes(view program)) { return; }
+        const fromBytes = bufferRuntimeEntry(entries, bufferForeignBytesOperation());
+        const fromBuffer = bufferRuntimeEntry(entries, bufferForeignBufferOperation());
+        const raise = runtimeEntry(entries, RuntimeEntry.Throw);
+        if (bridge < 0) {
+            (use code).bind(fromBytes);
+            (use code).bind(fromBuffer);
+            (view machine).immediate(use code, Register.Value, -38);
+            (view machine).jump(use code, raise);
+            return;
+        }
+        const begin = (use code).newLabel();
+        const invalid = (use code).newLabel();
+        const bounds = (use code).newLabel();
+        const failed = (use code).newLabel();
+        const mainThread = (use code).newLabel();
+        (use code).bind(fromBytes);
+        (view machine).immediate(use code, Register.Scope, 0);
+        (view machine).jump(use code, begin);
+        (use code).bind(fromBuffer);
+        (view machine).immediate(use code, Register.Scope, 1);
+        (use code).bind(begin);
+        (view machine).load(use code, Register.Count, Register.State, workerContext());
+        (view machine).test(use code, Register.Count);
+        (view machine).branch(use code, Condition.Equal, mainThread);
+        const workerFault: CoreFaultDetail = coreFault(CoreFault.MainThreadOnly);
+        (view machine).immediate(use code, Register.Value, workerFault.value());
+        (view machine).jump(use code, raise);
+        (use code).bind(mainThread);
+        (view machine).reserveStackFrame(use code, Register.Temporary, frameBytes());
+        (view machine).store(use code, Register.Value, Register.Temporary, argumentsAddress());
+        (view machine).store(use code, Register.Scope, Register.Temporary, usesBufferInput());
+        const span = runtimeEntry(entries, RuntimeEntry.BufferSpan);
+        emitAlias(use code, view machine, invalid);
+        emitInput(use code, view machine, span, invalid, bounds);
+        emitOutput(use code, view machine, span, bounds);
+        (view machine).move(use code, Register.Scope, Register.Temporary);
+        (view machine).addressOfLabel(use code, Register.Argument, runtimeEntry(entries, RuntimeEntry.ForeignAdapters));
+        (view machine).immediate(use code, Register.Value, foreignPackedBytesOperation());
+        (view machine).call(use code, bridge);
+        (view machine).test(use code, Register.Value);
+        (view machine).branch(use code, Condition.Negative, failed);
+        (view machine).reserveStackFrame(use code, Register.Temporary, 0);
+        (view machine).load(use code, Register.Argument, Register.Temporary, outputLengthAddress());
+        (view machine).load(use code, Register.Count, Register.Argument, 0);
+        (view machine).add(use code, Register.Count, Register.Value);
+        (view machine).store(use code, Register.Count, Register.Argument, 0);
+        (view machine).releaseStackFrame(use code, frameBytes());
+        (view machine).returnToCaller(use code);
+        (use code).bind(invalid);
+        (view machine).immediate(use code, Register.Value, recordAccessError());
+        (view machine).jump(use code, failed);
+        (use code).bind(bounds);
+        (view machine).immediate(use code, Register.Value, bytesBoundsError());
+        (use code).bind(failed);
+        (view machine).releaseStackFrame(use code, frameBytes());
+        (view machine).jump(use code, raise);
+    }
