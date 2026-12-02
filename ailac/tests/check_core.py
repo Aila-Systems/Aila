@@ -790,6 +790,100 @@ def check_source_json(work, command, *, seed=None):
           flush=True)
 
 
+def check_state_sources(profile, work, compiler, flags):
+    source = work / "state-declarations.aila"
+    seed = work / "seed"
+    image = work / "state-declarations"
+    state = "record Position { x: i64 }\n"
+    source.write_text(state + """
+id Key;
+type Coordinate = distinct i32;
+state Latest[Key]: Position;
+state Flags[bool]: Position;
+state Decimal[f32]: Position;
+state Named[Coordinate]: Position;
+state i64[u64]: Position;
+const state = 1;
+const property = 2;
+function change(value: i64) -> i64 { return value + 2; }
+function transition(value: i64) -> i64 { return value + 1; }
+write(58 + state + property + transition(change(1)));
+""")
+    for tool in (seed, compiler):
+        expect(run(tool, *flags, source, "-o", image), 0)
+        expect(run(image), 0, stdout=b"A")
+
+    unit = work / "private-state.aila"
+    unit.write_text(state + "state Latest[i64]: Position;\nexport function readFlag() { return 65; }\n")
+    source.write_text('import { readFlag } from "./private-state.aila";\n' + state +
+                      'state Latest[i64]: Position;\nwrite(readFlag());\n')
+    for tool in (seed, compiler):
+        expect(run(tool, *flags, source, "-o", image), 0)
+        expect(run(image), 0, stdout=b"A")
+    source.write_text('import { Latest } from "./private-state.aila";')
+    for tool in (seed, compiler):
+        result = run(tool, *flags, "--check", "--diagnostics=json", source)
+        assert result.returncode == 2 and json.loads(result.stderr)["code"] == "AIL029", result
+
+    negative = [
+        (state + f"state Latest[{key}]: Position;", "STATE002")
+        for key in ("Bytes", "File", "List<i64>", "Option<i64>", "Truth3", "Position")
+    ]
+    negative.extend((
+        ("enum Status { Ready }\n" + state + "state Latest[Status]: Position;", "STATE002"),
+        (state + "state Latest[i64]: bool;", "STATE003"),
+        (state + "state Latest[i64]: Option<Position>;", "STATE003"),
+        (state + "state Latest[i64]: Position;\nstate Latest[i64]: Position;", "STATE001"),
+        (state + "state Position[i64]: Position;", "STATE001"),
+        (state + "state Latest[i64]: Position;\nconst Latest = 1;", "STATE001"),
+        ("const Latest = 1;\n" + state + "state Latest[i64]: Position;", "STATE001"),
+        (state + "function Latest() {}\nstate Latest[i64]: Position;", "STATE001"),
+        (state + "state Latest[i64]: Position;\nfunction Latest() {}", "STATE001"),
+        (state + "state Latest[i64]: Position;\nrecord Latest { x: i64 }", "STATE001"),
+        (state + "state Latest[i64]: Position;\nchange Latest[1] as draft { draft.x = 2; }", "STATE005"),
+    ))
+    previous = b"previous executable"
+    for body, code in negative:
+        source.write_text(body)
+        messages = []
+        for tool in (seed, compiler):
+            image.write_bytes(previous)
+            result = run(tool, *flags, "--diagnostics=json", source, "-o", image)
+            assert result.returncode == 2 and not result.stdout and image.read_bytes() == previous, result
+            diagnostic = json.loads(result.stderr)
+            assert diagnostic["code"] == code and diagnostic["path"] == str(source), (body, diagnostic)
+            messages.append((diagnostic["range"]["start"], diagnostic["message"]))
+        assert messages[0] == messages[1], (body, messages)
+
+    inputs = (
+        ROOT.parent / "tests/native/state-permissions.aila",
+        ROOT.parent / "tests/native/state-helpers.aila",
+        ROOT.parent / "tests/native/state-read-capture.aila",
+        ROOT.parent / "tests/native/object-state.aila",
+        ROOT.parent / "tests/native/robustness-repeat-event.aila",
+        ROOT.parent / "examples/maybe/src/offers.aila",
+        ROOT.parent / "examples/state-transport/src/transport.aila",
+        ROOT.parent / "examples/monitor/src/monitor.aila",
+        ROOT.parent / "examples/webview/src/model.aila",
+    )
+    for path in inputs:
+        for triple in (X86_TARGET, "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+                       "x86_64-pc-windows-msvc", "aarch64-apple-darwin"):
+            expect(run(compiler, "source", "check", path, "--target", triple), 0)
+
+    for body in (
+        "transition edit() { }",
+        "function edit() reads Latest[1] { }",
+        "property valid on edit() require true;",
+    ):
+        source.write_text(state + "state Latest[i64]: Position;\n" + body)
+        image.write_bytes(previous)
+        result = run(compiler, *flags, "--diagnostics=json", source, "-o", image)
+        assert result.returncode == 2 and json.loads(result.stderr)["code"] == "SRC001", result
+        assert image.read_bytes() == previous
+    print(f"{profile}: state syntax on five targets, unit visibility and {len(negative)} matching state diagnostics PASS", flush=True)
+
+
 def check_source(profile, work, compiler):
     helper = work / "source-syntax"
     flags = ("--release",) if profile == "release" else ()
@@ -860,6 +954,7 @@ def check_source(profile, work, compiler):
     check_enum_sources(profile, work, compiler, flags)
     check_truth_sources(profile, work, compiler, flags)
     check_record_sources(profile, work, compiler, flags)
+    check_state_sources(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)
     check_class_sources(profile, work, compiler, flags)
     check_protocol_sources(profile, work, compiler, flags)
