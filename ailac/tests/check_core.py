@@ -2175,6 +2175,69 @@ write(58 + state + property + transition(change(1)));
     print(f"{profile}: state syntax on five targets, unit visibility and {len(negative)} matching state diagnostics PASS", flush=True)
 
 
+def check_stdin_source(profile, work, compiler, flags):
+    seed = work / "seed"
+    program = work / "stdin-program"
+    for data in (b"", b"/* " + b"." * 4091 + b"*/", b"/* " + b"." * 16384 + b"*/\nwrite(65);\n"):
+        for build in (seed, compiler):
+            expect(run(build, *flags, "--check", "-", input=data), 0)
+        expect(run(compiler, "source", "check", "-", input=data), 0)
+        expect(run(compiler, *flags, "-", "-o", program, input=data), 0)
+        expect(run(program), 0, stdout=b"A" if b"write" in data else b"")
+
+    data = b'#[if target=linux]\nwrite("stdin");\n#[endif]\n'
+    result = run(compiler, "source", "compile", "-", "-", *flags, input=data)
+    assert result.returncode == 0 and not result.stderr and result.stdout.startswith(b"\x7fELF"), result
+    program.write_bytes(result.stdout)
+    expect(run(program), 0, stdout=b"stdin")
+
+    reports = (
+        ("--object-api", b"class A { public method value(view self) -> i64 { return 65; } }\nconst a = new A();\nwrite(a.value());"),
+        ("--state-reads", b"record Reading { value: i64 }\nstate Seen[i64]: Reading;\n"
+         b"transition observe() reads Seen[0] { if (Seen[0].value > 0) {} }"),
+        ("--contracts", b"record Reading { value: i64 }\nstate Seen[i64]: Reading;\n"
+         b"transition observe() reads Seen[0] { if (Seen[0].value > 0) {} }"),
+    )
+    for report, data in reports:
+        reference = run(seed, *flags, report, "-", input=data)
+        assert reference.returncode == 0 and reference.stdout and not reference.stderr, reference
+        expected = reference.stdout
+        if report == "--state-reads":
+            expected = b"".join(line for line in expected.splitlines(keepends=True) if json.loads(line)["unit"] == "")
+        expect(run(compiler, *flags, report, "-", input=data), 0, stdout=expected)
+
+    (work / "other.aila").write_text("export function x() { return 65; }\n")
+    for data in (b'import { x } from "./other.aila";', b'export { x } from "./other.aila";',
+                 b'import { x } from "std/bytes";', 'import { x } from "./ёж.aila";'.encode(),
+                 b'import { x } from "";'):
+        command = (*flags, "--check", "-", "--diagnostics=json", "--target", X86_TARGET)
+        reference = run(seed, *command, input=data, cwd=work)
+        actual = run(compiler, *command, input=data, cwd=work)
+        for rejection in (reference, actual):
+            assert rejection.returncode == 2 and not rejection.stdout, rejection
+        assert json.loads(actual.stderr) == json.loads(reference.stderr), (data, actual.stderr, reference.stderr)
+
+    for data, code in ((b"const x = 1; x = 2;", "AIL008"), (b"#[endif]\n", "CFG003")):
+        reference = run(seed, *flags, "--check", "-", input=data)
+        actual = run(compiler, *flags, "--check", "-", input=data)
+        if code == "CFG003":
+            expect(actual, 2, b"1:1: CFG003 conditional directive has no matching if [target " + X86_TARGET.encode() + b"]")
+        else:
+            expect(actual, 2, reference.stderr.splitlines()[0])
+        previous = program.read_bytes()
+        actual = run(compiler, *flags, "-", "-o", program, "--diagnostics=json", input=data)
+        assert actual.returncode == 2 and not actual.stdout and json.loads(actual.stderr)["path"] is None, actual
+        assert json.loads(actual.stderr)["code"] == code, actual
+        assert program.read_bytes() == previous
+
+    for options in (("--dependencies",), ("--dependency-plan",), ("--adapters",), ("--package", "-o", program),
+                    ("--manifest-path", ROOT / "aila.toml", "--check"), ("--property-input", "-o", program),
+                    ("--property-oracle", "-o", program), ("--ffi", "--ffi-prelude", "-o", program)):
+        actual = run(compiler, *flags, *options, "-", "--diagnostics=json", input=b"write(65);")
+        assert actual.returncode == 2 and not actual.stdout and json.loads(actual.stderr)["code"] == "CLI001", actual
+    print(f"{profile}: stdin source, reports and diagnostics match the reference PASS", flush=True)
+
+
 def check_source(profile, work, compiler):
     helper = work / "source-syntax"
     flags = ("--release",) if profile == "release" else ()
@@ -2232,6 +2295,7 @@ def check_source(profile, work, compiler):
     print(f"{profile}: {len(positive)} source accepts, {len(negative)} matching diagnostic locations, syntax tree and UTF-8 PASS", flush=True)
     check_asm(profile, work, compiler, work / "seed")
     check_source_json(work, (compiler,), seed=work / "seed")
+    check_stdin_source(profile, work, compiler, flags)
     check_source_compilation(profile, work, compiler, flags)
     check_compiled_units(profile, work, compiler, flags)
     check_source_handlers(profile, work, compiler, flags)
