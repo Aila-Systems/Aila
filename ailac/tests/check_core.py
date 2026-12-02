@@ -428,7 +428,7 @@ def check_lowered(profile, work, catalog):
         (("spawn", 0, 63, 2), b"invalid operands"),
         (("spawn_values", 0, 63, 2), b"invalid operands"),
         (("spawn_values", 0, 1, 9), b"invalid operands"),
-        (("spawn_values", 0, 1, 3 * 16), b"invalid operands"),
+        (("spawn_values", 0, 1, 5 * 16), b"invalid operands"),
         (("spawn_values", 0, 1, 16 * 16), b"invalid operands"),
         (("record_allocate", 0, -1), b"invalid operands"),
         (("record_get", 0, 1, 2**31), b"invalid operands"),
@@ -4485,6 +4485,118 @@ match spawn produced() {
     limited(0, b"-", b"")
 
 
+def check_task_descriptor_lifetimes(profile, work, compiler, flags, *, target, runner):
+    import select
+
+    with TemporaryDirectory(prefix="task-descriptors-", dir=work) as directory:
+        fixture = Path(directory)
+        manifest = fixture / "aila.toml"
+        manifest.write_text('[package]\nname = "task-descriptors"\nversion = "0.1.0"\nmode = "safe"\n'
+                            'trusted-adapters = ["std/bytes", "std/socket"]\n')
+        source = fixture / "main.aila"
+        shutil.copyfile(ROOT / "tests/task_descriptors.aila", source)
+        (fixture / "fixture").write_bytes(b"task data")
+        image = fixture / "image"
+
+        def marker(child, line):
+            assert select.select([child.stderr], [], [], 5)[0], child.poll()
+            assert child.stderr.readline() == line, child.poll()
+
+        def descriptors(child):
+            return {entry.name: os.readlink(entry) for entry in Path(f"/proc/{child.pid}/fd").iterdir()}
+
+        for tool, target_args, prefix in ((work / "seed", (), ()), (compiler, target, runner)):
+            built = run(tool, *target_args, *flags, "--manifest-path", manifest, source, "-o", image)
+            assert built.returncode == 0 and not built.stdout, built
+            assert set(built.stderr.splitlines()) <= {b"Trusted adapter: std/bytes", b"Trusted adapter: std/socket"}, built
+            with subprocess.Popen([*prefix, image], cwd=fixture, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as child:
+                try:
+                    marker(child, b"before group\n")
+                    initial = descriptors(child)
+                    assert not any(path == str(fixture / "fixture") or path.startswith("socket:") for path in initial.values()), initial
+                    child.stdin.write(b"+")
+                    child.stdin.flush()
+                    marker(child, b"members live\n")
+                    active = [path for fd, path in descriptors(child).items() if fd not in initial]
+                    assert len(active) == 2 and str(fixture / "fixture") in active, active
+                    assert any(path.startswith("socket:") for path in active), active
+                    child.stdin.write(b"+")
+                    child.stdin.flush()
+                    marker(child, b"after group\n")
+                    assert descriptors(child) == initial
+                    stdout, stderr = child.communicate(b"+", timeout=8)
+                    assert (child.returncode, stdout, stderr) == (0, b"file socket\n", b""), (child.returncode, stdout, stderr)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+    print(f"{profile} {target[-1] if target else X86_TARGET}: descriptor roundtrips and grouped cleanup PASS", flush=True)
+
+
+def check_task_descriptor_pressure(work, compiler, flags, *, target, runner):
+    import resource
+    import select
+
+    source = work / "task-descriptor-pressure.aila"
+    image = work / "task-descriptor-pressure"
+    fixture = work / "task-pressure-input.txt"
+    fixture.write_bytes(b"descriptor")
+    source.write_text("""\
+import { close, openRead } from "std/bytes";
+function produceFile() -> File {
+    const file = openRead(Bytes("task-pressure-input.txt"));
+    let at = 0;
+    while (at < 65536) { write(65); at = at + 1; }
+    writeError("file ready\\n");
+    return give file;
+}
+match spawn produceFile() {
+    Started(task) {
+        let expected = -12;
+        if (read() === 45) { expected = -1009; }
+        try {
+            const result = join(give task);
+            close(give result);
+            fail();
+        } catch (reason) { if (reason !== expected) { throw reason; } }
+    }
+    NotStarted(reason) { throw reason; }
+}
+writeError("file retired\\n");
+if (read() !== 43) { fail(); }
+""")
+    expect(run(compiler, *target, *flags, source, "-o", image), 0)
+
+    def marker(child, expected):
+        assert select.select([child.stderr], [], [], 5)[0], child.poll()
+        assert child.stderr.readline() == expected, child.poll()
+
+    def fixture_descriptors(child):
+        files = Path(f"/proc/{child.pid}/fd")
+        return [entry for entry in files.iterdir() if entry.readlink() == fixture]
+
+    # No room to copy the descriptor, then one page for the copied descriptor
+    # with insufficient room to append the worker's stdout.
+    for extra_pages, signal in ((0, b"+"), (1, b"-")):
+        with subprocess.Popen([*runner, image], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as child:
+            try:
+                marker(child, b"file ready\n")
+                assert len(fixture_descriptors(child)) == 1
+                pages = int(Path(f"/proc/{child.pid}/statm").read_text().split()[0])
+                cap = (pages + extra_pages) * os.sysconf("SC_PAGE_SIZE")
+                resource.prlimit(child.pid, resource.RLIMIT_AS, (cap, cap))
+                child.stdin.write(signal)
+                child.stdin.flush()
+                marker(child, b"file retired\n")
+                assert not fixture_descriptors(child)
+                stdout, stderr = child.communicate(b"+", timeout=8)
+                assert (child.returncode, stdout, stderr) == (0, b"", b""), (child.returncode, stdout, stderr)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+
 def check_checked_scalar_tasks(profile, work, compiler, flags, *, target, runner):
     seed = work / "seed"
     source = work / "checked-scalar-tasks.aila"
@@ -4757,6 +4869,8 @@ write(checked(1, 2, 3, 4, 5, 6, 7, 8));
     check_checked_scalar_tasks(profile, work, compiler, flags, target=target, runner=runner)
     check_task_values(profile, work, compiler, flags, target=target, runner=runner)
     check_task_value_pressure(work, compiler, flags, target=target, runner=runner)
+    check_task_descriptor_lifetimes(profile, work, compiler, flags, target=target, runner=runner)
+    check_task_descriptor_pressure(work, compiler, flags, target=target, runner=runner)
     print(f"{profile} {target[-1] if target else X86_TARGET}: raw source tasks, staged arguments and {len(errors)} diagnostics PASS", flush=True)
 
 
