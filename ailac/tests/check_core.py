@@ -477,7 +477,8 @@ def check_state_capture(profile, work, verifier, opcodes, *, target=X86_TARGET, 
 def state_commit_entry(dest, link, key, version, replacement=None, *, store=7, shape=10):
     fields = (("lit", 48, 0) if link is None else ("mov", 48, link), ("lit", 48, store),
               ("lit", 48, key), ("lit", 48, version),
-              ("lit", 48, 0) if replacement is None else ("mov", 48, replacement), ("lit", 48, shape), ("lit", 48, 0))
+              ("lit", 48, 0) if replacement is None else ("mov", 48, replacement), ("lit", 48, shape), ("lit", 48, 0),
+              ("lit", 48, 0), ("lit", 48, 0))
     return (("record_allocate", dest, len(fields)),
             *(instruction for index, value in enumerate(fields) for instruction in (value, ("record_put", dest, 48, index))))
 
@@ -1046,6 +1047,7 @@ def check_state_transitions(profile, work, compiler, flags, *, target=(), runner
          b"StateProperty: positive_insert\nStateProperty: reject_after_denied_change\n"),
         (ROOT.parent / "tests/native/state-permissions.aila", b"state permissions ok\n", b""),
         (ROOT.parent / "tests/native/state-helpers.aila", b"helper rights ok\n", b""),
+        (ROOT.parent / "tests/native/state-read-capture.aila", b"", b""),
     )
     unit = work / "transition-unit.aila"
     unit.write_text("""
@@ -1064,14 +1066,16 @@ property increments_on_return on increment(alias)
 """)
     main = work / "transition-main.aila"
     main.write_text('import { seedItem, increment } from "./transition-unit.aila";\nseedItem(); write(increment(1));\n')
-    for source, output, diagnostic in (*sources, (main, b"A", b"")):
+    standalone = work / "state-intersection.aila"
+    standalone.write_text('const empty = Bytes("");\nif (state.intersects(empty, empty)) { fail(); }\nwrite(65);\n')
+    for source, output, diagnostic in (*sources, (main, b"A", b""), (standalone, b"A", b"")):
         expect(run(seed, *flags, "--safe", source, "-o", image), 0)
         reference = run(image)
         assert (reference.returncode, reference.stdout, reference.stderr) == (0, output, diagnostic), (source, reference)
         expect(run(compiler, *flags, *target, "--safe", source, "-o", image), 0)
         candidate = run(*runner, image)
         assert (candidate.returncode, candidate.stdout, candidate.stderr) == (0, output, diagnostic), (source, candidate)
-    print(f"{profile} {target[-1] if target else X86_TARGET}: transitions, helpers and properties match the oracle PASS", flush=True)
+    print(f"{profile} {target[-1] if target else X86_TARGET}: transitions, helpers, properties and dependencies match the oracle PASS", flush=True)
     if target:
         return
 
@@ -1119,6 +1123,19 @@ property increments_on_return on increment(alias)
          "function mutate(k) writes Items[k].count { return 1; }\nproperty valid on update(k) require mutate(k);", "STATE014"),
         ("transition update(key) inserts Items[key] {}\n"
          "property valid on update(k) require Items.insert(k, Item { count: 1, point: 1 });", "STATE005"),
+        ("state.captureReads();", "STATE005"),
+        ("state.finishReads();", "STATE005"),
+        ("state.changes();", "STATE005"),
+        ("state.captureReads(1);", "AIL002"),
+        ('state.intersects();', "AIL004"),
+        ('state.intersects(Bytes(""));', "AIL002"),
+        ('state.intersects(Bytes(""), Bytes(""), 1);', "AIL002"),
+        ('state.intersects(1, Bytes(""));', "TYPE001"),
+        ('Items.watches(Bytes(""), Bytes(""));', "TYPE001"),
+        ('Items.watches();', "AIL004"),
+        ('Items.watches(Bytes(""));', "AIL002"),
+        ('Items.watches(Bytes(""), 1, 2);', "AIL002"),
+        ('transition update() {}\nproperty invalid on update() require state.changes() === Bytes("");', "STATE005"),
     )
     for body, code in cases:
         main.write_text(prefix + body + "\n")
@@ -1132,7 +1149,7 @@ property increments_on_return on increment(alias)
             assert report["code"] == code and report["path"] == str(main), (body, report)
             messages.append((report["range"]["start"], report["message"]))
         assert messages[0] == messages[1], (body, messages)
-    print(f"{profile}: {len(cases)} state transition, helper and property diagnostics match the pinned compiler PASS", flush=True)
+    print(f"{profile}: {len(cases)} state use diagnostics match the pinned compiler PASS", flush=True)
 
 
 def check_state_pressure(profile, work, compiler, flags):

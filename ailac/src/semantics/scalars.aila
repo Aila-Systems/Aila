@@ -10,6 +10,7 @@ import { fileArgumentCount, fileBufferArgument, fileCloseOperation, fileEntryMet
     fileReadStdinOperation, fileRenameEntryOperation, fileWriteByTokenOperation, fileWriteBytesOperation,
     fileWriteStdoutOperation } from "../core/file_operations.aila";
 import { sharedArgumentCount } from "../core/shared_cell_operations.aila";
+import { captureReadsOperation, changedKeysOperation, finishReadsOperation, intersectsKeysOperation, watchesKeyOperation } from "../core/state_dependencies.aila";
 import { stateBeforeHasOperation, stateBeforeSnapshotOperation, stateHasOperation, stateInsertOperation, stateSeedOperation, stateSnapshotOperation, stateVersionOperation } from "../core/state_operations.aila";
 import { coreArgumentLimit } from "../core/slots.aila";
 import { dequeAllocate, dequeAt, dequeClear, dequeGet, dequeLength, dequePopBack, dequePopFront, dequePushBack, dequePushFront,
@@ -1049,6 +1050,60 @@ function checkStateIndex(view file: SourceFile, view units: SourceUnits, view tr
     return typeOf(view facts, tree.third(state));
 }
 
+function dependencyOperation(name: Bytes) -> i64 {
+    if (name === Bytes("captureReads")) { return captureReadsOperation(); }
+    if (name === Bytes("finishReads")) { return finishReadsOperation(); }
+    if (name === Bytes("changes")) { return changedKeysOperation(); }
+    if (name === Bytes("intersects")) { return intersectsKeysOperation(); }
+    return -1;
+}
+
+function requireDependencyBytes(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree,
+    use analysis: ScalarAnalysis, use facts: ScalarFacts, node: i64) {
+    const value = checkNumeric(view file, view units, view tree, use analysis, use facts, node);
+    requireType(view units, view tree, use analysis, view facts, node, primitiveType(ScalarType.ByteString), value);
+}
+
+function rejectStateCallTail(view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis, node: i64, last: i64) {
+    const unit = analysis.unit();
+    let token = tree.second(tree.first(node)) + 1;
+    while (units.tokenStart(unit, token) < tree.end(last)) { token = token + 1; }
+    (use analysis).reject(SourceIssue.ExpectedToken, units.tokenStart(unit, token), units.tokenEnd(unit, token));
+}
+
+function checkDependencyCall(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+    use facts: ScalarFacts, node: i64, operation: i64, state: i64) -> ValueType {
+    const close = tree.end(node) - 1;
+    const argumentNode = tree.second(node);
+    (use facts).bindNativeCall(node, ScalarCall.StateDependency, operation);
+    if (operation === watchesKeyOperation() || operation === intersectsKeysOperation()) {
+        if (argumentNode < 0) { (use analysis).reject(SourceIssue.ExpectedExpression, close, close + 1); }
+        const second = tree.next(argumentNode);
+        if (second < 0) { (use analysis).reject(SourceIssue.ExpectedToken, close, close + 1); }
+        if (tree.next(second) >= 0) { rejectStateCallTail(view units, view tree, use analysis, node, second); }
+        requireDependencyBytes(view file, view units, view tree, use analysis, use facts, argumentNode);
+        if (operation === watchesKeyOperation()) {
+            checkStateKey(view file, view units, view tree, use analysis, use facts, state, second);
+            (use facts).bindCall(node, state);
+        } else { requireDependencyBytes(view file, view units, view tree, use analysis, use facts, second); }
+        return primitiveType(ScalarType.I64);
+    }
+
+    if (argumentNode >= 0) { rejectNode(use analysis, view tree, argumentNode, SourceIssue.ExpectedToken); }
+    if (analysis.stateContext() < 0 || analysis.inProperty()) {
+        let name = Bytes("stateChangedKeys");
+        if (operation === captureReadsOperation()) { name = Bytes("beginStateReadCapture"); }
+        if (operation === finishReadsOperation()) { name = Bytes("finishStateReadCapture"); }
+        const base = tree.first(tree.first(node));
+        (use analysis).rejectSubject(SourceIssue.StateOperationContext, tree.start(base), tree.end(base), name);
+    }
+    if (operation === captureReadsOperation()) {
+        (use facts).enableReadCapture();
+        return primitiveType(ScalarType.I64);
+    }
+    return primitiveType(ScalarType.ByteString);
+}
+
 function checkStateMethod(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis, use facts: ScalarFacts, state: i64, node: i64, qualifier: StateViewQualifier) -> ValueType {
     const member = tree.second(tree.first(node));
     const start = units.tokenStart(analysis.unit(), member);
@@ -1061,7 +1116,9 @@ function checkStateMethod(view file: SourceFile, view units: SourceUnits, view t
     } else if (inserts) { operation = stateInsertOperation(); }
     else if (file.matches(start, end, Bytes("seed"))) { operation = stateSeedOperation(); }
     else if (file.matches(start, end, Bytes("version"))) { operation = stateVersionOperation(); }
-    else if (file.matches(start, end, Bytes("watches"))) { rejectNode(use analysis, view tree, node, SourceIssue.UnsupportedScalarSource); }
+    else if (file.matches(start, end, Bytes("watches"))) {
+        return checkDependencyCall(view file, view units, view tree, use analysis, use facts, node, watchesKeyOperation(), state);
+    }
     else if (!file.matches(start, end, Bytes("has"))) { (use analysis).reject(SourceIssue.InvalidStateAccess, start, end); }
     const key = tree.second(node);
     const close = tree.end(node) - 1;
@@ -1072,12 +1129,7 @@ function checkStateMethod(view file: SourceFile, view units: SourceUnits, view t
         if (value < 0) { (use analysis).reject(SourceIssue.ExpectedToken, close, close + 1); }
         last = value;
     }
-    if (tree.next(last) >= 0) {
-        const unit = analysis.unit();
-        let token = member + 1;
-        while (units.tokenStart(unit, token) < tree.end(last)) { token = token + 1; }
-        (use analysis).reject(SourceIssue.ExpectedToken, units.tokenStart(unit, token), units.tokenEnd(unit, token));
-    }
+    if (tree.next(last) >= 0) { rejectStateCallTail(view units, view tree, use analysis, node, last); }
     const inside = analysis.stateContext() >= 0;
     if ((inserts && (!inside || analysis.inProperty())) || (inside && (operation === stateSeedOperation() || operation === stateVersionOperation()))) {
         const receiver = tree.first(tree.first(node));
@@ -1122,6 +1174,12 @@ function checkCall(view file: SourceFile, view units: SourceUnits, view tree: Sy
             if (state >= 0) { return checkStateMethod(view file, view units, view tree, use analysis, use facts, state, node, qualifier); }
             const member = tree.second(callee);
             const unit = analysis.unit();
+            if (tree.kind(base) === SyntaxKind.Name && file.matches(tree.start(base), tree.end(base), Bytes("state"))) {
+                const operation = dependencyOperation(nameBytes(view file, view units, unit, member));
+                if (operation >= 0) {
+                    return checkDependencyCall(view file, view units, view tree, use analysis, use facts, node, operation, -1);
+                }
+            }
             if (tree.kind(base) === SyntaxKind.Name && file.matches(tree.start(base), tree.end(base), Bytes("Buffer")) &&
                 file.matches(units.tokenStart(unit, member), units.tokenEnd(unit, member), Bytes("bytes"))) {
                     const capacity = tree.second(node);

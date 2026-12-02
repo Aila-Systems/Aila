@@ -1,3 +1,4 @@
+import { intersectsKeysOperation, watchesKeyOperation } from "../core/state_dependencies.aila";
 import { deniedStateKey, duplicateStateKey, failedStateProperty, stateBeforeHasOperation, stateBeforeSnapshotOperation,
     stateHasOperation, stateInsertOperation, stateSeedOperation } from "../core/state_operations.aila";
 import { stateEntryBefore, stateEntryField, stateEntryKey, stateEntryReplacement, transactionErrorField,
@@ -29,7 +30,8 @@ import { ScalarType, floatingType, integerWidth, unsignedType } from "../types/s
 import { SumKind, firstSumTag, isSumApplication, secondSumTag, sumHasPayload, sumIdentity } from "../types/sums.aila";
 import { truthMaybeTag, truthNoTag, truthYesTag } from "../types/truth.aila";
 import { CoreBranches } from "./branches.aila";
-import { beginStateTransaction, checkStateTransaction, emitStateObserver, requireStateValue as requireVisibleState,
+import { StateDependencyLowering } from "./state_dependencies.aila";
+import { beginStateTransaction, checkReadCaptureClosed, checkStateTransaction, emitStateObserver, requireStateValue as requireVisibleState,
     stateVisibleValue } from "./state_transactions.aila";
 
 record StateAccess { state: i64; key: i64; action: SyntaxKind; field: i64; }
@@ -44,6 +46,8 @@ class ScalarLowering {
     stateSlot: i64;
     stateExit: i64;
     observer: i64;
+    stateDependencies: StateDependencyLowering;
+    tracksReads: bool;
     overflow: i64;
     scopeDepth: i64;
     activeHandlers: i64;
@@ -54,7 +58,7 @@ class ScalarLowering {
     trackResources: bool;
     ownerScopes: HashMap<i64, i64>;
 
-    init(nodes: i64, base: i64, resources: bool) {
+    init(nodes: i64, base: i64, resources: bool, tracksReads: bool) {
         const branches = new CoreBranches(nodes);
         const functions = new HashMap<i64, i64> (nodes);
         const taskShapes = new HashMap<i64, i64> (nodes);
@@ -68,6 +72,8 @@ class ScalarLowering {
         self.stateSlot = -1;
         self.stateExit = -1;
         self.observer = -1;
+        self.stateDependencies = new StateDependencyLowering();
+        self.tracksReads = tracksReads;
         self.overflow = -1;
         self.scopeDepth = 0;
         self.activeHandlers = 0;
@@ -164,15 +170,36 @@ class ScalarLowering {
     public method transactionSlot(view self) -> i64 { return self.stateSlot; }
     public method transitionExit(view self) -> i64 { return self.stateExit; }
     public method unit(view self) -> i64 { return self.unitId; }
-    public method observeState(use self, use core: CoreProgram, first: i64) {
+    public method stateObservationSlots(view self) -> i64 {
+        if (self.tracksReads) { return 5; }
+        return 4;
+    }
+
+    public method observeState(use self, use core: CoreProgram, first: i64, isRead: bool) {
         if (self.observer < 0) { self.observer = (use self.branches).newLabel(); }
-        (use self.branches).invoke(use core, self.observer, first, 4);
+        const count = (view self).stateObservationSlots();
+        if (self.tracksReads) {
+            let flag = 0;
+            if (isRead) { flag = 1; }
+            emit(use core, CoreOperation.Lit, first + count - 1, flag, 0);
+        }
+        (use self.branches).invoke(use core, self.observer, first, count);
     }
     public method finishStateObserver(use self, use core: CoreProgram, use entries: List<i64>) {
         if (self.observer < 0) { return; }
         (use entries).append(core.instructionCount());
         (use self.branches).bind(view core, self.observer);
-        emitStateObserver(use core, use self.branches);
+        emitStateObserver(use core, use self.branches, self.tracksReads);
+    }
+    public method invokeStateDependency(use self, use core: CoreProgram, operation: i64, first: i64, count: i64) {
+        const label = (use self.stateDependencies).entry(use self.branches, operation);
+        (use self.branches).invoke(use core, label, first, count);
+    }
+    public method finishStateDependencies(use self, use core: CoreProgram, use entries: List<i64>) {
+        (use self.stateDependencies).emitRoutines(use core, use self.branches, use entries);
+    }
+    public method requireClosedReadCapture(use self, use core: CoreProgram, scratch: i64) {
+        if (self.tracksReads) { checkReadCaptureClosed(use core, use self.branches, self.stateSlot, scratch); }
     }
     public method visibleState(use self, use core: CoreProgram, entry: i64, target: i64) {
         stateVisibleValue(use core, use self.branches, entry, target);
@@ -756,14 +783,16 @@ function lowerStatePermission(view file: SourceFile, view tree: SyntaxTree, view
     (use lowering).bind(view core, allowed);
 }
 
-// Four contiguous arguments hold the transaction, state, evaluated key and shape.
-function observeState(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering, use core: CoreProgram, state: i64, first: i64) {
+// The observer receives the transaction, state, evaluated key, shape and an
+// optional read flag when the program uses capture.
+function observeState(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering, use core: CoreProgram,
+    state: i64, first: i64, isRead: bool) {
     const identity = facts.typeIdentity(tree.third(state));
     const shape = taskValueShape(view tree, view facts, use lowering, use core, ScalarType.I64, identity);
     emit(use core, CoreOperation.Mov, first, lowering.transactionSlot(), 0);
     emit(use core, CoreOperation.Lit, first + 1, state, 0);
     emit(use core, CoreOperation.Lit, first + 3, shape, 0);
-    (use lowering).observeState(use core, first);
+    (use lowering).observeState(use core, first, isRead);
 }
 
 function lowerTransactionAccess(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
@@ -776,11 +805,12 @@ function lowerTransactionAccess(view file: SourceFile, view tree: SyntaxTree, vi
     if (inserting) { action = SyntaxKind.StateInsert; }
     const access = StateAccess { state: state, key: key, action: action, field: -1 };
     const keySlot = target + 2;
-    (use lowering).requireSlot(target + 3, node);
+    const valueSlot = target + lowering.stateObservationSlots();
+    (use lowering).requireSlot(valueSlot - 1, node);
     lowerValue(view file, view tree, view facts, use lowering, use core, key, keySlot);
     lowerStatePermission(view file, view tree, view facts, use lowering, use core, access, keySlot, target + 3);
-    if (inserting) { lowerValue(view file, view tree, view facts, use lowering, use core, tree.next(key), target + 4); }
-    observeState(view tree, view facts, use lowering, use core, state, target);
+    if (inserting) { lowerValue(view file, view tree, view facts, use lowering, use core, tree.next(key), valueSlot); }
+    observeState(view tree, view facts, use lowering, use core, state, target, !inserting);
     const entry = coreResultSlot();
     if (operation === stateBeforeSnapshotOperation() || operation === stateBeforeHasOperation()) {
         emit(use core, CoreOperation.RecordGet, target, entry, stateEntryField(stateEntryBefore()));
@@ -791,7 +821,7 @@ function lowerTransactionAccess(view file: SourceFile, view tree: SyntaxTree, vi
         emit(use core, CoreOperation.Lit, target, duplicateStateKey(), 0);
         emit(use core, CoreOperation.Throw, target, 0, 0);
         (use lowering).bind(view core, absent);
-        emit(use core, CoreOperation.RecordPut, entry, target + 4, stateEntryField(stateEntryReplacement()));
+        emit(use core, CoreOperation.RecordPut, entry, valueSlot, stateEntryField(stateEntryReplacement()));
         emit(use core, CoreOperation.Lit, target, 0, 0);
     } else if (operation === stateHasOperation() || operation === stateBeforeHasOperation()) {
         invert(use core, target, target + 1);
@@ -806,11 +836,11 @@ function lowerChange(view file: SourceFile, view tree: SyntaxTree, view facts: S
     const readAccess = StateAccess { state: state, key: key, action: SyntaxKind.StateRead, field: -1 };
     const writeAccess = StateAccess { state: state, key: key, action: SyntaxKind.StateWrite, field: -1 };
     const keySlot = locals + 2;
-    (use lowering).requireSlot(locals + 3, node);
+    (use lowering).requireSlot(locals + lowering.stateObservationSlots() - 1, node);
     lowerValue(view file, view tree, view facts, use lowering, use core, key, keySlot);
     lowerStatePermission(view file, view tree, view facts, use lowering, use core, readAccess, keySlot, locals + 3);
     lowerStatePermission(view file, view tree, view facts, use lowering, use core, writeAccess, keySlot, locals + 3);
-    observeState(view tree, view facts, use lowering, use core, state, locals);
+    observeState(view tree, view facts, use lowering, use core, state, locals, true);
     emit(use core, CoreOperation.Mov, locals, coreResultSlot(), 0);
     (use lowering).visibleState(use core, locals, locals + 1);
     (use lowering).requireStateValue(use core, locals + 1, locals + 2);
@@ -876,11 +906,34 @@ function lowerStateAccess(view file: SourceFile, view tree: SyntaxTree, view fac
         } else { emit(use core, CoreOperation.StateRead, target, target, operation); }
     }
 
+function lowerStateDependency(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
+    const operation = facts.operationSelector(node);
+    let count = 1;
+    if (operation === watchesKeyOperation() || operation === intersectsKeysOperation()) {
+        const first = tree.second(node);
+        lowerValue(view file, view tree, view facts, use lowering, use core, first, target);
+        count = 2;
+        if (operation === watchesKeyOperation()) {
+            (use lowering).requireSlot(target + 2, node);
+            emit(use core, CoreOperation.Lit, target + 1, facts.callTarget(node), 0);
+            count = 3;
+        }
+        lowerValue(view file, view tree, view facts, use lowering, use core, tree.next(first), target + count - 1);
+    } else { emit(use core, CoreOperation.Mov, target, lowering.transactionSlot(), 0); }
+    (use lowering).invokeStateDependency(use core, operation, target, count);
+    emit(use core, CoreOperation.Mov, target, coreResultSlot(), 0);
+}
+
 function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
         const kind = facts.callKind(node);
         if (kind === ScalarCall.StateAccess) {
             lowerStateAccess(view file, view tree, view facts, use lowering, use core, node, target);
+            return;
+        }
+        if (kind === ScalarCall.StateDependency) {
+            lowerStateDependency(view file, view tree, view facts, use lowering, use core, node, target);
             return;
         }
         if (kind === ScalarCall.UserFunction || kind === ScalarCall.ObjectMethod) {
@@ -1470,7 +1523,8 @@ function usesResultSlot(view tree: SyntaxTree, view facts: ScalarFacts) -> bool 
     while (node < tree.count()) {
         const kind = tree.kind(node);
         if (functionDeclaration(kind) || kind === SyntaxKind.Constructor || methodDeclaration(kind) || kind === SyntaxKind.ProtocolMethod ||
-            kind === SyntaxKind.Try || kind === SyntaxKind.Spawn || comparedComposite(view tree, view facts, node) !== -1) { return true; }
+            kind === SyntaxKind.Try || kind === SyntaxKind.Spawn || facts.callKind(node) === ScalarCall.StateDependency ||
+            comparedComposite(view tree, view facts, node) !== -1) { return true; }
         node = node + 1;
     }
     return false;
@@ -1620,6 +1674,7 @@ function lowerTransitionEpilogue(view facts: ScalarFacts, use lowering: ScalarLo
         emit(use core, CoreOperation.Mov, coreResultSlot(), scratch, 0);
     }
     (use lowering).assertTransaction(use core, scratch);
+    (use lowering).requireClosedReadCapture(use core, scratch);
     emit(use core, CoreOperation.RecordGet, scratch, lowering.transactionSlot(), transactionHeadField());
     emit(use core, CoreOperation.StateCommit, scratch, scratch, 0);
 }
@@ -1724,7 +1779,8 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
     use core: CoreProgram, use entries: List<i64>) -> UnitDiagnostic {
         let base = 0;
         if (usesResultSlot(view tree, view facts)) { base = coreFirstArgumentSlot(); }
-        const lowering = new ScalarLowering(tree.count() + facts.protocolTargetCount(), base, usesDescriptorRuntime(view tree, view facts));
+        const lowering = new ScalarLowering(tree.count() + facts.protocolTargetCount(), base, usesDescriptorRuntime(view tree, view facts),
+            facts.tracksStateReads());
         const nativeWorkers = new List<i64> (tree.count());
         const noLoop = LoopLabels { head: -1, exit: -1, handlers: 0, scope: 0 };
         let unit = 0;
@@ -1831,6 +1887,7 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                 index = index + 1;
             }
             (use lowering).finishStateObserver(use core, use entries);
+            (use lowering).finishStateDependencies(use core, use entries);
             lowering.resolve(use core);
             return lowering.checkOwners(view units, view tree, view core, view entries);
         } catch (error) {
