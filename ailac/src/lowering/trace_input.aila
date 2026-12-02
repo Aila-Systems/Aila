@@ -1,13 +1,19 @@
 import { CoreOperation, instructionOpcode } from "../core/instructions.aila";
 import { CoreProgram } from "../core/program.aila";
 import { coreFirstArgumentSlot, coreResultSlot } from "../core/slots.aila";
+import { missingStateTransaction } from "../core/state_operations.aila";
+import { transactionErrorField } from "../core/state_transaction.aila";
 import { incompatibleTraceSchema, malformedTrace, traceNumberBytes, traceReadByteOperation,
     traceScalarBytes } from "../core/trace_format.aila";
 import { ScalarFacts } from "../semantics/scalar_facts.aila";
+import { stateHelperDeclaration } from "../semantics/state_contracts.aila";
 import { traceNestedRecord } from "../semantics/trace_schemas.aila";
 import { SyntaxTree } from "../syntax/tree.aila";
 import { CoreBranches } from "./branches.aila";
+import { MigrationRoutes } from "./migration_routes.aila";
+import { beginStateTransaction } from "./state_transactions.aila";
 import { TraceDeclaration, traceFields, traceFramePrefix } from "./trace_declaration.aila";
+import { beginMigrationReport, emitMigrationEnqueue, emitMigrationFlush } from "./trace_migration_reports.aila";
 import { emitTraceEnumCheck } from "./trace_values.aila";
 
 function emit(use core: CoreProgram, operation: CoreOperation, first: i64, second: i64, third: i64) {
@@ -124,12 +130,20 @@ function fieldWithNumber(view tree: SyntaxTree, view facts: ScalarFacts, declara
     return -1;
 }
 
+// The expected revision is zero for an outermost read. Both slots stay
+// live through header validation, payload decoding and migration calls.
+function revisionSlot() -> i64 { return coreFirstArgumentSlot(); }
+function journalSlot() -> i64 { return revisionSlot() + 1; }
+function payloadSlot() -> i64 { return journalSlot() + 1; }
+
 export class TraceInputLowering {
     readers: HashMap<i64, i64>;
     targets: List<i64>;
     wordReader: i64;
     wordCheck: i64;
     textCheck: i64;
+    enqueueReport: i64;
+    flushReports: i64;
 
     init(nodes: i64) {
         self.readers = new HashMap<i64, i64> (nodes);
@@ -137,6 +151,8 @@ export class TraceInputLowering {
         self.wordReader = -1;
         self.wordCheck = -1;
         self.textCheck = -1;
+        self.enqueueReport = -1;
+        self.flushReports = -1;
     }
 
     public method declareReader(use self, use branches: CoreBranches, target: i64) -> i64 {
@@ -157,21 +173,21 @@ export class TraceInputLowering {
     }
 
     method emitPayload(use self, view tree: SyntaxTree, view facts: ScalarFacts, use core: CoreProgram,
-        use branches: CoreBranches, source: i64, target: i64) {
+        use branches: CoreBranches, source: i64, target: i64) -> bool {
             // After selecting the wire version, the header temporaries are dead.
-            const result = coreFirstArgumentSlot();
+            const result = payloadSlot();
             const seen = result + 1;
             const remaining = seen + 1;
             const number = remaining + 1;
             const content = number + 1;
             const scratch = content + 1;
-            const step = scratch + 1;
+            const step = scratch + 2;  // leave the second nested-reader argument after scratch
             emit(use core, CoreOperation.RecordAllocate, result, facts.literal(target), 0);
             let field = tree.third(target);
             while (field >= 0) {
                 const shape = facts.publishedField(field);
                 if (fieldWithNumber(view tree, view facts, source, shape.number) < 0) {
-                    if (!shape.hasDefault) { rejectTrace(use core, scratch, incompatibleTraceSchema()); return; }
+                    if (!shape.hasDefault) { rejectTrace(use core, scratch, incompatibleTraceSchema()); return false; }
                     emit(use core, CoreOperation.Lit, scratch, shape.initial, 0);
                     emit(use core, CoreOperation.RecordPut, result, scratch, facts.literal(field));
                 }
@@ -215,7 +231,12 @@ export class TraceInputLowering {
                     const nestedSchema = facts.schemaAt(facts.schemaIndex(nested));
                     const nestedReader = (use self).declareReader(use branches, destination);
                     emit(use core, CoreOperation.Lit, scratch, u64Bits(nestedSchema.revision), 0);
-                    (use branches).invoke(use core, nestedReader, scratch, 1);
+                    let arguments = 1;
+                    if (self.enqueueReport >= 0) {
+                        emit(use core, CoreOperation.Mov, scratch + 1, journalSlot(), 0);
+                        arguments = 2;
+                    }
+                    (use branches).invoke(use core, nestedReader, scratch, arguments);
                     emit(use core, CoreOperation.Mov, content, coreResultSlot(), 0);
                 } else {
                     (view self).readWord(use core, use branches, traceScalarBytes(), scratch, content);
@@ -231,16 +252,76 @@ export class TraceInputLowering {
             emit(use core, CoreOperation.Sub, remaining, remaining, step);
             (use branches).jump(use core, next);
             (use branches).bind(view core, done);
-            emit(use core, CoreOperation.Mov, coreResultSlot(), result, 0);
-            emit(use core, CoreOperation.Ret, 0, 0, 0);
+            return true;
         }
 
-    method emitReader(use self, view tree: SyntaxTree, view facts: ScalarFacts, use core: CoreProgram,
-        use branches: CoreBranches, target: i64) {
-            const expected = coreFirstArgumentSlot();
-            const scratch = expected + 1;
+    method emitMigrationRoute(view self, view tree: SyntaxTree, view facts: ScalarFacts, view functions: HashMap<i64, i64>,
+        view routes: MigrationRoutes, use core: CoreProgram, use branches: CoreBranches, first: i64) {
+            const result = payloadSlot();
+            let step = first;
+            while (step >= 0) {
+                const binding = facts.migrationAt(step);
+                let arguments = 1;
+                if (stateHelperDeclaration(view tree, binding.callable)) {
+                    // A migration has no transaction. A helper can perform pure
+                    // work, but any actual access raises the configured fault.
+                    const transaction = result + 1;
+                    const scratch = transaction + 1;
+                    beginStateTransaction(use core, transaction, scratch);
+                    emit(use core, CoreOperation.Lit, scratch, missingStateTransaction(), 0);
+                    emit(use core, CoreOperation.RecordPut, transaction, scratch, transactionErrorField());
+                    arguments = 2;
+                }
+                match functions.get(binding.callable) {
+                    Some(label) { (use branches).invoke(use core, label, result, arguments); }
+                    None { throw -22; }
+                }
+                emit(use core, CoreOperation.Mov, result, coreResultSlot(), 0);
+                step = routes.step(facts.schemaIndex(binding.target));
+            }
+
+            // Do not enqueue a partial route if one of its handlers throws.
+            step = first;
+            const arguments = result + 1;
+            while (step >= 0) {
+                emit(use core, CoreOperation.Mov, arguments, journalSlot(), 0);
+                emit(use core, CoreOperation.Lit, arguments + 1, step, 0);
+                (use branches).invoke(use core, self.enqueueReport, arguments, 2);
+                step = routes.step(facts.schemaIndex(facts.migrationAt(step).target));
+            }
+        }
+
+    method finishReader(view self, use core: CoreProgram, use branches: CoreBranches) {
+        if (self.flushReports >= 0) {
+            const outer = (use branches).newLabel();
+            const done = (use branches).newLabel();
+            (use branches).jumpIfZero(use core, revisionSlot(), outer);
+            (use branches).jump(use core, done);
+            (use branches).bind(view core, outer);
+            (use branches).invoke(use core, self.flushReports, journalSlot(), 1);
+            (use branches).bind(view core, done);
+        }
+        emit(use core, CoreOperation.Mov, coreResultSlot(), payloadSlot(), 0);
+        emit(use core, CoreOperation.Ret, 0, 0, 0);
+    }
+
+    method emitReader(use self, view tree: SyntaxTree, view facts: ScalarFacts, view functions: HashMap<i64, i64>,
+        use core: CoreProgram, use branches: CoreBranches, target: i64) {
+            const expected = revisionSlot();
+            const scratch = payloadSlot();
             const version = scratch + 3;
-            const schema = facts.schemaAt(facts.schemaIndex(target));
+            const destination = facts.schemaIndex(target);
+            const schema = facts.schemaAt(destination);
+            const routes = new MigrationRoutes(view facts, destination);
+            if (self.enqueueReport >= 0) {
+                const start = (use branches).newLabel();
+                const ready = (use branches).newLabel();
+                (use branches).jumpIfZero(use core, expected, start);
+                (use branches).jump(use core, ready);
+                (use branches).bind(view core, start);
+                beginMigrationReport(use core, journalSlot(), scratch);
+                (use branches).bind(view core, ready);
+            }
             const prefix: TraceDeclaration = traceFramePrefix(schema.name);
             expectDeclaration(use core, use branches, view prefix, scratch, self.wordCheck, self.textCheck);
             (view self).readWord(use core, use branches, traceNumberBytes(), scratch, version);
@@ -261,7 +342,15 @@ export class TraceInputLowering {
                     (use branches).jumpIfZero(use core, scratch, advance);
                     const fields: TraceDeclaration = traceFields(view tree, view facts, source.declaration);
                     expectDeclaration(use core, use branches, view fields, scratch, self.wordCheck, self.textCheck);
-                    (use self).emitPayload(view tree, view facts, use core, use branches, source.declaration, target);
+                    const first = routes.step(index);
+                    let shape = target;
+                    if (first >= 0) { shape = source.declaration; }
+                    if ((use self).emitPayload(view tree, view facts, use core, use branches, source.declaration, shape)) {
+                        if (first >= 0) {
+                            (view self).emitMigrationRoute(view tree, view facts, view functions, view routes, use core, use branches, first);
+                        }
+                        (view self).finishReader(use core, use branches);
+                    }
                     (use branches).bind(view core, advance);
                 }
                 index = index + 1;
@@ -270,8 +359,8 @@ export class TraceInputLowering {
             rejectTrace(use core, scratch, incompatibleTraceSchema());
         }
 
-    public method emitReaders(use self, view tree: SyntaxTree, view facts: ScalarFacts, use core: CoreProgram,
-        use branches: CoreBranches, use entries: List<i64>) {
+    public method emitReaders(use self, view tree: SyntaxTree, view facts: ScalarFacts, view functions: HashMap<i64, i64>,
+        use core: CoreProgram, use branches: CoreBranches, use entries: List<i64>) {
             if (self.targets.length() === 0) { return; }
             self.wordReader = (use branches).newLabel();
             self.wordCheck = (use branches).newLabel();
@@ -285,13 +374,23 @@ export class TraceInputLowering {
             (use entries).append(core.instructionCount());
             (use branches).bind(view core, self.textCheck);
             emitExpectedText(use core, use branches);
+            if (facts.migrationCount() > 0) {
+                self.enqueueReport = (use branches).newLabel();
+                self.flushReports = (use branches).newLabel();
+                (use entries).append(core.instructionCount());
+                (use branches).bind(view core, self.enqueueReport);
+                emitMigrationEnqueue(use core, use branches);
+                (use entries).append(core.instructionCount());
+                (use branches).bind(view core, self.flushReports);
+                emitMigrationFlush(view facts, use core, use branches);
+            }
             let index = 0;
             while (index < self.targets.length()) {
                 const target = self.targets.at(index);
                 const label = (use self).declareReader(use branches, target);
                 (use entries).append(core.instructionCount());
                 (use branches).bind(view core, label);
-                (use self).emitReader(view tree, view facts, use core, use branches, target);
+                (use self).emitReader(view tree, view facts, view functions, use core, use branches, target);
                 index = index + 1;
             }
         }

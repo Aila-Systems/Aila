@@ -38,6 +38,7 @@ import { RecordCatalog } from "./records.aila";
 import { ObjectAccess, ScalarCall, ScalarFacts, nativeWindowCall, rawMemoryCall, streamRedirectCall } from "./scalar_facts.aila";
 import { StateKeyForm, StateKeyRelation, contractGrants, coversStateCall, coversStateImplementation, hasStateContext,
     stateGrantMatches, stateHelperDeclaration, stateKeyForm, stateKeyRelation, stateReadOnlyContract } from "./state_contracts.aila";
+import { checkSchemaMigration } from "./schema_migrations.aila";
 import { StateEffects } from "./state_effects.aila";
 import { verifyTraceSchema, verifyTraceSchemaHistory } from "./trace_schemas.aila";
 import { UnitSymbols, nameBytes } from "./unit_symbols.aila";
@@ -171,12 +172,22 @@ class ScalarAnalysis {
 
     public method enableStateEffects(use self) { (use self.effects).enable(); }
     public method stateEffectsEnabled(view self) -> bool { return self.effects.required(); }
-    public method recordExternalEffect(use self) { (use self.effects).addExternal(); }
+    public method recordExternalEffect(use self, offset: i64, operation: Bytes) {
+        (use self.effects).addExternal(self.unitId, offset, operation);
+    }
+    public method recordMutationEffect(use self, offset: i64, operation: Bytes) {
+        (use self.effects).addMutation(self.unitId, offset, operation);
+    }
+    public method tracksEffects(view self) -> bool { return self.effects.tracks(); }
     public method recordCallEffect(use self, target: i64) { (use self.effects).addCall(target); }
     public method recordStateEffectEdge(use self, method: i64, target: i64) { (use self.effects).addEdge(method, target); }
     public method permitsStateEffects(view self, view tree: SyntaxTree, node: i64) -> bool {
         return self.effects.permits(view tree, node);
     }
+    public method verifyMigration(view self, view units: SourceUnits, view tree: SyntaxTree,
+        view facts: ScalarFacts, index: i64) -> UnitDiagnostic {
+            return checkSchemaMigration(view units, view tree, view facts, view self.effects, index);
+        }
     public method stateContext(view self) -> i64 { return self.transaction; }
     public method inProperty(view self) -> bool { return self.propertyContext; }
     public method enterProperty(use self, node: i64, root: i64) {
@@ -982,15 +993,38 @@ function checkStateChange(view file: SourceFile, view units: SourceUnits, view t
     (use analysis).restore(saved);
 }
 
-function recordStateCallEffect(use analysis: ScalarAnalysis, view facts: ScalarFacts, node: i64) {
+function effectSpelling(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, unit: i64, callee: i64) -> Bytes {
+    if (tree.kind(callee) === SyntaxKind.Member) { return nameBytes(view file, view units, unit, tree.second(callee)); }
+    if (tree.kind(callee) === SyntaxKind.GeneratedCallee) { return tree.calleeName(callee); }
+    const start = tree.start(callee);
+    const length = tree.end(callee) - start;
+    const name = Buffer.bytes(length);
+    appendBytesRange(use name, file.bytes(), start, length);
+    return freeze(give name);
+}
+
+function recordCallEffects(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree,
+    use analysis: ScalarAnalysis, view facts: ScalarFacts, node: i64) {
+    if (!analysis.tracksEffects()) { return; }
     const call = facts.callKind(node);
+    const callee = tree.first(node);
     if (call === ScalarCall.UserFunction || call === ScalarCall.ObjectMethod) {
         (use analysis).recordCallEffect(facts.callTarget(node));
-    } else if (call === ScalarCall.Read || call === ScalarCall.Write || call === ScalarCall.WriteError || call === ScalarCall.FileCall ||
+    }
+    if ((call === ScalarCall.ObjectMethod || call === ScalarCall.SequenceCall || call === ScalarCall.TableCall) &&
+        tree.kind(callee) === SyntaxKind.Member) {
+        const receiver = ungroup(view tree, tree.first(callee));
+        if (tree.kind(receiver) === SyntaxKind.Ownership &&
+            accessMode(view file, view units, analysis.unit(), tree.first(receiver)) === ObjectAccess.Use) {
+            const member = tree.second(callee);
+            (use analysis).recordMutationEffect(units.tokenStart(analysis.unit(), member - 1), nameBytes(view file, view units, analysis.unit(), member));
+        }
+    }
+    if (call === ScalarCall.Read || call === ScalarCall.Write || call === ScalarCall.WriteError || call === ScalarCall.FileCall ||
         call === ScalarCall.SocketCall || call === ScalarCall.CommandCall || call === ScalarCall.RawHostCall || call === ScalarCall.ProcessExit ||
         call === ScalarCall.ProcessId || call === ScalarCall.TaskJoin || call === ScalarCall.CheckedTaskJoin || call === ScalarCall.SharedCellCall ||
         rawMemoryCall(call) || streamRedirectCall(call)) {
-            (use analysis).recordExternalEffect();
+            (use analysis).recordExternalEffect(tree.start(node), effectSpelling(view file, view units, view tree, analysis.unit(), callee));
         }
 }
 
@@ -1040,7 +1074,9 @@ function checkStateIndex(view file: SourceFile, view units: SourceUnits, view tr
     if (analysis.stateContext() >= 0) {
         const access = StateRequest { state: state, key: key, action: SyntaxKind.StateRead, field: -1, source: tree.first(node) };
         requireStateGrant(view file, view units, view tree, use analysis, view facts, access);
-    } else { (use analysis).recordExternalEffect(); }
+    } else if (analysis.tracksEffects()) {
+        (use analysis).recordExternalEffect(tree.start(node), stateName(view file, view units, view tree, view analysis, state));
+    }
     let operation = stateSnapshotOperation();
     if (qualifier === StateViewQualifier.Before) { operation = stateBeforeSnapshotOperation(); }
     (use facts).bindNativeCall(node, ScalarCall.StateAccess, operation);
@@ -1138,7 +1174,9 @@ function checkStateMethod(view file: SourceFile, view units: SourceUnits, view t
         let requested = SyntaxKind.StateRead;
         if (inserts) { requested = SyntaxKind.StateInsert; }
         requireStateGrant(view file, view units, view tree, use analysis, view facts, StateRequest { state: state, key: key, action: requested, field: -1, source: tree.first(tree.first(node)) });
-    } else { (use analysis).recordExternalEffect(); }
+    } else if (analysis.tracksEffects()) {
+        (use analysis).recordExternalEffect(tree.start(node), stateName(view file, view units, view tree, view analysis, state));
+    }
     if (value >= 0) {
         const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, value);
         requireType(view units, view tree, use analysis, view facts, value, typeOf(view facts, tree.third(state)), actual);
@@ -1161,7 +1199,7 @@ function checkTraceType(view units: SourceUnits, view tree: SyntaxTree, use anal
         (use analysis).rejectSubject(problem.issue, units.tokenStart(problem.unit, token), units.tokenEnd(problem.unit, token),
             facts.publishedField(problem.field).name);
     }
-    (use analysis).recordExternalEffect();
+    (use analysis).recordExternalEffect(tree.start(node), Bytes("trace"));
     (use facts).bindCall(node, value.identity);
 }
 
@@ -1216,7 +1254,7 @@ function checkCall(view file: SourceFile, view units: SourceUnits, view tree: Sy
                     if (tree.second(node) >= 0) {
                         rejectNode(use analysis, view tree, tree.second(node), SourceIssue.ExpectedToken);
                     }
-                    (use analysis).recordExternalEffect();
+                    (use analysis).recordExternalEffect(tree.start(node), Bytes("trace"));
                     (use facts).setCall(node, ScalarCall.TraceMore);
                     return primitiveType(ScalarType.I64);
                 }
@@ -1677,7 +1715,7 @@ function checkMemoryIndex(view file: SourceFile, view units: SourceUnits, view t
             rejectNode(use analysis, view tree, node, SourceIssue.UnsupportedScalarSource);
         }
         if (analysis.usesSafeMode()) { rejectNode(use analysis, view tree, base, SourceIssue.RawOperation); }
-        (use analysis).recordExternalEffect();
+        (use analysis).recordExternalEffect(tree.start(node), Bytes("memory"));
         checkWord(view file, view units, view tree, use analysis, use facts, tree.second(node));
     }
 
@@ -1879,12 +1917,12 @@ function checkValue(view file: SourceFile, view units: SourceUnits, view tree: S
             checkTraceType(view units, view tree, use analysis, use facts, node, valueType);
         } else if (kind === SyntaxKind.Call) {
             valueType = checkCall(view file, view units, view tree, use analysis, use facts, node);
-            recordStateCallEffect(use analysis, view facts, node);
+            recordCallEffects(view file, view units, view tree, use analysis, view facts, node);
         } else if (kind === SyntaxKind.TaskGroup) {
-            (use analysis).recordExternalEffect();
+            (use analysis).recordExternalEffect(tree.start(node), Bytes("join"));
             checkTaskGroup(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.Spawn) {
-            (use analysis).recordExternalEffect();
+            (use analysis).recordExternalEffect(tree.start(node), Bytes("spawn"));
             valueType = checkRawSpawn(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.Unary || kind === SyntaxKind.Binary) {
             valueType = checkOperator(view file, view units, view tree, use analysis, use facts, node);
@@ -2099,6 +2137,10 @@ function checkAssignment(view file: SourceFile, view units: SourceUnits, view tr
                 }
                 const actual = checkNumeric(view file, view units, view tree, use analysis, use facts, value);
                 requireType(view units, view tree, use analysis, view facts, value, expected, actual);
+                if (facts.constructorField(place) < 0) {
+                    const dot = units.tokenStart(analysis.unit(), tree.second(place) - 1);
+                    (use analysis).recordMutationEffect(dot, Bytes("objectWrite"));
+                }
                 return;
             }
             const draft = facts.draftReference(receiverNode);
@@ -2351,7 +2393,7 @@ function checkStatement(view file: SourceFile, view units: SourceUnits, view tre
         } else if (kind === SyntaxKind.Match) {
             checkMatch(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.TaskMatch) {
-            (use analysis).recordExternalEffect();
+            (use analysis).recordExternalEffect(tree.start(node), Bytes("spawn"));
             checkTaskMatch(view file, view units, view tree, use analysis, use facts, node);
         } else if (kind === SyntaxKind.If || kind === SyntaxKind.While) {
             const condition = tree.first(node);
@@ -2380,7 +2422,7 @@ function checkStatement(view file: SourceFile, view units: SourceUnits, view tre
             }
         } else if (kind !== SyntaxKind.Break && kind !== SyntaxKind.Continue && !functionDeclaration(kind) &&
             kind !== SyntaxKind.DistinctType && kind !== SyntaxKind.Record && !enumDeclaration(kind) && !objectDeclaration(kind) &&
-            kind !== SyntaxKind.Implementation && kind !== SyntaxKind.State && kind !== SyntaxKind.StateProperty &&
+            kind !== SyntaxKind.Implementation && kind !== SyntaxKind.State && kind !== SyntaxKind.StateProperty && kind !== SyntaxKind.Migration &&
             kind !== SyntaxKind.Import && kind !== SyntaxKind.Reexport) {
                 rejectNode(use analysis, view tree, node, SourceIssue.UnsupportedScalarSource);
             }
@@ -2798,6 +2840,26 @@ function collectRecord(view file: SourceFile, view units: SourceUnits, view tree
         (use facts).setType(declaration, ScalarType.I64, declaration);
     }
 
+function collectMigration(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, use analysis: ScalarAnalysis,
+    use facts: ScalarFacts, node: i64) {
+        const unit = analysis.unit();
+        const name = tree.third(node);
+        const spelling = nameBytes(view file, view units, unit, name);
+        const position = tree.start(tree.first(node));
+        const source = scalarAnnotation(view file, view units, view tree, use analysis, use facts, tree.first(node)).identity;
+        const target = scalarAnnotation(view file, view units, view tree, use analysis, use facts, tree.second(node)).identity;
+        const from = facts.schemaIndex(source);
+        const to = facts.schemaIndex(target);
+        if (from < 0 || to < 0 || facts.schemaAt(from).name !== facts.schemaAt(to).name ||
+            facts.schemaAt(from).revision >= facts.schemaAt(to).revision) {
+                (use analysis).rejectSubject(SourceIssue.InvalidMigration, position, position + 1, spelling);
+            }
+        const callable = analysis.findDefinition(view file, units.tokenStart(unit, name), units.tokenEnd(unit, name));
+        if (!(use facts).addMigration(source, target, callable, unit, position, spelling)) {
+            (use analysis).rejectSubject(SourceIssue.DuplicateMigration, position, position + 1, spelling);
+        }
+    }
+
 function terminatesBlock(view tree: SyntaxTree, node: i64) -> bool {
     const kind = tree.kind(node);
     if (kind === SyntaxKind.Return || kind === SyntaxKind.Throw) { return true; }
@@ -2979,7 +3041,8 @@ function checkCallableBody(view file: SourceFile, view units: SourceUnits, view 
         if (!analysis.inConstructor()) { result = typeOf(view facts, node); }
         (use analysis).setReturnType(result);
         const body = tree.third(node);
-        if (tree.third(callableSignature(view tree, node)) >= 0) { (use analysis).recordExternalEffect(); }
+        const effect = tree.third(callableSignature(view tree, node));
+        if (effect >= 0) { (use analysis).recordExternalEffect(units.tokenStart(analysis.unit(), effect), Bytes("io")); }
         checkBlock(view file, view units, view tree, use analysis, use facts, body, 0);
         if (!isPrimitive(result, ScalarType.I64) && !terminatesBlock(view tree, body)) {
             const name = tree.first(node);
@@ -3132,6 +3195,8 @@ export function checkScalarProgram(view graph: DependencyGraph, view units: Sour
                         (use facts).setType(child, ScalarType.I64, child);
                     } else if (objectDeclaration(tree.kind(child))) {
                         registerObjectDeclaration(view source, view units, view tree, use analysis, use facts, child);
+                    } else if (tree.kind(child) === SyntaxKind.Migration) {
+                        (use analysis).enableStateEffects();
                     }
                     child = tree.next(child);
                 }
@@ -3175,6 +3240,8 @@ export function checkScalarProgram(view graph: DependencyGraph, view units: Sour
                 while (child >= 0) {
                     if (tree.kind(child) === SyntaxKind.Implementation) {
                         checkConformance(view graph, view source, view units, view tree, use analysis, use facts, child);
+                    } else if (tree.kind(child) === SyntaxKind.Migration) {
+                        collectMigration(view source, view units, view tree, use analysis, use facts, child);
                     }
                     child = tree.next(child);
                 }
@@ -3198,7 +3265,7 @@ export function checkScalarProgram(view graph: DependencyGraph, view units: Sour
                     } else if (kind === SyntaxKind.StateProperty) {
                         checkStateProperty(view source, view units, view tree, use analysis, use facts, child);
                     } else if (unit !== 0 && kind !== SyntaxKind.DistinctType && kind !== SyntaxKind.Record && !enumDeclaration(kind) &&
-                        !protocolDeclaration(kind) && kind !== SyntaxKind.Implementation && kind !== SyntaxKind.State &&
+                        !protocolDeclaration(kind) && kind !== SyntaxKind.Implementation && kind !== SyntaxKind.State && kind !== SyntaxKind.Migration &&
                         kind !== SyntaxKind.Import && kind !== SyntaxKind.Reexport) {
                             rejectNode(use analysis, view tree, child, SourceIssue.UnsupportedScalarSource);
                         }
@@ -3206,6 +3273,12 @@ export function checkScalarProgram(view graph: DependencyGraph, view units: Sour
                 }
                 if (unit === 0) { checkBlock(view source, view units, view tree, use analysis, use facts, root, 0); }
                 unit = unit + 1;
+            }
+            let migration = 0;
+            while (migration < facts.migrationCount()) {
+                const report: UnitDiagnostic = analysis.verifyMigration(view units, view tree, view facts, migration);
+                if (!report.valid()) { return give report; }
+                migration = migration + 1;
             }
             if (analysis.stateEffectsEnabled()) { checkStateEffects(view units, view tree, use analysis); }
         } catch (error) {

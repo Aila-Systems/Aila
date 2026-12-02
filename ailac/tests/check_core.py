@@ -1335,6 +1335,163 @@ if ((position.vehicle as i64) !== 12 || (position.time as i64) !== 100) { fail()
     print(f"{profile}: {len(cases)} matching trace input diagnostics PASS", flush=True)
 
 
+def check_trace_migrations(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    seed = work / "seed"
+    source = work / "trace-migrations.aila"
+    writer = work / "migration-writer"
+    reference = work / "migration-reference"
+    image = work / f"migration-candidate{suffix}"
+
+    def frame(program, data=b""):
+        source.write_text(program)
+        expect(run(seed, *flags, "--safe", source, "-o", writer), 0)
+        sample = run(writer, input=data)
+        assert sample.returncode == 0 and not sample.stderr, sample
+        return sample.stdout
+
+    def compare(program, cases):
+        source.write_text(program)
+        expect(run(seed, *flags, "--safe", source, "-o", reference), 0)
+        expect(run(compiler, *flags, *target, "--safe", source, "-o", image), 0)
+        for data, status, output, report in cases:
+            for command in ((reference,), (*runner, image)):
+                outcome = run(*command, input=data)
+                assert (outcome.returncode, outcome.stdout, outcome.stderr) == (status, output, report), (
+                    command, data, outcome
+                )
+
+    old_pair = 'record OldPair schema "trace.pair" version 1 { left @1: i64, right @2: i64 }\n'
+    pair = frame(old_pair + "trace.write(OldPair { left: 11, right: 22 });")
+    chain = old_pair + """
+record PairWithSum schema "trace.pair" version 2 { left @1: i64, right @2: i64, sum @3: i64 }
+record Pair schema "trace.pair" version 3 { answer @4: i64 }
+migrate PairWithSum -> Pair using finish;
+migrate OldPair -> PairWithSum using total;
+if (trace.read(Pair).answer !== 33) { fail(); }
+function total(old: OldPair) -> PairWithSum { return PairWithSum { left: old.left, right: old.right, sum: old.left + old.right }; }
+function finish(old: PairWithSum) -> Pair { return Pair { answer: old.sum }; }
+"""
+    compare(chain, ((pair, 0, b"", b"migration trace.pair@1->2:total\nmigration trace.pair@2->3:finish\n"),))
+    compare(chain + """
+migrate OldPair -> Pair using direct;
+function direct(old: OldPair) -> Pair { return Pair { answer: old.left + old.right }; }
+""", ((pair, 0, b"", b"migration trace.pair@1->3:direct\n"),))
+    compare(chain.replace("version 3", "version 4") + """
+record OtherPair schema "trace.pair" version 3 { other @5: i64 }
+migrate OldPair -> OtherPair using alternative;
+migrate OtherPair -> Pair using finishAlternative;
+function alternative(old: OldPair) -> OtherPair { return OtherPair { other: old.left }; }
+function finishAlternative(old: OtherPair) -> Pair { return Pair { answer: old.other }; }
+""", ((pair, 0, b"", b"migration trace.pair@1->2:total\nmigration trace.pair@2->4:finish\n"),))
+    compare(chain.replace("return Pair { answer: old.sum };", "throw -777;"),
+            ((pair, 2, b"", b"uncaught exception: -777\n"),))
+
+    special_name = r"trace@:\t\\pair"
+    special_pair = frame(old_pair.replace("trace.pair", special_name) + "trace.write(OldPair { left: 11, right: 22 });")
+    escaped_report_name = rb"trace\x40\x3a\x09\x5cpair"
+    compare(chain.replace("trace.pair", special_name), ((special_pair, 0, b"", (
+        b"migration " + escaped_report_name + b"@1->2:total\n"
+        + b"migration " + escaped_report_name + b"@2->3:finish\n"
+    )),))
+
+    old_event = """
+record OldPoint schema "trace.point" version 1 { x @1: i64 }
+record OldSpeed schema "trace.speed" version 1 { value @1: i64 }
+record OldEvent schema "trace.event" version 1 { point @1: OldPoint, speed @2: OldSpeed, time @3: i64 }
+"""
+    event_writer = old_event + """
+trace.write(OldEvent { point: OldPoint { x: 65 }, speed: OldSpeed { value: read() }, time: 67 });
+"""
+    event = frame(event_writer, b"B")
+    rejected = run(writer, input=b"A")
+    assert rejected.returncode == 0 and not rejected.stderr, rejected
+    event_reader = old_event + """
+record Point schema "trace.point" version 2 { east @1: i64, zone @2: i64 }
+record Speed schema "trace.speed" version 2 { value @1: i64, unit @2: i64 }
+record Event schema "trace.event" version 2 { point @1: Point, speed @2: Speed, time @3: i64 }
+migrate OldPoint -> Point using addZone;
+migrate OldSpeed -> Speed using addUnit;
+function addZone(old: OldPoint) -> Point { return Point { east: old.x, zone: 1 }; }
+function addUnit(old: OldSpeed) -> Speed {
+    if (old.value === 65) { throw -778; }
+    return Speed { value: old.value, unit: 1 };
+}
+function readEvent() {
+    const event = trace.read(Event);
+    if (event.point.zone !== 1 || event.speed.unit !== 1) { fail(); }
+    write(event.point.east); write(event.speed.value); write(event.time);
+}
+"""
+    event_report = b"migration trace.point@1->2:addZone\nmigration trace.speed@1->2:addUnit\n"
+    compare(event_reader + "readEvent();", (
+        (event, 0, b"ABC", event_report),
+        (event[:-1], 2, b"", b"uncaught exception: -2001\n"),
+        (rejected.stdout, 2, b"", b"uncaught exception: -778\n"),
+    ))
+    # A failed final field number consumes that field number. Leave the rest
+    # of the stream positioned at the next full frame for the retry.
+    broken = event[:-12] + struct.pack("<I", 18)
+    compare(event_reader + """
+try { readEvent(); fail(); } catch (reason) { if (reason !== -2001) { throw reason; } }
+readEvent();
+""", ((broken + event, 0, b"ABC", event_report),))
+    compare(old_pair + """
+record Pair schema "trace.pair" version 2 { answer @4: i64 }
+record Snapshot { number: i64 }
+state Facts[i64]: Snapshot;
+Facts.seed(1, Snapshot { number: 33 });
+migrate OldPair -> Pair using upgrade;
+function upgrade(old: OldPair) -> Pair reads Facts[1] { return Pair { answer: Facts[1].number }; }
+trace.read(Pair);
+""", ((pair, 2, b"", b"uncaught exception: -2207\n"),))
+    print(f"{profile} {target[-1] if target else X86_TARGET}: AILTR migration routes and atomic frame reports match the oracle PASS", flush=True)
+
+    if target:
+        return
+    schemas = (old_pair + 'record Pair schema "trace.pair" version 2 { answer @4: i64 }\n')
+    migration = "migrate OldPair -> Pair using upgrade;\n"
+    effect = work / "migration-effect.aila"
+    effect.write_text("export function load() { return read(); }\n")
+    cases = (
+        (schemas + "migrate Pair -> OldPair using downgrade;", "SCHEMA005"),
+        (schemas + "migrate OldPair -> Pair upgrade;", "SCHEMA005"),
+        (migration + schemas, "AIL040"),
+        (schemas + "migrate Missing -> Pair using upgrade;", "AIL040"),
+        (schemas + migration + "migrate OldPair -> Pair using repeat;", "SCHEMA006"),
+        (schemas + migration, "SCHEMA008"),
+        (schemas + migration + "function upgrade(old: Pair) -> Pair { return old; }", "SCHEMA008"),
+        ('import { load } from "./migration-effect.aila";\n' + schemas + migration +
+         "function upgrade(old: OldPair) -> Pair { return Pair { answer: indirect() }; }\n"
+         "function indirect() { return load(); }", "SCHEMA007"),
+        (schemas + migration +
+         "function upgrade(old: OldPair) -> Pair { trace.write(old); return Pair { answer: old.left }; }", "SCHEMA007"),
+        (schemas + migration +
+         "function upgrade(old: OldPair) -> Pair { write(read()); return Pair { answer: old.left }; }", "SCHEMA007"),
+        (schemas + migration +
+         "function upgrade(old: OldPair) -> Pair { const data = new List<i64>(3); (use data).append(1); "
+         "return Pair { answer: data.at(0) }; }", "SCHEMA007"),
+        (schemas + migration +
+         "transition upgrade(old: OldPair) -> Pair { return Pair { answer: old.left }; }", "SCHEMA007"),
+        (schemas + migration +
+         "class Counter { initial: i64; init() { self.initial = read(); } "
+         "public method value(view self) { return self.initial; } }\n"
+         "function upgrade(old: OldPair) -> Pair { const data = new Counter(); return Pair { answer: data.value() }; }",
+         "SCHEMA007"),
+    )
+    for program, code in cases:
+        source.write_text(program + "\n")
+        observed = []
+        for tool in (seed, compiler):
+            image.write_bytes(b"previous output")
+            refused = run(tool, *flags, "--safe", "--diagnostics=json", source, "-o", image)
+            assert refused.returncode == 2 and not refused.stdout and image.read_bytes() == b"previous output", refused
+            diagnostic = json.loads(refused.stderr)
+            assert diagnostic["code"] == code and diagnostic["path"] == str(source), (program, diagnostic)
+            observed.append((diagnostic["range"]["start"], diagnostic["message"], diagnostic.get("related")))
+        assert observed[0] == observed[1], (program, observed)
+    print(f"{profile}: {len(cases)} matching migration diagnostics PASS", flush=True)
+
+
 def check_state_pressure(profile, work, compiler, flags):
     import resource
     import select
@@ -1595,6 +1752,7 @@ def check_source(profile, work, compiler):
     check_state_transitions(profile, work, compiler, flags)
     check_trace_outputs(profile, work, compiler, flags)
     check_trace_inputs(profile, work, compiler, flags)
+    check_trace_migrations(profile, work, compiler, flags)
     check_state_pressure(profile, work, compiler, flags)
     check_state_storage_reuse(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)
