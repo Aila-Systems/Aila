@@ -6178,7 +6178,9 @@ def check_safe_sources(profile, work, compiler, flags):
             ('import { bytesFromCells } from "std/bytes";', "SAFE002", "bytesFromCells", source),
             ('import { ffiPointer } from "std/ffi";', "SAFE002", "ffiPointer", source),
             ('import { openRead } from "std/bytes";', "SAFE003", "std/bytes", source),
+            ('import { readBytes } from "std/bytes";', "SAFE003", "std/bytes", source),
             ('import { tcp4 } from "std/socket";', "SAFE003", "std/socket", source),
+            ('import { parseIpv4 } from "std/socket";', "SAFE003", "std/socket", source),
             ('import { capture } from "std/command";', "SAFE003", "std/command", source),
         )
         for program, code, name, path in cases:
@@ -6215,6 +6217,13 @@ def check_safe_sources(profile, work, compiler, flags):
         assert diagnostic["code"] == "SAFE003" and "std/socket" in diagnostic["message"], diagnostic
         manifest.write_text(raw + 'trusted-adapters = ["std/bytes", "std/socket"]\n')
         expect(run(compiler, *flags, "--safe", "--manifest-path", manifest, "--check", source), 0)
+        helper.write_text('export { parseIpv4 } from "std/socket";\n'
+                          'export function invalid() { return missingCall(); }\n')
+        source.write_text('import { parseIpv4 } from "./helper.aila"; parseIpv4(Bytes("127.0.0.1"));')
+        rejected = run(compiler, *flags, "--safe", "--manifest-path", manifest, "--check", "--diagnostics=json", source)
+        assert rejected.returncode == 2 and not rejected.stdout, rejected
+        diagnostic = json.loads(rejected.stderr)
+        assert diagnostic["code"] == "AIL011" and diagnostic["path"] == str(helper), diagnostic
     print(f"{profile}: safe flag and manifest enforcement, SDK adapters and reference diagnostics on five targets PASS",
           flush=True)
 
