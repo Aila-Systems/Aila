@@ -43,6 +43,7 @@ LOWERED_VALUES = {
     "table-operation": 0,
     "bytes-operation": 0,
     "command-operation": 0,
+    "shared-cell-operation": 0,
 }
 
 
@@ -365,6 +366,46 @@ def check_compact_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
     print(f"{target}: compact masks preserve high slots, allow an empty frame and respect the depth guard PASS", flush=True)
 
 
+def check_shared_cell_runtime(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=()):
+    acquire, release, reserve, read, write, revision, notify, wait = range(8)
+    steps = []
+    for operation, operands, expected in (
+        (read, (0,), -22), (reserve, (512,), -22), (acquire, (), 0),
+        (acquire, (), -22), (read, (0,), -22), (reserve, (512,), 0),
+        (read, (511,), 0), (write, (511, 65), 0), (read, (512,), -22),
+        (reserve, (1024,), 0), (read, (511,), 65), (read, (1023,), 0),
+        (write, (-1, 0), -22), (release, (), 0), (release, (), -22),
+        (read, (511,), -22), (revision, (), 0), (notify, (), 0),
+        (revision, (), 1), (wait, (0, 0), -11), (wait, (1, 1), -110),
+    ):
+        steps.extend(("lit", 1 + index, value) for index, value in enumerate(operands))
+        steps.extend((("shared_cell_call", 0, 1, operation), ("lit", 3, expected),
+                      ("eq", 0, 0, 3), ("jz", 0, "bad")))
+    _, arguments = lower_sections(opcodes, ("main", *steps, "halt"), ("bad", "fail"))
+    image = work / "shared-cells"
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image), 0)
+
+    if not runner:
+        import resource
+
+        _, pressure = lower_sections(
+            opcodes,
+            ("main", ("shared_cell_call", 0, 1, acquire), ("lit", 1, 512),
+             ("shared_cell_call", 0, 1, reserve), ("jz", 0, "mapped"), "fail"),
+            ("mapped", ("lit", 1, 7), ("lit", 2, 65), ("shared_cell_call", 0, 1, write),
+             ("lit", 1, 134217728), ("shared_cell_call", 0, 1, reserve), ("lit", 3, -12),
+             ("eq", 0, 0, 3), ("jz", 0, "bad"), ("lit", 1, 7),
+             ("shared_cell_call", 0, 1, read), ("write", 0),
+             ("shared_cell_call", 0, 1, release), "halt"),
+            ("bad", "fail"),
+        )
+        expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *pressure), 0)
+        limit = 128 * 1024 * 1024
+        expect(run(image, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))), 0, stdout=b"A")
+    print(f"{profile} {target}: shared cell bounds, lock ownership, growth and revision waits PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
@@ -415,6 +456,9 @@ def check_lowered(profile, work, catalog):
         (("command_call", 0, 1, -1), b"invalid operands"),
         (("command_call", 0, 1, 11), b"invalid operands"),
         (("command_call", 0, 61, 10), b"invalid operands"),
+        (("shared_cell_call", 0, 1, -1), b"invalid operands"),
+        (("shared_cell_call", 0, 1, 8), b"invalid operands"),
+        (("shared_cell_call", 0, 63, 4), b"invalid operands"),
         (("raw_host_call", 0, 1, 3), b"invalid operands"),
         (("raw_host_call", 0, 61, 4), b"invalid operands"),
         (("resource_call", 2), b"target outside the instruction stream"),
@@ -453,6 +497,7 @@ def check_lowered(profile, work, catalog):
     expect(run(verifier, "--link", X86_TARGET, task_image, "-1", "-1", "-1", *task), 0)
     expect(run(task_image), 0, stdout=b"AZ")
     check_lowered_native(profile, work, verifier, opcodes)
+    check_shared_cell_runtime(profile, work, verifier, opcodes)
     check_native_invocation(profile, work, verifier, opcodes)
     check_native_records(profile, work, verifier, opcodes)
     if profile == "release":
@@ -4834,6 +4879,21 @@ def check_safe_sources(profile, work, compiler, flags):
           flush=True)
 
 
+def check_source_queues(profile, work, compiler, flags, *, target=(), runner=()):
+    with TemporaryDirectory(prefix="queue-sdk-", dir=work) as directory:
+        package = Path(directory)
+        manifest = package / "aila.toml"
+        manifest.write_text('[package]\nname = "queue-sdk"\nversion = "0.1.0"\nmode = "safe"\n')
+        source = package / "main.aila"
+        image = package / "program"
+        for name in ("job-queue", "semaphore"):
+            shutil.copyfile(ROOT.parent / f"stdlib/tests/{name}.aila", source)
+            for tool, target_args, prefix in ((work / "seed", (), ()), (compiler, target, runner)):
+                expect(run(tool, *target_args, *flags, "--manifest-path", manifest, source, "-o", image), 0)
+                expect(run(*prefix, image), 0)
+    print(f"{profile} {target[-1] if target else X86_TARGET}: SDK queue and semaphore behavior matches the reference", flush=True)
+
+
 def check_source_tasks(profile, work, compiler, flags, *, target=(), runner=()):
     threaded = ROOT.parent / "tests/native/threads.aila"
     source = work / "source-tasks.aila"
@@ -4938,6 +4998,7 @@ write(checked(1, 2, 3, 4, 5, 6, 7, 8));
     check_task_value_pressure(work, compiler, flags, target=target, runner=runner)
     check_task_descriptor_lifetimes(profile, work, compiler, flags, target=target, runner=runner)
     check_task_descriptor_pressure(work, compiler, flags, target=target, runner=runner)
+    check_source_queues(profile, work, compiler, flags, target=target, runner=runner)
     print(f"{profile} {target[-1] if target else X86_TARGET}: raw source tasks, staged arguments and {len(errors)} diagnostics PASS", flush=True)
 
 
@@ -6564,6 +6625,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_native_records(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_bytes(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_buffer(profile, work, verifier, opcodes, target=target, runner=runner)
+    check_shared_cell_runtime(profile, work, verifier, opcodes, target=target, runner=runner)
     check_owned_resource_diagnostics(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_command(profile, work, verifier, opcodes, target=target, runner=runner)
     check_argument_sources(profile, work, compiler, flags, target=("--target", target), runner=runner, typed=False)

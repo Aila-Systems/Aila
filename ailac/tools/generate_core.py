@@ -43,6 +43,7 @@ OPERANDS = {
     "table-operation": "TableOperation",
     "bytes-operation": "BytesOperation",
     "command-operation": "CommandOperation",
+    "shared-cell-operation": "SharedCellOperation",
 }
 TRANSFERS = {
     "next": "Next",
