@@ -298,7 +298,7 @@ def check_rewrite_self_host(options, work, sdk, command, environment):
 def check_rewrite(options, compiler, work):
     sys.path.insert(0, str(project / "ailac/tests"))
     from check_core import (
-        check_command_sources, check_directory_sources, check_file_sources, check_raw_process,
+        check_command_sources, check_directory_sources, check_file_sources, check_inheritance_sources, check_raw_process,
         check_socket_sources, check_source_tasks, flow_fixture,
     )
     from native_scalar_cases import SCALAR_CASES
@@ -339,6 +339,8 @@ def check_rewrite(options, compiler, work):
             linux_link(options, work, output, *text_and_relocation(obj))
 
         check_file_sources(profile, files, compiler, flags, runner=runner, fixture_compile=compile_for_runner)
+        check_inheritance_sources(profile, files, compiler, flags, target=("--target", target),
+                                  runner=runner, fixture_compile=compile_for_runner)
         check_directory_sources(profile, files, compiler, flags, runner=runner, fixture_compile=compile_for_runner)
         raw_work = files / "raw"
         raw_work.mkdir()

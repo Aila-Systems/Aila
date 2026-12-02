@@ -18,6 +18,7 @@ import { taskBufferShape, taskBytesShape, taskFileShape, taskLayoutChildField, t
     taskSocketShape } from "../core/task_values.aila";
 import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
 import { OwnerAction, OwnershipPlan, verifyOwnership } from "../semantics/ownership_flow.aila";
+import { virtualEntry } from "../semantics/protocols.aila";
 import { ObjectAccess, ScalarCall, ScalarFacts, nativeWindowCall, rawMemoryCall, streamRedirectCall } from "../semantics/scalar_facts.aila";
 import { nameBytes } from "../semantics/unit_symbols.aila";
 import { StateKeyRelation, contractGrants, stateGrantMatches, stateHelperDeclaration, stateKeyRelation } from "../semantics/state_contracts.aila";
@@ -50,6 +51,7 @@ record LoopLabels { head: i64; exit: i64; handlers: i64; scope: i64; }
 class ScalarLowering {
     branches: CoreBranches;
     functions: HashMap<i64, i64>;
+    virtualFunctions: HashMap<i64, i64>;
     taskShapes: HashMap<i64, i64>;
     firstLocal: i64;
     stateCallable: i64;
@@ -86,6 +88,7 @@ class ScalarLowering {
         const ownerScopes = new HashMap<i64, i64> (nodes);
         self.branches = give branches;
         self.functions = give functions;
+        self.virtualFunctions = new HashMap<i64, i64> (nodes);
         self.taskShapes = give taskShapes;
         self.firstLocal = base;
         self.stateCallable = -1;
@@ -392,6 +395,28 @@ class ScalarLowering {
         return self.functions.contains(identity);
     }
 
+    public method declareVirtualFunction(use self, method: i64) {
+        const label = (use self.branches).newLabel();
+        (use self.virtualFunctions).put(method, label);
+    }
+
+    public method hasVirtualFunction(view self, method: i64) -> bool { return self.virtualFunctions.contains(method); }
+
+    method virtualLabel(view self, method: i64) -> i64 {
+        match self.virtualFunctions.get(method) {
+            Some(label) { return label; }
+            None { throw -22; }
+        }
+    }
+
+    public method beginVirtualFunction(use self, view core: CoreProgram, method: i64) {
+        (use self.branches).bind(view core, self.virtualLabel(method));
+    }
+
+    public method invokeVirtual(use self, use core: CoreProgram, method: i64, first: i64, count: i64) {
+        (use self.branches).invoke(use core, self.virtualLabel(method), first, count);
+    }
+
     method functionLabel(view self, identity: i64) -> i64 {
         match self.functions.get(identity) {
             Some(label) { return label; }
@@ -467,7 +492,7 @@ function checkStagedBorrow(view tree: SyntaxTree, view facts: ScalarFacts, use l
         while (tree.kind(place) === SyntaxKind.Member || tree.kind(place) === SyntaxKind.Group) {
             place = tree.first(place);
         }
-        if (tree.kind(place) !== SyntaxKind.Name) { return; }
+        if (tree.kind(place) !== SyntaxKind.Name || facts.callTransfer(place)) { return; }
         const binding = facts.ownerBinding(place);
         if (binding >= 0) {
             (use lowering).ownerEvent(view core, binding, position, OwnerAction.Read);
@@ -684,7 +709,13 @@ function lowerUserCall(view file: SourceFile, view tree: SyntaxTree, view facts:
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64) {
         let child = tree.second(node);
         let count = 0;
-        if (facts.callKind(node) === ScalarCall.ObjectMethod) {
+        const kind = facts.callKind(node);
+        const hasReceiver = kind === ScalarCall.ObjectMethod || kind === ScalarCall.BaseInitializer || kind === ScalarCall.VirtualMethod;
+        if (kind === ScalarCall.BaseInitializer && facts.callTarget(node) < 0) {
+            emit(use core, CoreOperation.Lit, target, 0, 0);
+            return;
+        }
+        if (hasReceiver) {
             const receiver = tree.first(tree.first(node));
             lowerValue(view file, view tree, view facts, use lowering, use core, receiver, target);
             count = 1;
@@ -694,13 +725,18 @@ function lowerUserCall(view file: SourceFile, view tree: SyntaxTree, view facts:
             count = count + 1;
             child = tree.next(child);
         }
-        if (facts.callKind(node) === ScalarCall.ObjectMethod) {
+        if (hasReceiver) {
             checkStagedBorrow(view tree, view facts, use lowering, use core, tree.first(tree.first(node)), target);
         }
         checkStagedArguments(view tree, view facts, use lowering, use core, tree.second(node), target);
         let callee = facts.callTarget(node);
-        if (tree.kind(callee) === SyntaxKind.ProtocolMethod) {
-            const direct = facts.uniqueProtocolTarget(callee);
+        let runtimeVirtual: bool = false;
+        if (kind === ScalarCall.VirtualMethod) {
+            const direct = facts.uniqueDispatchTarget(virtualEntry(callee));
+            if (direct >= 0) { callee = direct; }
+            else { runtimeVirtual = true; }
+        } else if (tree.kind(callee) === SyntaxKind.ProtocolMethod) {
+            const direct = facts.uniqueDispatchTarget(callee);
             if (direct >= 0) { callee = direct; }
         }
         if (stateHelperDeclaration(view tree, callee)) {
@@ -708,7 +744,8 @@ function lowerUserCall(view file: SourceFile, view tree: SyntaxTree, view facts:
             emit(use core, CoreOperation.Mov, target + count, lowering.transactionSlot(), 0);
             count = count + 1;
         }
-        (use lowering).invoke(use core, callee, target, count);
+        if (runtimeVirtual) { (use lowering).invokeVirtual(use core, callee, target, count); }
+        else { (use lowering).invoke(use core, callee, target, count); }
         emit(use core, CoreOperation.Mov, target, coreResultSlot(), 0);
         trackResource(view lowering, use core, target, resourceKind(view tree, view facts, node), lowering.scope());
     }
@@ -1082,7 +1119,8 @@ function lowerCall(view file: SourceFile, view tree: SyntaxTree, view facts: Sca
             return;
         }
         if (kind === ScalarCall.TraceMore) { emit(use core, CoreOperation.TraceInput, target, traceMoreOperation(), 0); return; }
-        if (kind === ScalarCall.UserFunction || kind === ScalarCall.ObjectMethod) {
+        if (kind === ScalarCall.UserFunction || kind === ScalarCall.ObjectMethod || kind === ScalarCall.BaseInitializer ||
+            kind === ScalarCall.VirtualMethod) {
             lowerUserCall(view file, view tree, view facts, use lowering, use core, node, target);
             return;
         }
@@ -1222,7 +1260,9 @@ function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
                 (use lowering).assertTransaction(use core, target);
                 (use lowering).visibleState(use core, local, target);
             } else {
-                (use lowering).ownerEvent(view core, facts.ownerBinding(node), node, OwnerAction.Read);
+                let action = OwnerAction.Read;
+                if (facts.callTransfer(node)) { action = OwnerAction.Pass; }
+                (use lowering).ownerEvent(view core, facts.ownerBinding(node), node, action);
                 emit(use core, CoreOperation.Mov, target, local, 0);
             }
         }
@@ -1885,7 +1925,8 @@ function lowerCallable(view file: SourceFile, view tree: SyntaxTree, view facts:
         (use lowering).constructorBody(false);
     }
 
-function lowerProtocolDispatch(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering, use core: CoreProgram, method: i64) {
+function lowerMethodDispatch(view tree: SyntaxTree, view facts: ScalarFacts, use lowering: ScalarLowering, use core: CoreProgram,
+    method: i64, selector: i64) {
     const first = coreFirstArgumentSlot();
     const count = facts.parameterCount(method);
     let tag = first + count;
@@ -1893,11 +1934,11 @@ function lowerProtocolDispatch(view tree: SyntaxTree, view facts: ScalarFacts, u
     const scratch = tag + 1;
     emit(use core, CoreOperation.RecordGet, tag, first, resourceTagField());
     let index = 0;
-    while (index < facts.protocolTargetCount()) {
-        if (facts.protocolSelector(index) === method) {
+    while (index < facts.dispatchTargetCount()) {
+        if (facts.dispatchSelector(index) === selector) {
             const next = (use lowering).label();
-            branchIfDifferent(use lowering, use core, tag, scratch, facts.protocolClass(index), next);
-            const implementation = facts.protocolImplementation(index);
+            branchIfDifferent(use lowering, use core, tag, scratch, facts.dispatchClass(index), next);
+            const implementation = facts.dispatchImplementation(index);
             let arguments = count;
             if (stateHelperDeclaration(view tree, implementation)) { arguments = arguments + 1; }
             (use lowering).invoke(use core, implementation, first, arguments);
@@ -1906,7 +1947,7 @@ function lowerProtocolDispatch(view tree: SyntaxTree, view facts: ScalarFacts, u
         }
         index = index + 1;
     }
-    // Checked conversions always supply a tag present in this dispatch.
+    // Checked conversions and upcasts supply a tag present in the dispatch table.
     emit(use core, CoreOperation.Lit, tag, -22, 0);
     emit(use core, CoreOperation.Throw, tag, 0, 0);
 }
@@ -1945,7 +1986,7 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
     use core: CoreProgram, use entries: List<i64>, replay: ReplayMode, capturePath: Bytes, view bindings: OracleBindings) -> UnitDiagnostic {
         let base = 0;
         if (usesResultSlot(view tree, view facts)) { base = coreFirstArgumentSlot(); }
-        const lowering = new ScalarLowering(tree.count() + facts.protocolTargetCount(), base, usesDescriptorRuntime(view tree, view facts),
+        const lowering = new ScalarLowering(tree.count() + facts.dispatchTargetCount(), base, usesDescriptorRuntime(view tree, view facts),
             facts.tracksStateReads(), replay, capturePath);
         const nativeWorkers = new List<i64> (tree.count());
         const noLoop = LoopLabels { head: -1, exit: -1, handlers: 0, scope: 0 };
@@ -1962,10 +2003,15 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                     const identity = facts.typeIdentity(tree.third(comparison));
                     if (identity >= 0) { declareCompositeEquality(view tree, view facts, use lowering, identity); }
                 }
-                if (facts.callKind(comparison) === ScalarCall.ObjectMethod) {
+                if (facts.callKind(comparison) === ScalarCall.VirtualMethod) {
+                    const callee = facts.callTarget(comparison);
+                    if (!lowering.hasVirtualFunction(callee) && facts.uniqueDispatchTarget(virtualEntry(callee)) < 0) {
+                        (use lowering).declareVirtualFunction(callee);
+                    }
+                } else if (facts.callKind(comparison) === ScalarCall.ObjectMethod) {
                     const callee = facts.callTarget(comparison);
                     if (tree.kind(callee) === SyntaxKind.ProtocolMethod && !lowering.hasFunction(callee) &&
-                        facts.uniqueProtocolTarget(callee) < 0) {
+                        facts.uniqueDispatchTarget(callee) < 0) {
                         (use lowering).declareFunction(callee);
                     }
                 }
@@ -2026,6 +2072,11 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                         while (member >= 0) {
                             if (tree.kind(member) !== SyntaxKind.Field) {
                                 lowerCallable(view source, view tree, view facts, use lowering, use core, use entries, member, noLoop);
+                                if (lowering.hasVirtualFunction(member)) {
+                                    (use lowering).beginVirtualFunction(view core, member);
+                                    (use entries).append(core.instructionCount());
+                                    lowerMethodDispatch(view tree, view facts, use lowering, use core, member, virtualEntry(member));
+                                }
                             }
                             member = tree.next(member);
                         }
@@ -2039,7 +2090,7 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
                             if (lowering.hasFunction(method)) {
                                 (use lowering).beginFunction(view core, method);
                                 (use entries).append(core.instructionCount());
-                                lowerProtocolDispatch(view tree, view facts, use lowering, use core, method);
+                                lowerMethodDispatch(view tree, view facts, use lowering, use core, method, method);
                             }
                             method = tree.next(method);
                         }

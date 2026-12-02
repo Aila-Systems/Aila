@@ -2258,6 +2258,7 @@ def check_source(profile, work, compiler):
     check_state_storage_reuse(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)
     check_class_sources(profile, work, compiler, flags)
+    check_inheritance_sources(profile, work, compiler, flags)
     check_protocol_sources(profile, work, compiler, flags)
     check_method_effects(profile, work, compiler, flags)
     check_object_ownership(profile, work, compiler, flags)
@@ -3494,6 +3495,112 @@ write(65);
     print(f"{profile}: {len(cases)} differential class programs and {len(errors)} diagnostics PASS", flush=True)
 
 
+def check_inheritance_sources(profile, work, compiler, flags, *, target=(), runner=(), suffix="", fixture_compile=None):
+    source = work / "inheritance.aila"
+    seed = work / "seed"
+    binary = work / ("inheritance" + suffix)
+    reference = work / "reference-inheritance"
+    (work / "base-class.aila").write_text("""export open class Base {
+    value: i64;
+    init(value: i64) { if (value < 0) { throw 67; } self.value = value; }
+    public method read(view self) -> i64 { return self.value; }
+    public method finish(take self) -> i64 { return self.value; }
+}
+""")
+    (work / "base-facade.aila").write_text('export { Base as Parent } from "./base-class.aila";\n')
+    cases = (
+        ("""import { Parent } from "./base-facade.aila";
+open class Middle extends Parent {
+    middle: i64;
+    init(value: i64) { super.init(value); self.middle = value + 1; }
+    public method second(view self) -> i64 { return self.middle; }
+}
+class Leaf extends Middle {
+    leaf: i64;
+    init(value: i64) { super.init(value); self.leaf = value + 2; }
+    public method last(view self) -> i64 { return self.leaf; }
+    public method consume(take self) -> i64 { return super.finish(); }
+}
+function readBase(view item: Parent) -> i64 { return item.read(); }
+const a = new Leaf(65);
+write(readBase(view a)); write(a.second()); write(a.last());
+try { const rejected = new Leaf(-1); fail(); } catch (reason) { write(reason); }
+write((give a).consume());
+""", b"ABCCA", b""),
+        ("""protocol P { method read(view self) -> i64; }
+open class Base {
+    init() {}
+    public virtual method read(view self) -> i64 { return 65; }
+}
+impl P for Base;
+class Child extends Base {
+    init() { super.init(); }
+    public override method read(view self) -> i64 { return super.read() + 1; }
+}
+class Other extends Base { init() { super.init(); } }
+function asBase(view item: Base) -> i64 { return item.read(); }
+function asProtocol(view item: P) -> i64 { return item.read(); }
+const a = new Base();
+const b = new Child();
+const c = new Other();
+write(asBase(view a)); write(asBase(view b)); write(asBase(view c));
+write(asProtocol(view a)); write(asProtocol(view b)); write(asProtocol(view c));
+""", b"ABAABA", b""),
+        ((ROOT.parent / "tests/native/object-state.aila").read_text(),
+         b"state contracts through virtual calls ok\n", b"StateProperty: positive\n"),
+    )
+    for program, stdout, stderr in cases:
+        source.write_text(program)
+        expect(run(seed, *flags, source, "-o", reference), 0)
+        if fixture_compile is None:
+            expect(run(compiler, *flags, *target, source, "-o", binary), 0)
+        else:
+            fixture_compile(compiler, source, binary, *flags)
+        for result in (run(reference), run(*runner, binary)):
+            assert (result.returncode, result.stdout, result.stderr) == (0, stdout, stderr), result
+    print(f"{profile} {target[-1] if target else X86_TARGET}: {len(cases)} differential inheritance programs PASS", flush=True)
+    if target:
+        return
+
+    errors = (
+        ("class Child extends Missing { init() { super.init(); } }", "AIL040"),
+        ("class Base {} class Child extends Base { init() { super.init(); } }", "OOP021"),
+        ("open class A extends B { init() { super.init(); } } open class B extends A { init() { super.init(); } }", "OOP022"),
+        ("open class Base {} class Child extends Base {}", "OOP023"),
+        ("open class Base {} class Child extends Base { init() { const n = 1; super.init(); } }", "OOP023"),
+        ("class Child { init() { super.init(); } }", "OOP024"),
+        ("""open class Base { public method finish(take self) -> i64 { return 65; } }
+class Child extends Base { init() { super.init(); } public method finishBase(take self) { super.finish(); } }""", "OOP025"),
+        ("open class Base {} class Child extends Base { init() { super.init(1); } }", "AIL012"),
+        ("""open class Base { value: i64; init() { self.value = 0; } }
+class Child extends Base { value: i64; init() { super.init(); self.value = 1; } }""", "OOP003"),
+        ("""open class Base { value: i64; init() { self.value = 0; } }
+class Child extends Base { init() { super.init(); } public method read(view self) { return self.value; } }""", "OOP004"),
+        ("""open class Base { public method run(view self) {} }
+class Child extends Base { init() { super.init(); } public method run(view self) {} }""", "OOP026"),
+        ("""open class Base { public method run(view self) {} }
+class Child extends Base { init() { super.init(); } public override method run(view self) {} }""", "OOP027"),
+        ("""open class Base { public virtual method run(view self) {} }
+class Child extends Base { init() { super.init(); } public override method run(use self) {} }""", "OOP028"),
+        ("""open class Base { public virtual method run(view self) {} }
+class Child extends Base { init() { super.init(); } public override method run(view self) io {} }""", "OOP036"),
+        ("open class A {} open class B {} class C extends A, B { init() { super.init(); } }", "OOP029"),
+    )
+    for program, code in errors:
+        source.write_text(program + "\n")
+        previous = binary.read_bytes()
+        results = [run(tool, *flags, "--diagnostics=json", source, "-o", binary) for tool in (seed, compiler)]
+        for result in results:
+            assert result.returncode == 2 and not result.stdout, result
+        expected, actual = (json.loads(result.stderr) for result in results)
+        assert expected["code"] == code, expected
+        for field in ("path", "code", "message", "related"):
+            assert actual.get(field) == expected.get(field), (program, field, actual, expected)
+        assert actual["range"]["start"] == expected["range"]["start"], (program, actual, expected)
+        assert binary.read_bytes() == previous, binary
+    print(f"{profile}: {len(errors)} matching inheritance diagnostics PASS", flush=True)
+
+
 def check_method_effects(profile, work, compiler, flags):
     source = work / "method-effects.aila"
     seed = work / "seed"
@@ -3535,6 +3642,19 @@ class Check { public method inspect(view self) { const result = new Created(); }
         (protocol + """class Loud { public method probe(view self) io { write(65); } }
 impl P for Loud;
 """ + caller, ("external effect 'P#virtual#probe'", "calls 'probe'")),
+        ("""open class Base { public virtual method send(view self) io { write(65); } }
+class Check { public method inspect(view self, view value: Base) { value.send(); } }
+""", ("external effect 'Base#virtual#send'", "calls 'send'")),
+        ("""open class Base { public virtual method send(view self) io { write(65); } }
+class Check extends Base {
+    init() { super.init(); }
+    public method inspect(view self) { super.send(); }
+}
+""", ("external effect 'write'", "calls 'send'")),
+        ("""open class Base { init() { write(65); } }
+class Child extends Base { init() { super.init(); } }
+class Check { public method inspect(view self) { const result = new Child(); } }
+""", ("external effect 'write'", "calls 'init'", "calls 'Child#init'", "calls 'Child'")),
     )
     targets = (X86_TARGET, "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
                "x86_64-pc-windows-msvc", "aarch64-apple-darwin")
