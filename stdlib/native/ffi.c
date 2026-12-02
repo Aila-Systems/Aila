@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ffi-abi.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -690,7 +691,7 @@ AILA_FFI_EXPORT
 int64_t aila_ffi_dispatch(int64_t operation, int64_t first, int64_t second, int64_t *core)
 {
     switch (operation) {
-    case 0: exit((int)first);
+    case AILA_FFI_EXIT: exit((int)first);
     case 1: last_error[0] = 0; return open_library(core, first);
     case 2: last_error[0] = 0; return lookup_symbol(core, first, second);
     case 3: return invoke(core, first);

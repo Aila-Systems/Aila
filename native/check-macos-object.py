@@ -59,8 +59,10 @@ def linux_link(options, work, image, text, branch, alignment, ffi=False):
         f'.incbin {name}, {branch + 4}\n.section .note.GNU-stack,"",%progbits\n'
     )
     flags = ("-DAILA_DARWIN_FFI",) if ffi else ()
+    libraries = ("-ldl",) if ffi else ()
     invoke(options.linux_cc, "-std=c11", "-O2", "-pthread", "-Wall", "-Wextra", "-Werror", *flags,
-           runtime, runtime.with_name("darwin-sockets.c"), runtime.with_name("darwin-tasks.c"), assembly, "-o", image)
+           runtime, runtime.with_name("darwin-sockets.c"), runtime.with_name("darwin-tasks.c"), assembly,
+           *libraries, "-o", image)
 
 
 def check_executable(image):
@@ -75,6 +77,10 @@ def check_executable(image):
         position += size
     assert {0xE, 0x1D, 0x80000028}.issubset(kinds)  # DYLINKER, CODE_SIGNATURE, MAIN
     assert b"/usr/lib/libSystem.B.dylib\0" in data
+
+
+def check_dylib(image):
+    assert struct.unpack_from("<4I", image.read_bytes()) == (0xFEEDFACF, 0x0100000C, 0, 6), image
 
 
 def check_native_driver(options, compiler, work, hello):
@@ -120,7 +126,7 @@ def check_native_driver(options, compiler, work, hello):
 
 def check_macos_ffi(options, compiler, work, sdk, environment):
     environment = dict(environment, AILA_DARWIN_LIBFFI=options.ffi_sysroot,
-                       AILA_AARCH64_SYSROOT=options.sysroot,
+                       AILA_AARCH64_SYSROOT=options.sysroot, QEMU_LD_PREFIX=options.sysroot,
                        AARCH64_CC=options.linux_cc, AARCH64_CXX=options.linux_cxx)
     compile_ffi = project / "stdlib/native/build-ffi.sh"
     bridge_source = project / "stdlib/native/ffi.c"
@@ -139,7 +145,14 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
         invoke("sh", compile_ffi, target_flag, bridge_source, target_bridge, env=environment)
         invoke("sh", compile_ffi, target_flag, shared_test, target_library, "cpp", env=environment)
     for dylib in (bridge, library):
-        assert struct.unpack_from("<4I", dylib.read_bytes()) == (0xFEEDFACF, 0x0100000C, 0, 6)
+        check_dylib(dylib)
+    missing_bridge = raw / "missing bridge"
+    missing_bridge.mkdir()
+    missing_source = raw / "missing-bridge.aila"
+    missing_source.write_text('import { ffiOpen } from "std/ffi";\n'
+                              'copyBytes(0, "libfixture.dylib\\0");\n'
+                              'if (ffiOpen(0) !== -2) { fail(); }\n'
+                              'write("missing bridge\\n");\n')
 
     def object_file(source, *flags):
         obj = raw / "ffi.o"
@@ -149,7 +162,9 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
     def run_ffi(obj, folder, *arguments):
         image = folder / "posix-program"
         linux_link(options, work, image, *text_and_relocation(obj), ffi=True)
-        return invoke(options.qemu, "-L", options.sysroot, image, *arguments).stdout
+        result = invoke(options.qemu, "-L", options.sysroot, image, *arguments)
+        assert not result.stderr, result
+        return result.stdout
 
     for profile in ((), ("--release",)):
         obj = object_file(project / "tests/native/ffi.aila", *profile)
@@ -157,7 +172,8 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
         invoke("sh", project / "native/link-macos.sh", obj, macho, "--ffi", env=environment)
         check_executable(macho)
         expected = bytes(65 + index % 26 for index in range(22000)) + b"C++ finalizer\n"
-        assert run_ffi(obj, posix, linux_library) == expected
+        assert run_ffi(obj, posix, linux_library, "libc.so.6") == expected
+        assert run_ffi(object_file(missing_source, *profile), missing_bridge) == b"missing bridge\n"
 
     app = work / "пакет FFI"
     shutil.copytree(project / "native/fixtures/macos-ffi-sdk", app)
@@ -184,9 +200,8 @@ def check_macos_ffi(options, compiler, work, sdk, environment):
     build()
     entry = app / "target/release/darwin-ffi"
     published = entry.resolve()
-    assert (published.parent / bridge.name).is_file()
-    assert (published.parent / "libupper.dylib").is_file()
-    assert (published.parent / "libsuffix.dylib").is_file()
+    for name in (bridge.name, "libupper.dylib", "libsuffix.dylib"):
+        check_dylib(published.parent / name)
     check_executable(published)
     build()
     assert entry.resolve() == published
@@ -249,6 +264,8 @@ def check_rewrite_driver(options, compiler, work, environment):
     assert "package" in json.loads(rejected.stderr)["message"], rejected
     assert linux_image.read_bytes() == previous
     print("ailac Darwin host paths, symlinked SDK and independent native cross-builds passed via the POSIX fixture.")
+    if options.ffi_sysroot:
+        check_macos_ffi(options, compiler, work, sdk, environment)
     if options.self_host:
         check_rewrite_self_host(options, work, sdk, command, environment)
 
@@ -383,7 +400,7 @@ def main():
     parser.add_argument("--zig", help="also check the native compiler driver with actual Darwin libc")
     parser.add_argument("--rewrite", action="store_true", help="check the compiler from ailac/ and the Darwin runtime")
     parser.add_argument("--self-host", action="store_true", help="also compare stages 2 and 3 through the Darwin POSIX fixture")
-    parser.add_argument("--ffi-sysroot")
+    parser.add_argument("--ffi-sysroot", help="also check FFI using an arm64 macOS libffi installation")
     parser.add_argument("--linux-cxx")
     options = parser.parse_args()
     if options.self_host and not options.rewrite:

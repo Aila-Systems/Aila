@@ -29,6 +29,7 @@
 #include "darwin-runtime.h"
 #if defined(AILA_DARWIN_FFI)
 #include <dlfcn.h>
+#include "ffi-abi.h"
 #endif
 
 // The entry installs its execution stack from a separate bootstrap stack so
@@ -458,8 +459,12 @@ static int64_t executable_path(char *output, size_t capacity)
 #if defined(AILA_DARWIN_FFI)
 static int64_t ffi_call(int64_t operation, int64_t first, int64_t second, int64_t *core)
 {
-    typedef int64_t (*dispatch)(int64_t, int64_t, int64_t, int64_t *);
-    static dispatch bridge;
+    // Darwin executables already use libc to exit and run registered finalizers.
+    if (operation == AILA_FFI_EXIT)
+        exit((int)first);
+
+    static _Atomic(aila_ffi_dispatch_fn) loaded_bridge;
+    aila_ffi_dispatch_fn bridge = atomic_load_explicit(&loaded_bridge, memory_order_acquire);
     if (bridge == NULL) {
         static const char library[] = "libaila-ffi.dylib";
         char path[4096];
@@ -472,10 +477,16 @@ static int64_t ffi_call(int64_t operation, int64_t first, int64_t second, int64_
         void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (handle == NULL)
             return -2;
-        bridge = (dispatch)dlsym(handle, "aila_ffi_dispatch");
+        bridge = (aila_ffi_dispatch_fn)dlsym(handle, "aila_ffi_dispatch");
         if (bridge == NULL) {
             dlclose(handle);
             return -2;
+        }
+        aila_ffi_dispatch_fn previous = NULL;
+        if (!atomic_compare_exchange_strong_explicit(&loaded_bridge, &previous, bridge,
+                                                     memory_order_acq_rel, memory_order_acquire)) {
+            dlclose(handle);
+            bridge = previous;
         }
     }
     return bridge(operation, first, second, core);
