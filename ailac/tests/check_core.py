@@ -1492,6 +1492,63 @@ trace.read(Pair);
     print(f"{profile}: {len(cases)} matching migration diagnostics PASS", flush=True)
 
 
+def check_transition_contracts(profile, work, compiler, flags):
+    seed = work / "seed"
+    source = work / "transition-contracts.aila"
+    source.write_text("""
+import { first } from "./first-transition.aila";
+import { other } from "./other-transition.aila";
+record Row { left: i64, right: i64 }
+record Key { vehicle: i64 }
+state Rows[i64]: Row;
+transition update(key: Key, earlier: i64)
+    reads Rows[-1], Rows[key.vehicle], Rows[earlier]
+    inserts Rows[3]
+    writes Rows[key.vehicle].{left,right}
+{ return 0; }
+property guard on update(fix, previous) require true;
+property invariant on update(fix, previous) require true;
+first(); other();
+""")
+    for role in ("first", "other", "leaf"):
+        imported = 'import { leaf } from "./leaf-transition.aila";\n' if role == "first" else ""
+        (work / f"{role}-transition.aila").write_text(
+            imported + "record Row { value: i64 }\nstate Values[i64]: Row;\n"
+            f"export transition {role}() reads Values[3] {{ return 0; }}\n"
+        )
+    expected = b"""update writes Rows[$1.vehicle].right
+update writes Rows[$1.vehicle].left
+update inserts Rows[3]
+update reads Rows[$2]
+update reads Rows[$1.vehicle]
+update reads Rows[-1]
+property update.guard
+property update.invariant
+first-transition.aila::first reads Values[3]
+other-transition.aila::other reads Values[3]
+leaf-transition.aila::leaf reads Values[3]
+"""
+    targets = (
+        X86_TARGET, "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc", "aarch64-apple-darwin",
+    )
+    for target in targets:
+        for tool in (seed, compiler):
+            expect(run(tool, *flags, "--target", target, "--safe", "--contracts", source), 0, stdout=expected)
+    manifest = ROOT.parent / "examples/state-transport/aila.toml"
+    options = (*flags, "--contracts", "--package", "--manifest-path", manifest)
+    oracle = run(seed, *options)
+    assert oracle.returncode == 0 and not oracle.stderr and b"property transport.aila::" in oracle.stdout, oracle
+    expect(run(compiler, *options), 0, stdout=oracle.stdout)
+
+    source.write_text(source.read_text().replace("Rows[earlier]", "Rows[earlier + 1]"))
+    for tool in (seed, compiler):
+        refused = run(tool, *flags, "--diagnostics=json", "--safe", "--contracts", source)
+        assert refused.returncode == 2 and not refused.stdout, refused
+        assert json.loads(refused.stderr)["code"] == "STATE006", refused
+    print(f"{profile}: transition contracts, property names and package output match the oracle on five analysis targets PASS", flush=True)
+
+
 def check_state_pressure(profile, work, compiler, flags):
     import resource
     import select
@@ -1753,6 +1810,7 @@ def check_source(profile, work, compiler):
     check_trace_outputs(profile, work, compiler, flags)
     check_trace_inputs(profile, work, compiler, flags)
     check_trace_migrations(profile, work, compiler, flags)
+    check_transition_contracts(profile, work, compiler, flags)
     check_state_pressure(profile, work, compiler, flags)
     check_state_storage_reuse(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)
