@@ -1,4 +1,4 @@
-import { bytesLengthFromPayload } from "../../core/byte_values.aila";
+import { bytesLengthFromPayload, bytesLengthOffset, bytesPayloadOffset } from "../../core/byte_values.aila";
 import { badDescriptor, bytesBoundsError, invalidResourceError, recordAccessError } from "../../core/faults.aila";
 import { descriptorField, resourceFieldOffset, resourceSocketMarker, resourceTagField, socketFamilyField,
     socketResourceFields, socketTransportField } from "../../core/resource_layout.aila";
@@ -6,11 +6,12 @@ import { coreSocketKind } from "../../core/resources.aila";
 import { socketAccept, socketBindIpv4, socketClose, socketCloseBorrowed, socketConnectIpv4, socketFinishConnect,
     socketListen, socketLocalPort, socketReceive, socketReceiveDatagram, socketSendBuffer, socketSendBytes, socketSendDatagram,
     socketShutdownWrite, socketTcpIpv4, socketTcpIpv6, socketUdpIpv4, socketUdpIpv6, socketUnixStream, socketWait } from "../../core/socket_operations.aila";
+import { socketBindAddress, socketCheckFamily, socketConnectAddress, socketReadIpv6Address } from "../../core/socket_operations.aila";
 import { coreSlotBytes } from "../../core/slots.aila";
 import { MachineCode } from "../../machine/code.aila";
 import { emitCloseOwner, emitDescriptorAddress, emitReadDescriptor } from "./descriptor_resources.aila";
 import { descriptorScratch, recordArenaBase } from "./layout.aila";
-import { RuntimeCondition, RuntimeMachine, RuntimeRegister } from "./runtime_machine.aila";
+import { RuntimeCondition, RuntimeMachine, RuntimeRegister, emitArenaAddress } from "./runtime_machine.aila";
 import { LinuxSystemCall } from "./syscall_numbers.aila";
 import { emitCheckStatus, emitSystemCallRetry } from "./system_call.aila";
 
@@ -26,6 +27,8 @@ function nonblockingFlags() -> i64 { return 0x80800; } // SOCK_NONBLOCK | SOCK_C
 function payloadLimit() -> i64 { return 32768; }
 function ipv4AddressBytes() -> i64 { return 16; }
 function ipv6AddressBytes() -> i64 { return 28; }
+function unixAddressMinBytes() -> i64 { return 4; }
+function unixAddressMaxBytes() -> i64 { return 110; }
 function addressLengthOffset() -> i64 { return 32; }
 function portHighOffset() -> i64 { return 2; }
 function portLowOffset() -> i64 { return 3; }
@@ -173,10 +176,53 @@ function emitConnect(use code: MachineCode, view machine: RuntimeMachine, raise:
     (view machine).returnToCaller(use code);
 }
 
-function emitLocalPort(use code: MachineCode, view machine: RuntimeMachine, routines: SocketRoutines) {
-    const ipv4 = (use code).newLabel();
-    const port = (use code).newLabel();
+function emitCheckFamily(use code: MachineCode, view machine: RuntimeMachine, routines: SocketRoutines) {
+    const transport = (use code).newLabel();
+    const done = (use code).newLabel();
     (view machine).call(use code, routines.descriptor);
+    (view machine).test(use code, RuntimeRegister.Argument);
+    (view machine).branch(use code, RuntimeCondition.Equal, transport);
+    (view machine).load(use code, RuntimeRegister.Next, RuntimeRegister.Value, resourceFieldOffset(socketFamilyField()));
+    (view machine).compare(use code, RuntimeRegister.Argument, RuntimeRegister.Next);
+    (view machine).branch(use code, RuntimeCondition.NotEqual, routines.family);
+    (use code).bind(transport);
+    (view machine).test(use code, RuntimeRegister.Scope);
+    (view machine).branch(use code, RuntimeCondition.Equal, done);
+    (view machine).load(use code, RuntimeRegister.Next, RuntimeRegister.Value, resourceFieldOffset(socketTransportField()));
+    (view machine).compare(use code, RuntimeRegister.Scope, RuntimeRegister.Next);
+    (view machine).branch(use code, RuntimeCondition.NotEqual, routines.transport);
+    (use code).bind(done);
+    (view machine).immediate(use code, RuntimeRegister.Value, 0);
+    (view machine).returnToCaller(use code);
+}
+
+// Copy the SDK's immutable address into writable scratch for the host ABI.
+function emitSocketAddress(use code: MachineCode, view machine: RuntimeMachine, routines: SocketRoutines) {
+    (view machine).call(use code, routines.descriptor);
+    (view machine).push(use code, RuntimeRegister.Parent);
+    (view machine).move(use code, RuntimeRegister.Value, RuntimeRegister.Argument);
+    (view machine).byteSpan(use code, routines.invalid);
+    (view machine).compareImmediate(use code, RuntimeRegister.Next, unixAddressMinBytes());
+    (view machine).branch(use code, RuntimeCondition.Below, routines.invalid);
+    (view machine).compareImmediate(use code, RuntimeRegister.Next, unixAddressMaxBytes());
+    (view machine).branch(use code, RuntimeCondition.Above, routines.invalid);
+    (view machine).move(use code, RuntimeRegister.Scope, RuntimeRegister.Value);
+    (view machine).address(use code, RuntimeRegister.Parent, RuntimeRegister.State, descriptorScratch());
+    (view machine).move(use code, RuntimeRegister.Count, RuntimeRegister.Next);
+    (view machine).push(use code, RuntimeRegister.Next);
+    (view machine).copyBytesForward(use code);
+    (view machine).pop(use code, RuntimeRegister.Argument);
+    (view machine).pop(use code, RuntimeRegister.Parent);
+    (view machine).address(use code, RuntimeRegister.Scope, RuntimeRegister.State, descriptorScratch());
+}
+
+function emitLocalSocketName(use code: MachineCode, view machine: RuntimeMachine, routines: SocketRoutines, ipv6Only: bool) {
+    (view machine).call(use code, routines.descriptor);
+    if (ipv6Only) {
+        (view machine).load(use code, RuntimeRegister.Next, RuntimeRegister.Value, resourceFieldOffset(socketFamilyField()));
+        (view machine).compareImmediate(use code, RuntimeRegister.Next, ipv6Family());
+        (view machine).branch(use code, RuntimeCondition.NotEqual, routines.family);
+    }
     (view machine).address(use code, RuntimeRegister.Scope, RuntimeRegister.State, descriptorScratch());
     (view machine).address(use code, RuntimeRegister.Argument, RuntimeRegister.Scope, addressLengthOffset());
     (view machine).immediate(use code, RuntimeRegister.Next, ipv6AddressBytes());
@@ -185,6 +231,12 @@ function emitLocalPort(use code: MachineCode, view machine: RuntimeMachine, rout
     emitCheckStatus(use code, view machine, routines.raise);
     (view machine).load(use code, RuntimeRegister.Next, RuntimeRegister.Argument, 0);
     (view machine).loadByte(use code, RuntimeRegister.Temporary, RuntimeRegister.Scope, 0);
+}
+
+function emitLocalPort(use code: MachineCode, view machine: RuntimeMachine, routines: SocketRoutines) {
+    const ipv4 = (use code).newLabel();
+    const port = (use code).newLabel();
+    emitLocalSocketName(use code, view machine, routines, false);
     (view machine).compareImmediate(use code, RuntimeRegister.Next, ipv4AddressBytes());
     (view machine).branch(use code, RuntimeCondition.Equal, ipv4);
     (view machine).compareImmediate(use code, RuntimeRegister.Next, ipv6AddressBytes());
@@ -201,6 +253,25 @@ function emitLocalPort(use code: MachineCode, view machine: RuntimeMachine, rout
     (view machine).shiftLeftByCount(use code, RuntimeRegister.Value);
     (view machine).loadByte(use code, RuntimeRegister.Argument, RuntimeRegister.Scope, portLowOffset());
     (view machine).testEither(use code, RuntimeRegister.Value, RuntimeRegister.Argument);
+    (view machine).returnToCaller(use code);
+}
+
+function emitReadIpv6Address(use code: MachineCode, view machine: RuntimeMachine, routines: SocketRoutines, allocate: i64) {
+    emitLocalSocketName(use code, view machine, routines, true);
+    (view machine).compareImmediate(use code, RuntimeRegister.Next, ipv6AddressBytes());
+    (view machine).branch(use code, RuntimeCondition.NotEqual, routines.family);
+    (view machine).compareImmediate(use code, RuntimeRegister.Temporary, ipv6Family());
+    (view machine).branch(use code, RuntimeCondition.NotEqual, routines.family);
+    (view machine).immediate(use code, RuntimeRegister.Value, ipv6AddressBytes());
+    (view machine).allocateBytes(use code, allocate);
+    emitArenaAddress(use code, view machine, RuntimeRegister.Parent, RuntimeRegister.Value);
+    (view machine).immediate(use code, RuntimeRegister.Count, ipv6AddressBytes());
+    (view machine).store(use code, RuntimeRegister.Count, RuntimeRegister.Parent, bytesLengthOffset());
+    (view machine).addImmediate(use code, RuntimeRegister.Parent, bytesPayloadOffset());
+    (view machine).address(use code, RuntimeRegister.Scope, RuntimeRegister.State, descriptorScratch());
+    (view machine).push(use code, RuntimeRegister.Value);
+    (view machine).copyBytesForward(use code);
+    (view machine).pop(use code, RuntimeRegister.Value);
     (view machine).returnToCaller(use code);
 }
 
@@ -436,6 +507,16 @@ export function emitSocketRuntime(use code: MachineCode, view machine: RuntimeMa
     emitCloseOwner(use code, view machine, routines.checked, detach, coreSocketKind(), true);
     (use code).bind(first + socketCloseBorrowed());
     emitCloseOwner(use code, view machine, routines.checked, detach, coreSocketKind(), false);
+    (use code).bind(first + socketCheckFamily());
+    emitCheckFamily(use code, view machine, routines);
+    (use code).bind(first + socketBindAddress());
+    emitSocketAddress(use code, view machine, routines);
+    emitCheckedReturn(use code, view machine, LinuxSystemCall.Bind, raise);
+    (use code).bind(first + socketConnectAddress());
+    emitSocketAddress(use code, view machine, routines);
+    emitConnect(use code, view machine, raise);
+    (use code).bind(first + socketReadIpv6Address());
+    emitReadIpv6Address(use code, view machine, routines, allocate);
     emitSocketError(use code, view machine, badResource, invalidResourceError(), raise);
     emitSocketError(use code, view machine, closed, badDescriptor(), raise);
     emitSocketError(use code, view machine, routines.bounds, bytesBoundsError(), raise);

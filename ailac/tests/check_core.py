@@ -685,7 +685,7 @@ def check_lowered(profile, work, catalog):
         (("file_call", 0, 1, 33), b"invalid operands"),
         (("file_call", 0, 61, 5), b"invalid operands"),
         (("socket_call", 0, 1, -1), b"invalid operands"),
-        (("socket_call", 0, 1, 20), b"invalid operands"),
+        (("socket_call", 0, 1, 24), b"invalid operands"),
         (("socket_call", 0, 61, 13), b"invalid operands"),
         (("sequence_call", 0, 1, -1), b"invalid operands"),
         (("sequence_call", 0, 1, 2**31 - 1), b"invalid operands"),
@@ -5256,12 +5256,78 @@ try {
 } catch (reason) { if (reason !== -111) { throw reason; } }
 write(65);
 ''',
+        '''import { tcp4, tcp6, unixStream, bindIpv6, bindUnix, connectIpv6, connectUnix, localIpv6, localPort,
+    listen, accept, waitSocket, finishConnect, sendBytes, receiveInto, close } from "std/socket";
+import { appendByte, freeze } from "std/bytes";
+import { IpAddress, IpAddressParser, IpEndpoint } from "std/net/address";
+import { String, decodeUtf8 } from "std/string";
+
+function receive(use listener: Socket, use client: Socket, connected: i64) {
+    if (!connected) {
+        if (waitSocket(use client, 4, 2000) === 0) { fail(); }
+        finishConnect(use client);
+    }
+    if (waitSocket(use listener, 1, 2000) === 0) { fail(); }
+    const peer = accept(use listener);
+    if (sendBytes(use client, Bytes("X"), 0, 1) !== 1 || waitSocket(use peer, 1, 2000) === 0) { fail(); }
+    const output = Buffer.bytes(1);
+    if (receiveInto(use peer, use output, 1) !== 1 || freeze(give output) !== Bytes("X") || close(give peer) !== 0) { fail(); }
+}
+
+const parser = new IpAddressParser();
+const address: String = decodeUtf8(Bytes("[::1]:0"));
+const loopback = parser.endpoint(view address);
+const listener = tcp6();
+const unbound = tcp6();
+const otherFamily = tcp4();
+try { bindIpv6(use otherFamily, view loopback); fail(); }
+catch (reason) { if (reason !== -97) { throw reason; } }
+close(give otherFamily);
+bindIpv6(use listener, view loopback);
+listen(use listener, 4);
+const destination: IpEndpoint = localIpv6(use listener);
+const received: IpAddress = destination.address();
+const expected: IpAddress = loopback.address();
+if (destination.port() === 0 || destination.port() !== localPort(use listener) || !received.equals(view expected)) { fail(); }
+const unnamed: IpEndpoint = localIpv6(use unbound);
+const unnamedIp: IpAddress = unnamed.address();
+const wildcardText: String = decodeUtf8(Bytes("::"));
+const wildcard = parser.address(view wildcardText);
+if (unnamed.port() !== 0 || !unnamedIp.equals(view wildcard)) { fail(); }
+close(give unbound);
+const client = tcp6();
+const connected = connectIpv6(use client, view destination);
+receive(use listener, use client, connected);
+close(give client);
+close(give listener);
+
+const unixListener = unixStream();
+try { bindUnix(use unixListener, Bytes("bad\\0path")); fail(); }
+catch (reason) { if (reason !== -22) { throw reason; } }
+#[if target=macos]
+    const oversized = Buffer.bytes(104);
+    let remaining = 104;
+    while (remaining > 0) { appendByte(use oversized, 65); remaining = remaining - 1; }
+    try { bindUnix(use unixListener, freeze(give oversized)); fail(); }
+    catch (reason) { if (reason !== -36) { throw reason; } }
+#[endif]
+const path = Bytes("socket-address-fixture");
+bindUnix(use unixListener, path);
+listen(use unixListener, 4);
+const unixClient = unixStream();
+const unixConnected = connectUnix(use unixClient, path);
+receive(use unixListener, use unixClient, unixConnected);
+close(give unixClient);
+close(give unixListener);
+write(65);
+''',
     )
     for index, program in enumerate(cases):
         source.write_text(program)
         expect(run(seed, *flags, source, "-o", reference), 0)
         compile_runtime_fixture(compiler, source, binary, target, fixture_compile)
         for executable in ((reference,), (*runner, binary)):
+            (work / "socket-address-fixture").unlink(missing_ok=True)
             limit = executable == (reference,) or descriptor_limit
             result = run(*executable, cwd=work, preexec_fn=(
                 (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))) if limit else None))
@@ -6210,6 +6276,7 @@ def check_safe_sources(profile, work, compiler, flags):
             ('import { readBytes } from "std/bytes";', "SAFE003", "std/bytes", source),
             ('import { tcp4 } from "std/socket";', "SAFE003", "std/socket", source),
             ('import { parseIpv4 } from "std/socket";', "SAFE003", "std/socket", source),
+            ('import { bindIpv6 } from "std/socket";', "SAFE003", "std/socket", source),
             ('import { capture } from "std/command";', "SAFE003", "std/command", source),
         )
         for program, code, name, path in cases:

@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 // Host calls enter with the shared AArch64 Linux socket ABI.
@@ -30,12 +31,15 @@ enum {
     linux_ipproto_ipv6 = 41,
     linux_ipv6_v6only = 26,
     ipv4_address_size = 16,
-    ipv6_address_size = 28
+    ipv6_address_size = 28,
+    unix_path_offset = 2,
+    darwin_unix_path_capacity = 104
 };
 
 union host_socket_address {
     struct sockaddr address;
     struct sockaddr_storage storage;
+    struct sockaddr_un local;
 };
 
 _Static_assert(sizeof(struct sockaddr_in) == ipv4_address_size &&
@@ -48,6 +52,9 @@ _Static_assert(sizeof(struct sockaddr_in6) == ipv6_address_size &&
                offsetof(struct sockaddr_in6, sin6_addr) == 8 &&
                offsetof(struct sockaddr_in6, sin6_scope_id) == 24,
                "unexpected IPv6 socket address layout");
+_Static_assert(offsetof(struct sockaddr_un, sun_path) == unix_path_offset &&
+               sizeof(((struct sockaddr_un *)0)->sun_path) >= darwin_unix_path_capacity,
+               "unexpected Unix socket address layout");
 
 static int host_socket_family(int64_t family)
 {
@@ -92,17 +99,29 @@ static int64_t open_socket(int64_t family, int64_t flags, int64_t protocol)
 
 static int64_t endpoint_call(int fd, const void *input, int64_t size, bool connect_socket)
 {
-    if (size != ipv4_address_size && size != ipv6_address_size)
+    if (size < (int64_t)sizeof(uint16_t))
         return -22;
     uint16_t family;
     memcpy(&family, input, sizeof(family));
-    if ((size == ipv4_address_size && family != linux_ipv4) ||
-        (size == ipv6_address_size && family != linux_ipv6))
-        return -97;
+    const int native_family = host_socket_family(family);
+    if (native_family < 0)
+        return native_family;
+    if ((family == linux_ipv4 && size != ipv4_address_size) ||
+        (family == linux_ipv6 && size != ipv6_address_size))
+        return -22;
+    if (family == linux_unix) {
+        if (size < unix_path_offset + 2)
+            return -22;
+        if (size > unix_path_offset + darwin_unix_path_capacity)
+            return -36;
+        const char *path = (const char *)input + unix_path_offset;
+        if (memchr(path, '\0', (size_t)size - unix_path_offset) != (const char *)input + size - 1)
+            return -22;
+    }
 
     union host_socket_address host = {0};
     memcpy(&host, input, (size_t)size);
-    host.address.sa_family = host_socket_family(family);
+    host.address.sa_family = native_family;
 #if defined(__APPLE__)
     host.address.sa_len = (uint8_t)size;
 #endif
