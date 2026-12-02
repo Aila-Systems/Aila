@@ -2252,6 +2252,7 @@ def check_source(profile, work, compiler):
     check_trace_inputs(profile, work, compiler, flags)
     check_trace_migrations(profile, work, compiler, flags)
     check_transition_contracts(profile, work, compiler, flags)
+    check_state_read_reports(profile, work, compiler, flags)
     check_replay_reports(profile, work, compiler, flags)
     check_property_capture(profile, work, compiler, flags)
     check_state_pressure(profile, work, compiler, flags)
@@ -7070,6 +7071,101 @@ write(forward(64)); write(later(64)); write(first(66)); write(step());
     for artifact in (image, reference_image):
         expect(run(artifact), 2, b"uncaught exception: -34")
     print(f"{profile}: compiled unit aliases, visibility, reexports, recursive imports and package pins PASS", flush=True)
+
+
+def check_state_read_reports(profile, work, compiler, flags):
+    seed = work / "seed"
+    source = work / "state-reads.aila"
+    module = work / "state-read-library.aila"
+    module.write_text("""record Value { number: i64 }
+state Rows[i64]: Value;
+export function hasRow() { return Rows.has(23); }
+""")
+    ordinary = """record Value { number: i64 }
+record Query { id: i64 }
+state Rows[i64]: Value;
+state Unused[i64]: Value;
+function plain(key: i64) { if (Rows.has(key)) { return Rows[key].number; } return Rows.version(-3); }
+function worker(key: i64) { return Rows.has(key); }
+function taskUse(key: i64) { return join(spawn worker(key)); }
+function probe(input: Query) reads Rows[input.id] { return Rows.has(input.id); }
+function relay(input: Query, depth: i64) reads Rows[input.id], Unused[input.id] {
+    if (depth > 0) { return cycle(input, depth - 1); }
+    return probe(input);
+}
+function cycle(input: Query, depth: i64) reads Rows[input.id], Unused[input.id] { return relay(input, depth); }
+transition demand(input: Query) reads Rows[input.id], Unused[input.id] { return cycle(input, 1); }
+transition checkProperty(key: i64) reads Rows[key] {}
+property fromAfter on checkProperty(key) require !after.Rows.has(key);
+function exact() { return Rows.has(17); }
+function noReads() {}
+"""
+    inheritance = """record Reading { number: i64 }
+state Values[i64]: Reading;
+open class Base {
+    public virtual method lookup(view self, first: i64, second: i64)
+        reads Values[first], Values[second]
+    { return Values.has(first); }
+}
+open class Left extends Base { init() { super.init(); } }
+class Right extends Base {
+    init() { super.init(); }
+    public override method lookup(view self, first: i64, second: i64) reads Values[second] { return Values.has(second); }
+}
+transition narrow(first: i64, second: i64) reads Values[first], Values[second] {
+    const source = new Left();
+    return source.lookup(first, second);
+}
+transition wide(first: i64, second: i64) reads Values[first], Values[second] {
+    const source: Base = new Left();
+    return source.lookup(first, second);
+}
+"""
+    imported = """import { hasRow } from "./state-read-library.aila";
+function imported() { return hasRow(); }
+"""
+    programs = (ordinary, inheritance, imported, (ROOT.parent / "tests/native/object-state.aila").read_text())
+    targets = (X86_TARGET, "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+               "x86_64-pc-windows-msvc", "aarch64-apple-darwin")
+
+    def project_rows(result):
+        assert result.returncode == 0 and not result.stderr, result
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        # The retained SDK and native intrinsics have different private callable sets.
+        return [row for row in rows if not Path(row["unit"]).is_absolute()]
+
+    def sorted_rows(rows):
+        return sorted(json.dumps(row, sort_keys=True) for row in rows)
+
+    def compare(arguments, run_targets, *, correct_property_keys=False):
+        expected = project_rows(run(seed, *flags, "--state-reads", *arguments))
+        if correct_property_keys:
+            property_reads = [row for row in expected
+                              if row["unit"] == "offers.aila" and row["rule"] == ":journal_preserves_actor"]
+            # The seed uses another record's field names for this property.
+            assert {row["state"]: row["key"] for row in property_reads} == {
+                "Offers": "$1.participant", "ReplyHistory": "$1.subject",
+            }
+            for row in property_reads:
+                row["key"] = {"Offers": "$1.offer", "ReplyHistory": "$1.event"}[row["state"]]
+        expected = sorted_rows(expected)
+        for target in run_targets:
+            actual = sorted_rows(project_rows(run(compiler, *flags, "--target", target, "--state-reads", *arguments)))
+            assert actual == expected, (arguments, target, sorted(set(actual) - set(expected)),
+                                        sorted(set(expected) - set(actual)))
+
+    for program in programs:
+        source.write_text(program)
+        compare((source,), targets)
+    compare(("--manifest-path", ROOT.parent / "examples/maybe/aila.toml"), targets, correct_property_keys=True)
+
+    source.write_text(ordinary.replace("reads Rows[input.id], Unused[input.id] { return cycle(input, 1); }",
+                                       "reads Unused[input.id] { return cycle(input, 1); }"))
+    for tool in (seed, compiler):
+        result = run(tool, *flags, "--state-reads", "--diagnostics=json", source)
+        assert result.returncode == 2 and not result.stdout, result
+        assert json.loads(result.stderr)["code"] == "STATE014", result
+    print(f"{profile}: state-read reports match project rows in five inputs on five targets PASS", flush=True)
 
 
 def check_dependencies(profile, work, compiler, flags):
