@@ -1,0 +1,327 @@
+import { appendBytes, appendBytesRange, byteLength, freeze } from "std/bytes";
+import { collectionMaximumLength } from "../core/collection_layout.aila";
+import { SourceIssue, SourceReport } from "../diagnostics/source.aila";
+import { SourceFile, SourcePosition } from "../source/files.aila";
+import { SourceUnits, UnitDiagnostic } from "../source/units.aila";
+import { SyntaxKind, SyntaxTree, protocolDeclaration, transitionDeclaration } from "../syntax/tree.aila";
+import { ScalarFacts } from "./scalar_facts.aila";
+import { nameBytes } from "./unit_symbols.aila";
+
+record EffectSite { callable: i64; unit: i64; offset: i64; operation: Bytes; }
+record DeclaredEffect { unit: i64; owner: i64; offset: i64; }
+record MethodRoot { callable: i64; unit: i64; owner: i64; }
+record CallEdge { caller: i64; target: i64; next: i64; unit: i64; node: i64; }
+
+function qualifiedName(view units: SourceUnits, view tree: SyntaxTree, unit: i64, owner: i64, node: i64) -> Bytes {
+    const source: SourceFile = units.source(unit);
+    const name = nameBytes(view source, view units, unit, tree.first(node));
+    if (owner < 0) { return name; }
+    const ownerName = nameBytes(view source, view units, unit, tree.first(owner));
+    const result = Buffer.bytes(byteLength(ownerName) + byteLength(name) + 9);
+    appendBytes(use result, ownerName);
+    if (protocolDeclaration(tree.kind(owner))) { appendBytes(use result, Bytes("#virtual#")); }
+    else { appendBytes(use result, Bytes("#")); }
+    appendBytes(use result, name);
+    return freeze(give result);
+}
+
+export function effectCallSpelling(view file: SourceFile, view units: SourceUnits, view tree: SyntaxTree, unit: i64, callee: i64) -> Bytes {
+    if (tree.kind(callee) === SyntaxKind.Member) { return nameBytes(view file, view units, unit, tree.second(callee)); }
+    if (tree.kind(callee) === SyntaxKind.GeneratedCallee) { return tree.calleeName(callee); }
+    const start = tree.start(callee);
+    const length = tree.end(callee) - start;
+    const name = Buffer.bytes(length);
+    appendBytesRange(use name, file.bytes(), start, length);
+    return freeze(give name);
+}
+
+function relate(view units: SourceUnits, use report: SourceReport, unit: i64, offset: i64, prefix: Bytes, name: Bytes) {
+    const source: SourceFile = units.source(unit);
+    const position: SourcePosition = source.position(offset);
+    const message = Buffer.bytes(byteLength(prefix) + byteLength(name) + 1);
+    appendBytes(use message, prefix);
+    appendBytes(use message, name);
+    appendBytes(use message, Bytes("'"));
+    (use report).relate(source.path(), position.line(), position.column(), freeze(give message));
+}
+
+function edgeIndex(view edges: HashMap<i64, i64>, node: i64) -> i64 {
+    match edges.get(node) {
+        Some(index) { return index; }
+        None { return -1; }
+    }
+}
+
+function relateCall(view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts, use report: SourceReport,
+    edge: CallEdge, constructorUnit: i64) {
+    if (constructorUnit >= 0) {
+        const owner = facts.typeIdentity(edge.target);
+        const offset = units.tokenStart(constructorUnit, tree.first(edge.target));
+        relate(view units, use report, constructorUnit, offset, Bytes("calls '"),
+            qualifiedName(view units, view tree, constructorUnit, owner, edge.target));
+    }
+    const source: SourceFile = units.source(edge.unit);
+    if (edge.node < 0) {
+        const name = tree.first(edge.target);
+        relate(view units, use report, edge.unit, units.tokenStart(edge.unit, name), Bytes("calls '"), nameBytes(view source, view units, edge.unit, name));
+        return;
+    }
+    const callee = tree.first(edge.node);
+    let offset = tree.start(callee);
+    if (tree.kind(edge.node) === SyntaxKind.NewObject) { offset = tree.start(edge.node); }
+    if (tree.kind(callee) === SyntaxKind.Member) { offset = units.tokenStart(edge.unit, tree.second(callee) - 1); }
+    relate(view units, use report, edge.unit, offset, Bytes("calls '"), effectCallSpelling(view source, view units, view tree, edge.unit, callee));
+}
+
+function rememberEffect(use sites: HashMap<i64, EffectSite>, callable: i64, unit: i64, offset: i64, operation: Bytes) {
+    match sites.get(callable) {
+        Some(previous) { if (previous.offset <= offset) { return; } }
+        None {}
+    }
+    (use sites).put(callable, EffectSite { callable: callable, unit: unit, offset: offset, operation: operation });
+}
+
+// Collect checked call edges before exploring effects so forward calls,
+// recursion and imports obey the same rule as local calls.
+export class CallableEffects {
+    enabled: bool;
+    stateEnabled: bool;
+    current: i64;
+    external: HashMap<i64, EffectSite>;
+    mutations: HashMap<i64, EffectSite>;
+    declared: HashMap<i64, DeclaredEffect>;
+    methods: List<MethodRoot>;
+    constructors: HashMap<i64, i64>;
+    firstCalls: HashMap<i64, i64>;
+    calls: List<CallEdge>;
+
+    init(nodes: i64) {
+        self.enabled = false;
+        self.stateEnabled = false;
+        self.current = -1;
+        self.external = new HashMap<i64, EffectSite> (nodes);
+        self.mutations = new HashMap<i64, EffectSite> (nodes);
+        self.declared = new HashMap<i64, DeclaredEffect> (nodes);
+        self.methods = new List<MethodRoot> (nodes);
+        self.constructors = new HashMap<i64, i64> (nodes);
+        self.firstCalls = new HashMap<i64, i64> (nodes);
+        self.calls = new List<CallEdge> (collectionMaximumLength());
+    }
+
+    public method enable(use self) { self.enabled = true; }
+    public method enableState(use self) {
+        self.enabled = true;
+        self.stateEnabled = true;
+    }
+    public method requiresState(view self) -> bool { return self.stateEnabled; }
+    public method enter(use self, node: i64) { self.current = node; }
+    public method tracks(view self) -> bool { return self.enabled && self.current >= 0; }
+
+    public method addExternal(use self, unit: i64, offset: i64, operation: Bytes) {
+        if (self.tracks()) { rememberEffect(use self.external, self.current, unit, offset, operation); }
+    }
+
+    public method addMutation(use self, unit: i64, offset: i64, operation: Bytes) {
+        if (self.stateEnabled && self.tracks()) { rememberEffect(use self.mutations, self.current, unit, offset, operation); }
+    }
+
+    public method addMethod(use self, callable: i64, unit: i64, owner: i64, ioOffset: i64) {
+        if (ioOffset >= 0) {
+            (use self.declared).put(callable, DeclaredEffect { unit: unit, owner: owner, offset: ioOffset });
+        } else {
+            (use self.methods).append(MethodRoot { callable: callable, unit: unit, owner: owner });
+        }
+    }
+
+    public method addProtocolIo(use self, callable: i64, unit: i64, owner: i64, ioOffset: i64) {
+        (use self.declared).put(callable, DeclaredEffect { unit: unit, owner: owner, offset: ioOffset });
+    }
+
+    public method addConstructor(use self, callable: i64, unit: i64) {
+        (use self.constructors).put(callable, unit);
+    }
+
+    public method addEdge(use self, caller: i64, target: i64, unit: i64, node: i64) {
+        if (!self.enabled || target < 0) { return; }
+        const edge = self.calls.length();
+        (use self.calls).append(CallEdge { caller: caller, target: target, next: edgeIndex(view self.firstCalls, caller), unit: unit, node: node });
+        (use self.firstCalls).put(caller, edge);
+    }
+
+    public method addCall(use self, target: i64, unit: i64, node: i64) {
+        if (self.tracks()) { (use self).addEdge(self.current, target, unit, node); }
+    }
+
+    public method permits(view self, view tree: SyntaxTree, transition: i64) -> bool {
+        const seen = new HashSet<i64> (tree.count());
+        const pending = new List<i64> (tree.count());
+        (use seen).add(transition);
+        (use pending).append(transition);
+        let index = 0;
+        while (index < pending.length()) {
+            const caller = pending.at(index);
+            if (self.external.contains(caller) || self.declared.contains(caller)) { return false; }
+            let edge = edgeIndex(view self.firstCalls, caller);
+            while (edge >= 0) {
+                const call = self.calls.at(edge);
+                const target = call.target;
+                if (transitionDeclaration(tree.kind(target))) { return false; }
+                if ((use seen).add(target)) { (use pending).append(target); }
+                edge = call.next;
+            }
+            index = index + 1;
+        }
+        return true;
+    }
+
+    public method migrationEffect(view self, view tree: SyntaxTree, root: i64) -> EffectSite {
+        const seen = new HashSet<i64> (tree.count());
+        const pending = new List<i64> (collectionMaximumLength());
+        let callable = root;
+        while (callable >= 0) {
+            if ((use seen).add(callable)) {
+                match self.declared.get(callable) {
+                    Some(site) {
+                        if (!protocolDeclaration(tree.kind(site.owner))) {
+                            return EffectSite { callable: callable, unit: site.unit, offset: site.offset, operation: Bytes("io") };
+                        }
+                    }
+                    None {}
+                }
+                match self.external.get(callable) {
+                    Some(site) { return site; }
+                    None {}
+                }
+                if (transitionDeclaration(tree.kind(callable))) {
+                    return EffectSite { callable: callable, unit: -1, offset: -1, operation: Bytes("") };
+                }
+                match self.mutations.get(callable) {
+                    Some(site) { return site; }
+                    None {}
+                }
+                const edge = edgeIndex(view self.firstCalls, callable);
+                if (edge >= 0) { (use pending).append(edge); }
+            }
+            callable = -1;
+            const pendingEdge = (use pending).pop();
+            match pendingEdge {
+                Some(edge) {
+                    const call = self.calls.at(edge);
+                    if (call.next >= 0) { (use pending).append(call.next); }
+                    callable = call.target;
+                }
+                None {}
+            }
+        }
+        return EffectSite { callable: -1, unit: -1, offset: -1, operation: Bytes("") };
+    }
+
+    method methodOrigin(view self, view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts, callable: i64) -> EffectSite {
+        match self.external.get(callable) {
+            Some(site) { return site; }
+            None {}
+        }
+        match self.declared.get(callable) {
+            Some(site) {
+                return EffectSite { callable: callable, unit: site.unit, offset: units.tokenStart(site.unit, tree.first(callable)),
+                    operation: qualifiedName(view units, view tree, site.unit, site.owner, callable) };
+            }
+            None {}
+        }
+        if (transitionDeclaration(tree.kind(callable))) {
+            const unit = facts.transitionUnit(callable);
+            return EffectSite { callable: callable, unit: unit, offset: units.tokenStart(unit, tree.first(callable)),
+                operation: qualifiedName(view units, view tree, unit, -1, callable) };
+        }
+        return EffectSite { callable: -1, unit: -1, offset: -1, operation: Bytes("") };
+    }
+
+    method explainMethod(view self, view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts,
+        view impure: HashSet<i64>, root: MethodRoot) -> UnitDiagnostic {
+            const start = units.tokenStart(root.unit, tree.first(root.callable));
+            const report = new SourceReport(SourceIssue.MethodIo, start, start + 1);
+            (use report).setSubject(qualifiedName(view units, view tree, root.unit, root.owner, root.callable));
+            const parents = new HashMap<i64, i64> (tree.count());
+            const pending = new List<i64> (collectionMaximumLength());
+            let callable = root.callable;
+            (use parents).put(callable, -1);
+            while (true) {
+                if (callable >= 0) {
+                    const origin = self.methodOrigin(view units, view tree, view facts, callable);
+                    if (origin.callable >= 0) {
+                        relate(view units, use report, origin.unit, origin.offset, Bytes("external effect '"), origin.operation);
+                        while (callable !== root.callable) {
+                            const edge = self.calls.at(edgeIndex(view parents, callable));
+                            let constructorUnit = -1;
+                            match self.constructors.get(edge.target) {
+                                Some(unit) { constructorUnit = unit; }
+                                None {}
+                            }
+                            relateCall(view units, view tree, view facts, use report, edge, constructorUnit);
+                            callable = edge.caller;
+                        }
+                        return new UnitDiagnostic(root.unit, give report);
+                    }
+                    const first = edgeIndex(view self.firstCalls, callable);
+                    if (first >= 0) { (use pending).append(first); }
+                }
+                callable = -1;
+                const next = (use pending).pop();
+                match next {
+                    Some(index) {
+                        const edge = self.calls.at(index);
+                        if (edge.next >= 0) { (use pending).append(edge.next); }
+                        if (impure.contains(edge.target) && !parents.contains(edge.target)) {
+                            callable = edge.target;
+                            (use parents).put(callable, index);
+                        }
+                    }
+                    None { break; }
+                }
+            }
+            throw -22;
+        }
+
+    public method verifyMethods(view self, view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts) -> UnitDiagnostic {
+        if (self.methods.length() > 0) {
+            // Propagate external effects once through all callers, including recursive groups.
+            const incoming = new HashMap<i64, i64> (tree.count());
+            const previous = new List<i64> (collectionMaximumLength());
+            let index = 0;
+            while (index < self.calls.length()) {
+                const call = self.calls.at(index);
+                (use previous).append(edgeIndex(view incoming, call.target));
+                (use incoming).put(call.target, index);
+                index = index + 1;
+            }
+            const impure = new HashSet<i64> (tree.count());
+            const pending = new List<i64> (tree.count());
+            let callable = 0;
+            while (callable < tree.count()) {
+                if (self.external.contains(callable) || self.declared.contains(callable) || transitionDeclaration(tree.kind(callable))) {
+                    (use impure).add(callable);
+                    (use pending).append(callable);
+                }
+                callable = callable + 1;
+            }
+            index = 0;
+            while (index < pending.length()) {
+                let edge = edgeIndex(view incoming, pending.at(index));
+                while (edge >= 0) {
+                    const caller = self.calls.at(edge).caller;
+                    if ((use impure).add(caller)) { (use pending).append(caller); }
+                    edge = previous.at(edge);
+                }
+                index = index + 1;
+            }
+            index = 0;
+            while (index < self.methods.length()) {
+                const root = self.methods.at(index);
+                if (impure.contains(root.callable)) { return self.explainMethod(view units, view tree, view facts, view impure, root); }
+                index = index + 1;
+            }
+        }
+        const report = new SourceReport(SourceIssue.None, 0, 0);
+        return new UnitDiagnostic(0, give report);
+    }
+}

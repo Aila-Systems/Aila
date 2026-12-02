@@ -2259,6 +2259,7 @@ def check_source(profile, work, compiler):
     check_sum_sources(profile, work, compiler, flags)
     check_class_sources(profile, work, compiler, flags)
     check_protocol_sources(profile, work, compiler, flags)
+    check_method_effects(profile, work, compiler, flags)
     check_object_ownership(profile, work, compiler, flags)
     check_byte_sources(profile, work, compiler, flags)
     check_argument_sources(profile, work, compiler, flags)
@@ -3491,6 +3492,104 @@ write(65);
         expect(run(compiler, "source", "compile", source, binary), 2, path_prefix + diagnostic)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential class programs and {len(errors)} diagnostics PASS", flush=True)
+
+
+def check_method_effects(profile, work, compiler, flags):
+    source = work / "method-effects.aila"
+    seed = work / "seed"
+    (work / "effect-helper.aila").write_text(
+        "export function relay() { leaf(); }\nfunction leaf() { write(65); }\n"
+    )
+    protocol = """
+protocol P { method probe(view self) io; }
+class Pure { public method probe(view self) {} }
+impl P for Pure;
+"""
+    caller = "class Check { public method inspect(view self, view p: P) { p.probe(); } }\n"
+    cases = (
+        ("class Check { public method inspect(view self) { write(65); } }\n",
+         ("external effect 'write'",)),
+        ("class Check { public method inspect(view self) { const value = memory[0]; } }\n",
+         ("external effect 'memory'",)),
+        ("""import { relay as send } from "./effect-helper.aila";
+class Check { public method inspect(view self) { send(); } }
+""", ("external effect 'write'", "calls 'leaf'", "calls 'send'")),
+        ("""class Check { public method inspect(view self) { first(1); } }
+function first(n) { if (n > 0) { second(n - 1); } }
+function second(n) { write(65); first(n); }
+""", ("external effect 'write'", "calls 'second'", "calls 'first'")),
+        ("""class Check {
+    public method process(view self) io {}
+    public method inspect(view self) { self.process(); }
+}
+""", ("external effect 'Check#process'", "calls 'process'")),
+        ("""class Check {
+    public method process(view self) io { write(65); }
+    public method inspect(view self) { self.process(); }
+}
+""", ("external effect 'write'", "calls 'process'")),
+        ("""class Created { value: i64; init() { self.value = 1; write(65); } }
+class Check { public method inspect(view self) { const result = new Created(); } }
+""", ("external effect 'write'", "calls 'Created#init'", "calls 'Created'")),
+        (protocol + caller, ("external effect 'P#virtual#probe'", "calls 'probe'")),
+        (protocol + """class Loud { public method probe(view self) io { write(65); } }
+impl P for Loud;
+""" + caller, ("external effect 'P#virtual#probe'", "calls 'probe'")),
+    )
+    targets = (X86_TARGET, "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+               "x86_64-pc-windows-msvc", "aarch64-apple-darwin")
+    for program, messages in cases:
+        source.write_text(program)
+        reference = run(seed, *flags, "--check", "--diagnostics=json", source)
+        assert reference.returncode == 2 and not reference.stdout, reference
+        expected = json.loads(reference.stderr)
+        assert expected["code"] == "OOP037" and expected["message"].endswith("'Check#inspect'"), expected
+        assert tuple(note["message"] for note in expected["related"]) == messages, (program, expected)
+        for target in targets:
+            current = run(compiler, *flags, "--target", target, "--check", "--diagnostics=json", source)
+            assert current.returncode == 2 and not current.stdout, current
+            actual = json.loads(current.stderr)
+            for field in ("path", "code", "range", "message", "related"):
+                assert actual[field] == expected[field], (program, target, actual, expected)
+
+    pure = """class Check {
+    value: i64;
+    init() { self.value = 0; }
+    public method mark(use self) { self.value = 1; }
+    public method inspect(view self) { first(self.value); }
+}
+function first(n) { if (n > 0) { second(n - 1); } }
+function second(n) { if (n > 0) { first(n - 1); } }
+"""
+    for program in (pure, protocol + caller.replace(") { p.probe();", ") io { p.probe();")):
+        source.write_text(program)
+        expect(run(seed, *flags, "--check", source), 0)
+        for target in targets:
+            expect(run(compiler, *flags, "--target", target, "--check", source), 0)
+
+    # Native SDK operations retain their effects. Their diagnostic points to
+    # the intrinsic call because the native compiler does not lower the SDK body.
+    sdk_cases = (
+        ("bytesFromCells", "bytesFromCells(0, 0);"),
+        ("openRead", 'const file = openRead(Bytes("example"));'),
+    )
+    for symbol, statement in sdk_cases:
+        source.write_text(f'import {{ {symbol} }} from "std/bytes";\n'
+                          f"class Check {{ public method inspect(view self) {{ {statement} }} }}\n")
+        reference = run(seed, *flags, "--check", "--diagnostics=json", source)
+        assert reference.returncode == 2 and not reference.stdout, reference
+        expected = json.loads(reference.stderr)
+        assert expected["code"] == "OOP037", expected
+        for target in targets:
+            current = run(compiler, *flags, "--target", target, "--check", "--diagnostics=json", source)
+            assert current.returncode == 2 and not current.stdout, current
+            actual = json.loads(current.stderr)
+            for field in ("path", "code", "range", "message"):
+                assert actual[field] == expected[field], (symbol, target, actual, expected)
+            assert actual["related"][0]["message"] == f"external effect '{symbol}'", actual
+            assert actual["related"][0]["path"] == str(source), actual
+    print(f"{profile}: {len(cases)} method effect diagnostics, {len(sdk_cases)} SDK effects and two valid programs on five targets PASS",
+          flush=True)
 
 
 def check_protocol_sources(profile, work, compiler, flags):
