@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -609,6 +610,12 @@ int64_t aila_darwin_syscall(int64_t a, int64_t b, int64_t c, int64_t d,
     case 260:
         if (d != 0) return -22; // no rusage requested
         return wait_for_child((pid_t)a, (int *)(intptr_t)b, c);
+    case 278: { // getrandom via getentropy
+        if (b < 0 || c != 0) return -22;
+        const size_t count = b > 256 ? 256 : (size_t)b;
+        if (getentropy((void *)(intptr_t)a, count) < 0) return linux_error();
+        return (int64_t)count;
+    }
     case 437:
         return open_scoped_directory((int)a, (const char *)(intptr_t)b,
                                      (const struct arm64_open_how *)(intptr_t)c, (size_t)d);

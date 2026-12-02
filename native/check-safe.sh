@@ -54,6 +54,8 @@ AILA
 reject "SAFE002 standard library export has no safe interface 'ffiPointer'" --safe --check "$work/main.aila"
 printf '%s\n' 'import { bytesFromCells } from "std/bytes";' > "$work/raw-bytes.aila"
 reject "SAFE002 standard library export has no safe interface 'bytesFromCells'" --safe --check "$work/raw-bytes.aila"
+printf '%s\n' 'import { randomBytes } from "std/random";' > "$work/raw-random.aila"
+reject "SAFE002 standard library export has no safe interface 'randomBytes'" --safe --check "$work/raw-random.aila"
 
 printf 'AILCORE' > "$work/legacy.alc"
 printf '%s\n' 'import { raw } from "./legacy.alc"; raw();' > "$work/core.aila"
