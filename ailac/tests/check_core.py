@@ -1242,14 +1242,15 @@ def check_trace_inputs(profile, work, compiler, flags, *, target=(), runner=(), 
     assert original.returncode == 0 and not original.stderr, original
     data = original.stdout
 
-    def compare(program, cases):
+    def compare(program, cases, *, arguments=(), safe=True):
         source.write_text(program)
-        expect(run(seed, *flags, "--safe", source, "-o", reference), 0)
-        expect(run(compiler, *flags, *target, "--safe", source, "-o", image), 0)
+        mode = ("--safe",) if safe else ()
+        expect(run(seed, *flags, *mode, source, "-o", reference), 0)
+        expect(run(compiler, *flags, *target, *mode, source, "-o", image), 0)
         for payload, output, error in cases:
             expected_error = f"uncaught exception: {error}\n".encode() if error else b""
             for command in ((reference,), (*runner, image)):
-                outcome = run(*command, input=payload)
+                outcome = run(*command, *arguments, input=payload)
                 assert (outcome.returncode, outcome.stdout, outcome.stderr) == (2 if error else 0, output, expected_error), (
                     source, len(payload), outcome
                 )
@@ -1262,6 +1263,18 @@ def check_trace_inputs(profile, work, compiler, flags, *, target=(), runner=(), 
     compare(reader.replace(peek, "if (!trace.more() || read() !== 90 || !trace.more()) { fail(); }\n", 1),
             ((data[:1] + b"Z" + data[1:], b"transport trace ok\n", 0),))
     compare('if (trace.more() || trace.more()) { fail(); }\nwrite(65);\n', ((b"", b"A", 0),))
+
+    saved_trace = work / "replacement trace"
+    saved_trace.write_bytes(data)
+    missing = work / "missing trace"
+    redirect = """
+if (!trace.more() || !trace.more() || argument(1, 1000) <= 0 || argument(2, 6000) <= 0) { fail(); }
+try { inputFrom(6000); fail(); } catch (reason) { if (reason !== -1013) { throw reason; } }
+"""
+    compare(redirect + read_source, ((data, b"transport trace ok\n", 0),),
+            arguments=(saved_trace, missing), safe=False)
+    compare(redirect + "inputFrom(1000);\n" + read_source, ((b"X", b"transport trace ok\n", 0),),
+            arguments=(saved_trace, missing), safe=False)
 
     name_offset = len(b"AILTR\x01") + 4
     version_offset = name_offset + len(b"transport.position")
@@ -1310,7 +1323,7 @@ if ((position.vehicle as i64) !== 12 || (position.time as i64) !== 100) { fail()
         (selected.stdout, b"", 0),
         (selected.stdout[:-8] + struct.pack("<q", 3), b"", -2001),
     ))
-    print(f"{profile} {target[-1] if target else X86_TARGET}: AILTR lookahead, schema evolution and bad frames match the oracle PASS", flush=True)
+    print(f"{profile} {target[-1] if target else X86_TARGET}: AILTR lookahead, input switching, schema evolution and bad frames match the oracle PASS", flush=True)
 
     if target:
         return
