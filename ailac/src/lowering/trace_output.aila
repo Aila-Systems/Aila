@@ -1,64 +1,14 @@
-import { appendByte, appendBytes, byteAt, byteLength, freeze } from "std/bytes";
 import { CoreOperation, instructionOpcode } from "../core/instructions.aila";
 import { CoreProgram } from "../core/program.aila";
 import { coreFirstArgumentSlot, coreResultSlot } from "../core/slots.aila";
-import { appendTraceText, appendTraceWord, malformedTrace, traceMagic, traceNumberBytes,
-    traceScalarBytes, traceTextBytes, traceWireVersion } from "../core/trace_format.aila";
+import { traceNumberBytes, traceScalarBytes } from "../core/trace_format.aila";
 import { ScalarFacts } from "../semantics/scalar_facts.aila";
 import { traceNestedRecord } from "../semantics/trace_schemas.aila";
 import { SyntaxTree } from "../syntax/tree.aila";
 import { CoreBranches } from "./branches.aila";
 
-// A frame starts with the exact declaration of the written version. A child
-// field names its schema here and emits its own complete frame as a value.
-function fieldDeclarationBytes(view tree: SyntaxTree, view facts: ScalarFacts, field: i64) -> i64 {
-    const shape = facts.publishedField(field);
-    const child = traceNestedRecord(view tree, view facts, field);
-    let bytes = traceNumberBytes() + traceTextBytes(shape.name) + 2;
-    if (child >= 0) {
-        const schema = facts.schemaAt(facts.schemaIndex(child));
-        bytes = bytes + traceTextBytes(schema.name) + traceNumberBytes();
-    } else { bytes = bytes + traceTextBytes(shape.scalar); }
-    if (shape.hasDefault) { bytes = bytes + traceScalarBytes(); }
-    return bytes;
-}
-
-function appendFieldDeclaration(view tree: SyntaxTree, view facts: ScalarFacts, use buffer: Buffer<Byte>, field: i64) {
-    const shape = facts.publishedField(field);
-    const child = traceNestedRecord(view tree, view facts, field);
-    appendTraceWord(use buffer, shape.number, traceNumberBytes());
-    appendTraceText(use buffer, shape.name);
-    appendByte(use buffer, child >= 0);
-    if (child >= 0) {
-        const schema = facts.schemaAt(facts.schemaIndex(child));
-        appendTraceText(use buffer, schema.name);
-        appendTraceWord(use buffer, schema.revision, traceNumberBytes());
-    } else { appendTraceText(use buffer, shape.scalar); }
-    appendByte(use buffer, shape.hasDefault);
-    if (shape.hasDefault) { appendTraceWord(use buffer, u64FromBits(shape.initial), traceScalarBytes()); }
-}
-
-function traceDeclaration(view tree: SyntaxTree, view facts: ScalarFacts, recordNode: i64) -> Bytes {
-    const schema = facts.schemaAt(facts.schemaIndex(recordNode));
-    let bytes = byteLength(traceMagic()) + 1 + traceTextBytes(schema.name) + 2 * traceNumberBytes();
-    let field = tree.third(recordNode);
-    while (field >= 0) {
-        bytes = bytes + fieldDeclarationBytes(view tree, view facts, field);
-        field = tree.next(field);
-    }
-    const buffer = Buffer.bytes(bytes);
-    appendBytes(use buffer, traceMagic());
-    appendByte(use buffer, traceWireVersion());
-    appendTraceText(use buffer, schema.name);
-    appendTraceWord(use buffer, schema.revision, traceNumberBytes());
-    appendTraceWord(use buffer, u64(facts.literal(recordNode)), traceNumberBytes());
-    field = tree.third(recordNode);
-    while (field >= 0) {
-        appendFieldDeclaration(view tree, view facts, use buffer, field);
-        field = tree.next(field);
-    }
-    return freeze(give buffer);
-}
+import { TraceDeclaration, traceFields, traceFramePrefix } from "./trace_declaration.aila";
+import { emitTraceEnumCheck } from "./trace_values.aila";
 
 function emit(use core: CoreProgram, operation: CoreOperation, first: i64, second: i64, third: i64) {
     (use core).appendInstruction(instructionOpcode(operation), first, second, third);
@@ -96,33 +46,13 @@ function emitTraceConstant(use core: CoreProgram, use branches: CoreBranches, wr
     (use branches).invoke(use core, writer, first, 2);
 }
 
-function emitDeclaration(use core: CoreProgram, use branches: CoreBranches, writer: i64, first: i64, bytes: Bytes) {
-    let offset = 0;
-    while (offset < byteLength(bytes)) {
-        let bits = 0u64;
-        let count = 0;
-        while (count < traceScalarBytes() && offset < byteLength(bytes)) {
-            bits = u64Or(bits, u64ShiftLeft(u64(byteAt(bytes, offset)), count * 8));
-            offset = offset + 1;
-            count = count + 1;
-        }
-        emitTraceConstant(use core, use branches, writer, first, u64Bits(bits), count);
+function emitDeclaration(use core: CoreProgram, use branches: CoreBranches, writer: i64, first: i64, view header: TraceDeclaration) {
+    let index = 0;
+    while (index < header.count()) {
+        const part = header.part(index);
+        emitTraceConstant(use core, use branches, writer, first, part.word, part.width);
+        index = index + 1;
     }
-}
-
-function emitEnumCheck(use core: CoreProgram, use branches: CoreBranches, value: i64, scratch: i64, count: i64) {
-    const invalid = (use branches).newLabel();
-    const valid = (use branches).newLabel();
-    emit(use core, CoreOperation.Lit, scratch, 0, 0);
-    emit(use core, CoreOperation.Lt, scratch, scratch, value);
-    (use branches).jumpIfZero(use core, scratch, invalid);
-    emit(use core, CoreOperation.Lit, scratch, count, 0);
-    emit(use core, CoreOperation.Lt, scratch, scratch, value);
-    (use branches).jumpIfZero(use core, scratch, valid);
-    (use branches).bind(view core, invalid);
-    emit(use core, CoreOperation.Lit, scratch, malformedTrace(), 0);
-    emit(use core, CoreOperation.Throw, scratch, 0, 0);
-    (use branches).bind(view core, valid);
 }
 
 export class TraceOutput {
@@ -152,7 +82,12 @@ export class TraceOutput {
             const recordValue = coreFirstArgumentSlot();
             const bits = recordValue + 1;
             const length = bits + 1;
-            emitDeclaration(use core, use branches, self.wordWriter, bits, traceDeclaration(view tree, view facts, recordNode));
+            const schema = facts.schemaAt(facts.schemaIndex(recordNode));
+            const prefix: TraceDeclaration = traceFramePrefix(schema.name);
+            emitDeclaration(use core, use branches, self.wordWriter, bits, view prefix);
+            emitTraceConstant(use core, use branches, self.wordWriter, bits, u64Bits(schema.revision), traceNumberBytes());
+            const fields: TraceDeclaration = traceFields(view tree, view facts, recordNode);
+            emitDeclaration(use core, use branches, self.wordWriter, bits, view fields);
             let field = tree.third(recordNode);
             while (field >= 0) {
                 const shape = facts.publishedField(field);
@@ -163,7 +98,7 @@ export class TraceOutput {
                     const nested = (use self).writer(use branches, child);
                     (use branches).invoke(use core, nested, bits, 1);
                 } else {
-                    if (shape.variants > 0) { emitEnumCheck(use core, use branches, bits, length, shape.variants); }
+                    if (shape.variants > 0) { emitTraceEnumCheck(use core, use branches, bits, length, shape.variants); }
                     emit(use core, CoreOperation.Lit, length, traceScalarBytes(), 0);
                     (use branches).invoke(use core, self.wordWriter, bits, 2);
                 }

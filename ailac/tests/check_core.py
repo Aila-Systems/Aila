@@ -46,6 +46,7 @@ LOWERED_VALUES = {
     "command-operation": 0,
     "shared-cell-operation": 0,
     "state-read-operation": 0,
+    "trace-input-operation": 0,
     "record-shape": 8,
     "slot-pair": 62,
 }
@@ -651,6 +652,7 @@ def check_lowered(profile, work, catalog):
         (("state_capture", 0, 63, 0), b"invalid operands"),
         (("state_capture", 0, 1, 1), b"invalid operands"),
         (("state_commit", 0, 1, 1), b"invalid operands"),
+        (("trace_input", 0, 2), b"invalid operands"),
         (("file_call", 0, 1, -1), b"invalid operands"),
         (("file_call", 0, 1, 32), b"invalid operands"),
         (("file_call", 0, 61, 5), b"invalid operands"),
@@ -1229,6 +1231,110 @@ function observe() -> Sample { write(79); return sample(Truth3.Yes, Phase.Ready)
     print(f"{profile}: {len(cases)} matching trace schema and output diagnostics PASS", flush=True)
 
 
+def check_trace_inputs(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    seed = work / "seed"
+    writer = work / "trace-reference-writer"
+    source = work / "trace-input.aila"
+    image = work / f"trace-input{suffix}"
+    reference = work / "trace-reference-reader"
+    expect(run(seed, *flags, "--safe", ROOT.parent / "tests/native/trace-write.aila", "-o", writer), 0)
+    original = run(writer)
+    assert original.returncode == 0 and not original.stderr, original
+    data = original.stdout
+
+    def compare(program, cases):
+        source.write_text(program)
+        expect(run(seed, *flags, "--safe", source, "-o", reference), 0)
+        expect(run(compiler, *flags, *target, "--safe", source, "-o", image), 0)
+        for payload, output, error in cases:
+            expected_error = f"uncaught exception: {error}\n".encode() if error else b""
+            for command in ((reference,), (*runner, image)):
+                outcome = run(*command, input=payload)
+                assert (outcome.returncode, outcome.stdout, outcome.stderr) == (2 if error else 0, output, expected_error), (
+                    source, len(payload), outcome
+                )
+
+    read_source = (ROOT.parent / "tests/native/trace-read.aila").read_text()
+    peek = "if (!trace.more() || !trace.more()) { fail(); }\n"
+    reader = read_source.replace("const first =", peek + "const first =").replace("const second =", peek + "const second =")
+    reader = reader.replace('write("transport trace ok', 'if (trace.more() || trace.more()) { fail(); }\nwrite("transport trace ok')
+    compare(reader, ((data, b"transport trace ok\n", 0),))
+    compare(reader.replace(peek, "if (!trace.more() || read() !== 90 || !trace.more()) { fail(); }\n", 1),
+            ((data[:1] + b"Z" + data[1:], b"transport trace ok\n", 0),))
+    compare('if (trace.more() || trace.more()) { fail(); }\nwrite(65);\n', ((b"", b"A", 0),))
+
+    name_offset = len(b"AILTR\x01") + 4
+    version_offset = name_offset + len(b"transport.position")
+    recent = data[:version_offset] + struct.pack("<I", 3)
+    renamed = data.replace(b"measured_at", b"measurement", 1)
+    child_name = b"transport.point"
+    child_prefix = b"AILTR\x01" + struct.pack("<I", len(child_name)) + child_name
+    child_revision = data.index(child_prefix) + len(child_prefix)
+    wrong_child = data[:child_revision] + struct.pack("<I", 2) + data[child_revision + 4:]
+    compare(read_source, (
+        (b"", b"", -2001),
+        (b"BAD!", b"", -2001),
+        (data[:5], b"", -2001),
+        (data[:name_offset] + b"X", b"", -2002),
+        (recent, b"", -2002),
+        (renamed, b"", -2002),
+        (wrong_child, b"", -2002),
+        (data[:-1], b"", -2001),
+    ))
+    compare(read_source.replace(" = -7", ""), ((data, b"", -2002),))
+    removed_child = read_source.split("const first =", 1)[0] + """
+record PositionWithoutPoint schema "transport.position" version 3 { vehicle @1: VehicleId, time @2: MeasuredAt }
+const position = trace.read(PositionWithoutPoint);
+if ((position.vehicle as i64) !== 12 || (position.time as i64) !== 100) { fail(); }
+"""
+    compare(removed_child, ((data, b"", 0), (wrong_child, b"", -2002)))
+
+    pair = 'record Pair schema "trace.pair" version 1 { left @1: i64, right @2: i64 }\n'
+    source.write_text(pair + "trace.write(Pair { left: 65, right: 66 });\n")
+    expect(run(seed, *flags, "--safe", source, "-o", writer), 0)
+    ordered = run(writer)
+    assert ordered.returncode == 0 and not ordered.stderr, ordered
+    header, left, right = ordered.stdout[:-24], ordered.stdout[-24:-12], ordered.stdout[-12:]
+    compare(pair + "const pair = trace.read(Pair); write(pair.left); write(pair.right);\n", (
+        (header + right + left, b"AB", 0),
+        (header + left + left, b"", -2001),
+        (header + struct.pack("<I", 3), b"", -2001),
+    ))
+
+    choices = 'enum Choice { Yes, No }\nrecord Selected schema "trace.choice" version 1 { answer @1: Choice }\n'
+    source.write_text(choices + "trace.write(Selected { answer: Choice.No });\n")
+    expect(run(seed, *flags, "--safe", source, "-o", writer), 0)
+    selected = run(writer)
+    assert selected.returncode == 0 and not selected.stderr, selected
+    compare(choices + "if (trace.read(Selected).answer !== Choice.No) { fail(); }\n", (
+        (selected.stdout, b"", 0),
+        (selected.stdout[:-8] + struct.pack("<q", 3), b"", -2001),
+    ))
+    print(f"{profile} {target[-1] if target else X86_TARGET}: AILTR lookahead, schema evolution and bad frames match the oracle PASS", flush=True)
+
+    if target:
+        return
+    cases = (
+        ("trace.read(i64);", "SCHEMA004"),
+        ("trace.read();", "AIL003"),
+        ("trace.more(1);", "AIL002"),
+        ('record Local { value: i64 }\ntrace.read(Local);', "SCHEMA004"),
+        ('transition unavailable() { trace.more(); }', "STATE011"),
+    )
+    for program, code in cases:
+        source.write_text(program + "\n")
+        observed = []
+        for tool in (seed, compiler):
+            image.write_bytes(b"previous output")
+            refused = run(tool, *flags, "--safe", "--diagnostics=json", source, "-o", image)
+            assert refused.returncode == 2 and not refused.stdout and image.read_bytes() == b"previous output", refused
+            diagnostic = json.loads(refused.stderr)
+            assert diagnostic["code"] == code and diagnostic["path"] == str(source), (program, diagnostic)
+            observed.append((diagnostic["range"]["start"], diagnostic["message"]))
+        assert observed[0] == observed[1], (program, observed)
+    print(f"{profile}: {len(cases)} matching trace input diagnostics PASS", flush=True)
+
+
 def check_state_pressure(profile, work, compiler, flags):
     import resource
     import select
@@ -1488,6 +1594,7 @@ def check_source(profile, work, compiler):
     check_state_snapshots(profile, work, compiler, flags)
     check_state_transitions(profile, work, compiler, flags)
     check_trace_outputs(profile, work, compiler, flags)
+    check_trace_inputs(profile, work, compiler, flags)
     check_state_pressure(profile, work, compiler, flags)
     check_state_storage_reuse(profile, work, compiler, flags)
     check_sum_sources(profile, work, compiler, flags)
@@ -7313,6 +7420,7 @@ def check_profile(profile, work, reference, linker, catalog):
         (data + struct.pack("<IIII", 16, 0, 1, 0), b"AILCORE input instruction 4: invalid operands for serialized instruction"),
         (HEADER + struct.pack("<IIII", 35, 0, 0, 0), b"AILCORE input instruction 0: unknown or non-serialized opcode"),
         (HEADER + struct.pack("<IIII", 142, 0, 0, 0), b"AILCORE input instruction 0: unknown or non-serialized opcode"),
+        (HEADER + struct.pack("<IIII", 143, 0, 0, 0), b"AILCORE input instruction 0: unknown or non-serialized opcode"),
         (HEADER + struct.pack("<IIII", 2**32 - 1, 0, 0, 0), b"AILCORE input instruction 0: unknown or non-serialized opcode"),
         (HEADER + struct.pack("<IIII", 11, 1, 0, 0), b"AILCORE input instruction 0: invalid operands for serialized instruction"),
     )

@@ -1,0 +1,298 @@
+import { CoreOperation, instructionOpcode } from "../core/instructions.aila";
+import { CoreProgram } from "../core/program.aila";
+import { coreFirstArgumentSlot, coreResultSlot } from "../core/slots.aila";
+import { incompatibleTraceSchema, malformedTrace, traceNumberBytes, traceReadByteOperation,
+    traceScalarBytes } from "../core/trace_format.aila";
+import { ScalarFacts } from "../semantics/scalar_facts.aila";
+import { traceNestedRecord } from "../semantics/trace_schemas.aila";
+import { SyntaxTree } from "../syntax/tree.aila";
+import { CoreBranches } from "./branches.aila";
+import { TraceDeclaration, traceFields, traceFramePrefix } from "./trace_declaration.aila";
+import { emitTraceEnumCheck } from "./trace_values.aila";
+
+function emit(use core: CoreProgram, operation: CoreOperation, first: i64, second: i64, third: i64) {
+    (use core).appendInstruction(instructionOpcode(operation), first, second, third);
+}
+
+function rejectTrace(use core: CoreProgram, scratch: i64, reason: i64) {
+    emit(use core, CoreOperation.Lit, scratch, reason, 0);
+    emit(use core, CoreOperation.Throw, scratch, 0, 0);
+}
+
+function requireTraceByte(use core: CoreProgram, use branches: CoreBranches, value: i64, scratch: i64) {
+    const available = (use branches).newLabel();
+    emit(use core, CoreOperation.TraceInput, value, traceReadByteOperation(), 0);
+    emit(use core, CoreOperation.Lit, scratch, 0, 0);
+    emit(use core, CoreOperation.Lt, scratch, value, scratch);
+    (use branches).jumpIfZero(use core, scratch, available);
+    rejectTrace(use core, scratch, malformedTrace());
+    (use branches).bind(view core, available);
+}
+
+function emitWordReader(use core: CoreProgram, use branches: CoreBranches) {
+    const remaining = coreFirstArgumentSlot();
+    const value = remaining + 1;
+    const shift = value + 1;
+    const byte = shift + 1;
+    const scratch = byte + 1;
+    const wordStep = scratch + 1;
+    const step = wordStep + 1;
+    const next = (use branches).newLabel();
+    const done = (use branches).newLabel();
+    emit(use core, CoreOperation.Lit, value, 0, 0);
+    emit(use core, CoreOperation.Lit, shift, 0, 0);
+    emit(use core, CoreOperation.Lit, wordStep, 8, 0);
+    emit(use core, CoreOperation.Lit, step, 1, 0);
+    (use branches).bind(view core, next);
+    (use branches).jumpIfZero(use core, remaining, done);
+    requireTraceByte(use core, use branches, byte, scratch);
+    emit(use core, CoreOperation.Ushl, byte, byte, shift);
+    emit(use core, CoreOperation.Uor, value, value, byte);
+    emit(use core, CoreOperation.Add, shift, shift, wordStep);
+    emit(use core, CoreOperation.Sub, remaining, remaining, step);
+    (use branches).jump(use core, next);
+    (use branches).bind(view core, done);
+    emit(use core, CoreOperation.Mov, coreResultSlot(), value, 0);
+    emit(use core, CoreOperation.Ret, 0, 0, 0);
+}
+
+function emitExpectedWord(use core: CoreProgram, use branches: CoreBranches, wordReader: i64) {
+    const expected = coreFirstArgumentSlot();
+    const width = expected + 1;
+    const reason = width + 1;
+    const valid = (use branches).newLabel();
+    const scratch = reason + 1;
+    (use branches).invoke(use core, wordReader, width, 1);
+    emit(use core, CoreOperation.Uxor, scratch, coreResultSlot(), expected);
+    (use branches).jumpIfZero(use core, scratch, valid);
+    emit(use core, CoreOperation.Throw, reason, 0, 0);
+    (use branches).bind(view core, valid);
+    emit(use core, CoreOperation.Ret, 0, 0, 0);
+}
+
+function emitExpectedText(use core: CoreProgram, use branches: CoreBranches) {
+    const expected = coreFirstArgumentSlot();
+    const remaining = expected + 1;
+    const mask = remaining + 1;
+    const shift = mask + 1;
+    const step = shift + 1;
+    const byte = step + 1;
+    const scratch = byte + 1;
+    const next = (use branches).newLabel();
+    const matched = (use branches).newLabel();
+    const done = (use branches).newLabel();
+    emit(use core, CoreOperation.Lit, mask, 255, 0);
+    emit(use core, CoreOperation.Lit, shift, 8, 0);
+    emit(use core, CoreOperation.Lit, step, 1, 0);
+    (use branches).bind(view core, next);
+    (use branches).jumpIfZero(use core, remaining, done);
+    requireTraceByte(use core, use branches, byte, scratch);
+    emit(use core, CoreOperation.Uand, scratch, expected, mask);
+    emit(use core, CoreOperation.Uxor, scratch, scratch, byte);
+    (use branches).jumpIfZero(use core, scratch, matched);
+    rejectTrace(use core, scratch, incompatibleTraceSchema());
+    (use branches).bind(view core, matched);
+    emit(use core, CoreOperation.Ushr, expected, expected, shift);
+    emit(use core, CoreOperation.Sub, remaining, remaining, step);
+    (use branches).jump(use core, next);
+    (use branches).bind(view core, done);
+    emit(use core, CoreOperation.Ret, 0, 0, 0);
+}
+
+function expectDeclaration(use core: CoreProgram, use branches: CoreBranches, view header: TraceDeclaration, first: i64,
+    wordCheck: i64, textCheck: i64) {
+        let index = 0;
+        while (index < header.count()) {
+            const part = header.part(index);
+            emit(use core, CoreOperation.Lit, first, part.word, 0);
+            emit(use core, CoreOperation.Lit, first + 1, part.width, 0);
+            if (part.text) { (use branches).invoke(use core, textCheck, first, 2); }
+            else {
+                emit(use core, CoreOperation.Lit, first + 2, part.mismatch, 0);
+                (use branches).invoke(use core, wordCheck, first, 3);
+            }
+            index = index + 1;
+        }
+    }
+
+function fieldWithNumber(view tree: SyntaxTree, view facts: ScalarFacts, declaration: i64, number: u64) -> i64 {
+    let field = tree.third(declaration);
+    while (field >= 0) {
+        if (facts.publishedField(field).number === number) { return field; }
+        field = tree.next(field);
+    }
+    return -1;
+}
+
+export class TraceInputLowering {
+    readers: HashMap<i64, i64>;
+    targets: List<i64>;
+    wordReader: i64;
+    wordCheck: i64;
+    textCheck: i64;
+
+    init(nodes: i64) {
+        self.readers = new HashMap<i64, i64> (nodes);
+        self.targets = new List<i64> (nodes);
+        self.wordReader = -1;
+        self.wordCheck = -1;
+        self.textCheck = -1;
+    }
+
+    public method declareReader(use self, use branches: CoreBranches, target: i64) -> i64 {
+        match self.readers.get(target) {
+            Some(label) { return label; }
+            None {}
+        }
+        const label = (use branches).newLabel();
+        (use self.readers).put(target, label);
+        (use self.targets).append(target);
+        return label;
+    }
+
+    method readWord(view self, use core: CoreProgram, use branches: CoreBranches, width: i64, scratch: i64, result: i64) {
+        emit(use core, CoreOperation.Lit, scratch, width, 0);
+        (use branches).invoke(use core, self.wordReader, scratch, 1);
+        emit(use core, CoreOperation.Mov, result, coreResultSlot(), 0);
+    }
+
+    method emitPayload(use self, view tree: SyntaxTree, view facts: ScalarFacts, use core: CoreProgram,
+        use branches: CoreBranches, source: i64, target: i64) {
+            // After selecting the wire version, the header temporaries are dead.
+            const result = coreFirstArgumentSlot();
+            const seen = result + 1;
+            const remaining = seen + 1;
+            const number = remaining + 1;
+            const content = number + 1;
+            const scratch = content + 1;
+            const step = scratch + 1;
+            emit(use core, CoreOperation.RecordAllocate, result, facts.literal(target), 0);
+            let field = tree.third(target);
+            while (field >= 0) {
+                const shape = facts.publishedField(field);
+                if (fieldWithNumber(view tree, view facts, source, shape.number) < 0) {
+                    if (!shape.hasDefault) { rejectTrace(use core, scratch, incompatibleTraceSchema()); return; }
+                    emit(use core, CoreOperation.Lit, scratch, shape.initial, 0);
+                    emit(use core, CoreOperation.RecordPut, result, scratch, facts.literal(field));
+                }
+                field = tree.next(field);
+            }
+
+            emit(use core, CoreOperation.RecordAllocate, seen, facts.literal(source), 0);
+            emit(use core, CoreOperation.Lit, scratch, 0, 0);
+            field = tree.third(source);
+            while (field >= 0) {
+                emit(use core, CoreOperation.RecordPut, seen, scratch, facts.literal(field));
+                field = tree.next(field);
+            }
+            emit(use core, CoreOperation.Lit, step, 1, 0);
+            emit(use core, CoreOperation.Lit, remaining, facts.literal(source), 0);
+            const next = (use branches).newLabel();
+            const consumed = (use branches).newLabel();
+            const done = (use branches).newLabel();
+            (use branches).bind(view core, next);
+            (use branches).jumpIfZero(use core, remaining, done);
+            (view self).readWord(use core, use branches, traceNumberBytes(), scratch, number);
+            field = tree.third(source);
+            while (field >= 0) {
+                const shape = facts.publishedField(field);
+                const slot = facts.literal(field);
+                const matched = (use branches).newLabel();
+                const advance = (use branches).newLabel();
+                emit(use core, CoreOperation.Lit, scratch, u64Bits(shape.number), 0);
+                emit(use core, CoreOperation.Eq, scratch, number, scratch);
+                (use branches).jumpIfZero(use core, scratch, advance);
+                emit(use core, CoreOperation.RecordGet, scratch, seen, slot);
+                (use branches).jumpIfZero(use core, scratch, matched);
+                rejectTrace(use core, scratch, malformedTrace());
+                (use branches).bind(view core, matched);
+                emit(use core, CoreOperation.RecordPut, seen, step, slot);
+                const mapped = fieldWithNumber(view tree, view facts, target, shape.number);
+                const nested = traceNestedRecord(view tree, view facts, field);
+                if (nested >= 0) {
+                    let destination = nested;
+                    if (mapped >= 0) { destination = traceNestedRecord(view tree, view facts, mapped); }
+                    const nestedSchema = facts.schemaAt(facts.schemaIndex(nested));
+                    const nestedReader = (use self).declareReader(use branches, destination);
+                    emit(use core, CoreOperation.Lit, scratch, u64Bits(nestedSchema.revision), 0);
+                    (use branches).invoke(use core, nestedReader, scratch, 1);
+                    emit(use core, CoreOperation.Mov, content, coreResultSlot(), 0);
+                } else {
+                    (view self).readWord(use core, use branches, traceScalarBytes(), scratch, content);
+                    if (shape.variants > 0) { emitTraceEnumCheck(use core, use branches, content, scratch, shape.variants); }
+                }
+                if (mapped >= 0) { emit(use core, CoreOperation.RecordPut, result, content, facts.literal(mapped)); }
+                (use branches).jump(use core, consumed);
+                (use branches).bind(view core, advance);
+                field = tree.next(field);
+            }
+            rejectTrace(use core, scratch, malformedTrace());
+            (use branches).bind(view core, consumed);
+            emit(use core, CoreOperation.Sub, remaining, remaining, step);
+            (use branches).jump(use core, next);
+            (use branches).bind(view core, done);
+            emit(use core, CoreOperation.Mov, coreResultSlot(), result, 0);
+            emit(use core, CoreOperation.Ret, 0, 0, 0);
+        }
+
+    method emitReader(use self, view tree: SyntaxTree, view facts: ScalarFacts, use core: CoreProgram,
+        use branches: CoreBranches, target: i64) {
+            const expected = coreFirstArgumentSlot();
+            const scratch = expected + 1;
+            const version = scratch + 3;
+            const schema = facts.schemaAt(facts.schemaIndex(target));
+            const prefix: TraceDeclaration = traceFramePrefix(schema.name);
+            expectDeclaration(use core, use branches, view prefix, scratch, self.wordCheck, self.textCheck);
+            (view self).readWord(use core, use branches, traceNumberBytes(), scratch, version);
+            const knownVersion = (use branches).newLabel();
+            const incompatible = (use branches).newLabel();
+            (use branches).jumpIfZero(use core, expected, knownVersion);
+            emit(use core, CoreOperation.Uxor, scratch, expected, version);
+            (use branches).jumpIfZero(use core, scratch, knownVersion);
+            (use branches).jump(use core, incompatible);
+            (use branches).bind(view core, knownVersion);
+            let index = 0;
+            while (index < facts.schemaCount()) {
+                const source = facts.schemaAt(index);
+                if (source.name === schema.name && source.revision <= schema.revision) {
+                    const advance = (use branches).newLabel();
+                    emit(use core, CoreOperation.Lit, scratch, u64Bits(source.revision), 0);
+                    emit(use core, CoreOperation.Eq, scratch, scratch, version);
+                    (use branches).jumpIfZero(use core, scratch, advance);
+                    const fields: TraceDeclaration = traceFields(view tree, view facts, source.declaration);
+                    expectDeclaration(use core, use branches, view fields, scratch, self.wordCheck, self.textCheck);
+                    (use self).emitPayload(view tree, view facts, use core, use branches, source.declaration, target);
+                    (use branches).bind(view core, advance);
+                }
+                index = index + 1;
+            }
+            (use branches).bind(view core, incompatible);
+            rejectTrace(use core, scratch, incompatibleTraceSchema());
+        }
+
+    public method emitReaders(use self, view tree: SyntaxTree, view facts: ScalarFacts, use core: CoreProgram,
+        use branches: CoreBranches, use entries: List<i64>) {
+            if (self.targets.length() === 0) { return; }
+            self.wordReader = (use branches).newLabel();
+            self.wordCheck = (use branches).newLabel();
+            self.textCheck = (use branches).newLabel();
+            (use entries).append(core.instructionCount());
+            (use branches).bind(view core, self.wordReader);
+            emitWordReader(use core, use branches);
+            (use entries).append(core.instructionCount());
+            (use branches).bind(view core, self.wordCheck);
+            emitExpectedWord(use core, use branches, self.wordReader);
+            (use entries).append(core.instructionCount());
+            (use branches).bind(view core, self.textCheck);
+            emitExpectedText(use core, use branches);
+            let index = 0;
+            while (index < self.targets.length()) {
+                const target = self.targets.at(index);
+                const label = (use self).declareReader(use branches, target);
+                (use entries).append(core.instructionCount());
+                (use branches).bind(view core, label);
+                (use self).emitReader(view tree, view facts, use core, use branches, target);
+                index = index + 1;
+            }
+        }
+}

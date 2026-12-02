@@ -46,6 +46,7 @@ OPERANDS = {
     "command-operation": "CommandOperation",
     "shared-cell-operation": "SharedCellOperation",
     "state-read-operation": "StateReadOperation",
+    "trace-input-operation": "TraceInputOperation",
     "record-shape": "RecordShape",
     "slot-pair": "SlotPair",
 }
