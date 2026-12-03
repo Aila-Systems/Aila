@@ -258,6 +258,16 @@ def check_native_records(profile, work, verifier, opcodes, *, target=X86_TARGET,
     expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
     expect(run(*runner, image), 0, stdout=b"A")
 
+    # A new object has its concrete tag and a zeroed payload.
+    first_field = 7
+    _, arguments = lower_sections(opcodes,
+        ("main", ("object_allocate", 1, 1, 2**32 - 1), ("record_get", 2, 1, 0),
+         ("lit64", 3, 2**32 - 1, 0), ("eq", 2, 2, 3), ("lit", 3, 64), ("add", 2, 2, 3), ("write", 2),
+         ("record_get", 2, 1, first_field), ("lit", 3, 66), ("add", 2, 2, 3), ("write", 2), "halt"),
+    )
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image), 0, stdout=b"AB")
+
     cases = (
         ("unallocated", ("record_get", 3, 2, 0), -22),
         ("misaligned", ("record_get", 3, 2, 0), -22),
@@ -702,6 +712,8 @@ def check_lowered(profile, work, catalog):
     signed_operand = ("add_immediate", 0, 1, -(2**31))
     expect(run(verifier, *lower_arguments(opcodes, "halt", signed_operand, *(["halt"] * 2048))), 0)
     expect(run(verifier, *lower_arguments(opcodes, "halt", ("buffer_call", 0, 58, 25), ("buffer_call", 0, 58, 26))), 0)
+    expect(run(verifier, *lower_arguments(opcodes, "halt", ("file_call", 0, 1, 33), ("file_call", 0, 1, 34),
+                                         ("file_call", 0, 1, 35), ("socket_call", 0, 1, 27), ("socket_call", 0, 1, 28))), 0)
     expect(run(verifier, *lower_arguments(
         opcodes, ("try", 7, 2), ("track_resource", 5, 2, 3), ("resource_call", 9),
         ("release_resource", 5, 2), ("release_scope", 2), "endtry", "halt", ("release_scope", 2), "halt", "ret",
@@ -724,6 +736,8 @@ def check_lowered(profile, work, catalog):
         (("return_result", 2), b"invalid operands"),
         (("ioargs", 0, 1, 107), b"invalid operands"),
         (("recordio", 0, 1, 108), b"invalid operands"),
+        (("object_allocate", 0, -1, 1), b"invalid operands"),
+        (("object_allocate", 0, 1, -1), b"invalid operands"),
         (("state_read", 0, 63, 0), b"invalid operands"),
         (("state_read", 0, 1, 3), b"invalid operands"),
         (("state_seed", 0, 62, 8), b"invalid operands"),
@@ -738,10 +752,10 @@ def check_lowered(profile, work, catalog):
         (("trace_input", 0, 0, 1), b"invalid operands"),
         (("trace_input", 0, 3), b"invalid operands"),
         (("file_call", 0, 1, -1), b"invalid operands"),
-        (("file_call", 0, 1, 33), b"invalid operands"),
+        (("file_call", 0, 1, 2**31 - 1), b"invalid operands"),
         (("file_call", 0, 61, 5), b"invalid operands"),
         (("socket_call", 0, 1, -1), b"invalid operands"),
-        (("socket_call", 0, 1, 27), b"invalid operands"),
+        (("socket_call", 0, 1, 2**31 - 1), b"invalid operands"),
         (("socket_call", 0, 63, 26), b"invalid operands"),
         (("socket_call", 0, 60, 24), b"invalid operands"),
         (("socket_call", 0, 61, 13), b"invalid operands"),
