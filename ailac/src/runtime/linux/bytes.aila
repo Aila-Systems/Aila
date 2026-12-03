@@ -1,6 +1,7 @@
-import { Alu, Condition, Gpr, Xmm, aluImmediate, aluRegister, andPackedLanes, branch, call, compareByteString, comparePackedBytes,
-    jump, load, loadByteIndexed, loadUnalignedXmm, movImmediate, movRegister, multiply, packedByteSignMask,
-    returnFromCall, setAccumulatorByte, shiftByCl } from "../../backend/x86-64/encode.aila";
+import { branchWithoutAvx2 } from "../x86-64/vector_features.aila";
+import { Alu, Condition, Gpr, Xmm, Ymm, aluImmediate, aluRegister, andPackedLanes, branch, call, compareByteString, comparePackedBytes,
+    clearUpperVectorState, jump, load, loadByteIndexed, loadUnalignedYmm, loadUnalignedXmm, movImmediate, movRegister, multiply, packedByteSignMask,
+    orWideLanes, returnFromCall, setAccumulatorByte, shiftByCl, testWideZero, xorWideMemory } from "../../backend/x86-64/encode.aila";
 import { bytesLengthOffset, bytesPayloadField, bytesPayloadOffset } from "../../core/byte_values.aila";
 import { bytesBoundsError, recordAccessError } from "../../core/faults.aila";
 import { coreSlotBytes, coreSlotShift } from "../../core/slots.aila";
@@ -30,21 +31,62 @@ export function emitByteSpan(use code: MachineCode, invalid: i64) {
     aluImmediate(use code, Alu.Add, Gpr.Rax, bytesPayloadOffset());
 }
 
-// Short ranges benefit from skipping the string instruction's startup cost.
+// RSI, RDI and RCX hold checked addresses and the remaining byte count.
+// Fall through with any unprocessed tail for the SSE2 and scalar paths.
+function emitWideByteEquality(use code: MachineCode, unequal: i64, equal: i64) {
+    const vectorBytes = 32;
+    const vectorsPerBlock = 8;
+    const blockBytes = vectorBytes * vectorsPerBlock;
+    const done = (use code).newLabel();
+    const block = (use code).newLabel();
+    const different = (use code).newLabel();
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, blockBytes);
+    branch(use code, Condition.Below, done);
+    branchWithoutAvx2(use code, done, false);
+    (use code).bind(block);
+    loadUnalignedYmm(use code, Ymm.Ymm0, Gpr.Rsi, 0);
+    xorWideMemory(use code, Ymm.Ymm0, Gpr.Rdi, 0);
+    let vector = 1;
+    while (vector < vectorsPerBlock) {
+        const offset = vector * vectorBytes;
+        loadUnalignedYmm(use code, Ymm.Ymm1, Gpr.Rsi, offset);
+        xorWideMemory(use code, Ymm.Ymm1, Gpr.Rdi, offset);
+        orWideLanes(use code, Ymm.Ymm0, Ymm.Ymm1);
+        vector = vector + 1;
+    }
+    testWideZero(use code, Ymm.Ymm0);
+    branch(use code, Condition.NotEqual, different);
+    aluImmediate(use code, Alu.Add, Gpr.Rsi, blockBytes);
+    aluImmediate(use code, Alu.Add, Gpr.Rdi, blockBytes);
+    aluImmediate(use code, Alu.Subtract, Gpr.Rcx, blockBytes);
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, blockBytes);
+    branch(use code, Condition.AboveOrEqual, block);
+    clearUpperVectorState(use code);
+    aluRegister(use code, Alu.Test, Gpr.Rcx, Gpr.Rcx);
+    branch(use code, Condition.Equal, equal);
+    jump(use code, done);
+    (use code).bind(different);
+    clearUpperVectorState(use code);
+    jump(use code, unequal);
+    (use code).bind(done);
+}
+
 // Both payloads and their common length have already been checked.
-function emitShortByteEquality(use code: MachineCode, unequal: i64) {
+function emitByteEquality(use code: MachineCode, unequal: i64) {
     const vectorBytes = 16;
     const vectorsPerGroup = 4;
     const groupBytes = vectorsPerGroup * vectorBytes;
-    const longestVectorRange = 128;
     const equalByteMask = 65535;
     const scalar = (use code).newLabel();
     const group = (use code).newLabel();
     const single = (use code).newLabel();
     const vector = (use code).newLabel();
     const equal = (use code).newLabel();
-    aluImmediate(use code, Alu.Compare, Gpr.Rcx, longestVectorRange);
-    branch(use code, Condition.Above, scalar);
+    const longRange = (use code).newLabel();
+    // Keep the CPU feature check off the short path.
+    const longestShortRange = 128;
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, longestShortRange);
+    branch(use code, Condition.Above, longRange);
     aluImmediate(use code, Alu.Compare, Gpr.Rcx, groupBytes);
     branch(use code, Condition.Below, single);
     (use code).bind(group);
@@ -95,6 +137,11 @@ function emitShortByteEquality(use code: MachineCode, unequal: i64) {
     (use code).bind(equal);
     movImmediate(use code, Gpr.Rax, 1);
     returnFromCall(use code);
+    (use code).bind(longRange);
+    emitWideByteEquality(use code, unequal, equal);
+    aluImmediate(use code, Alu.Compare, Gpr.Rcx, groupBytes);
+    branch(use code, Condition.AboveOrEqual, group);
+    jump(use code, single);
 }
 
 export function emitBytesRuntime(use code: MachineCode, length: i64, at: i64, equal: i64, raise: i64) {
@@ -125,7 +172,7 @@ export function emitBytesRuntime(use code: MachineCode, length: i64, at: i64, eq
     branch(use code, Condition.NotEqual, unequal);
     movRegister(use code, Gpr.Rdi, Gpr.Rax);
     movRegister(use code, Gpr.Rcx, Gpr.R8);
-    emitShortByteEquality(use code, unequal);
+    emitByteEquality(use code, unequal);
     (use code).bind(unequal);
     movImmediate(use code, Gpr.Rax, 0);
     returnFromCall(use code);
