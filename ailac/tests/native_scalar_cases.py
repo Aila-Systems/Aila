@@ -25,6 +25,37 @@ try { write(minimum % -1); fail(); } catch (reason) { if (reason !== -1006) { th
 try { write(memory[-1]); fail(); } catch (reason) { if (reason !== -1004) { throw reason; } }
 write("errors");
 """, (), b"\0", 0, b"errors", b""),
+    ("integer comparison branches preserve live values", """
+function signedChoice(left: i64, right: i64) -> i64 {
+    if (left < right) { return 7; }
+    return 3;
+}
+function unsignedChoice(left: u64, right: u64) -> i64 {
+    if (left < right) { return 11; }
+    return 13;
+}
+function equalChoice(left: i64, right: i64) -> i64 {
+    if (left === right) { return 17; }
+    return 19;
+}
+function liveCondition(left: i64, right: i64) -> bool {
+    const earlier = left < right;
+    try {
+        if (earlier) { throw 7; }
+        return earlier;
+    } catch (reason) {
+        if (reason !== 7) { throw reason; }
+        return earlier;
+    }
+}
+const negative = read() - 128;
+const high = 9223372036854775808u64 + u64(read());
+if (signedChoice(negative, 1) !== 7 || signedChoice(1, negative) !== 3 ||
+    unsignedChoice(high, 1u64) !== 13 || unsignedChoice(1u64, high) !== 11 ||
+    equalChoice(negative, negative) !== 17 || equalChoice(1, negative) !== 19 ||
+    !liveCondition(negative, 1) || liveCondition(1, negative)) { fail(); }
+write("branches");
+""", (), b"\x7f\x01", 0, b"branches", b""),
     ("division pair preserves operand identity and first fault", """
 function quotientFirst(x: i64, y: i64) -> i64 { return 7 + x / y - x % y; }
 function remainderFirst(x: i64, y: i64) -> i64 { return 7 + x % y - x / y; }
