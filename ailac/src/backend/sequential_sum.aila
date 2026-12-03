@@ -1,9 +1,13 @@
 import { SequentialSum, SequentialSums, SumSource } from "../core/sequential_sum.aila";
 import { coreMemoryCells, coreSlotBytes, coreSlotShift } from "../core/slots.aila";
+import { resourceFieldOffset, resourceHeaderFields } from "../core/resource_layout.aila";
 import { MachineCode } from "../machine/code.aila";
+import { emitBufferSpan } from "../runtime/linux/buffers.aila";
 import { coreMemoryBase } from "../runtime/linux/layout.aila";
 import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "../runtime/linux/runtime_machine.aila";
 import { emitSequenceSpan } from "../runtime/linux/sequences.aila";
+import { emitDecodedScalar } from "../runtime/linux/utf8.aila";
+import { emitObjectAddress } from "../runtime/object_storage.aila";
 
 function loadOperand(use code: MachineCode, view machine: RuntimeMachine, destination: Register, slot: i64, value: i64) {
     if (slot < 0) { (view machine).immediate(use code, destination, value); }
@@ -53,11 +57,73 @@ function emitElements(use code: MachineCode, view machine: RuntimeMachine, width
     (use code).bind(done);
 }
 
-function emitSequentialSum(use code: MachineCode, view machine: RuntimeMachine, view plan: SequentialSum) {
+// Argument is the next index and Frame is the index reserved for the checked
+// path. Keep table loads and cell writes ordered even if their ranges overlap.
+function emitIndexedCells(use code: MachineCode, view machine: RuntimeMachine, view plan: SequentialSum, badAddress: i64) {
+    const step = (use code).newLabel();
+    (view machine).load(use code, Register.Parent, Register.State, coreMemoryBase());
+    (view machine).address(use code, Register.Scope, Register.Parent, plan.base() * coreSlotBytes());
+    (view machine).load(use code, Register.Owner, Register.State, plan.total() * coreSlotBytes());
+    if (plan.updates()) { loadOperand(use code, view machine, Register.Next, plan.incrementSlot(), plan.incrementValue()); }
+    (use code).bind(step);
+    (view machine).loadCellAt(use code, Register.Temporary, Register.Scope, Register.Argument);
+    if (plan.targetBase() !== 0) { (view machine).addImmediate(use code, Register.Temporary, plan.targetBase()); }
+    (view machine).compareImmediate(use code, Register.Temporary, coreMemoryCells());
+    (view machine).branch(use code, Condition.AtLeast, badAddress);
+    (view machine).loadCellAt(use code, Register.Value, Register.Parent, Register.Temporary);
+    (view machine).add(use code, Register.Owner, Register.Value);
+    if (plan.updates()) {
+        (view machine).add(use code, Register.Value, Register.Next);
+        (view machine).storeCellAt(use code, Register.Value, Register.Parent, Register.Temporary);
+    }
+    (view machine).addImmediate(use code, Register.Argument, 1);
+    (view machine).compare(use code, Register.Argument, Register.Frame);
+    (view machine).branch(use code, Condition.Below, step);
+    (view machine).store(use code, Register.Owner, Register.State, plan.total() * coreSlotBytes());
+    (view machine).store(use code, Register.Frame, Register.State, plan.index() * coreSlotBytes());
+}
+
+function emitUtf8Sum(use code: MachineCode, view machine: RuntimeMachine, view plan: SequentialSum) {
+    const checked = (use code).newLabel();
+    const step = (use code).newLabel();
+    const resume = (use code).newLabel();
+    (view machine).load(use code, Register.Value, Register.State, plan.sourceSlot() * coreSlotBytes());
+    emitObjectAddress(use code, view machine, checked);
+    (view machine).compareImmediate(use code, Register.Count, plan.tokenField());
+    (view machine).branch(use code, Condition.AtMost, checked);
+    (view machine).load(use code, Register.Value, Register.Value, resourceFieldOffset(resourceHeaderFields() + plan.tokenField()));
+    emitBufferSpan(use code, view machine, checked);
+    loadOperand(use code, view machine, Register.Frame, plan.limitSlot(), plan.limitValue());
+    (view machine).compare(use code, Register.Next, Register.Frame);
+    (view machine).branch(use code, Condition.NotEqual, checked);
+    (view machine).load(use code, Register.Argument, Register.State, plan.index() * coreSlotBytes());
+    (view machine).compare(use code, Register.Argument, Register.Next);
+    (view machine).branch(use code, Condition.AtLeast, checked);
+    (view machine).load(use code, Register.Owner, Register.State, plan.total() * coreSlotBytes());
+
+    (use code).bind(step);
+    emitDecodedScalar(use code, view machine, resume);
+    (view machine).move(use code, Register.Parent, Register.Argument);
+    (view machine).add(use code, Register.Parent, Register.Frame);
+    // Let the checked path produce the final iteration's temporary slots,
+    // or the original error if the decoder reached a malformed scalar.
+    (view machine).compare(use code, Register.Parent, Register.Next);
+    (view machine).branch(use code, Condition.AtLeast, resume);
+    (view machine).add(use code, Register.Owner, Register.Temporary);
+    (view machine).move(use code, Register.Argument, Register.Parent);
+    (view machine).jump(use code, step);
+    (use code).bind(resume);
+    (view machine).store(use code, Register.Owner, Register.State, plan.total() * coreSlotBytes());
+    (view machine).store(use code, Register.Argument, Register.State, plan.index() * coreSlotBytes());
+    (use code).bind(checked);
+}
+
+function emitSequentialSum(use code: MachineCode, view machine: RuntimeMachine, view plan: SequentialSum, badAddress: i64) {
     const checked = (use code).newLabel();
     const limit = coreMemoryCells() - plan.base();
     const source = plan.source();
-    const readsSpan = source !== SumSource.RawCells;
+    if (source === SumSource.Utf8) { emitUtf8Sum(use code, view machine, view plan); return; }
+    const readsSpan = source === SumSource.ByteSpan || source === SumSource.Sequence;
     let width = coreSlotBytes();
     if (readsSpan) {
         (view machine).load(use code, Register.Value, Register.State, plan.sourceSlot() * coreSlotBytes());
@@ -93,6 +159,12 @@ function emitSequentialSum(use code: MachineCode, view machine: RuntimeMachine, 
     (view machine).compare(use code, Register.Argument, Register.Frame);
     (view machine).branch(use code, Condition.AtLeast, checked);
 
+    if (source === SumSource.IndexedCells) {
+        emitIndexedCells(use code, view machine, view plan, badAddress);
+        (use code).bind(checked);
+        return;
+    }
+
     (view machine).move(use code, Register.Parent, Register.Frame);
     if (!readsSpan) { (view machine).load(use code, Register.Scope, Register.State, coreMemoryBase()); }
     if (width === coreSlotBytes()) {
@@ -112,8 +184,9 @@ function emitSequentialSum(use code: MachineCode, view machine: RuntimeMachine, 
     (use code).bind(checked);
 }
 
-export function emitPlannedSequentialSum(use code: MachineCode, view machine: RuntimeMachine, view loops: SequentialSums, head: i64) {
+export function emitPlannedSequentialSum(use code: MachineCode, view machine: RuntimeMachine, view loops: SequentialSums,
+    head: i64, badAddress: i64) {
     if (!loops.has(head)) { return; }
     const plan = loops.at(head);
-    emitSequentialSum(use code, view machine, view plan);
+    emitSequentialSum(use code, view machine, view plan, badAddress);
 }

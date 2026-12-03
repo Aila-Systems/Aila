@@ -13,14 +13,14 @@ import { u64FromWords } from "std/u64";
 import { bufferArgumentCount, bufferForeignOperation, bufferTextOperation } from "../../core/buffer_operations.aila";
 import { bytesArgumentCount, bytesUtf8ErrorOperation } from "../../core/byte_operations.aila";
 import { bytesValueOperation } from "../../core/byte_values.aila";
-import { CallSlots } from "../../core/call_slots.aila";
+import { CallSlots, RecordSite } from "../../core/call_slots.aila";
 import { SequentialSums } from "../../core/sequential_sum.aila";
 import { emitPlannedSequentialSum } from "../sequential_sum.aila";
 import { sharedArgumentCount } from "../../core/shared_cell_operations.aila";
 import { commandArgumentCount } from "../../core/command_operations.aila";
 import { fileArgumentCount, fileNeedsDirectoryRuntime } from "../../core/file_operations.aila";
 import { CoreOperation, instructionOperation } from "../../core/instructions.aila";
-import { CoreOperandField, CoreProgram } from "../../core/program.aila";
+import { CoreOperandField, CoreProgram, DivisionPair } from "../../core/program.aila";
 import { objectAccessOperation, recordValueOperation } from "../../core/record_values.aila";
 import { dequeOperation, sequenceArgumentCount } from "../../core/sequence_operations.aila";
 import { coreMemoryCells } from "../../core/slots.aila";
@@ -55,10 +55,10 @@ import { emitTableRuntime } from "../../runtime/linux/tables.aila";
 import { emitUtf8Runtime } from "../../runtime/linux/utf8.aila";
 import { Arithmetic, Condition, arithmetic, branch, branchTo, call, compare, compareImmediate,
     cellAddress, labelAddress, loadCell, loadExclusive, move, moveImmediate, setCondition, storeCell, storeExclusive } from "./encode.aila";
-import { emitInlineRecord, emitInlineResult } from "../inline_result.aila";
-import { emitCall, emitEnterHandler, emitLeaveHandler, emitPlannedCall, emitReturn, guardCall } from "./frames.aila";
+import { emitInlineRecord, emitInlineResult, emitRecordFormula, emitScalarRecordField } from "../inline_result.aila";
+import { emitCall, emitEnterHandler, emitLeaveHandler, emitPlannedCall, emitReturn, guardCall, guardCallWithScratch } from "./frames.aila";
 import { emitFloat } from "./floats.aila";
-import { emitPowerOfTwoDivision, emitDivision, emitTypedInteger } from "./integers.aila";
+import { emitPowerOfTwoDivision, emitDivision, emitTypedInteger, savedDivisionRegister } from "./integers.aila";
 import { memoryRegister, snapshotRegister } from "./registers.aila";
 import { readSlot, slotAddress, writeSlot } from "./slots.aila";
 
@@ -67,23 +67,19 @@ export function coreLinuxArmCodeCapacity(instructions: i64) -> i64 {
     return instructions * 256 + 4096;
 }
 
-function emitBinary(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, third: i64,
-    entries: i64) -> bool {
+function emitBinary(use code: MachineCode, operation: CoreOperation, first: i64, second: i64, third: i64) -> bool {
     if (operation === CoreOperation.DivPower2 || operation === CoreOperation.RemPower2) {
         emitPowerOfTwoDivision(use code, first, second, third, operation === CoreOperation.RemPower2);
         return true;
     }
     if (operation !== CoreOperation.Add && operation !== CoreOperation.Sub && operation !== CoreOperation.Mul &&
-        operation !== CoreOperation.Div && operation !== CoreOperation.Rem && operation !== CoreOperation.Eq &&
-        operation !== CoreOperation.Lt) { return false; }
+        operation !== CoreOperation.Eq && operation !== CoreOperation.Lt) { return false; }
     readSlot(use code, 0, second);
     readSlot(use code, 1, third);
     if (operation === CoreOperation.Add) { arithmetic(use code, Arithmetic.Add, 0, 0, 1); }
     else if (operation === CoreOperation.Sub) { arithmetic(use code, Arithmetic.Subtract, 0, 0, 1); }
     else if (operation === CoreOperation.Mul) { arithmetic(use code, Arithmetic.Multiply, 0, 0, 1); }
-    else if (operation === CoreOperation.Div || operation === CoreOperation.Rem) {
-        emitDivision(use code, operation === CoreOperation.Rem, false, entries);
-    } else {
+    else {
         compare(use code, 0, 1);
         let condition = Condition.Less;
         if (operation === CoreOperation.Eq) { condition = Condition.Equal; }
@@ -218,6 +214,23 @@ function emitInstruction(use code: MachineCode, view program: CoreProgram, instr
     const first = program.operand(instruction, CoreOperandField.First);
     const second = program.operand(instruction, CoreOperandField.Second);
     const third = program.operand(instruction, CoreOperandField.Third);
+    if (operation === CoreOperation.RecordAllocate && calls.recordSite(instruction) === RecordSite.Allocation) { return true; }
+    if (operation === CoreOperation.RecordPut && calls.recordSite(instruction) === RecordSite.StoreField) {
+        const machine: RuntimeMachine = new ArmRuntimeMachine();
+        emitScalarRecordField(use code, view machine, second, third);
+        return true;
+    }
+    if (operation === CoreOperation.Div || operation === CoreOperation.Rem) {
+        const pair = program.divisionPair(instruction);
+        if (pair === DivisionPair.ReadSavedResult) { writeSlot(use code, savedDivisionRegister(), first); }
+        else {
+            readSlot(use code, 0, second);
+            readSlot(use code, 1, third);
+            emitDivision(use code, operation === CoreOperation.Rem, false, entries, pair === DivisionPair.ComputeBoth);
+            writeSlot(use code, 0, first);
+        }
+        return true;
+    }
     const overflow = runtimeEntry(entries, RuntimeEntry.CallOverflow);
     const badHandler = runtimeEntry(entries, RuntimeEntry.BadHandler);
     if (operation === CoreOperation.Halt) { branchTo(use code, runtimeEntry(entries, RuntimeEntry.Halt)); }
@@ -238,7 +251,12 @@ function emitInstruction(use code: MachineCode, view program: CoreProgram, instr
         compareImmediate(use code, 0, 0);
         branch(use code, Condition.Equal, second);
     } else if (operation === CoreOperation.Invoke) {
-        if (calls.hasInlineResult(instruction)) {
+        if (calls.recordSite(instruction) === RecordSite.Consume) {
+            guardCallWithScratch(use code, overflow, 5);
+            const machine: RuntimeMachine = new ArmRuntimeMachine();
+            const formula = calls.inlineRecord(instruction);
+            emitRecordFormula(use code, view machine, view formula, second, true);
+        } else if (calls.hasInlineResult(instruction)) {
             guardCall(use code, overflow);
             const machine: RuntimeMachine = new ArmRuntimeMachine();
             const result = calls.inlineResult(instruction);
@@ -376,7 +394,7 @@ function emitInstruction(use code: MachineCode, view program: CoreProgram, instr
         readSlot(use code, armRegister(RuntimeRegister.Parent), 3);
         call(use code, rawHostRuntimeEntry(entries, 4));
         writeSlot(use code, armRegister(RuntimeRegister.Value), first);
-    } else if (!emitBinary(use code, operation, first, second, third, entries)) {
+    } else if (!emitBinary(use code, operation, first, second, third)) {
         return emitTypedInteger(use code, operation, first, second, third, entries) ||
             emitFloat(use code, operation, first, second, third) ||
             (ownership && emitResourceInstruction(use code, operation, first, second, third, entries));
@@ -431,7 +449,7 @@ export function lowerCoreArm(use code: MachineCode, view program: CoreProgram, e
     const loopMachine: RuntimeMachine = new ArmRuntimeMachine();
     while (index < program.instructionCount()) {
         (use code).bind(index);
-        if (hasLoops) { emitPlannedSequentialSum(use code, view loopMachine, view loops, index); }
+        if (hasLoops) { emitPlannedSequentialSum(use code, view loopMachine, view loops, index, runtimeEntry(entries, RuntimeEntry.BadAddress)); }
         const operation = instructionOperation(program.opcode(index));
         if (operation === CoreOperation.RawHostCall || operation === CoreOperation.Io || operation === CoreOperation.Ioargs) {
             rawHost = true;

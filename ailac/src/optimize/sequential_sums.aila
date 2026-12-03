@@ -1,11 +1,15 @@
 import { u64FromWords } from "std/u64";
 import { SequentialSum, SequentialSums, SumSource, noCellIncrement } from "../core/sequential_sum.aila";
+import { CoreBlocks } from "../core/flow.aila";
+import { HandlerAnalysis, localHandlerTarget } from "../core/handlers.aila";
 import { CoreOperation, instructionOperation } from "../core/instructions.aila";
 import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
 import { sequenceAt } from "../core/sequence_operations.aila";
-import { coreMemoryCells, coreSlotCount } from "../core/slots.aila";
+import { coreMemoryCells, coreResultSlot, coreSlotCount } from "../core/slots.aila";
+import { returnsUtf8Width, scalarTokenField } from "./utf8_walk.aila";
 
 record Expression { op: CoreOperation; left: i64; right: i64; }
+record LoopLoad { value: i64; index: i64; tokenField: i64; }
 
 // Initial Core slots are identities. A later write may alias an existing
 // identity or create an expression. Identity reads record loop-carried inputs.
@@ -62,26 +66,43 @@ function otherAddend(view graph: LoopExpressions, id: i64, known: i64) -> i64 {
     return -1;
 }
 
+function literalDisplacement(view graph: LoopExpressions, address: i64, index: i64) -> i64 {
+    if (address === index) { return 0; }
+    const offset: Expression = graph.node(otherAddend(view graph, address, index));
+    if (offset.op !== CoreOperation.Lit || offset.left < 0 || offset.left >= coreMemoryCells()) { return -1; }
+    return offset.left;
+}
+
 function recordSequentialSum(use plans: SequentialSums, view graph: LoopExpressions, head: i64, condition: i64,
-    load: i64, updateAddress: i64, updateValue: i64) {
+    access: LoopLoad, updateAddress: i64, updateValue: i64) {
+    const load = access.value;
+    const indexLoad = access.index;
+    const tokenField = access.tokenField;
     if (load < 0 || condition < 0) { return; }
     const test: Expression = graph.node(condition);
     if (test.op !== CoreOperation.Lt || test.left >= coreSlotCount()) { return; }
     const index = test.left;
     const step: Expression = graph.node(otherAddend(view graph, graph.current(index), index));
-    if (step.op !== CoreOperation.Lit || step.left !== 1) { return; }
+    if (tokenField >= 0) {
+        if (step.op !== CoreOperation.Invoke || step.left !== load) { return; }
+    } else if (step.op !== CoreOperation.Lit || step.left !== 1) { return; }
     const limit: Expression = graph.node(test.right);
     if (limit.op !== CoreOperation.Mov && limit.op !== CoreOperation.Lit) { return; }
 
     const cell: Expression = graph.node(load);
     const readsSpan = cell.op !== CoreOperation.Load;
     if (readsSpan && (cell.right >= coreSlotCount() || cell.right === index || updateAddress >= 0)) { return; }
-    let base = 0;
-    if (cell.left !== index) {
-        const offset: Expression = graph.node(otherAddend(view graph, cell.left, index));
-        if (offset.op !== CoreOperation.Lit || offset.left < 0 || offset.left >= coreMemoryCells()) { return; }
-        base = offset.left;
+    let address = cell.left;
+    let targetBase = 0;
+    if (indexLoad >= 0) {
+        if (readsSpan) { return; }
+        targetBase = literalDisplacement(view graph, address, indexLoad);
+        if (targetBase < 0) { return; }
+        const indexCell: Expression = graph.node(indexLoad);
+        address = indexCell.left;
     }
+    const base = literalDisplacement(view graph, address, index);
+    if (base < 0) { return; }
 
     let total = -1;
     let slot = 0;
@@ -113,6 +134,8 @@ function recordSequentialSum(use plans: SequentialSums, view graph: LoopExpressi
     const plan = new SequentialSum(index, limitSlot, limitValue, total, base, incrementSlot, incrementValue);
     if (cell.op === CoreOperation.BytesAt) { (use plan).setSource(SumSource.ByteSpan, cell.right); }
     if (cell.op === CoreOperation.SequenceCall) { (use plan).setSource(SumSource.Sequence, cell.right); }
+    if (indexLoad >= 0) { (use plan).setIndexedSource(targetBase); }
+    if (tokenField >= 0) { (use plan).setUtf8Source(cell.right, tokenField); }
     (use plans).save(head, view plan);
 }
 
@@ -124,20 +147,27 @@ function readsElement(op: CoreOperation, selector: i64) -> bool {
 // The fast loop sums a consecutive range and can update raw cells.
 // The final iteration uses the original Core.
 // Thus all temporary slots attain exactly the values visible at the old exit.
-function analyzeSequentialSum(view program: CoreProgram, use plans: SequentialSums, head: i64, tail: i64) {
+function analyzeSequentialSum(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
+    use plans: SequentialSums, head: i64, tail: i64) {
     let pc = head;
     let loads = 0;
+    let invokes = 0;
     while (pc < tail) {
         const op = instructionOperation(program.opcode(pc));
         if (readsElement(op, program.operand(pc, Field.Third))) { loads = loads + 1; }
+        if (op === CoreOperation.Invoke) { invokes = invokes + 1; }
         pc = pc + 1;
     }
-    if (loads !== 1) { return; }
+    const utf8 = loads === 0 && invokes === 2;
+    if (!utf8 && (loads < 1 || loads > 2 || invokes !== 0)) { return; }
     const graph = new LoopExpressions(tail - head);
     let condition = -1;
     let load = -1;
+    let indexLoad = -1;
     let updateAddress = -1;
     let updateValue = -1;
+    let tokenField = -1;
+    let decodedWidth = false;
     pc = head;
     while (pc < tail) {
         const op = instructionOperation(program.opcode(pc));
@@ -160,35 +190,64 @@ function analyzeSequentialSum(view program: CoreProgram, use plans: SequentialSu
         } else if (op === CoreOperation.Jz && condition < 0 && second === tail + 1) {
             condition = (use graph).read(first);
         } else if (op === CoreOperation.Load && condition >= 0) {
+            // A local catcher can observe loop temporaries at the faulting
+            // instruction. Keep the original frame layout for that loop.
+            if (load >= 0) {
+                const indexCell: Expression = graph.node(load);
+                if (indexCell.op !== CoreOperation.Load || updateAddress >= 0 ||
+                    localHandlerTarget(view program, view blocks, view handlers, pc) >= 0) { return; }
+                indexLoad = load;
+            }
             const address = (use graph).read(second);
             load = (use graph).add(op, address, 0);
             (use graph).write(first, load);
         } else if (op === CoreOperation.BytesAt && condition >= 0) {
+            if (load >= 0 || loads !== 1) { return; }
             const address = (use graph).read(third);
             const bytes = (use graph).read(second);
             load = (use graph).add(op, address, bytes);
             (use graph).write(first, load);
         } else if (op === CoreOperation.SequenceCall && third === sequenceAt() && condition >= 0) {
+            if (load >= 0 || loads !== 1) { return; }
             const address = (use graph).read(second + 1);
             const sequence = (use graph).read(second);
             load = (use graph).add(op, address, sequence);
             (use graph).write(first, load);
+        } else if (utf8 && op === CoreOperation.Invoke && condition >= 0 && !decodedWidth) {
+            if (localHandlerTarget(view program, view blocks, view handlers, pc) >= 0) { return; }
+            if (load < 0 && third === 2) {
+                tokenField = scalarTokenField(view program, first);
+                if (tokenField < 0) { return; }
+                const text = (use graph).read(second);
+                const offset = (use graph).read(second + 1);
+                load = (use graph).add(CoreOperation.BufferCall, offset, text);
+                (use graph).write(coreResultSlot(), load);
+            } else if (third === 1 && (use graph).read(second) === load && returnsUtf8Width(view program, first)) {
+                const width = (use graph).add(CoreOperation.Invoke, load, 0);
+                (use graph).write(coreResultSlot(), width);
+                decodedWidth = true;
+            } else { return; }
         } else if (op === CoreOperation.Store && load >= 0 && updateAddress < 0) {
             updateAddress = (use graph).read(first);
             updateValue = (use graph).read(second);
         } else if (op !== CoreOperation.ErasedTypeOp) { return; }
         pc = pc + 1;
     }
-    recordSequentialSum(use plans, view graph, head, condition, load, updateAddress, updateValue);
+    if (utf8 && !decodedWidth) { return; }
+    recordSequentialSum(use plans, view graph, head, condition,
+        LoopLoad { value: load, index: indexLoad, tokenField: tokenField }, updateAddress, updateValue);
 }
 
-export function planSequentialSums(view program: CoreProgram, use plans: SequentialSums) {
+export function planSequentialSums(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
+    use plans: SequentialSums) {
     let tail = 0;
     while (tail + 1 < program.instructionCount()) {
         if (instructionOperation(program.opcode(tail)) === CoreOperation.Jmp) {
             const head = program.operand(tail, Field.First);
             // Bound the expression walk to short straight-line loop bodies.
-            if (head < tail && tail - head <= coreSlotCount()) { analyzeSequentialSum(view program, use plans, head, tail); }
+            if (head < tail && tail - head <= coreSlotCount()) {
+                analyzeSequentialSum(view program, view blocks, view handlers, use plans, head, tail);
+            }
         }
         tail = tail + 1;
     }

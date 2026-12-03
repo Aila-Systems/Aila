@@ -25,6 +25,101 @@ try { write(minimum % -1); fail(); } catch (reason) { if (reason !== -1006) { th
 try { write(memory[-1]); fail(); } catch (reason) { if (reason !== -1004) { throw reason; } }
 write("errors");
 """, (), b"\0", 0, b"errors", b""),
+    ("division pair preserves operand identity and first fault", """
+function quotientFirst(x: i64, y: i64) -> i64 { return 7 + x / y - x % y; }
+function remainderFirst(x: i64, y: i64) -> i64 { return 7 + x % y - x / y; }
+function separate(x: i64, y: i64) -> i64 {
+    const quotient = x / y;
+    let value = x + 1;
+    return quotient + value % y;
+}
+const zero = read();
+if (quotientFirst(39, 5) !== 10 || quotientFirst(-39, 5) !== 4 || quotientFirst(39, -5) !== -4 ||
+    remainderFirst(-39, 5) !== 10 || separate(39, 5) !== 7) { fail(); }
+const large = 4294967296i64 * 64 + 39;
+if (quotientFirst(large, 4294967296i64) !== 32) { fail(); }
+try { quotientFirst(39, zero); fail(); } catch (reason) { if (reason !== -1005) { throw reason; } }
+try { remainderFirst(-9223372036854775808i64, -1); fail(); } catch (reason) {
+    if (reason !== -1006) { throw reason; }
+}
+write("division");
+""", (), b"\0", 0, b"division", b""),
+    ("indexed reduction preserves order and faults", """
+function sumAndUpdate(limit: i64, increment: i64) -> i64 {
+    let total = 0;
+    let index = 0;
+    while (index < limit) {
+        const address = 100 + memory[100 + index];
+        const value = memory[address];
+        total = total + value;
+        memory[address] = value + increment;
+        index = index + 1;
+    }
+    return total;
+}
+memory[100] = 1;
+memory[101] = 1;
+memory[102] = 0;
+if (sumAndUpdate(3, 5) !== 2 || memory[100] !== 6 || memory[101] !== 6 || memory[106] !== 5) { fail(); }
+memory[100] = 4;
+memory[101] = 4;
+memory[102] = -101;
+memory[104] = 8;
+try { sumAndUpdate(4, 3); fail(); } catch (reason) {
+    if (reason !== -1004 || memory[104] !== 14) { throw reason; }
+}
+write("indexed");
+""", (), b"", 0, b"indexed", b""),
+    ("UTF-8 reduction handles variable widths and invalid offsets", """
+import { String, decodeUtf8 } from "std/string";
+import { utf8Width } from "std/text";
+function walk(view value: String, start: i64, limit: i64) -> i64 {
+    let offset = start;
+    let total = 0;
+    while (offset < limit) {
+        const scalar = value.scalarAt(offset);
+        total = total + scalar;
+        offset = offset + utf8Width(scalar);
+    }
+    return total;
+}
+const value: String = decodeUtf8(Bytes("Aé€🙂Z"));
+const length = value.byteLength();
+if (walk(view value, 0, length) !== 65 + 233 + 8364 + 128578 + 90 ||
+    walk(view value, 1, 4) !== 233 + 8364 || walk(view value, length, length) !== 0) { fail(); }
+let caught = false;
+try { walk(view value, 2, length); } catch (reason) { caught = true; }
+if (!caught) { fail(); }
+write("utf8");
+""", (), b"", 0, b"utf8", b""),
+    ("local records and list snapshots", """
+record Fields { x: i64; y: i64; z: i64; }
+function weighted(value: Fields, extra: i64) -> i64 { return value.x + value.y * 3 + value.z * 7 + extra; }
+function local(x: i64, y: i64, z: i64) -> i64 {
+    const value = Fields { x: x, y: y, z: z };
+    return weighted(value, 2);
+}
+function escaping(x: i64, y: i64, z: i64) -> Fields {
+    const value = Fields { x: x, y: y, z: z };
+    if (weighted(value, 2) !== x + y * 3 + z * 7 + 2) { fail(); }
+    return value;
+}
+const escaped = escaping(5, 6, 7);
+if (local(5, 6, 7) !== 74 || escaped.z !== 7) { fail(); }
+const list = new List<i64>(6);
+(use list).append(11);
+(use list).append(12);
+const initial = list.slice(0, 2);
+(use list).append(13);
+(use list).append(14);
+(use list).append(15);
+(use list).append(16);
+if (initial.length() !== 2 || initial.at(1) !== 12 || list.length() !== 6 || list.at(5) !== 16) { fail(); }
+let full = false;
+try { (use list).append(17); } catch (reason) { if (reason !== -28) { throw reason; } full = true; }
+if (!full || list.length() !== 6) { fail(); }
+write("aggregates");
+""", (), b"", 0, b"aggregates", b""),
     ("checked integer widths", """
 const small = i8(read());
 const maximum = 18446744073709551615u64;

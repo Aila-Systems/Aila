@@ -1,6 +1,8 @@
 import { maxU64, trailingZeros, u64FromWords } from "std/u64";
+import { BitSet } from "std/specialized-collections";
 import { CoreBlocks } from "../core/flow.aila";
-import { CoreOperation, instructionOpcode } from "../core/instructions.aila";
+import { CoreOperation, CoreSlotEffect, CoreTransfer, instructionOpcode, instructionOperation, instructionSlotEffect,
+    instructionTransfer } from "../core/instructions.aila";
 import { CoreOperandField, CoreProgram } from "../core/program.aila";
 import { coreSlotCount } from "../core/slots.aila";
 
@@ -9,6 +11,49 @@ function powerOfTwoShift(divisor: i64) -> i64 {
     const bits = u64FromBits(divisor);
     if (u64And(bits, u64FromBits(divisor - 1)) !== 0u64) { return 0; }
     return trailingZeros(bits);
+}
+
+// After masking off the sign bit, a checked conversion to a nonnegative
+// machine word cannot fail. Keep the first check if an input was checked
+// before the mask. Only straight-line normal continuations carry the facts.
+export function removeRedundantSignChecks(use program: CoreProgram, view targets: BitSet) {
+    const move = instructionOpcode(CoreOperation.Mov);
+    const literal = instructionOpcode(CoreOperation.Lit);
+    const wide = instructionOpcode(CoreOperation.Lit64);
+    const mask = instructionOpcode(CoreOperation.Uand);
+    const bound = instructionOpcode(CoreOperation.Ubound);
+    const all = maxU64();
+    let known = 0u64;
+    let index = 0;
+    while (index < program.instructionCount()) {
+        const pc = index;
+        index = index + 1;
+        if (targets.contains(pc)) { known = 0u64; }
+        const opcode = program.opcode(pc);
+        const effect = instructionSlotEffect(opcode);
+        if (effect === CoreSlotEffect.Opaque || instructionTransfer(opcode) !== CoreTransfer.Next) {
+            known = 0u64;
+            continue;
+        }
+        if (effect === CoreSlotEffect.None || effect === CoreSlotEffect.ReadFirst) { continue; }
+        const first = program.operand(pc, CoreOperandField.First);
+        const second = program.operand(pc, CoreOperandField.Second);
+        const third = program.operand(pc, CoreOperandField.Third);
+        let positive = false;
+        if (opcode === literal) { positive = second >= 0; }
+        else if (opcode === wide) { positive = u64Bits(u64FromWords(third, second)) >= 0; }
+        else if (opcode === move || opcode === mask || opcode === bound) {
+            positive = u64And(known, u64ShiftLeft(1u64, second)) !== 0u64;
+            if (opcode === mask) { positive = positive || u64And(known, u64ShiftLeft(1u64, third)) !== 0u64; }
+            if (opcode === bound) {
+                if (positive && third === 64) { (use program).replaceInstruction(pc, move, first, second, 0); }
+                positive = true;
+            }
+        }
+        const bit = u64ShiftLeft(1u64, first);
+        if (positive) { known = u64Or(known, bit); }
+        else { known = u64And(known, u64Xor(all, bit)); }
+    }
 }
 
 // Each block starts with unknown slots, including exceptional and call entries.
@@ -69,5 +114,74 @@ export function reduceSignedDivision(use program: CoreProgram, view blocks: Core
             }
         }
         block = block + 1;
+    }
+}
+
+function preservesDivisionResult(operation: CoreOperation) -> bool {
+    return operation === CoreOperation.ErasedTypeOp || operation === CoreOperation.Mov ||
+        operation === CoreOperation.Lit || operation === CoreOperation.Lit64 ||
+        operation === CoreOperation.Add || operation === CoreOperation.Sub || operation === CoreOperation.Mul;
+}
+
+// Copies keep a value's identity. Other definitions are distinct, even if
+// they write the same slot. Slots with no definition in the window are inputs.
+function divisionOperandOrigin(view program: CoreProgram, start: i64, before: i64, slot: i64) -> i64 {
+    let source = slot;
+    let index = before;
+    while (index > start) {
+        index = index - 1;
+        const op = instructionOperation(program.opcode(index));
+        if (op === CoreOperation.ErasedTypeOp || program.operand(index, CoreOperandField.First) !== source) { continue; }
+        if (op !== CoreOperation.Mov) { return index; }
+        source = program.operand(index, CoreOperandField.Second);
+    }
+    return -1 - source;
+}
+
+function pairedDivision(view program: CoreProgram, view blocks: CoreBlocks, view targets: BitSet,
+    first: i64, otherOpcode: u32) -> i64 {
+    const window = 12;
+    const blockStart = blocks.start(blocks.blockAt(first));
+    let start = first;
+    while (start > blockStart && first - start < window &&
+        preservesDivisionResult(instructionOperation(program.opcode(start - 1)))) {
+        start = start - 1;
+    }
+    let next = first + 1;
+    while (next < program.instructionCount() && next - first <= window && !targets.contains(next)) {
+        const opcode = program.opcode(next);
+        if (opcode === otherOpcode) {
+            const left = program.operand(first, CoreOperandField.Second);
+            const right = program.operand(first, CoreOperandField.Third);
+            const nextLeft = program.operand(next, CoreOperandField.Second);
+            const nextRight = program.operand(next, CoreOperandField.Third);
+            if (divisionOperandOrigin(view program, start, first, left) === divisionOperandOrigin(view program, start, next, nextLeft) &&
+                divisionOperandOrigin(view program, start, first, right) === divisionOperandOrigin(view program, start, next, nextRight)) {
+                return next;
+            }
+            return -1;
+        }
+        if (!preservesDivisionResult(instructionOperation(opcode))) { return -1; }
+        next = next + 1;
+    }
+    return -1;
+}
+
+export function planDivisionPairs(use program: CoreProgram, view blocks: CoreBlocks, view targets: BitSet) {
+    const division = instructionOpcode(CoreOperation.Div);
+    const remainder = instructionOpcode(CoreOperation.Rem);
+    let index = 0;
+    while (index < program.instructionCount()) {
+        const opcode = program.opcode(index);
+        if (opcode === division || opcode === remainder) {
+            let other = division;
+            if (opcode === division) { other = remainder; }
+            const next = pairedDivision(view program, view blocks, view targets, index, other);
+            if (next >= 0) {
+                (use program).saveDivisionPair(index, next);
+                index = next;
+            }
+        }
+        index = index + 1;
     }
 }
