@@ -4089,11 +4089,31 @@ const second = new Second();
 write(run(give first));
 write(run(give second));
 """, b"AB", b""),
+        ("""
+function rejectArgument() -> i64 { throw 80; }
+function consumeAfter(take item: Readable, number: i64) {}
+class Delayed {
+    item: Readable;
+    init(take item: Readable, number: i64) { self.item = give item; }
+    public method read(view self) -> i64 { return self.item.read(); }
+    public method finish(take self, number: i64) {}
+}
+const first = new Item(65);
+try { consumeAfter(give first, rejectArgument()); fail(); }
+catch (reason) { if (reason !== 80) { fail(); } write(first.read()); }
+const second = new Item(66);
+try { const unused = new Delayed(give second, rejectArgument()); fail(); }
+catch (reason) { if (reason !== 80) { fail(); } write(second.read()); }
+const third = new Item(67);
+const receiver = new Delayed(give third, 0);
+try { (give receiver).finish(rejectArgument()); fail(); }
+catch (reason) { if (reason !== 80) { fail(); } write(receiver.read()); }
+""", b"ABC", b""),
     )
     for program, stdout, stdin in cases:
         source.write_text(model + program)
         expect(run(seed, *flags, source, "-o", reference), 0)
-        expect(run(compiler, "source", "compile", source, binary), 0)
+        expect(run(compiler, "source", "compile", source, binary, *flags), 0)
         expect(run(reference, input=stdin), 0, stdout=stdout)
         expect(run(binary, input=stdin), 0, stdout=stdout)
 
@@ -4138,7 +4158,7 @@ write(run(give second));
         old = run(seed, *flags, "--check", source)
         assert old.returncode == 2 and old.stdout == b"", old
         assert old.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, old.stderr)
-        new = run(compiler, "source", "compile", source, binary)
+        new = run(compiler, "source", "compile", source, binary, *flags)
         expect(new, 2, prefix + diagnostic)
         if "@" in marked:
             position = len(marked.split("@")[0].replace("^", "")) + 1
