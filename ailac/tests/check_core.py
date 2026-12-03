@@ -402,13 +402,13 @@ def check_dead_slots(work, verifier, opcodes, *, target=X86_TARGET, runner=(), s
         ((("lit", 1, 60), ("add_immediate", 2, 1, 5), ("mov", 3, 2), ("jmp", 4),
           ("process_exit", 3)), b"2\n", 65, ()),
         ((("lit", 1, 32), ("mov", 2, 1), ("lit", 3, 3), ("div", 4, 1, 3),
-          ("mov", 5, 2), ("lit", 2, 0), ("add", 6, 5, 1), ("lit", 5, 0), ("process_exit", 6)), b"4\n5\n7\n", 64, ()),
+          ("mov", 5, 2), ("lit", 2, 0), ("add", 6, 5, 1), ("lit", 5, 0), ("process_exit", 6)), b"1\n4\n5\n7\n", 64, ()),
         ((("lit", 1, 64), ("mov", 2, 1), ("lit", 3, 3), ("div", 1, 1, 3),
           ("add", 4, 1, 2), ("process_exit", 4)), b"", 85, ()),
         ((("lit", 1, 64), ("lit", 2, 66), ("lit", 3, 3), ("lit", 4, 0), ("jz", 4, 7),
           ("mov", 2, 1), ("div", 5, 1, 3), ("process_exit", 2)), b"", 66, ()),
         ((("lit", 1, 99), ("lit", 2, 195), ("lit", 3, 3), ("div", 8, 2, 3),
-          ("mov", 1, 8), ("lit", 8, 0), ("process_exit", 1)), b"4\n5\n", 65, ()),
+          ("mov", 1, 8), ("lit", 8, 0), ("process_exit", 1)), b"0\n4\n5\n", 65, ()),
         ((("lit", 1, 99), ("lit", 2, 195), ("lit", 3, 0), ("try", 9, 0),
           ("div", 8, 2, 3), ("mov", 1, 8), ("lit", 8, 0), "endtry", ("process_exit", 1),
           ("process_exit", 1)), b"5\n", 99, ()),
@@ -445,27 +445,27 @@ def check_compact_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
              ("arguments", ("lit", 4, 99)),
              ("invoke", ("invoke", "leaf", 4, 1), "ret"),
              ("leaf", ("mov", 0, 1), "ret")),
-            ("recur", "leaf"), 2, 42,
+            ("recur", "leaf"), 2, 42, b"",
         ),
         (
             (("main", ("lit", 1, 40), ("lit", 62, 5), ("lit", 63, 7)),
              ("invoke", ("invoke", "leaf", 62, 2), ("add", 0, 0, 63), ("add", 0, 0, 1), ("process_exit", 0)),
              ("leaf", ("add", 0, 1, 2), ("lit", 63, 99), "ret")),
-            ("leaf",), -(1 << 63) + 2, 59,
+            ("leaf",), 2, 59, b"8\n",
         ),
         (
             (("invoke", ("invoke", "leaf", 1, 0), ("process_exit", 0)),
              ("leaf", ("lit", 0, 29), ("lit", 5, 99), "ret")),
-            ("leaf",), 0, 29,
+            ("leaf",), 0, 29, b"3\n",
         ),
     )
     image = work / f"compact-call-frames{suffix}"
-    for sections, entries, mask, status in cases:
+    for sections, entries, mask, status, removed in cases:
         labels, instructions = lower_sections(opcodes, *sections)
         arguments = [*instructions]
         for entry in entries:
             arguments.extend(("--entry", str(labels[entry])))
-        expect(run(verifier, "--optimize", *arguments), 0, stdout=f"compact {labels['invoke']} {mask}\n".encode())
+        expect(run(verifier, "--optimize", *arguments), 0, stdout=f"compact {labels['invoke']} {mask}\n".encode() + removed)
         for action in ("--link", "--link-optimized"):
             expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
             expect(run(*runner, image), status)
@@ -486,10 +486,10 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
              ("outer",), ("first_inner", ("invoke", "leaf", 1, 1)),
              ("second_inner", ("invoke", "leaf", 1, 1)),
              ("last_inner", ("invoke", "leaf", 1, 1), "ret"),
-             ("leaf", ("lit", 63, 99), ("ubound", 0, 1, 64), "ret")),
+             ("leaf", ("lit", 63, 99), ("ubound", 0, 1, 64), ("add", 0, 0, 63), ("sub", 0, 0, 63), "ret")),
             ("outer", "leaf"),
             (("outer_call", high_slot, high_slot), ("first_inner", high_slot, high_slot),
-             ("second_inner", high_slot, high_slot), ("last_inner", high_slot, high_slot)), 48,
+             ("second_inner", high_slot, high_slot), ("last_inner", 0, high_slot)), 48,
         ),
         # A plain call creates no snapshot between the caller's handler and
         # the guarded Invoke. Its cold path must restore the overwritten slot.
@@ -508,7 +508,7 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
              ("inner_call", ("invoke", "leaf", 1, 1), ("lit", 63, 99), "endtry", "fail"),
              ("recover", ("lit", 5, -34), ("eq", 6, 0, 5), ("jz", 6, "bad"), ("process_exit", 63)),
              ("bad", "fail"),
-             ("leaf", ("lit", 63, 77), ("ubound", 0, 1, 64), "ret")),
+             ("leaf", ("lit", 63, 77), ("ubound", 0, 1, 64), ("add", 0, 0, 63), ("sub", 0, 0, 63), "ret")),
             ("leaf",), (("inner_call", 0, high_slot),), 42,
         ),
         # An older sparse frame covers both the direct writes and the writes
@@ -520,9 +520,9 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
               ("add", 3, 62, 63), ("process_exit", 3)),
              ("bad", "fail"),
              ("outer", ("lit", 63, 99)), ("inner_call", ("invoke", "leaf", 1, 1), "ret"),
-             ("leaf", ("lit", 62, 77), ("ubound", 0, 1, 64), "ret")),
+             ("leaf", ("lit", 62, 77), ("ubound", 0, 1, 64), ("add", 0, 0, 62), ("sub", 0, 0, 62), "ret")),
             ("outer", "leaf"), (("outer_call", high_slot // 2, high_slot // 2),
-                                ("inner_call", 1 << 62, 1 << 62)), 42,
+                                ("inner_call", 0, 1 << 62)), 42,
         ),
         (
             (("main", *text_buffer, ("lit", 2, 0)),
@@ -544,8 +544,8 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
              ("first_call", ("invoke", "recur", 1, 1), ("add", 0, 0, 63), ("process_exit", 0)),
              ("recur", ("jz", 1, "base"), ("lit", 2, 1), ("sub", 2, 1, 2)),
              ("recursive_call", ("invoke", "recur", 2, 1), "ret"),
-             ("base", ("lit", 63, 99), ("lit", 0, 10), "ret")),
-            ("recur",), (("first_call", high_slot, high_slot + 6), ("recursive_call", high_slot + 6, high_slot + 6)), 51,
+             ("base", ("lit", 63, 99), ("add_immediate", 0, 63, -89), "ret")),
+            ("recur",), (("first_call", high_slot, high_slot + 6), ("recursive_call", 0, high_slot + 6)), 51,
         ),
         # Unknown effects force a full snapshot for the whole call path.
         (
