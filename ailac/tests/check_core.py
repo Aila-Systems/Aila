@@ -727,10 +727,31 @@ def check_state_commit_pressure(profile, work, verifier, opcodes):
     print(f"{profile} {X86_TARGET}: failed snapshot and row allocations roll back all writes and recycle the prepared blocks PASS", flush=True)
 
 
+def check_record_inline(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    for fields, output in ((2, b"A"), (1, b"AA")):
+        setup = [("record_allocate", 6, fields), ("lit", 7, 20), ("record_put", 6, 7, 0)]
+        if fields == 2:
+            setup.extend((("lit", 7, 1), ("record_put", 6, 7, 1)))
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("lit", 4, 65), *setup, ("try", "caught", 0), ("mov", 14, 6), ("lit", 15, 4),
+             ("invoke", "formula", 14, 2), "endtry", ("write", 0), "halt"),
+            ("caught", ("lit64", 7, 2**32 - 22, 2**32 - 1), ("eq", 7, 0, 7), ("jz", 7, "wrong-fault"),
+             ("write", 4), ("write", 4), "halt"),
+            ("wrong-fault", "fail"),
+            ("formula", ("record_get", 3, 1, 0), ("lit", 4, 3), ("mul", 3, 3, 4),
+             ("record_get", 4, 1, 1), ("add", 3, 3, 4), ("add", 0, 3, 2), "ret"))
+        for mode in ("--link", "--link-optimized"):
+            image = work / f"inline-record{suffix}"
+            expect(run(verifier, mode, target, image, "-1", "-1", "-1", *arguments, "--entry", str(labels["formula"])), 0)
+            expect(run(*runner, image), 0, stdout=output)
+    print(f"{target}: inlined record arithmetic and original bounds unwind PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
+    check_record_inline(work, verifier, opcodes)
     rows = [(row["name"], *[LOWERED_VALUES[row[f"lowered-{field}"]] for field in FIELDS]) for row in catalog]
     windows = {"bytes_call": (61, 0), "raw_host_call": (62, 2), "state_read": (62, 0), "state_seed": (61, 8),
                "trace_input": (0, 0)}
@@ -8818,6 +8839,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_sequential_sums(profile, work, compiler, flags, target=("--target", target), runner=runner)
     verifier = build_lowered_verifier(work, flags)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
+    check_record_inline(work, verifier, opcodes, target=target, runner=runner)
     check_native_records(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_bytes(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_buffer(profile, work, verifier, opcodes, target=target, runner=runner)

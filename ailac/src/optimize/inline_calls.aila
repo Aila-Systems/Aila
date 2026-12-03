@@ -2,13 +2,15 @@ import { u64FromWords } from "std/u64";
 import { CallSlots } from "../core/call_slots.aila";
 import { CoreBlocks, targetInstruction } from "../core/flow.aila";
 import { InlineResult, InlineResultKind, InlineResults, InlineValueKind, unavailableInlineResult } from "../core/inline_call.aila";
+import { InlineRecord, InlineRecords, RecordSumTerm } from "../core/inline_record.aila";
 import { CoreOperation, instructionOpcode, instructionOperation } from "../core/instructions.aila";
 import { CoreOperandField, CoreProgram } from "../core/program.aila";
-import { coreFirstArgumentSlot, coreInvokeArgumentLimit, coreResultSlot } from "../core/slots.aila";
+import { coreFirstArgumentSlot, coreInvokeArgumentLimit, coreResultSlot, coreSlotCount } from "../core/slots.aila";
 
 record InlineValue { kind: InlineValueKind; value: i64 }
 
 function maximumLeafInstructions() -> i64 { return 16; }
+function maximumRecordLeafInstructions() -> i64 { return 24; }
 
 function arithmeticResult(operation: CoreOperation) -> InlineResultKind {
     if (operation === CoreOperation.Add) { return InlineResultKind.Add; }
@@ -85,10 +87,75 @@ function describeLeaf(view program: CoreProgram, first: i64, limit: i64) -> Inli
     return unavailableInlineResult();
 }
 
+// Expand wrapping i64 arithmetic into a bounded sum of literals, arguments
+// and fields of one record. Other checked operations keep the normal call.
+function collectRecordTerms(view program: CoreProgram, use formula: InlineRecord, first: i64, expression: i64, weight: i64) -> bool {
+    if (!(use formula).visit()) { return false; }
+    const atom: InlineValue = atomicValue(view program, expression);
+    if (atom.kind === InlineValueKind.Argument) {
+        (use formula).include(RecordSumTerm.Argument, atom.value, weight);
+        return true;
+    }
+    if (atom.kind === InlineValueKind.Literal) {
+        (use formula).addLiteral(atom.value * weight);
+        return true;
+    }
+    if (expression < 0) { return false; }
+    const op = instructionOperation(program.opcode(expression));
+    const left = origin(view program, first, expression, program.operand(expression, CoreOperandField.Second));
+    const last = program.operand(expression, CoreOperandField.Third);
+    if (op === CoreOperation.RecordGet) {
+        (use formula).include(RecordSumTerm.Field, last, weight);
+        return true;
+    }
+    const right = origin(view program, first, expression, last);
+    if (op === CoreOperation.Add || op === CoreOperation.Sub) {
+        let rightWeight = weight;
+        if (op === CoreOperation.Sub) { rightWeight = 0 - rightWeight; }
+        return collectRecordTerms(view program, use formula, first, left, weight) &&
+            collectRecordTerms(view program, use formula, first, right, rightWeight);
+    }
+    if (op === CoreOperation.Mul) {
+        const factor: InlineValue = atomicValue(view program, left);
+        if (factor.kind === InlineValueKind.Literal) { return collectRecordTerms(view program, use formula, first, right, weight * factor.value); }
+        const other: InlineValue = atomicValue(view program, right);
+        if (other.kind === InlineValueKind.Literal) { return collectRecordTerms(view program, use formula, first, left, weight * other.value); }
+    }
+    return false;
+}
+
+function saveRecordLeaf(view program: CoreProgram, use records: InlineRecords, first: i64, limit: i64) {
+    let index = first;
+    let recordArgument = -1;
+    let fields = 0;
+    while (index < limit && index - first < maximumRecordLeafInstructions()) {
+        const operation = instructionOperation(program.opcode(index));
+        if (operation === CoreOperation.Ret) {
+            if (recordArgument < 0) { return; }
+            const formula = new InlineRecord(recordArgument, fields, recordArgument + 1, 0);
+            const result = origin(view program, first, index, coreResultSlot());
+            if (collectRecordTerms(view program, use formula, first, result, 1)) { (use records).save(first, view formula); }
+            return;
+        }
+        if (operation === CoreOperation.RecordGet) {
+            const handle = origin(view program, first, index, program.operand(index, CoreOperandField.Second));
+            const atom: InlineValue = atomicValue(view program, handle);
+            const field = program.operand(index, CoreOperandField.Third);
+            if (atom.kind !== InlineValueKind.Argument || (recordArgument >= 0 && atom.value !== recordArgument) || field >= coreSlotCount()) { return; }
+            recordArgument = atom.value;
+            if (field >= fields) { fields = field + 1; }
+        } else if (operation !== CoreOperation.ErasedTypeOp && operation !== CoreOperation.Mov &&
+            operation !== CoreOperation.Lit && operation !== CoreOperation.Lit64 &&
+            arithmeticResult(operation) === InlineResultKind.Unavailable) { return; }
+        index = index + 1;
+    }
+}
+
 export function planInlineCalls(view program: CoreProgram, view blocks: CoreBlocks, view entries: List<i64>, use plans: CallSlots) {
     const count = entries.length();
     if (count === 0) { return; }
     const results = new InlineResults(count);
+    const records = new InlineRecords();
     let entry = 0;
     while (entry < count) {
         let limit = program.instructionCount();
@@ -96,6 +163,7 @@ export function planInlineCalls(view program: CoreProgram, view blocks: CoreBloc
         const first = entries.at(entry);
         const result = describeLeaf(view program, first, limit);
         if (result.kind() !== InlineResultKind.Unavailable) { (use results).put(first, view result); }
+        else { saveRecordLeaf(view program, use records, first, limit); }
         entry = entry + 1;
     }
     const invoke = instructionOpcode(CoreOperation.Invoke);
@@ -104,10 +172,13 @@ export function planInlineCalls(view program: CoreProgram, view blocks: CoreBloc
         const instruction = blocks.end(block) - 1;
         if (program.opcode(instruction) === invoke) {
             const target = targetInstruction(view program, instruction);
+            const arguments = program.operand(instruction, CoreOperandField.Third);
             if (results.has(target)) {
                 const result = results.get(target);
-                const arguments = program.operand(instruction, CoreOperandField.Third);
                 if (result.accepts(arguments)) { (use plans).saveInline(instruction, view result); }
+            } else if (records.has(target)) {
+                const result = records.at(target);
+                if (result.arguments() <= arguments) { (use plans).saveInlineRecord(instruction, view result); }
             }
         }
         block = block + 1;
