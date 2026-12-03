@@ -3899,6 +3899,30 @@ const c = new Other();
 write(asBase(view a)); write(asBase(view b)); write(asBase(view c));
 write(asProtocol(view a)); write(asProtocol(view b)); write(asProtocol(view c));
 """, b"ABAABA", b""),
+        ("""protocol P { method read(view self, rejected: bool) -> i64; }
+open class Base {
+    init() {}
+    public virtual method read(view self, rejected: bool) -> i64 { return 65; }
+}
+impl P for Base;
+class Child extends Base {
+    init() { super.init(); }
+    public override method read(view self, rejected: bool) -> i64 {
+        if (rejected) { throw 67; }
+        return super.read(false) + 1;
+    }
+}
+function exact(view item: P, rejected: bool) -> i64 { return item.read(rejected); }
+function dynamicRead(view item: P) -> i64 { return item.read(false); }
+function forward(view item: P) -> i64 { return dynamicRead(view item); }
+const base = new Base();
+const child: Base = (new Child());
+write(child.read(false));
+write(exact(view child, false));
+try { exact(view child, true); fail(); } catch (reason) { write(reason); }
+write(dynamicRead(view base));
+write(forward(view child));
+""", b"BBCAB", b""),
         ((ROOT.parent / "tests/native/object-state.aila").read_text(),
          b"state contracts through virtual calls ok\n", b"StateProperty: positive\n"),
     )
