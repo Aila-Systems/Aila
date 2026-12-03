@@ -268,11 +268,24 @@ def check_native_records(profile, work, verifier, opcodes, *, target=X86_TARGET,
     expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
     expect(run(*runner, image), 0, stdout=b"ABC")
 
+    # A zero-byte stdin read loads the native ownership runtime. Retiring a
+    # tracked object must invalidate the handle even before its cells are reused.
+    _, arguments = lower_sections(opcodes,
+        ("main", ("lit", 6, 1), ("buffer_call", 6, 6, 0), ("lit", 7, 0), ("file_call", 3, 6, 13),
+         ("object_allocate", 1, 0, 65), ("track_resource", 1, 5, 1), ("release_scope", 1),
+         ("try", "retired", 0), ("object_class", 2, 1), "endtry", "fail"),
+        ("retired", ("lit", 3, 2102 + 65), ("add", 0, 0, 3), ("write", 0), "halt"),
+    )
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image, input=b""), 0, stdout=b"A")
+
     cases = (
         ("unallocated", ("record_get", 3, 2, 0), -22),
         ("misaligned", ("record_get", 3, 2, 0), -22),
         ("wrong record width", ("record_put", 1, 2, 1), -22),
         ("allocation failure", ("record_allocate", 4, 2**31 - 1), -12),
+        ("ordinary record as object", ("object_class", 3, 1), -2102),
+        ("wrong object width", ("object_put", 4, 2, 1), -2101),
     )
     for name, failing, status in cases:
         setup = [("record_allocate", 1, 1), ("lit", 3, 65), ("record_put", 1, 3, 0)]
@@ -282,6 +295,10 @@ def check_native_records(profile, work, verifier, opcodes, *, target=X86_TARGET,
         # mapping, so the test specifically checks the per-record width.
         if name == "wrong record width":
             setup.append(("record_allocate", 4, 1))
+        if name == "ordinary record as object":
+            setup[0] = ("record_allocate", 1, 16)
+        if name == "wrong object width":
+            setup.append(("object_allocate", 4, 1, 65))
         sections = (
             ("main", *setup, ("try", "catch", 0), failing, "endtry", "fail"),
             ("catch", ("lit", 2, 66 - status), ("add", 0, 0, 2), ("write", 0),
@@ -2533,6 +2550,7 @@ write(byte);
          "TYPE003 nominal return needs a value on every normal path 'f'"),
         ("function f(a,b,c,d,e,f,g,h,^i) {}", "at most 8 arguments or parameters are supported"),
         ("missing(1,2,3,4,5,6,7,8,^9);", "at most 8 arguments or parameters are supported"),
+        ("open class Base {} class ^Derived extends Base {}", "OOP023 super.init must be the first action of the constructor 'Derived'"),
     )
     for marked, message in errors:
         before, after = marked.split("^")
@@ -2542,9 +2560,6 @@ write(byte);
         expect(run(work / "seed", *flags, "--check", fixture), 2, location)
         assert image.read_bytes() == previous
 
-    fixture.write_text("open class Base {} class Unsupported extends Base {}")
-    expect(run(compiler, "source", "compile", fixture, image), 2,
-           f"{fixture}:1:46: construct is not supported by source compilation yet".encode())
     fixture.write_text("write(65);")
     expect(run(compiler, "source", "compile", fixture, image, "--target", "aarch64-apple-darwin"), 2,
            b"TARGET002 compiler backend is unavailable for target 'aarch64-apple-darwin'")
