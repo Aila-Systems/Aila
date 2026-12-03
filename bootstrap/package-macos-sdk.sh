@@ -24,7 +24,7 @@ compile() {
     "$compiler" --emit-object --package --manifest-path "$1" --target "$target" -o "$work/$2.o"
     sh "$sdk/stdlib/native/link-macos.sh" "$work/$2.o" "$sdk/$2"
 }
-compile compiler/aila.toml ailac
+compile ailac/aila.toml ailac
 compile tools/cli/aila.toml aila
 compile tools/build/aila.toml aila-build
 compile tools/format/aila.toml aila-fmt

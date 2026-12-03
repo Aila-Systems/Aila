@@ -44,20 +44,20 @@ with TemporaryDirectory(prefix="aila compiler ") as temporary:
         assert subprocess.check_output([image], timeout=30) == b"A"
 
     source.write_text("let number = 0x;\n")
-    compile_error(source, image, "AIL001", span(1, 14, 14))
+    compile_error(source, image, "AIL001", span(1, 14, 16))
     source.write_text("let answer = (2 + 3;\n")
-    compile_error(source, image, "AIL002", span(1, 20, 20))
+    compile_error(source, image, "AIL002", span(1, 20, 21))
     source.write_text("id Position;\nid Distance;\nlet position = Position(1);\nposition = Distance(2);\n")
-    compile_error(source, image, "TYPE001", span(4, 12, 13))
+    compile_error(source, image, "TYPE001", span(4, 12, 23))
     source.write_text('import { bufferLength, freeze } from "std/bytes";\n'
                       'const buffer = Buffer.bytes(16);\n'
                       'if (read() > 0) { freeze(give buffer); }\n'
                       'bufferLength(use buffer);\n')
-    record = compile_error(source, image, "OWN007", span(4, 14, 15))
+    record = compile_error(source, image, "OWN007", span(4, 14, 24))
     assert record["related"] == [
         {"path": str(source), "range": span(3, 26, 27), "message": "resource transferred here"}], record
     source.write_text("write(memory[0]);\n")
-    compile_error(source, image, "SAFE001", span(1, 7, 8), flags=["--safe"])
+    compile_error(source, image, "SAFE001", span(1, 7, 13), flags=["--safe"])
 
 print("Native code in both profiles and exact lexer, parser, type, ownership and safe diagnostics verified.")
 PY

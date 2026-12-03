@@ -198,29 +198,29 @@ awk 'BEGIN {
 cmp "$work/expected" "$work/actual"
 
 reject_allocation() {
+    limit=$3
     status=0
-    (ulimit -v 50000; "$seed" "$1" -o "$work/limited") 2> "$work/error" || status=$?
+    (ulimit -v "$limit"; "$seed" "$1" -o "$work/limited") 2> "$work/error" || status=$?
     [ "$status" = 2 ]
     [ ! -e "$work/limited" ]
     grep -Exq "$2" "$work/error"
     printf 'previous build\n' > "$work/previous"
     cp "$work/previous" "$work/limited"
     status=0
-    (ulimit -v 50000; "$seed" "$1" -o "$work/limited") 2> "$work/error" || status=$?
+    (ulimit -v "$limit"; "$seed" "$1" -o "$work/limited") 2> "$work/error" || status=$?
     [ "$status" = 2 ]
     grep -Exq "$2" "$work/error"
     cmp "$work/previous" "$work/limited"
     rm -- "$work/limited"
 }
 
-# Short names make the repeated calls exercise the compiler tables. The seed
-# with numbered arenas also includes the physical arena and cell in the message.
-reject_allocation "$work/script.aila" '(compiler arena [0-9]+ at cell [0-9]+: )?cannot grow the compiler work area'
-# A single long literal exercises source storage with few syntax nodes.
+# Short names make the repeated calls exercise the compiler tables.
+reject_allocation "$work/script.aila" 'cannot grow the compiler work area' 50000
+# Limit the long literal to fail while growing source storage, before lowering.
 {
     printf 'write("'
     head -c 6291456 /dev/zero | tr '\000' x
     printf '");\n'
 } > "$work/long-text.aila"
-reject_allocation "$work/long-text.aila" 'cannot grow compiler text storage'
+reject_allocation "$work/long-text.aila" 'cannot grow compiler text storage' 42000
 printf '%s\n' 'Core assembly, bytecode validation, growing tables and large native images passed.'

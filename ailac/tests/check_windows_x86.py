@@ -20,6 +20,7 @@ from check_core import (
 )
 from native_scalar_cases import SCALAR_CASES
 from native_sdk import check_self_host, compile_package
+from reference import copy_reference_seed
 
 
 WINDOWS = "x86_64-pc-windows-msvc"
@@ -368,9 +369,7 @@ def check(compiler, runner, profile, *, self_host=False):
     target = ("--target", WINDOWS)
     with TemporaryDirectory(prefix="ailac-windows-x86-") as directory:
         work = Path(directory)
-        seed = work / "seed"
-        shutil.copy2(ROOT.parent / "bootstrap/seed/ailac-linux-x86_64", seed)
-        (work / "stdlib").symlink_to(ROOT.parent / "stdlib", target_is_directory=True)
+        seed = copy_reference_seed(work)
         source = work / "scalar.aila"
         binary = work / "windows.exe"
         reference = work / "reference"

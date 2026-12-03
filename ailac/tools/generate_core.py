@@ -87,14 +87,14 @@ def load_roles(row, fields):
     return values
 
 
-def load_catalog():
+def load_catalog(spec=SPEC):
     catalog = []
     codes = set()
     names = set()
-    with SPEC.open(newline="") as source:
+    with spec.open(newline="") as source:
         rows = csv.DictReader(source, delimiter="\t")
         if rows.fieldnames != ["opcode", "name", *FIELDS, *LOWERED_FIELDS, "transfer", "may-raise", "ownership", "slot-effect", "assembly"]:
-            raise ValueError(f"unexpected columns in {SPEC}")
+            raise ValueError(f"unexpected columns in {spec}")
         for row in rows:
             opcode, name = int(row["opcode"]), row["name"]
             wire = load_roles(row, FIELDS)

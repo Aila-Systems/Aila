@@ -8,4 +8,4 @@
 sh bootstrap/build-transition.sh target/sdk-transition/ailangc '' bootstrap/sdk-transition
 ```
 
-`bootstrap/prepare-seed.sh` выбирает этот переход, когда ему передают прежний ELF, и передаёт результат активной самосборке. Для наиболее раннего seed также воспроизводится закреплённый переход ООП. [Самосборка](../../tech_doc/BOOTSTRAP.md) · [Переход ООП](../transition/README.md)
+В исторической ревизии `bootstrap/prepare-seed.sh` выбирал этот переход для прежнего ELF и передавал результат тогдашней самосборке. Для наиболее раннего seed также воспроизводился закреплённый переход ООП. [Ревизия и архив старого компилятора](../../tech_doc/AILAC-REFERENCE.md) · [Переход ООП](../transition/README.md)

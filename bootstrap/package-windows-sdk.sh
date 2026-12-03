@@ -48,7 +48,7 @@ compile() {
     shift 2
     "$compiler" --package --manifest-path "$manifest" --target "$target" "$@" -o "$suite/$tool.exe"
 }
-compile compiler/aila.toml ailac
+compile ailac/aila.toml ailac
 compile tools/cli/aila.toml aila --ffi
 compile tools/build/aila.toml aila-build --ffi
 compile tools/format/aila.toml aila-fmt

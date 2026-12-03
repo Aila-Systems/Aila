@@ -8,12 +8,12 @@
 
 | Участок | Проверки |
 | --- | --- |
-| Лексер, AST, приоритеты и строки диагностики | [Лексер](../tools/rule-text/tests/lexer.aila) · [Парсер](../compiler/tests/parser.aila) · [Файл и диапазон ошибок](../native/check-compiler-diagnostics.sh) |
-| Типы, записи и перечисления | [Разрешение типов](../compiler/tests/nominal-resolution.aila) · [Номинальные типы](../native/check-nominal.sh) · [Записи](../native/check-records.sh) · [Перечисления](../native/check-enums.sh) · [Truth3](../native/check-truth3.sh) |
-| Владение, `safe`, исключения, потоки и задачи | [Слияние ветвей](../compiler/tests/ownership-flow.aila) · [Граф владения](../native/check-owned-bytes.sh) · [Режим `safe`](../native/check-safe.sh) · [Параллельное выполнение](../native/check-concurrency.sh) · [Подготовка аргументов](../native/check-task-staging.sh) · [Задачи](../native/check-tasks.sh) |
+| Лексер, AST, приоритеты и строки диагностики | [Лексер](../tools/rule-text/tests/lexer.aila) · [Синтаксис](../ailac/tests/source_syntax.aila) · [Файл и диапазон ошибок](../native/check-compiler-diagnostics.sh) |
+| Типы, записи и перечисления | [Номинальные типы](../native/check-nominal.sh) · [Записи](../native/check-records.sh) · [Перечисления](../native/check-enums.sh) · [Truth3](../native/check-truth3.sh) |
+| Владение, `safe`, исключения, потоки и задачи | [Слияние ветвей](../ailac/tests/check_core.py) · [Граф владения](../native/check-owned-bytes.sh) · [Режим `safe`](../native/check-safe.sh) · [Параллельное выполнение](../native/check-concurrency.sh) · [Подготовка аргументов](../native/check-task-staging.sh) · [Задачи](../native/check-tasks.sh) |
 | Состояние, переходы, эффекты и миграции | [Контракты состояния](../native/check-state.sh) · [Трассы и версии схем](../native/check-traces.sh) · [Отложенные зависимости и ответы](../native/check-maybe.sh) |
-| Core, генерация ELF и пределы размеров | [Таблицы Core](../compiler/tests/core-storage.aila) · [Выпуск ELF](../native/check-core.sh) · [Большие исходники и графы](../native/check-capacity.sh) |
-| Устойчивость и переносимость компилятора | [Замороженный эталон `v0.1.0`](compiler-robustness/BASELINE.md) · [Владельцы состояния](../native/check-compiler-layout.py) · [Кодировки asm](../native/check-asm.py) · [Цели и профили](compiler-robustness/PLATFORMS.md) |
+| Core, генерация ELF и пределы размеров | [Таблицы Core](../ailac/tests/core_storage.aila) · [Выпуск ELF](../native/check-core.sh) · [Большие исходники и графы](../native/check-capacity.sh) |
+| Устойчивость и переносимость компилятора | [Замороженный эталон `v0.1.0`](compiler-robustness/BASELINE.md) · [Граница safe-пакета](../native/check-compiler-layout.py) · [Кодировки asm](../native/check-asm.py) · [Цели и профили](compiler-robustness/PLATFORMS.md) |
 | Юниты, пакеты, кэш, генераторы и зависимости | [Юниты](../native/check-units.sh) · [Пакеты](../native/check-packages.sh) · [Рабочее пространство](../native/check-workspace.sh) · [Команды и кэш](../native/check-build.sh) · [Генераторы](../native/check-generation.sh) · [Редактирование манифеста](../native/check-package-edit.sh) · [Версии и lock-файл](../native/check-versions.sh) |
 | FFI и нативная самосборка | [C/C++ и пакетные комплекты](../native/check-ffi.sh) · [Типизированные адаптеры](../native/check-safe-ffi.sh) · [Две побайтно совпадающие стадии bootstrap](../bootstrap/verify-native.sh) |
 | Форматирование исходников | [Исходные байты токенов и позиции](../tools/format/tests/source.aila) · [Эталонные файлы, повторное форматирование, диагностика и обход пакетов](../native/check-format.sh) |

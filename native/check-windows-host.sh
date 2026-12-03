@@ -12,7 +12,7 @@ trap 'rm -rf -- "$work"' EXIT
 ln -s "$(pwd -P)/stdlib" "$work/stdlib"
 windows=x86_64-pc-windows-msvc
 linux=x86_64-unknown-linux-gnu
-manifest=compiler/aila.toml
+manifest=ailac/aila.toml
 
 "$seed" --package --manifest-path "$manifest" --target "$windows" -o "$work/stage1.exe"
 "$runner" "$work/stage1.exe" --package --manifest-path "$manifest" -o "$work/stage2.exe"
@@ -23,7 +23,7 @@ sha256sum "$work/stage2.exe" "$work/stage3.exe"
 "$runner" "$work/stage3.exe" --require-target runner --target native > "$work/target"
 printf '%s\0' "$windows" > "$work/expected-target"
 cmp "$work/target" "$work/expected-target"
-"$runner" "$work/stage3.exe" --safe --check compiler/src/core-operands.aila
+"$runner" "$work/stage3.exe" --safe --check ailac/src/core/instructions.aila
 
 example=examples/script/hello.aila
 "$runner" "$work/stage3.exe" "$example" -o "$work/привет Windows.exe"

@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import shutil
 import stat
 import struct
 from pathlib import Path
@@ -16,6 +15,7 @@ from check_core import (
 )
 from native_scalar_cases import SCALAR_CASES
 from native_sdk import check_builder, check_self_host
+from reference import copy_reference_seed
 
 
 RISCV = "riscv64-unknown-linux-gnu"
@@ -59,9 +59,7 @@ def check(compiler, runner, profile, *, self_host=False):
     target = ("--target", RISCV)
     with TemporaryDirectory(prefix="ailac-riscv64-") as directory:
         work = Path(directory)
-        seed = work / "seed"
-        shutil.copy2(ROOT.parent / "bootstrap/seed/ailac-linux-x86_64", seed)
-        (work / "stdlib").symlink_to(ROOT.parent / "stdlib", target_is_directory=True)
+        seed = copy_reference_seed(work)
         source = work / "scalar.aila"
         binary = work / "riscv"
         reference = work / "reference"

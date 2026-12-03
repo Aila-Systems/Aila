@@ -11,14 +11,10 @@ fi
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 
-selected=$(sh bootstrap/prepare-seed.sh "$seed" "$root")
-if [ "$selected" != "$(realpath "$seed")" ]; then
-    installed=0
-fi
-cp "$selected" "$root/seed"
-mkdir -p "$root/compiler" "$root/tools/build/src" "$root/tools/rule-text/src" \
+cp "$seed" "$root/seed"
+mkdir -p "$root/ailac" "$root/tools/build/src" "$root/tools/rule-text/src" \
     "$root/toolchain-probe/src" "$root/toolchain-probe/tests"
-cp -R compiler/aila.toml compiler/src "$root/compiler/"
+cp -R ailac/aila.toml ailac/src "$root/ailac/"
 cp tools/build/aila.toml tools/build/*.aila "$root/tools/build/"
 cp tools/build/src/main.aila "$root/tools/build/src/"
 cp tools/rule-text/aila.toml "$root/tools/rule-text/"
@@ -41,20 +37,21 @@ check_image() {
 }
 
 check_image "$root/seed"
-isolated /seed --package --manifest-path /compiler/aila.toml -o /stage1
-isolated /stage1 --package --manifest-path /compiler/aila.toml -o /stage2
-isolated /stage2 --package --manifest-path /compiler/aila.toml -o /stage3
+isolated /seed --package --manifest-path /ailac/aila.toml -o /stage1
+isolated /stage1 --package --manifest-path /ailac/aila.toml -o /stage2
+isolated /stage2 --package --manifest-path /ailac/aila.toml -o /stage3
 cmp "$root/stage2" "$root/stage3"
 if [ "$installed" = 1 ]; then cmp "$root/stage3" "$root/seed"; fi
-isolated /stage3 --safe --check /compiler/src/core-operands.aila
-cat > "$root/compiler/src/core-operands-probe.aila" <<'AIL'
-import { operandRoles, loweredOperandRoles } from "./core-operands.aila";
-if (operandRoles(2) !== 9 || operandRoles(34) !== 53 || loweredOperandRoles(19) !== 43) { fail(); }
+isolated /stage3 --safe --check /ailac/src/core/instructions.aila
+cat > "$root/ailac/src/core/instructions-probe.aila" <<'AIL'
+import { CoreOperation, instructionOpcode, instructionOperation } from "./instructions.aila";
+if (instructionOpcode(CoreOperation.Lit) !== 2u32 ||
+    instructionOperation(19u32) !== CoreOperation.Apply) { fail(); }
 AIL
-isolated /stage3 --safe /compiler/src/core-operands-probe.aila -o /core-operands-probe
-isolated /core-operands-probe
-unsafe=/compiler/src/unsafe-core-operands.aila
-cp "$root/compiler/src/core-operands.aila" "$root$unsafe"
+isolated /stage3 --safe /ailac/src/core/instructions-probe.aila -o /instructions-probe
+isolated /instructions-probe
+unsafe=/ailac/src/core/unsafe-instructions.aila
+cp "$root/ailac/src/core/instructions.aila" "$root$unsafe"
 printf '%s\n' 'export function badOperand() { return memory[0]; }' >> "$root$unsafe"
 status=0
 isolated /stage3 --safe --check "$unsafe" > "$root/unsafe.out" 2> "$root/unsafe.err" || status=$?
@@ -91,7 +88,7 @@ status=0
 isolated /stage3 /invalid.aila -o /invalid > "$root/invalid.out" 2> "$root/invalid.err" || status=$?
 [ "$status" = 2 ]
 [ ! -e "$root/invalid" ]
-grep -Fxq "2:1: cannot assign to const 'value'" "$root/invalid.err"
+grep -Fxq "/invalid.aila:2:1: cannot assign to const 'value'" "$root/invalid.err"
 check_image "$root/stage3"
 
 for package in tools/packet examples/packet; do

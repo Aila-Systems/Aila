@@ -172,51 +172,6 @@ reject "STATE014 helper rights are outside the caller contract 'setPosition'"
 sed 's/^accept(fix);/setPosition(fix, 0);/' "$helper" > "$work/invalid.aila"
 reject "STATE013 state helper call requires an active transition 'setPosition'"
 
-cp "$compiler" "$work/ailac"
-cp -R "$(realpath "$(dirname "$compiler")/stdlib")" "$work/stdlib"
-cat >> "$work/stdlib/src/internal/state.aila" <<'AILA'
-
-export function testValue(value) {
-    const record = recordNew(1);
-    recordInitialize(record, 0, value, false);
-    return record;
-}
-export function testField(record) { return readCell(record + 2); }
-export function testLargeRecord(count) { return recordNew(count); }
-AILA
-cat > "$work/stdlib/src/state-test.aila" <<'AILA'
-export { seedState, snapshotState, versionState, beginState, readState, stageState,
-    commitState, hasState, hasStateInTransaction, hadStateInTransaction, insertState,
-    testValue, testField, testLargeRecord } from "./internal/state.aila";
-AILA
-"$work/ailac" tests/native/state-concurrency.aila -o "$work/concurrency"
-[ "$(timeout 15 "$work/concurrency")" = 'state conflicts ok' ]
-
-cat > "$work/allocation.aila" <<'AILA'
-import { seedState, snapshotState, versionState, beginState, stageState, commitState,
-    hasState, insertState, testValue, testField, testLargeRecord } from "std/state-test";
-seedState(1, 7, testValue(10));
-seedState(1, 8, testValue(20));
-const large = testLargeRecord(150000);
-const tx = beginState();
-stageState(tx, 1, 7, large);
-stageState(tx, 1, 8, testValue(21));
-try { commitState(tx); fail(); } catch (error) { if (error !== -12) { throw error; } }
-if (testField(snapshotState(1, 7)) !== 10 || testField(snapshotState(1, 8)) !== 20
-    || versionState(1, 7) !== 1 || versionState(1, 8) !== 1) { fail(); }
-const insertions = beginState();
-insertState(insertions, 1, 9, large);
-insertState(insertions, 1, 10, testValue(23));
-stageState(insertions, 1, 8, testValue(24));
-try { commitState(insertions); fail(); } catch (error) { if (error !== -12) { throw error; } }
-if (hasState(1, 9) || hasState(1, 10) || versionState(1, 8) !== 1) { fail(); }
-const retry = beginState();
-stageState(retry, 1, 8, testValue(22));
-if (commitState(retry) !== 1 || testField(snapshotState(1, 8)) !== 22) { fail(); }
-AILA
-"$work/ailac" "$work/allocation.aila" -o "$work/allocation"
-(ulimit -v 47000; "$work/allocation")
-
 cat > "$work/invalid.aila" <<'AILA'
 record Item { value: i64 }
 state Items[i64]: Item;
@@ -254,4 +209,5 @@ AILA
 "$compiler" --safe "$work/insert-property.aila" -o "$work/insert-property"
 "$work/insert-property" 2> "$work/error"
 grep -Fxq 'StateProperty: positive_insert' "$work/error"
+python3 -B ailac/tests/check_core.py --state-contracts "$compiler"
 printf '%s\n' 'Named state, transition rights, properties, version conflicts and replay comparison verified.'

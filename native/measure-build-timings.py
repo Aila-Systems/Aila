@@ -14,7 +14,7 @@ from time import perf_counter
 
 
 REPOSITORY = Path(__file__).resolve().parent.parent
-PACKAGES = {"csv-json": "examples/csv-json", "ailac": "compiler"}
+PACKAGES = {"csv-json": "examples/csv-json", "ailac": "ailac"}
 REQUIRED = {
     "resolve-package-graph", "package-graph", "parse-units", "resolve-imports",
     "checks", "validate-dependency-plan", "read-and-hash", "artifact-cache",

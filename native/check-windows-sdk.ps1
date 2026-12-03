@@ -91,7 +91,7 @@ function Invoke-Program([string]$Executable, [string[]]$Arguments, [int]$Expecte
 $Archive = (Resolve-Path -LiteralPath $Archive).Path
 $LlvmMingw = (Resolve-Path -LiteralPath $LlvmMingw).Path
 if ($TelemetryDirectory) { $TelemetryDirectory = (Resolve-Path -LiteralPath $TelemetryDirectory).Path }
-$manifest = (Resolve-Path -LiteralPath (Join-Path $SourceRoot 'compiler/aila.toml')).Path
+$manifest = (Resolve-Path -LiteralPath (Join-Path $SourceRoot 'ailac/aila.toml')).Path
 $utf8 = New-Object Text.UTF8Encoding($false, $true)
 $work = Join-Path ([IO.Path]::GetTempPath()) ("aila-native-" + [Guid]::NewGuid().ToString('N'))
 $sdk = Join-Path $work 'Aila SDK'

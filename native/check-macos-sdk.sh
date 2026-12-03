@@ -87,7 +87,7 @@ test "$status" = 2
 shasum -a 256 --check "$work/image.sha256"
 
 ln -s "$sdk/stdlib" "$work/stages/stdlib"
-manifest="$project/compiler/aila.toml"
+manifest="$project/ailac/aila.toml"
 "$sdk/ailac" --package --manifest-path "$manifest" -o "$work/stages/stage2"
 "$work/stages/stage2" --package --manifest-path "$manifest" -o "$work/stages/stage3"
 cmp "$work/stages/stage2" "$work/stages/stage3"

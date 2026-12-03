@@ -3,7 +3,6 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 repository=$(CDPATH= cd -- "$root/.." && pwd)
-reference=${AILA_REFERENCE_ROOT:-"$repository"}
 profile=${1:-debug}
 case "$profile" in
     debug|release) ;;
@@ -22,9 +21,9 @@ trap 'exit 1' HUP INT TERM
 
 compiler=${AILA_BOOTSTRAP:-}
 if [ -z "$compiler" ]; then
-    (cd -- "$reference" && sha256sum --check bootstrap/seed/SHA256SUMS) >&2
-    install -m 0755 "$reference/bootstrap/seed/ailac-linux-x86_64" "$work/seed"
-    ln -s "$(CDPATH= cd -- "$reference/stdlib" && pwd)" "$work/stdlib"
+    (cd -- "$repository" && sha256sum --check bootstrap/seed/SHA256SUMS) >&2
+    install -m 0755 "$repository/bootstrap/seed/ailac-linux-x86_64" "$work/seed"
+    ln -s "$repository/stdlib" "$work/stdlib"
     compiler=$work/seed
 fi
 if [ ! -x "$compiler" ]; then

@@ -3,7 +3,6 @@
 import argparse
 import csv
 import os
-import shutil
 import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +15,7 @@ from check_core import (
 )
 from native_scalar_cases import SCALAR_CASES
 from native_sdk import check_builder, check_self_host
+from reference import copy_reference_seed
 
 
 ARM = "aarch64-unknown-linux-gnu"
@@ -37,9 +37,7 @@ def check_elf(image):
 def check(compiler, runner, profile, *, self_host=False):
     with TemporaryDirectory(prefix="ailac-aarch64-") as directory:
         work = Path(directory)
-        seed = work / "seed"
-        shutil.copy2(ROOT.parent / "bootstrap/seed/ailac-linux-x86_64", seed)
-        (work / "stdlib").symlink_to(ROOT.parent / "stdlib")
+        seed = copy_reference_seed(work)
         flags = ("--release",) if profile == "release" else ()
         source = work / "script.aila"
         reference = work / "reference"

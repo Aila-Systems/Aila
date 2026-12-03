@@ -18,7 +18,7 @@ trap 'rm -rf -- "$work"' EXIT
 ln -s "$(pwd -P)/stdlib" "$work/stdlib"
 host=$architecture-unknown-linux-gnu
 x86=x86_64-unknown-linux-gnu
-manifest=compiler/aila.toml
+manifest=ailac/aila.toml
 
 "$seed" --package --manifest-path "$manifest" --target "$host" -o "$work/stage1"
 "$runner" "$work/stage1" --package --manifest-path "$manifest" -o "$work/stage2"
@@ -29,7 +29,7 @@ sha256sum "$work/stage2" "$work/stage3"
 "$runner" "$work/stage3" --require-target runner --target native > "$work/target"
 printf '%s\0' "$host" > "$work/expected-target"
 cmp "$work/target" "$work/expected-target"
-"$runner" "$work/stage3" --safe --check compiler/src/core-operands.aila
+"$runner" "$work/stage3" --safe --check ailac/src/core/instructions.aila
 
 example=examples/script/hello.aila
 "$runner" "$work/stage3" "$example" -o "$work/hello-host"

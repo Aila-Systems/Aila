@@ -130,24 +130,28 @@ def run(*arguments):
     return subprocess.run(arguments, capture_output=True, timeout=60)
 
 
-def check_asm(profile, work, compiler, reference, target=(), runner=()):
+def check_asm(profile, work, compiler, reference=None, target=(), runner=()):
     (work / "asm-emitter.aila").write_text(EMITTER)
     source = work / "asm-probe.aila"
     source.write_text(SOURCE)
-    output = work / "asm-output"
+    output = work / ("asm-output.exe" if target and target[-1].endswith("msvc") else "asm-output")
     flags = ("--release",) if profile == "release" else ()
-    for tool in (reference, compiler):
+    compilers = (reference, compiler) if reference is not None else (compiler,)
+    for tool in compilers:
         built = run(tool, *target, *flags, source, "-o", output)
         assert built.returncode == 0, built
-        executed = run(*runner, output)
-        assert (executed.returncode, executed.stdout, executed.stderr) == (0, EXPECTED, b""), executed
+        if runner is not None:
+            executed = run(*runner, output)
+            assert (executed.returncode, executed.stdout, executed.stderr) == (0, EXPECTED, b""), executed
 
     for content, code, line, column in DIAGNOSTICS:
         source.write_text(content)
-        for tool in (reference, compiler):
+        for tool in compilers:
             rejected = run(tool, *target, *flags, "--check", "--diagnostics=json", source)
             assert rejected.returncode == 2 and not rejected.stdout, rejected
             diagnostic = json.loads(rejected.stderr)
             assert diagnostic["code"] == code and diagnostic["path"] == str(source), diagnostic
             assert diagnostic["range"]["start"] == {"line": line, "column": column}, diagnostic
-    print(f"{profile}: all three asm ISAs, emitter effects and {len(DIAGNOSTICS)} diagnostics PASS", flush=True)
+    execution = "PASS" if runner is not None else "NOT_RUN (no runner)"
+    selected = target[-1] if target else "native"
+    print(f"{selected} {profile}: three asm ISAs and {len(DIAGNOSTICS)} diagnostics PASS, execution {execution}", flush=True)

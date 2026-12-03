@@ -14,10 +14,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_asm import check_asm
+from reference import SEED, copy_reference_seed, prepare_reference
 
 
 ROOT = Path(__file__).resolve().parents[1]
-REFERENCE = Path(os.environ.get("AILA_REFERENCE_ROOT", ROOT.parent)).resolve()
 X86_TARGET = "x86_64-unknown-linux-gnu"
 HEADER = b"AILCORE\x01"
 FIELDS = ("first", "second", "third")
@@ -68,18 +68,15 @@ def expect(result, status, message=b"", stdout=b""):
 
 
 def reference_inputs(result):
-    source_sdk = os.fsencode((REFERENCE / "stdlib").resolve()) + b"/"
-    local_sdk = os.fsencode((ROOT.parent / "stdlib").resolve()) + b"/"
-    paths = result.stdout.split(b"\0")[1:-1]  # The reference lists its executable first.
-    return [local_sdk + path[len(source_sdk):] if path.startswith(source_sdk) else path for path in paths]
+    return result.stdout.split(b"\0")[1:-1]  # The reference lists its executable first.
 
 
-def reference_program(work):
+def reference_program(work, reference):
     seed = work / "seed"
-    shutil.copy2(REFERENCE / "bootstrap/seed/ailac-linux-x86_64", seed)
-    (work / "stdlib").symlink_to(REFERENCE / "stdlib", target_is_directory=True)
+    shutil.copy2(reference / SEED, seed)
+    (work / "stdlib").symlink_to(reference / "stdlib", target_is_directory=True)
     assembler = work / "core-assembler"
-    manifest = REFERENCE / "tools/core-assembler/aila.toml"
+    manifest = reference / "tools/core-assembler/aila.toml"
     build = run(seed, "--package", "--manifest-path", manifest, "-o", assembler)
     assert build.returncode == 0, (build.args, build.stderr)
     bytecode = work / "program.alc"
@@ -89,9 +86,9 @@ def reference_program(work):
     return bytecode
 
 
-def reference_linker(work):
+def reference_linker(work, reference):
     linker = work / "core-linker"
-    manifest = REFERENCE / "tools/core-linker/aila.toml"
+    manifest = reference / "tools/core-linker/aila.toml"
     build = run(work / "seed", "--package", "--manifest-path", manifest, "-o", linker)
     assert build.returncode == 0, (build.args, build.stderr)
     return linker
@@ -655,7 +652,7 @@ def check_state_commit(profile, work, verifier, opcodes, *, target=X86_TARGET, r
     replacement = (*state_scalar_record(10, 66), *state_commit_entry(20, None, 8, 1, 10))
     _, batch = lower_sections(
         opcodes,
-        ("main", *init, ("state_commit", 6, 0), *state_commit_assert(6, 0),
+        ("main", *init, ("state_capture", 40, 1), ("state_commit", 6, 0), *state_commit_assert(6, 0),
          *state_commit_entry(20, None, 8, 1), ("state_commit", 6, 20), *state_commit_assert(6, 0),
          *replacement, *state_scalar_record(11, 67), *state_commit_entry(21, 20, 9, 0, 11),
          *state_scalar_record(12, 68), *state_commit_entry(22, 21, 10, 0, 12, store=77),
@@ -685,7 +682,8 @@ def check_state_commit(profile, work, verifier, opcodes, *, target=X86_TARGET, r
          *state_commit_entry(26, None, 11, 0, 11), ("state_commit", 6, 26), *state_commit_assert(6, 1),
          ("state_capture", 6, 1), *state_commit_assert(7, 1), ("record_get", 6, 6, 0), ("write", 6),
          ("lit", 2, 8), ("state_capture", 6, 1), *state_commit_assert(7, 2),
-         ("record_get", 6, 6, 0), ("write", 6), "halt"),
+         ("record_get", 6, 6, 0), ("write", 6),
+         *state_commit_assert(41, 1), ("record_get", 6, 40, 0), *state_commit_assert(6, 65), "halt"),
         ("bad", "fail"),
     )
     _, race = lower_sections(
@@ -695,6 +693,17 @@ def check_state_commit(profile, work, verifier, opcodes, *, target=X86_TARGET, r
          ("state_capture", 6, 1), *state_commit_assert(7, 2), ("record_get", 6, 6, 0), ("write", 6), "halt"),
         ("worker", *replacement, ("try", "worker-conflict"), ("state_commit", 0, 20), "endtry", "ret"),
         ("worker-conflict", *state_commit_assert(0, -2202), ("lit", 0, 0), "ret"),
+        ("bad", "fail"),
+    )
+    _, inserts = lower_sections(
+        opcodes,
+        ("main", ("spawn", "worker"), ("mov", 30, 0), ("spawn", "worker"), ("mov", 31, 0),
+         ("join", 30, 30), ("join", 31, 31), ("add", 6, 30, 31), *state_commit_assert(6, 2),
+         ("lit", 1, 7), ("lit", 2, 8), ("state_capture", 6, 1), *state_commit_assert(7, 1),
+         ("record_get", 6, 6, 0), ("write", 6), "halt"),
+        ("worker", *state_scalar_record(10, 65), *state_commit_entry(20, None, 8, 0, 10),
+         *state_commit_entry(21, 20, 9, 0, 10), ("try", "duplicate"), ("state_commit", 0, 21), "endtry", "ret"),
+        ("duplicate", *state_commit_assert(0, -2202), ("lit", 0, 0), "ret"),
         ("bad", "fail"),
     )
     # Force the private journal and shared state mapping to grow in one
@@ -711,7 +720,7 @@ def check_state_commit(profile, work, verifier, opcodes, *, target=X86_TARGET, r
         ("bad", "fail"),
     )
     for link in ("--link", "--link-optimized"):
-        for arguments, output in ((batch, b"BCDCB"), (race, b"B"), (growth, b"BBB")):
+        for arguments, output in ((batch, b"BCDCB"), (race, b"B"), (inserts, b"A"), (growth, b"BBB")):
             expect(run(verifier, link, target, image, "-1", "-1", "-1", *arguments), 0)
             expect(run(*runner, image), 0, stdout=output)
     print(f"{profile} {target}: state batches publish atomically, treat read conflicts separately and serialize racing commits PASS", flush=True)
@@ -2894,7 +2903,7 @@ def check_float_sources(profile, work, compiler, flags, *, target=(), runner=())
         expect(run(reference), 0, stdout=stdout)
         expect(run(*runner, binary), 0, stdout=stdout)
 
-    compile_and_run(REFERENCE / "tests/native/floats.aila", b"float ok\n")
+    compile_and_run(ROOT.parent / "tests/native/floats.aila", b"float ok\n")
     library = work / "float-library.aila"
     library.write_text("export function scaled(value: f32) -> f64 { return f64(value) * 2.0; }\n")
     source.write_text('import { scaled } from "./float-library.aila";\n'
@@ -5695,6 +5704,8 @@ def check_command_sources(profile, work, compiler, flags, *, target=(), runner=(
         rejected = run(compiler, "source", "compile", source, program, "--manifest-path", manifest, *target)
     else:
         rejected = run(compiler, "--check", source, "--manifest-path", manifest, *target)
+    if target:
+        diagnostic += f" [target {target[-1]}]".encode()
     expect(rejected, 2, diagnostic)
     assert program.read_bytes() == previous
 
@@ -8493,7 +8504,7 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     def word(slot, value):
         return ("lit64", slot, value & 0xFFFFFFFF, (value >> 32) & 0xFFFFFFFF)
 
-    assembled_echo = run(work / "core-assembler", input=(REFERENCE / "examples/core/echo.aila").read_bytes())
+    assembled_echo = run(work / "core-assembler", input=(ROOT.parent / "examples/core/echo.aila").read_bytes())
     assert assembled_echo.returncode == 0, assembled_echo.stderr
     echo_data = bytes(range(256)) * 67
     cases = (
@@ -9016,33 +9027,44 @@ def check_profile(profile, work, reference, linker, catalog):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--contracts", type=Path, metavar="COMPILER",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--contracts", type=Path, metavar="COMPILER",
                         help="check Core flow and lowering using the installed compiler")
+    modes.add_argument("--state-contracts", type=Path, metavar="COMPILER",
+                        help="check state capture and commit using the installed compiler")
     options = parser.parse_args()
     with (ROOT / "spec/core.tsv").open(newline="") as source:
         catalog = list(csv.DictReader(source, delimiter="\t"))
     with TemporaryDirectory(prefix="ailac-core-check-") as directory:
         fixtures = Path(directory)
-        if options.contracts is not None:
-            compiler = options.contracts.resolve(strict=True)
+        contract_compiler = options.contracts or options.state_contracts
+        if contract_compiler is not None:
+            compiler = contract_compiler.resolve(strict=True)
             for profile in ("debug", "release"):
                 work = fixtures / profile
                 work.mkdir()
                 (work / "seed").symlink_to(compiler)
+                if options.state_contracts is not None:
+                    flags = ("--release",) if profile == "release" else ()
+                    verifier = build_lowered_verifier(work, flags)
+                    opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
+                    check_state_capture(profile, work, verifier, opcodes)
+                    check_state_commit(profile, work, verifier, opcodes)
+                    continue
                 check_flow(profile, work, compiler, catalog)
                 check_lowered(profile, work, catalog)
                 if profile == "release":
                     check_deep_call_frames(work, compiler)
             return
-        reference = reference_program(fixtures)
-        linker = reference_linker(fixtures)
+        reference = prepare_reference(fixtures)
+        bytecode = reference_program(fixtures, reference)
+        linker = reference_linker(fixtures, reference)
         for profile in ("debug", "release"):
             work = fixtures / profile
             work.mkdir()
-            shutil.copy2(fixtures / "seed", work / "seed")
+            copy_reference_seed(work, reference)
             shutil.copy2(fixtures / "core-assembler", work / "core-assembler")
-            (work / "stdlib").symlink_to(REFERENCE / "stdlib", target_is_directory=True)
-            check_profile(profile, work, reference, linker, catalog)
+            check_profile(profile, work, bytecode, linker, catalog)
 
 
 if __name__ == "__main__":

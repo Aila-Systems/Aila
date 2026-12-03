@@ -47,6 +47,13 @@ status=0
 [ "$status" = 2 ]
 [ ! -e "$work/bad-stack" ]
 grep -Fxq 'call stack overflow' "$work/error"
+printf 'previous build\n' > "$work/previous"
+cp "$work/previous" "$work/bad-stack"
+status=0
+"$compiler" source compile "$work/stack.aila" "$work/bad-stack" --diagnostics=json 2> "$work/error" || status=$?
+[ "$status" = 2 ]
+grep -Fxq '{"severity":"error","code":"MEM002","path":null,"range":null,"message":"call stack overflow"}' "$work/error"
+cmp "$work/previous" "$work/bad-stack"
 
 # Exercise late rows, including a deferred call whose signature refers to a late type.
 awk 'BEGIN {
@@ -110,7 +117,7 @@ awk 'BEGIN {
     print " = 65;";
 }' > "$work/allocation.aila"
 status=0
-(ulimit -v 50000; "$compiler" "$work/allocation.aila" -o "$work/limited") 2> "$work/error" || status=$?
+(ulimit -v 22000; "$compiler" "$work/allocation.aila" -o "$work/limited") 2> "$work/error" || status=$?
 [ "$status" = 2 ]
 [ ! -e "$work/limited" ]
 grep -Fxq 'cannot grow compiler text storage' "$work/error"
