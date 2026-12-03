@@ -8133,7 +8133,8 @@ write(memory[123]);
         invalid.write_text(prefix + suffix)
         path_prefix = os.fsencode(invalid) + b":"
         diagnostic = f"1:{len(prefix) + 1}: ".encode() + message
-        expect(run(compiler, "source", "check", invalid), 2, path_prefix + diagnostic)
+        candidate = diagnostic + f" [target {X86_TARGET}]".encode() if message.startswith(b"CFG") else diagnostic
+        expect(run(compiler, "source", "check", invalid), 2, path_prefix + candidate)
         reference = run(work / "seed", *flags, "--check", invalid)
         assert reference.returncode == 2 and reference.stderr.splitlines()[0].removeprefix(path_prefix).startswith(diagnostic), reference
     print(f"{profile}: object syntax, two target selections and explicit std/bits imports PASS", flush=True)
