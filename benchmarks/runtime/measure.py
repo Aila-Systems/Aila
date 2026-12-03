@@ -1,4 +1,4 @@
-"""Build and measure paired native Aila and Rust release workloads."""
+"""Build and measure native Aila release workloads against Rust or another Aila compiler."""
 
 import argparse
 import hashlib
@@ -8,8 +8,9 @@ import os
 from pathlib import Path
 import platform
 import shutil
-from statistics import median
+from statistics import median, quantiles
 import subprocess
+import sys
 from tempfile import mkdtemp
 from time import perf_counter_ns
 from typing import NamedTuple
@@ -22,7 +23,7 @@ ROOT = HERE.parents[1]
 MAX_ITERATIONS = 200_000_000
 MAXIMUM_PAIRED_RATIO = 1.05
 NANOSECONDS_PER_MS = 1_000_000
-CLOCK_RESOLUTION_NS = {"aila": NANOSECONDS_PER_MS, "rust": 1}
+MINIMUM_AILA_PAIRS = 7
 
 
 class Case(NamedTuple):
@@ -115,7 +116,7 @@ def timed(command, output, name, *, timeout):
     }
 
 
-def build(output, ailac, rustc, group):
+def build(output, ailac, compiler, group, baseline_engine="rust"):
     generation_inputs = set()
     if group == "copy":
         aila_source = HERE / "copy.aila"
@@ -143,31 +144,47 @@ def build(output, ailac, rustc, group):
     else:
         aila_source = HERE / "main.aila"
         rust_inputs = [HERE / "reference.rs", HERE / "byte_kernels.rs", HERE / "memory.rs"]
-    dependency_command = [ailac, "--dependencies", aila_source]
-    paths = command_output(dependency_command, text=False).stdout.split(b"\0")
-    aila_inputs = sorted({Path(os.fsdecode(path)) for path in paths if path} | {aila_source} | generation_inputs)
-    rust_options = ["--edition=2021", "-C", "opt-level=3", "-C", "target-cpu=x86-64"]
-    commands = {
-        "aila": ([ailac, "--release", aila_source, "-o", output / "aila"], aila_inputs),
-        "rust": ([rustc, *rust_options, rust_inputs[0], "-o", output / "rust"], rust_inputs),
-    }
     records = {}
-    for name, (command, inputs) in commands.items():
-        result, record = timed(command, output, f"build-{name}", timeout=120)
+    for name, tool in (("aila", ailac), (baseline_engine, compiler)):
+        if name == "rust":
+            dependency_command = []
+            inputs = rust_inputs
+            command = [tool, "--edition=2021", "-C", "opt-level=3", "-C", "target-cpu=x86-64", inputs[0]]
+        else:
+            dependency_command = [tool, "--dependencies", aila_source]
+            command = [tool, "--release", aila_source]
         image = output / name
+        command.extend(["-o", image])
+        try:
+            if dependency_command:
+                paths = command_output(dependency_command, text=False).stdout.split(b"\0")
+                inputs = sorted({Path(os.fsdecode(path)) for path in paths if path}
+                                | {aila_source} | generation_inputs)
+            result, record = timed(command, output, f"build-{name}", timeout=120)
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            if baseline_engine == "rust":
+                raise
+            records[name] = {
+                "status": "FAIL",
+                "reason": str(error),
+                "command": list(map(os.fspath, command)),
+                "compiler_sha256": sha256(tool),
+            }
+            continue
         records[name] = {
             **record,
             "diagnostics": result.stderr,
-            "compiler_sha256": sha256(Path(command[0])),
+            "compiler_sha256": sha256(tool),
             "binary_sha256": sha256(image),
             "binary_bytes": image.stat().st_size,
             "inputs_sha256": {str(path): sha256(path) for path in inputs},
         }
-    records["rust"]["toolchain"] = command_output([rustc, "--version", "--verbose"]).stdout
-    rust_sysroot = Path(command_output([rustc, "--print", "sysroot"]).stdout.strip())
-    rust_binary = rust_sysroot / "bin/rustc"
-    if rust_binary.is_file():
-        records["rust"]["toolchain_binary_sha256"] = sha256(rust_binary)
+    if baseline_engine == "rust":
+        records["rust"]["toolchain"] = command_output([compiler, "--version", "--verbose"]).stdout
+        rust_sysroot = Path(command_output([compiler, "--print", "sysroot"]).stdout.strip())
+        rust_binary = rust_sysroot / "bin/rustc"
+        if rust_binary.is_file():
+            records["rust"]["toolchain_binary_sha256"] = sha256(rust_binary)
     return records
 
 
@@ -196,14 +213,14 @@ def run_case(output, engine, case, iterations, seed):
     return {**record, **values}
 
 
-def verify_pair(case, pair, expected=None):
+def verify_pair(case, pair, expected=None, baseline_engine="rust"):
     def outputs(values):
         return values["digest"], values["warmup_digest"], values["input_digest"]
 
-    oracle = outputs(pair["rust"])
+    oracle = outputs(pair[baseline_engine])
     candidate = outputs(pair["aila"])
     if candidate != oracle or (expected is not None and oracle != expected):
-        raise RuntimeError(f"{case}: output mismatch, expected {expected}, Rust {oracle}, Aila {candidate}")
+        raise RuntimeError(f"{case}: output mismatch, expected {expected}, {baseline_engine} {oracle}, Aila {candidate}")
     return oracle
 
 
@@ -382,19 +399,24 @@ def methods_oracle(kernel, iterations, seed):
     return result(iterations), result(iterations // 20 + 1), seed
 
 
-def calibrate(output, case, seed, minimum, maximum):
+def pair_order(round_number, baseline_engine):
+    pair = ("aila", baseline_engine)
+    return tuple(reversed(pair)) if round_number % 2 else pair
+
+
+def calibrate(output, case, seed, minimum, maximum, baseline_engine):
     iterations = case.initial_iterations
     attempts = []
     for round_number in range(8):
-        order = ("rust", "aila") if round_number % 2 else ("aila", "rust")
+        order = pair_order(round_number, baseline_engine)
         pair = run_pair(output, case, iterations, seed, order)
         expected = expected_pair(case, iterations, seed)
-        verify_pair(case, pair, expected)
+        verify_pair(case, pair, expected, baseline_engine)
         attempts.append({"iterations": iterations, "samples": pair})
         low, high = sorted(sample["elapsed_ns"] for sample in pair.values())
         if low >= minimum and high <= maximum:
             break
-        estimated_low = min(max(sample["elapsed_ns"], CLOCK_RESOLUTION_NS[engine])
+        estimated_low = min(max(sample["elapsed_ns"], 1 if engine == "rust" else NANOSECONDS_PER_MS)
                             for engine, sample in pair.items())
         wanted = math.ceil(iterations * minimum * 1.2 / estimated_low)
         allowed = int(iterations * maximum * 0.8 / max(high, NANOSECONDS_PER_MS))
@@ -406,11 +428,21 @@ def calibrate(output, case, seed, minimum, maximum):
     return iterations, attempts
 
 
-def measure(output, name, case, args):
+def timing_status(shortest, minimum, ratios, baseline_engine):
+    if shortest < minimum:
+        return "INCONCLUSIVE" if baseline_engine == "rust" else "INVALID", "sample below minimum duration"
+    if baseline_engine == "reference":
+        lower, _, upper = quantiles(ratios, method="inclusive")
+        if upper - lower > 0.1 * median(ratios):
+            return "INVALID", "interquartile spread exceeds 10% of the median ratio"
+    return ("WITHIN" if median(ratios) <= MAXIMUM_PAIRED_RATIO else "OVER"), None
+
+
+def measure(output, name, case, args, baseline_engine="rust"):
     minimum = args.min_ms * NANOSECONDS_PER_MS
     maximum = args.max_ms * NANOSECONDS_PER_MS
     if args.iterations is None:
-        iterations, calibration = calibrate(output, case, args.seed, minimum, maximum)
+        iterations, calibration = calibrate(output, case, args.seed, minimum, maximum, baseline_engine)
     else:
         iterations, calibration = args.iterations, []
     inputs = {"kernel": case.kernel, "iterations": iterations, "size": case.size, "seed": args.seed}
@@ -419,21 +451,17 @@ def measure(output, name, case, args):
     expected = expected_pair(case, iterations, args.seed)
     samples = []
     for round_number in range(args.repeats):
-        order = ("aila", "rust") if round_number % 2 == 0 else ("rust", "aila")
+        order = pair_order(round_number, baseline_engine)
         pair = run_pair(output, case, iterations, args.seed, order)
-        expected = verify_pair(name, pair, expected)
+        expected = verify_pair(name, pair, expected, baseline_engine)
         samples.append({"order": order, "samples": pair})
 
     elapsed = {engine: [item["samples"][engine]["elapsed_ns"] for item in samples]
-               for engine in ("aila", "rust")}
+               for engine in ("aila", baseline_engine)}
     positive = all(value > 0 for values in elapsed.values() for value in values)
-    ratios = [left / right for left, right in zip(elapsed["aila"], elapsed["rust"])] if positive else []
+    ratios = [left / right for left, right in zip(elapsed["aila"], elapsed[baseline_engine])] if positive else []
     ratio = median(ratios) if ratios else None
-    enough_time = all(min(values) >= minimum for values in elapsed.values())
-    if enough_time:
-        status = "WITHIN" if ratio <= MAXIMUM_PAIRED_RATIO else "OVER"
-    else:
-        status = "INCONCLUSIVE"
+    status, reason = timing_status(min(map(min, elapsed.values())), minimum, ratios, baseline_engine)
     return {
         "build_group": case.group,
         "input": inputs,
@@ -443,6 +471,7 @@ def measure(output, name, case, args):
         "expected_warmup_digest": expected[1],
         "expected_input_digest": expected[2],
         "status": status,
+        "reason": reason,
         "median_paired_ratio": ratio,
         "paired_ratios": ratios,
         "ns_per_operation": {
@@ -455,11 +484,25 @@ def measure(output, name, case, args):
     }
 
 
+def frozen_compiler(output):
+    # Share the checksum and archive verification with the differential tests.
+    sys.path.insert(0, str(ROOT / "ailac/tests"))
+    from reference import REVISION, SEED, prepare_reference
+
+    tree = prepare_reference(output)
+    toolchain = output / "frozen"
+    toolchain.mkdir()
+    compiler = toolchain / "ailac"
+    shutil.copy2(tree / SEED, compiler)
+    (toolchain / "stdlib").symlink_to(tree / "stdlib", target_is_directory=True)
+    return compiler, REVISION
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", action="append", choices=CASES)
     parser.add_argument("--list", action="store_true")
-    parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--repeats", type=int)
     parser.add_argument("--seed", type=int, default=23591)
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--min-ms", type=int, default=20)
@@ -468,13 +511,24 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--ailac", default=os.environ.get("AILAC", str(ROOT / "target/native/ailac")))
     parser.add_argument("--rustc", default=os.environ.get("RUSTC", "rustc"))
+    reference = parser.add_mutually_exclusive_group()
+    reference.add_argument("--frozen", action="store_true", help="use the verified pre-rewrite Aila compiler and SDK")
+    reference.add_argument("--reference-ailac", help="path to another ailac with its own SDK")
+    parser.add_argument("--ailac-revision", help="record the supplied candidate compiler's git revision")
+    parser.add_argument("--reference-revision", help="record the supplied reference compiler's git revision")
     args = parser.parse_args()
     if args.list:
         print(*CASES, sep="\n")
         return
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("runtime parity is measured on Linux x86-64")
-    if (args.repeats < 1 or not 0 <= args.seed <= 65535 or not 1 <= args.min_ms < args.max_ms
+    baseline_engine = "reference" if args.frozen or args.reference_ailac else "rust"
+    minimum_pairs = MINIMUM_AILA_PAIRS if baseline_engine == "reference" else 1
+    if args.repeats is None:
+        args.repeats = MINIMUM_AILA_PAIRS if baseline_engine == "reference" else 5
+    if args.reference_revision and not args.reference_ailac:
+        parser.error("--reference-revision requires --reference-ailac")
+    if (args.repeats < minimum_pairs or not 0 <= args.seed <= 65535 or not 1 <= args.min_ms < args.max_ms
             or (args.iterations is not None and not 1 <= args.iterations <= MAX_ITERATIONS)):
         parser.error("invalid sample count, seed, iteration count or timing limits")
 
@@ -497,35 +551,57 @@ def main():
     selected = dict.fromkeys(args.case or CASES)
     groups = dict.fromkeys(CASES[name].group for name in selected)
     ailac = executable(args.ailac)
-    rustc = executable(args.rustc)
+    if args.frozen:
+        compiler, args.reference_revision = frozen_compiler(output)
+    else:
+        compiler = executable(args.reference_ailac or args.rustc)
     result = {
         "platform": platform.platform(),
         "cpu": cpu,
         "cpu_model": cpu_model,
         "working_directory": str(ROOT),
+        "driver_working_directory": str(Path.cwd()),
+        "command": [sys.executable, *sys.argv],
         "revision": command_output(["git", "rev-parse", "HEAD"]).stdout.strip(),
         "tree_status": command_output(["git", "status", "--porcelain"]).stdout.splitlines(),
+        "baseline_engine": baseline_engine,
+        "reference_revision": args.reference_revision,
+        "ailac_revision": args.ailac_revision,
+        "unit": "nanoseconds per operation",
         "maximum_paired_ratio": MAXIMUM_PAIRED_RATIO,
         "minimum_elapsed_ns": args.min_ms * NANOSECONDS_PER_MS,
         "calibration_cap_ns": args.max_ms * NANOSECONDS_PER_MS,
         "cases": {},
     }
     group_outputs = {}
+    group_builds = {}
     for group in groups:
         group_output = output if group == "runtime" else output / group
         group_output.mkdir(exist_ok=True)
         group_outputs[group] = group_output
         key = "builds" if group == "runtime" else f"{group}_builds"
-        result[key] = build(group_output, ailac, rustc, group)
+        result[key] = group_builds[group] = build(group_output, ailac, compiler, group, baseline_engine)
     for name in selected:
         case = CASES[name]
-        row = measure(group_outputs[case.group], name, case, args)
+        failed_builds = [f"{engine}: {build['reason']}" for engine, build in group_builds[case.group].items()
+                         if build.get("status") == "FAIL"]
+        row = {"build_group": case.group, "status": "NOT_RUN", "reason": "\n".join(failed_builds)}
+        if not failed_builds:
+            try:
+                row = measure(group_outputs[case.group], name, case, args, baseline_engine)
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                if baseline_engine == "rust":
+                    raise
+                row.update(status="FAIL", reason=str(error))
         result["cases"][name] = row
-        report.write_text(json.dumps(result, indent=2) + "\n")
-        ratio = row["median_paired_ratio"]
+        pending = report.with_suffix(".pending")
+        pending.write_text(json.dumps(result, indent=2) + "\n")
+        pending.replace(report)
+        ratio = row.get("median_paired_ratio")
         formatted = f"{ratio:.3f}×" if ratio is not None else "unavailable"
         print(f"{name:22} {formatted:>12} {row['status']}", flush=True)
+    return int(any(row["status"] in ("FAIL", "NOT_RUN") for row in result["cases"].values()))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

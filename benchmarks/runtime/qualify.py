@@ -8,10 +8,13 @@ import json
 from pathlib import Path
 from statistics import mean, median
 
-from measure import CASES, MAXIMUM_PAIRED_RATIO, case_arguments, expected_pair, verify_pair
+from measure import (
+    CASES, MAXIMUM_PAIRED_RATIO, MINIMUM_AILA_PAIRS, case_arguments, expected_pair, pair_order,
+    timing_status, verify_pair,
+)
 
 
-def verify_case(name, row, minimum):
+def verify_case(name, row, minimum, baseline_engine):
     case = CASES[name]
     inputs = row["input"]
     if inputs["kernel"] != case.kernel or inputs["size"] != case.size or row["build_group"] != case.group:
@@ -30,29 +33,27 @@ def verify_case(name, row, minimum):
 
     times = []
     for index, sample in enumerate(row["samples"]):
-        order = ["rust", "aila"] if index % 2 else ["aila", "rust"]
-        if sample["order"] != order:
+        if sample["order"] != list(pair_order(index, baseline_engine)):
             raise ValueError(f"{name}: the two engines must alternate order")
         pair = sample["samples"]
-        verify_pair(name, pair, expected)
+        verify_pair(name, pair, expected, baseline_engine)
         for engine, run in pair.items():
             if run["command"][1:] != case_arguments(engine, case, iterations, seed):
                 raise ValueError(f"{name}: the recorded command uses different inputs")
-        times.append((pair["aila"]["elapsed_ns"], pair["rust"]["elapsed_ns"]))
-    if not times or any(min(pair) < 0 for pair in times):
+        times.append((pair["aila"]["elapsed_ns"], pair[baseline_engine]["elapsed_ns"]))
+    minimum_pairs = MINIMUM_AILA_PAIRS if baseline_engine == "reference" else 1
+    if len(times) < minimum_pairs or any(min(pair) < 0 for pair in times):
         raise ValueError(f"{name}: missing samples or negative elapsed time")
     shortest = min(map(min, times))
-    ratios = [aila / rust for aila, rust in times] if shortest > 0 else []
+    ratios = [aila / baseline for aila, baseline in times] if shortest > 0 else []
     ratio = median(ratios) if ratios else None
-    status = "INCONCLUSIVE"
-    if shortest >= minimum:
-        status = "WITHIN" if ratio <= MAXIMUM_PAIRED_RATIO else "OVER"
+    status, reason = timing_status(shortest, minimum, ratios, baseline_engine)
     if row["status"] != status or row["paired_ratios"] != ratios or row["median_paired_ratio"] != ratio:
         raise ValueError(f"{name}: status or ratios do not match the timing samples")
-    return {"status": status, "ratio": ratio, "input": inputs, "pairs": len(times)}
+    return {"status": status, "reason": reason, "ratio": ratio, "input": inputs, "pairs": len(times)}
 
 
-def read_series(paths, host, artifacts):
+def read_series(paths, host, artifacts, configuration):
     cases = {}
     for path in paths:
         report = json.loads(path.read_text())
@@ -61,16 +62,31 @@ def read_series(paths, host, artifacts):
             host.update(recorded_host)
         if recorded_host != host or report["maximum_paired_ratio"] != MAXIMUM_PAIRED_RATIO:
             raise ValueError(f"{path}: reports must use the same host, CPU and parity threshold")
+        baseline_engine = report.get("baseline_engine", "rust")
+        recorded_configuration = {
+            "baseline_engine": baseline_engine,
+            "reference_revision": report.get("reference_revision"),
+            "ailac_revision": report.get("ailac_revision"),
+        }
+        if not configuration:
+            configuration.update(recorded_configuration)
+        if configuration != recorded_configuration or baseline_engine not in ("rust", "reference"):
+            raise ValueError(f"{path}: reports must use the same comparison and compiler revisions")
         minimum = report["minimum_elapsed_ns"]
         if minimum <= 0:
             raise ValueError(f"{path}: invalid minimum sample duration")
         for name, row in report["cases"].items():
-            case = verify_case(name, row, minimum)
             group = CASES[name].group
+            if baseline_engine == "reference" and row["status"] in ("FAIL", "NOT_RUN"):
+                if row["build_group"] != group or not row["reason"]:
+                    raise ValueError(f"{name}: missing failure details")
+                cases[name] = {"status": row["status"], "reason": row["reason"], "source": str(path)}
+                continue
+            case = verify_case(name, row, minimum, baseline_engine)
             key = "builds" if group == "runtime" else f"{group}_builds"
             fingerprint = {
                 engine: {field: report[key][engine][field] for field in ("compiler_sha256", "binary_sha256")}
-                for engine in ("aila", "rust")
+                for engine in ("aila", baseline_engine)
             }
             if fingerprint != artifacts.setdefault(group, fingerprint):
                 raise ValueError(f"{path}: compiler or binary changed within the {group} runs")
@@ -78,23 +94,38 @@ def read_series(paths, host, artifacts):
     return cases
 
 
-def combine(first, second):
-    if first is None or second is None:
-        status = "NOT_RUN"
+def combine(first, second, baseline_engine):
+    states = {row["status"] if row else "NOT_RUN" for row in (first, second)}
+    reason = None
+    if states & {"FAIL", "NOT_RUN", "INVALID"}:
+        status = next(state for state in ("FAIL", "NOT_RUN", "INVALID") if state in states)
+    elif baseline_engine == "reference" and states <= {"WITHIN", "OVER"}:
+        if first["input"]["seed"] == second["input"]["seed"]:
+            raise ValueError("the two Aila series must use different seeds")
+        status = "OVER" if "OVER" in states else "WITHIN"
     elif first["status"] != second["status"]:
         status = "INCONCLUSIVE"
+        reason = "the two series disagree on the parity threshold"
     else:
         status = first["status"]
     average = None
-    if first and second and all(row["status"] != "INCONCLUSIVE" for row in (first, second)):
+    if states <= {"WITHIN", "OVER"}:
         average = mean((first["ratio"], second["ratio"]))
-    return {"status": status, "average_ratio": average, "first": first, "second": second}
+    return {"status": status, "reason": reason, "average_ratio": average, "first": first, "second": second}
 
 
-def compare_baseline(path, host, cases):
+def compare_baseline(path, host, cases, configuration, artifacts):
     reference = json.loads(path.read_text())
     if reference["host"] != host:
         raise ValueError("the baseline must use the same host and pinned CPU")
+    engine = configuration["baseline_engine"]
+    if reference.get("baseline_engine", "rust") != engine:
+        raise ValueError("the baseline must use the same comparison mode")
+    if engine == "reference":
+        for group, records in artifacts.items():
+            earlier = reference["artifacts"].get(group)
+            if earlier and earlier[engine] != records[engine]:
+                raise ValueError(f"the baseline used a different reference in {group}")
     changes = {}
     for name, after in cases.items():
         before = reference["cases"].get(name)
@@ -117,17 +148,19 @@ def main():
     try:
         if {path.resolve() for path in args.first} & {path.resolve() for path in args.second}:
             raise ValueError("the two series cannot share a report")
-        host, artifacts = {}, {}
-        first = read_series(args.first, host, artifacts)
-        second = read_series(args.second, host, artifacts)
-        for engine in ("aila", "rust"):
+        host, artifacts, configuration = {}, {}, {}
+        first = read_series(args.first, host, artifacts, configuration)
+        second = read_series(args.second, host, artifacts, configuration)
+        baseline_engine = configuration["baseline_engine"]
+        for engine in ("aila", baseline_engine):
             if len({group[engine]["compiler_sha256"] for group in artifacts.values()}) > 1:
                 raise ValueError(f"{engine}: compiler changed between benchmark groups")
-        cases = {name: combine(first.get(name), second.get(name)) for name in CASES}
+        cases = {name: combine(first.get(name), second.get(name), baseline_engine) for name in CASES}
         counts = Counter(row["status"] for row in cases.values())
         ratios = [row["average_ratio"] for row in cases.values() if row["average_ratio"] is not None]
         report = {
             "maximum_paired_ratio": MAXIMUM_PAIRED_RATIO,
+            **configuration,
             "host": host,
             "artifacts": artifacts,
             "counts": dict(counts),
@@ -136,13 +169,16 @@ def main():
             "cases": cases,
         }
         if args.baseline:
-            report["baseline"] = compare_baseline(args.baseline, host, cases)
+            report["baseline"] = compare_baseline(args.baseline, host, cases, configuration, artifacts)
         with args.output.open("x") as output:
             json.dump(report, output, indent=2)
             output.write("\n")
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
         parser.error(str(error))
-    print(", ".join(f"{state} {counts[state]}" for state in ("WITHIN", "OVER", "INCONCLUSIVE", "NOT_RUN")))
+    states = ("WITHIN", "OVER", "INCONCLUSIVE", "NOT_RUN")
+    if baseline_engine == "reference":
+        states = ("WITHIN", "OVER", "INVALID", "FAIL", "NOT_RUN")
+    print(", ".join(f"{state} {counts[state]}" for state in states))
     return int(counts["WITHIN"] != len(CASES))
 
 
