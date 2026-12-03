@@ -108,6 +108,35 @@ if (first.length() !== 24 || first.at(23) !== item(23, seed) ||
     second.length() !== 8 || second.at(7) !== item(16, seed)) { fail(); }
 write("append");
 """, (), b"\x07", 0, b"append", b""),
+    ("fresh buffers retain ownership and length", """
+import { appendByte, bufferByteAt, bufferLength, freeze } from "std/bytes";
+
+function build(capacity: i64) -> Bytes {
+    const first = Buffer.bytes(capacity);
+    if (capacity + 5 + bufferLength(use first) !== capacity + 5) { fail(); }
+    const second = Buffer.bytes(capacity);
+    appendByte(use first, 65);
+    appendByte(use second, 66);
+    if (bufferLength(use first) !== 1 || bufferByteAt(use second, 0) !== 66) { fail(); }
+    return freeze(give first);
+}
+
+const capacity = read();
+const retained = Buffer.bytes(capacity);
+appendByte(use retained, 67);
+const frozen = build(capacity);
+try {
+    const first = Buffer.bytes(capacity);
+    const second = Buffer.bytes(capacity);
+    if (capacity + bufferLength(use second) !== capacity) { fail(); }
+    appendByte(use first, 68);
+    throw -711;
+} catch (reason) { if (reason !== -711) { throw reason; } }
+if (frozen !== Bytes("A") || bufferLength(use retained) !== 1 || bufferByteAt(use retained, 0) !== 67) { fail(); }
+const reused = Buffer.bytes(capacity);
+if (bufferLength(use reused) !== 0) { fail(); }
+write("buffer");
+""", (), b"\x07", 0, b"buffer", b""),
     ("division pair preserves operand identity and first fault", """
 function quotientFirst(x: i64, y: i64) -> i64 { return 7 + x / y - x % y; }
 function remainderFirst(x: i64, y: i64) -> i64 { return 7 + x % y - x / y; }
