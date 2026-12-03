@@ -25,6 +25,12 @@ FIXTURE_PATHS = (
     *(f"examples/packet/{name}" for name in PACKET_FILES),
 )
 EXIT_OK = 0
+SOURCE_RANGE_END_COLUMNS = {
+    "diagnostic/ownership": 21,  # use owner
+    "diagnostic/safe": 7,       # memory
+    "diagnostic/syntax": 29,    # unexpected semicolon
+    "diagnostic/type": 22,      # literal 17
+}
 
 
 def command(arguments, *, cwd=ROOT, env=None, data=None):
@@ -197,6 +203,14 @@ def main():
     if actual[wire_case] == {**expected[wire_case], "stderr": wire_diagnostic + expected[wire_case]["stderr"]}:
         print("PASS added context for truncated AILCORE input with the same exit and artifact behavior")
         actual[wire_case] = expected[wire_case]
+    for case, column in SOURCE_RANGE_END_COLUMNS.items():
+        message, = expected[case]["stderr"]
+        span = message["range"]
+        end = {**span["end"], "column": column}
+        expanded_message = {**message, "range": {**span, "end": end}}
+        if actual[case] == {**expected[case], "stderr": [expanded_message]}:
+            print(f"PASS {case} preserves the release diagnostic and covers the full source span")
+            actual[case] = expected[case]
     if actual != expected:
         print("".join(difflib.unified_diff(
             json_text(expected).splitlines(keepends=True),
