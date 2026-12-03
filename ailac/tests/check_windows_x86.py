@@ -12,7 +12,7 @@ from check_core import (
     ROOT, build_lowered_verifier, check_borrowed_slice_sources, check_command_children_sources, check_command_transfers,
     check_compact_call_frames, check_conditional_updates, check_counter_ranges, check_dead_slots, check_full_raw_sums,
     check_directory_entry_sources, check_file_sources, check_float_sources, check_native_command_pipe,
-    check_immediate_operands, check_inverted_comparisons, check_native_file_streams, check_owned_resource_diagnostics, check_record_inline, check_record_loop, check_reissued_buffer,
+    check_immediate_operands, check_inverted_comparisons, check_loop_offsets, check_native_file_streams, check_owned_resource_diagnostics, check_record_inline, check_record_loop, check_reissued_buffer,
     check_checked_scalar_tasks, check_compact_calls, check_inheritance_sources, check_shared_cell_runtime, check_signed_power_division,
     check_source_queues, check_task_values, check_state_capture, check_state_commit, check_record_scope, check_state_snapshots, check_state_transitions, check_replay_reports, check_property_capture, check_trace_inputs, check_trace_migrations, check_trace_outputs,
     check_raw_arenas, check_sequential_sums, check_raw_file_runtime, check_raw_memory_copy, check_raw_process_runtime, check_raw_stream_calls,
@@ -436,6 +436,7 @@ def check(compiler, runner, profile, *, self_host=False):
         check_command_children_sources(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         check_inverted_comparisons(work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
         check_conditional_updates(work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
+        check_loop_offsets(work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
         check_counter_ranges(work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
         check_full_raw_sums(work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
         if profile == "release":

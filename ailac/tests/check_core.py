@@ -1215,6 +1215,41 @@ def check_full_raw_sums(work, verifier, opcodes, *, target=X86_TARGET, runner=()
     print(f"{target}: full raw loops preserve escaped slots, handlers and the last condition PASS", flush=True)
 
 
+def check_loop_offsets(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    offset = (("add", 2, 2, 3), ("lit", 4, 1), ("sub", 2, 2, 4))
+    repeat = (("add_immediate", 1, 1, -1), ("jmp", "loop"))
+    result = (("process_exit", 2),)
+    cases = (
+        (4, ("lit", 2, 14), offset, (("lit", 4, 19),), (("add", 2, 2, 4), *result), (), True, 57),
+        (0, ("lit", 2, 14), offset, (), result, (), True, 14),
+        # A visible literal and a wrapping result both have to survive.
+        (4, ("lit", 2, 14), offset, (), (("add", 2, 2, 4), *result), (), True, 39),
+        (1, ("lit64", 2, 0xFFFFFFFF, 0x7FFFFFFF), offset, (),
+         (("lit64", 5, 5, 0x80000000), ("eq", 2, 2, 5), *result), (), True, 1),
+        (4, ("lit", 2, 14), offset, (("add_immediate", 3, 3, 1),), result, (), False, 44),
+        (4, ("lit", 2, 14), offset, (("i8add", 2, 2, 3),), result, (), False, 66),
+        (2, ("lit", 2, 14), (("add", 2, 4, 3), *offset[1:]), (), result, (), False, 7),
+        (4, ("lit", 2, 14), offset, (), result, ("update",), False, 38),
+        (4, ("lit", 2, 14), offset, (), result, ("loop",), False, 38),
+    )
+    image = work / f"loop-offsets{suffix}"
+    for iterations, initial, expression, body, exit_code, entries, planned, expected in cases:
+        labels, arguments = lower_sections(
+            opcodes,
+            ("main", ("lit", 1, iterations), initial, ("lit", 3, 7), ("lit", 4, 10)),
+            ("loop", ("jz", 1, "exit")),
+            ("update", *expression, *body, *repeat),
+            ("exit", *exit_code),
+        )
+        flags = tuple(argument for entry in entries for argument in ("--entry", str(labels[entry])))
+        report = f"{labels['loop']}\n".encode() if planned else b""
+        expect(run(verifier, "--loop-offsets", *arguments, *flags), 0, stdout=report)
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments, *flags), 0)
+            expect(run(*runner, image), expected)
+    print(f"{target}: hoisted wrapping offsets preserve loop entries, aliasing and visible slot writes PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
@@ -1224,6 +1259,7 @@ def check_lowered(profile, work, catalog):
     check_immediate_operands(work, verifier, opcodes)
     check_inverted_comparisons(work, verifier, opcodes)
     check_conditional_updates(work, verifier, opcodes)
+    check_loop_offsets(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
     check_signed_counter_guards(work, verifier, opcodes)
     check_full_raw_sums(work, verifier, opcodes)
@@ -9421,6 +9457,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_immediate_operands(work, verifier, opcodes, target=target, runner=runner)
     check_inverted_comparisons(work, verifier, opcodes, target=target, runner=runner)
     check_conditional_updates(work, verifier, opcodes, target=target, runner=runner)
+    check_loop_offsets(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
     check_signed_counter_guards(work, verifier, opcodes, target=target, runner=runner)
     check_full_raw_sums(work, verifier, opcodes, target=target, runner=runner)

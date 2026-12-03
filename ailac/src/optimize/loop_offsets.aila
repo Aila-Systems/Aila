@@ -1,0 +1,125 @@
+import { BitSet } from "std/specialized-collections";
+import { CoreBlocks, targetInstruction } from "../core/flow.aila";
+import { CoreOperation as Op, CoreTransfer, instructionOperation, instructionSlotEffect, instructionTransfer } from "../core/instructions.aila";
+import { LoopPlans } from "../core/loop_plans.aila";
+import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
+import { slotReads, slotWrites } from "./dead_slots.aila";
+
+function bit(index: i64) -> u64 { return u64ShiftLeft(1u64, index); }
+
+// Only these emitters leave the native Scope register untouched.
+function keepsCache(operation: Op) -> bool {
+    return operation === Op.ErasedTypeOp || operation === Op.Lit || operation === Op.Lit64 ||
+        operation === Op.Mov || operation === Op.Add || operation === Op.Sub || operation === Op.Mul ||
+        operation === Op.AddImmediate || operation === Op.Eq || operation === Op.Lt ||
+        operation === Op.Jmp || operation === Op.Jz;
+}
+
+// With the backedge as the only explicit entry to the head, fallthrough
+// can initialize the cache once. Every other target inside must have a
+// single predecessor inside this loop.
+function isClosedLoop(view program: CoreProgram, view targets: BitSet, view shared: BitSet, head: i64, tail: i64) -> bool {
+    let claimed = 0u64;
+    let at = head;
+    while (at < tail) {
+        const operation = instructionOperation(program.opcode(at));
+        if (!keepsCache(operation) || shared.contains(at)) { return false; }
+        if (operation === Op.Jmp || operation === Op.Jz) {
+            const destination = targetInstruction(view program, at);
+            if (destination <= at) { return false; }
+            if (destination <= tail) { claimed = u64Or(claimed, bit(destination - head)); }
+        }
+        at = at + 1;
+    }
+    at = head + 1;
+    while (at <= tail) {
+        if (targets.contains(at) && (shared.contains(at) || u64And(claimed, bit(at - head)) === 0u64)) { return false; }
+        at = at + 1;
+    }
+    return true;
+}
+
+function loopWrites(view program: CoreProgram, head: i64, tail: i64) -> u64 {
+    let writes = 0u64;
+    let at = head;
+    while (at < tail) {
+        writes = u64Or(writes, slotWrites(view program, at, instructionSlotEffect(program.opcode(at))));
+        at = at + 1;
+    }
+    return writes;
+}
+
+function literalOverwritten(view program: CoreProgram, slot: i64, from: i64, end: i64) -> bool {
+    const mask = bit(slot);
+    let at = from;
+    while (at < end) {
+        const effect = instructionSlotEffect(program.opcode(at));
+        if (u64And(slotReads(view program, at, effect), mask) !== 0u64) { return false; }
+        if (u64And(slotWrites(view program, at, effect), mask) !== 0u64) { return true; }
+        at = at + 1;
+    }
+    return false;
+}
+
+// Reassociate two wrapping operations in one block. The intermediate sum
+// is overwritten before it can escape, and the unchanged term is read
+// once at the loop's fallthrough entry.
+function planOffset(view program: CoreProgram, use loops: LoopPlans, head: i64, add: i64, end: i64, writes: u64) -> bool {
+    const literal = add + 1;
+    const subtract = add + 2;
+    if (instructionOperation(program.opcode(literal)) !== Op.Lit || instructionOperation(program.opcode(subtract)) !== Op.Sub ||
+        program.branchInstructionOmitted(add) || program.branchInstructionOmitted(literal) || program.branchInstructionOmitted(subtract)) { return false; }
+    const output = program.operand(add, Field.First);
+    const constantSlot = program.operand(literal, Field.First);
+    if (output === constantSlot || output !== program.operand(subtract, Field.First) ||
+        output !== program.operand(subtract, Field.Second) || constantSlot !== program.operand(subtract, Field.Third)) { return false; }
+    let dynamic = program.operand(add, Field.Second);
+    let invariant = program.operand(add, Field.Third);
+    if (u64And(writes, bit(invariant)) !== 0u64) {
+        const first = dynamic;
+        dynamic = invariant;
+        invariant = first;
+    }
+    if (dynamic === constantSlot || u64And(writes, bit(invariant)) !== 0u64) { return false; }
+    const constant = program.operand(literal, Field.Second);
+    if (constant < -2147483647i64 || constant > 2147483648i64) { return false; }
+    const omitLiteral = literalOverwritten(view program, constantSlot, subtract + 1, end);
+    (use loops).saveHoistedOffset(head, invariant, 0 - constant);
+    (use loops).skipHoistedInstruction(add);
+    if (omitLiteral) { (use loops).skipHoistedInstruction(literal); }
+    (use loops).saveHoistedAdd(subtract, dynamic, output);
+    return true;
+}
+
+function planFirstOffset(view program: CoreProgram, view blocks: CoreBlocks, use loops: LoopPlans, head: i64, tail: i64) {
+    const writes = loopWrites(view program, head, tail);
+    let at = head + 1;
+    while (at + 2 < tail) {
+        if (instructionOperation(program.opcode(at)) === Op.Add) {
+            const end = blocks.end(blocks.blockAt(at));
+            if (at + 2 < end && planOffset(view program, use loops, head, at, end, writes)) {
+                (use loops).finishHoistedLoop(tail);
+                return;
+            }
+        }
+        at = at + 1;
+    }
+}
+
+export function planLoopOffsets(view program: CoreProgram, view blocks: CoreBlocks, view targets: BitSet, view shared: BitSet,
+    use loops: LoopPlans) {
+    const entryMaskBits = 64;
+    let block = 0;
+    while (block < blocks.count()) {
+        const tail = blocks.end(block) - 1;
+        if (instructionOperation(program.opcode(tail)) === Op.Jmp) {
+            const head = targetInstruction(view program, tail);
+            if (head > 0 && head < tail && tail - head < entryMaskBits &&
+                instructionTransfer(program.opcode(head - 1)) === CoreTransfer.Next && !loops.hasSum(head) && !loops.hasAppend(head) &&
+                !loops.hasRecordReader(head) && isClosedLoop(view program, view targets, view shared, head, tail)) {
+                planFirstOffset(view program, view blocks, use loops, head, tail);
+            }
+        }
+        block = block + 1;
+    }
+}

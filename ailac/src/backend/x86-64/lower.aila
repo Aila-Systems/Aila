@@ -1,6 +1,7 @@
 import { emitForeignBytesRuntime } from "../../runtime/foreign_bytes.aila";
 import { SliceSite } from "../../core/borrowed_slices.aila";
 import { emitBorrowedSlice } from "../borrowed_slice.aila";
+import { emitHoistedAdd, initializeLoopOffset } from "../loop_offset.aila";
 import { emitSignedCounterRange } from "../counter_range.aila";
 import { ScalarLoopEmitter } from "../loop_emitter.aila";
 import { emitInvariantRecordLoop } from "../record_loop.aila";
@@ -21,7 +22,7 @@ import { u64FromWords } from "std/u64";
 import { bufferArgumentCount, bufferForeignOperation, bufferTextOperation } from "../../core/buffer_operations.aila";
 import { bytesArgumentCount, bytesUtf8ErrorOperation } from "../../core/byte_operations.aila";
 import { CallSlots, RecordSite } from "../../core/call_slots.aila";
-import { LoopPlans } from "../../core/loop_plans.aila";
+import { LoopPlans, OffsetSite } from "../../core/loop_plans.aila";
 import { sharedArgumentCount } from "../../core/shared_cell_operations.aila";
 import { commandArgumentCount, commandSignalOperation, commandStartOperation, commandWaitOperation } from "../../core/command_operations.aila";
 import { fileArgumentCount, fileNeedsDirectoryRuntime } from "../../core/file_operations.aila";
@@ -556,6 +557,14 @@ class X86ScalarLoopEmitter {
 
 impl ScalarLoopEmitter for X86ScalarLoopEmitter;
 
+function originalOffsetInstructionSize(view program: CoreProgram, instruction: i64, entries: i64, view calls: CallSlots) -> i64 {
+    // Measure the normal encoding of the add, subtract, or intervening literal.
+    const scratch = new MachineCode(0, 64);
+    const operation = instructionOperation(program.opcode(instruction));
+    if (!emitInstruction(use scratch, view program, instruction, entries, false, false, operation, view calls)) { throw -22; }
+    return (use scratch).size();
+}
+
 function emitCoreInstructions(use code: MachineCode, view program: CoreProgram, entries: i64, resources: bool, linux: bool,
     view calls: CallSlots, view loops: LoopPlans) -> CoreUsage {
     let instruction = 0;
@@ -598,10 +607,36 @@ function emitCoreInstructions(use code: MachineCode, view program: CoreProgram, 
     const hasAppends = loops.hasAppends();
     const hasRecordReaders = loops.hasRecordReaders();
     const hasSignedCounters = loops.hasSignedCounters();
+    const hasOffsets = loops.hasHoistedOffsets();
+    let loopPadding = 0;
     const scalarEmitter: ScalarLoopEmitter = new X86ScalarLoopEmitter(entries);
     const loopMachine: RuntimeMachine = linuxX86Machine();
     while (instruction < program.instructionCount()) {
         if (hasSignedCounters) { emitSignedCounterRange(use code, view loopMachine, view scalarEmitter, view program, view calls, view loops, instruction); }
+        let padLoopExit = false;
+        if (hasOffsets) {
+            match loops.hoistedOffset(instruction) {
+                Some(plan) {
+                    if (plan.site === OffsetSite.Prepare) {
+                        const start = (use code).size();
+                        initializeLoopOffset(use code, view loopMachine, plan.source, plan.bias);
+                        loopPadding = start - (use code).size();
+                    } else if (plan.site === OffsetSite.Backedge) { padLoopExit = true; }
+                    else {
+                        loopPadding = loopPadding + originalOffsetInstructionSize(view program, instruction, entries, view calls);
+                        (use code).bind(instruction);
+                        if (plan.site === OffsetSite.Add) {
+                            const start = (use code).size();
+                            emitHoistedAdd(use code, view loopMachine, plan.source, plan.destination);
+                            loopPadding = loopPadding + start - (use code).size();
+                        }
+                        instruction = instruction + 1;
+                        continue;
+                    }
+                }
+                None {}
+            }
+        }
         (use code).bind(instruction);
         if (hasRecordReaders && loops.hasRecordReader(instruction)) {
             const loop = loops.recordLoop(instruction);
@@ -667,6 +702,14 @@ function emitCoreInstructions(use code: MachineCode, view program: CoreProgram, 
         if (!emitInstruction(use code, view program, instruction, entries, resources, files || sockets || objects || buffers, operation, view calls)) {
             unsupported = instruction;
             break;
+        }
+        if (padLoopExit) {
+            // Bytes after the unconditionally taken backedge keep the
+            // addresses of unrelated code stable after shrinking the loop.
+            while (loopPadding > 0) {
+                (use code).putByte(0x90); // NOP
+                loopPadding = loopPadding - 1;
+            }
         }
         instruction = instruction + 1;
     }
