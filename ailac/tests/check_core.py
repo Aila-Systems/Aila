@@ -7648,7 +7648,7 @@ write(marker() + same());
     for extra, message in (
         ('[dependencies]\nmissing = { path = "../missing" }\n', b"cannot open dependency manifest"),
         ('[dependencies]\nrelease = { source = "../releases", version = "*" }\n',
-         b"PKG036 cannot read dependency release catalog"),
+         b"PKG036 cannot read dependency release catalog '../releases'"),
         ('[dependencies]\ninvalid = { path = }\n', b"invalid manifest value"),
     ):
         manifest(app, "app", extra)
@@ -7925,7 +7925,7 @@ def check_catalog_dependencies(profile, work, compiler, flags):
 
 def check_builder_lock(profile, work, compiler, package, workspace, release_source):
     checker = work / f"builder-lock-{profile}"
-    build = run(work / "seed", ROOT.parent / "tools/build/tests/lock-check.aila", "-o", checker)
+    build = run(work / "seed", ROOT.parent / "tools/build/tests/fixtures/lock-check.aila", "-o", checker)
     assert build.returncode == 0, build
     for manifest, scope in ((package, "0"), (workspace, "1")):
         lock = manifest.with_name("aila.lock")
