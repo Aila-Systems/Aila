@@ -2622,6 +2622,7 @@ def check_source(profile, work, compiler):
     check_command_sources(profile, work, compiler, flags)
     check_socket_sources(profile, work, compiler, flags)
     check_sequence_sources(profile, work, compiler, flags)
+    check_borrowed_slice_sources(profile, work, compiler, flags)
     check_table_sources(profile, work, compiler, flags)
     check_ordered_table_sources(profile, work, compiler, flags)
     check_conditionals(profile, work, compiler, flags)
@@ -6210,6 +6211,17 @@ write(65);
                 (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (descriptors, descriptors))) if limit else None))
             assert (result.returncode, result.stdout, result.stderr) == (0, expected, b""), (index, result)
     print(f"{profile}: {len(fixtures)} differential socket programs, loopback traffic and descriptor cleanup PASS", flush=True)
+
+
+def check_borrowed_slice_sources(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    source = ROOT / "tests/fixtures/borrowed_slices.aila"
+    reference = work / "reference-borrowed-slices"
+    binary = work / ("borrowed-slices" + suffix)
+    expect(run(work / "seed", *flags, source, "-o", reference), 0)
+    expect(run(compiler, *flags, *target, source, "-o", binary), 0)
+    expect(run(reference), 0, stdout=b"A")
+    expect(run(*runner, binary), 0, stdout=b"A")
+    print(f"{profile} {target[-1] if target else X86_TARGET}: local slice, failures, and escaping snapshot PASS", flush=True)
 
 
 def check_sequence_sources(profile, work, compiler, flags, *, target=(), runner=()):

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from check_core import (
     ROOT, check_command_sources, check_directory_sources, check_file_sources, check_raw_arenas,
-    check_compact_calls, check_inheritance_sources, check_signed_power_division,
+    check_borrowed_slice_sources, check_compact_calls, check_inheritance_sources, check_signed_power_division,
     check_raw_files, check_raw_process, check_socket_sources, check_source_tasks, check_state_snapshots, check_state_transitions, check_replay_reports, check_property_capture, check_stream_paths, check_trace_inputs, check_trace_migrations, check_trace_outputs, check_value_runtime,
     expect, flow_fixture, run,
 )
@@ -96,6 +96,7 @@ def check(compiler, runner, profile, *, self_host=False):
         check_state_snapshots(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
         check_state_transitions(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
         check_inheritance_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
+        check_borrowed_slice_sources(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
         check_trace_outputs(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
         check_trace_inputs(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))
         check_trace_migrations(profile, work, compiler, flags, target=("--target", ARM), runner=(runner,))

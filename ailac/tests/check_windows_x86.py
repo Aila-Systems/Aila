@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from check_core import (
-    ROOT, build_lowered_verifier, check_command_children_sources, check_command_transfers, check_compact_call_frames, check_dead_slots,
+    ROOT, build_lowered_verifier, check_borrowed_slice_sources, check_command_children_sources, check_command_transfers, check_compact_call_frames, check_dead_slots,
     check_directory_entry_sources, check_file_sources, check_float_sources, check_native_command_pipe,
     check_immediate_operands, check_native_file_streams, check_owned_resource_diagnostics, check_record_inline, check_reissued_buffer,
     check_checked_scalar_tasks, check_compact_calls, check_inheritance_sources, check_shared_cell_runtime, check_signed_power_division,
@@ -398,6 +398,7 @@ def check(compiler, runner, profile, *, self_host=False):
         check_state_snapshots(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         check_state_transitions(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         check_inheritance_sources(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
+        check_borrowed_slice_sources(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         check_trace_outputs(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         check_trace_inputs(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         check_trace_migrations(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
