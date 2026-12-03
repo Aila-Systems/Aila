@@ -47,10 +47,11 @@ grep -Fxq 'error closing an owned file during cleanup' "$work/cleanup.err"
 (cd "$work" && ./cleanup-release 2>cleanup-release.err)
 cmp "$work/cleanup.err" "$work/cleanup-release.err"
 
+# The requested buffer alone exceeds the process limit in both runtimes.
 cat > "$work/allocation.aila" <<'AILA'
 import { byteLength, readBytes } from "std/bytes";
 const path = Bytes("packet.bin");
-try { readBytes(path, 3000000); fail(); } catch (error) { if (error !== -12) { throw error; } }
+try { readBytes(path, 128 * 1024 * 1024); fail(); } catch (error) { if (error !== -12) { throw error; } }
 if (byteLength(readBytes(path, 256)) !== 17) { fail(); }
 AILA
 "$compiler" "$work/allocation.aila" -o "$work/allocation"

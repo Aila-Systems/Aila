@@ -4131,6 +4131,9 @@ catch (reason) { if (reason !== 80) { fail(); } write(receiver.read()); }
         ("function later(take first: Readable, n: i64) {} const item = new Item(65);"
          " try { later(@give item, 1 / 0); } catch (reason) { write(^item.read()); }", dead),
         ("let item = new Item(65); ^item = new Item(66);", "OWN008 assignment can overwrite a live resource 'item'"),
+        ("let item = new Item(65); item = ^give item;", "OWN004 cannot give a resource to itself 'item'"),
+        ("let item = new Item(65); item = (^give item);", "OWN004 cannot give a resource to itself 'item'"),
+        ("function takeItem(take item: Item) { item = ^give item; }", "OWN004 cannot give a resource to itself 'item'"),
         ("let item = new Item(65); try { boom(give item); } catch (reason) { ^item = new Item(66); }",
          "OWN008 assignment can overwrite a live resource 'item'"),
         ("function moved(use item: Readable) { consume(^give item); }", "OWN003 cannot give a borrowed resource 'item'"),
