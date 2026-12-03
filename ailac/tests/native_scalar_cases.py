@@ -56,6 +56,22 @@ if (signedChoice(negative, 1) !== 7 || signedChoice(1, negative) !== 3 ||
     !liveCondition(negative, 1) || liveCondition(1, negative)) { fail(); }
 write("branches");
 """, (), b"\x7f\x01", 0, b"branches", b""),
+    ("register leaf remainder and checked fallback", """
+function masked(value: i64) -> i64 {
+    return i64(u64And(u64(value * 17 + 11), 65535u64));
+}
+function withRemainder(left: i64, right: i64) -> i64 {
+    return (left * 73 + right * 31) % 131072 - 65536;
+}
+const supplied = read();
+if (masked(supplied) !== 130 ||
+    withRemainder(supplied - 106, 2) !== -72701 ||
+    withRemainder(-9223372036854775808i64, 0) !== -65536) { fail(); }
+const alive = supplied + 35;
+try { if (masked(supplied - 8) === 0) { fail(); } fail(); }
+catch (reason) { if (reason !== -34 || alive !== 42) { fail(); } }
+write("leaf");
+""", (), b"\x07", 0, b"leaf", b""),
     ("division pair preserves operand identity and first fault", """
 function quotientFirst(x: i64, y: i64) -> i64 { return 7 + x / y - x % y; }
 function remainderFirst(x: i64, y: i64) -> i64 { return 7 + x % y - x / y; }
