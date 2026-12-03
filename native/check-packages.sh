@@ -91,24 +91,24 @@ check_failure() {
 }
 
 printf '%s\n' 'import { marker } from "shared";' > "$first/app/src/bad.aila"
-check_failure "bad.aila:1:24: undeclared package dependency 'shared'" \
+check_failure '/app/src/bad.aila:1:24: undeclared package dependency' \
     /ailac /app/src/bad.aila --manifest-path /app/aila.toml -o /program
 printf '%s\n' 'import { value } from "../../right/src/lib.aila";' > "$first/app/src/bad.aila"
-check_failure "source lies outside its package '/right/src/lib.aila'" \
+check_failure '/app/src/bad.aila:1:23: import escapes its package directory' \
     /ailac /app/src/bad.aila --manifest-path /app/aila.toml -o /program
 ln -s ../../right/src/lib.aila "$first/app/src/external.aila"
 printf '%s\n' 'import { value } from "./external.aila";' > "$first/app/src/bad.aila"
-check_failure "source lies outside its package '/right/src/lib.aila'" \
+check_failure '/app/src/bad.aila:1:23: import escapes its package directory' \
     /ailac /app/src/bad.aila --manifest-path /app/aila.toml -o /program
 printf '%s\n' 'version = "0.1.0"' > "$first/bad.toml"
-check_failure "/bad.toml:1:1: unsupported manifest section or key 'version'" \
+check_failure '/bad.toml:1:1: manifest feature is not supported by this resolver yet' \
     /ailac --check --manifest-path /bad.toml
 printf '%s\n' '[package]' 'name = 3' > "$first/bad.toml"
-check_failure '/bad.toml:2:8: expected quoted string' /ailac --check --manifest-path /bad.toml
+check_failure '/bad.toml:2:1: invalid manifest value' /ailac --check --manifest-path /bad.toml
 printf '%s\n' '[package]' 'name = "one"' 'name = "two"' > "$first/bad.toml"
-check_failure "/bad.toml:3:1: duplicate manifest section or key 'name'" /ailac --check --manifest-path /bad.toml
+check_failure '/bad.toml:3:1: duplicate manifest key or section' /ailac --check --manifest-path /bad.toml
 cp "$first/app/aila.toml" "$work/app.toml"
-check_failure 'output refers to a package manifest' /ailac --manifest-path /app/aila.toml -o /app/aila.toml
+check_failure '/app/aila.toml: compiler output refers to an input file' /ailac --manifest-path /app/aila.toml -o /app/aila.toml
 cmp "$first/app/aila.toml" "$work/app.toml"
 
 cat >> "$first/shared source/aila.toml" <<'TOML'
