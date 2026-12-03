@@ -1,5 +1,6 @@
 """Exercise the new Core checker with reference output and damaged input."""
 
+import argparse
 import csv
 import json
 import os
@@ -8981,11 +8982,24 @@ def check_profile(profile, work, reference, linker, catalog):
     check_source(profile, work, compiler)
 
 
-if __name__ == "__main__":
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--contracts", type=Path, metavar="COMPILER",
+                        help="check Core flow and lowering using the installed compiler")
+    options = parser.parse_args()
     with (ROOT / "spec/core.tsv").open(newline="") as source:
         catalog = list(csv.DictReader(source, delimiter="\t"))
     with TemporaryDirectory(prefix="ailac-core-check-") as directory:
         fixtures = Path(directory)
+        if options.contracts is not None:
+            compiler = options.contracts.resolve(strict=True)
+            for profile in ("debug", "release"):
+                work = fixtures / profile
+                work.mkdir()
+                (work / "seed").symlink_to(compiler)
+                check_flow(profile, work, compiler, catalog)
+                check_lowered(profile, work, catalog)
+            return
         reference = reference_program(fixtures)
         linker = reference_linker(fixtures)
         for profile in ("debug", "release"):
@@ -8995,3 +9009,7 @@ if __name__ == "__main__":
             shutil.copy2(fixtures / "core-assembler", work / "core-assembler")
             (work / "stdlib").symlink_to(REFERENCE / "stdlib", target_is_directory=True)
             check_profile(profile, work, reference, linker, catalog)
+
+
+if __name__ == "__main__":
+    main()
