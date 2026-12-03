@@ -182,6 +182,47 @@ try { sumAndUpdate(4, 3); fail(); } catch (reason) {
 }
 write("indexed");
 """, (), b"", 0, b"indexed", b""),
+    ("sequential reduction preserves wrapping updates and span boundaries", """
+function sumAndUpdate(first: i64, limit: i64, increment: i64, initial: i64) -> i64 {
+    let total = initial;
+    let index = first;
+    while (index < limit) {
+        const address = 700 + index;
+        const value = memory[address];
+        total = total + value;
+        memory[address] = value + increment;
+        index = index + 1;
+    }
+    return total;
+}
+function checkRange(first: i64, count: i64) {
+    const largest = 9223372036854775807i64;
+    const initial = -9223372036854775808i64;
+    const increment = 17;
+    let index = 0;
+    while (index < 96) {
+        memory[700 + index] = largest - index;
+        index = index + 1;
+    }
+    const expected = initial + count * (largest - first) - count * (count - 1) / 2;
+    const limit = first + count;
+    if (sumAndUpdate(first, limit, increment, initial) !== expected) { fail(); }
+    index = 0;
+    while (index < 96) {
+        let value = largest - index;
+        if (index >= first && index < limit) { value = value + increment; }
+        if (memory[700 + index] !== value) { fail(); }
+        index = index + 1;
+    }
+}
+let cells = 0;
+while (cells < 70) {
+    checkRange(3, cells);
+    checkRange(4, cells);
+    cells = cells + 1;
+}
+write("sequential");
+""", (), b"", 0, b"sequential", b""),
     ("dispatch and resource calls restore their caller on unwind", """
 import { appendByte, bufferByteAt } from "std/bytes";
 protocol Choice { method evaluate(view self, value: i64) -> i64; }
