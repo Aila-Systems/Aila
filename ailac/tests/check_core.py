@@ -2300,6 +2300,7 @@ def check_source(profile, work, compiler):
     check_compiled_units(profile, work, compiler, flags)
     check_source_handlers(profile, work, compiler, flags)
     check_source_tasks(profile, work, compiler, flags)
+    check_object_task_transport(profile, work, compiler, flags)
     check_integer_sources(profile, work, compiler, flags)
     if profile == "release":
         check_compact_calls(work, compiler)
@@ -6844,6 +6845,34 @@ def check_source_queues(profile, work, compiler, flags, *, target=(), runner=(),
                     expect(run(tool, *target_args, *flags, "--manifest-path", manifest, source, "-o", image), 0)
                 expect(run(*prefix, image), 0)
     print(f"{profile} {target[-1] if target else X86_TARGET}: SDK queue and semaphore behavior matches the reference", flush=True)
+
+
+def check_object_task_transport(profile, work, compiler, flags):
+    seed = work / "seed"
+    source = work / "object-task-transport.aila"
+    fixtures = (
+        ("class Item {}\nfunction worker(take item: Item) { return 0; }\nconst item = new Item();\n"
+         "match spawn worker(give item) { Started(task) { join(give task); } NotStarted(error, restored) { fail(); } }", "Item"),
+        ("protocol Reader {}\nclass Item {}\nimpl Reader for Item;\nfunction worker(take item: Reader) { return 0; }\n"
+         "const item: Reader = new Item();\n"
+         "match spawn worker(give item) { Started(task) { join(give task); } NotStarted(error, restored) { fail(); } }", "Reader"),
+    )
+    pair = ("class A {{}}\nclass B {{}}\nclass C {{}}\nfunction worker(take a: A, take b: B){signature} {{ {body} }}\n"
+            "const a = new A();\nconst b = new B();\n"
+            "match spawn worker(give a, give b) {{ Started(task) {{ join(give task); }} NotStarted(error, x, y) {{ fail(); }} }}")
+    cases = (*fixtures, (pair.format(signature="", body="return 0;"), "B"),
+             (pair.format(signature=" -> C", body="return new C();"), "C"))
+    targets = (X86_TARGET, "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+               "x86_64-pc-windows-msvc", "aarch64-apple-darwin")
+    for data, name in cases:
+        source.write_text(data)
+        for target in targets:
+            command = (*flags, "--safe", "--check", source, "--target", target, "--diagnostics=json")
+            expected = source_json(run(seed, *command))
+            actual = source_json(run(compiler, *command))
+            assert actual == expected and actual["code"] == "OOP002", (actual, expected)
+            assert actual["message"] == f"task transfer needs a field transport for '{name}'", actual
+    print(f"{profile}: object task transfer diagnostics match on five analysis targets PASS", flush=True)
 
 
 def check_source_tasks(profile, work, compiler, flags, *, target=(), runner=(), fixture_compile=None):
