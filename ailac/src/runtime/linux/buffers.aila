@@ -7,12 +7,13 @@ import { bufferAllocateOperation, bufferAppendByteOperation, bufferAppendBytesOp
 import { bufferBackingOffset as backingOffset, bufferCapacityOffset as capacityOffset,
     bufferDescriptorFields as descriptorFields, bufferDescriptorMarker as descriptorMarker,
     bufferMarkerOffset as markerOffset } from "../../core/buffer_values.aila";
-import { bytesLengthFromPayload, bytesLengthOffset, bytesPayloadOffset } from "../../core/byte_values.aila";
+import { bytesLengthFromPayload, bytesLengthOffset, bytesPayloadField, bytesPayloadOffset } from "../../core/byte_values.aila";
 import { bytesBoundsError, invalidResourceError, recordAccessError } from "../../core/faults.aila";
-import { coreSlotBytes } from "../../core/slots.aila";
+import { recordFieldOffset, recordHeaderCells } from "../../core/record_values.aila";
+import { coreSlotBytes, coreSlotShift } from "../../core/slots.aila";
 import { MachineCode } from "../../machine/code.aila";
 import { emitBufferTextRuntime } from "./buffer_text.aila";
-import { recordArenaBase } from "./layout.aila";
+import { recordArenaBase, recordArenaCapacity, recordArenaEnd } from "./layout.aila";
 import { RuntimeCondition, RuntimeMachine, RuntimeRegister } from "./runtime_machine.aila";
 
 // A buffer is a stable descriptor. Its backing is a packed byte record that
@@ -63,23 +64,74 @@ function emitAllocatePayload(use code: MachineCode, view machine: RuntimeMachine
 }
 
 function emitAllocateBuffer(use code: MachineCode, view machine: RuntimeMachine, routines: BufferRoutines, allocate: i64) {
+    const backing = recordFieldOffset(descriptorFields());
     emitCapacityCheck(use code, view machine, RuntimeRegister.Value, routines.bounds);
     (view machine).push(use code, RuntimeRegister.Value);
-    (view machine).call(use code, routines.payload);
+    // Reserve the descriptor and backing as adjacent records in one arena allocation.
+    (view machine).addImmediate(use code, RuntimeRegister.Value, coreSlotBytes() - 1);
+    (view machine).immediate(use code, RuntimeRegister.Count, coreSlotShift());
+    (view machine).shiftRightByCount(use code, RuntimeRegister.Value);
+    (view machine).addImmediate(use code, RuntimeRegister.Value, bytesPayloadField());
     (view machine).push(use code, RuntimeRegister.Value);
-    (view machine).immediate(use code, RuntimeRegister.Value, descriptorFields());
+    (view machine).addImmediate(use code, RuntimeRegister.Value, descriptorFields() + recordHeaderCells());
     (view machine).call(use code, allocate);
-    (view machine).pop(use code, RuntimeRegister.Argument);
+    (view machine).pop(use code, RuntimeRegister.Frame);
     (view machine).pop(use code, RuntimeRegister.Scope);
     emitAddressFromOffset(use code, view machine, RuntimeRegister.Count, RuntimeRegister.Value, 0);
+    (view machine).immediate(use code, RuntimeRegister.Next, descriptorFields());
+    (view machine).store(use code, RuntimeRegister.Next, RuntimeRegister.Count, 0);
     (view machine).immediate(use code, RuntimeRegister.Next, descriptorMarker());
     (view machine).store(use code, RuntimeRegister.Next, RuntimeRegister.Count, markerOffset());
     (view machine).store(use code, RuntimeRegister.Scope, RuntimeRegister.Count, capacityOffset());
+    (view machine).move(use code, RuntimeRegister.Argument, RuntimeRegister.Value);
+    (view machine).addImmediate(use code, RuntimeRegister.Argument, backing);
     (view machine).store(use code, RuntimeRegister.Argument, RuntimeRegister.Count, backingOffset());
+    (view machine).store(use code, RuntimeRegister.Frame, RuntimeRegister.Count, backing);
+    (view machine).immediate(use code, RuntimeRegister.Next, 0);
+    (view machine).store(use code, RuntimeRegister.Next, RuntimeRegister.Count, backing + bytesLengthOffset());
     (view machine).returnToCaller(use code);
 }
 
+// A tail payload can grow within the existing mapping. No raw address
+// survives an arena allocation, so larger growth takes the copying path.
+function emitGrowInPlace(use code: MachineCode, view machine: RuntimeMachine, fallback: i64, finish: i64) {
+    const publish = (use code).newLabel();
+    (view machine).compare(use code, RuntimeRegister.Argument, RuntimeRegister.Frame);
+    (view machine).branch(use code, RuntimeCondition.AtMost, publish);
+
+    (view machine).move(use code, RuntimeRegister.Count, RuntimeRegister.Value);
+    (view machine).add(use code, RuntimeRegister.Count, RuntimeRegister.Frame);
+    (view machine).load(use code, RuntimeRegister.Scope, RuntimeRegister.State, recordArenaBase());
+    (view machine).load(use code, RuntimeRegister.Temporary, RuntimeRegister.State, recordArenaEnd());
+    (view machine).add(use code, RuntimeRegister.Temporary, RuntimeRegister.Scope);
+    (view machine).compare(use code, RuntimeRegister.Count, RuntimeRegister.Temporary);
+    (view machine).branch(use code, RuntimeCondition.NotEqual, fallback);
+
+    (view machine).move(use code, RuntimeRegister.Temporary, RuntimeRegister.Argument);
+    (view machine).addImmediate(use code, RuntimeRegister.Temporary, coreSlotBytes() - 1);
+    (view machine).immediate(use code, RuntimeRegister.Count, coreSlotShift());
+    (view machine).shiftRightByCount(use code, RuntimeRegister.Temporary);
+    (view machine).shiftLeftByCount(use code, RuntimeRegister.Temporary);
+    (view machine).move(use code, RuntimeRegister.Scope, RuntimeRegister.Temporary);
+    (view machine).subtract(use code, RuntimeRegister.Scope, RuntimeRegister.Frame);
+    (view machine).load(use code, RuntimeRegister.Count, RuntimeRegister.State, recordArenaEnd());
+    (view machine).add(use code, RuntimeRegister.Scope, RuntimeRegister.Count);
+    (view machine).load(use code, RuntimeRegister.Count, RuntimeRegister.State, recordArenaCapacity());
+    (view machine).compare(use code, RuntimeRegister.Scope, RuntimeRegister.Count);
+    (view machine).branch(use code, RuntimeCondition.Above, fallback);
+
+    (view machine).immediate(use code, RuntimeRegister.Count, coreSlotShift());
+    (view machine).shiftRightByCount(use code, RuntimeRegister.Temporary);
+    (view machine).addImmediate(use code, RuntimeRegister.Temporary, bytesPayloadField());
+    (view machine).store(use code, RuntimeRegister.Temporary, RuntimeRegister.Value, 0 - bytesPayloadOffset());
+    (view machine).store(use code, RuntimeRegister.Scope, RuntimeRegister.State, recordArenaEnd());
+    (use code).bind(publish);
+    (view machine).store(use code, RuntimeRegister.Argument, RuntimeRegister.Owner, capacityOffset());
+    (view machine).jump(use code, finish);
+}
+
 function emitGrowBuffer(use code: MachineCode, view machine: RuntimeMachine, routines: BufferRoutines) {
+    const copy = (use code).newLabel();
     const unchanged = (use code).newLabel();
     (view machine).push(use code, RuntimeRegister.Value);
     (view machine).push(use code, RuntimeRegister.Argument);
@@ -87,6 +139,8 @@ function emitGrowBuffer(use code: MachineCode, view machine: RuntimeMachine, rou
     emitCapacityCheck(use code, view machine, RuntimeRegister.Argument, routines.bounds);
     (view machine).compare(use code, RuntimeRegister.Argument, RuntimeRegister.Flags);
     (view machine).branch(use code, RuntimeCondition.AtMost, unchanged);
+    emitGrowInPlace(use code, view machine, copy, unchanged);
+    (use code).bind(copy);
     (view machine).load(use code, RuntimeRegister.Temporary, RuntimeRegister.Owner, backingOffset());
     (view machine).push(use code, RuntimeRegister.Temporary);
     (view machine).push(use code, RuntimeRegister.Next);
