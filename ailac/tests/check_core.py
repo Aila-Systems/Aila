@@ -8222,14 +8222,15 @@ def check_self_source_graph(profile, work, compiler, flags):
     reference_manifest.write_text(configuration.replace('mode = "safe"', 'mode = "raw"'))
     reference_prefix = os.fsencode(reference) + b"/"
     source_prefix = os.fsencode(ROOT) + b"/"
+    seed_timeout = 240
     for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
                    windows, "aarch64-apple-darwin"):
         options = ("--manifest-path", manifest, "--target", target)
         if target == windows:
             old = run(work / "seed", *flags, "--dependencies", reference / "src/main.aila",
-                      "--manifest-path", reference_manifest, "--target", target)
+                      "--manifest-path", reference_manifest, "--target", target, timeout=seed_timeout)
         else:
-            old = run(work / "seed", *flags, "--dependencies", source, *options)
+            old = run(work / "seed", *flags, "--dependencies", source, *options, timeout=seed_timeout)
         assert old.returncode == 0, old
         paths = reference_inputs(old)
         assert paths[-1:] == [lowered_dependency], old
