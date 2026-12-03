@@ -4474,6 +4474,11 @@ def utf8_cases():
                        b"\xf0\x8f\xbf\xbf", b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80",
                        b"\x00\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80\xf4\x8f\xbf\xbf"):
             corpus.append(b"a" * prefix + sample)
+        for scalar in ("é", "€", "🚀"):
+            encoded = scalar.encode()
+            for offset in range(1, len(encoded)):
+                corpus.append(b"a" * prefix + encoded[:offset])
+                corpus.append(b"a" * prefix + encoded[:offset] + b"!" + encoded[offset + 1:])
     for _ in range(900):
         size = rng.randrange(1, 21)
         corpus.append(b"a" * rng.randrange(33) + bytes(rng.randrange(256) for _ in range(size)))
