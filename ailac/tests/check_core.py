@@ -401,6 +401,17 @@ def check_dead_slots(work, verifier, opcodes, *, target=X86_TARGET, runner=(), s
         ((("lit", 63, 7), ("mov", 2, 63), ("add", 2, 63, 2), ("process_exit", 0)), b"0\n1\n2\n", 0, ()),
         ((("lit", 1, 60), ("add_immediate", 2, 1, 5), ("mov", 3, 2), ("jmp", 4),
           ("process_exit", 3)), b"2\n", 65, ()),
+        ((("lit", 1, 32), ("mov", 2, 1), ("lit", 3, 3), ("div", 4, 1, 3),
+          ("mov", 5, 2), ("lit", 2, 0), ("add", 6, 5, 1), ("lit", 5, 0), ("process_exit", 6)), b"4\n5\n7\n", 64, ()),
+        ((("lit", 1, 64), ("mov", 2, 1), ("lit", 3, 3), ("div", 1, 1, 3),
+          ("add", 4, 1, 2), ("process_exit", 4)), b"", 85, ()),
+        ((("lit", 1, 64), ("lit", 2, 66), ("lit", 3, 3), ("lit", 4, 0), ("jz", 4, 7),
+          ("mov", 2, 1), ("div", 5, 1, 3), ("process_exit", 2)), b"", 66, ()),
+        ((("lit", 1, 99), ("lit", 2, 195), ("lit", 3, 3), ("div", 8, 2, 3),
+          ("mov", 1, 8), ("lit", 8, 0), ("process_exit", 1)), b"4\n5\n", 65, ()),
+        ((("lit", 1, 99), ("lit", 2, 195), ("lit", 3, 0), ("try", 9, 0),
+          ("div", 8, 2, 3), ("mov", 1, 8), ("lit", 8, 0), "endtry", ("process_exit", 1),
+          ("process_exit", 1)), b"5\n", 99, ()),
         ((("try", 4, 0), ("call", 5), "endtry", "halt", ("process_exit", 63), ("lit", 63, 42)), b"", 42, ()),
         ((("lit", 1, 1), ("lit", 2, 0), ("argv", 3, 1, 2), ("out", 2), ("try", 7, 0),
           ("lit", 63, 42), "halt", ("process_exit", 63)), b"", 42, ("absent/output",)),
@@ -951,6 +962,18 @@ def check_immediate_operands(work, verifier, opcodes, *, target=X86_TARGET, runn
     for mode in ("--link", "--link-optimized"):
         expect(run(verifier, mode, target, image, "-1", "-1", "-1", *arguments), 0)
         expect(run(*runner, image), 0, stdout=b"A")
+
+    value = 0xff81be53
+    checks = []
+    for mask in (0, 0xff, 0x7ff, 0x800, 0xffff, 0x80000001, 0xffffffff):
+        checks.extend((("lit64", 1, value, 0xffffffff), ("and_immediate", 1, 1, mask),
+                       ("lit64", 2, value & mask, 0), ("eq", 3, 1, 2), ("jz", 3, "unexpected")))
+    _, arguments = lower_sections(opcodes,
+        ("main", *checks, ("lit", 1, 65), ("write", 1), "halt"),
+        ("unexpected", "fail"),
+    )
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image), 0, stdout=b"A")
 
 
 def check_inverted_comparisons(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):

@@ -1,7 +1,8 @@
 import { maxU64, u64FromWords } from "std/u64";
+import { BitSet } from "std/specialized-collections";
 import { branchableIntegerComparison } from "../core/comparison_branches.aila";
 import { CoreBlocks, CoreEdge, continuationEdge, targetEdge, targetInstruction } from "../core/flow.aila";
-import { CoreOperation, CoreSlotEffect, instructionOpcode, instructionOperation, instructionSlotEffect,
+import { CoreOperation, CoreSlotEffect, CoreTransfer, instructionOpcode, instructionOperation, instructionSlotEffect,
     instructionTransfer } from "../core/instructions.aila";
 import { CoreOperandField, CoreProgram } from "../core/program.aila";
 
@@ -223,10 +224,10 @@ function foldImmediate(use program: CoreProgram, start: i64, instruction: i64, o
     }
 }
 
-function forwardBlockCopies(use program: CoreProgram, start: i64, end: i64) {
+function forwardCopies(use program: CoreProgram, start: i64, first: i64, end: i64) {
     const add = instructionOpcode(CoreOperation.Add);
     const and = instructionOpcode(CoreOperation.Uand);
-    let instruction = start + 1;
+    let instruction = first;
     while (instruction < end) {
         const opcode = program.opcode(instruction);
         const effect = instructionSlotEffect(opcode);
@@ -245,8 +246,13 @@ function forwardBlockCopies(use program: CoreProgram, start: i64, end: i64) {
     }
 }
 
-// A pure producer can write the final destination if its temporary has no
-// other use and no instruction or block entry intervenes.
+function uniqueFallthrough(view program: CoreProgram, view targets: BitSet, start: i64) -> bool {
+    return start > 0 && !targets.contains(start) && instructionTransfer(program.opcode(start - 1)) === CoreTransfer.Next;
+}
+
+// A producer can write the final slot when the temporary is dead and the
+// intervening instructions do no work. Checked producers write only on
+// success, so result forwarding also works at their normal continuation.
 function foldResultMove(use program: CoreProgram, start: i64, instruction: i64, live: u64, erased: u32) -> bool {
     if (instruction === start) { return false; }
     const source = program.operand(instruction, CoreOperandField.Second);
@@ -254,7 +260,8 @@ function foldResultMove(use program: CoreProgram, start: i64, instruction: i64, 
     let producer = instruction - 1;
     while (producer > start && program.opcode(producer) === erased) { producer = producer - 1; }
     const effect = instructionSlotEffect(program.opcode(producer));
-    if (effect !== CoreSlotEffect.WriteFirst && effect !== CoreSlotEffect.Unary && effect !== CoreSlotEffect.Binary) {
+    if (effect !== CoreSlotEffect.WriteFirst && effect !== CoreSlotEffect.Unary && effect !== CoreSlotEffect.Binary &&
+        effect !== CoreSlotEffect.CheckedUnary && effect !== CoreSlotEffect.CheckedBinary) {
         return false;
     }
     if (program.operand(producer, CoreOperandField.First) !== source) { return false; }
@@ -267,13 +274,18 @@ function foldResultMove(use program: CoreProgram, start: i64, instruction: i64, 
 // Calls, handlers, resource operations and other opaque instructions observe
 // every slot on entry. Only declared pure writes can disappear. Keep every
 // instruction index so branch targets and source positions remain meaningful.
-export function removeDeadSlotWrites(use program: CoreProgram, view blocks: CoreBlocks) -> List<u64> {
+export function removeDeadSlotWrites(use program: CoreProgram, view blocks: CoreBlocks, view targets: BitSet) -> List<u64> {
     const all = maxU64();
     const slots = new List<BlockSlots> (blocks.count());
     const incoming = new List<u64> (blocks.count());
     let block = 0;
+    let fallthroughStart = 0;
     while (block < blocks.count()) {
-        forwardBlockCopies(use program, blocks.start(block), blocks.end(block));
+        const start = blocks.start(block);
+        // A possible exception splits the liveness graph. The next block
+        // still has a unique normal predecessor unless it is an entry.
+        if (!uniqueFallthrough(view program, view targets, start)) { fallthroughStart = start; }
+        forwardCopies(use program, fallthroughStart, start, blocks.end(block));
         const summary = summarizeSlots(view program, view blocks, block, all);
         (use slots).append(summary);
         block = block + 1;
@@ -286,6 +298,8 @@ export function removeDeadSlotWrites(use program: CoreProgram, view blocks: Core
         const summary = slots.at(block);
         let live = liveAfter(summary, view incoming, block);
         const start = blocks.start(block);
+        let producerStart = start;
+        if (uniqueFallthrough(view program, view targets, start)) { producerStart = start - 1; }
         let instruction = blocks.end(block);
         planComparisonBranch(use program, start, instruction, live);
         while (instruction > start) {
@@ -299,7 +313,7 @@ export function removeDeadSlotWrites(use program: CoreProgram, view blocks: Core
             const written = slotWrites(view program, instruction, effect);
             if (written !== 0u64 && u64And(live, written) === 0u64) {
                 (use program).replaceInstruction(instruction, erased, 0, 0, 0);
-            } else if (opcode === move && foldResultMove(use program, start, instruction, live, erased)) {
+            } else if (opcode === move && foldResultMove(use program, producerStart, instruction, live, erased)) {
                 continue;
             } else {
                 live = u64Or(slotReads(view program, instruction, effect), u64And(live, u64Xor(all, written)));
