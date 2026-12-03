@@ -2,9 +2,13 @@ import { u64FromWords } from "std/u64";
 import { BitSet } from "std/specialized-collections";
 import { CoreOperation, CoreSlotEffect, CoreTransfer, instructionOpcode, instructionOperation, instructionSlotEffect,
     instructionTransfer } from "../core/instructions.aila";
+import { buildCoreBlocks, explicitEntries } from "../core/flow.aila";
+import { LoopPlans, signedCounterRange } from "../core/loop_plans.aila";
 import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
 import { coreSlotCount } from "../core/slots.aila";
-import { slotWrites } from "./dead_slots.aila";
+import { removeDeadSlotWrites, slotWrites } from "./dead_slots.aila";
+
+record CounterSlots { initial: i64; current: i64; past: i64; }
 
 // Nonnegative origins are instructions. Negative origins name the input
 // slots at the start of the window. Copies preserve the origin.
@@ -117,7 +121,7 @@ function resetBranch(view program: CoreProgram, view targets: BitSet, view share
                 branch = at;
             }
         } else if (transfer !== CoreTransfer.Next || instructionSlotEffect(opcode) === CoreSlotEffect.Opaque) { return -1; }
-        if (operation === CoreOperation.Ubound) { bounded = true; }
+        if (operation === CoreOperation.Ubound || operation === CoreOperation.Ibound) { bounded = true; }
         at = at + 1;
     }
     if (branch < 0 || !bounded || program.operand(branch, Field.Second) !== entry) { return -1; }
@@ -177,22 +181,55 @@ function verifyCounterWrites(view program: CoreProgram, head: i64, tail: i64, in
     return first;
 }
 
-function optimizeCounter(use program: CoreProgram, view targets: BitSet, head: i64, tail: i64, branch: i64) {
+function planSignedCounter(view program: CoreProgram, use loops: LoopPlans, head: i64, tail: i64,
+    branch: i64, increment: i64, slots: CounterSlots) {
+    if (tail - head >= 64) { return; }
+    let at = head;
+    let width = 64;
+    let copies = 0u64;
+    while (at < increment) {
+        if (instructionOperation(program.opcode(at)) === CoreOperation.Ibound &&
+            origin(view program, head, at, program.operand(at, Field.Second)) === -1 - slots.current) {
+            const checkedWidth = program.operand(at, Field.Third);
+            if (checkedWidth < width) { width = checkedWidth; }
+            copies = u64Or(copies, u64ShiftLeft(1u64, at - head));
+        }
+        at = at + 1;
+    }
+    if (copies !== 0u64) {
+        (use loops).saveSignedCounter(head,
+            signedCounterRange(tail, program.operand(branch, Field.Second), slots.initial, slots.current, slots.past, width, copies));
+    }
+}
+
+function optimizeCounter(use program: CoreProgram, view targets: BitSet, use loops: LoopPlans, head: i64, tail: i64,
+    branch: i64, guardSigned: bool) {
     const test = origin(view program, head, branch, program.operand(branch, Field.First));
     if (test < 0 || instructionOperation(program.opcode(test)) !== CoreOperation.Eq) { return; }
     let increment = origin(view program, head, test, program.operand(test, Field.Second));
     let past = origin(view program, head, test, program.operand(test, Field.Third));
     if (increment < 0) { const other = past; past = increment; increment = other; }
-    if (increment < 0 || past >= 0 || !isAdd(instructionOperation(program.opcode(increment)))) { return; }
+    if (increment < 0 || past >= 0) { return; }
+    const operation = instructionOperation(program.opcode(increment));
+    if (!isAdd(operation) && operation !== CoreOperation.AddImmediate) { return; }
     past = -1 - past;
     let counter = origin(view program, head, increment, program.operand(increment, Field.Second));
-    let step = origin(view program, head, increment, program.operand(increment, Field.Third));
-    if (counter >= 0) { const other = step; step = counter; counter = other; }
-    if (counter >= 0 || nonnegativeLiteral(view program, step) !== 1) { return; }
+    if (operation === CoreOperation.AddImmediate) {
+        if (program.operand(increment, Field.Third) !== 1) { return; }
+    } else {
+        let step = origin(view program, head, increment, program.operand(increment, Field.Third));
+        if (counter >= 0) { const other = step; step = counter; counter = other; }
+        if (nonnegativeLiteral(view program, step) !== 1) { return; }
+    }
+    if (counter >= 0) { return; }
     const carry = counter;
     counter = -1 - counter;
     const first = verifyCounterWrites(view program, head, tail, increment, branch, counter, past);
     if (first < 0) { return; }
+    if (guardSigned) {
+        planSignedCounter(view program, use loops, head, tail, branch, increment,
+            CounterSlots { initial: first, current: counter, past: past });
+    }
     const start = preheaderStart(view program, view targets, head);
     if (origin(view program, start, head, counter) !== origin(view program, start, head, first)) { return; }
     const maximumPast = pastMaximum(view program, start, head, first, past);
@@ -222,7 +259,8 @@ function optimizeCounter(use program: CoreProgram, view targets: BitSet, head: i
     }
 }
 
-export function removeBoundedCounterChecks(use program: CoreProgram, view targets: BitSet, view shared: BitSet) {
+export function removeBoundedCounterChecks(use program: CoreProgram, view targets: BitSet, view shared: BitSet,
+    use loops: LoopPlans, guardSigned: bool) {
     const jump = instructionOpcode(CoreOperation.Jmp);
     let tail = 0;
     while (tail < program.instructionCount()) {
@@ -230,9 +268,40 @@ export function removeBoundedCounterChecks(use program: CoreProgram, view target
             const head = program.operand(tail, Field.First);
             if (head > 0 && head < tail && tail - head <= coreSlotCount() * 2) {
                 const branch = resetBranch(view program, view targets, view shared, head, tail);
-                if (branch >= 0) { optimizeCounter(use program, view targets, head, tail, branch); }
+                if (branch >= 0) { optimizeCounter(use program, view targets, use loops, head, tail, branch, guardSigned); }
             }
         }
         tail = tail + 1;
     }
+}
+
+// Model every exit as observing all slots. Internal branches stay local so
+// the normal copy and liveness passes can work on the checked path alone.
+export function optimizeSignedCounterBody(view program: CoreProgram, head: i64, tail: i64, checkedCopies: u64) -> CoreProgram {
+    const body = new CoreProgram(tail - head + 2);
+    let at = head;
+    while (at < tail) {
+        let opcode = program.opcode(at);
+        const operation = instructionOperation(opcode);
+        const first = program.operand(at, Field.First);
+        let second = program.operand(at, Field.Second);
+        let third = program.operand(at, Field.Third);
+        if (operation === CoreOperation.Jz) {
+            if (second > tail) { second = tail + 1; }
+            second = second - head;
+        } else if (operation === CoreOperation.Ibound && u64And(checkedCopies, u64ShiftLeft(1u64, at - head)) !== 0u64) {
+            opcode = instructionOpcode(CoreOperation.Mov);
+            third = 0;
+        }
+        (use body).appendInstruction(opcode, first, second, third);
+        at = at + 1;
+    }
+    (use body).appendInstruction(instructionOpcode(CoreOperation.Jmp), 0, 0, 0);
+    (use body).appendInstruction(instructionOpcode(CoreOperation.Fail), 0, 0, 0);
+    const entries = new List<i64> (0);
+    const shared = new BitSet(body.instructionCount());
+    const targets = explicitEntries(view body, view entries, use shared);
+    const blocks = buildCoreBlocks(view body, view entries);
+    const incoming = removeDeadSlotWrites(use body, view blocks, view targets);
+    return give body;
 }

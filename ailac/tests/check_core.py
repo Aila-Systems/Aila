@@ -1117,6 +1117,51 @@ def check_counter_ranges(work, verifier, opcodes, *, target=X86_TARGET, runner=(
     print(f"{target}: counter range proof preserves boundary errors, reset and alternate entries PASS", flush=True)
 
 
+def check_signed_counter_guards(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"signed-counter-guard{suffix}"
+    for width in (8, 16, 32):
+        bound = 1 << (width - 1)
+        # A fault returns 64 plus the number of iterations started. This
+        # includes preceding writes in the failing iteration.
+        cases = (
+            ("lower", -bound, -bound + 4, 9, 12, True),
+            ("upper", bound - 4, bound, 9, 120, True),
+            ("bad-first", -bound - 1, -bound + 3, 5, 65, True),
+            ("late-fault", bound - 2, bound + 2, 5, 67, True),
+            ("empty", bound, bound + 1, 0, 0, True),
+            ("reverse", 2, 0, 4, 14, True),
+            ("changed-limit", -bound, -bound + 4, 3, 3, False),
+            ("alternate-entry", -bound, -bound + 4, 3, 65, False),
+            ("unrelated-check", -bound, -bound + 4, 3, 65, True),
+        )
+        for scenario, first, past, repetitions, expected, planned in cases:
+            mutation = (("add_immediate", 4, 4, 1),) if scenario == "changed-limit" else ()
+            unrelated = (("ibound", 11, 12, 8),) if scenario == "unrelated-check" else ()
+            alternate = (("lit", 9, 0), ("jz", 9, "outside")) if scenario == "alternate-entry" else ()
+            outside = (("outside", ("lit64", 3, 0, 2**31), ("jmp", "head")),) if alternate else ()
+            labels, arguments = lower_sections(opcodes,
+                ("main", ("try", "caught"), ("lit64", 2, first % 2**32, (first % 2**64) >> 32), ("mov", 3, 2),
+                 ("lit64", 4, past % 2**32, (past % 2**64) >> 32),
+                 ("lit", 6, repetitions), ("lit", 7, 0), ("lit", 10, 0), ("lit", 12, 1000), *alternate),
+                ("head", ("jz", 6, "finish"), ("add_immediate", 10, 10, 1),
+                 ("ibound", 5, 3, width), *unrelated, ("and_immediate", 5, 5, 15), ("add", 7, 7, 5),
+                 ("add_immediate", 3, 3, 1), ("eq", 8, 3, 4), ("jz", 8, "advance"), ("mov", 3, 2)),
+                ("advance", *mutation, ("add_immediate", 6, 6, -1), ("jmp", "head")),
+                ("finish", "endtry", ("process_exit", 7)),
+                ("caught", ("lit", 8, -34), ("eq", 8, 0, 8), ("jz", 8, "unexpected"),
+                 ("add_immediate", 10, 10, 64), ("process_exit", 10)),
+                ("unexpected", "fail"), *outside,
+            )
+            report = f'{labels["head"]}\n'.encode() if planned else b""
+            expect(run(verifier, "--counter-ranges", *arguments), 0, stdout=report)
+            for mode in ("--link", "--link-optimized"):
+                expect(run(verifier, mode, target, image, "-1", "-1", "-1", *arguments), 0)
+                result = run(*runner, image)
+                assert result.returncode == expected, (width, scenario, mode, result)
+                expect(result, expected)
+    print(f"{target}: guarded signed counters preserve empty loops, endpoints and writes before faults PASS", flush=True)
+
+
 def check_full_raw_sums(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
     image = work / f"full-raw-sums{suffix}"
     for mode, completed, expected in (
@@ -1170,6 +1215,7 @@ def check_lowered(profile, work, catalog):
     check_inverted_comparisons(work, verifier, opcodes)
     check_conditional_updates(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
+    check_signed_counter_guards(work, verifier, opcodes)
     check_full_raw_sums(work, verifier, opcodes)
     check_scalar_result_entries(work, verifier, opcodes)
     wrapper = work / "utf8-wrapper"
@@ -9366,6 +9412,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_inverted_comparisons(work, verifier, opcodes, target=target, runner=runner)
     check_conditional_updates(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
+    check_signed_counter_guards(work, verifier, opcodes, target=target, runner=runner)
     check_full_raw_sums(work, verifier, opcodes, target=target, runner=runner)
     check_native_records(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_bytes(profile, work, verifier, opcodes, target=target, runner=runner)
