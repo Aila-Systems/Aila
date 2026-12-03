@@ -75,6 +75,29 @@ AILA
 format - < "$work/asm.rough" > "$work/asm.actual"
 cmp "$work/asm.expected" "$work/asm.actual"
 format --dialect script --check - < "$work/asm.actual"
+cat > "$work/wrapped.rough" <<'AILA'
+function adjust(value: i64,
+factor: i64) -> i64 {
+if (value > 0
+&& factor > 0) {
+return value * factor;
+}
+return 0;
+}
+AILA
+cat > "$work/wrapped.expected" <<'AILA'
+function adjust(value: i64,
+    factor: i64) -> i64 {
+    if (value > 0
+        && factor > 0) {
+        return value * factor;
+    }
+    return 0;
+}
+AILA
+format --dialect script - < "$work/wrapped.rough" > "$work/wrapped.actual"
+cmp "$work/wrapped.expected" "$work/wrapped.actual"
+format --dialect script --check - < "$work/wrapped.actual"
 cat > "$work/core.rough" <<'CORE'
    # The comment keeps  its spacing.
  rule start lit 0 65
