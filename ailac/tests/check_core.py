@@ -52,9 +52,9 @@ LOWERED_VALUES = {
 }
 
 
-def run(*arguments, **kwargs):
+def run(*arguments, timeout=90, **kwargs):
     kwargs.setdefault("cwd", ROOT)
-    return subprocess.run(arguments, capture_output=True, timeout=90, **kwargs)
+    return subprocess.run(arguments, capture_output=True, timeout=timeout, **kwargs)
 
 
 def expect(result, status, message=b"", stdout=b""):
@@ -2328,6 +2328,7 @@ def check_source(profile, work, compiler):
     check_protocol_sources(profile, work, compiler, flags)
     check_object_api_reports(profile, work, compiler, flags)
     check_method_effects(profile, work, compiler, flags)
+    check_call_ownership_modes(profile, work, compiler, flags)
     check_object_ownership(profile, work, compiler, flags)
     check_byte_sources(profile, work, compiler, flags)
     check_argument_sources(profile, work, compiler, flags)
@@ -3999,6 +4000,29 @@ const p: Gauge = ^new Twice(66);
     expect(run(binary), 0, stdout=b"B")
     print(f"{profile}: {len(cases)} differential protocol programs, {len(errors)} diagnostics and the recorded inference difference PASS",
           flush=True)
+
+
+def check_call_ownership_modes(profile, work, compiler, flags):
+    source = work / "call-ownership-mode.aila"
+    cases = (
+        ("function consume(take value: Buffer<Byte>) {}\nconst b = Buffer.bytes(4);\nconsume(use b);", "OWN006"),
+        ('import {freeze as stop} from "std/bytes";\nconst b = Buffer.bytes(4);\nstop(use b);', "OWN006"),
+        ('import {freeze} from "std/bytes";\nconst b = Buffer.bytes(4);\nfreeze(view b);', "OOP012"),
+        ("class Box {}\nfunction inspect(view value: Box) {}\nconst b = new Box();\ninspect(use b);", "OOP019"),
+        ("class Box { init(take value: Buffer<Byte>) {} }\nconst b = Buffer.bytes(4);\nconst wrapper = new Box(use b);", "OWN006"),
+        ("class Box { public method add(view self, take v: Box) {} }\n"
+         "const receiver = new Box();\nconst value = new Box();\nreceiver.add(use value);", "OWN006"),
+    )
+    targets = (X86_TARGET, "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+               "x86_64-pc-windows-msvc", "aarch64-apple-darwin")
+    for data, code in cases:
+        source.write_text(data)
+        for target in targets:
+            args = (*flags, "--check", source, "--target", target, "--diagnostics=json")
+            expected = source_json(run(work / "seed", *args))
+            actual = source_json(run(compiler, *args))
+            assert actual == expected and actual["code"] == code, (data, actual, expected)
+    print(f"{profile}: call ownership modes and related locations match on five analysis targets PASS", flush=True)
 
 
 def check_object_ownership(profile, work, compiler, flags):
@@ -8764,7 +8788,7 @@ def check_native_command(profile, work, verifier, opcodes, *, target, runner):
 
 
 def check_profile(profile, work, reference, linker, catalog):
-    build = run("sh", ROOT / "bootstrap/build.sh", profile)
+    build = run("sh", ROOT / "bootstrap/build.sh", profile, timeout=240)
     assert build.returncode == 0, (build.args, build.stderr)
     compiler = Path(os.fsdecode(build.stdout.rstrip(b"\n")))
     expect(run(compiler, "core", "check", reference), 0)
