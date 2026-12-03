@@ -319,9 +319,11 @@ def check_native_records(profile, work, verifier, opcodes, *, target=X86_TARGET,
     print(f"{profile}: native record growth and {len(cases)} checked failure paths PASS", flush=True)
 
 
-def build_lowered_verifier(work, flags):
+def build_lowered_verifier(work, flags, *, compiler=None):
     verifier = work / "verify-lowered"
-    build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
+    if compiler is None:
+        compiler = work / "seed"
+    build = run(compiler, *flags, "--manifest-path", ROOT / "aila.toml",
                 ROOT / "tests/fixtures/verify_lowered.aila", "-o", verifier)
     assert build.returncode == 0, (build.args, build.stderr)
     return verifier

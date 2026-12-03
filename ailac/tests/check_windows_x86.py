@@ -355,7 +355,7 @@ match spawn createBoundSocket() {
     for tool, target_args, prefix in ((seed, (), ()), (compiler, target, (runner,))):
         emitted = run(tool, *target_args, *flags, "--manifest-path", manifest, source, "-o", image)
         assert emitted.returncode == 0 and not emitted.stdout, emitted
-        notes = b"Trusted adapter: std/bytes\nTrusted adapter: std/socket\n" if tool == seed else b""
+        notes = b"Trusted adapter: std/bytes\nTrusted adapter: std/socket\n"
         assert emitted.stderr == notes, emitted
         outcome = run(*prefix, image, cwd=work, input=b"+++")
         assert (outcome.returncode, outcome.stdout, outcome.stderr) == (
@@ -387,7 +387,7 @@ def check(compiler, runner, profile, *, self_host=False):
         check_wire(work, compiler, runner, catalog)
         check_tasks(profile, work, compiler, runner, flags)
         opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
-        verifier = build_lowered_verifier(work, flags)
+        verifier = build_lowered_verifier(work, flags, compiler=compiler)
         check_shared_cell_runtime(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
         check_state_capture(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
         check_state_commit(profile, work, verifier, opcodes, target=WINDOWS, runner=(runner,), suffix=".exe")
