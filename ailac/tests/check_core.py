@@ -2383,6 +2383,7 @@ def check_source(profile, work, compiler):
     check_stream_paths(profile, work, compiler, flags)
     check_raw_files(profile, work, compiler, flags)
     check_raw_memory_copy(profile, work, compiler, flags)
+    check_raw_cell_loops(profile, work, compiler, flags)
     check_raw_process(profile, work, compiler, flags)
     check_raw_arenas(profile, work, compiler, flags)
     check_directory_sources(profile, work, compiler, flags)
@@ -4930,6 +4931,13 @@ def check_raw_memory_copy(profile, work, compiler, flags, *, target=(), runner=(
     expect(run(compiler, ROOT / "tests/raw_memory_copy.aila", "-o", image, *target, *flags), 0)
     expect(run(*runner, image), 0)
     print(f"{profile}: native raw cell copy, overlap, full-width values and atomic bounds rejection PASS", flush=True)
+
+
+def check_raw_cell_loops(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
+    image = work / f"raw-cell-loops{suffix}"
+    expect(run(compiler, ROOT / "tests/raw_cell_loops.aila", "-o", image, *target, *flags), 0)
+    expect(run(*runner, image), 0)
+    print(f"{profile}: sequential cell loops preserve sums, writes, zero trips and partial effects on faults PASS", flush=True)
 
 
 def check_raw_stream_calls(work, compiler, *, target=(), runner=(), suffix=""):
@@ -8806,6 +8814,7 @@ def check_public_core(profile, work, compiler, *, target=(), runner=()):
 
 def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runner):
     check_raw_memory_copy(profile, work, compiler, flags, target=("--target", target), runner=runner)
+    check_raw_cell_loops(profile, work, compiler, flags, target=("--target", target), runner=runner)
     verifier = build_lowered_verifier(work, flags)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     check_native_records(profile, work, verifier, opcodes, target=target, runner=runner)
