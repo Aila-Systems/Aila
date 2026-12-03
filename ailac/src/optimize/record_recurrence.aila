@@ -1,0 +1,102 @@
+import { maxU64 } from "std/u64";
+import { InlineRecord, RecordSumTerm } from "../core/inline_record.aila";
+import { CoreOperation as Op, instructionOperation } from "../core/instructions.aila";
+import { LoopPlans, recordRecurrence } from "../core/loop_plans.aila";
+import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
+import { coreResultSlot, coreSlotCount } from "../core/slots.aila";
+import { LoopExpressions, otherAddend } from "./loop_expressions.aila";
+
+function bit(slot: i64) -> u64 { return u64ShiftLeft(1u64, slot); }
+
+function argumentSlot(view formula: InlineRecord, first: i64) -> i64 {
+    let slot = -1;
+    let index = 0;
+    while (index < formula.count()) {
+        if (formula.kind(index) === RecordSumTerm.Argument) {
+            if (slot >= 0 || formula.weight(index) !== 1) { return -1; }
+            slot = first + formula.offset(index);
+        }
+        index = index + 1;
+    }
+    return slot;
+}
+
+function interpret(use graph: LoopExpressions, view program: CoreProgram, instruction: i64) -> bool {
+    const operation = instructionOperation(program.opcode(instruction));
+    const first = program.operand(instruction, Field.First);
+    const second = program.operand(instruction, Field.Second);
+    const third = program.operand(instruction, Field.Third);
+    if (operation === Op.Mul || operation === Op.Sub || operation === Op.RemPower2) {
+        const left = (use graph).read(second);
+        let right = third;
+        if (operation !== Op.RemPower2) { right = (use graph).read(third); }
+        const value = (use graph).add(operation, left, right);
+        (use graph).write(first, value);
+        return true;
+    }
+    return (use graph).interpretScalar(operation, first, second, third);
+}
+
+function findAccumulator(view graph: LoopExpressions, invocation: i64) -> i64 {
+    let slot = 0;
+    while (slot < coreSlotCount()) {
+        if (otherAddend(view graph, graph.current(slot), invocation) === slot) { return slot; }
+        slot = slot + 1;
+    }
+    return -1;
+}
+
+// Match (previous * factor + increment) % 2^k. The runtime guards the first
+// state. This proof keeps the dividend in range without signed overflow and
+// makes the masked result a valid state for the next iteration.
+function saveBoundedStep(view graph: LoopExpressions, use plans: LoopPlans, head: i64, input: i64, accumulator: i64,
+    counter: i64, carried: u64) {
+    const reduction = graph.node(input);
+    if (reduction.op !== Op.RemPower2 || reduction.right < 1 || reduction.right > 31) { return; }
+    const sum = graph.node(reduction.left);
+    if (sum.op !== Op.Add) { return; }
+    let product = graph.node(sum.left);
+    let increment = graph.node(sum.right);
+    if (product.op === Op.Lit) {
+        product = graph.node(sum.right);
+        increment = graph.node(sum.left);
+    }
+    if (product.op !== Op.Mul || increment.op !== Op.Lit || increment.left < 0) { return; }
+    let state = product.left;
+    let factor = graph.node(product.right);
+    if (factor.op !== Op.Lit) {
+        state = product.right;
+        factor = graph.node(product.left);
+    }
+    if (factor.op !== Op.Lit || factor.left < 0 || state >= coreSlotCount() || state === counter || state === accumulator ||
+        graph.current(state) !== input) { return; }
+    const mask = i64(u64ShiftLeft(1u64, reduction.right) - 1u64);
+    if (factor.left > (9223372036854775807i64 - increment.left) / mask) { return; }
+    const supported = u64Or(bit(state), u64Or(bit(counter), bit(accumulator)));
+    if (u64And(carried, u64Xor(maxU64(), supported)) !== 0u64) { return; }
+    (use plans).saveRecordRecurrence(head, recordRecurrence(state, accumulator, factor.left, increment.left, mask));
+}
+
+export function planRecordRecurrence(view program: CoreProgram, view formula: InlineRecord, use plans: LoopPlans,
+    body: i64, call: i64, tail: i64, counter: i64, carried: u64) {
+    if (counter < 0) { return; }
+    const scalar = argumentSlot(view formula, program.operand(call, Field.Second));
+    if (scalar < 0) { return; }
+    const graph = new LoopExpressions((tail - body) * 2);
+    let input = -1;
+    let invocation = -1;
+    let at = body;
+    while (at < tail) {
+        if (at === call) {
+            input = (use graph).read(scalar);
+            invocation = (use graph).add(Op.Invoke, input, 0);
+            (use graph).write(coreResultSlot(), invocation);
+        } else if (!interpret(use graph, view program, at)) { return; }
+        at = at + 1;
+    }
+    const accumulator = findAccumulator(view graph, invocation);
+    if (accumulator >= 0 && accumulator !== counter) {
+        const head = program.operand(tail, Field.First);
+        saveBoundedStep(view graph, use plans, head, input, accumulator, counter, carried);
+    }
+}
