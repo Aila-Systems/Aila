@@ -1029,6 +1029,21 @@ def check_native_buffer(profile, work, verifier, opcodes, *, target=X86_TARGET, 
     _, arguments = lower_sections(opcodes, *sections)
     expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
     expect(run(*runner, image), 0, stdout=b"A")
+    attach = ("track_resource", 2, 1, 1)
+    for skip_first in (False, True):
+        branch = (("jmp", "second"),) if skip_first else ()
+        sections = (
+            ("main", *setup, *branch, attach, ("mov", 2, 2)),
+            ("second", attach, ("release_scope", 1), ("buffer_call", 7, 4, allocate),
+             ("buffer_call", 1, 7, length), ("jz", 1, "empty"), "fail"),
+            ("empty", ("try", "stale", 0), ("buffer_call", 1, 2, length), "endtry", "fail"),
+            ("stale", ("lit", 3, 2167), ("add", 0, 0, 3), ("write", 0), "halt"),
+        )
+        labels, arguments = lower_sections(opcodes, *sections)
+        erased = b"" if skip_first else f"{labels['second']}\n".encode()
+        expect(run(verifier, "--optimize", *arguments), 0, stdout=erased)
+        expect(run(verifier, "--link-optimized", target, image, "-1", "-1", "-1", *arguments), 0)
+        expect(run(*runner, image), 0, stdout=b"A")
     for capacity, status in ((-1, -2101), (1024**3, -12)):
         sections = (
             ("main", *setup, ("lit", 3, capacity),

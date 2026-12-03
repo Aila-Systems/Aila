@@ -103,6 +103,42 @@ appendByte(use saved, 66);
 if (invokeChoice(view keeps, 41) !== 42) { fail(); }
 write(bufferByteAt(use saved, 1));
 """, (), b"", 0, b"B", b""),
+    ("cached buffer allocation and nested cleanup", """
+import { appendByte, bufferByteAt, bufferLength, freeze } from "std/bytes";
+
+function frozenByte() -> Bytes {
+    const temporary = Buffer.bytes(1);
+    appendByte(use temporary, 65);
+    return freeze(give temporary);
+}
+function useBuffers(capacity: i64, value: i64) -> i64 {
+    const first = Buffer.bytes(capacity);
+    if (bufferLength(use first) !== 0) { fail(); }
+    appendByte(use first, value);
+    {
+        const second = Buffer.bytes(1);
+        if (bufferLength(use second) !== 0) { fail(); }
+        appendByte(use second, 66);
+    }
+    return bufferByteAt(use first, 0);
+}
+
+const frozen = frozenByte();
+const kept = Buffer.bytes(1);
+appendByte(use kept, 67);
+let index = 0;
+while (index < 300) {
+    let capacity = 1;
+    if (index % 17 === 0) { capacity = 4096; }
+    const expected = index % 256;
+    if (useBuffers(capacity, expected) !== expected) { fail(); }
+    index = index + 1;
+}
+try { useBuffers(0, 68); fail(); }
+catch (reason) { if (reason !== -2101) { throw reason; } }
+if (useBuffers(1, 69) !== 69 || bufferByteAt(use kept, 0) !== 67 || frozen !== Bytes("A")) { fail(); }
+write("buffers");
+""", (), b"", 0, b"buffers", b""),
     ("UTF-8 reduction handles variable widths and invalid offsets", """
 import { String, decodeUtf8 } from "std/string";
 import { utf8Width } from "std/text";
