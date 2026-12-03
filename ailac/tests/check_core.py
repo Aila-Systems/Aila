@@ -8512,7 +8512,8 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     fixture.write_bytes(recorded_calls)
     obstacle = work / "existing-directory"
     obstacle.mkdir(exist_ok=True)
-    expect(run(compiler, "core", "link", fixture, obstacle), 2, b"ailac: cannot link the Linux x86-64 image")
+    expect(run(compiler, "core", "link", fixture, obstacle), 2,
+           f"CLI003 ailac: cannot link the image for target '{X86_TARGET}'".encode())
     assert obstacle.is_dir() and not list(work.glob(".aila-tmp-*"))
     print(f"{profile}: {len(cases)} differential native executions, x86 bytes, ELF and publication PASS", flush=True)
 
