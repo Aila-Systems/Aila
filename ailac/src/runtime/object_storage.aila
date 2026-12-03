@@ -1,8 +1,21 @@
 import { bytesBoundsError, invalidResourceError } from "../core/faults.aila";
 import { CoreOperation } from "../core/instructions.aila";
-import { objectClassMarker, resourceFieldOffset, resourceHeaderFields, resourceTagField } from "../core/resource_layout.aila";
+import { objectClassMarker, resourceFieldOffset, resourceFrameField, resourceHeaderFields, resourceNextField, resourceTagField } from "../core/resource_layout.aila";
+import { coreSlotBytes, coreSlotShift } from "../core/slots.aila";
 import { MachineCode } from "../machine/code.aila";
+import { RuntimeEntry, runtimeEntry } from "./linux/entries.aila";
+import { freeObjectListCount, freeObjectLists, objectArenaFloor, recordArenaBase, recordArenaEnd } from "./linux/layout.aila";
 import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register, emitArenaAddress } from "./linux/runtime_machine.aila";
+
+// Packed handles use 35 bits for an aligned arena offset with a low-bit tag
+// and 28 bits for a block generation. Larger offsets use the reserved
+// generation 1 and are never recycled.
+function objectOffsetLimit() -> i64 { return 34359738368i64; }
+function objectOffsetShift() -> i64 { return 35; }
+function objectHandleTag() -> i64 { return 1; }
+function classIdBits() -> i64 { return 32; }
+function firstPackedGeneration() -> i64 { return 2; }
+function maxGeneration() -> i64 { return 268435455; }
 
 // Used only for reading the class tag. Core field operands are nonnegative.
 function classTagSelector() -> i64 { return -1; }
@@ -13,32 +26,158 @@ export function objectAccessField(operation: CoreOperation, field: i64) -> i64 {
 }
 
 export function emitObjectAllocate(use code: MachineCode, view machine: RuntimeMachine,
-    allocateRecord: i64, fields: i64, classTag: i64) {
-        (view machine).immediate(use code, Register.Value, resourceHeaderFields() + fields);
-        (view machine).call(use code, allocateRecord);
-        emitArenaAddress(use code, view machine, Register.Next, Register.Value);
-        (view machine).immediate(use code, Register.Temporary, objectClassMarker() + classTag);
-        (view machine).store(use code, Register.Temporary, Register.Next, resourceFieldOffset(resourceTagField()));
+    entries: i64, fields: i64, classTag: i64) {
+        (view machine).immediate(use code, Register.Scope, resourceHeaderFields() + fields);
+        (view machine).immediate(use code, Register.Parent, classTag);
+        (view machine).call(use code, runtimeEntry(entries, RuntimeEntry.ObjectAllocate));
     }
 
-export function emitClassCheck(use code: MachineCode, view machine: RuntimeMachine, tag: Register, invalid: i64) {
-    (view machine).immediate(use code, Register.Frame, objectClassMarker());
-    (view machine).compare(use code, tag, Register.Frame);
-    (view machine).branch(use code, Condition.Below, invalid);
-    (view machine).add(use code, Register.Frame, Register.Frame);
-    (view machine).compare(use code, tag, Register.Frame);
-    (view machine).branch(use code, Condition.AtLeast, invalid);
+// Choose a free list by the physical field count. Colliding widths share a
+// list, and lookup still compares the full count before reusing a block.
+function emitFreeListIndex(use code: MachineCode, view machine: RuntimeMachine, fields: Register) {
+    (view machine).immediate(use code, Register.Flags, freeObjectListCount() - 1);
+    (view machine).bitAnd(use code, Register.Flags, fields);
+    (view machine).immediate(use code, Register.Count, coreSlotShift());
+    (view machine).shiftLeftByCount(use code, Register.Flags);
+    (view machine).add(use code, Register.Flags, Register.State);
+}
+
+// Scope is the physical count and Parent the class ID. Free links are aligned
+// arena offsets. Each block retains its previous generation while retired.
+function emitAllocator(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
+    const scan = (use code).newLabel();
+    const reuse = (use code).newLabel();
+    const replaceHead = (use code).newLabel();
+    const clear = (use code).newLabel();
+    const fresh = (use code).newLabel();
+    const tag = (use code).newLabel();
+    const done = (use code).newLabel();
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.ObjectAllocate));
+    emitFreeListIndex(use code, view machine, Register.Scope);
+    (view machine).load(use code, Register.Next, Register.Flags, freeObjectLists());
+    (view machine).immediate(use code, Register.Owner, 0);
+    (use code).bind(scan);
+    (view machine).test(use code, Register.Next);
+    (view machine).branch(use code, Condition.Equal, fresh);
+    emitArenaAddress(use code, view machine, Register.Value, Register.Next);
+    (view machine).load(use code, Register.Count, Register.Value, 0);
+    (view machine).compare(use code, Register.Count, Register.Scope);
+    (view machine).branch(use code, Condition.Equal, reuse);
+    (view machine).move(use code, Register.Owner, Register.Value);
+    (view machine).load(use code, Register.Next, Register.Value, resourceFieldOffset(resourceNextField()));
+    (view machine).jump(use code, scan);
+
+    (use code).bind(reuse);
+    (view machine).load(use code, Register.Argument, Register.Value, resourceFieldOffset(resourceNextField()));
+    (view machine).test(use code, Register.Owner);
+    (view machine).branch(use code, Condition.Equal, replaceHead);
+    (view machine).store(use code, Register.Argument, Register.Owner, resourceFieldOffset(resourceNextField()));
+    (view machine).jump(use code, clear);
+    (use code).bind(replaceHead);
+    (view machine).store(use code, Register.Argument, Register.Flags, freeObjectLists());
+    (use code).bind(clear);
+    (view machine).load(use code, Register.Frame, Register.Value, resourceFieldOffset(resourceFrameField()));
+    (view machine).addImmediate(use code, Register.Frame, 1);
+    (view machine).push(use code, Register.Parent);
+    (view machine).address(use code, Register.Parent, Register.Value, coreSlotBytes());
+    (view machine).immediate(use code, Register.Value, 0);
+    (view machine).fillCells(use code);
+    (view machine).pop(use code, Register.Parent);
+    (view machine).move(use code, Register.Value, Register.Next);
+    (view machine).jump(use code, tag);
+
+    (use code).bind(fresh);
+    (view machine).push(use code, Register.Parent);
+    (view machine).move(use code, Register.Value, Register.Scope);
+    (view machine).call(use code, runtimeEntry(entries, RuntimeEntry.RecordAllocate));
+    (view machine).pop(use code, Register.Parent);
+    (view machine).load(use code, Register.Next, Register.State, recordArenaEnd());
+    (view machine).store(use code, Register.Next, Register.State, objectArenaFloor());
+    (view machine).immediate(use code, Register.Frame, 1);
+    (view machine).immediate(use code, Register.Temporary, objectOffsetLimit());
+    (view machine).compare(use code, Register.Value, Register.Temporary);
+    (view machine).branch(use code, Condition.AtLeast, tag);
+    (view machine).immediate(use code, Register.Frame, firstPackedGeneration());
+
+    (use code).bind(tag);
+    emitArenaAddress(use code, view machine, Register.Next, Register.Value);
+    (view machine).move(use code, Register.Temporary, Register.Frame);
+    (view machine).immediate(use code, Register.Count, classIdBits());
+    (view machine).shiftLeftByCount(use code, Register.Temporary);
+    (view machine).add(use code, Register.Temporary, Register.Parent);
+    (view machine).store(use code, Register.Temporary, Register.Next, resourceFieldOffset(resourceTagField()));
+    (view machine).compareImmediate(use code, Register.Frame, firstPackedGeneration());
+    (view machine).branch(use code, Condition.Below, done);
+    (view machine).immediate(use code, Register.Count, objectOffsetShift());
+    (view machine).shiftLeftByCount(use code, Register.Frame);
+    (view machine).add(use code, Register.Value, Register.Frame);
+    (view machine).addImmediate(use code, Register.Value, objectHandleTag());
+    (use code).bind(done);
+    (view machine).returnToCaller(use code);
+}
+
+export function branchIfPackedObject(use code: MachineCode, view machine: RuntimeMachine, packed: i64) {
+    (view machine).immediate(use code, Register.Temporary, coreSlotBytes() - 1);
+    (view machine).bitAnd(use code, Register.Temporary, Register.Value);
+    (view machine).compareImmediate(use code, Register.Temporary, objectHandleTag());
+    (view machine).branch(use code, Condition.Equal, packed);
 }
 
 // Value receives the validated address, Count the number of fields and Next
-// the class tag. Scope and Parent carry the field number and the value to write.
-function emitObjectAddress(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+// the class tag with generation. Owner receives the aligned offset for the
+// resource links. Scope, Argument and Parent preserve the caller's arguments.
+export function emitObjectAddress(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    const packed = (use code).newLabel();
+    const address = (use code).newLabel();
+    branchIfPackedObject(use code, view machine, packed);
+    (view machine).immediate(use code, Register.Frame, 1);
+    (view machine).jump(use code, address);
+    (use code).bind(packed);
+    (view machine).move(use code, Register.Frame, Register.Value);
+    (view machine).immediate(use code, Register.Count, objectOffsetShift());
+    (view machine).shiftRightByCount(use code, Register.Frame);
+    (view machine).compareImmediate(use code, Register.Frame, firstPackedGeneration());
+    (view machine).branch(use code, Condition.Below, invalid);
+    (view machine).compareImmediate(use code, Register.Frame, maxGeneration());
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).immediate(use code, Register.Temporary, objectOffsetLimit() - coreSlotBytes());
+    (view machine).bitAnd(use code, Register.Value, Register.Temporary);
+    (use code).bind(address);
+    (view machine).move(use code, Register.Owner, Register.Value);
     (view machine).recordAddress(use code, invalid);
     (view machine).compareImmediate(use code, Register.Count, resourceHeaderFields());
     (view machine).branch(use code, Condition.Below, invalid);
     (view machine).load(use code, Register.Next, Register.Value, resourceFieldOffset(resourceTagField()));
-    emitClassCheck(use code, view machine, Register.Next, invalid);
+    (view machine).move(use code, Register.Temporary, Register.Next);
+    (view machine).immediate(use code, Register.Count, classIdBits());
+    (view machine).shiftRightByCount(use code, Register.Temporary);
+    (view machine).compare(use code, Register.Frame, Register.Temporary);
+    (view machine).branch(use code, Condition.NotEqual, invalid);
+    (view machine).load(use code, Register.Count, Register.Value, 0);
     (view machine).subtractImmediate(use code, Register.Count, resourceHeaderFields());
+}
+
+// Owner is the absolute address of the unlinked block. The caller marks it
+// retired after this operation. A saturated generation can never be reused.
+export function emitRecycleObject(use code: MachineCode, view machine: RuntimeMachine) {
+    const done = (use code).newLabel();
+    (view machine).load(use code, Register.Frame, Register.Owner, resourceFieldOffset(resourceTagField()));
+    (view machine).immediate(use code, Register.Count, classIdBits());
+    (view machine).shiftRightByCount(use code, Register.Frame);
+    (view machine).compareImmediate(use code, Register.Frame, firstPackedGeneration());
+    (view machine).branch(use code, Condition.Below, done);
+    (view machine).compareImmediate(use code, Register.Frame, maxGeneration());
+    (view machine).branch(use code, Condition.AtLeast, done);
+    (view machine).load(use code, Register.Temporary, Register.Owner, 0);
+    emitFreeListIndex(use code, view machine, Register.Temporary);
+    (view machine).load(use code, Register.Next, Register.Flags, freeObjectLists());
+    (view machine).store(use code, Register.Next, Register.Owner, resourceFieldOffset(resourceNextField()));
+    (view machine).store(use code, Register.Frame, Register.Owner, resourceFieldOffset(resourceFrameField()));
+    (view machine).move(use code, Register.Next, Register.Owner);
+    (view machine).load(use code, Register.Temporary, Register.State, recordArenaBase());
+    (view machine).subtract(use code, Register.Next, Register.Temporary);
+    (view machine).store(use code, Register.Next, Register.Flags, freeObjectLists());
+    (use code).bind(done);
 }
 
 function emitObjectFieldBase(use code: MachineCode, view machine: RuntimeMachine, bounds: i64) {
@@ -47,7 +186,7 @@ function emitObjectFieldBase(use code: MachineCode, view machine: RuntimeMachine
     (view machine).addImmediate(use code, Register.Value, resourceFieldOffset(resourceHeaderFields()));
 }
 
-export function emitObjectAccess(use code: MachineCode, view machine: RuntimeMachine, readEntry: i64, writeEntry: i64, raise: i64) {
+export function emitObjectStorage(use code: MachineCode, view machine: RuntimeMachine, entries: i64) {
     const address = (use code).newLabel();
     const readTag = (use code).newLabel();
     const bounds = (use code).newLabel();
@@ -56,7 +195,7 @@ export function emitObjectAccess(use code: MachineCode, view machine: RuntimeMac
     emitObjectAddress(use code, view machine, invalid);
     (view machine).returnToCaller(use code);
 
-    (use code).bind(readEntry);
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.ObjectRead));
     (view machine).call(use code, address);
     (view machine).compareImmediate(use code, Register.Scope, classTagSelector());
     (view machine).branch(use code, Condition.Equal, readTag);
@@ -66,11 +205,11 @@ export function emitObjectAccess(use code: MachineCode, view machine: RuntimeMac
 
     (use code).bind(readTag);
     (view machine).move(use code, Register.Value, Register.Next);
-    (view machine).immediate(use code, Register.Temporary, objectClassMarker());
-    (view machine).subtract(use code, Register.Value, Register.Temporary);
+    (view machine).immediate(use code, Register.Temporary, objectClassMarker() - 1);
+    (view machine).bitAnd(use code, Register.Value, Register.Temporary);
     (view machine).returnToCaller(use code);
 
-    (use code).bind(writeEntry);
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.ObjectWrite));
     (view machine).call(use code, address);
     emitObjectFieldBase(use code, view machine, bounds);
     (view machine).storeCellAt(use code, Register.Parent, Register.Value, Register.Scope);
@@ -78,9 +217,10 @@ export function emitObjectAccess(use code: MachineCode, view machine: RuntimeMac
 
     (use code).bind(bounds);
     (view machine).immediate(use code, Register.Value, bytesBoundsError());
-    (view machine).jump(use code, raise);
+    (view machine).jump(use code, runtimeEntry(entries, RuntimeEntry.Throw));
 
     (use code).bind(invalid);
     (view machine).immediate(use code, Register.Value, invalidResourceError());
-    (view machine).jump(use code, raise);
+    (view machine).jump(use code, runtimeEntry(entries, RuntimeEntry.Throw));
+    emitAllocator(use code, view machine, entries);
 }

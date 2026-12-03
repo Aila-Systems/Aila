@@ -268,16 +268,26 @@ def check_native_records(profile, work, verifier, opcodes, *, target=X86_TARGET,
     expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
     expect(run(*runner, image), 0, stdout=b"ABC")
 
-    # A zero-byte stdin read loads the native ownership runtime. Retiring a
-    # tracked object must invalidate the handle even before its cells are reused.
+    # Retiring and reusing a block must keep the original handle invalid, even
+    # through a record rewind and when a different size leads the free list.
     _, arguments = lower_sections(opcodes,
-        ("main", ("lit", 6, 1), ("buffer_call", 6, 6, 0), ("lit", 7, 0), ("file_call", 3, 6, 13),
-         ("object_allocate", 1, 0, 65), ("track_resource", 1, 5, 1), ("release_scope", 1),
+        ("main", ("record_mark", 10), ("object_allocate", 1, 1, 65),
+         ("lit", 2, 88), ("object_put", 1, 2, 0), ("track_resource", 1, 5, 1), ("release_scope", 1),
          ("try", "retired", 0), ("object_class", 2, 1), "endtry", "fail"),
-        ("retired", ("lit", 3, 2102 + 65), ("add", 0, 0, 3), ("write", 0), "halt"),
+        ("retired", ("lit", 3, 2102 + 65), ("add", 0, 0, 3), ("write", 0),
+         ("object_allocate", 4, 65, 66), ("track_resource", 4, 5, 1), ("release_scope", 1),
+         ("record_mark", 11), ("record_rewind", 10), ("object_allocate", 5, 1, 67), ("record_mark", 12),
+         ("eq", 2, 11, 12), ("jz", 2, "wrong-reuse"),
+         ("object_class", 2, 5), ("write", 2), ("object_get", 2, 5, 0),
+         ("jz", 2, "check-old-handle"), "fail"),
+        ("check-old-handle", ("try", "reused", 0), ("object_get", 2, 1, 0), "endtry", "fail"),
+        ("reused", ("lit", 3, 2102 + 66), ("add", 0, 0, 3), ("write", 0),
+         ("try", "track-stale", 0), ("track_resource", 1, 5, 1), "endtry", "fail"),
+        ("track-stale", ("lit", 3, 2102 + 68), ("add", 0, 0, 3), ("write", 0), "halt"),
+        ("wrong-reuse", "fail"),
     )
     expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
-    expect(run(*runner, image, input=b""), 0, stdout=b"A")
+    expect(run(*runner, image), 0, stdout=b"ACBD")
 
     cases = (
         ("unallocated", ("record_get", 3, 2, 0), -22),
