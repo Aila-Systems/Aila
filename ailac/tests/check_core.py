@@ -865,11 +865,33 @@ def check_record_inline(work, verifier, opcodes, *, target=X86_TARGET, runner=()
     print(f"{target}: inlined record arithmetic and original bounds unwind PASS", flush=True)
 
 
+def check_scalar_result_entries(work, verifier, opcodes):
+    labels, arguments = lower_sections(opcodes,
+        ("main", ("lit", 1, 65), ("invoke", "variant", 1, 1), ("mov", 2, 0), ("record_get", 3, 2, 0),
+         ("jz", 3, "success"), ("jmp", "failure")),
+        ("success", ("record_get", 2, 2, 1), ("write", 2), "halt"),
+        ("failure", ("record_get", 2, 2, 1), ("write", 2), "halt"),
+        ("variant", ("record_allocate", 4, 2), ("lit", 5, 0), ("record_put", 4, 5, 0),
+         ("record_put", 4, 1, 1), ("mov", 0, 4), "ret"),
+        ("unused", ("lit", 0, 0), "ret"),
+    )
+    allocation = str(labels["variant"]).encode()
+    image = work / "scalar-result-entries"
+    for entries, promoted in ((("variant", "unused"), True), (("unused", "variant"), False)):
+        flags = tuple(part for name in entries for part in ("--entry", str(labels[name])))
+        optimized = run(verifier, "--optimize", *arguments, *flags)
+        assert optimized.returncode == 0, optimized
+        assert (allocation in optimized.stdout.splitlines()) == promoted, optimized
+        expect(run(verifier, "--link-optimized", X86_TARGET, image, "-1", "-1", "-1", *arguments, *flags), 0)
+        expect(run(image), 0, stdout=b"A")
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     check_record_inline(work, verifier, opcodes)
+    check_scalar_result_entries(work, verifier, opcodes)
     wrapper = work / "utf8-wrapper"
     expect(run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
                ROOT / "tests/fixtures/utf8_wrapper.aila", "-o", wrapper), 0)
