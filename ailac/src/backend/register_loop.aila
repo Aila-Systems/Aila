@@ -1,0 +1,122 @@
+import { countOnes, trailingZeros } from "std/u64";
+import { branchInstructionOmitted } from "../core/comparison_branches.aila";
+import { CoreOperation as Op, instructionOperation } from "../core/instructions.aila";
+import { LoopPlans } from "../core/loop_plans.aila";
+import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
+import { RegisterOperation, registerOperation } from "../core/register_leaf.aila";
+import { coreSlotBytes } from "../core/slots.aila";
+import { MachineCode } from "../machine/code.aila";
+import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "../runtime/linux/runtime_machine.aila";
+import { emitRegisterScalar, registerValueSlot } from "./register_leaf.aila";
+
+function valueRegister(slots: u64, slot: i64) -> Register {
+    const before = u64ShiftLeft(1u64, slot) - 1u64;
+    return registerValueSlot(countOnes(u64And(slots, before)));
+}
+
+function loadSlots(use code: MachineCode, view machine: RuntimeMachine, slots: u64) {
+    let remaining = slots;
+    let index = 0;
+    while (remaining !== 0u64) {
+        const slot = trailingZeros(remaining);
+        (view machine).load(use code, registerValueSlot(index), Register.State, slot * coreSlotBytes());
+        remaining = u64And(remaining, remaining - 1u64);
+        index = index + 1;
+    }
+}
+
+function storeSlots(use code: MachineCode, view machine: RuntimeMachine, slots: u64, writes: u64) {
+    let remaining = writes;
+    while (remaining !== 0u64) {
+        const slot = trailingZeros(remaining);
+        (view machine).store(use code, valueRegister(slots, slot), Register.State, slot * coreSlotBytes());
+        remaining = u64And(remaining, remaining - 1u64);
+    }
+}
+
+function comparisonCondition(op: Op, onTrue: bool) -> Condition {
+    if (op === Op.Lt) {
+        if (onTrue) { return Condition.SignedLess; }
+        return Condition.SignedAtLeast;
+    }
+    if (op === Op.Ult) {
+        if (onTrue) { return Condition.Below; }
+        return Condition.AtLeast;
+    }
+    if (onTrue) { return Condition.Equal; }
+    return Condition.NotEqual;
+}
+
+function emitRegisterBranch(use code: MachineCode, view machine: RuntimeMachine, view program: CoreProgram, at: i64, slots: u64, exit: i64) {
+    const branch = program.comparisonBranch(at);
+    if (branch.comparison < 0) {
+        (view machine).test(use code, valueRegister(slots, program.operand(at, Field.First)));
+        (view machine).branch(use code, Condition.Equal, exit);
+        return;
+    }
+    const comparison = branch.comparison;
+    const left = valueRegister(slots, program.operand(comparison, Field.Second));
+    const right = valueRegister(slots, program.operand(comparison, Field.Third));
+    const op = instructionOperation(program.opcode(comparison));
+    if (branch.update < 0) {
+        (view machine).compare(use code, left, right);
+        (view machine).branch(use code, comparisonCondition(op, branch.onTrue), exit);
+        return;
+    }
+    const update = branch.update;
+    const delta = valueRegister(slots, program.operand(update, Field.Third));
+    const destination = valueRegister(slots, program.operand(update, Field.First));
+    const base = valueRegister(slots, program.operand(update, Field.Second));
+    (view machine).move(use code, Register.Count, delta);
+    (view machine).selectNegatedCount(use code, left, right, comparisonCondition(op, branch.subtractOnTrue));
+    if (destination !== base) { (view machine).move(use code, destination, base); }
+    (view machine).add(use code, destination, Register.Count);
+}
+
+function emitLoopInstruction(use code: MachineCode, view machine: RuntimeMachine, view program: CoreProgram, at: i64,
+    slots: u64, exit: i64, fault: i64) {
+    const op = instructionOperation(program.opcode(at));
+    if (op === Op.Jz) { emitRegisterBranch(use code, view machine, view program, at, slots, exit); }
+    else if (op !== Op.ErasedTypeOp && !branchInstructionOmitted(view program, at, op)) {
+        const third = program.operand(at, Field.Third);
+        const kind = registerOperation(op, third);
+        const destination = valueRegister(slots, program.operand(at, Field.First));
+        let left = destination;
+        let right = destination;
+        if (kind !== RegisterOperation.Literal) { left = valueRegister(slots, program.operand(at, Field.Second)); }
+        if (kind === RegisterOperation.Binary) { right = valueRegister(slots, third); }
+        emitRegisterScalar(use code, view machine, view program, at, destination, left, right, fault);
+    }
+}
+
+// Every mapped slot starts with its normal frame value. Both exits publish
+// exactly the writes made so far, including slots still live in a handler.
+export function emitRegisterLoop(use code: MachineCode, view machine: RuntimeMachine, view program: CoreProgram,
+    view loops: LoopPlans, head: i64, range: i64) -> i64 {
+    match loops.registerLoop(head) {
+        Some(plan) {
+            const loop = (use code).newLabel();
+            const exit = (use code).newLabel();
+            let fault = -1;
+            if (plan.checked) { fault = (use code).newLabel(); }
+            (use code).bind(head);
+            loadSlots(use code, view machine, plan.slots);
+            (use code).bind(loop);
+            let at = head;
+            while (at < plan.tail) {
+                emitLoopInstruction(use code, view machine, view program, at, plan.slots, exit, fault);
+                at = at + 1;
+            }
+            (view machine).jump(use code, loop);
+            if (plan.checked) {
+                (use code).bind(fault);
+                storeSlots(use code, view machine, plan.slots, plan.writes);
+                (view machine).jump(use code, range);
+            }
+            (use code).bind(exit);
+            storeSlots(use code, view machine, plan.slots, plan.writes);
+            return plan.tail + 1;
+        }
+        None { return -1; }
+    }
+}

@@ -1,0 +1,92 @@
+import { countOnes } from "std/u64";
+import { BitSet } from "std/specialized-collections";
+import { branchInstructionOmitted } from "../core/comparison_branches.aila";
+import { targetInstruction } from "../core/flow.aila";
+import { CoreOperation as Op, instructionOperation, instructionSlotEffect } from "../core/instructions.aila";
+import { LoopPlans } from "../core/loop_plans.aila";
+import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
+import { RegisterOperation, registerLeafSlotLimit, registerOperation } from "../core/register_leaf.aila";
+import { slotReads, slotWrites } from "./dead_slots.aila";
+
+function bit(index: i64) -> u64 { return u64ShiftLeft(1u64, index); }
+
+// Flattened conditional updates leave two original labels that can be dropped
+// only when no other edge can reach them.
+function foldedEntries(view program: CoreProgram, view shared: BitSet, branch: i64, head: i64, tail: i64) -> u64 {
+    const other = targetInstruction(view program, branch);
+    if (other <= branch || other >= tail || shared.contains(other) ||
+        !branchInstructionOmitted(view program, other - 1, Op.Jmp)) { return 0u64; }
+    const continuation = targetInstruction(view program, other - 1);
+    if (continuation <= other || continuation > tail || shared.contains(continuation)) { return 0u64; }
+    return u64Or(bit(other - head), bit(continuation - head));
+}
+
+function overlapsSpecialLoop(view loops: LoopPlans, head: i64) -> bool {
+    match loops.signedCounter(head) {
+        Some(plan) { return true; }
+        None { return loops.hasSum(head) || loops.hasAppend(head) || loops.hasRecordReader(head); }
+    }
+}
+
+function inspectRegisterLoop(view program: CoreProgram, view targets: BitSet, view shared: BitSet, use loops: LoopPlans, head: i64, tail: i64) {
+    if (overlapsSpecialLoop(view loops, head)) { return; }
+    const hasOffsets = loops.hasHoistedOffsets();
+    let allowed = 0u64;
+    let slots = 0u64;
+    let written = 0u64;
+    let operations = 0;
+    let exits: bool = false;
+    let checked: bool = false;
+    let at = head;
+    while (at < tail) {
+        if (at !== head && targets.contains(at) && u64And(allowed, bit(at - head)) === 0u64) { return; }
+        if (hasOffsets) {
+            match loops.hoistedOffset(at) {
+                Some(plan) { return; }
+                None {}
+            }
+        }
+        const opcode = program.opcode(at);
+        const op = instructionOperation(opcode);
+        if (op === Op.Jz) {
+            const branch = program.comparisonBranch(at);
+            if (branch.update >= 0) {
+                const entries = foldedEntries(view program, view shared, at, head, tail);
+                if (entries === 0u64) { return; }
+                allowed = u64Or(allowed, entries);
+                slots = u64Or(slots, slotReads(view program, branch.update, instructionSlotEffect(program.opcode(branch.update))));
+                written = u64Or(written, bit(program.operand(branch.update, Field.First)));
+            } else {
+                if (exits || targetInstruction(view program, at) !== tail + 1) { return; }
+                exits = true;
+            }
+            if (branch.comparison >= 0) {
+                slots = u64Or(slots, slotReads(view program, branch.comparison, instructionSlotEffect(program.opcode(branch.comparison))));
+            } else { slots = u64Or(slots, bit(program.operand(at, Field.First))); }
+        } else if (op !== Op.ErasedTypeOp && !branchInstructionOmitted(view program, at, op)) {
+            const kind = registerOperation(op, program.operand(at, Field.Third));
+            if (kind === RegisterOperation.Unsupported) { return; }
+            checked = checked || kind === RegisterOperation.UnsignedCheck;
+            const effect = instructionSlotEffect(opcode);
+            slots = u64Or(slots, slotReads(view program, at, effect));
+            written = u64Or(written, slotWrites(view program, at, effect));
+            operations = operations + 1;
+        }
+        at = at + 1;
+    }
+    if (targets.contains(tail) && u64And(allowed, bit(tail - head)) === 0u64) { return; }
+    if (!exits || operations < 4) { return; }
+    const used = u64Or(slots, written);
+    if (countOnes(used) <= registerLeafSlotLimit()) { (use loops).saveRegisterLoop(head, tail, used, written, checked); }
+}
+
+export function planRegisterLoops(view program: CoreProgram, view targets: BitSet, view shared: BitSet, use loops: LoopPlans) {
+    let tail = 0;
+    while (tail + 1 < program.instructionCount()) {
+        if (instructionOperation(program.opcode(tail)) === Op.Jmp && !program.branchInstructionOmitted(tail)) {
+            const head = targetInstruction(view program, tail);
+            if (head < tail && tail - head < 64) { inspectRegisterLoop(view program, view targets, view shared, use loops, head, tail); }
+        }
+        tail = tail + 1;
+    }
+}
