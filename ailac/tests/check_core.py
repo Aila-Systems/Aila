@@ -1045,6 +1045,49 @@ def check_conditional_updates(work, verifier, opcodes, *, target=X86_TARGET, run
     print(f"{target}: branchless updates preserve wrap, operand order and shared entries PASS", flush=True)
 
 
+def check_counter_ranges(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    signed_limit = 2**63
+    cases = (
+        # Base, span, seed, step, iterations, alternate entry, changing limit, checks removed, exit status.
+        (signed_limit - 80, 16, 61, 1, 21, None, False, True, 51),
+        (signed_limit - 80, 16, 63, 1, 0, None, False, True, 0),
+        (signed_limit - 80, 16, -1, 1, 21, None, False, True, 91),
+        (signed_limit - 2, 4, 0, 1, 4, None, False, False, 91),
+        (2**64 - 2, 4, 0, 1, 4, None, False, False, 91),
+        (signed_limit - 5, 3, 0, 2, 4, None, False, False, 91),
+        (signed_limit - 3, 2, 0, 1, 4, None, True, False, 91),
+        (signed_limit - 80, 16, 0, 1, 3, "head", False, False, 91),
+        (signed_limit - 80, 16, 0, 1, 3, "advance", False, False, 91),
+    )
+    image = work / f"counter-ranges{suffix}"
+    for base, span, seed, step, count, entry, changing_limit, optimized, expected in cases:
+        alternate = (("lit", 12, 0), ("jz", 12, "outside")) if entry else ()
+        outside = (("outside", ("lit64", 3, 0, 2**31), ("lit", 6, 2), ("jmp", entry)),) if entry else ()
+        mutation = (("add_immediate", 4, 4, 1),) if changing_limit else ()
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("try", "caught"), *alternate, ("lit", 1, seed), ("lit", 2, 64), ("rem", 1, 1, 2),
+             ("ubound", 1, 1, 64), ("lit64", 2, base % 2**32, base // 2**32), ("uadd", 2, 2, 1),
+             ("mov", 3, 2), ("lit", 4, span), ("uadd", 4, 2, 4), ("lit", 6, count), ("lit", 7, 0)),
+            ("head", ("jz", 6, "finish")),
+            ("conversion", ("ubound", 5, 3, 64), ("lit", 8, 63), ("uand", 5, 5, 8), ("add", 7, 7, 5)),
+            ("step", ("lit", 8, step), ("uadd", 3, 3, 8), ("eq", 8, 3, 4), ("jz", 8, "advance"), ("mov", 3, 2)),
+            ("advance", *mutation, ("add_immediate", 6, 6, -1), ("jmp", "head")),
+            ("finish", "endtry", ("and_immediate", 7, 7, 127), ("process_exit", 7)),
+            ("caught", ("lit", 8, -34), ("eq", 8, 0, 8), ("jz", 8, "unexpected"),
+             ("lit", 9, 91), ("process_exit", 9)),
+            ("unexpected", "fail"), *outside,
+        )
+        plan = run(verifier, "--optimize", *arguments)
+        assert plan.returncode == 0, plan
+        erased = set(plan.stdout.splitlines())
+        for label in ("conversion", "step"):
+            assert (str(labels[label]).encode() in erased) == optimized, (labels, plan.stdout, base, span, seed, entry)
+        for mode in ("--link", "--link-optimized"):
+            expect(run(verifier, mode, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image), expected)
+    print(f"{target}: counter range proof preserves boundary errors, reset and alternate entries PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
@@ -1054,6 +1097,7 @@ def check_lowered(profile, work, catalog):
     check_immediate_operands(work, verifier, opcodes)
     check_inverted_comparisons(work, verifier, opcodes)
     check_conditional_updates(work, verifier, opcodes)
+    check_counter_ranges(work, verifier, opcodes)
     check_scalar_result_entries(work, verifier, opcodes)
     wrapper = work / "utf8-wrapper"
     expect(run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
@@ -9248,6 +9292,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_immediate_operands(work, verifier, opcodes, target=target, runner=runner)
     check_inverted_comparisons(work, verifier, opcodes, target=target, runner=runner)
     check_conditional_updates(work, verifier, opcodes, target=target, runner=runner)
+    check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
     check_native_records(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_bytes(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_buffer(profile, work, verifier, opcodes, target=target, runner=runner)

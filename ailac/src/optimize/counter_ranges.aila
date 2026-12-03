@@ -1,0 +1,202 @@
+import { u64FromWords } from "std/u64";
+import { BitSet } from "std/specialized-collections";
+import { CoreOperation, CoreSlotEffect, CoreTransfer, instructionOpcode, instructionOperation, instructionSlotEffect,
+    instructionTransfer } from "../core/instructions.aila";
+import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
+import { coreSlotCount } from "../core/slots.aila";
+import { slotWrites } from "./dead_slots.aila";
+
+// Nonnegative origins are instructions. Negative origins name the input
+// slots at the start of the window. Copies preserve the origin.
+function origin(view program: CoreProgram, start: i64, before: i64, slot: i64) -> i64 {
+    let at = before;
+    let source = slot;
+    while (at > start) {
+        at = at - 1;
+        const opcode = program.opcode(at);
+        const bit = u64ShiftLeft(1u64, source);
+        if (u64And(slotWrites(view program, at, instructionSlotEffect(opcode)), bit) === 0u64) { continue; }
+        if (instructionOperation(opcode) !== CoreOperation.Mov) { return at; }
+        source = program.operand(at, Field.Second);
+    }
+    return -1 - source;
+}
+
+function nonnegativeLiteral(view program: CoreProgram, at: i64) -> i64 {
+    if (at < 0) { return -1; }
+    const operation = instructionOperation(program.opcode(at));
+    const value = program.operand(at, Field.Second);
+    if (operation === CoreOperation.Lit && value >= 0) { return value; }
+    if (operation === CoreOperation.Lit64) {
+        const bits = u64Bits(u64FromWords(program.operand(at, Field.Third), value));
+        if (bits >= 0) { return bits; }
+    }
+    return -1;
+}
+
+function maximumSignedWord() -> i64 { return 9223372036854775807i64; }
+
+// An upper bound applies on the normal successor of each checked producer.
+// An unknown input or unsupported producer cannot establish nonnegativity.
+function nonnegativeMaximum(view program: CoreProgram, start: i64, at: i64, depth: i64) -> i64 {
+    if (at < 0 || depth === 0) { return -1; }
+    const op = instructionOperation(program.opcode(at));
+    const second = program.operand(at, Field.Second);
+    const third = program.operand(at, Field.Third);
+    if (op === CoreOperation.Lit || op === CoreOperation.Lit64) { return nonnegativeLiteral(view program, at); }
+    if (op === CoreOperation.Ubound) {
+        if (third < 64) { return u64Bits(u64ShiftLeft(1u64, third)) - 1; }
+        const input = origin(view program, start, at, second);
+        if (input >= 0 && instructionOperation(program.opcode(input)) === CoreOperation.RemPower2) {
+            // The signed remainder may be negative. A successful Ubound
+            // leaves only the nonnegative part of the remainder interval.
+            return u64Bits(u64ShiftLeft(1u64, program.operand(input, Field.Third))) - 1;
+        }
+        const upper = nonnegativeMaximum(view program, start, input, depth - 1);
+        if (upper >= 0) { return upper; }
+        return maximumSignedWord();
+    }
+    if (op === CoreOperation.Uadd) {
+        const left = nonnegativeMaximum(view program, start, origin(view program, start, at, second), depth - 1);
+        const right = nonnegativeMaximum(view program, start, origin(view program, start, at, third), depth - 1);
+        if (left >= 0 && right >= 0 && right <= maximumSignedWord() - left) { return left + right; }
+    }
+    return -1;
+}
+
+// With one external entry through the preheader and one internal branch
+// around the reset, each iteration either exits or executes a single step.
+function resetBranch(view program: CoreProgram, view targets: BitSet, view shared: BitSet, head: i64, tail: i64) -> i64 {
+    if (shared.contains(head)) { return -1; }
+    let branch = -1;
+    let entry = -1;
+    let bounded = false;
+    let at = head;
+    while (at <= tail) {
+        if (at !== head && targets.contains(at)) {
+            if (entry >= 0 || shared.contains(at)) { return -1; }
+            entry = at;
+        }
+        if (at === tail) { break; }
+        const opcode = program.opcode(at);
+        const transfer = instructionTransfer(opcode);
+        const operation = instructionOperation(opcode);
+        if (operation === CoreOperation.Jz) {
+            const target = program.operand(at, Field.Second);
+            if (target <= at) { return -1; }
+            if (target <= tail) {
+                if (branch >= 0) { return -1; }
+                branch = at;
+            }
+        } else if (transfer !== CoreTransfer.Next || instructionSlotEffect(opcode) === CoreSlotEffect.Opaque) { return -1; }
+        if (operation === CoreOperation.Ubound && program.operand(at, Field.Third) === 64) { bounded = true; }
+        at = at + 1;
+    }
+    if (branch < 0 || !bounded || program.operand(branch, Field.Second) !== entry) { return -1; }
+    return branch;
+}
+
+function preheaderStart(view program: CoreProgram, view targets: BitSet, head: i64) -> i64 {
+    let start = head;
+    while (start > 0 && head - start < coreSlotCount()) {
+        const opcode = program.opcode(start - 1);
+        if (instructionTransfer(opcode) !== CoreTransfer.Next || instructionSlotEffect(opcode) === CoreSlotEffect.Opaque) { break; }
+        start = start - 1;
+        if (targets.contains(start)) { break; }
+    }
+    return start;
+}
+
+function pastFitsSignedWord(view program: CoreProgram, start: i64, head: i64, initial: i64, past: i64) -> bool {
+    const first = origin(view program, start, head, initial);
+    const end = origin(view program, start, head, past);
+    if (end < 0 || instructionOperation(program.opcode(end)) !== CoreOperation.Uadd) { return false; }
+    const left = origin(view program, start, end, program.operand(end, Field.Second));
+    const right = origin(view program, start, end, program.operand(end, Field.Third));
+    let span = -1;
+    if (left === first) { span = nonnegativeLiteral(view program, right); }
+    else if (right === first) { span = nonnegativeLiteral(view program, left); }
+    if (span <= 0) { return false; }
+    const maximum = nonnegativeMaximum(view program, start, first, 8);
+    return maximum >= 0 && span <= maximumSignedWord() - maximum;
+}
+
+// Check the recurrence before removing any faults. The head starts with
+// first <= counter < past. The step reaches at most past and the equal arm
+// assigns first. The only other backedge path keeps the stepped value.
+function verifyCounterWrites(view program: CoreProgram, head: i64, tail: i64, increment: i64, branch: i64,
+    counter: i64, past: i64) -> i64 {
+    const bit = u64ShiftLeft(1u64, counter);
+    const pastBit = u64ShiftLeft(1u64, past);
+    const skipReset = program.operand(branch, Field.Second);
+    let first = -1;
+    let advanced = false;
+    let writes = 0u64;
+    let at = head;
+    while (at < tail) {
+        const current = slotWrites(view program, at, instructionSlotEffect(program.opcode(at)));
+        writes = u64Or(writes, current);
+        if (u64And(current, bit) !== 0u64) {
+            const value = origin(view program, head, at + 1, counter);
+            if (at < branch && !advanced && value === increment) { advanced = true; }
+            else if (at > branch && at < skipReset && first < 0 && value < 0) { first = -1 - value; }
+            else { return -1; }
+        }
+        at = at + 1;
+    }
+    if (!advanced || first < 0 || u64And(writes, u64Or(pastBit, u64ShiftLeft(1u64, first))) !== 0u64) { return -1; }
+    return first;
+}
+
+function optimizeCounter(use program: CoreProgram, view targets: BitSet, head: i64, tail: i64, branch: i64) {
+    const test = origin(view program, head, branch, program.operand(branch, Field.First));
+    if (test < 0 || instructionOperation(program.opcode(test)) !== CoreOperation.Eq) { return; }
+    let increment = origin(view program, head, test, program.operand(test, Field.Second));
+    let past = origin(view program, head, test, program.operand(test, Field.Third));
+    if (increment < 0) { const other = past; past = increment; increment = other; }
+    if (increment < 0 || past >= 0 || instructionOperation(program.opcode(increment)) !== CoreOperation.Uadd) { return; }
+    past = -1 - past;
+    let counter = origin(view program, head, increment, program.operand(increment, Field.Second));
+    let step = origin(view program, head, increment, program.operand(increment, Field.Third));
+    if (counter >= 0) { const other = step; step = counter; counter = other; }
+    if (counter >= 0 || nonnegativeLiteral(view program, step) !== 1) { return; }
+    const carry = counter;
+    counter = -1 - counter;
+    const first = verifyCounterWrites(view program, head, tail, increment, branch, counter, past);
+    if (first < 0) { return; }
+    const start = preheaderStart(view program, view targets, head);
+    if (origin(view program, start, head, counter) !== origin(view program, start, head, first) ||
+        !pastFitsSignedWord(view program, start, head, first, past)) { return; }
+
+    const bound = instructionOpcode(CoreOperation.Ubound);
+    const move = instructionOpcode(CoreOperation.Mov);
+    let at = head;
+    while (at < increment) {
+        const input = program.operand(at, Field.Second);
+        if (program.opcode(at) === bound && program.operand(at, Field.Third) === 64 &&
+            origin(view program, head, at, input) === carry) {
+            const destination = program.operand(at, Field.First);
+            (use program).replaceInstruction(at, move, destination, input, 0);
+        }
+        at = at + 1;
+    }
+    const destination = program.operand(increment, Field.First);
+    const left = program.operand(increment, Field.Second);
+    const right = program.operand(increment, Field.Third);
+    (use program).replaceInstruction(increment, instructionOpcode(CoreOperation.Add), destination, left, right);
+}
+
+export function removeBoundedCounterChecks(use program: CoreProgram, view targets: BitSet, view shared: BitSet) {
+    const jump = instructionOpcode(CoreOperation.Jmp);
+    let tail = 0;
+    while (tail < program.instructionCount()) {
+        if (program.opcode(tail) === jump) {
+            const head = program.operand(tail, Field.First);
+            if (head > 0 && head < tail && tail - head <= coreSlotCount() * 2) {
+                const branch = resetBranch(view program, view targets, view shared, head, tail);
+                if (branch >= 0) { optimizeCounter(use program, view targets, head, tail, branch); }
+            }
+        }
+        tail = tail + 1;
+    }
+}
