@@ -4668,7 +4668,8 @@ write((use counter).item());
         result = run(seed, *flags, "--check", source)
         assert result.returncode == 2 and result.stdout == b"", result
         assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
-        expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic)
+        target_context = f" [target {target[-1]}]".encode() if target else b""
+        expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic + target_context)
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential buffer programs and {len(errors)} diagnostics PASS", flush=True)
 
