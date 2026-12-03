@@ -7799,15 +7799,21 @@ def check_catalog_dependencies(profile, work, compiler, flags):
     assert rejected.returncode == 2 and not rejected.stdout and b"WORK001" in rejected.stderr, rejected
 
     def reject(code, message, *options, path=root_manifest, line=5):
-        prefix = os.fsencode(path) + f":{line}:1: ".encode()
-        expect(new(*options), 2, prefix + code.encode() + b" " + message)
         old = reference(*options, "--diagnostics=json")
         assert old.returncode == 2 and not old.stdout, old
-        assert json.loads(old.stderr.splitlines()[0])["code"] == code, old
+        recorded = json.loads(old.stderr.splitlines()[0])
+        assert recorded["code"] == code, old
+        if code in {"PKG035", "PKG036", "PKG037", "PKG038", "PKG040", "PKG041"}:
+            subject_message = recorded["message"].encode()
+            assert subject_message.startswith(message + b" '"), recorded
+            message = subject_message
+        prefix = os.fsencode(path) + f":{line}:1: ".encode()
+        expect(new(*options), 2, prefix + code.encode() + b" " + message)
         result = run(compiler, "--diagnostics=json", "--manifest-path", root_manifest, "--lock-plan", *options)
         assert result.returncode == 2 and not result.stdout, result
         issue = json.loads(result.stderr)
         assert issue["code"] == code and issue["path"] == str(path), result
+        assert issue["message"].encode() == message, result
 
     for data in (encoded[:-1], encoded + encoded.split(b"\0", 1)[1]):
         pins.write_bytes(data)
