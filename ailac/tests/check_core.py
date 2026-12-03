@@ -8318,7 +8318,7 @@ const x86 = ;
 ''')
     for target, line in ((windows, 2), (darwin, 4), (linux_arm, 6), (riscv, 8), (host, 10)):
         expect(run(compiler, "source", "check", source, "--target", target), 2,
-               f"{source}:{line}:13: expected expression".encode())
+               f"{source}:{line}:13: expected expression [target {target}]".encode())
         reference = run(work / "seed", *flags, "--check", source, "--target", target, "--diagnostics=json")
         assert reference.returncode == 2, reference
         assert json.loads(reference.stderr)["range"]["start"] == {"line": line, "column": 13}, reference
@@ -8344,7 +8344,7 @@ const x86 = ;
         source.write_bytes(fixture.replace("\n", "\r\n").encode())
         diagnostic = f"CFG{code:03}"
         expect(run(compiler, "source", "check", source, "--target", host), 2,
-               f"{source}:{line}:{column}: {diagnostic} {message}".encode())
+               f"{source}:{line}:{column}: {diagnostic} {message} [target {host}]".encode())
         reference = run(work / "seed", *flags, "--check", source, "--target", host, "--diagnostics=json")
         assert reference.returncode == 2, reference
         observation = json.loads(reference.stderr)
@@ -8353,7 +8353,7 @@ const x86 = ;
     # A directive following an operand still belongs to the CFG005 boundary check.
     source.write_text("write(1 #[if target=windows] + 2 #[endif]);\n")
     expect(run(compiler, "source", "check", source, "--target", host), 2,
-           f"{source}:1:9: CFG005 conditional branches must contain complete statements or declarations".encode())
+           f"{source}:1:9: CFG005 conditional branches must contain complete statements or declarations [target {host}]".encode())
     print(f"{profile}: five target selections and {len(cases)} conditional diagnostics match the reference", flush=True)
 
 
