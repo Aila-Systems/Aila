@@ -870,6 +870,10 @@ def check_lowered(profile, work, catalog):
     verifier = build_lowered_verifier(work, flags)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     check_record_inline(work, verifier, opcodes)
+    wrapper = work / "utf8-wrapper"
+    expect(run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
+               ROOT / "tests/fixtures/utf8_wrapper.aila", "-o", wrapper), 0)
+    expect(run(wrapper), 0)
     rows = [(row["name"], *[LOWERED_VALUES[row[f"lowered-{field}"]] for field in FIELDS]) for row in catalog]
     windows = {"bytes_call": (61, 0), "raw_host_call": (62, 2), "state_read": (62, 0), "state_seed": (61, 8),
                "trace_input": (0, 0)}
