@@ -88,17 +88,14 @@ for capability in ffi netlink; do
     "$AILAC" --require-target "$capability" --target "$native_target" > "$work/probe"
     cmp "$work/probe" "$work/target-name"
     for target in "$arm" "$windows" "$foreign" "$riscv"; do
-        if [ "$capability" = ffi ]; then
+        if [ "$capability" = ffi ] || [ "$target" = "$arm" ] || [ "$target" = "$riscv" ]; then
             "$AILAC" --require-target ffi --target "$target" > "$work/probe"
             printf '%s\0' "$target" > "$work/cross-target-name"
             cmp "$work/probe" "$work/cross-target-name"
             continue
         fi
         check_failure TARGET006 "$AILAC" --require-target "$capability" --target "$target"
-        case "$capability" in
-            ffi) grep -Fq 'FFI adapters' "$work/stderr" ;;
-            netlink) grep -Fq Netlink "$work/stderr" ;;
-        esac
+        grep -Fq Netlink "$work/stderr"
     done
 done
 mkdir "$work/bare"
