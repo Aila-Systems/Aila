@@ -1,0 +1,115 @@
+import { maxU64 } from "std/u64";
+import { CoreBlocks } from "../core/flow.aila";
+import { HandlerAnalysis, localHandlerTarget } from "../core/handlers.aila";
+import { CoreOperation, instructionOperation } from "../core/instructions.aila";
+import { LoopPlans, appendLeafSlotLimit, directAppendValue, leafAppendValue, loopOperand } from "../core/loop_plans.aila";
+import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
+import { sequenceAppend } from "../core/sequence_operations.aila";
+import { coreFirstArgumentSlot, coreResultSlot, coreSlotCount } from "../core/slots.aila";
+import { LoopExpressions, otherAddend } from "./loop_expressions.aila";
+import { describeRegisterLeaf, registerLeafAccepts } from "./register_leaves.aila";
+
+record Operand { slot: i64; literal: i64; }
+
+function operand(view graph: LoopExpressions, value: i64) -> Operand {
+    const node = graph.node(value);
+    if (node.op === CoreOperation.Lit) { return Operand { slot: -1, literal: node.left }; }
+    if (node.op === CoreOperation.Mov && node.left >= 0) { return Operand { slot: node.left, literal: 0 }; }
+    return Operand { slot: -2, literal: 0 };
+}
+
+function isAppend(op: CoreOperation, selector: i64) -> bool {
+    return op === CoreOperation.SequenceCall && selector === sequenceAppend();
+}
+
+// Prove one monotonically increasing counter and one append to an invariant
+// list. The optimized body has no observers of the list or of the local slots.
+function analyze(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
+    use plans: LoopPlans, head: i64, tail: i64) {
+    const graph = new LoopExpressions(tail - head);
+    let condition = -1;
+    let list = -1;
+    let value = -1;
+    let callValue = -1;
+    let callee = -1;
+    let inputs = 0u64;
+    let firstArgument = Operand { slot: -1, literal: 0 };
+    let secondArgument = Operand { slot: -1, literal: 0 };
+    let at = head;
+    while (at < tail) {
+        const op = instructionOperation(program.opcode(at));
+        const first = program.operand(at, Field.First);
+        const second = program.operand(at, Field.Second);
+        const third = program.operand(at, Field.Third);
+        if (op === CoreOperation.Jz && condition < 0 && second === tail + 1) {
+            condition = (use graph).read(first);
+        } else if (condition >= 0 && isAppend(op, third)) {
+            if (list >= 0 || localHandlerTarget(view program, view blocks, view handlers, at) >= 0) { return; }
+            list = (use graph).read(second);
+            value = (use graph).read(second + 1);
+            const result = (use graph).add(CoreOperation.Lit, 0, 0);
+            (use graph).write(first, result);
+        } else if (condition >= 0 && list < 0 && op === CoreOperation.Invoke) {
+            if (callee >= 0 || third > 2 || localHandlerTarget(view program, view blocks, view handlers, at) >= 0) { return; }
+            const leaf = describeRegisterLeaf(view program, first, program.instructionCount(), appendLeafSlotLimit());
+            if (leaf.checked || leaf.inputs === maxU64() || !registerLeafAccepts(leaf.inputs, third)) { return; }
+            inputs = leaf.inputs;
+            const firstInput = u64ShiftLeft(1u64, coreFirstArgumentSlot());
+            if (u64And(inputs, firstInput) !== 0u64) {
+                const supplied = (use graph).read(second);
+                firstArgument = operand(view graph, supplied);
+            }
+            if (u64And(inputs, firstInput + firstInput) !== 0u64) {
+                const supplied = (use graph).read(second + 1);
+                secondArgument = operand(view graph, supplied);
+            }
+            callee = first;
+            callValue = (use graph).add(CoreOperation.Invoke, callee, 0);
+            (use graph).write(coreResultSlot(), callValue);
+        } else if (!(use graph).interpretScalar(op, first, second, third)) { return; }
+        at = at + 1;
+    }
+    if (condition < 0 || list < 0 || list >= coreSlotCount()) { return; }
+    const test = graph.node(condition);
+    if (test.op !== CoreOperation.Lt || test.left >= coreSlotCount()) { return; }
+    const index = test.left;
+    const limit = operand(view graph, test.right);
+    const step = graph.node(otherAddend(view graph, graph.current(index), index));
+    if (step.op !== CoreOperation.Lit || step.left !== 1 || index === list || limit.slot === index ||
+        limit.slot < -1 || graph.otherCarriedValues(index, index)) { return; }
+
+    const end = loopOperand(limit.slot, limit.literal);
+    if (callee < 0) {
+        const payload = operand(view graph, value);
+        if (payload.slot < -1) { return; }
+        const source = loopOperand(payload.slot, payload.literal);
+        const direct = directAppendValue(source);
+        (use plans).saveAppend(head, index, list, end, direct);
+    } else {
+        if (value !== callValue || firstArgument.slot < -1 || secondArgument.slot < -1) { return; }
+        const first = loopOperand(firstArgument.slot, firstArgument.literal);
+        const second = loopOperand(secondArgument.slot, secondArgument.literal);
+        const calculated = leafAppendValue(callee, inputs, first, second);
+        (use plans).saveAppend(head, index, list, end, calculated);
+    }
+}
+
+export function planAppendLoops(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis, use plans: LoopPlans) {
+    let tail = 0;
+    while (tail + 1 < program.instructionCount()) {
+        if (instructionOperation(program.opcode(tail)) === CoreOperation.Jmp) {
+            const head = program.operand(tail, Field.First);
+            if (head < tail && tail - head <= coreSlotCount()) {
+                let at = head;
+                while (at < tail) {
+                    if (isAppend(instructionOperation(program.opcode(at)), program.operand(at, Field.Third))) {
+                        analyze(view program, view blocks, view handlers, use plans, head, tail);
+                        break;
+                    }
+                    at = at + 1;
+                }
+            }
+        }
+        tail = tail + 1;
+    }
+}

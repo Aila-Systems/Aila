@@ -72,6 +72,34 @@ try { if (masked(supplied - 8) === 0) { fail(); } fail(); }
 catch (reason) { if (reason !== -34 || alive !== 42) { fail(); } }
 write("leaf");
 """, (), b"\x07", 0, b"leaf", b""),
+    ("list append spans preserve growth and views", """
+function item(index: i64, seed: i64) -> i64 { return (index * 73 + seed * 31) % 131072 - 65536; }
+function fill(use list: List<i64>, first: i64, end: i64, seed: i64) {
+    let index = first;
+    while (index < end) {
+        (use list).append(item(index, seed));
+        index = index + 1;
+    }
+}
+const list = new List<i64>(70);
+const seed = read() - 13;
+fill(use list, 5, 5, seed);
+if (list.length() !== 0) { fail(); }
+fill(use list, -1, 3, seed);
+const prefix = list.slice(0, 4);
+fill(use list, 3, 69, seed);
+if (list.length() !== 70) { fail(); }
+let index = 0;
+while (index < list.length()) {
+    if (list.at(index) !== item(index - 1, seed)) { fail(); }
+    index = index + 1;
+}
+try { fill(use list, 69, 72, seed); fail(); }
+catch (reason) { if (reason !== -28 || list.length() !== 70) { fail(); } }
+(use list).set(1, 71);
+if (prefix.length() !== 4 || prefix.at(1) !== item(0, seed)) { fail(); }
+write("append");
+""", (), b"\x07", 0, b"append", b""),
     ("division pair preserves operand identity and first fault", """
 function quotientFirst(x: i64, y: i64) -> i64 { return 7 + x / y - x % y; }
 function remainderFirst(x: i64, y: i64) -> i64 { return 7 + x % y - x / y; }
