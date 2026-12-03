@@ -1,6 +1,7 @@
 import { emitForeignBytesRuntime } from "../../runtime/foreign_bytes.aila";
 import { SliceSite } from "../../core/borrowed_slices.aila";
 import { emitBorrowedSlice } from "../borrowed_slice.aila";
+import { RecordLoopEmitter, emitInvariantRecordLoop } from "../record_loop.aila";
 import { tracksTraceInput } from "../../core/trace_format.aila";
 import { stateCaptureOperation, stateCommitOperation, stateWalkOperation, stateReadArguments, stateSeedArguments, stateSeedOperation, usesStateRuntime } from "../../core/state_operations.aila";
 import { emitArenaCopies } from "../../runtime/arena_copy.aila";
@@ -199,6 +200,24 @@ function emitNativeWindow(use code: MachineCode, result: i64, first: i64, count:
     writeSlot(use code, Gpr.Rax, result);
 }
 
+function emitZeroBranch(use code: MachineCode, view program: CoreProgram, instruction: i64, target: i64) {
+    if (instruction > 0 && program.comparisonFused(instruction - 1)) {
+        const comparison = instruction - 1;
+        const predicate = instructionOperation(program.opcode(comparison));
+        readSlot(use code, Gpr.Rax, program.operand(comparison, CoreOperandField.Second));
+        readSlot(use code, Gpr.Rcx, program.operand(comparison, CoreOperandField.Third));
+        aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
+        let condition = Condition.NotEqual;
+        if (predicate === CoreOperation.Lt) { condition = Condition.GreaterOrEqual; }
+        else if (predicate === CoreOperation.Ult) { condition = Condition.AboveOrEqual; }
+        branch(use code, condition, target);
+    } else {
+        readSlot(use code, Gpr.Rax, program.operand(instruction, CoreOperandField.First));
+        aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
+        branch(use code, Condition.Equal, target);
+    }
+}
+
 function emitInstruction(use code: MachineCode, view program: CoreProgram, instruction: i64, entries: i64, resources: bool,
     descriptors: bool, operation: CoreOperation, view calls: CallSlots) -> bool {
     if (operation === CoreOperation.ErasedTypeOp) { return true; }
@@ -242,21 +261,7 @@ function emitInstruction(use code: MachineCode, view program: CoreProgram, instr
         }
     } else if (operation === CoreOperation.Jmp) { jump(use code, first); }
     else if (operation === CoreOperation.Jz) {
-        if (instruction > 0 && program.comparisonFused(instruction - 1)) {
-            const comparison = instruction - 1;
-            const predicate = instructionOperation(program.opcode(comparison));
-            readSlot(use code, Gpr.Rax, program.operand(comparison, CoreOperandField.Second));
-            readSlot(use code, Gpr.Rcx, program.operand(comparison, CoreOperandField.Third));
-            aluRegister(use code, Alu.Compare, Gpr.Rax, Gpr.Rcx);
-            let condition = Condition.NotEqual;
-            if (predicate === CoreOperation.Lt) { condition = Condition.GreaterOrEqual; }
-            else if (predicate === CoreOperation.Ult) { condition = Condition.AboveOrEqual; }
-            branch(use code, condition, second);
-        } else {
-            readSlot(use code, Gpr.Rax, first);
-            aluRegister(use code, Alu.Test, Gpr.Rax, Gpr.Rax);
-            branch(use code, Condition.Equal, second);
-        }
+        emitZeroBranch(use code, view program, instruction, second);
     } else if (operation === CoreOperation.Invoke) {
         const overflow = runtimeEntry(entries, RuntimeEntry.CallOverflow);
         if (calls.memoryCopy(instruction)) {
@@ -506,6 +511,22 @@ function commandNeedsChild(selector: i64) -> bool {
     return selector === commandSignalOperation() || selector === commandStartOperation() || selector === commandWaitOperation();
 }
 
+class X86RecordLoopEmitter {
+    entries: i64;
+
+    init(entries: i64) { self.entries = entries; }
+    public method scalar(view self, use code: MachineCode, view program: CoreProgram, view calls: CallSlots, instruction: i64) {
+        const operation = instructionOperation(program.opcode(instruction));
+        if (!emitInstruction(use code, view program, instruction, self.entries, false, false, operation, view calls)) { throw -22; }
+    }
+    public method exit(view self, use code: MachineCode, view program: CoreProgram, instruction: i64, target: i64) {
+        emitZeroBranch(use code, view program, instruction, target);
+    }
+    public method guard(view self, use code: MachineCode, checked: i64) { guardCall(use code, stackBoundary(), checked); }
+}
+
+impl RecordLoopEmitter for X86RecordLoopEmitter;
+
 function emitCoreInstructions(use code: MachineCode, view program: CoreProgram, entries: i64, resources: bool, linux: bool,
     view calls: CallSlots, view loops: LoopPlans) -> CoreUsage {
     let instruction = 0;
@@ -546,9 +567,15 @@ function emitCoreInstructions(use code: MachineCode, view program: CoreProgram, 
     let unsupported = -1;
     const hasSums = loops.hasSums();
     const hasAppends = loops.hasAppends();
+    const hasRecordReaders = loops.hasRecordReaders();
+    const recordEmitter: RecordLoopEmitter = new X86RecordLoopEmitter(entries);
     const loopMachine: RuntimeMachine = linuxX86Machine();
     while (instruction < program.instructionCount()) {
         (use code).bind(instruction);
+        if (hasRecordReaders && loops.hasRecordReader(instruction)) {
+            const loop = loops.recordLoop(instruction);
+            emitInvariantRecordLoop(use code, view loopMachine, view recordEmitter, view program, view calls, view loop);
+        }
         if (hasSums) { emitPlannedSequentialSum(use code, view loopMachine, view loops, instruction, runtimeEntry(entries, RuntimeEntry.BadAddress)); }
         if (hasAppends && loops.hasAppend(instruction)) {
             const plan = loops.appendAt(instruction);
