@@ -953,6 +953,75 @@ def check_immediate_operands(work, verifier, opcodes, *, target=X86_TARGET, runn
         expect(run(*runner, image), 0, stdout=b"A")
 
 
+def check_inverted_comparisons(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"inverted-comparisons{suffix}"
+    cases = (
+        ("lt", -(2**31), 0, "dead", True, b"T"),
+        ("lt", 0, -1, "dead", True, b"F"),
+        ("ult", -1, 0, "dead", True, b"F"),
+        ("ult", 0, -1, "dead", True, b"T"),
+        ("eq", -1, -1, "dead", True, b"T"),
+        ("eq", -1, 0, "dead", True, b"F"),
+        ("lt", 0, -1, "boolean", False, b"\x01F"),
+        ("lt", -1, 7, "zero", False, b"\0T"),
+        ("lt", 0, 7, "entry", False, b"F"),
+    )
+    for opcode, left, right, observed, fused, expected in cases:
+        entry = (("jmp", "invert"),) if observed == "entry" else ()
+        writes = ()
+        if observed == "boolean":
+            writes = (("write", 3),)
+        elif observed == "zero":
+            writes = (("lit", 3, 0), ("write", 5))
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("lit", 3, left), ("lit", 5, right), *entry, (opcode, 3, 3, 5)),
+            ("invert", ("lit", 5, 0), ("eq", 3, 3, 5)),
+            ("branch", ("jz", 3, "true"), ("lit", 8, 70), ("jmp", "join")),
+            ("true", ("lit", 8, 84)),
+            ("join", *writes, ("lit", 3, 0), ("lit", 5, 0), ("write", 8), "halt"),
+        )
+        report = f'{labels["branch"]}\n'.encode() if fused else b""
+        expect(run(verifier, "--inverted-comparisons", *arguments), 0, stdout=report)
+        for mode in ("--link", "--link-optimized"):
+            expect(run(verifier, mode, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image), 0, stdout=expected)
+    print(f"{target}: inverted comparisons preserve signedness, slots and block entries PASS", flush=True)
+
+
+def check_conditional_updates(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    def word(slot, value):
+        return ("lit64", slot, value % 2**32, value // 2**32 % 2**32)
+
+    image = work / f"conditional-updates{suffix}"
+    cases = (
+        ("lt", -1, 0, False, False, True, 2**63 - 1, -(2**63)),
+        ("lt", 0, -1, False, False, True, -(2**63), 2**63 - 1),
+        ("ult", 0, -1, True, False, True, 64, 63),
+        ("eq", -1, -1, False, False, True, 64, 65),
+        ("eq", -1, 0, True, True, True, 64, 63),
+        ("lt", 0, -1, False, False, False, 64, 63),
+    )
+    for opcode, left, right, invert, swap, fused, base, expected in cases:
+        then_operation, else_operation = ("sub", "add") if swap else ("add", "sub")
+        inversion = (("lit", 5, 0), ("eq", 3, 3, 5)) if invert else ()
+        shared_entry = () if fused else (("outside", ("jmp", "other")),)
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("lit", 1, left), ("lit", 2, right), word(6, base), ("lit", 7, 1),
+             (opcode, 3, 1, 2), *inversion),
+            ("branch", ("jz", 3, "other"), (then_operation, 6, 6, 7), ("jmp", "finish")),
+            ("other", (else_operation, 6, 6, 7)),
+            ("finish", ("lit", 3, 0), ("lit", 5, 0), word(8, expected), ("eq", 9, 6, 8),
+             ("jz", 9, "bad"), ("lit", 10, 65), ("write", 10), "halt"),
+            ("bad", "fail"), *shared_entry,
+        )
+        report = f'{labels["branch"]}\n'.encode() if fused else b""
+        expect(run(verifier, "--conditional-updates", *arguments), 0, stdout=report)
+        for mode in ("--link", "--link-optimized"):
+            expect(run(verifier, mode, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image), 0, stdout=b"A")
+    print(f"{target}: branchless updates preserve wrap, operand order and shared entries PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
@@ -960,6 +1029,8 @@ def check_lowered(profile, work, catalog):
     check_record_inline(work, verifier, opcodes)
     check_record_loop(work, verifier, opcodes)
     check_immediate_operands(work, verifier, opcodes)
+    check_inverted_comparisons(work, verifier, opcodes)
+    check_conditional_updates(work, verifier, opcodes)
     check_scalar_result_entries(work, verifier, opcodes)
     wrapper = work / "utf8-wrapper"
     expect(run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
@@ -9152,6 +9223,8 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_record_inline(work, verifier, opcodes, target=target, runner=runner)
     check_record_loop(work, verifier, opcodes, target=target, runner=runner)
     check_immediate_operands(work, verifier, opcodes, target=target, runner=runner)
+    check_inverted_comparisons(work, verifier, opcodes, target=target, runner=runner)
+    check_conditional_updates(work, verifier, opcodes, target=target, runner=runner)
     check_native_records(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_bytes(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_buffer(profile, work, verifier, opcodes, target=target, runner=runner)
