@@ -259,14 +259,14 @@ def check_native_records(profile, work, verifier, opcodes, *, target=X86_TARGET,
     expect(run(*runner, image), 0, stdout=b"A")
 
     # A new object has its concrete tag and a zeroed payload.
-    first_field = 7
     _, arguments = lower_sections(opcodes,
-        ("main", ("object_allocate", 1, 1, 2**32 - 1), ("record_get", 2, 1, 0),
+        ("main", ("object_allocate", 1, 1, 2**32 - 1), ("object_class", 2, 1),
          ("lit64", 3, 2**32 - 1, 0), ("eq", 2, 2, 3), ("lit", 3, 64), ("add", 2, 2, 3), ("write", 2),
-         ("record_get", 2, 1, first_field), ("lit", 3, 66), ("add", 2, 2, 3), ("write", 2), "halt"),
+         ("object_get", 2, 1, 0), ("lit", 3, 66), ("add", 2, 2, 3), ("write", 2), ("lit", 2, 67),
+         ("object_put", 1, 2, 0), ("object_get", 3, 1, 0), ("write", 3), "halt"),
     )
     expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
-    expect(run(*runner, image), 0, stdout=b"AB")
+    expect(run(*runner, image), 0, stdout=b"ABC")
 
     cases = (
         ("unallocated", ("record_get", 3, 2, 0), -22),
@@ -738,6 +738,9 @@ def check_lowered(profile, work, catalog):
         (("recordio", 0, 1, 108), b"invalid operands"),
         (("object_allocate", 0, -1, 1), b"invalid operands"),
         (("object_allocate", 0, 1, -1), b"invalid operands"),
+        (("object_get", 0, 1, -1), b"invalid operands"),
+        (("object_put", 0, 1, 2**31), b"invalid operands"),
+        (("object_class", 0, 1, 1), b"invalid operands"),
         (("state_read", 0, 63, 0), b"invalid operands"),
         (("state_read", 0, 1, 3), b"invalid operands"),
         (("state_seed", 0, 62, 8), b"invalid operands"),
