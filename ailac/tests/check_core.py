@@ -390,7 +390,7 @@ def check_native_file_reuse(profile, work, verifier, opcodes, *, target, runner,
 def check_dead_slots(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
     cases = (
         ((("lit", 1, 11), ("mov", 2, 1), ("mov", 3, 2), ("lit", 1, 29),
-          ("add", 4, 3, 1), ("process_exit", 4)), b"1\n", 40, ()),
+          ("add", 4, 3, 1), ("process_exit", 4)), b"1\n3\n", 40, ()),
         ((("try", 7, 0), ("lit", 2, 42), ("mov", 63, 2), ("lit", 2, 7), ("lit", 1, 0),
           ("div", 5, 2, 1), "halt", ("process_exit", 63)), b"", 42, ()),
         ((("lit", 1, 5), ("lit", 2, 42), ("jmp", 5), ("mov", 3, 1), ("jmp", 5),
@@ -886,11 +886,31 @@ def check_scalar_result_entries(work, verifier, opcodes):
         expect(run(image), 0, stdout=b"A")
 
 
+def check_immediate_operands(work, verifier, opcodes, *, target=X86_TARGET, runner=()):
+    image = work / "immediate-operands"
+    _, arguments = lower_sections(opcodes,
+        ("main", ("lit64", 1, 0x80000041, 0x7fffffff), ("lit", 2, -(2**31)),
+         ("add", 3, 1, 2), ("lit", 2, 0), ("lit64", 4, 0xffffffff, 0),
+         ("uand", 5, 3, 4), ("lit", 4, 0), ("lit", 6, 65),
+         ("eq", 7, 5, 6), ("jz", 7, "unexpected"),
+         ("lit", 8, 79), ("lit", 9, 7), ("div", 10, 8, 9),
+         ("add_immediate", 11, 8, -65537), ("rem", 12, 8, 9),
+         ("lit", 13, 2), ("eq", 13, 12, 13), ("jz", 13, "unexpected"),
+         ("write", 5), "halt"),
+        ("unexpected", "fail"),
+    )
+    expect(run(verifier, "--optimize", *arguments), 0, stdout=b"1\n4\n")
+    for mode in ("--link", "--link-optimized"):
+        expect(run(verifier, mode, target, image, "-1", "-1", "-1", *arguments), 0)
+        expect(run(*runner, image), 0, stdout=b"A")
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     check_record_inline(work, verifier, opcodes)
+    check_immediate_operands(work, verifier, opcodes)
     check_scalar_result_entries(work, verifier, opcodes)
     wrapper = work / "utf8-wrapper"
     expect(run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
@@ -9045,6 +9065,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     verifier = build_lowered_verifier(work, flags)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     check_record_inline(work, verifier, opcodes, target=target, runner=runner)
+    check_immediate_operands(work, verifier, opcodes, target=target, runner=runner)
     check_native_records(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_bytes(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_buffer(profile, work, verifier, opcodes, target=target, runner=runner)
