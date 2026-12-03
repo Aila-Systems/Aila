@@ -538,6 +538,21 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
             expect(run(*runner, image), status)
     print(f"{target}: guarded frames preserve caller slots, recursive clobbers and inherited exceptions PASS", flush=True)
 
+    # Even with an empty slot mask, a callee's scope cleanup needs its own
+    # frame identity. The caller's resource belongs to the same lexical depth.
+    labels, arguments = lower_sections(
+        opcodes,
+        ("main", ("lit", 5, 1), ("buffer_call", 1, 5, allocate_buffer), ("track_resource", 1, 1, 1)),
+        ("cleanup_call", ("invoke", "cleanup", 1, 0), ("buffer_call", 0, 1, 1), ("lit", 0, 42), ("process_exit", 0)),
+        ("cleanup", ("release_scope", 1), "ret"),
+    )
+    arguments.extend(("--entry", str(labels["cleanup"])))
+    expect(run(verifier, "--optimize", *arguments), 0, stdout=f"linked {labels['cleanup_call']} 0 0\n".encode())
+    for action in ("--link", "--link-optimized"):
+        expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+        expect(run(*runner, image), 42)
+    print(f"{target}: linked cleanup keeps the caller's resource with an empty slot mask PASS", flush=True)
+
 
 def check_shared_cell_runtime(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
     acquire, release, reserve, read, write, revision, notify, wait = range(8)

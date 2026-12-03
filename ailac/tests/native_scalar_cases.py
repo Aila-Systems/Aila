@@ -70,6 +70,39 @@ try { sumAndUpdate(4, 3); fail(); } catch (reason) {
 }
 write("indexed");
 """, (), b"", 0, b"indexed", b""),
+    ("dispatch and resource calls restore their caller on unwind", """
+import { appendByte, bufferByteAt } from "std/bytes";
+protocol Choice { method evaluate(view self, value: i64) -> i64; }
+class KeepsValue {
+    public method evaluate(view self, value: i64) -> i64 { return value + 1; }
+}
+class RaisesValue {
+    public method evaluate(view self, value: i64) -> i64 { throw 0 - value; }
+}
+impl Choice for KeepsValue;
+impl Choice for RaisesValue;
+
+function takeAndDispatch(take value: Buffer<Byte>, view choice: Choice) -> i64 {
+    return choice.evaluate(bufferByteAt(use value, 0));
+}
+function invokeChoice(view choice: Choice, value: i64) -> i64 {
+    const temporary = Buffer.bytes(1);
+    appendByte(use temporary, value);
+    return takeAndDispatch(give temporary, view choice);
+}
+const keeps = new KeepsValue();
+const raises = new RaisesValue();
+const saved = Buffer.bytes(2);
+appendByte(use saved, 65);
+if (invokeChoice(view keeps, 40) !== 41) { fail(); }
+try { invokeChoice(view raises, 42); fail(); }
+catch (reason) {
+    if (reason !== -42 || bufferByteAt(use saved, 0) !== 65) { fail(); }
+}
+appendByte(use saved, 66);
+if (invokeChoice(view keeps, 41) !== 42) { fail(); }
+write(bufferByteAt(use saved, 1));
+""", (), b"", 0, b"B", b""),
     ("UTF-8 reduction handles variable widths and invalid offsets", """
 import { String, decodeUtf8 } from "std/string";
 import { utf8Width } from "std/text";

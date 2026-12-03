@@ -1,16 +1,16 @@
 import { maxU64 } from "std/u64";
-import { bufferTextOperation } from "../core/buffer_operations.aila";
+import { bufferForeignOperation } from "../core/buffer_operations.aila";
 import { CallSlots } from "../core/call_slots.aila";
 import { collectionMaximumLength } from "../core/collection_layout.aila";
 import { CoreBlocks, targetInstruction } from "../core/flow.aila";
-import { CoreOperation, CoreSlotEffect, CoreTransfer, instructionMayRaise, instructionOpcode, instructionSlotEffect,
+import { CoreOperation, CoreSlotEffect, CoreTransfer, instructionMayRaise, instructionOpcode, instructionOperation, instructionSlotEffect,
     instructionTransfer } from "../core/instructions.aila";
 import { CoreOperandField, CoreProgram } from "../core/program.aila";
 import { coreFirstArgumentSlot } from "../core/slots.aila";
 import { slotWrites } from "./dead_slots.aila";
 
 record Caller { functionIndex: i64; next: i64; }
-record BodySlots { writes: u64; mayRaise: bool; }
+record BodySlots { writes: u64; mayRaise: bool; requiresResourceFrame: bool; }
 
 function argumentClobbers(view program: CoreProgram, instruction: i64) -> u64 {
     const first = program.operand(instruction, CoreOperandField.Second);
@@ -19,16 +19,34 @@ function argumentClobbers(view program: CoreProgram, instruction: i64) -> u64 {
     return u64ShiftLeft(u64ShiftLeft(1u64, count) - 1u64, coreFirstArgumentSlot());
 }
 
-// Use only self-contained intervals. Any unmodelled effect, including resource
-// registration, keeps the full snapshot for the function and its callers.
+function changesResourceScope(operation: CoreOperation) -> bool {
+    return operation === CoreOperation.TrackResource || operation === CoreOperation.ReleaseResource ||
+        operation === CoreOperation.ReleaseScope || operation === CoreOperation.AdoptResource;
+}
+
+// The native helpers receive registers and access heap or resource metadata.
+// Only their explicit destination changes in Core on a normal return.
+function nativeWrites(view program: CoreProgram, instruction: i64, operation: CoreOperation) -> u64 {
+    if (operation === CoreOperation.RecordPut || operation === CoreOperation.ObjectPut || changesResourceScope(operation)) {
+        return 0u64;
+    }
+    if (operation === CoreOperation.RecordAllocate || operation === CoreOperation.ObjectAllocate || operation === CoreOperation.ObjectClass ||
+        (operation === CoreOperation.BufferCall && !bufferForeignOperation(program.operand(instruction, CoreOperandField.Third)))) {
+        return u64ShiftLeft(1u64, program.operand(instruction, CoreOperandField.First));
+    }
+    return maxU64();
+}
+
+// Use only self-contained intervals. Operations with unmodelled effects
+// keep the full snapshot for the function and its callers.
 function describeBody(view program: CoreProgram, first: i64, limit: i64, index: i64,
     view indices: HashMap<i64, i64>, use heads: List<i64>, use callers: List<Caller>) -> BodySlots {
     const ret = instructionOpcode(CoreOperation.Ret);
     const invoke = instructionOpcode(CoreOperation.Invoke);
-    const bufferCall = instructionOpcode(CoreOperation.BufferCall);
-    const failure = BodySlots { writes: maxU64(), mayRaise: true };
+    const failure = BodySlots { writes: maxU64(), mayRaise: true, requiresResourceFrame: true };
     let writes = 0u64;
     let mayRaise: bool = false;
+    let requiresResourceFrame: bool = false;
     let instruction = first;
     while (instruction < limit) {
         const opcode = program.opcode(instruction);
@@ -46,11 +64,11 @@ function describeBody(view program: CoreProgram, first: i64, limit: i64, index: 
             }
             writes = u64Or(writes, argumentClobbers(view program, instruction));
         } else if (opcode !== ret && transfer !== CoreTransfer.Raise && effect === CoreSlotEffect.Opaque) {
-            // Text helpers read an argument window. Only their result can
-            // change a Core slot on success, and faults use normal unwind.
-            const selector = program.operand(instruction, CoreOperandField.Third);
-            if (opcode !== bufferCall || !bufferTextOperation(selector)) { return failure; }
-            writes = u64Or(writes, u64ShiftLeft(1u64, program.operand(instruction, CoreOperandField.First)));
+            const operation = instructionOperation(opcode);
+            const native = nativeWrites(view program, instruction, operation);
+            if (native === maxU64()) { return failure; }
+            writes = u64Or(writes, native);
+            requiresResourceFrame = requiresResourceFrame || changesResourceScope(operation);
         }
         if (transfer === CoreTransfer.Jump || transfer === CoreTransfer.Branch) {
             const destination = targetInstruction(view program, instruction);
@@ -65,7 +83,7 @@ function describeBody(view program: CoreProgram, first: i64, limit: i64, index: 
         mayRaise = mayRaise || instructionMayRaise(opcode);
         instruction = instruction + 1;
     }
-    return BodySlots { writes: writes, mayRaise: mayRaise };
+    return BodySlots { writes: writes, mayRaise: mayRaise, requiresResourceFrame: requiresResourceFrame };
 }
 
 function notQueued() -> i64 { return -2; }
@@ -148,8 +166,8 @@ export function planCallFrames(view program: CoreProgram, view blocks: CoreBlock
                         if (block + 1 < blocks.count()) { live = incoming.at(block + 1); }
                         const clobbers = u64Or(writes, argumentClobbers(view program, instruction));
                         let unwind = 0u64;
-                        if (body.mayRaise) { unwind = clobbers; }
-                        (use plans).save(instruction, u64And(live, clobbers), unwind);
+                        if (body.mayRaise || body.requiresResourceFrame) { unwind = clobbers; }
+                        (use plans).save(instruction, u64And(live, clobbers), unwind, body.requiresResourceFrame);
                     }
                 }
                 None {}
