@@ -109,7 +109,7 @@ def check_flow(profile, work, compiler, catalog):
     verifier = work / "verify-handlers"
     flags = ("--release",) if profile == "release" else ()
     build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
-                ROOT / "tests/verify_handlers.aila", "-o", verifier)
+                ROOT / "tests/fixtures/verify_handlers.aila", "-o", verifier)
     assert build.returncode == 0, (build.args, build.stderr)
 
     fixture = work / "flow.alc"
@@ -324,7 +324,7 @@ def check_native_records(profile, work, verifier, opcodes, *, target=X86_TARGET,
 def build_lowered_verifier(work, flags):
     verifier = work / "verify-lowered"
     build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
-                ROOT / "tests/verify_lowered.aila", "-o", verifier)
+                ROOT / "tests/fixtures/verify_lowered.aila", "-o", verifier)
     assert build.returncode == 0, (build.args, build.stderr)
     return verifier
 
@@ -4963,7 +4963,7 @@ def check_raw_file_runtime(profile, work, compiler, flags, *, target=(), runner=
     directory = work / "raw-file-runtime"
     directory.mkdir()
     image = directory / f"raw-file-runtime{suffix}"
-    source = ROOT / "tests/raw_file_runtime.aila"
+    source = ROOT / "tests/fixtures/raw_file_runtime.aila"
     expect(run(compiler, source, "-o", image, *target, *flags), 0)
     expect(run(*runner, image, cwd=directory), 0, stdout=b"A")
     assert list(directory.iterdir()) == [image], directory
@@ -4972,14 +4972,14 @@ def check_raw_file_runtime(profile, work, compiler, flags, *, target=(), runner=
 
 def check_raw_memory_copy(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
     image = work / f"raw-memory-copy{suffix}"
-    expect(run(compiler, ROOT / "tests/raw_memory_copy.aila", "-o", image, *target, *flags), 0)
+    expect(run(compiler, ROOT / "tests/fixtures/raw_memory_copy.aila", "-o", image, *target, *flags), 0)
     expect(run(*runner, image), 0)
     print(f"{profile}: native raw cell copy, overlap, full-width values and atomic bounds rejection PASS", flush=True)
 
 
 def check_sequential_sums(profile, work, compiler, flags, *, target=(), runner=(), suffix=""):
     image = work / f"sequential-sums{suffix}"
-    expect(run(compiler, ROOT / "tests/sequential_sums.aila", "-o", image, *target, *flags), 0)
+    expect(run(compiler, ROOT / "tests/fixtures/sequential_sums.aila", "-o", image, *target, *flags), 0)
     expect(run(*runner, image), 0)
     print(f"{profile}: sequential cell loops preserve sums, writes, zero trips and partial effects on faults PASS", flush=True)
 
@@ -5001,7 +5001,7 @@ def check_raw_stream_calls(work, compiler, *, target=(), runner=(), suffix=""):
 
 
 def check_raw_files(profile, work, compiler, flags, *, target=(), runner=()):
-    source = ROOT / "tests/raw_files.aila"
+    source = ROOT / "tests/fixtures/raw_files.aila"
     reference = work / "reference-raw-files"
     image = work / "native-raw-files"
     expect(run(work / "seed", *flags, source, "-o", reference, *target), 0)
@@ -5036,7 +5036,7 @@ def check_raw_files(profile, work, compiler, flags, *, target=(), runner=()):
 
 
 def check_raw_process(profile, work, compiler, flags, *, target=(), runner=(), fixture_compile=None):
-    source = ROOT / "tests/raw_process.aila"
+    source = ROOT / "tests/fixtures/raw_process.aila"
     reference = work / "reference-raw-process"
     image = work / "native-raw-process"
     expect(run(work / "seed", *flags, source, "-o", reference), 0)
@@ -5061,8 +5061,8 @@ def check_raw_process_runtime(profile, work, compiler, flags, *, target=(), runn
     driver = fixture / f"raw-process{suffix}"
     # QEMU user-mode parents can exec a host binary without binfmt registration.
     host = target if suffix == ".exe" else ()
-    expect(run(compiler, ROOT / "tests/command_child.aila", "-o", child, *host, *flags), 0)
-    compile_runtime_fixture(compiler, ROOT / "tests/raw_process_runtime.aila", driver, target, fixture_compile, *flags)
+    expect(run(compiler, ROOT / "tests/fixtures/command_child.aila", "-o", child, *host, *flags), 0)
+    compile_runtime_fixture(compiler, ROOT / "tests/fixtures/raw_process_runtime.aila", driver, target, fixture_compile, *flags)
     invocation = (*runner, driver, "./" + child.name)
     expect(run(*invocation, cwd=fixture), 0, stdout=b"A")
     expect(run(*invocation, "replace", cwd=fixture), 7, stdout=b"capture")
@@ -5617,7 +5617,7 @@ def check_command_children_sources(profile, work, compiler, flags, *, target=(),
     marker.chmod(0o755)
     child = directory / f"child probe{suffix}"
     driver = fixture / f"capture{suffix}"
-    cases = ROOT / "tests"
+    cases = ROOT / "tests/fixtures"
     # QEMU user-mode parents can exec a host binary without binfmt registration.
     child_target = target if suffix == ".exe" else ()
     expect(run(compiler, cases / "command_child.aila", "-o", child, *child_target, *flags), 0)
@@ -6621,7 +6621,7 @@ def check_task_descriptor_lifetimes(profile, work, compiler, flags, *, target, r
         manifest.write_text('[package]\nname = "task-descriptors"\nversion = "0.1.0"\nmode = "safe"\n'
                             'trusted-adapters = ["std/bytes", "std/socket"]\n')
         source = fixture / "main.aila"
-        shutil.copyfile(ROOT / "tests/task_descriptors.aila", source)
+        shutil.copyfile(ROOT / "tests/fixtures/task_descriptors.aila", source)
         (fixture / "fixture").write_bytes(b"task data")
         image = fixture / "image"
 
@@ -8439,7 +8439,7 @@ def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     flags = ("--release",) if profile == "release" else ()
     encoder = work / "x86-encoding"
     build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
-                ROOT / "tests/x86_encoding.aila", "-o", encoder)
+                ROOT / "tests/fixtures/x86_encoding.aila", "-o", encoder)
     assert build.returncode == 0, (build.args, build.stderr)
     encoded = bytes.fromhex("49b8 ffffffffffffffff 488b8424 f8ffffff 4f8b8ce7 00020000 0f84 05000000 e9 dbffffff c3 49ffe2 f3a4")
     expect(run(encoder), 0, stdout=encoded)

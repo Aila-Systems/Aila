@@ -328,7 +328,7 @@ write(65);
     check_task_values(profile, work, compiler, flags, target=target, runner=(runner,))
 
     source = work / "task-descriptors.aila"
-    shutil.copyfile(ROOT / "tests/task_descriptors.aila", source)
+    shutil.copyfile(ROOT / "tests/fixtures/task_descriptors.aila", source)
     imports, body = source.read_text().split("\n\n", 1)
     source.write_text(imports + """
 

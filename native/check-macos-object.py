@@ -344,7 +344,7 @@ def check_rewrite(options, compiler, work):
         check_directory_sources(profile, files, compiler, flags, runner=runner, fixture_compile=compile_for_runner)
         raw_work = files / "raw"
         raw_work.mkdir()
-        compile_for_runner(compiler, project / "ailac/tests/raw_files.aila", posix)
+        compile_for_runner(compiler, project / "ailac/tests/fixtures/raw_files.aila", posix)
         result = invoke(*runner, posix, cwd=raw_work)
         assert result.stdout == b"raw files ok\n" and not result.stderr
         assert not list(raw_work.iterdir())
