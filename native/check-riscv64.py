@@ -1,6 +1,5 @@
 """Verify Linux RISC-V ELF generation and execution with an optional runner."""
 
-import json
 import os
 import struct
 import subprocess
@@ -9,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from linux_files import check_linux_files, check_linux_ownership
 from linux_process import check_linux_process
+from target_tasks import check_target_tasks
 
 compiler = os.environ.get("AILAC", "target/native/ailac")
 runner = os.environ.get("AILA_RISCV64_RUNNER")
@@ -80,11 +80,7 @@ writeError("ok\\n");
             assert result.stdout == argument.encode() + payload and result.stderr == b"ok\n", result
         print(f"{target} {profile} BUILT {'RUN PASS' if runner else 'RUN BLOCKED (no runner)'}")
 
-    original = image.read_bytes()
-    source.write_text("function worker() { return 42; }\nconst task = spawn worker();\n")
-    rejected = invoke(compiler, source, "-o", image, "--target", target, "--diagnostics=json", status=2)
-    assert not rejected.stdout and json.loads(rejected.stderr)["code"] == "TARGET006", rejected
-    assert image.read_bytes() == original
+    check_target_tasks(invoke, compiler, runner, target, source, image)
 
     for program, reason in (
         ('write("discarded"); fail();', "program rejected its input (fail)"),

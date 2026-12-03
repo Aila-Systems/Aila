@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from target_tasks import check_target_tasks
+
 compiler = os.environ.get("AILAC", "target/native/ailac")
 runner = os.environ.get("AILA_WINDOWS_RUNNER")
 target = "x86_64-pc-windows-msvc"
@@ -100,11 +102,7 @@ while (index < 4) {
             expected = ("\n".join(arguments) + "\n").encode()
             assert completed.stdout == expected and not completed.stderr, completed
 
-    original = image.read_bytes()
-    program.write_text("function worker() { return 42; }\nconst task = spawn worker();\n")
-    rejected = invoke(compiler, program, "-o", image, "--target", target, "--diagnostics=json", status=2)
-    assert not rejected.stdout and json.loads(rejected.stderr)["code"] == "TARGET006", rejected
-    assert image.read_bytes() == original
+    check_target_tasks(invoke, compiler, runner, target, program, image)
 
     program.write_text('write("discard this"); fail();\n')
     invoke(compiler, program, "-o", image, "--target", target)
@@ -126,7 +124,7 @@ inputFrom(5000);
 outputTo(9000);
 memory[13000] = 255;
 memory[13001] = 0;
-try { outputTo(13000); fail(); } catch (reason) { if (reason !== -1018) { throw reason; } }
+try { outputTo(13000); fail(); } catch (reason) { if (reason !== -1012) { throw reason; } }
 let byte = read();
 while (byte >= 0) { write(byte); byte = read(); }
 if (argument(4, 17000) >= 0) { fail(); }
@@ -199,7 +197,8 @@ if (linuxIo(56, 0, 4, 0) !== 0 || linuxIo(58, 0, 3, -45000) !== 0
 memory[200] = 14;
 memory[201] = 9;
 memory[202] = 0;
-if (linuxIo(56, 200) !== 0 || linuxIo(57, 200) !== -22) { fail(); }
+if (linuxIo(56, 200) !== 0 || linuxIo(57, 200) !== 0
+    || linuxIo(57, 14, 511, 0) !== 0 || linuxIo(57, 14, 512, 0) !== -22) { fail(); }
 memory[201] = 8;
 memory[202] = 42;
 if (linuxIo(58, 200) !== 0 || linuxIo(57, 200) !== 42
