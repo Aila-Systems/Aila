@@ -425,8 +425,8 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
              ("last_inner", ("invoke", "leaf", 1, 1), "ret"),
              ("leaf", ("lit", 63, 99), ("ubound", 0, 1, 64), "ret")),
             ("outer", "leaf"),
-            (("outer_call", high_slot), ("first_inner", high_slot),
-             ("second_inner", high_slot), ("last_inner", high_slot)), 48,
+            (("outer_call", high_slot, high_slot), ("first_inner", high_slot, high_slot),
+             ("second_inner", high_slot, high_slot), ("last_inner", high_slot, high_slot)), 48,
         ),
         # A plain call creates no snapshot between the caller's handler and
         # the guarded Invoke. Its cold path must restore the overwritten slot.
@@ -436,13 +436,36 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
              ("bad", "fail"),
              ("outer",), ("inner_call", ("invoke", "leaf", 1, 1), "ret"),
              ("leaf", ("lit", 63, 99), ("ubound", 0, 1, 64), "ret")),
-            ("outer", "leaf"), (("inner_call", high_slot),), 42,
+            ("outer", "leaf"), (("inner_call", high_slot, high_slot),), 42,
+        ),
+        # A slot discarded on normal return is observable after unwinding a
+        # call made under the current function's own handler.
+        (
+            (("main", ("lit", 1, -1), ("lit", 63, 42), ("try", "recover", 0)),
+             ("inner_call", ("invoke", "leaf", 1, 1), ("lit", 63, 99), "endtry", "fail"),
+             ("recover", ("lit", 5, -34), ("eq", 6, 0, 5), ("jz", 6, "bad"), ("process_exit", 63)),
+             ("bad", "fail"),
+             ("leaf", ("lit", 63, 77), ("ubound", 0, 1, 64), "ret")),
+            ("leaf",), (("inner_call", 0, high_slot),), 42,
+        ),
+        # An older sparse frame covers both the direct writes and the writes
+        # of its descendant, even though their masks differ.
+        (
+            (("main", ("lit", 1, -1), ("lit", 62, 19), ("lit", 63, 23), ("try", "recover", 0)),
+             ("outer_call", ("invoke", "outer", 1, 1), "endtry", "fail"),
+             ("recover", ("lit", 5, -34), ("eq", 6, 0, 5), ("jz", 6, "bad"),
+              ("add", 3, 62, 63), ("process_exit", 3)),
+             ("bad", "fail"),
+             ("outer", ("lit", 63, 99)), ("inner_call", ("invoke", "leaf", 1, 1), "ret"),
+             ("leaf", ("lit", 62, 77), ("ubound", 0, 1, 64), "ret")),
+            ("outer", "leaf"), (("outer_call", high_slot // 2, high_slot // 2),
+                                ("inner_call", 1 << 62, 1 << 62)), 42,
         ),
         (
             (("main", *text_buffer, ("lit", 2, 0)),
              ("text_call", ("invoke", "scalar", 1, 2), ("add", 0, 0, 63), ("process_exit", 0)),
              ("scalar", ("lit", 63, 99), ("buffer_call", 0, 1, scalar_at), "ret")),
-            ("scalar",), (("text_call", high_slot),), 106,
+            ("scalar",), (("text_call", high_slot, high_slot),), 106,
         ),
         (
             (("main", *text_buffer, ("lit", 2, 1), ("try", "recover", 0), ("call", "outer"), "endtry", "fail"),
@@ -450,7 +473,7 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
              ("wrong-fault", "fail"),
              ("outer",), ("text_call", ("invoke", "scalar", 1, 2), "ret"),
              ("scalar", ("lit", 63, 99), ("buffer_call", 0, 1, scalar_at), "ret")),
-            ("outer", "scalar"), (("text_call", high_slot),), 41,
+            ("outer", "scalar"), (("text_call", high_slot, high_slot),), 41,
         ),
         # A cyclic summary covers both body writes and moved arguments.
         (
@@ -459,7 +482,7 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
              ("recur", ("jz", 1, "base"), ("lit", 2, 1), ("sub", 2, 1, 2)),
              ("recursive_call", ("invoke", "recur", 2, 1), "ret"),
              ("base", ("lit", 63, 99), ("lit", 0, 10), "ret")),
-            ("recur",), (("first_call", high_slot), ("recursive_call", high_slot + 6)), 51,
+            ("recur",), (("first_call", high_slot, high_slot + 6), ("recursive_call", high_slot + 6, high_slot + 6)), 51,
         ),
         # Unknown effects force a full snapshot for the whole call path.
         (
@@ -474,7 +497,7 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
         labels, arguments = lower_sections(opcodes, *sections)
         for entry in entries:
             arguments.extend(("--entry", str(labels[entry])))
-        expected = "".join(f"guarded {labels[site]} {mask}\n" for site, mask in plans).encode()
+        expected = "".join(f"guarded {labels[site]} {normal} {unwind}\n" for site, normal, unwind in plans).encode()
         expect(run(verifier, "--optimize", *arguments), 0, stdout=expected)
         for action in ("--link", "--link-optimized"):
             expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
@@ -2792,6 +2815,15 @@ write(65);
         images.append(image.read_bytes())
     assert images[0] != images[1]
     print("release: overlapping arguments, leaf branches, live slots and nonleaf unwind PASS", flush=True)
+    check_deep_call_frames(work, compiler, target=target, runner=runner, suffix=suffix)
+
+
+def check_deep_call_frames(work, compiler, *, target=(), runner=(), suffix=""):
+    source = ROOT.parent / "tests/native/release-arena-stack.aila"
+    image = work / f"deep-call-frames{suffix}"
+    expect(run(compiler, "--release", source, "-o", image, *target), 0)
+    expect(run(*runner, image), 0, stdout=b"SSSSSSSSSSEEEEEE\n")
+    print("release: protected recursion reaches the logical depth guard and unwinds PASS", flush=True)
 
 
 def check_signed_power_division(work, compiler, *, target=(), runner=(), suffix=""):
@@ -8999,6 +9031,8 @@ def main():
                 (work / "seed").symlink_to(compiler)
                 check_flow(profile, work, compiler, catalog)
                 check_lowered(profile, work, catalog)
+                if profile == "release":
+                    check_deep_call_frames(work, compiler)
             return
         reference = reference_program(fixtures)
         linker = reference_linker(fixtures)

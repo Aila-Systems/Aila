@@ -1,8 +1,11 @@
-import { CallFrameMode, callFrameMode, callFrameSlots } from "../../core/call_slots.aila";
+import { CallFrameMode, CallSlots, callFrameMode, callFrameSlots } from "../../core/call_slots.aila";
 import { coreCallDepthLimit, coreFirstArgumentSlot, coreSlotBytes } from "../../core/slots.aila";
 import { MachineCode } from "../../machine/code.aila";
-import { compactCallBytes, compactCallSlots, handlerBytes, handlerDepthOffset, handlerScopeOffset, handlerSnapshotOffset, handlerTargetOffset,
-    previousHandlerOffset, previousSnapshotOffset, slotsSaved, snapshotBytes } from "../frame_layout.aila";
+import { RiscvRuntimeMachine, riscvRegister } from "../../runtime/linux/riscv64/runtime_machine.aila";
+import { RuntimeMachine, RuntimeRegister } from "../../runtime/linux/runtime_machine.aila";
+import { emitRestoreSparseSnapshot, emitSaveSparseSnapshot, emitUnwindSnapshots } from "../frame_snapshot.aila";
+import { compactCallBytes, compactCallSlots, fullSnapshotMarker, linkedSnapshotBytes, handlerBytes, handlerDepthOffset, handlerScopeOffset, handlerSnapshotOffset, handlerTargetOffset,
+    previousHandlerOffset, previousSnapshotOffset, slotsSaved, snapshotBytes, snapshotMaskOffset, snapshotValuesOffset } from "../frame_layout.aila";
 import { Condition, addOffset, branch, branchTo, call, compare, compareImmediate, jumpRegister, labelAddress,
     load, loadCell, move, moveImmediate, returnFromCall, store, storeCell, subtractOffset } from "./encode.aila";
 import { callNative, popNative, pushNative } from "./native_stack.aila";
@@ -56,12 +59,14 @@ function emitCallBody(use code: MachineCode, target: i64, save: bool, argumentSt
         store(use code, snapshotRegister(), stackRegister(), previousSnapshotOffset());
         addOffset(use code, snapshotRegister(), stackRegister(), 0);
         addOffset(use code, 6, stateRegister(), coreSlotBytes());
-        move(use code, 7, snapshotRegister());
+        moveImmediate(use code, 5, fullSnapshotMarker());
+        store(use code, 5, snapshotRegister(), snapshotMaskOffset());
+        addOffset(use code, 7, snapshotRegister(), snapshotValuesOffset());
         copySnapshot(use code);
         let index = 0;
         const incoming = coreFirstArgumentSlot();
         while (index < argumentCount) {
-            load(use code, 5, snapshotRegister(), (argumentStart + index - incoming) * coreSlotBytes());
+            load(use code, 5, snapshotRegister(), snapshotValuesOffset() + (argumentStart + index - incoming) * coreSlotBytes());
             store(use code, 5, stateRegister(), (incoming + index) * coreSlotBytes());
             index = index + 1;
         }
@@ -69,9 +74,22 @@ function emitCallBody(use code: MachineCode, target: i64, save: bool, argumentSt
 
     transferCall(use code, target);
     if (save) {
-        restoreSnapshot(use code, snapshotRegister());
-        load(use code, snapshotRegister(), stackRegister(), previousSnapshotOffset());
+        addOffset(use code, 16, snapshotRegister(), snapshotValuesOffset());
+        restoreSnapshot(use code, 16);
+        load(use code, snapshotRegister(), snapshotRegister(), previousSnapshotOffset());
         addOffset(use code, stackRegister(), stackRegister(), snapshotBytes());
+    }
+}
+
+function moveArguments(use code: MachineCode, first: i64, count: i64) {
+    const incoming = coreFirstArgumentSlot();
+    if (first === incoming) { return; }
+    // Copy forward because the incoming window starts at or below the source.
+    let index = 0;
+    while (index < count) {
+        readSlot(use code, 5, first + index);
+        writeSlot(use code, 5, incoming + index);
+        index = index + 1;
     }
 }
 
@@ -85,16 +103,7 @@ function emitCompactCallBody(use code: MachineCode, target: i64, argumentStart: 
         store(use code, 5, stackRegister(), index * coreSlotBytes());
         index = index + 1;
     }
-    const incoming = coreFirstArgumentSlot();
-    if (argumentStart !== incoming) {
-        // The incoming window starts at or below the source.
-        index = 0;
-        while (index < argumentCount) {
-            readSlot(use code, 5, argumentStart + index);
-            writeSlot(use code, 5, incoming + index);
-            index = index + 1;
-        }
-    }
+    moveArguments(use code, argumentStart, argumentCount);
     transferCall(use code, target);
     index = 0;
     while (index < saved.length()) {
@@ -111,8 +120,9 @@ export function emitCall(use code: MachineCode, target: i64, save: bool, argumen
 }
 
 export function emitPlannedCall(use code: MachineCode, target: i64, argumentStart: i64, argumentCount: i64,
-    overflow: i64, plan: u64) {
+    overflow: i64, instruction: i64, view plans: CallSlots) {
     guardCall(use code, overflow);
+    const plan = plans.at(instruction);
     const mode = callFrameMode(plan);
     if (mode === CallFrameMode.Full) {
         emitCallBody(use code, target, true, argumentStart, argumentCount);
@@ -122,15 +132,24 @@ export function emitPlannedCall(use code: MachineCode, target: i64, argumentStar
         emitCompactCallBody(use code, target, argumentStart, argumentCount, callFrameSlots(plan));
         return;
     }
-    // A handler inherited from a caller must see the ordinary snapshot.
-    const full = (use code).newLabel();
+    const linked = (use code).newLabel();
     const done = (use code).newLabel();
     compareImmediate(use code, handlerRegister(), 0);
-    branch(use code, Condition.NotEqual, full);
+    branch(use code, Condition.NotEqual, linked);
     emitCompactCallBody(use code, target, argumentStart, argumentCount, callFrameSlots(plan));
     branchTo(use code, done);
-    (use code).bind(full);
-    emitCallBody(use code, target, true, argumentStart, argumentCount);
+    (use code).bind(linked);
+    const unwind = plans.unwindAt(instruction);
+    const saved: List<i64> = compactCallSlots(unwind);
+    if (linkedSnapshotBytes(saved.length()) >= snapshotBytes()) {
+        emitCallBody(use code, target, true, argumentStart, argumentCount);
+    } else {
+        const machine: RuntimeMachine = new RiscvRuntimeMachine();
+        emitSaveSparseSnapshot(use code, view machine, view saved, unwind);
+        moveArguments(use code, argumentStart, argumentCount);
+        transferCall(use code, target);
+        emitRestoreSparseSnapshot(use code, view machine, view saved);
+    }
     (use code).bind(done);
 }
 
@@ -178,20 +197,16 @@ export function emitLeaveHandler(use code: MachineCode, badHandler: i64) {
 // A0 holds the exception. Restore only the oldest discarded snapshot.
 export function emitRaise(use code: MachineCode, entry: i64, cleanup: i64, afterUnwind: i64) {
     const uncaught = (use code).newLabel();
-    const search = (use code).newLabel();
+    const full = (use code).newLabel();
     const transfer = (use code).newLabel();
     (use code).bind(entry);
     compareImmediate(use code, handlerRegister(), 0);
     branch(use code, Condition.Equal, uncaught);
-    load(use code, 29, handlerRegister(), handlerSnapshotOffset());
-    compare(use code, snapshotRegister(), 29);
-    branch(use code, Condition.Equal, transfer);
-    (use code).bind(search);
-    move(use code, 6, snapshotRegister());
-    load(use code, snapshotRegister(), snapshotRegister(), previousSnapshotOffset());
-    compare(use code, snapshotRegister(), 29);
-    branch(use code, Condition.NotEqual, search);
-    restoreSnapshot(use code, 6);
+    load(use code, riscvRegister(RuntimeRegister.Frame), handlerRegister(), handlerSnapshotOffset());
+    const machine: RuntimeMachine = new RiscvRuntimeMachine();
+    emitUnwindSnapshots(use code, view machine, full, transfer);
+    (use code).bind(full);
+    restoreSnapshot(use code, riscvRegister(RuntimeRegister.Scope));
     (use code).bind(transfer);
     store(use code, 10, stateRegister(), 0);
     if (cleanup >= 0) {
