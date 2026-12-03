@@ -10,6 +10,7 @@ sh native/check-compiler-diagnostics.sh "$seed"
 sh native/check-files.sh "$seed"
 AILAC="$seed" python3 native/check-file-ranges.py
 sh native/check-sockets.sh "$seed"
+sh native/check-linux-tun.sh "$seed"
 sh native/check-owned-sockets.sh "$seed"
 sh native/check-ipv6.sh "$seed"
 sh native/check-http.sh "$seed"
