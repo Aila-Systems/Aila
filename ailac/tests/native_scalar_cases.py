@@ -173,11 +173,20 @@ memory[100] = 1;
 memory[101] = 1;
 memory[102] = 0;
 if (sumAndUpdate(3, 5) !== 2 || memory[100] !== 6 || memory[101] !== 6 || memory[106] !== 5) { fail(); }
+memory[100] = 1;
+memory[101] = 1;
+memory[103] = 8;
+memory[104] = 8;
+memory[105] = 8;
+memory[106] = 0;
+memory[108] = 10;
+if (sumAndUpdate(6, 5) !== 47 || memory[100] !== 6 || memory[101] !== 6 ||
+    memory[106] !== 5 || memory[108] !== 25) { fail(); }
 memory[100] = 4;
 memory[101] = 4;
 memory[102] = -101;
 memory[104] = 8;
-try { sumAndUpdate(4, 3); fail(); } catch (reason) {
+try { sumAndUpdate(8, 3); fail(); } catch (reason) {
     if (reason !== -1004 || memory[104] !== 14) { throw reason; }
 }
 write("indexed");
