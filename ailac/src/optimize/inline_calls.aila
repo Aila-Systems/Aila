@@ -1,0 +1,115 @@
+import { u64FromWords } from "std/u64";
+import { CallSlots } from "../core/call_slots.aila";
+import { CoreBlocks, targetInstruction } from "../core/flow.aila";
+import { InlineResult, InlineResultKind, InlineResults, InlineValueKind, unavailableInlineResult } from "../core/inline_call.aila";
+import { CoreOperation, instructionOpcode, instructionOperation } from "../core/instructions.aila";
+import { CoreOperandField, CoreProgram } from "../core/program.aila";
+import { coreFirstArgumentSlot, coreInvokeArgumentLimit, coreResultSlot } from "../core/slots.aila";
+
+record InlineValue { kind: InlineValueKind; value: i64 }
+
+function maximumLeafInstructions() -> i64 { return 16; }
+
+function arithmeticResult(operation: CoreOperation) -> InlineResultKind {
+    if (operation === CoreOperation.Add) { return InlineResultKind.Add; }
+    if (operation === CoreOperation.Sub) { return InlineResultKind.Subtract; }
+    if (operation === CoreOperation.Mul) { return InlineResultKind.Multiply; }
+    return InlineResultKind.Unavailable;
+}
+
+// The prefix has only scalar definitions and erased instructions. Find the
+// last definition of each alias, then continue backwards from that point.
+function origin(view program: CoreProgram, first: i64, before: i64, slot: i64) -> i64 {
+    let index = before;
+    let target = slot;
+    const erased = instructionOpcode(CoreOperation.ErasedTypeOp);
+    const move = instructionOpcode(CoreOperation.Mov);
+    while (index > first) {
+        index = index - 1;
+        const opcode = program.opcode(index);
+        if (opcode !== erased && program.operand(index, CoreOperandField.First) === target) {
+            if (opcode !== move) { return index; }
+            target = program.operand(index, CoreOperandField.Second);
+        }
+    }
+    return -1 - target;
+}
+
+function atomicValue(view program: CoreProgram, source: i64) -> InlineValue {
+    if (source < 0) {
+        const ordinal = -1 - source - coreFirstArgumentSlot();
+        if (ordinal >= 0 && ordinal < coreInvokeArgumentLimit()) {
+            return InlineValue { kind: InlineValueKind.Argument, value: ordinal };
+        }
+    } else {
+        const operation = instructionOperation(program.opcode(source));
+        const low = program.operand(source, CoreOperandField.Second);
+        if (operation === CoreOperation.Lit) { return InlineValue { kind: InlineValueKind.Literal, value: low }; }
+        if (operation === CoreOperation.Lit64) {
+            const high = program.operand(source, CoreOperandField.Third);
+            return InlineValue { kind: InlineValueKind.Literal, value: u64Bits(u64FromWords(high, low)) };
+        }
+    }
+    return InlineValue { kind: InlineValueKind.Unavailable, value: 0 };
+}
+
+function describeResult(view program: CoreProgram, first: i64, returned: i64) -> InlineResult {
+    const source = origin(view program, first, returned, coreResultSlot());
+    if (source >= 0) {
+        const operation = instructionOperation(program.opcode(source));
+        const kind = arithmeticResult(operation);
+        if (kind !== InlineResultKind.Unavailable) {
+            const left = atomicValue(view program, origin(view program, first, source, program.operand(source, CoreOperandField.Second)));
+            const right = atomicValue(view program, origin(view program, first, source, program.operand(source, CoreOperandField.Third)));
+            if (left.kind === InlineValueKind.Unavailable || right.kind === InlineValueKind.Unavailable) { return unavailableInlineResult(); }
+            return new InlineResult(kind, left.kind, left.value, right.kind, right.value);
+        }
+    }
+    const value = atomicValue(view program, source);
+    if (value.kind === InlineValueKind.Unavailable) { return unavailableInlineResult(); }
+    return new InlineResult(InlineResultKind.Value, value.kind, value.value, InlineValueKind.Unavailable, 0);
+}
+
+function describeLeaf(view program: CoreProgram, first: i64, limit: i64) -> InlineResult {
+    let index = first;
+    while (index < limit && index - first < maximumLeafInstructions()) {
+        const operation = instructionOperation(program.opcode(index));
+        if (operation === CoreOperation.Ret) { return describeResult(view program, first, index); }
+        if (operation !== CoreOperation.ErasedTypeOp && operation !== CoreOperation.Mov &&
+            operation !== CoreOperation.Lit && operation !== CoreOperation.Lit64 &&
+            arithmeticResult(operation) === InlineResultKind.Unavailable) {
+            return unavailableInlineResult();
+        }
+        index = index + 1;
+    }
+    return unavailableInlineResult();
+}
+
+export function planInlineCalls(view program: CoreProgram, view blocks: CoreBlocks, view entries: List<i64>, use plans: CallSlots) {
+    const count = entries.length();
+    if (count === 0) { return; }
+    const results = new InlineResults(count);
+    let entry = 0;
+    while (entry < count) {
+        let limit = program.instructionCount();
+        if (entry + 1 < count) { limit = entries.at(entry + 1); }
+        const first = entries.at(entry);
+        const result = describeLeaf(view program, first, limit);
+        if (result.kind() !== InlineResultKind.Unavailable) { (use results).put(first, view result); }
+        entry = entry + 1;
+    }
+    const invoke = instructionOpcode(CoreOperation.Invoke);
+    let block = 0;
+    while (block < blocks.count()) {
+        const instruction = blocks.end(block) - 1;
+        if (program.opcode(instruction) === invoke) {
+            const target = targetInstruction(view program, instruction);
+            if (results.has(target)) {
+                const result = results.get(target);
+                const arguments = program.operand(instruction, CoreOperandField.Third);
+                if (result.accepts(arguments)) { (use plans).saveInline(instruction, view result); }
+            }
+        }
+        block = block + 1;
+    }
+}
