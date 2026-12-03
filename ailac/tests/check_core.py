@@ -411,6 +411,9 @@ def check_compact_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
 
 def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
     high_slot = -(1 << 63)
+    allocate_buffer, append_byte, scalar_at = 0, 5, 22
+    text_buffer = (("lit", 5, 1), ("buffer_call", 1, 5, allocate_buffer),
+                   ("lit", 2, 65), ("buffer_call", 5, 1, append_byte), ("lit", 63, 41))
     cases = (
         # The outer mask must include writes made by the checked leaf.
         (
@@ -433,6 +436,20 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
              ("outer",), ("inner_call", ("invoke", "leaf", 1, 1), "ret"),
              ("leaf", ("lit", 63, 99), ("ubound", 0, 1, 64), "ret")),
             ("outer", "leaf"), (("inner_call", high_slot),), 42,
+        ),
+        (
+            (("main", *text_buffer, ("lit", 2, 0)),
+             ("text_call", ("invoke", "scalar", 1, 2), ("add", 0, 0, 63), ("process_exit", 0)),
+             ("scalar", ("lit", 63, 99), ("buffer_call", 0, 1, scalar_at), "ret")),
+            ("scalar",), (("text_call", high_slot),), 106,
+        ),
+        (
+            (("main", *text_buffer, ("lit", 2, 1), ("try", "recover", 0), ("call", "outer"), "endtry", "fail"),
+             ("recover", ("lit", 5, -2101), ("eq", 6, 0, 5), ("jz", 6, "wrong-fault"), ("process_exit", 63)),
+             ("wrong-fault", "fail"),
+             ("outer",), ("text_call", ("invoke", "scalar", 1, 2), "ret"),
+             ("scalar", ("lit", 63, 99), ("buffer_call", 0, 1, scalar_at), "ret")),
+            ("outer", "scalar"), (("text_call", high_slot),), 41,
         ),
         # A cyclic summary covers both body writes and moved arguments.
         (
