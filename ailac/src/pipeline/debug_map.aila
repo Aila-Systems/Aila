@@ -1,0 +1,152 @@
+import { AtomicWrite } from "std/directory";
+import { JsonWriter } from "std/json/writer";
+import { EntryName, Path } from "std/path";
+import { Writer } from "std/stream";
+import { String, decodeUtf8Lossy } from "std/string";
+import { publishImage } from "../artifact/publish.aila";
+import { handlerFrameBytes } from "../backend/x86-64/frames.aila";
+import { coreSlotCount } from "../core/slots.aila";
+import { nameBytes } from "../semantics/unit_symbols.aila";
+import { DebugLocations } from "../source/debug_locations.aila";
+import { SourceFile, SourcePosition } from "../source/files.aila";
+import { canonicalSourcePath, joinedPath } from "../source/host_paths.aila";
+import { SourceUnits } from "../source/units.aila";
+import { SyntaxKind, SyntaxTree } from "../syntax/tree.aila";
+import { scalarTypeName } from "../types/scalars.aila";
+
+export function debugOutputIdentity(path: Bytes) -> Bytes {
+    if (path === Bytes("-")) { return path; }
+    const parsed = new Path(path);
+    const parent: Path = parsed.parent();
+    const entry: EntryName = parsed.name();
+    return joinedPath(canonicalSourcePath(parent.bytes()), entry.bytes());
+}
+
+function mapKey(use json: JsonWriter, name: Bytes) {
+    const key: String = decodeUtf8Lossy(name);
+    (use json).name(view key);
+}
+
+function mapText(use json: JsonWriter, name: Bytes, value: Bytes) {
+    mapKey(use json, name);
+    const text: String = decodeUtf8Lossy(value);
+    (use json).string(view text);
+}
+
+function mapNumber(use json: JsonWriter, name: Bytes, value: i64) {
+    mapKey(use json, name);
+    (use json).integer(value);
+}
+
+function localType(view units: SourceUnits, view tree: SyntaxTree, identity: i64, fallback: Bytes) -> Bytes {
+    if (identity < 0 || identity >= tree.count()) { return fallback; }
+    const token = tree.first(identity);
+    if (token < 0) { return fallback; }
+    const unit = units.unitOfNode(identity);
+    const source: SourceFile = units.source(unit);
+    return nameBytes(view source, view units, unit, token);
+}
+
+function writeLocals(use json: JsonWriter, view debug: DebugLocations, view units: SourceUnits,
+    view tree: SyntaxTree, view source: SourceFile, unit: i64, head: i64) {
+    mapKey(use json, Bytes("locals"));
+    (use json).beginArray();
+    const order = new List<i64> (coreSlotCount());
+    let active = head;
+    while (active >= 0) {
+        (use order).append(active);
+        active = debug.binding(active).previous;
+    }
+    let next = order.length();
+    while (next > 0) {
+        next = next - 1;
+        const binding = debug.binding(order.at(next));
+        let name = Bytes("self");
+        if (binding.name >= 0) { name = nameBytes(view source, view units, unit, binding.name); }
+        (use json).beginObject();
+        mapText(use json, Bytes("name"), name);
+        mapNumber(use json, Bytes("slot"), binding.slot);
+        mapText(use json, Bytes("type"), localType(view units, view tree, binding.identity, scalarTypeName(binding.kind)));
+        (use json).endObject();
+    }
+    (use json).endArray();
+}
+
+function writePoint(use json: JsonWriter, view debug: DebugLocations, view units: SourceUnits, view tree: SyntaxTree,
+    index: i64) {
+    const point = debug.point(index);
+    const source: SourceFile = units.source(point.unit);
+    const position: SourcePosition = source.position(point.offset);
+    let name = Bytes("<entry>");
+    if (point.callable >= 0) {
+        if (tree.kind(point.callable) === SyntaxKind.Constructor) { name = Bytes("init"); }
+        else { name = nameBytes(view source, view units, point.unit, tree.first(point.callable)); }
+    }
+    (use json).beginObject();
+    mapNumber(use json, Bytes("address"), point.address);
+    mapText(use json, Bytes("file"), source.path());
+    mapNumber(use json, Bytes("line"), position.line());
+    mapNumber(use json, Bytes("column"), position.column());
+    mapText(use json, Bytes("function"), name);
+    mapNumber(use json, Bytes("returnOffset"), point.handlers * handlerFrameBytes());
+    writeLocals(use json, view debug, view units, view tree, view source, point.unit, point.bindings);
+    (use json).endObject();
+}
+
+class DebugMapArtifact {
+    debug: DebugLocations;
+    units: SourceUnits;
+    tree: SyntaxTree;
+
+    init(take debug: DebugLocations, take units: SourceUnits, take tree: SyntaxTree) {
+        self.debug = give debug;
+        self.units = give units;
+        self.tree = give tree;
+    }
+
+    public method run(use self, take destination: Writer) io {
+        const json = new JsonWriter(give destination, 8192, 8);
+        (use json).beginObject();
+        mapNumber(use json, Bytes("schemaVersion"), 1);
+        mapText(use json, Bytes("target"), Bytes("x86_64-unknown-linux-gnu"));
+        mapText(use json, Bytes("frameLayout"), Bytes("core-slots"));
+        mapKey(use json, Bytes("points"));
+        (use json).beginArray();
+        let index = 0;
+        let previous = -1;
+        while (index < self.debug.pointCount()) {
+            const point = self.debug.point(index);
+            if (point.address > previous) {
+                writePoint(use json, view self.debug, view self.units, view self.tree, index);
+                previous = point.address;
+            }
+            index = index + 1;
+        }
+        (use json).endArray();
+        mapKey(use json, Bytes("calls"));
+        (use json).beginArray();
+        index = 0;
+        while (index < self.debug.callCount()) {
+            const call = self.debug.call(index);
+            (use json).beginObject();
+            mapNumber(use json, Bytes("address"), call.address);
+            mapNumber(use json, Bytes("caller"), call.caller);
+            mapNumber(use json, Bytes("stackBytes"), call.stackBytes);
+            mapNumber(use json, Bytes("savedOffset"), call.savedOffset);
+            mapKey(use json, Bytes("saved"));
+            (use json).boolean(call.savedOffset >= 0);
+            (use json).endObject();
+            index = index + 1;
+        }
+        (use json).endArray();
+        (use json).endObject();
+        (use json).finishLine();
+    }
+}
+impl AtomicWrite for DebugMapArtifact;
+
+export function publishDebugMap(take debug: DebugLocations, take units: SourceUnits, take tree: SyntaxTree, json: bool) -> bool {
+    const path = debug.path();
+    const artifact: AtomicWrite = new DebugMapArtifact(give debug, give units, give tree);
+    return publishImage(give artifact, path, json, 420); // 0644
+}

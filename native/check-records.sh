@@ -8,7 +8,8 @@ trap 'rm -rf -- "$work"' EXIT
 "$compiler" tests/native/records.aila -o "$work/program"
 [ "$("$work/program")" = 'transport records ok' ]
 "$compiler" --dependencies tests/native/records.aila > "$work/deps"
-tr '\000' '\n' < "$work/deps" | grep -q '/src/internal/records\.aila$'
+printf '%s\0%s\0' "$compiler" "$(realpath tests/native/records.aila)" > "$work/expected-deps"
+cmp "$work/expected-deps" "$work/deps"
 
 cat > "$work/position.aila" <<'AILA'
 record Point { x: i64 }
@@ -68,7 +69,7 @@ AILA
 reject "TYPE008 duplicate schema version 'transport.position'" <<'AILA'
 record Duplicate schema "transport.position" version 1 { point @2: i64 }
 AILA
-reject "TYPE009 expected a schema name, positive version or field number 'point'" <<'AILA'
+reject 'wrong.aila:4:64: TYPE009 expected a schema name, positive version or field number' <<'AILA'
 record MissingNumber schema "transport.other" version 1 { point: i64 }
 AILA
 reject "TYPE002 cannot expose 'i64' from 'Position'" <<'AILA'

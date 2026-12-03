@@ -96,7 +96,7 @@ run_native compile "$work/invalid.aila" "$work/should-not-exist" > "$work/invali
 [ "$status" = 2 ]
 [ ! -e "$work/should-not-exist" ]
 [ ! -s "$work/invalid.out" ]
-grep -Fxq "2:1: cannot assign to const 'value'" "$work/invalid.err"
+grep -Fxq "$work/invalid.aila:2:1: cannot assign to const 'value'" "$work/invalid.err"
 
 check_script_diagnostic() {
     message=$1
@@ -105,7 +105,7 @@ check_script_diagnostic() {
     run_native compile "$work/invalid.aila" "$work/ailac" > "$work/invalid.out" 2> "$work/invalid.err" || status=$?
     [ "$status" = 2 ]
     [ ! -s "$work/invalid.out" ]
-    grep -Fxq "$message" "$work/invalid.err"
+    grep -Fxq "$work/invalid.aila:$message" "$work/invalid.err"
     cmp "$seed" "$work/ailac"
 }
 

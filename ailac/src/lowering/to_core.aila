@@ -22,11 +22,12 @@ import { virtualEntry } from "../semantics/protocols.aila";
 import { ObjectAccess, ScalarCall, ScalarFacts, nativeWindowCall, rawMemoryCall, streamRedirectCall } from "../semantics/scalar_facts.aila";
 import { nameBytes } from "../semantics/unit_symbols.aila";
 import { StateKeyRelation, contractGrants, stateGrantMatches, stateHelperDeclaration, stateKeyRelation } from "../semantics/state_contracts.aila";
+import { DebugLocations } from "../source/debug_locations.aila";
 import { SourceFile } from "../source/files.aila";
 import { SourceUnits, UnitDiagnostic } from "../source/units.aila";
 import { decodeSourceString } from "../syntax/literals.aila";
 import { SyntaxOperator } from "../syntax/operators.aila";
-import { SyntaxKind, SyntaxTree, callableSignature, classDeclaration, enumDeclaration, functionDeclaration, methodDeclaration, protocolDeclaration, transitionDeclaration } from "../syntax/tree.aila";
+import { SyntaxKind, SyntaxTree, callableSignature, classDeclaration, enumDeclaration, functionDeclaration, methodDeclaration, protocolDeclaration, transitionDeclaration, unitDeclaration } from "../syntax/tree.aila";
 import { ScalarType, floatingType, integerWidth, unsignedType } from "../types/scalars.aila";
 import { SumKind, firstSumTag, isSumApplication, secondSumTag, sumHasPayload, sumIdentity } from "../types/sums.aila";
 import { truthMaybeTag, truthNoTag, truthYesTag } from "../types/truth.aila";
@@ -40,7 +41,7 @@ import { emitReplayNumber, replayLiteral } from "./replay_text.aila";
 import { OracleBindings } from "./property_bindings.aila";
 import { PropertyCapture } from "./property_capture.aila";
 import { PropertyOracle } from "./property_oracle.aila";
-import { ReplayMode } from "./replay_mode.aila";
+import { ReplayMode, ReplayRequest } from "./replay_mode.aila";
 import { StateReplayCatalog } from "./replay_state.aila";
 import { beginStateTransaction, checkReadCaptureClosed, checkStateTransaction, emitStateObserver, requireStateValue as requireVisibleState,
     stateVisibleValue } from "./state_transactions.aila";
@@ -79,8 +80,9 @@ class ScalarLowering {
     constructing: bool;
     trackResources: bool;
     ownerScopes: HashMap<i64, i64>;
+    debug: DebugLocations;
 
-    init(nodes: i64, base: i64, resources: bool, tracksReads: bool, replay: ReplayMode, capturePath: Bytes) {
+    init(nodes: i64, base: i64, resources: bool, tracksReads: bool, replay: ReplayMode, capturePath: Bytes, debugPath: Bytes) {
         const branches = new CoreBranches();
         const functions = new HashMap<i64, i64> (nodes);
         const taskShapes = new HashMap<i64, i64> (nodes);
@@ -117,7 +119,20 @@ class ScalarLowering {
         self.constructing = false;
         self.trackResources = resources;
         self.ownerScopes = give ownerScopes;
+        self.debug = new DebugLocations(debugPath);
     }
+
+    public method debugEnabled(view self) -> bool { return self.debug.enabled(); }
+    public method debugScope(view self) -> i64 { return self.debug.scope(); }
+    public method debugLeaveScope(use self, previous: i64) { (use self.debug).leaveScope(previous); }
+    public method debugEnterCallable(use self, callable: i64) { (use self.debug).enterCallable(callable); }
+    public method debugBind(use self, name: i64, slot: i64, kind: ScalarType, identity: i64) {
+        (use self.debug).bind(name, slot, kind, identity);
+    }
+    public method debugMark(use self, instruction: i64, offset: i64) {
+        (use self.debug).mark(instruction, self.unitId, offset, self.activeHandlers);
+    }
+    public method exportDebug(view self, use destination: DebugLocations) { self.debug.copySourceTo(use destination); }
 
     public method label(use self) -> i64 { return (use self.branches).newLabel(); }
     public method bind(use self, view core: CoreProgram, label: i64) { (use self.branches).bind(view core, label); }
@@ -1433,7 +1448,10 @@ function lowerTry(view file: SourceFile, view tree: SyntaxTree, view facts: Scal
     (use lowering).bind(view core, handler);
     (use lowering).requireSlot(locals, node);
     emit(use core, CoreOperation.Mov, locals, coreResultSlot(), 0);
+    const previous = lowering.debugScope();
+    if (lowering.debugEnabled()) { (use lowering).debugBind(tree.second(node), locals, ScalarType.I64, -1); }
     lowerStatement(view file, view tree, view facts, use lowering, use core, tree.third(node), locals + 1, loop);
+    if (lowering.debugEnabled()) { (use lowering).debugLeaveScope(previous); }
     (use lowering).bind(view core, done);
 }
 
@@ -1467,13 +1485,18 @@ function lowerMatch(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
                 branchIfDifferent(use lowering, use core, locals, scratch, tag, next);
             }
         }
+        const previous = lowering.debugScope();
         let temporary = locals;
         if (isSumApplication(identity) && tree.third(pattern) >= 0) {
             const field = sumPayloadField(facts.sumKind(identity));
             emit(use core, CoreOperation.RecordGet, locals, locals, field);
+            if (lowering.debugEnabled()) {
+                (use lowering).debugBind(tree.third(pattern), locals, facts.representation(pattern), facts.typeIdentity(pattern));
+            }
             temporary = temporary + 1;
         }
         lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(arm), temporary, loop);
+        if (lowering.debugEnabled()) { (use lowering).debugLeaveScope(previous); }
         if (following >= 0) {
             (use lowering).jump(use core, done);
             (use lowering).bind(view core, next);
@@ -1583,6 +1606,7 @@ function restoreTaskArguments(view tree: SyntaxTree, view facts: ScalarFacts, us
         if (facts.access(operand) === ObjectAccess.Take) {
             emit(use core, CoreOperation.Mov, next, slot, 0);
             bindOwner(view tree, view facts, use lowering, use core, restored, next, lowering.scope());
+            debugBind(use lowering, view tree, view facts, restored, next);
             next = next + 1;
             restored = tree.next(restored);
         }
@@ -1616,7 +1640,10 @@ function lowerTaskMatch(view file: SourceFile, view tree: SyntaxTree, view facts
     (use lowering).enterTaskScope(view core, task);
     emit(use core, CoreOperation.Mov, locals, coreResultSlot(), 0);
     detachTaskArguments(view tree, view facts, view lowering, use core, launch, arguments);
+    const previous = lowering.debugScope();
+    debugBind(use lowering, view tree, view facts, task, locals);
     lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(started), arguments, loop);
+    if (lowering.debugEnabled()) { (use lowering).debugLeaveScope(previous); }
     (use lowering).checkTaskExit(view core, lowering.scope(), task);
     (use lowering).leaveTaskScope();
     (use lowering).endHandler(use core);
@@ -1634,17 +1661,28 @@ function lowerTaskMatch(view file: SourceFile, view tree: SyntaxTree, view facts
     emit(use core, CoreOperation.Endtry, 0, 0, 0);
     emit(use core, CoreOperation.Mov, locals, coreResultSlot(), 0);
     (use lowering).enterScope();
+    debugBind(use lowering, view tree, view facts, tree.first(notStarted), locals);
     const restored = restoreTaskArguments(view tree, view facts, use lowering, use core, launch, notStarted, arguments);
     lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(notStarted), restored, loop);
+    if (lowering.debugEnabled()) { (use lowering).debugLeaveScope(previous); }
     releaseScope(view lowering, use core, lowering.scope());
     (use lowering).leaveScope();
     (use lowering).bind(view core, done);
 }
 
+function debugBind(use lowering: ScalarLowering, view tree: SyntaxTree, view facts: ScalarFacts, binding: i64, slot: i64) {
+    if (!lowering.debugEnabled()) { return; }
+    (use lowering).debugBind(tree.first(binding), slot, facts.representation(binding), facts.typeIdentity(binding));
+}
+
 function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, locals: i64, loop: LoopLabels) {
     const kind = tree.kind(node);
+    if (lowering.debugEnabled() && kind !== SyntaxKind.Block && kind !== SyntaxKind.Import && kind !== SyntaxKind.Reexport && !unitDeclaration(kind)) {
+        (use lowering).debugMark(core.instructionCount(), tree.start(node));
+    }
     if (kind === SyntaxKind.Block) {
+        const previous = lowering.debugScope();
         (use lowering).enterScope();
         let slot = locals;
         let child = tree.first(node);
@@ -1655,9 +1693,11 @@ function lowerStatement(view file: SourceFile, view tree: SyntaxTree, view facts
         }
         releaseScope(view lowering, use core, lowering.scope());
         (use lowering).leaveScope();
+        if (lowering.debugEnabled()) { (use lowering).debugLeaveScope(previous); }
     } else if (kind === SyntaxKind.Const || kind === SyntaxKind.Let) {
         lowerValue(view file, view tree, view facts, use lowering, use core, tree.second(node), locals);
         if (facts.ownerBinding(node) >= 0) { bindOwner(view tree, view facts, use lowering, use core, node, locals, lowering.scope()); }
+        debugBind(use lowering, view tree, view facts, node, locals);
     } else if (kind === SyntaxKind.Assign) {
         const place = tree.first(node);
         const value = tree.second(node);
@@ -1908,12 +1948,14 @@ function lowerTransitionEpilogue(view facts: ScalarFacts, use lowering: ScalarLo
 function lowerCallable(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, use entries: List<i64>, node: i64, loop: LoopLabels) {
     (use lowering).beginFunction(view core, node);
+    if (lowering.debugEnabled()) { (use lowering).debugEnterCallable(node); }
     const first = core.instructionCount();
     (use entries).append(first);
     const constructor = tree.kind(node) === SyntaxKind.Constructor;
     (use lowering).constructorBody(constructor);
     let parameterSlot = coreFirstArgumentSlot();
     if (constructor) {
+        if (lowering.debugEnabled()) { (use lowering).debugBind(-1, parameterSlot, ScalarType.I64, facts.typeIdentity(node)); }
         let field = tree.third(facts.typeIdentity(node));
         while (field >= 0 && tree.kind(field) === SyntaxKind.Field) {
             (use lowering).startOwner(view core, field, true);
@@ -1924,6 +1966,7 @@ function lowerCallable(view file: SourceFile, view tree: SyntaxTree, view facts:
     let parameter = tree.first(callableSignature(view tree, node));
     while (parameter >= 0) {
         if (facts.ownerBinding(parameter) >= 0) { bindOwner(view tree, view facts, use lowering, use core, parameter, parameterSlot, 1); }
+        debugBind(use lowering, view tree, view facts, parameter, parameterSlot);
         parameterSlot = parameterSlot + 1;
         parameter = tree.next(parameter);
     }
@@ -2010,12 +2053,13 @@ function lowerNativeWorker(view facts: ScalarFacts, use core: CoreProgram, decla
     emit(use core, CoreOperation.Ret, 0, 0, 0);
 }
 
-export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts,
-    use core: CoreProgram, use entries: List<i64>, replay: ReplayMode, capturePath: Bytes, view bindings: OracleBindings) -> UnitDiagnostic {
+export function lowerScalarProgram(use debug: DebugLocations, view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts,
+    use core: CoreProgram, use entries: List<i64>, view replayRequest: ReplayRequest, view bindings: OracleBindings) -> UnitDiagnostic {
     let base = 0;
     if (usesResultSlot(view tree, view facts)) { base = coreFirstArgumentSlot(); }
+    const replay = replayRequest.mode();
     const lowering = new ScalarLowering(tree.count() + facts.dispatchTargetCount(), base, usesOwnedResourceRuntime(view tree, view facts),
-        facts.tracksStateReads(), replay, capturePath);
+        facts.tracksStateReads(), replay, replayRequest.path(), debug.path());
     const nativeWorkers = new List<i64> (tree.count());
     const noLoop = LoopLabels { head: -1, exit: -1, handlers: 0, scope: 0 };
     let unit = 0;
@@ -2156,6 +2200,7 @@ export function lowerScalarProgram(view units: SourceUnits, view tree: SyntaxTre
         (use lowering).finishTraceInput(view tree, view facts, use core, use entries);
         (use lowering).finishReplay(view units, view tree, view facts, use core, use entries);
         lowering.resolve(use core);
+        if (debug.enabled()) { lowering.exportDebug(use debug); }
         return lowering.checkOwners(view units, view tree, view core, view entries);
     } catch (error) {
         const node = lowering.exhaustedNode();

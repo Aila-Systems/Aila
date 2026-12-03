@@ -16,6 +16,11 @@ run compiler-tests native/aila test -p ailac --timeout-ms 120000
 run stdlib-tests native/aila test -p stdlib --timeout-ms 120000
 run core sh native/check-core.sh "$AILAC"
 run compiler-diagnostics sh native/check-compiler-diagnostics.sh "$AILAC"
+if command -v gdb >/dev/null; then
+    run debug-map python3 native/check-debug-map.py "$AILAC"
+else
+    printf '%s\n' 'NOT_RUN debug-map (GDB unavailable)'
+fi
 run compiler-capacity sh native/check-capacity.sh "$AILAC"
 run units sh native/check-units.sh "$AILAC"
 run asm python3 native/check-asm.py
