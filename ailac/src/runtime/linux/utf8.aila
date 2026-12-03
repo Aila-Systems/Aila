@@ -2,13 +2,18 @@ import { coreSlotBytes } from "../../core/slots.aila";
 import { MachineCode } from "../../machine/code.aila";
 import { RuntimeCondition, RuntimeMachine, RuntimeRegister } from "./runtime_machine.aila";
 
+// Subtract the continuation marker so the caller can use the payload bits.
+function checkContinuation(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    (view machine).subtractImmediate(use code, RuntimeRegister.Flags, 0x80);
+    (view machine).compareImmediate(use code, RuntimeRegister.Flags, 0x3f);
+    (view machine).branch(use code, RuntimeCondition.Above, invalid);
+}
+
 // The decoder has already proved that every selected byte is inside the span.
 function emitContinuation(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
     (view machine).addImmediate(use code, RuntimeRegister.Scope, 1);
     (view machine).loadByteAt(use code, RuntimeRegister.Flags, RuntimeRegister.Value, RuntimeRegister.Scope);
-    (view machine).subtractImmediate(use code, RuntimeRegister.Flags, 0x80);
-    (view machine).compareImmediate(use code, RuntimeRegister.Flags, 0x3f);
-    (view machine).branch(use code, RuntimeCondition.Above, invalid);
+    checkContinuation(use code, view machine, invalid);
     (view machine).shiftLeftByCount(use code, RuntimeRegister.Temporary);
     (view machine).add(use code, RuntimeRegister.Temporary, RuntimeRegister.Flags);
 }
@@ -88,37 +93,102 @@ function emitDecode(use code: MachineCode, view machine: RuntimeMachine, entry: 
     (view machine).returnToCaller(use code);
 }
 
+// Argument is the sequence start and remains available to the error path.
+// The caller has proved that all continuation bytes lie in the span.
+function emitCheckedOctet(use code: MachineCode, view machine: RuntimeMachine, offset: i64, invalid: i64) {
+    (view machine).loadByte(use code, RuntimeRegister.Flags, RuntimeRegister.Argument, offset);
+    checkContinuation(use code, view machine, invalid);
+}
+
+// E0 and F0 require a larger second byte to avoid overlong encodings.
+// ED and F4 require a smaller one to exclude surrogates and values past U+10FFFF.
+function emitRestrictedLead(use code: MachineCode, view machine: RuntimeMachine, low: i64, high: i64, boundary: i64, invalid: i64) {
+    const upperLead = (use code).newLabel();
+    const ordinary = (use code).newLabel();
+    (view machine).compareImmediate(use code, RuntimeRegister.Temporary, low);
+    (view machine).branch(use code, RuntimeCondition.NotEqual, upperLead);
+    (view machine).compareImmediate(use code, RuntimeRegister.Flags, boundary);
+    (view machine).branch(use code, RuntimeCondition.Below, invalid);
+    (view machine).jump(use code, ordinary);
+    (use code).bind(upperLead);
+    (view machine).compareImmediate(use code, RuntimeRegister.Temporary, high);
+    (view machine).branch(use code, RuntimeCondition.NotEqual, ordinary);
+    (view machine).compareImmediate(use code, RuntimeRegister.Flags, boundary);
+    (view machine).branch(use code, RuntimeCondition.AtLeast, invalid);
+    (use code).bind(ordinary);
+}
+
+function emitSequenceCheck(use code: MachineCode, view machine: RuntimeMachine, width: i64, invalid: i64, next: i64) {
+    (view machine).address(use code, RuntimeRegister.Parent, RuntimeRegister.Argument, width);
+    (view machine).compare(use code, RuntimeRegister.Parent, RuntimeRegister.Next);
+    (view machine).branch(use code, RuntimeCondition.Above, invalid);
+    emitCheckedOctet(use code, view machine, 1, invalid);
+    if (width === 3) { emitRestrictedLead(use code, view machine, 0xe0, 0xed, 0x20, invalid); }
+    else if (width === 4) { emitRestrictedLead(use code, view machine, 0xf0, 0xf4, 0x10, invalid); }
+    let offset = 2;
+    while (offset < width) {
+        emitCheckedOctet(use code, view machine, offset, invalid);
+        offset = offset + 1;
+    }
+    (view machine).move(use code, RuntimeRegister.Argument, RuntimeRegister.Parent);
+    (view machine).jump(use code, next);
+}
+
+function emitMultibyteCheck(use code: MachineCode, view machine: RuntimeMachine, invalid: i64, next: i64) {
+    const twoBytes = (use code).newLabel();
+    const threeBytes = (use code).newLabel();
+    (view machine).compareImmediate(use code, RuntimeRegister.Temporary, 0xc2);
+    (view machine).branch(use code, RuntimeCondition.Below, invalid);
+    (view machine).compareImmediate(use code, RuntimeRegister.Temporary, 0xe0);
+    (view machine).branch(use code, RuntimeCondition.Below, twoBytes);
+    (view machine).compareImmediate(use code, RuntimeRegister.Temporary, 0xf0);
+    (view machine).branch(use code, RuntimeCondition.Below, threeBytes);
+    (view machine).compareImmediate(use code, RuntimeRegister.Temporary, 0xf4);
+    (view machine).branch(use code, RuntimeCondition.Above, invalid);
+    emitSequenceCheck(use code, view machine, 4, invalid, next);
+    (use code).bind(threeBytes);
+    emitSequenceCheck(use code, view machine, 3, invalid, next);
+    (use code).bind(twoBytes);
+    emitSequenceCheck(use code, view machine, 2, invalid, next);
+}
+
 // Value and Next describe a validated span. Return -1 or the invalid leading byte's offset.
 export function emitUtf8Runtime(use code: MachineCode, view machine: RuntimeMachine, scan: i64, decode: i64) {
     const loop = (use code).newLabel();
-    const scalar = (use code).newLabel();
+    const multibyte = (use code).newLabel();
+    const oneAscii = (use code).newLabel();
     const valid = (use code).newLabel();
     const invalid = (use code).newLabel();
     (use code).bind(scan);
-    (view machine).immediate(use code, RuntimeRegister.Argument, 0);
+    (view machine).move(use code, RuntimeRegister.Argument, RuntimeRegister.Value);
+    (view machine).add(use code, RuntimeRegister.Next, RuntimeRegister.Value);
     (view machine).alignLoopEntry(use code);
     (use code).bind(loop);
+    (view machine).compare(use code, RuntimeRegister.Argument, RuntimeRegister.Next);
+    (view machine).branch(use code, RuntimeCondition.Equal, valid);
+    (view machine).loadByte(use code, RuntimeRegister.Temporary, RuntimeRegister.Argument, 0);
+    (view machine).compareImmediate(use code, RuntimeRegister.Temporary, 0x80);
+    (view machine).branch(use code, RuntimeCondition.AtLeast, multibyte);
     (view machine).move(use code, RuntimeRegister.Count, RuntimeRegister.Next);
     (view machine).subtract(use code, RuntimeRegister.Count, RuntimeRegister.Argument);
-    (view machine).branch(use code, RuntimeCondition.Equal, valid);
     (view machine).compareImmediate(use code, RuntimeRegister.Count, coreSlotBytes());
-    (view machine).branch(use code, RuntimeCondition.Below, scalar);
-    (view machine).move(use code, RuntimeRegister.Count, RuntimeRegister.Value);
-    (view machine).add(use code, RuntimeRegister.Count, RuntimeRegister.Argument);
-    (view machine).load(use code, RuntimeRegister.Temporary, RuntimeRegister.Count, 0);
+    (view machine).branch(use code, RuntimeCondition.Below, oneAscii);
+    (view machine).load(use code, RuntimeRegister.Temporary, RuntimeRegister.Argument, 0);
     (view machine).immediate(use code, RuntimeRegister.Flags, u64Bits(0x8080808080808080u64));
     (view machine).testBits(use code, RuntimeRegister.Temporary, RuntimeRegister.Flags);
-    (view machine).branch(use code, RuntimeCondition.NotEqual, scalar);
+    (view machine).branch(use code, RuntimeCondition.NotEqual, oneAscii);
     (view machine).addImmediate(use code, RuntimeRegister.Argument, coreSlotBytes());
     (view machine).jump(use code, loop);
-    (use code).bind(scalar);
-    emitDecodedScalar(use code, view machine, invalid);
-    (view machine).add(use code, RuntimeRegister.Argument, RuntimeRegister.Frame);
+    (use code).bind(oneAscii);
+    (view machine).addImmediate(use code, RuntimeRegister.Argument, 1);
     (view machine).jump(use code, loop);
+    (use code).bind(multibyte);
+    emitMultibyteCheck(use code, view machine, invalid, loop);
     (use code).bind(valid);
     (view machine).immediate(use code, RuntimeRegister.Value, -1);
     (view machine).returnToCaller(use code);
     (use code).bind(invalid);
+    (view machine).subtract(use code, RuntimeRegister.Argument, RuntimeRegister.Value);
     (view machine).move(use code, RuntimeRegister.Value, RuntimeRegister.Argument);
     (view machine).returnToCaller(use code);
     emitDecode(use code, view machine, decode);
