@@ -1086,6 +1086,7 @@ def check_native_buffer(profile, work, verifier, opcodes, *, target=X86_TARGET, 
         expect(run(verifier, "--optimize", *arguments), 0, stdout=erased)
         expect(run(verifier, "--link-optimized", target, image, "-1", "-1", "-1", *arguments), 0)
         expect(run(*runner, image), 0, stdout=b"A")
+    check_reissued_buffer(work, verifier, opcodes, target=target, runner=runner)
     for capacity, status in ((-1, -2101), (1024**3, -12)):
         sections = (
             ("main", *setup, ("lit", 3, capacity),
@@ -1123,6 +1124,36 @@ def check_native_buffer(profile, work, verifier, opcodes, *, target=X86_TARGET, 
     expect(run(*runner, image, cwd=work), 0, stdout=b"A")
     print(f"{profile}: buffered pipes and directory reads match expected output PASS", flush=True)
     check_native_file_streams(profile, work, verifier, opcodes, target=target, runner=runner)
+
+
+def check_reissued_buffer(work, verifier, opcodes, *, target, runner):
+    allocate, length, at, append, freeze, grow = 0, 1, 3, 5, 7, 8
+    image = work / "reissued-buffer"
+    offset_mask = 2**35 - 8
+    _, arguments = lower_sections(opcodes,
+        ("main", ("record_mark", 10), ("lit", 4, 1), ("buffer_call", 2, 4, allocate),
+         ("track_resource", 2, 1, 1), ("release_scope", 1), ("record_rewind", 10),
+         ("buffer_call", 7, 4, allocate), ("eq", 6, 2, 7), ("jz", 6, "first-reissue"), "fail"),
+        ("first-reissue", ("lit64", 13, offset_mask & (2**32 - 1), offset_mask >> 32),
+         ("uand", 6, 7, 13), ("eq", 6, 2, 6), ("jz", 6, "bad"),
+         ("try", "stale-first", 0), ("buffer_call", 1, 2, length), "endtry", "fail"),
+        ("stale-first", ("lit", 6, -2102), ("eq", 6, 0, 6), ("jz", 6, "bad"),
+         ("track_resource", 7, 1, 1), ("lit", 8, 65), ("buffer_call", 1, 7, append),
+         ("record_allocate", 1, 2), ("lit", 8, 33), ("buffer_call", 5, 7, grow),
+         ("eq", 6, 7, 5), ("jz", 6, "bad"), ("lit", 8, 0),
+         ("buffer_call", 1, 7, at), ("write", 1), ("buffer_call", 9, 7, freeze),
+         ("release_scope", 1), ("buffer_call", 11, 4, allocate),
+         ("eq", 6, 7, 11), ("jz", 6, "second-reissue"), "fail"),
+        ("second-reissue", ("uand", 6, 11, 13), ("eq", 6, 2, 6), ("jz", 6, "bad"),
+         ("try", "stale-second", 0), ("buffer_call", 1, 7, length), "endtry", "fail"),
+        ("stale-second", ("lit", 6, -2102), ("eq", 6, 0, 6), ("jz", 6, "bad"),
+         ("lit", 12, 66), ("buffer_call", 1, 11, append), ("lit", 12, 0),
+         ("buffer_call", 1, 11, at), ("write", 1), ("lit", 3, 0),
+         ("bytes_at", 1, 9, 3), ("write", 1), "halt"),
+        ("bad", "fail"),
+    )
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image), 0, stdout=b"ABA")
 
 
 def check_native_file_streams(profile, work, verifier, opcodes, *, target, runner, suffix=""):

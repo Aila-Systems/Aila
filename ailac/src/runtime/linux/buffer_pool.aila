@@ -1,8 +1,103 @@
-import { bufferBackingOffset } from "../../core/buffer_values.aila";
+import { bufferBackingOffset, bufferDescriptorFields, bufferDescriptorMarker, bufferGenerationOffset } from "../../core/buffer_values.aila";
 import { bytesLengthOffset } from "../../core/byte_values.aila";
+import { recordFieldOffset } from "../../core/record_values.aila";
+import { resourceFieldOffset, resourceNextField, resourceTagField, retiredResourceMarker } from "../../core/resource_layout.aila";
+import { coreSlotBytes } from "../../core/slots.aila";
 import { MachineCode } from "../../machine/code.aila";
-import { freeBufferBacking, recordArenaBase } from "./layout.aila";
-import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "./runtime_machine.aila";
+import { freeBufferBacking, freeBufferRecords, recordArenaBase, resourceArenaFloor } from "./layout.aila";
+import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register, emitArenaAddress } from "./runtime_machine.aila";
+
+// Generation zero uses an aligned arena offset. Reissued headers carry a
+// generation in bits 35 through 62 and identify buffers with the low-bit tag.
+function bufferHandleTag() -> i64 { return 3; }
+function bufferGenerationShift() -> i64 { return 35; }
+function bufferOffsetLimit() -> i64 { return 34359738368i64; }
+function maximumBufferGeneration() -> i64 { return 268435455; }
+
+export function branchIfPackedBuffer(use code: MachineCode, view machine: RuntimeMachine, packed: i64) {
+    (view machine).immediate(use code, Register.Temporary, coreSlotBytes() - 1);
+    (view machine).bitAnd(use code, Register.Temporary, Register.Value);
+    (view machine).compareImmediate(use code, Register.Temporary, bufferHandleTag());
+    (view machine).branch(use code, Condition.Equal, packed);
+}
+
+// A freshly allocated handle needs only the offset for its first attachment.
+export function emitFreshBufferOffset(use code: MachineCode, view machine: RuntimeMachine) {
+    const packed = (use code).newLabel();
+    const done = (use code).newLabel();
+    branchIfPackedBuffer(use code, view machine, packed);
+    (view machine).jump(use code, done);
+    (use code).bind(packed);
+    (view machine).immediate(use code, Register.Temporary, bufferOffsetLimit() - coreSlotBytes());
+    (view machine).bitAnd(use code, Register.Value, Register.Temporary);
+    (use code).bind(done);
+}
+
+// Value receives the aligned offset, Frame the generation. The original
+// operation arguments in Argument, Scope and Parent are preserved.
+export function emitUnpackBuffer(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    const packed = (use code).newLabel();
+    const done = (use code).newLabel();
+    branchIfPackedBuffer(use code, view machine, packed);
+    (view machine).immediate(use code, Register.Frame, 0);
+    (view machine).jump(use code, done);
+    (use code).bind(packed);
+    (view machine).move(use code, Register.Frame, Register.Value);
+    (view machine).immediate(use code, Register.Count, bufferGenerationShift());
+    (view machine).shiftRightByCount(use code, Register.Frame);
+    (view machine).compareImmediate(use code, Register.Frame, 1);
+    (view machine).branch(use code, Condition.Below, invalid);
+    (view machine).compareImmediate(use code, Register.Frame, maximumBufferGeneration());
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).immediate(use code, Register.Temporary, bufferOffsetLimit() - coreSlotBytes());
+    (view machine).bitAnd(use code, Register.Value, Register.Temporary);
+    (use code).bind(done);
+}
+
+export function emitBufferAddress(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    emitUnpackBuffer(use code, view machine, invalid);
+    (view machine).move(use code, Register.Owner, Register.Value);
+    (view machine).recordAddress(use code, invalid);
+    (view machine).compareImmediate(use code, Register.Count, bufferDescriptorFields());
+    (view machine).branch(use code, Condition.NotEqual, invalid);
+    (view machine).load(use code, Register.Temporary, Register.Value, resourceFieldOffset(resourceTagField()));
+    (view machine).compareImmediate(use code, Register.Temporary, bufferDescriptorMarker());
+    (view machine).branch(use code, Condition.NotEqual, invalid);
+    (view machine).load(use code, Register.Count, Register.Value, bufferGenerationOffset());
+    (view machine).compare(use code, Register.Count, Register.Frame);
+    (view machine).branch(use code, Condition.NotEqual, invalid);
+}
+
+// Keep recyclable descriptor headers across a record rewind. The mutable
+// backing stays in the ordinary arena and can be discarded at a rewind.
+export function emitPinBufferRecord(use code: MachineCode, view machine: RuntimeMachine, context: Register) {
+    const done = (use code).newLabel();
+    (view machine).immediate(use code, Register.Temporary, bufferOffsetLimit());
+    (view machine).compare(use code, Register.Value, Register.Temporary);
+    (view machine).branch(use code, Condition.AtLeast, done);
+    (view machine).address(use code, Register.Temporary, Register.Value, recordFieldOffset(bufferDescriptorFields()));
+    (view machine).store(use code, Register.Temporary, context, resourceArenaFloor());
+    (use code).bind(done);
+}
+
+// Value names a reusable header; Frame receives its next generation.
+export function emitClaimBufferRecord(use code: MachineCode, view machine: RuntimeMachine) {
+    emitArenaAddress(use code, view machine, Register.Count, Register.Value);
+    (view machine).load(use code, Register.Next, Register.Count, resourceFieldOffset(resourceNextField()));
+    (view machine).store(use code, Register.Next, Register.State, freeBufferRecords());
+    (view machine).immediate(use code, Register.Next, 0);
+    (view machine).store(use code, Register.Next, Register.Count, resourceFieldOffset(resourceNextField()));
+    (view machine).load(use code, Register.Frame, Register.Count, bufferGenerationOffset());
+    (view machine).addImmediate(use code, Register.Frame, 1);
+}
+
+// Value carries the aligned offset and Frame the nonzero issued generation.
+export function emitPackBuffer(use code: MachineCode, view machine: RuntimeMachine) {
+    (view machine).immediate(use code, Register.Count, bufferGenerationShift());
+    (view machine).shiftLeftByCount(use code, Register.Frame);
+    (view machine).add(use code, Register.Value, Register.Frame);
+    (view machine).addImmediate(use code, Register.Value, bufferHandleTag());
+}
 
 // Owner is a retired descriptor address. Its immutable Bytes payload, if
 // transferred by freeze, has already been detached. A free payload's length
@@ -19,5 +114,26 @@ export function emitCacheBufferBacking(use code: MachineCode, view machine: Runt
     (view machine).store(use code, Register.Scope, Register.State, freeBufferBacking());
     (view machine).immediate(use code, Register.Count, 0);
     (view machine).store(use code, Register.Count, Register.Owner, bufferBackingOffset());
+    (use code).bind(done);
+}
+
+// Owner points to an unlinked, childless header. Preserve Value, Argument
+// and Next for the surrounding cleanup walk.
+export function emitRetireBufferRecord(use code: MachineCode, view machine: RuntimeMachine) {
+    const done = (use code).newLabel();
+    (view machine).immediate(use code, Register.Temporary, retiredResourceMarker());
+    (view machine).store(use code, Register.Temporary, Register.Owner, resourceFieldOffset(resourceTagField()));
+    (view machine).load(use code, Register.Frame, Register.Owner, bufferGenerationOffset());
+    (view machine).compareImmediate(use code, Register.Frame, maximumBufferGeneration());
+    (view machine).branch(use code, Condition.AtLeast, done);
+    (view machine).load(use code, Register.Count, Register.State, recordArenaBase());
+    (view machine).move(use code, Register.Scope, Register.Owner);
+    (view machine).subtract(use code, Register.Scope, Register.Count);
+    (view machine).immediate(use code, Register.Temporary, bufferOffsetLimit());
+    (view machine).compare(use code, Register.Scope, Register.Temporary);
+    (view machine).branch(use code, Condition.AtLeast, done);
+    (view machine).load(use code, Register.Count, Register.State, freeBufferRecords());
+    (view machine).store(use code, Register.Count, Register.Owner, resourceFieldOffset(resourceNextField()));
+    (view machine).store(use code, Register.Scope, Register.State, freeBufferRecords());
     (use code).bind(done);
 }
