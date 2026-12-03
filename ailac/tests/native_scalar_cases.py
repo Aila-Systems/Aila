@@ -223,6 +223,60 @@ while (cells < 70) {
 }
 write("sequential");
 """, (), b"", 0, b"sequential", b""),
+    ("matched scalar returns preserve values, ownership and unwind", """
+import { appendByte, bufferByteAt } from "std/bytes";
+
+function choose(take buffer: Buffer<Byte>, value: i64, rejected: bool, fault: bool) -> Result<i64, i64> {
+    appendByte(use buffer, 65);
+    if (fault) { throw -37; }
+    if (rejected) { return Result<i64, i64>.Err(value); }
+    return Result<i64, i64>.Ok(value);
+}
+
+function consume(value: i64, rejected: bool, fault: bool) -> i64 {
+    const buffer = Buffer.bytes(1);
+    const result = choose(give buffer, value, rejected, fault);
+    match result {
+        Err(reason) { memory[800] = 1; return reason; }
+        Ok(actual) { memory[800] = 2; return actual; }
+    }
+}
+
+function stored(value: i64, rejected: bool) -> Result<i64, i64> {
+    if (rejected) { return Result<i64, i64>.Err(value); }
+    return Result<i64, i64>.Ok(value);
+}
+
+function consumeStored(value: i64) -> i64 {
+    match stored(value, false) {
+        Ok(actual) { return actual; }
+        Err(reason) { throw reason; }
+    }
+}
+
+const smallest = -9223372036854775808i64;
+const largest = 9223372036854775807i64;
+const retained = Buffer.bytes(1);
+appendByte(use retained, 71);
+if (consume(smallest, true, false) !== smallest || memory[800] !== 1) { fail(); }
+if (consume(largest, false, false) !== largest || memory[800] !== 2) { fail(); }
+try { consume(largest, true, true); fail(); }
+catch (reason) { if (reason !== -37 || memory[800] !== 2) { throw reason; } }
+if (bufferByteAt(use retained, 0) !== 71) { fail(); }
+if (consumeStored(smallest) !== smallest) { fail(); }
+
+const saved = stored(largest, true);
+match saved {
+    Err(reason) { if (reason !== largest) { fail(); } }
+    Ok(actual) { fail(); }
+}
+if (consume(smallest, false, false) !== smallest) { fail(); }
+match saved {
+    Ok(actual) { fail(); }
+    Err(reason) { if (reason !== largest) { fail(); } }
+}
+write("scalar result");
+""", (), b"", 0, b"scalar result", b""),
     ("dispatch and resource calls restore their caller on unwind", """
 import { appendByte, bufferByteAt } from "std/bytes";
 protocol Choice { method evaluate(view self, value: i64) -> i64; }

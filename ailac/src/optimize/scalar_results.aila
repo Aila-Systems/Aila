@@ -1,0 +1,336 @@
+import { BitSet } from "std/specialized-collections";
+import { CoreBlocks, CoreEdge, continuationEdge, entersIndependentFrame, targetEdge, targetInstruction } from "../core/flow.aila";
+import { HandlerAnalysis, localHandlerTarget } from "../core/handlers.aila";
+import { CoreOperation, CoreSlotEffect, CoreTransfer, instructionOpcode, instructionOperation,
+    instructionSlotEffect, instructionTransfer } from "../core/instructions.aila";
+import { collectionMaximumLength } from "../core/collection_layout.aila";
+import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
+import { resultPayloadField, resultTagField } from "../core/record_values.aila";
+import { coreResultSlot, coreSlotCount } from "../core/slots.aila";
+import { firstSumTag, secondSumTag } from "../types/sums.aila";
+import { copyResultAlias, discardResultAlias, hasResultAlias, resultAliasesDie, resultSlotBit } from "./result_aliases.aila";
+
+record ResultReturn { allocation: i64; tagStore: i64; payloadStore: i64; copy: i64; returnAt: i64; tag: i64; }
+record ResultMatch { tagRead: i64; firstRead: i64; secondRead: i64; }
+record EntryRange { first: i64; limit: i64; }
+record ResultCaller { call: i64; next: i64; caller: EntryRange; }
+
+class ResultEdges {
+    incoming: HashMap<i64, i64>;
+    targets: BitSet;
+    rejected: BitSet;
+    calls: List<ResultCaller>;
+    heads: HashMap<i64, i64>;
+
+    init(instructions: i64) {
+        self.incoming = new HashMap<i64, i64> (collectionMaximumLength());
+        self.targets = new BitSet(instructions);
+        self.rejected = new BitSet(instructions);
+        self.calls = new List<ResultCaller> (collectionMaximumLength());
+        self.heads = new HashMap<i64, i64> (collectionMaximumLength());
+    }
+
+    public method countAt(view self, at: i64) -> i64 {
+        match self.incoming.get(at) {
+            Some(count) { return count; }
+            None { return 0; }
+        }
+    }
+
+    public method addTarget(use self, at: i64) {
+        const count = self.countAt(at);
+        (use self.incoming).put(at, count + 1);
+        (use self.targets).insert(at);
+    }
+
+    public method hasTarget(view self, at: i64) -> bool { return self.targets.contains(at) !== 0; }
+    public method reject(use self, at: i64) { (use self.rejected).insert(at); }
+    public method rejectedAt(view self, at: i64) -> bool { return self.rejected.contains(at) !== 0; }
+
+    public method head(view self, target: i64) -> i64 {
+        match self.heads.get(target) {
+            Some(head) { return head; }
+            None { return -1; }
+        }
+    }
+
+    public method addCall(use self, target: i64, at: i64, caller: EntryRange) {
+        const previous = self.head(target);
+        (use self.heads).put(target, self.calls.length());
+        (use self.calls).append(ResultCaller { call: at, next: previous, caller: caller });
+    }
+
+    public method callAt(view self, index: i64) -> ResultCaller { return self.calls.at(index); }
+}
+
+function rangeAt(view entries: List<i64>, at: i64, size: i64) -> EntryRange {
+    let low = 0;
+    let high = entries.length();
+    while (low < high) {
+        const middle = (low + high) / 2;
+        if (entries.at(middle) <= at) { low = middle + 1; }
+        else { high = middle; }
+    }
+    let first = 0;
+    let limit = size;
+    if (low > 0) { first = entries.at(low - 1); }
+    if (low < entries.length()) { limit = entries.at(low); }
+    return EntryRange { first: first, limit: limit };
+}
+
+function collectEdges(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
+    view entries: List<i64>, use edges: ResultEdges) {
+    const size = program.instructionCount();
+    let index = 0;
+    while (index < entries.length()) {
+        const first = entries.at(index);
+        (use edges).addTarget(first);
+        if (first === 0 || (handlers.context(blocks.blockAt(first - 1)) >= 0 &&
+            continuationEdge(instructionTransfer(program.opcode(first - 1))) !== CoreEdge.None)) {
+            (use edges).reject(first);
+        }
+        index = index + 1;
+    }
+    let caller = rangeAt(view entries, 0, size);
+    let at = 0;
+    while (at < size) {
+        if (at === caller.limit) { caller = rangeAt(view entries, at, size); }
+        const opcode = program.opcode(at);
+        const edge = targetEdge(instructionTransfer(opcode));
+        if (edge !== CoreEdge.None) {
+            const target = targetInstruction(view program, at);
+            (use edges).addTarget(target);
+            if (edge === CoreEdge.Apply && instructionOperation(opcode) === CoreOperation.Invoke) {
+                (use edges).addCall(target, at, caller);
+            }
+            if (entersIndependentFrame(edge)) {
+                if (instructionOperation(opcode) !== CoreOperation.Invoke) {
+                    (use edges).reject(rangeAt(view entries, target, size).first);
+                } else if (target > caller.first && target < caller.limit) { (use edges).reject(caller.first); }
+                else {
+                    const callee = rangeAt(view entries, target, size);
+                    if (target !== callee.first) { (use edges).reject(callee.first); }
+                }
+            } else if (target < caller.first || target >= caller.limit) {
+                (use edges).reject(rangeAt(view entries, target, size).first);
+            }
+        }
+        at = at + 1;
+    }
+}
+
+function operation(view program: CoreProgram, at: i64) -> CoreOperation { return instructionOperation(program.opcode(at)); }
+
+function beforeInstruction(view program: CoreProgram, view edges: ResultEdges, at: i64, first: i64) -> i64 {
+    let previous = at - 1;
+    while (previous >= first && operation(view program, previous) === CoreOperation.ErasedTypeOp) {
+        if (edges.hasTarget(previous)) { return -1; }
+        previous = previous - 1;
+    }
+    if (previous < first || edges.hasTarget(previous)) { return -1; }
+    return previous;
+}
+
+function returnShape(view program: CoreProgram, view edges: ResultEdges, ret: i64, first: i64) -> Option<ResultReturn> {
+    let copy = beforeInstruction(view program, view edges, ret, first);
+    while (copy >= first) {
+        const op = operation(view program, copy);
+        if (op !== CoreOperation.ReleaseScope && op !== CoreOperation.Endtry) { break; }
+        copy = beforeInstruction(view program, view edges, copy, first);
+    }
+    if (copy < first || operation(view program, copy) !== CoreOperation.Mov ||
+        program.operand(copy, Field.First) !== coreResultSlot()) { return Option<ResultReturn>.None; }
+    const handle = program.operand(copy, Field.Second);
+    const payload = beforeInstruction(view program, view edges, copy, first);
+    if (payload < first || operation(view program, payload) !== CoreOperation.RecordPut ||
+        program.operand(payload, Field.First) !== handle || program.operand(payload, Field.Third) !== resultPayloadField() ||
+        program.operand(payload, Field.Second) === handle) { return Option<ResultReturn>.None; }
+    let at = beforeInstruction(view program, view edges, payload, first);
+    while (at >= first && payload - at < coreSlotCount()) {
+        if (operation(view program, at) === CoreOperation.RecordPut) {
+            const tagValue = beforeInstruction(view program, view edges, at, first);
+            if (program.operand(at, Field.First) !== handle || program.operand(at, Field.Third) !== resultTagField() ||
+                tagValue < first || operation(view program, tagValue) !== CoreOperation.Lit ||
+                program.operand(tagValue, Field.First) !== program.operand(at, Field.Second) ||
+                program.operand(tagValue, Field.First) === handle) { return Option<ResultReturn>.None; }
+            const tag = program.operand(tagValue, Field.Second);
+            if (tag !== firstSumTag() && tag !== secondSumTag()) { return Option<ResultReturn>.None; }
+            let allocation = tagValue - 1;
+            while (allocation >= first && operation(view program, allocation) === CoreOperation.ErasedTypeOp) {
+                if (edges.hasTarget(allocation)) { return Option<ResultReturn>.None; }
+                allocation = allocation - 1;
+            }
+            if (allocation < first || operation(view program, allocation) !== CoreOperation.RecordAllocate ||
+                program.operand(allocation, Field.First) !== handle ||
+                program.operand(allocation, Field.Second) !== resultPayloadField() + 1) { return Option<ResultReturn>.None; }
+            return Option<ResultReturn>.Some(ResultReturn { allocation: allocation, tagStore: at, payloadStore: payload,
+                copy: copy, returnAt: ret, tag: tag });
+        }
+        const opcode = program.opcode(at);
+        const effect = instructionSlotEffect(opcode);
+        const op = instructionOperation(opcode);
+        if (op !== CoreOperation.Lit && op !== CoreOperation.Lit64 && effect !== CoreSlotEffect.Unary &&
+            effect !== CoreSlotEffect.Binary) {
+            return Option<ResultReturn>.None;
+        }
+        if (program.operand(at, Field.First) === handle ||
+            (effect !== CoreSlotEffect.WriteFirst && program.operand(at, Field.Second) === handle) ||
+            (effect === CoreSlotEffect.Binary && program.operand(at, Field.Third) === handle)) {
+            return Option<ResultReturn>.None;
+        }
+        at = beforeInstruction(view program, view edges, at, first);
+    }
+    return Option<ResultReturn>.None;
+}
+
+function nextPlain(view program: CoreProgram, view edges: ResultEdges, at: i64, limit: i64) -> i64 {
+    let next = at + 1;
+    while (next < limit && !edges.hasTarget(next) && operation(view program, next) === CoreOperation.ErasedTypeOp) {
+        next = next + 1;
+    }
+    if (next >= limit || edges.hasTarget(next)) { return -1; }
+    return next;
+}
+
+function payloadRead(view program: CoreProgram, view edges: ResultEdges, target: i64, expectedEdges: i64, aliases: u64,
+    limit: i64) -> i64 {
+    if (target < 0 || target >= limit || edges.countAt(target) !== expectedEdges) { return -1; }
+    let at = target;
+    if (operation(view program, at) === CoreOperation.ErasedTypeOp) {
+        at = nextPlain(view program, view edges, at, limit);
+    }
+    if (at < 0 || operation(view program, at) !== CoreOperation.RecordGet ||
+        program.operand(at, Field.Third) !== resultPayloadField() ||
+        !hasResultAlias(aliases, program.operand(at, Field.Second))) { return -1; }
+    return at;
+}
+
+function liveFallthrough(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis, target: i64) -> bool {
+    if (target <= 0 || handlers.context(blocks.blockAt(target - 1)) < 0) { return false; }
+    return continuationEdge(instructionTransfer(program.opcode(target - 1))) !== CoreEdge.None;
+}
+
+function matchShape(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
+    view edges: ResultEdges, caller: ResultCaller) -> Option<ResultMatch> {
+    const limit = caller.caller.limit;
+    let aliases = resultSlotBit(coreResultSlot());
+    let tag = nextPlain(view program, view edges, caller.call, limit);
+    while (tag >= 0 && tag - caller.call <= coreSlotCount() && operation(view program, tag) === CoreOperation.Mov) {
+        aliases = copyResultAlias(aliases, program.operand(tag, Field.First), program.operand(tag, Field.Second));
+        tag = nextPlain(view program, view edges, tag, limit);
+    }
+    if (tag < 0 || tag - caller.call > coreSlotCount() || operation(view program, tag) !== CoreOperation.RecordGet ||
+        program.operand(tag, Field.Third) !== resultTagField() ||
+        !hasResultAlias(aliases, program.operand(tag, Field.Second))) { return Option<ResultMatch>.None; }
+    const tagSlot = program.operand(tag, Field.First);
+    aliases = discardResultAlias(aliases, tagSlot);
+    const branch = nextPlain(view program, view edges, tag, limit);
+    if (branch < 0 || operation(view program, branch) !== CoreOperation.Jz ||
+        program.operand(branch, Field.First) !== tagSlot) { return Option<ResultMatch>.None; }
+    const zero = targetInstruction(view program, branch);
+    if (zero <= branch || zero >= limit || liveFallthrough(view program, view blocks, view handlers, zero)) {
+        return Option<ResultMatch>.None;
+    }
+    let other = branch + 1;
+    let otherEdges = 0;
+    const jump = nextPlain(view program, view edges, branch, limit);
+    if (jump >= 0 && operation(view program, jump) === CoreOperation.Jmp) {
+        other = targetInstruction(view program, jump);
+        if (other <= jump || other >= limit || liveFallthrough(view program, view blocks, view handlers, other)) {
+            return Option<ResultMatch>.None;
+        }
+        otherEdges = 1;
+    }
+    const first = payloadRead(view program, view edges, zero, 1, aliases, limit);
+    const second = payloadRead(view program, view edges, other, otherEdges, aliases, limit);
+    if (first < 0 || second < 0 || first === second) { return Option<ResultMatch>.None; }
+    const firstAliases = discardResultAlias(aliases, program.operand(first, Field.First));
+    const secondAliases = discardResultAlias(aliases, program.operand(second, Field.First));
+    if (!resultAliasesDie(view program, view blocks, view handlers, caller.caller.first, limit, first + 1, firstAliases) ||
+        !resultAliasesDie(view program, view blocks, view handlers, caller.caller.first, limit, second + 1, secondAliases)) {
+        return Option<ResultMatch>.None;
+    }
+    return Option<ResultMatch>.Some(ResultMatch { tagRead: tag, firstRead: first, secondRead: second });
+}
+
+function writeScalarReturn(use program: CoreProgram, placement: ResultReturn) {
+    const erased = instructionOpcode(CoreOperation.ErasedTypeOp);
+    const payload = program.operand(placement.payloadStore, Field.Second);
+    (use program).replaceInstruction(placement.allocation, erased, 0, 0, 0);
+    (use program).replaceInstruction(placement.tagStore, erased, 0, 0, 0);
+    (use program).replaceInstruction(placement.payloadStore, erased, 0, 0, 0);
+    (use program).replaceInstruction(placement.copy, instructionOpcode(CoreOperation.Mov), coreResultSlot(), payload, 0);
+    (use program).replaceInstruction(placement.returnAt, instructionOpcode(CoreOperation.ReturnResult), placement.tag, 0, 0);
+}
+
+function readScalarPayload(use program: CoreProgram, at: i64) {
+    const destination = program.operand(at, Field.First);
+    const source = program.operand(at, Field.Second);
+    if (destination === source) {
+        (use program).replaceInstruction(at, instructionOpcode(CoreOperation.ErasedTypeOp), 0, 0, 0);
+    } else { (use program).replaceInstruction(at, instructionOpcode(CoreOperation.Mov), destination, source, 0); }
+}
+
+function promoteEntry(use program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
+    view edges: ResultEdges, body: EntryRange) {
+    let link = edges.head(body.first);
+    if (link < 0 || edges.rejectedAt(body.first)) { return; }
+    const returns = new List<ResultReturn> (collectionMaximumLength());
+    let block = blocks.blockAt(body.first);
+    while (block < blocks.count() && blocks.start(block) < body.limit) {
+        const at = blocks.end(block) - 1;
+        if (handlers.context(block) >= 0 && instructionTransfer(program.opcode(at)) === CoreTransfer.Return) {
+            if (operation(view program, at) !== CoreOperation.Ret || edges.hasTarget(at)) { return; }
+            match returnShape(view program, view edges, at, body.first) {
+                Some(placement) {
+                    if (localHandlerTarget(view program, view blocks, view handlers, placement.allocation) >= 0) { return; }
+                    (use returns).append(placement);
+                }
+                None { return; }
+            }
+        }
+        block = block + 1;
+    }
+    if (returns.length() === 0) { return; }
+    const matches = new List<ResultMatch> (collectionMaximumLength());
+    while (link >= 0) {
+        const caller = edges.callAt(link);
+        match matchShape(view program, view blocks, view handlers, view edges, caller) {
+            Some(site) { (use matches).append(site); }
+            None { return; }
+        }
+        link = caller.next;
+    }
+    let index = 0;
+    while (index < returns.length()) {
+        writeScalarReturn(use program, returns.at(index));
+        index = index + 1;
+    }
+    index = 0;
+    while (index < matches.length()) {
+        const site = matches.at(index);
+        const tag = program.operand(site.tagRead, Field.First);
+        (use program).replaceInstruction(site.tagRead, instructionOpcode(CoreOperation.SaveResultTag), tag, 0, 0);
+        readScalarPayload(use program, site.firstRead);
+        readScalarPayload(use program, site.secondRead);
+        index = index + 1;
+    }
+}
+
+// Each return and every effective caller must agree on the representation.
+// The tag is read at the immediate match, before any subsequent invocation.
+export function promoteScalarResults(use program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
+    view entries: List<i64>) {
+    if (entries.length() === 0) { return; }
+    const size = program.instructionCount();
+    const edges = new ResultEdges(size);
+    collectEdges(view program, view blocks, view handlers, view entries, use edges);
+    let index = 0;
+    while (index < entries.length()) {
+        const first = entries.at(index);
+        let limit = size;
+        if (index + 1 < entries.length()) { limit = entries.at(index + 1); }
+        promoteEntry(use program, view blocks, view handlers, view edges, EntryRange { first: first, limit: limit });
+        index = index + 1;
+    }
+}

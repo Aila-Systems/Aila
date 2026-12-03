@@ -1,0 +1,119 @@
+import { maxU64 } from "std/u64";
+import { bufferArgumentCount, bufferForeignOperation } from "../core/buffer_operations.aila";
+import { CoreBlocks, CoreEdge, continuationEdge, targetEdge, targetInstruction } from "../core/flow.aila";
+import { HandlerAnalysis, localHandlerTarget } from "../core/handlers.aila";
+import { CoreOperation, CoreSlotEffect, CoreTransfer, instructionMayRaise, instructionOperation,
+    instructionSlotEffect, instructionTransfer } from "../core/instructions.aila";
+import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
+import { coreResultSlot, coreSlotCount } from "../core/slots.aila";
+
+export function resultSlotBit(slot: i64) -> u64 { return u64ShiftLeft(1u64, slot); }
+export function hasResultAlias(aliases: u64, slot: i64) -> bool { return u64And(aliases, resultSlotBit(slot)) !== 0u64; }
+export function discardResultAlias(aliases: u64, slot: i64) -> u64 {
+    return u64And(aliases, u64Xor(maxU64(), resultSlotBit(slot)));
+}
+
+export function copyResultAlias(aliases: u64, destination: i64, source: i64) -> u64 {
+    if (hasResultAlias(aliases, source)) { return u64Or(aliases, resultSlotBit(destination)); }
+    return discardResultAlias(aliases, destination);
+}
+
+record Effects { reads: u64; writes: u64; }
+record AliasStep { at: i64; aliases: u64; }
+
+function argumentBits(first: i64, count: i64) -> u64 {
+    if (count < 0 || count >= coreSlotCount() || first + count > coreSlotCount()) { return maxU64(); }
+    return u64ShiftLeft(u64ShiftLeft(1u64, count) - 1u64, first);
+}
+
+function effects(view program: CoreProgram, at: i64) -> Effects {
+    const opcode = program.opcode(at);
+    const op = instructionOperation(opcode);
+    const effect = instructionSlotEffect(opcode);
+    if (effect === CoreSlotEffect.None || op === CoreOperation.ReleaseScope ||
+        op === CoreOperation.Try || op === CoreOperation.Endtry || op === CoreOperation.Halt || op === CoreOperation.Fail) {
+        return Effects { reads: 0u64, writes: 0u64 };
+    }
+    if (op === CoreOperation.Ret || op === CoreOperation.ReturnResult) {
+        return Effects { reads: resultSlotBit(coreResultSlot()), writes: 0u64 };
+    }
+    const first = program.operand(at, Field.First);
+    if (effect === CoreSlotEffect.ReadFirst || op === CoreOperation.TrackResource ||
+        op === CoreOperation.ReleaseResource || op === CoreOperation.Throw ||
+        op === CoreOperation.Write || op === CoreOperation.Diag) {
+        return Effects { reads: resultSlotBit(first), writes: 0u64 };
+    }
+    if (effect === CoreSlotEffect.WriteFirst || op === CoreOperation.RecordAllocate || op === CoreOperation.Read ||
+        op === CoreOperation.SaveResultTag) {
+        return Effects { reads: 0u64, writes: resultSlotBit(first) };
+    }
+    const second = program.operand(at, Field.Second);
+    if (effect === CoreSlotEffect.Unary || effect === CoreSlotEffect.CheckedUnary) {
+        return Effects { reads: resultSlotBit(second), writes: resultSlotBit(first) };
+    }
+    if (op === CoreOperation.RecordPut || op === CoreOperation.Store) {
+        return Effects { reads: u64Or(resultSlotBit(first), resultSlotBit(second)), writes: 0u64 };
+    }
+    const third = program.operand(at, Field.Third);
+    if (effect === CoreSlotEffect.Binary || effect === CoreSlotEffect.CheckedBinary) {
+        return Effects { reads: u64Or(resultSlotBit(second), resultSlotBit(third)), writes: resultSlotBit(first) };
+    }
+    if (op === CoreOperation.Invoke) {
+        return Effects { reads: argumentBits(second, third), writes: resultSlotBit(coreResultSlot()) };
+    }
+    if (op === CoreOperation.BufferCall && !bufferForeignOperation(third)) {
+        return Effects { reads: argumentBits(second, bufferArgumentCount(third)), writes: resultSlotBit(first) };
+    }
+    return Effects { reads: maxU64(), writes: 0u64 };
+}
+
+function queueAlias(use pending: List<AliasStep>, at: i64, aliases: u64) {
+    if (aliases !== 0u64) { (use pending).append(AliasStep { at: at, aliases: aliases }); }
+}
+
+// Once the first match has read its payload, remaining copies of the old
+// handle may stay in slots until overwritten. None may be observed, including
+// along an unwind edge. Merge alias masks at joins to account for every path.
+export function resultAliasesDie(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
+    first: i64, limit: i64, start: i64, remaining: u64) -> bool {
+    const proofLimit = 256;
+    const pending = new List<AliasStep> (3 * proofLimit + 1);
+    const visited = new HashMap<i64, u64> (proofLimit);
+    queueAlias(use pending, start, remaining);
+    let head = 0;
+    while (head < pending.length()) {
+        const step = pending.at(head);
+        const at = step.at;
+        if (at < first || at >= limit || head >= proofLimit) { return false; }
+        head = head + 1;
+        let earlier = 0u64;
+        match visited.get(at) {
+            Some(mask) { earlier = mask; }
+            None {}
+        }
+        const aliases = u64Or(earlier, step.aliases);
+        if (aliases === earlier) { continue; }
+        (use visited).put(at, aliases);
+        const opcode = program.opcode(at);
+        const transfer = instructionTransfer(opcode);
+        const op = instructionOperation(opcode);
+        let surviving = aliases;
+        if (op === CoreOperation.Mov) {
+            surviving = copyResultAlias(aliases, program.operand(at, Field.First), program.operand(at, Field.Second));
+        } else {
+            const access = effects(view program, at);
+            if (u64And(aliases, access.reads) !== 0u64) { return false; }
+            surviving = u64And(aliases, u64Xor(maxU64(), access.writes));
+        }
+        if (instructionMayRaise(opcode)) {
+            const handler = localHandlerTarget(view program, view blocks, view handlers, at);
+            if (handler >= 0) { queueAlias(use pending, handler, discardResultAlias(aliases, coreResultSlot())); }
+        }
+        const edge = targetEdge(transfer);
+        if (edge === CoreEdge.Jump || edge === CoreEdge.Branch) {
+            queueAlias(use pending, targetInstruction(view program, at), surviving);
+        }
+        if (continuationEdge(transfer) !== CoreEdge.None) { queueAlias(use pending, at + 1, surviving); }
+    }
+    return true;
+}
