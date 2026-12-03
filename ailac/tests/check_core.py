@@ -522,8 +522,18 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
         (
             (("main", ("lit", 1, 0), ("lit", 63, 42), ("invoke", "outer", 1, 1), ("process_exit", 63)),
              ("outer", ("invoke", "effect", 1, 1), "ret"),
-             ("effect", ("lit", 63, 99), ("load", 0, 1), "ret")),
+             ("effect", ("lit", 63, 99), ("argv", 0, 1, 1), "ret")),
             ("outer", "effect"), (), 42,
+        ),
+        # A checked load can unwind after earlier slot and raw-memory writes.
+        (
+            (("main", ("lit", 1, -1), ("lit", 2, 0), ("lit", 63, 40), ("try", "recover", 0)),
+             ("invoke", ("invoke", "memory", 1, 2), ("lit", 63, 99), "endtry", "fail"),
+             ("recover", ("lit", 5, -1004), ("eq", 6, 0, 5), ("jz", 6, "wrong-fault"),
+              ("load", 5, 2), ("add", 0, 5, 63), ("process_exit", 0)),
+             ("wrong-fault", "fail"),
+             ("memory", ("lit", 63, 2), ("store", 2, 63), ("load", 0, 1), "ret")),
+            ("memory",), (("invoke", 0, high_slot),), 42,
         ),
     )
     image = work / f"guarded-call-frames{suffix}"
