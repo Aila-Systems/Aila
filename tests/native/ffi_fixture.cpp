@@ -1,3 +1,4 @@
+#include <cfenv>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
@@ -34,6 +35,14 @@ extern "C" double cpp_mixed_sum(std::int32_t integer, float first, double second
 extern "C" float cpp_f32(float value) noexcept
 {
     return -value;
+}
+
+extern "C" std::int32_t cpp_take_inexact() noexcept
+{
+    const bool inexact = (std::fetestexcept(FE_INEXACT) & FE_INEXACT) != 0;
+    if (std::feclearexcept(FE_INEXACT) != 0)
+        return -1;
+    return inexact;
 }
 
 extern "C" std::uint64_t cpp_sum_eight(

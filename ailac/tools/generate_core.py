@@ -75,6 +75,7 @@ SLOT_EFFECTS = {
     "binary": ("Binary", (0, 1, 2)),
     "checked-unary": ("CheckedUnary", (0, 1)),
     "checked-binary": ("CheckedBinary", (0, 1, 2)),
+    "required-unary": ("RequiredUnary", (0, 1)),
 }
 
 
@@ -128,8 +129,8 @@ def load_catalog(spec=SPEC):
                 raise ValueError(f"slot effects must account for exceptional and ownership edges for {name}")
             if checked_slots and transfer != "next":
                 raise ValueError(f"checked slot writes must fall through on success: {name}")
-            if slot_effect in {"write-first", "unary", "binary"} and transfer != "next":
-                raise ValueError(f"removable instruction changes control flow: {name}")
+            if slot_effect in {"write-first", "unary", "binary", "required-unary"} and transfer != "next":
+                raise ValueError(f"slot producer must fall through: {name}")
             expected_slots = SLOT_EFFECTS[slot_effect][1]
             actual_slots = tuple(i for i, role in enumerate(lowered) if role == "slot")
             if expected_slots is not None and actual_slots != expected_slots:

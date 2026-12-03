@@ -413,6 +413,10 @@ def check_dead_slots(work, verifier, opcodes, *, target=X86_TARGET, runner=(), s
           ("div", 8, 2, 3), ("mov", 1, 8), ("lit", 8, 0), "endtry", ("process_exit", 1),
           ("process_exit", 1)), b"5\n", 99, ()),
         ((("try", 4, 0), ("call", 5), "endtry", "halt", ("process_exit", 63), ("lit", 63, 42)), b"", 42, ()),
+        ((("lit", 1, 16777217), ("mov", 2, 1), ("i64f32", 3, 2),
+          ("lit", 4, 0), ("process_exit", 4)), b"1\n", 0, ()),
+        ((("lit64", 1, 1, 2097152), ("mov", 2, 1), ("i64f64", 3, 2), ("mov", 4, 3),
+          ("lit64", 5, 0, 0x43400000), ("eq", 6, 4, 5), ("process_exit", 6)), b"1\n3\n", 1, ()),
         ((("lit", 1, 1), ("lit", 2, 0), ("argv", 3, 1, 2), ("out", 2), ("try", 7, 0),
           ("lit", 63, 42), "halt", ("process_exit", 63)), b"", 42, ("absent/output",)),
     )
