@@ -1,0 +1,75 @@
+import { maxU64 } from "std/u64";
+import { CoreBlocks, CoreEdge, continuationEdge, targetEdge, targetInstruction } from "../core/flow.aila";
+import { HandlerAnalysis } from "../core/handlers.aila";
+import { CoreOperation, CoreSlotEffect, CoreTransfer, instructionMayRaise, instructionOpcode, instructionSlotEffect,
+    instructionTransfer } from "../core/instructions.aila";
+import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
+import { coreResultSlot } from "../core/slots.aila";
+import { slotReads, slotWrites } from "./dead_slots.aila";
+
+function bit(slot: i64) -> u64 { return u64ShiftLeft(1u64, slot); }
+function without(slots: u64, removed: u64) -> u64 { return u64And(slots, u64Xor(maxU64(), removed)); }
+function exitBlockLimit() -> i64 { return 64; }
+
+// Every outgoing path must overwrite the tracked slots before reading them.
+// Revisiting a block only has work for slots absent from its previous visits.
+function follow(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
+    use visited: HashMap<i64, u64>, block: i64, scratch: u64) -> bool {
+    if (block < 0 || block >= blocks.count()) { return false; }
+    let remaining = scratch;
+    match visited.get(block) {
+        Some(previous) {
+            remaining = without(scratch, previous);
+            if (remaining === 0u64) { return true; }
+            (use visited).put(block, u64Or(scratch, previous));
+        }
+        None {
+            if (visited.length() === exitBlockLimit()) { return false; }
+            (use visited).put(block, scratch);
+        }
+    }
+    const end = blocks.end(block);
+    let at = blocks.start(block);
+    while (at < end) {
+        const opcode = program.opcode(at);
+        const effect = instructionSlotEffect(opcode);
+        let reads = slotReads(view program, at, effect);
+        let writes = slotWrites(view program, at, effect);
+        if (opcode === instructionOpcode(CoreOperation.Ret)) {
+            return u64And(remaining, bit(coreResultSlot())) === 0u64;
+        }
+        if (instructionMayRaise(opcode) || effect === CoreSlotEffect.Opaque) {
+            // Framed returns and inherited faults restore the caller's slots.
+            // A local catcher can still observe the original slot values.
+            if (!handlers.inheritsHandler(block)) { return false; }
+            if (opcode === instructionOpcode(CoreOperation.Load)) {
+                reads = bit(program.operand(at, Field.Second));
+                writes = bit(program.operand(at, Field.First));
+            } else if (opcode === instructionOpcode(CoreOperation.Store)) {
+                reads = u64Or(bit(program.operand(at, Field.First)), bit(program.operand(at, Field.Second)));
+            } else { return false; }
+        }
+        if (u64And(remaining, reads) !== 0u64) { return false; }
+        remaining = without(remaining, writes);
+        if (remaining === 0u64) { return true; }
+        at = at + 1;
+    }
+    const transfer = instructionTransfer(program.opcode(end - 1));
+    if (targetEdge(transfer) !== CoreEdge.None) {
+        const next = blocks.blockAt(targetInstruction(view program, end - 1));
+        if (!follow(view program, view blocks, view handlers, use visited, next, remaining)) { return false; }
+    }
+    if (continuationEdge(transfer) !== CoreEdge.None) {
+        return follow(view program, view blocks, view handlers, use visited, block + 1, remaining);
+    }
+    return transfer === CoreTransfer.Jump;
+}
+
+// The caller excludes programs with shared-slot calls and opaque external
+// entry points. Other operations retain the conservative slot effects.
+export function unobservedLoopExit(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
+    exit: i64, scratch: u64) -> bool {
+    if (scratch === 0u64) { return true; }
+    const visited = new HashMap<i64, u64> (exitBlockLimit());
+    return follow(view program, view blocks, view handlers, use visited, blocks.blockAt(exit), scratch);
+}

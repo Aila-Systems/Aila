@@ -1088,6 +1088,49 @@ def check_counter_ranges(work, verifier, opcodes, *, target=X86_TARGET, runner=(
     print(f"{target}: counter range proof preserves boundary errors, reset and alternate entries PASS", flush=True)
 
 
+def check_full_raw_sums(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"full-raw-sums{suffix}"
+    for mode, completed, expected in (
+        ("dead", True, 65), ("overwritten", True, 67), ("live", False, 33),
+        ("handler", False, 33), ("shared-branch", False, 33), ("shared-call", False, 33),
+        ("header-write", False, 11),
+    ):
+        header = (("mov", 9, 3), ("lit", 3, 11)) if mode == "header-write" else ()
+        accumulation = 9 if mode == "header-write" else 3
+        setup = (("try", "caught"),) if mode == "handler" else ()
+        if mode == "shared-call":
+            call = (("call", "worker"), ("process_exit", 6))
+        else:
+            call = (("invoke", "worker", 1, 0), ("process_exit", 0))
+        extra = ()
+        result = (("mov", 0, 3), "ret")
+        if mode == "overwritten":
+            result = (("lit", 6, 2), ("add", 0, 3, 6), "ret")
+        elif mode == "live":
+            result = (("mov", 0, 6), "ret")
+        elif mode == "handler":
+            result = (("lit", 8, -1), ("load", 8, 8), "endtry", "fail")
+            extra = (("caught", ("mov", 0, 6), "ret"),)
+        elif mode == "shared-branch":
+            result = (("jz", 10, "reads-last"), ("lit", 6, 2), ("add", 0, 3, 6), "ret")
+            extra = (("reads-last", ("mov", 0, 6), "ret"),)
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("lit", 1, 0), ("lit", 2, 32), ("store", 1, 2), ("lit", 1, 1), ("lit", 2, 33), ("store", 1, 2),
+             *call),
+            ("worker", ("lit", 1, 0), ("lit", 2, 2), ("lit", 3, 0), ("lit", 10, 0), *setup),
+            ("loop", *header, ("lt", 4, 1, 2), ("jz", 4, "exit"), ("load", 6, 1), ("add", 3, accumulation, 6),
+             ("add_immediate", 7, 6, 1), ("store", 1, 7), ("add_immediate", 1, 1, 1), ("jmp", "loop")),
+            ("exit", *result), *extra,
+        )
+        flags = ("--entry", str(labels["worker"]))
+        report = f'{labels["loop"]}\n'.encode() if completed else b""
+        expect(run(verifier, "--full-sums", *arguments, *flags), 0, stdout=report)
+        for link in ("--link", "--link-optimized"):
+            expect(run(verifier, link, target, image, "-1", "-1", "-1", *arguments, *flags), 0)
+            expect(run(*runner, image), expected)
+    print(f"{target}: full raw loops preserve escaped slots, handlers and the last condition PASS", flush=True)
+
+
 def check_lowered(profile, work, catalog):
     flags = ("--release",) if profile == "release" else ()
     verifier = build_lowered_verifier(work, flags)
@@ -1098,6 +1141,7 @@ def check_lowered(profile, work, catalog):
     check_inverted_comparisons(work, verifier, opcodes)
     check_conditional_updates(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
+    check_full_raw_sums(work, verifier, opcodes)
     check_scalar_result_entries(work, verifier, opcodes)
     wrapper = work / "utf8-wrapper"
     expect(run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
@@ -9293,6 +9337,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_inverted_comparisons(work, verifier, opcodes, target=target, runner=runner)
     check_conditional_updates(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
+    check_full_raw_sums(work, verifier, opcodes, target=target, runner=runner)
     check_native_records(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_bytes(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_buffer(profile, work, verifier, opcodes, target=target, runner=runner)

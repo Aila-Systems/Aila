@@ -1,13 +1,15 @@
+import { maxU64 } from "std/u64";
 import { bufferForeignOperation } from "../core/buffer_operations.aila";
 import { LoopPlans } from "../core/loop_plans.aila";
 import { SequentialSum, SumSource, noCellIncrement } from "../core/sequential_sum.aila";
 import { CoreBlocks } from "../core/flow.aila";
 import { HandlerAnalysis, localHandlerTarget } from "../core/handlers.aila";
-import { CoreOperation, instructionOperation } from "../core/instructions.aila";
+import { CoreOperation, instructionOpcode, instructionOperation } from "../core/instructions.aila";
 import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
 import { sequenceAt } from "../core/sequence_operations.aila";
 import { coreMemoryCells, coreResultSlot, coreSlotCount } from "../core/slots.aila";
 import { LoopExpressions, otherAddend } from "./loop_expressions.aila";
+import { unobservedLoopExit } from "./loop_exit_slots.aila";
 import { returnsUtf8Width, scalarTokenField } from "./utf8_walk.aila";
 
 record LoopLoad { value: i64; index: i64; tokenField: i64; }
@@ -91,10 +93,10 @@ function readsElement(op: CoreOperation, selector: i64) -> bool {
 }
 
 // The fast loop sums a consecutive range and can update raw cells.
-// The final iteration uses the original Core.
-// Thus all temporary slots attain exactly the values visible at the old exit.
+// The original final iteration preserves scratch slots unless the exit
+// proof shows they are unobservable and the condition preserves the results.
 function analyzeSequentialSum(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
-    use plans: LoopPlans, head: i64, tail: i64) {
+    use plans: LoopPlans, head: i64, tail: i64, finish: bool) {
     let pc = head;
     let loads = 0;
     let invokes = 0;
@@ -108,6 +110,7 @@ function analyzeSequentialSum(view program: CoreProgram, view blocks: CoreBlocks
     if (!utf8 && (loads < 1 || loads > 2 || invokes !== 0)) { return; }
     const graph = new LoopExpressions(tail - head);
     let condition = -1;
+    let headerWrites = 0u64;
     let load = -1;
     let indexLoad = -1;
     let updateAddress = -1;
@@ -122,6 +125,7 @@ function analyzeSequentialSum(view program: CoreProgram, view blocks: CoreBlocks
         const third = program.operand(pc, Field.Third);
         if (op === CoreOperation.Jz && condition < 0 && second === tail + 1) {
             condition = (use graph).read(first);
+            headerWrites = graph.writtenSlots();
         } else if (op === CoreOperation.Load && condition >= 0) {
             // A local catcher can observe loop temporaries at the faulting
             // instruction. Keep the original frame layout for that loop.
@@ -169,12 +173,37 @@ function analyzeSequentialSum(view program: CoreProgram, view blocks: CoreBlocks
     if (utf8 && !decodedWidth) { return; }
     recordSequentialSum(use plans, view graph, head, condition,
         LoopLoad { value: load, index: indexLoad, tokenField: tokenField }, updateAddress, updateValue);
+    if (!finish || !plans.hasSum(head)) { return; }
+    const plan = plans.sumAt(head);
+    if (plan.source() !== SumSource.RawCells) { return; }
+    const kept = u64Or(u64ShiftLeft(1u64, plan.index()), u64ShiftLeft(1u64, plan.total()));
+    if (u64And(headerWrites, kept) !== 0u64) { return; }
+    const scratch = u64And(graph.writtenSlots(), u64Xor(maxU64(), kept));
+    if (unobservedLoopExit(view program, view blocks, view handlers, tail + 1, scratch)) {
+        (use plan).finishAt(tail + 1);
+        (use plans).saveSum(head, view plan);
+    }
+}
+
+function hasUnframedCalls(view program: CoreProgram) -> bool {
+    const call = instructionOpcode(CoreOperation.Call);
+    const resource = instructionOpcode(CoreOperation.ResourceCall);
+    const buffer = instructionOpcode(CoreOperation.BufferCall);
+    let at = 0;
+    while (at < program.instructionCount()) {
+        const code = program.opcode(at);
+        if (code === call || code === resource ||
+            code === buffer && bufferForeignOperation(program.operand(at, Field.Third))) { return true; }
+        at = at + 1;
+    }
+    return false;
 }
 
 export function planSequentialSums(view program: CoreProgram, view blocks: CoreBlocks, view handlers: HandlerAnalysis,
-    use plans: LoopPlans, noForeignRuntime: bool) {
+    use plans: LoopPlans, noForeignRuntime: bool, debugMapped: bool) {
     let tail = 0;
     let wideRaw = noForeignRuntime;
+    const finish = noForeignRuntime && !debugMapped && !hasUnframedCalls(view program);
     while (tail < program.instructionCount()) {
         const operation = instructionOperation(program.opcode(tail));
         if (operation === CoreOperation.Spawn || operation === CoreOperation.SpawnValues ||
@@ -183,7 +212,7 @@ export function planSequentialSums(view program: CoreProgram, view blocks: CoreB
             const head = program.operand(tail, Field.First);
             // Bound the expression walk to short straight-line loop bodies.
             if (head < tail && tail - head <= coreSlotCount()) {
-                analyzeSequentialSum(view program, view blocks, view handlers, use plans, head, tail);
+                analyzeSequentialSum(view program, view blocks, view handlers, use plans, head, tail, finish);
             }
         }
         tail = tail + 1;
