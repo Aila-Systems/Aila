@@ -870,29 +870,43 @@ def check_record_inline(work, verifier, opcodes, *, target=X86_TARGET, runner=()
 def check_record_loop(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
     image = work / f"record-loop{suffix}"
     cases = (
-        (2, 3, False, True, b"BE"),
-        (1, 0, False, True, b"A\0"),
-        (1, 3, False, True, b"B\0"),
-        (2, 3, True, False, b'B"'),
+        (2, 3, "countdown", b"BE\x01"),
+        (2, 1, "countdown", b"B\x16\x01"),
+        (1, 0, "countdown", b"A\0A"),
+        (1, 3, "countdown", b"B\0\x03"),
+        (2, 3, "mutation", b'B"\x01'),
+        (2, 3, "ascending", b"BB\x02"),
     )
-    for fields, count, mutate, planned, expected in cases:
+    for fields, count, kind, expected in cases:
+        ascending = kind == "ascending"
         setup = [("record_allocate", 6, fields), ("lit", 7, 20), ("record_put", 6, 7, 0)]
         if fields == 2:
             setup.extend((("lit", 7, 1), ("record_put", 6, 7, 1)))
-        mutation = (("record_put", 6, 5, 0),) if mutate else ()
+        if ascending:
+            setup.append(("lit", 17, count))
+        mutation = (("record_put", 6, 5, 0),) if kind == "mutation" else ()
+        test = ("lt", 11, 5, 17) if ascending else ("lt", 11, 10, 5)
+        step = ("add" if ascending else "sub", 5, 5, 12)
         labels, arguments = lower_sections(opcodes,
-            ("main", *setup, ("lit", 4, 65), ("lit", 5, count), ("lit", 8, 0), ("lit", 12, 1), ("try", "caught", 0)),
-            ("head", ("lit", 10, 0), ("lt", 11, 10, 5), ("jz", 11, "exit")),
-            ("body", ("lit", 4, 66), ("mov", 14, 6), ("mov", 15, 5), ("invoke", "formula", 14, 2),
-             *mutation, ("add", 8, 8, 0), ("sub", 5, 5, 12), ("jmp", "head")),
-            ("exit", "endtry", ("write", 4), ("write", 8), "halt"),
-            ("caught", ("lit", 7, -22), ("eq", 7, 0, 7), ("jz", 7, "wrong-fault"), ("write", 4), ("write", 8), "halt"),
+            ("main", *setup, ("lit", 4, 65), ("lit", 5, 0 if ascending else count), ("lit", 8, 0), ("lit", 16, 65),
+             ("try", "caught", 0)),
+            ("head", ("lit", 10, 0), test, ("jz", 11, "exit")),
+            ("body", ("lit", 4, 66), ("mov", 14, 6), ("mov", 15, 5), ("mov", 16, 5), ("invoke", "formula", 14, 3),
+             *mutation, ("add", 8, 8, 0), ("lit", 12, 1), step, ("jmp", "head")),
+            ("exit", "endtry", ("write", 4), ("write", 8), ("write", 16), "halt"),
+            ("caught", ("lit", 7, -22), ("eq", 7, 0, 7), ("jz", 7, "wrong-fault"),
+             ("write", 4), ("write", 8), ("write", 16), "halt"),
             ("wrong-fault", "fail"),
             ("formula", ("record_get", 3, 1, 0), ("record_get", 4, 1, 1), ("add", 3, 3, 4), ("add", 0, 3, 2), "ret"))
         flags = (*arguments, "--entry", str(labels["formula"]))
         plan = run(verifier, "--optimize", *flags)
         assert plan.returncode == 0 and not plan.stderr, plan
-        assert (f'record-loop {labels["head"]}'.encode() in plan.stdout.splitlines()) == planned, plan.stdout
+        plans = [line for line in plan.stdout.splitlines() if line.startswith(b"record-loop")]
+        if kind == "mutation":
+            assert not plans, plan.stdout
+        else:
+            prefix = "record-loop" if ascending else "record-loop-final"
+            assert plans == [f'{prefix} {labels["head"]}'.encode()], plan.stdout
         for mode in ("--link", "--link-optimized"):
             expect(run(verifier, mode, target, image, "-1", "-1", "-1", *flags), 0)
             expect(run(*runner, image), 0, stdout=expected)

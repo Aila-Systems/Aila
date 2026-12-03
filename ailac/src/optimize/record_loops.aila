@@ -1,24 +1,102 @@
+import { maxU64 } from "std/u64";
 import { BitSet } from "std/specialized-collections";
 import { CallSlots, RecordSite } from "../core/call_slots.aila";
+import { InlineRecord, RecordSumTerm } from "../core/inline_record.aila";
 import { CoreOperation, CoreTransfer, instructionOperation, instructionSlotEffect, instructionTransfer } from "../core/instructions.aila";
 import { LoopPlans } from "../core/loop_plans.aila";
 import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
 import { coreResultSlot, coreSlotCount } from "../core/slots.aila";
-import { slotWrites } from "./dead_slots.aila";
+import { slotReads, slotWrites } from "./dead_slots.aila";
 import { pureScalar } from "./pure_scalar.aila";
 
-function loopInput(view program: CoreProgram, head: i64, call: i64, slot: i64) -> i64 {
+function bit(slot: i64) -> u64 { return u64ShiftLeft(1u64, slot); }
+function without(slots: u64, removed: u64) -> u64 { return u64And(slots, u64Xor(removed, maxU64())); }
+
+// Nonnegative origins are instructions. Negative origins name the slots
+// entering the scan; copies preserve the origin.
+function origin(view program: CoreProgram, head: i64, before: i64, slot: i64, call: i64) -> i64 {
     let source = slot;
-    let at = call;
+    let at = before;
     while (at > head) {
         at = at - 1;
+        if (at === call && source === coreResultSlot()) { return at; }
         const opcode = program.opcode(at);
-        if (u64And(slotWrites(view program, at, instructionSlotEffect(opcode)), u64ShiftLeft(1u64, source)) !== 0u64) {
-            if (instructionOperation(opcode) !== CoreOperation.Mov) { return -1; }
+        if (u64And(slotWrites(view program, at, instructionSlotEffect(opcode)), bit(source)) !== 0u64) {
+            if (instructionOperation(opcode) !== CoreOperation.Mov) { return at; }
             source = program.operand(at, Field.Second);
         }
     }
-    return source;
+    return -1 - source;
+}
+
+function literalAt(view program: CoreProgram, at: i64, value: i64) -> bool {
+    return at >= 0 && instructionOperation(program.opcode(at)) === CoreOperation.Lit && program.operand(at, Field.Second) === value;
+}
+
+function recordArgumentReads(view formula: InlineRecord, arguments: i64) -> u64 {
+    let inputs = 0u64;
+    let term = 0;
+    while (term < formula.count()) {
+        if (formula.kind(term) === RecordSumTerm.Argument) { inputs = u64Or(inputs, bit(arguments + formula.offset(term))); }
+        term = term + 1;
+    }
+    return inputs;
+}
+
+record ScalarLoopBody { inputs: u64; dead: u64; }
+
+function inspectScalarBody(view program: CoreProgram, body: i64, call: i64, tail: i64, arguments: u64) -> ScalarLoopBody {
+    let inputs = 0u64;
+    let writes = 0u64;
+    let at = body;
+    while (at < tail) {
+        const effect = instructionSlotEffect(program.opcode(at));
+        let reads = slotReads(view program, at, effect);
+        let defined = slotWrites(view program, at, effect);
+        if (at === call) { reads = arguments; defined = bit(coreResultSlot()); }
+        inputs = u64Or(inputs, without(reads, writes));
+        writes = u64Or(writes, defined);
+        at = at + 1;
+    }
+
+    // The original final iteration writes even the scratch slots. Before
+    // entering it, the fast loop only has to produce the next body's inputs.
+    let live = inputs;
+    let dead = 0u64;
+    at = tail;
+    while (at > body) {
+        at = at - 1;
+        const effect = instructionSlotEffect(program.opcode(at));
+        const defined = slotWrites(view program, at, effect);
+        if (at === call) { live = u64Or(without(live, bit(coreResultSlot())), arguments); }
+        else if (defined !== 0u64 && u64And(live, defined) === 0u64) { dead = u64Or(dead, bit(at - body)); }
+        else { live = u64Or(without(live, defined), slotReads(view program, at, effect)); }
+    }
+    return ScalarLoopBody { inputs: inputs, dead: dead };
+}
+
+function countdown(view program: CoreProgram, head: i64, test: i64, call: i64, tail: i64, inputs: u64) -> i64 {
+    if (test <= head) { return -1; }
+    const compare = test - 1;
+    if (instructionOperation(program.opcode(compare)) !== CoreOperation.Lt ||
+        program.operand(compare, Field.First) !== program.operand(test, Field.First) ||
+        !literalAt(view program, origin(view program, head, compare, program.operand(compare, Field.Second), -1), 0)) { return -1; }
+    const incoming = origin(view program, head, compare, program.operand(compare, Field.Third), -1);
+    if (incoming >= 0) { return -1; }
+    const counter = -1 - incoming;
+    let at = head;
+    while (at < test) {
+        const effect = instructionSlotEffect(program.opcode(at));
+        if (u64And(slotWrites(view program, at, effect), u64Or(inputs, bit(counter))) !== 0u64) { return -1; }
+        at = at + 1;
+    }
+
+    const body = test + 1;
+    const step = origin(view program, body, tail, counter, call);
+    if (step < body || instructionOperation(program.opcode(step)) !== CoreOperation.Sub ||
+        origin(view program, body, step, program.operand(step, Field.Second), call) !== incoming ||
+        !literalAt(view program, origin(view program, body, step, program.operand(step, Field.Third), call), 1)) { return -1; }
+    return counter;
 }
 
 // The only possible effect in the body is the validated scalar record reader.
@@ -27,7 +105,7 @@ function inspectRecordLoop(view program: CoreProgram, view calls: CallSlots, vie
     use loops: LoopPlans, head: i64, tail: i64) {
     let test = -1;
     let call = -1;
-    let writes = u64ShiftLeft(1u64, coreResultSlot());
+    let writes = bit(coreResultSlot());
     let at = head;
     while (at < tail) {
         if (at !== head && targets.contains(at)) { return; }
@@ -46,9 +124,12 @@ function inspectRecordLoop(view program: CoreProgram, view calls: CallSlots, vie
     }
     if (call < 0 || targets.contains(tail)) { return; }
     const formula = calls.inlineRecord(call);
-    const source = loopInput(view program, head, call, program.operand(call, Field.Second) + formula.recordInput());
-    if (source < 0 || u64And(writes, u64ShiftLeft(1u64, source)) !== 0u64) { return; }
-    (use loops).saveRecordReader(head, test, call, tail, source);
+    const arguments = program.operand(call, Field.Second);
+    const record = origin(view program, head, call, arguments + formula.recordInput(), -1);
+    if (record >= 0 || u64And(writes, bit(-1 - record)) !== 0u64) { return; }
+    const body = inspectScalarBody(view program, test + 1, call, tail, recordArgumentReads(view formula, arguments));
+    const counter = countdown(view program, head, test, call, tail, body.inputs);
+    (use loops).saveRecordReader(head, test, call, tail, -1 - record, counter, body.dead);
 }
 
 export function planRecordLoops(view program: CoreProgram, view calls: CallSlots, view targets: BitSet, use loops: LoopPlans) {
