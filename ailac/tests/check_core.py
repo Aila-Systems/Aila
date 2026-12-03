@@ -387,6 +387,10 @@ def check_native_file_reuse(profile, work, verifier, opcodes, *, target, runner,
 
 def check_dead_slots(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
     cases = (
+        ((("lit", 1, 11), ("mov", 2, 1), ("mov", 3, 2), ("lit", 1, 29),
+          ("add", 4, 3, 1), ("process_exit", 4)), b"1\n", 40, ()),
+        ((("try", 7, 0), ("lit", 2, 42), ("mov", 63, 2), ("lit", 2, 7), ("lit", 1, 0),
+          ("div", 5, 2, 1), "halt", ("process_exit", 63)), b"", 42, ()),
         ((("lit", 1, 5), ("lit", 2, 42), ("jmp", 5), ("mov", 3, 1), ("jmp", 5),
           ("lit", 2, 43), ("jz", 3, 3), ("lit", 63, 99), ("process_exit", 2)), b"1\n7\n", 43, ()),
         ((("try", 6, 0), ("lit", 63, 99), ("lit", 1, 7), ("lit", 2, 0),
