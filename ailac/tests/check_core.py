@@ -327,10 +327,23 @@ def build_lowered_verifier(work, flags):
     return verifier
 
 
+def native_file_descriptor(handle, descriptor, scratch):
+    marker, descriptor_field, generation_field = -2, 7, 8
+    generation, handle_shift, handle_tag = 1, 35, 2
+    packed_generation = (generation << handle_shift) + handle_tag
+    return (
+        ("record_allocate", handle, generation_field + 1),
+        ("lit", scratch, marker), ("record_put", handle, scratch, 0),
+        ("record_put", handle, descriptor, descriptor_field),
+        ("lit", scratch, generation), ("record_put", handle, scratch, generation_field),
+        ("lit64", scratch, packed_generation & (2**32 - 1), packed_generation >> 32),
+        ("add", handle, handle, scratch),
+    )
+
+
 def check_owned_resource_diagnostics(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
-    marker, descriptor_field, file_kind, write_token = -2, 7, 2, 29
-    setup = (("record_allocate", 1, descriptor_field + 1), ("lit", 2, marker), ("record_put", 1, 2, 0),
-             ("lit", 2, 2**31 - 1), ("record_put", 1, 2, descriptor_field), ("file_call", 4, 1, write_token))
+    file_kind, write_token = 2, 29
+    setup = (("lit", 2, 2**31 - 1), *native_file_descriptor(1, 2, 3), ("file_call", 4, 1, write_token))
     diagnostic = b"error closing an owned file during cleanup\n"
     cases = (
         ((("main", *setup, ("track_resource", 1, file_kind, 1), ("lit", 5, -7), ("throw", 5)),),
@@ -346,6 +359,30 @@ def check_owned_resource_diagnostics(profile, work, verifier, opcodes, *, target
         result = run(*runner, image)
         assert (result.returncode, result.stdout, result.stderr) == expected, result
     print(f"{profile}: cleanup errors preserve caught and uncaught exceptions without retrying close PASS", flush=True)
+    check_native_file_reuse(profile, work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
+
+
+def check_native_file_reuse(profile, work, verifier, opcodes, *, target, runner, suffix):
+    open_read, length, close = 0, 9, 11
+    (work / "file").write_bytes(b"A")
+    image = work / f"native-file-reuse{suffix}"
+    offset_mask = 2**35 - 8
+    _, arguments = lower_sections(opcodes,
+        ("main", ("record_allocate", 1, 2), ("lit", 2, 4), ("record_put", 1, 2, 0),
+         ("lit", 2, int.from_bytes(b"file", "little")), ("record_put", 1, 2, 1),
+         ("file_call", 4, 1, open_read), ("file_call", 0, 4, close), ("file_call", 5, 1, open_read),
+         ("eq", 6, 4, 5), ("jz", 6, "different-generation"), "fail"),
+        ("different-generation", ("lit64", 7, offset_mask & (2**32 - 1), offset_mask >> 32),
+         ("uand", 6, 4, 7), ("uand", 7, 5, 7), ("eq", 6, 6, 7), ("jz", 6, "bad"),
+         ("try", "stale"), ("file_call", 0, 4, length), "endtry", "fail"),
+        ("stale", ("lit", 6, -2102), ("eq", 6, 0, 6), ("jz", 6, "bad"),
+         ("file_call", 0, 5, length), ("lit", 6, 1), ("eq", 6, 0, 6), ("jz", 6, "bad"),
+         ("file_call", 0, 5, close), "halt"),
+        ("bad", "fail"),
+    )
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image, cwd=work), 0)
+    print(f"{profile} {target}: file records recycle without reviving stale handles PASS", flush=True)
 
 
 def check_dead_slots(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
@@ -1031,7 +1068,7 @@ def check_native_file_streams(profile, work, verifier, opcodes, *, target, runne
 def check_native_command_pipe(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
     pipe, nonblocking, close, poll = 0, 2, 3, 8
     allocate, append, write_buffer, read_pipe, write_stdout = 0, 5, 7, 31, 14
-    file_slot, buffer_slot, descriptor_field = 10, 11, 7
+    file_slot, buffer_slot = 10, 11
     image = work / f"native-command-pipe{suffix}"
     _, arguments = lower_sections(opcodes, (
         "main", ("lit", 17, 0),
@@ -1039,8 +1076,7 @@ def check_native_command_pipe(profile, work, verifier, opcodes, *, target=X86_TA
         ("div", 1, 0, 18), ("rem", 2, 0, 18),
         ("command_call", 14, 1, nonblocking), ("eq", 14, 14, 17), ("jz", 14, "bad"),
         # Adapt the write end to the typed writer at the Core boundary.
-        ("record_allocate", file_slot, descriptor_field + 1), ("lit", 14, -2),
-        ("record_put", file_slot, 14, 0), ("record_put", file_slot, 2, descriptor_field),
+        *native_file_descriptor(file_slot, 2, 14),
         ("lit", 16, 1), ("buffer_call", buffer_slot, 16, allocate),
         ("lit", 12, 65), ("buffer_call", 14, buffer_slot, append),
         ("lit", 12, 0), ("lit", 13, 1), ("file_call", 14, file_slot, write_buffer),
@@ -7589,8 +7625,8 @@ write(marker() + sameUnit() - selected());
     if not fifo.exists():
         os.mkfifo(fifo)
     for specifier, diagnostic in (
-        ("./missing.aila", b"cannot open imported source"),
-        ("./sources/pipe.aila", b"cannot open imported source"),
+        ("./missing.aila", os.fsencode(f"cannot open imported source '{root}/./missing.aila'")),
+        ("./sources/pipe.aila", os.fsencode(f"cannot open imported source '{root}/./sources/pipe.aila'")),
         ("./wrong.ail", b"expected a relative .aila source path"),
         ("package", b"package imports require a package resolver"),
     ):
@@ -8084,7 +8120,7 @@ write("export function value() { return 65; }\\n");
     main.write_text(original)
     saved = generated[0].with_name("saved.aila")
     generated[0].rename(saved)
-    invalid_source("AIL032", b"cannot open imported source", "--generated-dir", stage)
+    invalid_source("AIL032", os.fsencode(f"cannot open imported source '{generated[0]}'"), "--generated-dir", stage)
     generated[0].symlink_to(saved.name)
     invalid_source("AIL033", b"import escapes its package directory", "--generated-dir", stage)
     generated[0].unlink()
@@ -8144,7 +8180,7 @@ def check_sdk_dependencies(profile, work, compiler, flags):
         ("std//int", b"invalid standard library unit name 'std//int'"),
         ("std/int/../int", b"invalid standard library unit name 'std/int/../int'"),
         ("std/int.aila", b"invalid standard library unit name 'std/int.aila'"),
-        ("std/unavailable-test-module", b"cannot open imported source"),
+        ("std/unavailable-test-module", os.fsencode(f"cannot open imported source '{sdk}/src/unavailable-test-module.aila'")),
     ):
         source.write_text(f'import {{ marker }} from "{specifier}";\n')
         expect(run(launch, "source", "dependencies", source), 2, os.fsencode(source) + b":1:24: " + diagnostic)
@@ -9027,34 +9063,42 @@ def check_profile(profile, work, reference, linker, catalog):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--contracts", type=Path, metavar="COMPILER",
+    parser.add_argument("--contracts", type=Path, metavar="COMPILER",
                         help="check Core flow and lowering using the installed compiler")
-    modes.add_argument("--state-contracts", type=Path, metavar="COMPILER",
-                        help="check state capture and commit using the installed compiler")
+    parser.add_argument("--group", choices=("core", "state", "buffer", "tasks"), default="core",
+                        help="select contracts to check using the installed compiler")
     options = parser.parse_args()
+    if options.group != "core" and options.contracts is None:
+        parser.error("--group requires --contracts")
     with (ROOT / "spec/core.tsv").open(newline="") as source:
         catalog = list(csv.DictReader(source, delimiter="\t"))
     with TemporaryDirectory(prefix="ailac-core-check-") as directory:
         fixtures = Path(directory)
-        contract_compiler = options.contracts or options.state_contracts
-        if contract_compiler is not None:
-            compiler = contract_compiler.resolve(strict=True)
+        if options.contracts is not None:
+            compiler = options.contracts.resolve(strict=True)
+            opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
             for profile in ("debug", "release"):
                 work = fixtures / profile
                 work.mkdir()
                 (work / "seed").symlink_to(compiler)
-                if options.state_contracts is not None:
-                    flags = ("--release",) if profile == "release" else ()
+                flags = ("--release",) if profile == "release" else ()
+                if options.group == "tasks":
+                    check_task_output_exhaustion(work, compiler, flags, target=(), runner=())
+                    check_task_value_pressure(work, compiler, flags, target=(), runner=())
+                    check_task_descriptor_pressure(work, compiler, flags, target=(), runner=())
+                elif options.group in ("state", "buffer"):
                     verifier = build_lowered_verifier(work, flags)
-                    opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
-                    check_state_capture(profile, work, verifier, opcodes)
-                    check_state_commit(profile, work, verifier, opcodes)
-                    continue
-                check_flow(profile, work, compiler, catalog)
-                check_lowered(profile, work, catalog)
-                if profile == "release":
-                    check_deep_call_frames(work, compiler)
+                    if options.group == "state":
+                        check_state_capture(profile, work, verifier, opcodes)
+                        check_state_commit(profile, work, verifier, opcodes)
+                    else:
+                        check_native_bytes(profile, work, verifier, opcodes)
+                        check_native_buffer(profile, work, verifier, opcodes)
+                else:
+                    check_flow(profile, work, compiler, catalog)
+                    check_lowered(profile, work, catalog)
+                    if profile == "release":
+                        check_deep_call_frames(work, compiler)
             return
         reference = prepare_reference(fixtures)
         bytecode = reference_program(fixtures, reference)

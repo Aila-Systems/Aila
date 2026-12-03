@@ -44,10 +44,9 @@ printf '%s\n' 'try {}' > "$work/failure.aila"
 [ "$status" = 2 ]
 grep -Fq "expected 'catch' after 'try' block" "$work/error"
 
-status=0
 printf '%s\n' 'function work() { return 1; } join(spawn work());' > "$work/failure.aila"
-"$compiler" "$work/failure.aila" -o "$work/failure" --ffi 2> "$work/error" || status=$?
-[ "$status" = 2 ]
-grep -Fq 'spawn and join require the standalone native runtime' "$work/error"
+"$compiler" "$work/failure.aila" -o "$work/ffi-task" --ffi
+readelf -dW "$work/ffi-task" > "$work/dynamic-section"
+grep -Fq '[libaila-ffi.so]' "$work/dynamic-section"
 
 printf '%s\n' 'Native threads, thread-local I/O, atomic updates and try/catch verified.'

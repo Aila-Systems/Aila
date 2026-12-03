@@ -16,6 +16,8 @@ run compiler-tests native/aila test -p ailac --timeout-ms 120000
 run stdlib-tests native/aila test -p stdlib --timeout-ms 120000
 run core sh native/check-core.sh "$AILAC"
 run compiler-diagnostics sh native/check-compiler-diagnostics.sh "$AILAC"
+run compiler-capacity sh native/check-capacity.sh "$AILAC"
+run units sh native/check-units.sh "$AILAC"
 run asm python3 native/check-asm.py
 run core-instructions python3 native/check-core-instructions.py
 run compiler-layout python3 native/check-compiler-layout.py

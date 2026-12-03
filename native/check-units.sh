@@ -122,6 +122,6 @@ cp "$first/lib/shared.aila" "$work/shared.aila"
 status=0
 "$first/ailac" "$first/main.aila" -o "$first/alias.aila" 2> "$work/error" || status=$?
 [ "$status" = 2 ]
-grep -Fq 'compiler output refers to a source unit' "$work/error"
+grep -Fq 'compiler output refers to an input file' "$work/error"
 cmp "$first/lib/shared.aila" "$work/shared.aila"
 printf '%s\n' 'Named imports, re-exports, canonical units and module diagnostics verified.'

@@ -5,64 +5,45 @@ compiler=$(realpath "${1:-target/native/ailac}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-cp "$compiler" "$work/ailac"
-cp -R stdlib "$work/stdlib"
-cat >> "$work/stdlib/src/internal/buffers.aila" <<'AILA'
-
-export function testOwnedFile(path: Bytes) { return openOwned(valueHandle(path), 60); }
-export function testFileDescriptor(token) { return readCell(liveResource(token, fileKind()) + 2); }
-export function testFreeObjectCells() {
-    let slot = readCell(resourceFreeList(objectKind()));
-    let cells = 0;
-    while (slot > 0) {
-        cells = cells + 11 + 3 * readCell(slot + 2);
-        slot = readCell(slot);
-    }
-    return cells;
-}
-AILA
-cat > "$work/stdlib/src/object-test.aila" <<'AILA'
-export { attachResource, dropResources, objectNew, objectClass, objectInitialize, objectRead,
-    objectWrite, objectDrop, testOwnedFile, testFileDescriptor, testFreeObjectCells } from "./internal/buffers.aila";
-export { readCell, reportNumber } from "./internal/records.aila";
-AILA
-
 printf 'object file\n' > "$work/fixture"
-"$work/ailac" tests/native/object-storage.aila -o "$work/test"
-python3 - "$work" <<'PY'
+for profile in debug release; do
+    set --
+    if [ "$profile" = release ]; then set -- --release; fi
+    "$compiler" "$@" tests/native/object-storage.aila -o "$work/test"
+    python3 - "$work" "$profile" <<'PY'
 from pathlib import Path
+import select
 import subprocess
 import sys
 
-with subprocess.Popen(["./test"], cwd=sys.argv[1], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                      stderr=subprocess.PIPE, text=True) as process:
-    proc = Path(f"/proc/{process.pid}")
-    print("cycles live objects free object cells arena cursor cells open FDs RSS KiB")
-    warm = None
-    fd_peak = None
-    try:
-        for index, expected in enumerate([0, *range(0, 50001, 10000)]):
-            events, live, free, arena = map(int, process.stderr.readline().split())
-            descriptors = len(list((proc / "fd").iterdir()))
-            stat = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
-            rss = int(stat["VmRSS"].split()[0])
-            assert events == expected
-            if index == 0:
-                assert live == 2 and free == 0
-                fd_peak = descriptors
-            elif warm is None:
-                assert live == 0 and free > 0 and descriptors == fd_peak - 1
-                warm = free, arena, descriptors
-            else:
-                assert live == 0 and (free, arena, descriptors) == warm
-            print(events, live, free, arena, descriptors, rss)
-            process.stdin.write("+")
-            process.stdin.flush()
-        output, errors = process.communicate(timeout=20)
-        assert process.returncode == 0 and not errors, (process.returncode, errors)
-        assert output == "object block reuse, nested cleanup and stale handles ok\n"
-        print(output, end="")
-    finally:
-        if process.poll() is None:
-            process.kill()
+for label, arguments, batch_size in (("nested objects", [], 10000), ("task transfers", ["transfers"], 3000)):
+    with subprocess.Popen(["./test", *arguments], cwd=sys.argv[1], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as process:
+        proc = Path(f"/proc/{process.pid}")
+        print(f"{sys.argv[2]} {label}: cycles, open descriptors, RSS KiB")
+        try:
+            for index, event in enumerate(["held", "warm", *(["batch"] * 5)]):
+                assert select.select([process.stderr], [], [], 20)[0], process.poll()
+                assert process.stderr.readline().strip() == event
+                descriptors = len(list((proc / "fd").iterdir()))
+                stat = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
+                rss = int(stat["VmRSS"].split()[0])
+                if event == "held":
+                    held_descriptors = descriptors
+                elif event == "warm":
+                    assert descriptors == held_descriptors - 1
+                    warm_descriptors, warm_rss = descriptors, rss
+                else:
+                    assert descriptors == warm_descriptors
+                    assert rss <= warm_rss + 512, (warm_rss, rss)
+                print(max(0, index - 1) * batch_size, descriptors, rss)
+                process.stdin.write("+")
+                process.stdin.flush()
+            output, errors = process.communicate(timeout=20)
+            assert process.returncode == 0 and not errors, (process.returncode, errors)
+            assert output == "object cleanup and reuse ok\n"
+        finally:
+            if process.poll() is None:
+                process.kill()
 PY
+done
