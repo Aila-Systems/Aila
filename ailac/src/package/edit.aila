@@ -1,0 +1,156 @@
+import { appendByte, appendBytes, appendBytesRange, byteAt, byteLength, freeze, openRead } from "std/bytes";
+import { Path } from "std/path";
+import { openJsonDiagnostic } from "../diagnostics/json.aila";
+import { namedPackageProblem } from "../diagnostics/package.aila";
+import { printSourcePath } from "../diagnostics/source.aila";
+import { SourceFile, SourcePosition, readSource } from "../source/files.aila";
+import { joinedPath, regularSourcePath } from "../source/host_paths.aila";
+import { Generators } from "./generators.aila";
+import { DependencyGraph } from "./graph.aila";
+import { PackageDependency, PackageManifest } from "./manifest.aila";
+import { PackagePins } from "./pins.aila";
+import { PackageDetails, parsePackageManifest, resolvePackageOverlay } from "./resolver.aila";
+import { PackageScope, locateScope } from "./scope.aila";
+
+function openManifest(path: Bytes) -> SourceFile {
+    const file = openRead(path);
+    return readSource(give file, path);
+}
+
+function relativeDirectory(owner: Bytes, target: Bytes) -> Bytes {
+    if (owner === target) { return Bytes("."); }
+    const ownerSize = byteLength(owner);
+    const targetSize = byteLength(target);
+    let start = 1;
+    let index = 0;
+    while (index < ownerSize && index < targetSize && byteAt(owner, index) === byteAt(target, index)) {
+        if (byteAt(owner, index) === 47) { start = index + 1; }
+        index = index + 1;
+    }
+    if ((index === ownerSize && index < targetSize && byteAt(target, index) === 47) ||
+        (index === targetSize && index < ownerSize && byteAt(owner, index) === 47)) { start = index + 1; }
+    if (start === 1 && targetSize >= 3 && byteAt(target, 2) === 58) { return target; }
+    const result = Buffer.bytes(ownerSize * 3 + targetSize);
+    index = start;
+    while (index < ownerSize) {
+        appendBytes(use result, Bytes("../"));
+        while (index < ownerSize && byteAt(owner, index) !== 47) { index = index + 1; }
+        index = index + 1;
+    }
+    if (start < targetSize) { appendBytesRange(use result, target, start, targetSize - start); }
+    const relative = freeze(give result);
+    if (byteLength(relative) > 4095) { return target; }
+    return relative;
+}
+
+function keepNewline(use result: Buffer<Byte>, crlf: bool) {
+    if (crlf) { appendByte(use result, 13); }
+    appendByte(use result, 10);
+}
+
+function editManifest(content: Bytes, insertion: i64, alias: Bytes, path: Bytes) -> Bytes {
+    const size = byteLength(content);
+    let stop = insertion;
+    if (stop < 0) { stop = size; }
+    const result = Buffer.bytes(size + byteLength(alias) + byteLength(path) * 2 + 40);
+    let previous = 10;
+    let crlf: bool = false;
+    let index = 0;
+    while (index < stop) {
+        const byte = byteAt(content, index);
+        if (byte === 10) { crlf = previous === 13; }
+        appendByte(use result, byte);
+        previous = byte;
+        index = index + 1;
+    }
+    if (previous !== 10) { keepNewline(use result, crlf); }
+    if (insertion < 0) {
+        keepNewline(use result, crlf);
+        appendBytes(use result, Bytes("[dependencies]"));
+        keepNewline(use result, crlf);
+    }
+    appendBytes(use result, alias);
+    appendBytes(use result, Bytes(" = { path = \""));
+    index = 0;
+    while (index < byteLength(path)) {
+        const byte = byteAt(path, index);
+        if (byte === 9) { appendBytes(use result, Bytes("\\t")); }
+        else {
+            if (byte === 34 || byte === 92) { appendByte(use result, 92); }
+            appendByte(use result, byte);
+        }
+        index = index + 1;
+    }
+    appendBytes(use result, Bytes("\" }"));
+    keepNewline(use result, crlf);
+    appendBytesRange(use result, content, stop, size - stop);
+    return freeze(give result);
+}
+
+function reportConflict(view file: SourceFile, view dependency: PackageDependency, json: bool) -> bool {
+    const position: SourcePosition = file.position(dependency.position());
+    const alias = dependency.alias();
+    const message = Bytes("dependency name already belongs to a different package");
+    if (!json) { return namedPackageProblem(false, file.path(), position.line(), position.column(), Bytes("ADD001"), message, alias); }
+    const text = Buffer.bytes(byteLength(message) + byteLength(alias) + 3);
+    appendBytes(use text, message);
+    appendBytes(use text, Bytes(" '"));
+    appendBytes(use text, alias);
+    appendByte(use text, 39);
+    openJsonDiagnostic(Bytes("ADD001"), file.path(), position.line(), position.column(), position.line(),
+        position.column() + byteLength(alias), freeze(give text));
+    writeError("}\n");
+    return false;
+}
+
+export function writeDependencyEdit(explicit: Bytes, directory: Bytes, json: bool) -> bool {
+    const scope = locateScope(explicit, false, false, json);
+    if (scope.path() === Bytes("")) { return false; }
+    const candidate = joinedPath(directory, Bytes("aila.toml"));
+    let destination = Bytes("");
+    try { destination = regularSourcePath(candidate); }
+    catch (error) {
+        if (error === -38) { throw error; }
+        return namedPackageProblem(json, scope.path(), 1, 1, Bytes("PKG010"), Bytes("cannot open dependency manifest"), candidate);
+    }
+    const file = openManifest(scope.path());
+    const target = openManifest(destination);
+    const manifest = new PackageManifest();
+    const targetManifest = new PackageManifest();
+    if (!parsePackageManifest(view file, use manifest, json) || !parsePackageManifest(view target, use targetManifest, json)) { return false; }
+    const alias = targetManifest.packageName();
+    const graph = new DependencyGraph();
+    (use graph).intern(scope.path(), -1);
+    const details = new PackageDetails();
+    const generators = new Generators();
+    const pins = new PackagePins(false);
+    let index = 0;
+    while (index < manifest.count()) {
+        const existing = manifest.dependency(index);
+        if (existing.alias() === alias) {
+            if (!resolvePackageOverlay(use graph, use details, use generators, view pins, json, Bytes(""))) { return false; }
+            const resolved = graph.resolve(0, alias);
+            if (resolved < 0 || graph.path(resolved) !== destination) { return reportConflict(view file, view existing, json); }
+            write(0);
+            return true;
+        }
+        index = index + 1;
+    }
+    const targetPath = new Path(destination);
+    const targetRoot: Path = targetPath.parent();
+    const relative = relativeDirectory(scope.root(), targetRoot.bytes());
+    index = 0;
+    while (index < byteLength(relative)) {
+        const byte = byteAt(relative, index);
+        if ((byte < 32 && byte !== 9) || byte === 127 || byteLength(relative) > 4095) {
+            return namedPackageProblem(json, scope.path(), 1, 1, Bytes("ADD002"), Bytes("dependency path cannot be written in the manifest"), alias);
+        }
+        index = index + 1;
+    }
+    const edited = editManifest(file.bytes(), manifest.dependencyInsertion(), alias, relative);
+    if (!resolvePackageOverlay(use graph, use details, use generators, view pins, json, edited)) { return false; }
+    // aila-build owns the lock, permissions and atomic publication.
+    write(1);
+    printSourcePath(edited, false);
+    return true;
+}
