@@ -14,7 +14,7 @@ from check_core import (
     check_native_file_streams, check_owned_resource_diagnostics,
     check_checked_scalar_tasks, check_compact_calls, check_inheritance_sources, check_shared_cell_runtime, check_signed_power_division,
     check_source_queues, check_task_values, check_state_capture, check_state_commit, check_record_scope, check_state_snapshots, check_state_transitions, check_replay_reports, check_property_capture, check_trace_inputs, check_trace_migrations, check_trace_outputs,
-    check_raw_arenas, check_raw_cell_loops, check_raw_file_runtime, check_raw_memory_copy, check_raw_process_runtime, check_raw_stream_calls,
+    check_raw_arenas, check_sequential_sums, check_raw_file_runtime, check_raw_memory_copy, check_raw_process_runtime, check_raw_stream_calls,
     check_socket_sources,
     expect, flow_fixture, run,
 )
@@ -440,7 +440,7 @@ def check(compiler, runner, profile, *, self_host=False):
         check_host_paths(profile, work, compiler, runner, flags)
         check_raw_file_runtime(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         check_raw_memory_copy(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
-        check_raw_cell_loops(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
+        check_sequential_sums(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         check_raw_stream_calls(work, compiler, target=target, runner=(runner,), suffix=".exe")
         check_raw_process_runtime(profile, work, compiler, flags, target=target, runner=(runner,), suffix=".exe")
         if self_host:
