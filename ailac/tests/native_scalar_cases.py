@@ -98,6 +98,14 @@ try { fill(use list, 69, 72, seed); fail(); }
 catch (reason) { if (reason !== -28 || list.length() !== 70) { fail(); } }
 (use list).set(1, 71);
 if (prefix.length() !== 4 || prefix.at(1) !== item(0, seed)) { fail(); }
+
+const first = new List<i64>(24);
+fill(use first, 0, 4, seed);
+const second = new List<i64>(16);
+fill(use second, 9, 17, seed);
+fill(use first, 4, 24, seed);
+if (first.length() !== 24 || first.at(23) !== item(23, seed) ||
+    second.length() !== 8 || second.at(7) !== item(16, seed)) { fail(); }
 write("append");
 """, (), b"\x07", 0, b"append", b""),
     ("division pair preserves operand identity and first fault", """
