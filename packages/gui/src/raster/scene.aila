@@ -2,8 +2,57 @@ import { PixelFrame } from "./frame.aila";
 import { samplePaint } from "./paint.aila";
 import { Scene, SceneKind } from "../scene/tree.aila";
 import { StrokeJoin } from "../scene/geometry.aila";
+import { dividedFixed } from "./fixed.aila";
 
 record ClipBounds { left: i64; top: i64; right: i64; bottom: i64; }
+record Affine { a: i64; b: i64; c: i64; d: i64; x: i64; y: i64; }
+record ClipRegion { bounds: ClipBounds; transform: Affine; }
+record LocalPoint { x: i64; y: i64; valid: bool; }
+record MappedPoint { x: i64; y: i64; }
+
+function identity() -> Affine { return Affine { a: 65536, b: 0, c: 0, d: 65536, x: 0, y: 0 }; }
+
+function isIdentity(transform: Affine) -> bool {
+    return transform.a === 65536 && transform.b === 0 && transform.c === 0
+        && transform.d === 65536 && transform.x === 0 && transform.y === 0;
+}
+
+function compose(parent: Affine, child: Affine) -> Affine {
+    const result = Affine {
+        a: (parent.a * child.a + parent.c * child.b) / 65536,
+        b: (parent.b * child.a + parent.d * child.b) / 65536,
+        c: (parent.a * child.c + parent.c * child.d) / 65536,
+        d: (parent.b * child.c + parent.d * child.d) / 65536,
+        x: parent.x + (parent.a * child.x + parent.c * child.y) / 65536,
+        y: parent.y + (parent.b * child.x + parent.d * child.y) / 65536
+    };
+    if (result.a < -1000000000 || result.a > 1000000000
+        || result.b < -1000000000 || result.b > 1000000000
+        || result.c < -1000000000 || result.c > 1000000000
+        || result.d < -1000000000 || result.d > 1000000000
+        || result.x < -1000000000 || result.x > 1000000000
+        || result.y < -1000000000 || result.y > 1000000000) { throw -22; }
+    return result;
+}
+
+function inversePoint(transform: Affine, x: i64, y: i64) -> LocalPoint {
+    const determinant = transform.a * transform.d - transform.b * transform.c;
+    if (determinant === 0) { throw -22; }
+    const dx = x - transform.x;
+    const dy = y - transform.y;
+    const localX = dividedFixed(transform.d * dx - transform.c * dy, determinant);
+    const localY = dividedFixed(transform.a * dy - transform.b * dx, determinant);
+    return LocalPoint { x: localX, y: localY,
+        valid: localX >= -1073741824 && localX <= 1073741824
+        && localY >= -1073741824 && localY <= 1073741824 };
+}
+
+function forwardPoint(transform: Affine, x: i64, y: i64) -> MappedPoint {
+    return MappedPoint {
+        x: (transform.a * x + transform.c * y) / 65536 + transform.x,
+        y: (transform.b * x + transform.d * y) / 65536 + transform.y
+    };
+}
 
 function maximum(first: i64, second: i64) -> i64 {
     if (first > second) { return first; }
@@ -17,6 +66,31 @@ function minimum(first: i64, second: i64) -> i64 {
 
 function pixelCenter(pixel: i64, scaleTop: i64, scaleBottom: i64) -> i64 {
     return (pixel * 2 + 1) * scaleBottom * 65536 / (scaleTop * 2);
+}
+
+function contains(bounds: ClipBounds, x: i64, y: i64) -> bool {
+    return x >= bounds.left && x < bounds.right
+        && y >= bounds.top && y < bounds.bottom;
+}
+
+function insideClips(view clips: List<ClipRegion>, x: i64, y: i64) -> bool {
+    let index = 0;
+    while (index < clips.length()) {
+        const region = clips.at(index);
+        const local = inversePoint(region.transform, x, y);
+        if (!local.valid || !contains(region.bounds, local.x, local.y)) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function commandTransform(view scene: Scene, command: i64) -> Affine {
+    const index = scene.transformIndex(command);
+    return Affine {
+        a: scene.transformA(index), b: scene.transformB(index),
+        c: scene.transformC(index), d: scene.transformD(index),
+        x: scene.transformX(index), y: scene.transformY(index)
+    };
 }
 
 function drawRect(view scene: Scene, command: i64, use frame: PixelFrame,
@@ -61,9 +135,63 @@ function drawRect(view scene: Scene, command: i64, use frame: PixelFrame,
     }
 }
 
-// First raster slice: rectangles, mitered rectangular borders, gradients,
-// source-over alpha and nested axis-aligned clips. Unsupported commands are
-// rejected before allocating a frame; later passes extend this same entry.
+// General affine path. Pixel centers are mapped back through the active
+// transform and each clip's saved transform before sampling the paint.
+function drawMappedRect(view scene: Scene, command: i64, use frame: PixelFrame,
+    scaleTop: i64, scaleBottom: i64, transform: Affine,
+    view clips: List<ClipRegion>) {
+    const stroke = scene.kind(command) === SceneKind.StrokeRect;
+    let halfStroke = 0;
+    if (stroke) { halfStroke = scene.strokeWidth(scene.strokeIndex(command)) / 2; }
+    const outer = ClipBounds {
+        left: scene.x(command) - halfStroke, top: scene.y(command) - halfStroke,
+        right: scene.x(command) + scene.width(command) + halfStroke,
+        bottom: scene.y(command) + scene.height(command) + halfStroke
+    };
+    const topLeft = forwardPoint(transform, outer.left, outer.top);
+    const topRight = forwardPoint(transform, outer.right, outer.top);
+    const bottomLeft = forwardPoint(transform, outer.left, outer.bottom);
+    const bottomRight = forwardPoint(transform, outer.right, outer.bottom);
+    const minimumX = minimum(minimum(topLeft.x, topRight.x), minimum(bottomLeft.x, bottomRight.x));
+    const maximumX = maximum(maximum(topLeft.x, topRight.x), maximum(bottomLeft.x, bottomRight.x));
+    const minimumY = minimum(minimum(topLeft.y, topRight.y), minimum(bottomLeft.y, bottomRight.y));
+    const maximumY = maximum(maximum(topLeft.y, topRight.y), maximum(bottomLeft.y, bottomRight.y));
+    if (maximumX <= 0 || maximumY <= 0) { return; }
+    const denominator = scaleBottom * 65536;
+    const pixelLeft = minimum(frame.width(), maximum(0, minimumX) * scaleTop / denominator);
+    const pixelTop = minimum(frame.height(), maximum(0, minimumY) * scaleTop / denominator);
+    const pixelRight = minimum(frame.width(), (maximumX * scaleTop + denominator - 1) / denominator);
+    const pixelBottom = minimum(frame.height(), (maximumY * scaleTop + denominator - 1) / denominator);
+    let py = pixelTop;
+    while (py < pixelBottom) {
+        const cy = pixelCenter(py, scaleTop, scaleBottom);
+        let px = pixelLeft;
+        while (px < pixelRight) {
+            const cx = pixelCenter(px, scaleTop, scaleBottom);
+            const local = inversePoint(transform, cx, cy);
+            if (local.valid && contains(outer, local.x, local.y)
+                && insideClips(view clips, cx, cy)) {
+                let covered = true;
+                if (stroke) {
+                    covered = local.x <= scene.x(command) + halfStroke
+                        || local.x >= scene.x(command) + scene.width(command) - halfStroke
+                        || local.y <= scene.y(command) + halfStroke
+                        || local.y >= scene.y(command) + scene.height(command) - halfStroke;
+                }
+                if (covered) {
+                    const color = samplePaint(view scene, scene.paint(command), local.x, local.y);
+                    (use frame).blend(px, py, color);
+                }
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+// Rectangles, mitered rectangular borders, gradients, source-over alpha,
+// affine transforms and nested clips. Text and other joins are rejected
+// before allocating a frame; later passes extend this same entry.
 export function rasterScene(view scene: Scene, logicalWidth: i64, logicalHeight: i64,
     scaleTop: i64, scaleBottom: i64) -> PixelFrame {
     if (!scene.ready() || logicalWidth < 1 || logicalHeight < 1
@@ -73,34 +201,73 @@ export function rasterScene(view scene: Scene, logicalWidth: i64, logicalHeight:
     const pixelHeight = (logicalHeight * scaleTop + scaleBottom - 1) / scaleBottom;
     if (pixelWidth > 10000 || pixelHeight > 10000
         || pixelWidth * pixelHeight > 16777216) { throw -22; }
+    const transforms = new List<Affine> (scene.length());
+    const transformStack = new List<Affine> (scene.length());
+    let activeTransform = identity();
     let index = 0;
     while (index < scene.length()) {
         const kind = scene.kind(index);
         if (kind !== SceneKind.FillRect && kind !== SceneKind.StrokeRect
-            && kind !== SceneKind.PushClip && kind !== SceneKind.PopClip) { throw -38; }
+            && kind !== SceneKind.PushClip && kind !== SceneKind.PopClip
+            && kind !== SceneKind.PushTransform && kind !== SceneKind.PopTransform) { throw -38; }
         if (kind === SceneKind.StrokeRect
             && scene.strokeJoin(scene.strokeIndex(index)) !== StrokeJoin.Miter) { throw -38; }
+        if (kind === SceneKind.PushTransform) {
+            (use transformStack).append(activeTransform);
+            activeTransform = compose(activeTransform, commandTransform(view scene, index));
+            if (activeTransform.a * activeTransform.d
+                - activeTransform.b * activeTransform.c === 0) { throw -22; }
+        } else if (kind === SceneKind.PopTransform) {
+            activeTransform = transformStack.at(transformStack.length() - 1);
+            (use transformStack).pop();
+        }
+        (use transforms).append(activeTransform);
         index = index + 1;
     }
     const frame = new PixelFrame(pixelWidth, pixelHeight);
-    const stack = new List<ClipBounds> (scene.length());
+    const clipStack = new List<ClipBounds> (scene.length());
+    const clips = new List<ClipRegion> (scene.length());
     let clip = ClipBounds { left: 0, top: 0,
         right: logicalWidth * 65536, bottom: logicalHeight * 65536 };
+    let transformedClips = 0;
     index = 0;
     while (index < scene.length()) {
         const kind = scene.kind(index);
+        const transform = transforms.at(index);
         if (kind === SceneKind.PushClip) {
-            (use stack).append(clip);
-            clip = ClipBounds {
-                left: maximum(clip.left, scene.x(index)),
-                top: maximum(clip.top, scene.y(index)),
-                right: minimum(clip.right, scene.x(index) + scene.width(index)),
-                bottom: minimum(clip.bottom, scene.y(index) + scene.height(index))
-            };
+            (use clipStack).append(clip);
+            (use clips).append(ClipRegion {
+                bounds: ClipBounds {
+                    left: scene.x(index), top: scene.y(index),
+                    right: scene.x(index) + scene.width(index),
+                    bottom: scene.y(index) + scene.height(index)
+                }, transform: transform
+            });
+            if (isIdentity(transform)) {
+                clip = ClipBounds {
+                    left: maximum(clip.left, scene.x(index)),
+                    top: maximum(clip.top, scene.y(index)),
+                    right: minimum(clip.right, scene.x(index) + scene.width(index)),
+                    bottom: minimum(clip.bottom, scene.y(index) + scene.height(index))
+                };
+            } else { transformedClips = transformedClips + 1; }
         } else if (kind === SceneKind.PopClip) {
-            clip = stack.at(stack.length() - 1);
-            (use stack).pop();
-        } else { drawRect(view scene, index, use frame, scaleTop, scaleBottom, clip); }
+            if (!isIdentity(clips.at(clips.length() - 1).transform)) {
+                transformedClips = transformedClips - 1;
+            }
+            (use clips).pop();
+            clip = clipStack.at(clipStack.length() - 1);
+            (use clipStack).pop();
+        } else if (kind === SceneKind.PushTransform || kind === SceneKind.PopTransform) {
+            // The preflight pass already selected the active matrix.
+        } else {
+            if (isIdentity(transform) && transformedClips === 0) {
+                drawRect(view scene, index, use frame, scaleTop, scaleBottom, clip);
+            } else {
+                drawMappedRect(view scene, index, use frame, scaleTop, scaleBottom,
+                    transform, view clips);
+            }
+        }
         index = index + 1;
     }
     return give frame;
