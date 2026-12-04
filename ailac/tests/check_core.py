@@ -1374,6 +1374,61 @@ def check_unsigned_doubling(work, verifier, opcodes, *, target=X86_TARGET, runne
     print(f"{target}: unsigned doubling preserves carry, live slots and alternate entries PASS", flush=True)
 
 
+def check_reciprocal_loops(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"reciprocal-loop{suffix}"
+    max_word = (1 << 32) - 1
+    cases = (
+        ("udiv", max_word, 3, 2, False, False, True),
+        ("urem", max_word, max_word - 1, 2, False, False, True),
+        ("udiv", max_word, 1, 2, False, False, True),
+        ("udiv", max_word, 0, 0, False, False, True),
+        ("udiv", max_word, 0, 1, False, False, True),
+        ("urem", max_word, 0, 1, False, False, True),
+        ("urem", max_word, 3, 2, False, True, True),
+        ("udiv", max_word + 1, 2, 1, False, False, False),
+        ("udiv", max_word, 3, 2, True, False, False),
+    )
+    for operation, numerator, divisor, count, mutable, overflow, planned in cases:
+        progress = 64
+        fault = 0
+        result = 65
+        current = divisor
+        for iteration in range(count):
+            progress += 1
+            if current == 0:
+                fault = -1005 if operation == "udiv" else -1006
+                break
+            quotient, remainder = divmod(numerator, current)
+            result = quotient if operation == "udiv" else remainder
+            if overflow and iteration > 0:
+                fault = -34
+                break
+            if mutable:
+                current = 1
+        extra = (("u32add", 7, 7, 8),) if overflow else ()
+        mutate = (("mov", 3, 8),) if mutable else ()
+        expected = bytes((progress, 65)) + (b"!" if fault else b"")
+        verify_result = (("write", 2), ("lit64", 6, result & max_word, result >> 32),
+                         ("eq", 6, 5, 6), ("add_immediate", 6, 6, 64), ("write", 6))
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("read", 1), ("try", "recover"), ("lit", 2, 64), ("lit64", 3, divisor, 0), ("lit", 5, 65),
+             ("lit64", 4, numerator & max_word, numerator >> 32), ("lit64", 7, max_word - 1, 0),
+             ("lit", 8, 1)),
+            ("head", ("jz", 1, "done"), ("add_immediate", 2, 2, 1),
+             (operation, 5, 4, 3), *extra, *mutate, ("add_immediate", 1, 1, -1), ("jmp", "head")),
+            ("done", "endtry", *verify_result, "halt"),
+            ("recover", ("lit", 6, fault), ("eq", 6, 0, 6), ("jz", 6, "bad"),
+             *verify_result, ("lit", 6, 33), ("write", 6), "halt"),
+            ("bad", "fail"),
+        )
+        report = f"{labels['head']}\n".encode() if planned else b""
+        expect(run(verifier, "--reciprocal-loops", *arguments), 0, stdout=report)
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image, input=bytes([count])), 0, stdout=expected)
+    print(f"{target}: reciprocal loops preserve range faults, zero divisors and observable slots PASS", flush=True)
+
+
 def check_register_unsigned_loops(work, verifier, opcodes, *, target=X86_TARGET, runner=()):
     image = work / "register-unsigned-loop"
     max_word = 2**64 - 1
@@ -1699,6 +1754,7 @@ def check_lowered(profile, work, catalog):
     check_fused_buffer_append(work, verifier, opcodes)
     check_register_call_loops(work, verifier, opcodes)
     check_unsigned_doubling(work, verifier, opcodes)
+    check_reciprocal_loops(work, verifier, opcodes)
     check_loop_offsets(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
     check_signed_counter_guards(work, verifier, opcodes)
@@ -9954,6 +10010,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_fused_buffer_append(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_register_call_loops(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_unsigned_doubling(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
+    check_reciprocal_loops(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_loop_offsets(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
     check_signed_counter_guards(work, verifier, opcodes, target=target, runner=runner)
