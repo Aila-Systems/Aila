@@ -1327,6 +1327,53 @@ def check_register_call_loops(work, verifier, opcodes, *, target=X86_TARGET, run
     print(f"{target}: register leaf loops preserve checked fallback, caller slots and stack limits PASS", flush=True)
 
 
+def check_unsigned_doubling(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"unsigned-doubling{suffix}"
+    wide = 1 << 64
+    low_word = (1 << 32) - 1
+    cases = (
+        (0, (1 << 63), ("lit", 3, 2), False, True),
+        (1, (1 << 63) - 1, ("lit", 3, 2), False, True),
+        (1, (1 << 63), ("lit", 3, 2), False, True),
+        (2, (1 << 63) - 1, ("lit64", 3, 2, 0), False, True),
+        (2, 1, ("lit64", 3, 2, 1), False, False),
+        (2, 1, ("lit", 3, 2), True, False),
+    )
+    for count, initial, literal, bypass, planned in cases:
+        factor = 3 if bypass else literal[2] + ((literal[3] << 32) if len(literal) > 3 else 0)
+        state = initial
+        product = 65
+        progress = 64
+        fault = False
+        for _ in range(count):
+            progress += 1
+            if state * factor >= wide:
+                fault = True
+                break
+            product = state * factor
+            state = product
+        branch = (("read", 6), ("jz", 6, "multiply")) if bypass else ()
+        expected = bytes((progress, 65)) + (b"!" if fault else b"")
+        output = (("write", 2), ("lit64", 6, product & low_word, product >> 32),
+                  ("eq", 6, 5, 6), ("add_immediate", 6, 6, 64), ("write", 6))
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("read", 1), ("lit", 2, 64), ("lit", 3, 3), ("lit", 5, 65),
+             ("lit64", 4, initial & low_word, initial >> 32), ("try", "recover")),
+            ("head", ("jz", 1, "done"), ("add_immediate", 2, 2, 1), *branch, literal),
+            ("multiply", ("umul", 5, 4, 3), ("mov", 4, 5), ("add_immediate", 1, 1, -1), ("jmp", "head")),
+            ("done", "endtry", *output, "halt"),
+            ("recover", ("lit", 6, -34), ("eq", 6, 0, 6), ("jz", 6, "bad"),
+             *output, ("lit", 6, 33), ("write", 6), "halt"),
+            ("bad", "fail"),
+        )
+        expected_plan = f"{labels['head']}\n".encode() if planned else b""
+        expect(run(verifier, "--register-loops", *arguments), 0, stdout=expected_plan)
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image, input=bytes([count, 0, 0])), 0, stdout=expected)
+    print(f"{target}: unsigned doubling preserves carry, live slots and alternate entries PASS", flush=True)
+
+
 def check_register_unsigned_loops(work, verifier, opcodes, *, target=X86_TARGET, runner=()):
     image = work / "register-unsigned-loop"
     max_word = 2**64 - 1
@@ -1651,6 +1698,7 @@ def check_lowered(profile, work, catalog):
     check_register_shifted_products(work, verifier, opcodes)
     check_fused_buffer_append(work, verifier, opcodes)
     check_register_call_loops(work, verifier, opcodes)
+    check_unsigned_doubling(work, verifier, opcodes)
     check_loop_offsets(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
     check_signed_counter_guards(work, verifier, opcodes)
@@ -9905,6 +9953,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_register_shifted_products(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_fused_buffer_append(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_register_call_loops(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
+    check_unsigned_doubling(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_loop_offsets(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
     check_signed_counter_guards(work, verifier, opcodes, target=target, runner=runner)
