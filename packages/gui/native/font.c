@@ -24,6 +24,8 @@ static struct {
     void (*hb_face_destroy)(hb_face_t *);
     hb_font_t *(*hb_font_create)(hb_face_t *);
     void (*hb_font_destroy)(hb_font_t *);
+    hb_face_t *(*hb_font_get_face)(hb_font_t *);
+    unsigned (*hb_face_get_glyph_count)(const hb_face_t *);
     void (*hb_ot_font_set_funcs)(hb_font_t *);
     void (*hb_font_set_scale)(hb_font_t *, int, int);
     int (*hb_font_get_h_extents)(hb_font_t *, hb_font_extents_t *);
@@ -41,7 +43,7 @@ static struct {
     void (*hb_draw_funcs_set_quadratic_to_func)(hb_draw_funcs_t *, hb_draw_quadratic_to_func_t, void *, hb_destroy_func_t);
     void (*hb_draw_funcs_set_cubic_to_func)(hb_draw_funcs_t *, hb_draw_cubic_to_func_t, void *, hb_destroy_func_t);
     void (*hb_draw_funcs_set_close_path_func)(hb_draw_funcs_t *, hb_draw_close_path_func_t, void *, hb_destroy_func_t);
-    hb_bool_t (*hb_font_draw_glyph_or_fail)(hb_font_t *, hb_codepoint_t, hb_draw_funcs_t *, void *);
+    void (*hb_font_draw_glyph)(hb_font_t *, hb_codepoint_t, hb_draw_funcs_t *, void *);
 } api;
 
 static int loaded;
@@ -105,7 +107,9 @@ static int load_draw_api(void)
     LOAD_DRAW(hb_draw_funcs_set_quadratic_to_func, "hb_draw_funcs_set_quadratic_to_func");
     LOAD_DRAW(hb_draw_funcs_set_cubic_to_func, "hb_draw_funcs_set_cubic_to_func");
     LOAD_DRAW(hb_draw_funcs_set_close_path_func, "hb_draw_funcs_set_close_path_func");
-    LOAD_DRAW(hb_font_draw_glyph_or_fail, "hb_font_draw_glyph_or_fail");
+    LOAD_DRAW(hb_font_get_face, "hb_font_get_face");
+    LOAD_DRAW(hb_face_get_glyph_count, "hb_face_get_glyph_count");
+    LOAD_DRAW(hb_font_draw_glyph, "hb_font_draw_glyph");
 #undef LOAD_DRAW
     draw_loaded = 1;
     return 1;
@@ -343,6 +347,12 @@ static int64_t outline(const uint8_t *input, size_t input_size,
     const int opened = open_font(input + 14, family_length, get_u16(input + 3),
         input[5], get_u32(input + 6), &font, resolved_name);
     if (opened) return opened;
+    const uint32_t glyph = get_u32(input + 14 + family_length);
+    hb_face_t *face = api.hb_font_get_face(font);
+    if (!face || glyph >= api.hb_face_get_glyph_count(face)) {
+        api.hb_font_destroy(font);
+        return -2;
+    }
     hb_draw_funcs_t *functions = api.hb_draw_funcs_create();
     if (!functions) { api.hb_font_destroy(font); return -12; }
     api.hb_draw_funcs_set_move_to_func(functions, move_to, NULL, NULL);
@@ -351,12 +361,10 @@ static int64_t outline(const uint8_t *input, size_t input_size,
     api.hb_draw_funcs_set_cubic_to_func(functions, cubic_to, NULL, NULL);
     api.hb_draw_funcs_set_close_path_func(functions, close_path, NULL, NULL);
     OutlineWriter writer = {output, output_capacity, 0, 0};
-    const hb_bool_t drawn = api.hb_font_draw_glyph_or_fail(font,
-        get_u32(input + 14 + family_length), functions, &writer);
+    api.hb_font_draw_glyph(font, glyph, functions, &writer);
     api.hb_draw_funcs_destroy(functions);
     api.hb_font_destroy(font);
     if (writer.error) return writer.error;
-    if (!drawn) return -2;
     put_u32(output, writer.count);
     return 4 + (int64_t)writer.count * 25;
 }
