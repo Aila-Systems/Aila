@@ -1,0 +1,141 @@
+import { maxU64 } from "std/u64";
+import { CoreBlocks, CoreEdge, continuationEdge, targetEdge, targetInstruction } from "../core/flow.aila";
+import { HandlerAnalysis } from "../core/handlers.aila";
+import { CoreOperation as Op, CoreSlotEffect, instructionOperation, instructionSlotEffect, instructionTransfer } from "../core/instructions.aila";
+import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
+import { unsignedMaximum } from "../types/scalars.aila";
+import { slotReads, slotWrites } from "./dead_slots.aila";
+
+function narrowArithmetic(op: Op) -> bool {
+    return op === Op.U8add || op === Op.U8sub || op === Op.U8mul ||
+        op === Op.U16add || op === Op.U16sub || op === Op.U16mul;
+}
+
+function fitsUnsigned16(value: i64) -> bool {
+    return u64FromBits(value) <= unsignedMaximum(16);
+}
+
+// Facts apply to the normal continuation of a checked write. A handler or
+// independent frame starts with no facts about its incoming slots.
+function nextFacts(view program: CoreProgram, instruction: i64, facts: u64) -> u64 {
+    const opcode = program.opcode(instruction);
+    const effect = instructionSlotEffect(opcode);
+    if (effect === CoreSlotEffect.Opaque) { return 0u64; }
+    const written = slotWrites(view program, instruction, effect);
+    if (written === 0u64) { return facts; }
+    const op = instructionOperation(opcode);
+    let narrow = narrowArithmetic(op);
+    if (op === Op.Lit || op === Op.Lit64) {
+        narrow = fitsUnsigned16(program.operand(instruction, Field.Second)) &&
+            (op === Op.Lit || program.operand(instruction, Field.Third) === 0);
+    } else if (op === Op.Mov || op === Op.Uand) {
+        narrow = u64And(facts, slotReads(view program, instruction, effect)) !== 0u64;
+    } else if (op === Op.Ubound) { narrow = program.operand(instruction, Field.Third) <= 16; }
+    else if (op === Op.AndImmediate) { narrow = fitsUnsigned16(program.operand(instruction, Field.Third)); }
+    if (narrow) { return u64Or(facts, written); }
+    return u64And(facts, u64Xor(maxU64(), written));
+}
+
+record Successors { branch: i64; fallthrough: i64; }
+
+function successors(view program: CoreProgram, view blocks: CoreBlocks, use incoming: List<u64>, block: i64) -> Successors {
+    const last = blocks.end(block) - 1;
+    const transfer = instructionTransfer(program.opcode(last));
+    const edge = targetEdge(transfer);
+    let branch = -1;
+    if (edge !== CoreEdge.None) {
+        const target = blocks.blockAt(targetInstruction(view program, last));
+        if (edge === CoreEdge.Jump || edge === CoreEdge.Branch) { branch = target; }
+        else { (use incoming).set(target, 0u64); }
+    }
+    let next = -1;
+    if (continuationEdge(transfer) !== CoreEdge.None && block + 1 < blocks.count()) { next = block + 1; }
+    return Successors { branch: branch, fallthrough: next };
+}
+
+function notQueued() -> i64 { return -2; }
+
+function meet(use incoming: List<u64>, use pending: List<i64>, block: i64, facts: u64, head: i64) -> i64 {
+    if (block < 0) { return head; }
+    const previous = incoming.at(block);
+    const intersection = u64And(previous, facts);
+    if (intersection === previous) { return head; }
+    (use incoming).set(block, intersection);
+    if (pending.at(block) !== notQueued()) { return head; }
+    (use pending).set(block, head);
+    return block;
+}
+
+export function planNarrowUnsigned(use program: CoreProgram, view blocks: CoreBlocks, view entries: List<i64>, view flow: HandlerAnalysis) {
+    let candidate = 0;
+    while (candidate < program.instructionCount() && !narrowArithmetic(instructionOperation(program.opcode(candidate)))) {
+        candidate = candidate + 1;
+    }
+    if (candidate === program.instructionCount()) { return; }
+
+    const count = blocks.count();
+    const incoming = new List<u64> (count);
+    const pending = new List<i64> (count);
+    const edges = new List<Successors> (count);
+    let block = 0;
+    while (block < count) {
+        (use incoming).append(maxU64());
+        (use pending).append(notQueued());
+        block = block + 1;
+    }
+    (use incoming).set(0, 0u64);
+    let entry = 0;
+    while (entry < entries.length()) {
+        (use incoming).set(blocks.blockAt(entries.at(entry)), 0u64);
+        entry = entry + 1;
+    }
+    block = 0;
+    while (block < count) {
+        (use edges).append(successors(view program, view blocks, use incoming, block));
+        block = block + 1;
+    }
+
+    // Every reachable block gets an initial visit. The worklist only revisits
+    // a block when another predecessor removes a fact, including a backedge.
+    let head = -1;
+    let cursor = flow.queued();
+    while (cursor > 0) {
+        cursor = cursor - 1;
+        block = flow.queuedBlock(cursor);
+        (use pending).set(block, head);
+        head = block;
+    }
+    while (head >= 0) {
+        block = head;
+        head = pending.at(block);
+        (use pending).set(block, notQueued());
+        let facts = incoming.at(block);
+        let instruction = blocks.start(block);
+        const end = blocks.end(block);
+        while (instruction < end) {
+            facts = nextFacts(view program, instruction, facts);
+            instruction = instruction + 1;
+        }
+        const edge = edges.at(block);
+        head = meet(use incoming, use pending, edge.fallthrough, facts, head);
+        head = meet(use incoming, use pending, edge.branch, facts, head);
+    }
+
+    cursor = 0;
+    while (cursor < flow.queued()) {
+        block = flow.queuedBlock(cursor);
+        let facts = incoming.at(block);
+        let instruction = blocks.start(block);
+        const end = blocks.end(block);
+        while (instruction < end) {
+            const opcode = program.opcode(instruction);
+            if (narrowArithmetic(instructionOperation(opcode))) {
+                const inputs = slotReads(view program, instruction, CoreSlotEffect.CheckedBinary);
+                if (u64And(facts, inputs) === inputs) { (use program).planNarrowUnsigned(instruction); }
+            }
+            facts = nextFacts(view program, instruction, facts);
+            instruction = instruction + 1;
+        }
+        cursor = cursor + 1;
+    }
+}
