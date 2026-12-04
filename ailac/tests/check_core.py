@@ -1488,7 +1488,50 @@ def check_lowered(profile, work, catalog):
     check_owned_resource_diagnostics(profile, work, verifier, opcodes)
     check_native_bytes(profile, work, verifier, opcodes)
     check_native_buffer(profile, work, verifier, opcodes)
+    check_native_utf8_decode(work, verifier, opcodes)
     check_native_command_pipe(profile, work, verifier, opcodes)
+
+
+def check_native_utf8_decode(work, verifier, opcodes, *, target=X86_TARGET, runner=()):
+    allocate, append, clear, read_token, scalar_at = 0, 5, 6, 17, 22
+    _, arguments = lower_sections(opcodes,
+        ("main", ("lit", 8, 64), ("buffer_call", 1, 8, allocate), ("lit", 9, 0), ("lit", 10, 256)),
+        ("read_span", ("read", 5), ("lt", 8, 5, 9), ("jz", 8, "begin"), "halt"),
+        ("begin", ("buffer_call", 8, 1, clear), ("read", 4), ("add_immediate", 4, 4, -1)),
+        ("read_byte", ("jz", 5, "decode"), ("read", 2), ("buffer_call", 8, 1, append),
+         ("add_immediate", 5, 5, -1), ("jmp", "read_byte")),
+        ("decode", ("buffer_call", 3, 1, read_token), ("try", "invalid"), ("buffer_call", 7, 3, scalar_at),
+         "endtry", ("add_immediate", 7, 7, 1), ("jmp", "emit")),
+        ("invalid", ("lit", 8, -2101), ("eq", 8, 0, 8), ("jz", 8, "unexpected"), ("lit", 7, 0)),
+        ("emit", ("and_immediate", 8, 7, 255), ("write", 8), ("div", 7, 7, 10),
+         ("and_immediate", 8, 7, 255), ("write", 8), ("div", 7, 7, 10), ("write", 7), ("jmp", "read_span")),
+        ("unexpected", "fail"),
+    )
+    spans, _ = utf8_cases()
+    payload = bytearray()
+    expected = bytearray()
+    start = 0
+    while start < len(spans):
+        count = spans[start]
+        data = spans[start + 1:start + 1 + count]
+        start += count + 1
+        for offset in range(-1, count + 1):
+            scalar = 0
+            if offset >= 0:
+                for width in range(1, min(4, count - offset) + 1):
+                    try:
+                        decoded = data[offset:offset + width].decode()
+                    except UnicodeDecodeError:
+                        continue
+                    if len(decoded) == 1:
+                        scalar = ord(decoded) + 1
+                        break
+            payload.extend(bytes((count, offset + 1)) + data)
+            expected.extend(scalar.to_bytes(3, "little"))
+    image = work / "native-utf8-decode"
+    expect(run(verifier, "--link", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image, input=payload), 0, stdout=expected)
+    print(f"{target}: native UTF-8 scalar decoding matched {len(expected) // 3} Python results PASS", flush=True)
 
 
 def check_native_bytes(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=()):
@@ -9561,6 +9604,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_native_records(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_bytes(profile, work, verifier, opcodes, target=target, runner=runner)
     check_native_buffer(profile, work, verifier, opcodes, target=target, runner=runner)
+    check_native_utf8_decode(work, verifier, opcodes, target=target, runner=runner)
     check_shared_cell_runtime(profile, work, verifier, opcodes, target=target, runner=runner)
     check_state_capture(profile, work, verifier, opcodes, target=target, runner=runner)
     check_state_commit(profile, work, verifier, opcodes, target=target, runner=runner)
