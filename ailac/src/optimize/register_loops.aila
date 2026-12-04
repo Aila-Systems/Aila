@@ -1,11 +1,14 @@
 import { countOnes } from "std/u64";
 import { BitSet } from "std/specialized-collections";
+import { CallSlots } from "../core/call_slots.aila";
+import { coreFirstArgumentSlot, coreResultSlot } from "../core/slots.aila";
+import { planRegisterCall } from "./register_call_body.aila";
 import { branchInstructionOmitted, branchableIntegerComparison } from "../core/comparison_branches.aila";
 import { explicitEntries, targetInstruction } from "../core/flow.aila";
 import { CoreOperation as Op, instructionOperation, instructionSlotEffect } from "../core/instructions.aila";
-import { LoopPlans } from "../core/loop_plans.aila";
+import { LoopPlans, RegisterBody, registerCallSite } from "../core/loop_plans.aila";
 import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
-import { RegisterOperation, registerCheckedSigned, registerCheckedUnsigned, registerLeafSlotLimit, registerOperation } from "../core/register_leaf.aila";
+import { RegisterOperation, registerCheckedSigned, registerCheckedUnsigned, registerLeafInstructionLimit, registerLeafSlotLimit, registerOperation } from "../core/register_leaf.aila";
 import { slotReads, slotWrites } from "./dead_slots.aila";
 
 function bit(index: i64) -> u64 { return u64ShiftLeft(1u64, index); }
@@ -33,7 +36,10 @@ function overlapsSpecialLoop(view loops: LoopPlans, head: i64) -> bool {
     }
 }
 
-record RegisterLoopPlan { tail: i64; exitBranch: i64; slots: u64; writes: u64; checked: bool; reducedProducts: u64; }
+record RegisterLoopPlan {
+    tail: i64; exitBranch: i64; slots: u64; writes: u64; checked: bool; reducedProducts: u64;
+    call: i64; callInputs: u64; registerLimit: i64;
+}
 
 // Every path to the multiply must execute the preceding literal.
 function reducesProduct(view program: CoreProgram, view targets: BitSet, at: i64, replacesOffset: bool) -> bool {
@@ -46,7 +52,7 @@ function reducesProduct(view program: CoreProgram, view targets: BitSet, at: i64
 }
 
 function inspectRegisterLoop(view program: CoreProgram, view targets: BitSet, view shared: BitSet, view loops: LoopPlans,
-    head: i64, tail: i64, guarded: bool) -> Option<RegisterLoopPlan> {
+    view calls: CallSlots, head: i64, tail: i64, guarded: bool) -> Option<RegisterLoopPlan> {
     if (!guarded && overlapsSpecialLoop(view loops, head)) { return Option<RegisterLoopPlan>.None; }
     const hasOffsets = !guarded && loops.hasHoistedOffsets();
     const replacesOffset = hasOffsets && loops.hasHoistedOffsetLoop(head, tail);
@@ -58,6 +64,8 @@ function inspectRegisterLoop(view program: CoreProgram, view targets: BitSet, vi
     let exitBranch = -1;
     let checked: bool = false;
     let needsArgumentScratch = false;
+    let call = -1;
+    let callInputs = 0u64;
     let at = head;
     while (at < tail) {
         if (at !== head && targets.contains(at) && u64And(allowed, bit(at - head)) === 0u64) { return Option<RegisterLoopPlan>.None; }
@@ -92,6 +100,19 @@ function inspectRegisterLoop(view program: CoreProgram, view targets: BitSet, vi
             if (branch.comparison >= 0) {
                 slots = u64Or(slots, slotReads(view program, branch.comparison, instructionSlotEffect(program.opcode(branch.comparison))));
             } else { slots = u64Or(slots, bit(program.operand(at, Field.First))); }
+        } else if (op === Op.Invoke) {
+            if (guarded || replacesOffset || call >= 0) { return Option<RegisterLoopPlan>.None; }
+            match calls.registerLeaf(at) {
+                Some(leaf) {
+                    const argumentBase = program.operand(at, Field.Second);
+                    slots = u64Or(slots, u64ShiftLeft(u64ShiftRight(leaf.inputs, coreFirstArgumentSlot()), argumentBase));
+                    written = u64Or(written, bit(coreResultSlot()));
+                    call = at;
+                    callInputs = leaf.inputs;
+                    operations = operations + 1;
+                }
+                None { return Option<RegisterLoopPlan>.None; }
+            }
         } else if (op !== Op.ErasedTypeOp && !branchInstructionOmitted(view program, at, op)) {
             if (op === Op.Jmp) {
                 const entry = forwardEntry(view shared, at, targetInstruction(view program, at), head, tail);
@@ -127,24 +148,79 @@ function inspectRegisterLoop(view program: CoreProgram, view targets: BitSet, vi
     if (!checked && !needsArgumentScratch) { limit = limit + 1; }
     if (countOnes(used) > limit || (guarded && checked)) { return Option<RegisterLoopPlan>.None; }
     return Option<RegisterLoopPlan>.Some(RegisterLoopPlan { tail: tail, exitBranch: exitBranch, slots: used, writes: written,
-        checked: checked, reducedProducts: reducedProducts });
+        checked: checked, reducedProducts: reducedProducts, call: call, callInputs: callInputs, registerLimit: limit });
 }
 
-export function planGuardedRegisterLoop(view body: CoreProgram, view loops: LoopPlans) -> Option<RegisterLoopPlan> {
+export function planGuardedRegisterLoop(view body: CoreProgram, view loops: LoopPlans, view calls: CallSlots) -> Option<RegisterLoopPlan> {
     const entries = new List<i64> (0);
     const shared = new BitSet(body.instructionCount());
     const targets = explicitEntries(view body, view entries, use shared);
-    return inspectRegisterLoop(view body, view targets, view shared, view loops, 0, body.instructionCount() - 2, true);
+    return inspectRegisterLoop(view body, view targets, view shared, view loops, view calls, 0, body.instructionCount() - 2, true);
 }
 
-export function planRegisterLoops(view program: CoreProgram, view targets: BitSet, view shared: BitSet, use loops: LoopPlans) {
+// Once copied, invariant operands can feed the original comparison on
+// every backedge. Invoke only publishes its result slot.
+function invariantPretestMove(view program: CoreProgram, move: i64, tail: i64) -> bool {
+    const source = program.operand(move, Field.Second);
+    const destination = program.operand(move, Field.First);
+    if (source === coreResultSlot() || destination === coreResultSlot()) { return false; }
+    const mask = u64Or(bit(source), bit(destination));
+    let at = move + 1;
+    while (at < tail) {
+        const effect = instructionSlotEffect(program.opcode(at));
+        if (u64And(mask, slotWrites(view program, at, effect)) !== 0u64) { return false; }
+        at = at + 1;
+    }
+    return true;
+}
+
+function callPretest(view program: CoreProgram, head: i64, tail: i64) -> i64 {
+    let at = head;
+    let copied = false;
+    while (at < tail) {
+        const op = instructionOperation(program.opcode(at));
+        if (op === Op.Jz && targetInstruction(view program, at) === tail + 1 && program.comparisonBranch(at).update < 0) {
+            if (copied) { return at; }
+            return -1;
+        }
+        if (op !== Op.ErasedTypeOp && !branchInstructionOmitted(view program, at, op)) {
+            if (copied || op !== Op.Mov || !invariantPretestMove(view program, at, tail)) { return -1; }
+            copied = true;
+        }
+        at = at + 1;
+    }
+    return -1;
+}
+
+function canCopyCallLoop(view program: CoreProgram, head: i64, tail: i64) -> bool {
+    if (!program.hasCollectionReuse()) { return true; }
+    let at = head;
+    while (at <= tail) {
+        if (program.resetsCollectionCache(at)) { return false; }
+        at = at + 1;
+    }
+    return true;
+}
+
+export function planRegisterLoops(view program: CoreProgram, view targets: BitSet, view shared: BitSet, view calls: CallSlots,
+    use loops: LoopPlans) {
     let tail = 0;
     while (tail + 1 < program.instructionCount()) {
         if (instructionOperation(program.opcode(tail)) === Op.Jmp && !program.branchInstructionOmitted(tail)) {
             const head = targetInstruction(view program, tail);
             if (head < tail && tail - head < 64) {
-                match inspectRegisterLoop(view program, view targets, view shared, view loops, head, tail, false) {
-                    Some(plan) { (use loops).saveRegisterLoop(head, plan.tail, plan.slots, plan.writes, plan.checked, plan.reducedProducts); }
+                match inspectRegisterLoop(view program, view targets, view shared, view loops, view calls, head, tail, false) {
+                    Some(plan) {
+                        if (plan.call < 0) {
+                            (use loops).saveRegisterLoop(head, plan.tail, plan.slots, plan.writes, plan.checked, plan.reducedProducts);
+                        } else if (canCopyCallLoop(view program, head, plan.tail)) {
+                            const steps = new RegisterBody(registerLeafInstructionLimit());
+                            if (planRegisterCall(view program, plan.call, plan.callInputs, plan.slots, plan.registerLimit, use steps)) {
+                                const site = registerCallSite(plan.call, callPretest(view program, head, plan.tail));
+                                (use loops).saveRegisterCallLoop(head, plan.tail, plan.slots, plan.writes, plan.checked, site, view steps);
+                            }
+                        }
+                    }
                     None {}
                 }
             }

@@ -1,3 +1,4 @@
+import { ScalarLoopEmitter } from "./loop_emitter.aila";
 import { countOnes, trailingZeros } from "std/u64";
 import { branchInstructionOmitted, branchableIntegerComparison } from "../core/comparison_branches.aila";
 import { targetInstruction } from "../core/flow.aila";
@@ -10,7 +11,7 @@ import { coreSlotBytes } from "../core/slots.aila";
 import { MachineCode } from "../machine/code.aila";
 import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Register } from "../runtime/linux/runtime_machine.aila";
 import { signedMagnitude, unsignedMaximum } from "../types/scalars.aila";
-import { emitRegisterBinary, emitRegisterScalar, registerValueSlot } from "./register_leaf.aila";
+import { emitRegisterBinary, emitRegisterScalar, emitRegisterValueOperation, registerValueSlot } from "./register_leaf.aila";
 
 function loopValueSlot(index: i64) -> Register {
     if (index === registerLeafSlotLimit()) { return Register.Argument; }
@@ -140,7 +141,26 @@ function emitCheckedSigned(use code: MachineCode, view machine: RuntimeMachine, 
     (view machine).move(use code, destination, Register.Count);
 }
 
-record LoopBody { head: i64; tail: i64; slots: u64; base: i64; exit: i64; fault: i64; reducedProducts: u64; }
+record LoopBody {
+    head: i64; tail: i64; slots: u64; base: i64; exit: i64; fault: i64; reducedProducts: u64;
+    call: i64; callFault: i64; pretest: i64; firstStep: i64; stepCount: i64;
+}
+
+function emitRegisterCall(use code: MachineCode, view machine: RuntimeMachine, view loops: LoopPlans, body: LoopBody) {
+    let at = body.firstStep;
+    while (at < body.firstStep + body.stepCount) {
+        const step = loops.registerStep(at);
+        const destination = loopValueSlot(step.target);
+        const left = loopValueSlot(step.left);
+        if (step.op === Op.Mul && step.right < 0) {
+            (view machine).addShifted(use code, destination, left, step.immediate);
+        } else {
+            emitRegisterValueOperation(use code, view machine, step.op, step.immediate, destination,
+                left, loopValueSlot(step.right), body.callFault);
+        }
+        at = at + 1;
+    }
+}
 
 function emitLoopInstruction(use code: MachineCode, view machine: RuntimeMachine, view program: CoreProgram,
     at: i64, body: LoopBody) {
@@ -185,11 +205,11 @@ function emitLoopInstruction(use code: MachineCode, view machine: RuntimeMachine
 }
 
 // A pure pretest can be reused as the conditional backedge.
-function loopPretest(view program: CoreProgram, head: i64, tail: i64) -> i64 {
-    let at = head;
-    while (at < tail) {
+function loopPretest(view program: CoreProgram, body: LoopBody) -> i64 {
+    let at = body.head;
+    while (at < body.tail) {
         const op = instructionOperation(program.opcode(at));
-        if (op === Op.Jz && targetInstruction(view program, at) === tail + 1 && program.comparisonBranch(at).update < 0) {
+        if (op === Op.Jz && targetInstruction(view program, at) === body.tail + 1 && program.comparisonBranch(at).update < 0) {
             return at;
         }
         if (op !== Op.ErasedTypeOp && !branchInstructionOmitted(view program, at, op)) { return -1; }
@@ -199,39 +219,49 @@ function loopPretest(view program: CoreProgram, head: i64, tail: i64) -> i64 {
 }
 
 function emitLoopBody(use code: MachineCode, view machine: RuntimeMachine, view program: CoreProgram,
-    head: i64, body: LoopBody) {
+    view loops: LoopPlans, head: i64, body: LoopBody) {
     const loop = (use code).newLabel();
     loadSlots(use code, view machine, body.slots);
-    const pretest = loopPretest(view program, head, body.tail);
+    let pretest = body.pretest;
+    if (pretest < 0) { pretest = loopPretest(view program, body); }
     let at = head;
     if (pretest >= 0) {
+        if (body.pretest >= 0) {
+            let prefix = head;
+            while (prefix < pretest) {
+                emitLoopInstruction(use code, view machine, view program, prefix, body);
+                prefix = prefix + 1;
+            }
+        }
         emitRegisterBranch(use code, view machine, view program, pretest, body.slots, body.exit, false);
         at = pretest + 1;
     }
     (use code).bind(loop);
     while (at < body.tail) {
         if (at !== head) { (use code).bind(at + body.base); }
-        emitLoopInstruction(use code, view machine, view program, at, body);
+        if (at === body.call) { emitRegisterCall(use code, view machine, view loops, body); }
+        else { emitLoopInstruction(use code, view machine, view program, at, body); }
         at = at + 1;
     }
     (use code).bind(body.tail + body.base);
     if (pretest < 0) { (view machine).jump(use code, loop); }
     else {
         emitRegisterBranch(use code, view machine, view program, pretest, body.slots, loop, true);
-        if (body.fault >= 0) { (view machine).jump(use code, body.exit); }
+        if (body.fault >= 0 || body.callFault >= 0) { (view machine).jump(use code, body.exit); }
     }
 }
 
 // The guarded copy lives in its own label range. Its exit publishes the frame
 // before rejoining the original program.
 export function emitGuardedRegisterLoop(use code: MachineCode, view machine: RuntimeMachine,
-    view program: CoreProgram, tail: i64, slots: u64, writes: u64, output: i64) {
+    view program: CoreProgram, view loops: LoopPlans, tail: i64, slots: u64, writes: u64, output: i64) {
     const base = (use code).newLabel();
     let reserved = 0;
     while (reserved < tail) { (use code).newLabel(); reserved = reserved + 1; }
     const exit = (use code).newLabel();
-    emitLoopBody(use code, view machine, view program, 0,
-        LoopBody { head: 0, tail: tail, slots: slots, base: base, exit: exit, fault: -1, reducedProducts: 0u64 });
+    emitLoopBody(use code, view machine, view program, view loops, 0,
+        LoopBody { head: 0, tail: tail, slots: slots, base: base, exit: exit, fault: -1, reducedProducts: 0u64,
+            call: -1, callFault: -1, pretest: -1, firstStep: 0, stepCount: 0 });
     (use code).bind(exit);
     storeSlots(use code, view machine, slots, writes);
     (view machine).jump(use code, output);
@@ -239,16 +269,47 @@ export function emitGuardedRegisterLoop(use code: MachineCode, view machine: Run
 
 // Every mapped slot starts with its normal frame value. Both exits publish
 // exactly the writes made so far, including slots still live in a handler.
-export function emitRegisterLoop(use code: MachineCode, view machine: RuntimeMachine, view program: CoreProgram,
+export function emitRegisterLoop(use code: MachineCode, view machine: RuntimeMachine, view emitter: ScalarLoopEmitter, view program: CoreProgram,
     view loops: LoopPlans, head: i64, range: i64) -> i64 {
     match loops.registerLoop(head) {
         Some(plan) {
+            if (plan.call >= 0) {
+                // A rejected guard runs the original loop, including its initial test.
+                // A checked leaf can reenter the original Invoke with the caller frame.
+                const original = (use code).newLabel();
+                (view emitter).guard(use code, original);
+                const base = (use code).newLabel();
+                let reserved = head;
+                while (reserved < plan.tail) { (use code).newLabel(); reserved = reserved + 1; }
+                const exit = (use code).newLabel();
+                const callFault = (use code).newLabel();
+                let fault = -1;
+                if (plan.checked) { fault = (use code).newLabel(); }
+                emitLoopBody(use code, view machine, view program, view loops, head,
+                    LoopBody { head: head, tail: plan.tail, slots: plan.slots, base: base - head, exit: exit, fault: fault,
+                        reducedProducts: plan.reducedProducts, call: plan.call, callFault: callFault, pretest: plan.pretest,
+                        firstStep: plan.firstStep, stepCount: plan.stepCount });
+                if (plan.checked) {
+                    (use code).bind(fault);
+                    storeSlots(use code, view machine, plan.slots, plan.writes);
+                    (view machine).jump(use code, range);
+                }
+                (use code).bind(callFault);
+                storeSlots(use code, view machine, plan.slots, plan.writes);
+                (view machine).jump(use code, plan.call);
+                (use code).bind(exit);
+                storeSlots(use code, view machine, plan.slots, plan.writes);
+                (view machine).jump(use code, plan.tail + 1);
+                (use code).bind(original);
+                return -1;
+            }
             const exit = (use code).newLabel();
             let fault = -1;
             if (plan.checked) { fault = (use code).newLabel(); }
             (use code).bind(head);
-            emitLoopBody(use code, view machine, view program, head,
-                LoopBody { head: head, tail: plan.tail, slots: plan.slots, base: 0, exit: exit, fault: fault, reducedProducts: plan.reducedProducts });
+            emitLoopBody(use code, view machine, view program, view loops, head,
+                LoopBody { head: head, tail: plan.tail, slots: plan.slots, base: 0, exit: exit, fault: fault, reducedProducts: plan.reducedProducts,
+                    call: -1, callFault: -1, pretest: -1, firstStep: 0, stepCount: 0 });
             if (plan.checked) {
                 (use code).bind(fault);
                 storeSlots(use code, view machine, plan.slots, plan.writes);

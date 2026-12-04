@@ -1266,6 +1266,67 @@ def check_fused_buffer_append(work, verifier, opcodes, *, target=X86_TARGET, run
     print(f"{target}: fused buffer append preserves first and tail bytes, faults, and alternate entries PASS", flush=True)
 
 
+def check_register_call_loops(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"register-call-loops{suffix}"
+    word_mask = (1 << 64) - 1
+    cases = (
+        (0, -1, 17, 1),
+        (3, 1, 17, 1),
+        (1, (1 << 63) - 1, 17, 1),
+        (1, -1, 17, 1),
+        (3, 1, 1, -1),
+    )
+    for count, initial, factor, bias in cases:
+        progress = 64
+        state = initial
+        failed = False
+        for _ in range(count):
+            progress += 1
+            candidate = (state * factor + bias) & word_mask
+            if candidate >> 63:
+                failed = True
+                break
+            state = candidate & 31
+        expected = bytes((progress, state & 255, 77)) + (b"!" if failed else b"")
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("read", 1), ("lit", 2, 64), ("lit", 6, 77),
+             ("lit64", 4, initial & 0xFFFFFFFF, (initial >> 32) & 0xFFFFFFFF), ("try", "recover")),
+            ("head", ("mov", 7, 6), ("jz", 1, "done"), ("add_immediate", 2, 2, 1), ("mov", 5, 4),
+             ("invoke", "leaf", 5, 1), ("mov", 4, 0), ("add_immediate", 1, 1, -1), ("jmp", "head")),
+            ("done", "endtry", ("write", 2), ("and_immediate", 4, 4, 255), ("write", 4), ("write", 7), "halt"),
+            ("recover", ("lit", 6, -34), ("eq", 6, 0, 6), ("jz", 6, "bad"),
+             ("write", 2), ("and_immediate", 4, 4, 255), ("write", 4), ("write", 7), ("lit", 6, 33), ("write", 6), "halt"),
+            ("bad", "fail"),
+            ("leaf", ("lit", 3, factor), ("mul", 2, 1, 3), ("add_immediate", 2, 2, bias),
+             ("mov", 4, 2), ("ubound", 2, 2, 64), ("and_immediate", 0, 4, 31), "ret"),
+        )
+        arguments.extend(("--entry", str(labels["leaf"])))
+        expect(run(verifier, "--register-loops", *arguments), 0, stdout=f"{labels['head']}\n".encode())
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image, input=bytes([count])), 0, stdout=expected)
+
+    labels, arguments = lower_sections(opcodes,
+        ("main", ("lit", 1, 65536), ("read", 2), ("try", "overflow"), ("invoke", "descend", 1, 2),
+         "endtry", ("write", 0), "halt"),
+        ("overflow", ("lit", 6, -1003), ("eq", 6, 0, 6), ("jz", 6, "bad"), ("lit", 6, 33), ("write", 6), "halt"),
+        ("bad", "fail"),
+        ("descend", ("add_immediate", 1, 1, -1), ("jz", 1, "last"), ("invoke", "descend", 1, 2), "ret"),
+        ("last", ("lit", 3, 64), ("lit", 4, 1)),
+        ("head", ("jz", 2, "done"), ("add_immediate", 3, 3, 1), ("mov", 5, 4), ("invoke", "leaf", 5, 1),
+         ("mov", 4, 0), ("add_immediate", 2, 2, -1), ("jmp", "head")),
+        ("done", ("mov", 0, 3), "ret"),
+        ("leaf", ("ubound", 2, 1, 64), ("and_immediate", 0, 2, 255), "ret"),
+    )
+    for entry in ("descend", "leaf"):
+        arguments.extend(("--entry", str(labels[entry])))
+    expect(run(verifier, "--register-loops", *arguments), 0, stdout=f"{labels['head']}\n".encode())
+    expect(run(verifier, "--link-optimized", target, image, "-1", "-1", "-1", *arguments), 0)
+    expect(run(*runner, image, input=b"\x00"), 0, stdout=b"@")
+    expect(run(*runner, image, input=b"\x01"), 0, stdout=b"!")
+    print(f"{target}: register leaf loops preserve checked fallback, caller slots and stack limits PASS", flush=True)
+
+
 def check_register_unsigned_loops(work, verifier, opcodes, *, target=X86_TARGET, runner=()):
     image = work / "register-unsigned-loop"
     max_word = 2**64 - 1
@@ -1585,6 +1646,7 @@ def check_lowered(profile, work, catalog):
     check_signed_register_loops(work, verifier, opcodes)
     check_register_shifted_products(work, verifier, opcodes)
     check_fused_buffer_append(work, verifier, opcodes)
+    check_register_call_loops(work, verifier, opcodes)
     check_loop_offsets(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
     check_signed_counter_guards(work, verifier, opcodes)
@@ -9838,6 +9900,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_signed_register_loops(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_register_shifted_products(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_fused_buffer_append(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
+    check_register_call_loops(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_loop_offsets(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
     check_signed_counter_guards(work, verifier, opcodes, target=target, runner=runner)

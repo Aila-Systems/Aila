@@ -1,0 +1,107 @@
+import { countOnes, trailingZeros, u64FromWords } from "std/u64";
+import { CoreOperation as Op, instructionOperation, instructionSlotEffect } from "../core/instructions.aila";
+import { RegisterBody } from "../core/loop_plans.aila";
+import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
+import { RegisterOperation, registerLeafSlotLimit, registerOperation } from "../core/register_leaf.aila";
+import { coreFirstArgumentSlot, coreResultSlot } from "../core/slots.aila";
+import { slotReads, slotWrites } from "./dead_slots.aila";
+
+function bit(slot: i64) -> u64 { return u64ShiftLeft(1u64, slot); }
+
+function slotRegister(slots: u64, slot: i64) -> i64 {
+    return countOnes(u64And(slots, bit(slot) - 1u64));
+}
+
+function availableRegisters(view locations: List<i64>, live: u64, spare: u64) -> u64 {
+    let free = spare;
+    let remaining = live;
+    while (remaining !== 0u64) {
+        const slot = trailingZeros(remaining);
+        const register = locations.at(slot);
+        if (register >= 0) { free = u64And(free, u64Xor(free, bit(register))); }
+        remaining = u64And(remaining, remaining - 1u64);
+    }
+    return free;
+}
+
+function shiftProduct(view program: CoreProgram, first: i64, at: i64, right: i64) -> i64 {
+    if (at <= first || program.operand(at - 1, Field.First) !== right) { return -1; }
+    const literal = instructionOperation(program.opcode(at - 1));
+    if (literal !== Op.Lit && (literal !== Op.Lit64 || program.operand(at - 1, Field.Third) !== 0)) { return -1; }
+    const factor = program.operand(at - 1, Field.Second);
+    if (factor <= 2 || countOnes(u64(factor - 1)) !== 1) { return -1; }
+    return trailingZeros(u64(factor - 1));
+}
+
+// Hold callee intermediates in registers the caller does not use. A
+// checked failure can then publish the caller frame as it was at Invoke.
+export function planRegisterCall(view program: CoreProgram, site: i64, inputs: u64, caller: u64, limit: i64,
+    use body: RegisterBody) -> bool {
+    const first = program.operand(site, Field.First);
+    let last = first;
+    while (instructionOperation(program.opcode(last)) !== Op.Ret) { last = last + 1; }
+    const liveness = new List<u64> (last - first);
+    let live = bit(coreResultSlot());
+    let at = last;
+    while (at > first) {
+        at = at - 1;
+        (use liveness).append(live);
+        const effect = instructionSlotEffect(program.opcode(at));
+        live = u64Or(u64And(live, u64Xor(live, slotWrites(view program, at, effect))), slotReads(view program, at, effect));
+    }
+    const locations = new List<i64> (registerLeafSlotLimit());
+    let slot = 0;
+    while (slot < registerLeafSlotLimit()) {
+        let home = -1;
+        if (u64And(inputs, bit(slot)) !== 0u64) {
+            home = slotRegister(caller, program.operand(site, Field.Second) + slot - coreFirstArgumentSlot());
+        }
+        (use locations).append(home);
+        slot = slot + 1;
+    }
+    const spare = bit(limit) - bit(countOnes(caller));
+    at = first;
+    while (at < last) {
+        const op = instructionOperation(program.opcode(at));
+        if (op !== Op.ErasedTypeOp) {
+            const output = program.operand(at, Field.First);
+            const third = program.operand(at, Field.Third);
+            const kind = registerOperation(op, third);
+            if (kind === RegisterOperation.Unsupported || kind === RegisterOperation.Remainder) { return false; }
+            let left = 0;
+            let right = 0;
+            let immediate = third;
+            if (kind === RegisterOperation.Literal) {
+                immediate = program.operand(at, Field.Second);
+                if (op === Op.Lit64) { immediate = u64Bits(u64FromWords(third, immediate)); }
+            } else {
+                left = locations.at(program.operand(at, Field.Second));
+                if (left < 0) { return false; }
+                if (kind === RegisterOperation.Binary) {
+                    right = locations.at(third);
+                    if (right < 0) { return false; }
+                }
+            }
+            if (kind === RegisterOperation.Copy) { (use locations).set(output, left); }
+            else {
+                const preserving = liveness.at(last - at - 1);
+                const free = availableRegisters(view locations, u64And(preserving, u64Xor(preserving, bit(output))), spare);
+                if (free === 0u64) { return false; }
+                let destination = trailingZeros(free);
+                if (kind !== RegisterOperation.Literal && u64And(free, bit(left)) !== 0u64) { destination = left; }
+                if (op === Op.Mul) {
+                    const shift = shiftProduct(view program, first, at, third);
+                    // A missing second register denotes the proven shift.
+                    if (shift >= 0) { right = -1; immediate = shift; }
+                }
+                (use body).append(op, destination, left, right, immediate);
+                (use locations).set(output, destination);
+            }
+        }
+        at = at + 1;
+    }
+    const result = locations.at(coreResultSlot());
+    if (result < 0) { return false; }
+    (use body).append(Op.Mov, slotRegister(caller, coreResultSlot()), result, 0, 0);
+    return true;
+}
