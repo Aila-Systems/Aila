@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run xdotool timeout
+require_example_commands GUI xvfb-run xdotool timeout python3
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native/aila build --manifest-path packages/gui/aila.toml
@@ -31,6 +31,8 @@ env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
     process=$!
     trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
     window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila pixel input$")
+    sleep 1
+    python3 native/check-gui-clipboard.py "Буфер Aila"
     xdotool windowfocus "$window" mousemove --window "$window" 150 90 click 1
     xdotool windowfocus "$window" type --clearmodifiers --delay 30 "Привет"
     xdotool windowfocus "$window" key Escape
@@ -39,7 +41,7 @@ env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
 ' sh "$work"
 [ ! -s "$work/input.err" ]
 grep -Fxq 'PIXEL INPUT PASS' "$work/input.out"
-printf 'PASS GUI pixel window events: scaled pointer, Cyrillic commit, Escape\n'
+printf 'PASS GUI pixel window events: scaled pointer, Cyrillic commit, external clipboard, Escape\n'
 
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
     timeout 20s xvfb-run -a packages/gui/target/debug/gui --pixel-window-close \

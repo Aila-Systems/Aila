@@ -14,10 +14,12 @@ typedef struct GdkPixbuf GdkPixbuf;
 typedef struct GdkEvent GdkEvent;
 typedef struct GtkIMContext GtkIMContext;
 typedef struct PangoAttrList PangoAttrList;
+typedef struct GtkClipboard GtkClipboard;
 
 enum { WINDOW_OPEN = 1, WINDOW_PRESENT = 2, WINDOW_PUMP = 3,
     WINDOW_CAPTURE = 4, WINDOW_CLOSE = 5, WINDOW_NEXT = 6,
-    WINDOW_REQUEST_CLOSE = 7 };
+    WINDOW_REQUEST_CLOSE = 7, WINDOW_CLIPBOARD_SET = 8,
+    WINDOW_CLIPBOARD_GET = 9 };
 enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3,
     EVENT_POINTER_DOWN = 4, EVENT_POINTER_UP = 5, EVENT_KEY_DOWN = 6,
     EVENT_KEY_UP = 7, EVENT_TEXT_COMMITTED = 8, EVENT_CLOSE_REQUESTED = 9,
@@ -78,6 +80,10 @@ static struct {
     void (*im_get_preedit)(GtkIMContext *, char **, PangoAttrList **, int *);
     void (*pango_attr_unref)(PangoAttrList *);
     void (*glib_free)(void *);
+    void *(*atom_intern_static_string)(const char *);
+    GtkClipboard *(*clipboard_get)(void *);
+    void (*clipboard_set_text)(GtkClipboard *, const char *, int);
+    char *(*clipboard_wait_for_text)(GtkClipboard *);
     int (*utf8_validate)(const char *, long, const char **);
     void *(*object_ref_sink)(void *);
     void (*object_unref)(void *);
@@ -154,6 +160,10 @@ static int load_api(void)
     LOAD(im_get_preedit, gtk, "gtk_im_context_get_preedit_string");
     LOAD(pango_attr_unref, pango, "pango_attr_list_unref");
     LOAD(glib_free, glib, "g_free");
+    LOAD(atom_intern_static_string, gdk, "gdk_atom_intern_static_string");
+    LOAD(clipboard_get, gtk, "gtk_clipboard_get");
+    LOAD(clipboard_set_text, gtk, "gtk_clipboard_set_text");
+    LOAD(clipboard_wait_for_text, gtk, "gtk_clipboard_wait_for_text");
     LOAD(utf8_validate, glib, "g_utf8_validate");
     LOAD(object_ref_sink, gobject, "g_object_ref_sink");
     LOAD(object_unref, gobject, "g_object_unref");
@@ -537,6 +547,41 @@ static int64_t capture_window(uint8_t *output, size_t capacity)
     return (int64_t)required;
 }
 
+static GtkClipboard *clipboard(void)
+{
+    return api.clipboard_get(api.atom_intern_static_string("CLIPBOARD"));
+}
+
+static int64_t set_clipboard(const uint8_t *input, size_t count)
+{
+    if (!session.window) return -EBADF;
+    if (count < 3) return -EINVAL;
+    const uint16_t length = get_u16(input + 1);
+    if (count != 3u + length || memchr(input + 3, 0, length)
+        || !api.utf8_validate((const char *)input + 3, length, NULL)) return -EINVAL;
+    GtkClipboard *board = clipboard();
+    if (!board) return -ENODEV;
+    api.clipboard_set_text(board, (const char *)input + 3, length);
+    return 0;
+}
+
+static int64_t get_clipboard(uint8_t *output, size_t capacity)
+{
+    if (!session.window) return -EBADF;
+    GtkClipboard *board = clipboard();
+    if (!board) return -ENODEV;
+    char *content = api.clipboard_wait_for_text(board);
+    if (!content) return 0;
+    const size_t length = strlen(content);
+    if (length > 65535 || length > capacity) {
+        api.glib_free(content);
+        return -ENOBUFS;
+    }
+    memcpy(output, content, length);
+    api.glib_free(content);
+    return (int64_t)length;
+}
+
 static int64_t close_window(void)
 {
     if (!session.window) return 0;
@@ -565,5 +610,8 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
         api.window_close(session.window);
         return 0;
     }
+    if (input[0] == WINDOW_CLIPBOARD_SET) return set_clipboard(input, count);
+    if (input[0] == WINDOW_CLIPBOARD_GET && count == 1)
+        return get_clipboard(output, capacity);
     return -EINVAL;
 }
