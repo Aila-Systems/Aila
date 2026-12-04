@@ -4,6 +4,8 @@ driver=$1
 library=$(realpath -e -- "$2")
 work=$(realpath -e -- "$3")
 entry=$(realpath -e -- "$4")
+orm_dependency=
+if [ "${5:-}" = orm ]; then orm_dependency='orm = { path = "../../packages/orm" }'; fi
 cd "$(dirname "$0")/../../.."
 case "$driver" in
     sqlite) adapters='"std/ffi-bytes"' ;;
@@ -25,6 +27,7 @@ trusted-adapters = [$adapters]
 db = { path = "../../packages/db" }
 db_native = { path = "../../packages/db-native" }
 db_$driver = { path = "../../packages/db-$driver" }
+$orm_dependency
 
 [ffi]
 bridge = "toolchain"
