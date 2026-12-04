@@ -1,0 +1,259 @@
+import { byteAt, byteLength, readBytes } from "std/bytes";
+import { Arguments } from "std/cli";
+import { Connection, ConnectionConfig, ConnectionWork, Cursor, CursorMode, CursorWork, DbError, DbErrorCategory, DbTransport, DbValues,
+    Registry, Statement, StatementWork, Transaction, TransactionWork, tcpConfig } from "db";
+import { open } from "db_native";
+import { registerDriver } from "./driver.aila";
+
+function emitDiagnostic(label: Bytes) {
+    let index = 0;
+    while (index < byteLength(label)) {
+        writeError(byteAt(label, index));
+        index = index + 1;
+    }
+    writeError(10);
+}
+
+function expect(ok: bool, label: Bytes) {
+    if (!ok) {
+        emitDiagnostic(label);
+        fail();
+    }
+}
+
+function checkResult(result: Result<i64, DbErrorCategory>, value: i64, view error: DbError, label: Bytes) {
+    match result {
+        Ok(actual) { expect(actual === value, label); }
+        Err(reason) {
+            emitDiagnostic(error.message());
+            emitDiagnostic(error.sqlState());
+            expect(false, label);
+        }
+    }
+}
+
+function expectReason(result: Result<i64, DbErrorCategory>, expected: DbErrorCategory, view error: DbError, label: Bytes) {
+    match result {
+        Err(reason) {
+            if (reason !== expected) {
+                emitDiagnostic(error.message());
+                emitDiagnostic(error.sqlState());
+                expect(false, label);
+            }
+        }
+        Ok(value) { expect(false, label); }
+    }
+}
+
+function parsePort(value: Bytes) -> i64 {
+    let result = 0;
+    let index = 0;
+    while (index < byteLength(value)) {
+        const digit = byteAt(value, index) - 48;
+        if (digit < 0 || digit > 9 || result > 6553) { fail(); }
+        result = result * 10 + digit;
+        index = index + 1;
+    }
+    if (result < 1 || result > 65535) { fail(); }
+    return result;
+}
+
+function connectionConfig(driver: Bytes, database: Bytes, host: Bytes, port: i64, user: Bytes, password: Bytes,
+    certificate: Bytes, scenario: Bytes) -> ConnectionConfig {
+    if (scenario === Bytes("local")) {
+        return new ConnectionConfig(driver, database, DbTransport.Local, host, port, user, password);
+    }
+    return tcpConfig(driver, database, host, port, user, password, certificate);
+}
+
+function awaitInjection() {
+    writeError("armed\n");
+    if (read() !== 1) { fail(); }
+}
+
+class FirstValue {
+    init() {}
+
+    public method run(use self, use cursor: Cursor, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const row = new DbValues(1);
+        const result = (use cursor).next(use row, use error);
+        match result {
+            Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); }
+            Ok(found) {
+                if (!found) { return Result<i64, DbErrorCategory>.Err(DbErrorCategory.InvalidState); }
+                return Result<i64, DbErrorCategory>.Ok(row.integer(0));
+            }
+        }
+    }
+}
+
+impl CursorWork for FirstValue;
+
+class Sql {
+    query: bool;
+    wait: bool;
+
+    init(query: bool, wait: bool) {
+        self.query = query;
+        self.wait = wait;
+    }
+
+    public method run(use self, use statement: Statement, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const parameters = new DbValues(0);
+        if (self.wait) { awaitInjection(); }
+        if (!self.query) { return (use statement).execute(view parameters, use error); }
+        const reader = new FirstValue();
+        return (use statement).query(view parameters, CursorMode.Streamed, use reader, use error);
+    }
+}
+
+impl StatementWork for Sql;
+
+class CommitOnSignal {
+    init() {}
+
+    public method run(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const writeMarker = new Sql(false, false);
+        const insert = (use transaction).prepare(Bytes("INSERT INTO aila_network_commit (marker) VALUES (1)"),
+            use writeMarker, use error);
+        checkResult(insert, 1, view error, Bytes("insert before commit"));
+        awaitInjection();
+        const commit = (use transaction).commit(use error);
+        match commit {
+            Err(reason) {
+                expect(reason === DbErrorCategory.CommitUnknown, Bytes("lost commit has uncertain outcome"));
+                const separate = new DbError();
+                const retry = (use transaction).commit(use separate);
+                match retry {
+                    Err(rejected) { expect(rejected === DbErrorCategory.InvalidState, Bytes("retry refused")); }
+                    Ok(value) { fail(); }
+                }
+                return Result<i64, DbErrorCategory>.Err(reason);
+            }
+            Ok(value) { return Result<i64, DbErrorCategory>.Ok(1); }
+        }
+    }
+}
+
+impl TransactionWork for CommitOnSignal;
+
+class NetworkWork {
+    scenario: Bytes;
+    driver: Bytes;
+
+    init(scenario: Bytes, driver: Bytes) {
+        self.scenario = scenario;
+        self.driver = driver;
+    }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        if (self.scenario === Bytes("setup")) {
+            const writeSchema = new Sql(false, false);
+            const drop = (use connection).prepare(Bytes("DROP TABLE IF EXISTS aila_network_commit"), use writeSchema, use error);
+            checkResult(drop, 0, view error, Bytes("drop prior network fixture"));
+            let schema = Bytes("CREATE TABLE aila_network_commit (marker INTEGER PRIMARY KEY)");
+            if (self.driver === Bytes("mysql")) {
+                schema = Bytes("CREATE TABLE aila_network_commit (marker INTEGER PRIMARY KEY) ENGINE=InnoDB");
+            }
+            const create = (use connection).prepare(schema, use writeSchema, use error);
+            return create;
+        }
+        if (self.scenario === Bytes("commit-drop")) {
+            const tx = new CommitOnSignal();
+            const result = (use connection).begin(use tx, use error);
+            expectReason(result, DbErrorCategory.CommitUnknown, view error, Bytes("commit result through the connection"));
+            const separate = new DbError();
+            const retry = new Sql(true, false);
+            const checked = (use connection).prepare(Bytes("SELECT 1"), use retry, use separate);
+            expectReason(checked, DbErrorCategory.InvalidState, view separate, Bytes("uncertain connection is unavailable"));
+            return result;
+        }
+        let query = Bytes("SELECT 1");
+        if (self.scenario === Bytes("count")) {
+            query = Bytes("SELECT COUNT(*) FROM aila_network_commit WHERE marker = 1");
+        }
+        if (self.scenario === Bytes("query-active")) {
+            if (self.driver === Bytes("postgres")) {
+                query = Bytes("SELECT COUNT(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE 'SELECT 1 FROM pg_sleep(30)%'");
+            } else {
+                query = Bytes("SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.processlist WHERE info LIKE 'SELECT SLEEP(30)%'");
+            }
+        }
+        const interrupt = self.scenario === Bytes("query-drop");
+        const queryTimeout = self.scenario === Bytes("query-timeout");
+        if (interrupt || queryTimeout) {
+            if (self.driver === Bytes("postgres")) { query = Bytes("SELECT 1 FROM pg_sleep(30)"); }
+            else { query = Bytes("SELECT SLEEP(30)"); }
+        }
+        const reader = new Sql(true, interrupt);
+        const result = (use connection).prepare(query, use reader, use error);
+        if (interrupt) {
+            expectReason(result, DbErrorCategory.Connect, view error, Bytes("active query lost connection"));
+            const separate = new DbError();
+            const checked = (use connection).prepare(Bytes("SELECT 1"), use reader, use separate);
+            expectReason(checked, DbErrorCategory.InvalidState, view separate, Bytes("lost query connection is unavailable"));
+        }
+        if (queryTimeout) {
+            expectReason(result, DbErrorCategory.Timeout, view error, Bytes("query reached its server-side deadline"));
+            const separate = new DbError();
+            const probe = new Sql(true, false);
+            const checked = (use connection).prepare(Bytes("SELECT 1"), use probe, use separate);
+            checkResult(checked, 1, view separate, Bytes("connection usable after query timeout"));
+        }
+        return result;
+    }
+}
+
+impl ConnectionWork for NetworkWork;
+
+const args = new Arguments();
+const driver = args.get(1);
+const host = args.get(2);
+const port = args.get(3);
+const database = args.get(4);
+const user = args.get(5);
+const passwordFile = args.get(6);
+const certificate = args.get(7);
+const action = args.get(8);
+const scenario = action.bytes();
+const registry = new Registry(1);
+const registered = registerDriver(use registry, Bytes("database"));
+match registered { Ok(value) { expect(value, Bytes("register driver")); } Err(reason) { fail(); } }
+const password = readBytes(passwordFile.bytes(), 1025);
+expect(byteLength(password) <= 1024, Bytes("test password file length"));
+const config = connectionConfig(driver.bytes(), database.bytes(), host.bytes(), parsePort(port.bytes()),
+    user.bytes(), password, certificate.bytes(), scenario);
+let timeout = 3000;
+if (scenario === Bytes("timeout")) { timeout = 1000; }
+if (scenario === Bytes("short-timeout")) { timeout = 250; }
+let queryTimeout = 0;
+if (scenario === Bytes("query-timeout")) { queryTimeout = 250; }
+(use config).setTimeouts(timeout, queryTimeout);
+const error = new DbError();
+const work = new NetworkWork(scenario, driver.bytes());
+const result = open(view registry, view config, use work, use error);
+if (scenario === Bytes("reject")) {
+    expectReason(result, DbErrorCategory.Connect, view error, Bytes("TLS connection rejected"));
+} else if (scenario === Bytes("timeout") || scenario === Bytes("short-timeout")) {
+    expectReason(result, DbErrorCategory.Timeout, view error, Bytes("connect timeout"));
+} else if (scenario === Bytes("query-timeout")) {
+    let expected = DbErrorCategory.Timeout;
+    if (driver.bytes() === Bytes("mysql")) { expected = DbErrorCategory.Unsupported; }
+    expectReason(result, expected, view error, Bytes("query timeout capability"));
+} else if (scenario === Bytes("query-drop")) {
+    expectReason(result, DbErrorCategory.Connect, view error, Bytes("active query disconnected"));
+} else if (scenario === Bytes("commit-drop")) {
+    expectReason(result, DbErrorCategory.CommitUnknown, view error, Bytes("client cannot know commit outcome"));
+} else if (scenario === Bytes("setup")) {
+    checkResult(result, 0, view error, Bytes("network fixture setup"));
+} else if (scenario === Bytes("query-active")) {
+    match result {
+        Ok(value) {
+            if (value > 0) { write("active\n"); } else { write("waiting\n"); }
+        }
+        Err(reason) { checkResult(result, 0, view error, Bytes("query activity check")); }
+    }
+} else {
+    checkResult(result, 1, view error, Bytes("connection and expected value"));
+}
+write("PASS\n");
