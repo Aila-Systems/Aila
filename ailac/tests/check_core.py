@@ -1364,6 +1364,10 @@ def check_u32_operand_proofs(work, verifier, opcodes, *, target=X86_TARGET, runn
     cases = (
         ("u32mul", maximum, 1, True, True, b"D\xff"),
         ("u32mul", maximum, maximum, True, True, b"AA!"),
+        ("u32add", maximum - 1, 1, True, True, b"D\xff"),
+        ("u32add", maximum, 1, True, True, b"AA!"),
+        ("u32sub", maximum, 1, True, True, b"D\xfe"),
+        ("u32sub", 0, 1, True, True, b"AA!"),
         ("u32mul", 1 << 63, 2, True, False, b"AA!"),
         ("u32mul", 1 << 31, 2, False, True, b"AA!"),
         ("u32add", maximum, 1, False, True, b"AA!"),
