@@ -1154,6 +1154,44 @@ def check_register_float_loops(work, verifier, opcodes, *, target=X86_TARGET, ru
     print(f"{target}: nine-slot float loops preserve rounding, exit values, and scratch register reservations PASS", flush=True)
 
 
+def check_register_doubling(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"register-doubling{suffix}"
+    cases = (
+        (7, 5, ("lit", 3, 2), False, True),
+        (0, 5, ("lit", 3, 2), False, True),
+        (4, (1 << 63) - 1, ("lit", 3, 2), False, True),
+        (3, -(1 << 63), ("lit64", 3, 2, 0), False, True),
+        (4, 5, ("lit", 3, 3), False, False),
+        (4, 5, ("lit64", 3, 2, 1), False, False),
+        (4, 5, ("lit", 3, 2), True, False),
+    )
+    for count, initial, literal, bypass, planned in cases:
+        factor = 3 if bypass else literal[2] + (literal[3] << 32 if len(literal) > 3 else 0)
+        value = initial
+        for _ in range(count):
+            value = (value * factor + 6) & ((1 << 64) - 1)
+        expected_multiplier = factor if count else 3
+        bypass_branch = (("jz", 4, "multiply"),) if bypass else ()
+        bias = 8 if bypass else 4
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("lit", 1, count), ("lit64", 2, initial & 0xFFFFFFFF, (initial >> 32) & 0xFFFFFFFF),
+             ("lit", 3, 3), ("lit", 4, 0 if bypass else 7), ("lit", 5, 0), ("lit", 6, 0), ("lit", 8, 7)),
+            ("head", ("jz", 1, "finish"), *bypass_branch, literal),
+            ("multiply", ("mul", 5, 2, 3), ("add", 5, 5, bias), ("lit", 9, 1), ("sub", 5, 5, 9),
+             ("add", 2, 5, 6), ("add_immediate", 1, 1, -1), ("jmp", "head")),
+            ("finish", ("lit64", 10, value & 0xFFFFFFFF, (value >> 32) & 0xFFFFFFFF), ("eq", 11, 2, 10),
+             ("lit64", 10, expected_multiplier & 0xFFFFFFFF, expected_multiplier >> 32),
+             ("eq", 10, 3, 10), ("uand", 11, 11, 10), ("process_exit", 11)),
+        )
+        head = f"{labels['head']}\n".encode()
+        expect(run(verifier, "--loop-offsets", *arguments), 0, stdout=head)
+        expect(run(verifier, "--register-loops", *arguments), 0, stdout=head if planned else b"")
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image), 1)
+    print(f"{target}: register doubling preserves wrap, live slots, and alternate multiply entries PASS", flush=True)
+
+
 def check_register_unsigned_loops(work, verifier, opcodes, *, target=X86_TARGET, runner=()):
     image = work / "register-unsigned-loop"
     max_word = 2**64 - 1
@@ -1395,6 +1433,7 @@ def check_lowered(profile, work, catalog):
     check_conditional_updates(work, verifier, opcodes)
     check_register_branch_joins(work, verifier, opcodes)
     check_register_float_loops(work, verifier, opcodes)
+    check_register_doubling(work, verifier, opcodes)
     check_register_unsigned_loops(work, verifier, opcodes)
     check_loop_offsets(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
@@ -9643,6 +9682,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_conditional_updates(work, verifier, opcodes, target=target, runner=runner)
     check_register_branch_joins(work, verifier, opcodes, target=target, runner=runner)
     check_register_float_loops(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
+    check_register_doubling(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_register_unsigned_loops(work, verifier, opcodes, target=target, runner=runner)
     check_loop_offsets(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
