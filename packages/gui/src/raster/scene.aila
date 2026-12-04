@@ -3,12 +3,16 @@ import { samplePaint } from "./paint.aila";
 import { Scene, SceneKind } from "../scene/tree.aila";
 import { StrokeJoin } from "../scene/geometry.aila";
 import { dividedFixed } from "./fixed.aila";
+import { FontSpec } from "../font/spec.aila";
+import { outlineGlyph } from "../font/outline.aila";
+import { GlyphPath, flattenGlyph } from "../font/path.aila";
 
 record ClipBounds { left: i64; top: i64; right: i64; bottom: i64; }
 record Affine { a: i64; b: i64; c: i64; d: i64; x: i64; y: i64; }
 record ClipRegion { bounds: ClipBounds; transform: Affine; }
 record LocalPoint { x: i64; y: i64; valid: bool; }
 record MappedPoint { x: i64; y: i64; }
+record RasterScale { top: i64; bottom: i64; }
 
 function identity() -> Affine { return Affine { a: 65536, b: 0, c: 0, d: 65536, x: 0, y: 0 }; }
 
@@ -66,6 +70,10 @@ function minimum(first: i64, second: i64) -> i64 {
 
 function pixelCenter(pixel: i64, scaleTop: i64, scaleBottom: i64) -> i64 {
     return (pixel * 2 + 1) * scaleBottom * 65536 / (scaleTop * 2);
+}
+
+function pixelSubsample(pixel: i64, subpixel: i64, scaleTop: i64, scaleBottom: i64) -> i64 {
+    return (pixel * 8 + subpixel * 2 + 1) * scaleBottom * 65536 / (scaleTop * 8);
 }
 
 function contains(bounds: ClipBounds, x: i64, y: i64) -> bool {
@@ -189,9 +197,101 @@ function drawMappedRect(view scene: Scene, command: i64, use frame: PixelFrame,
     }
 }
 
+function rasterGlyph(view scene: Scene, paint: i64, view path: GlyphPath,
+    origin: MappedPoint, use frame: PixelFrame,
+    scale: RasterScale, transform: Affine,
+    view clips: List<ClipRegion>) {
+    if (path.length() === 0) { return; }
+    const left = origin.x + path.minX();
+    const top = origin.y - path.maxY();
+    const right = origin.x + path.maxX();
+    const bottom = origin.y - path.minY();
+    const topLeft = forwardPoint(transform, left, top);
+    const topRight = forwardPoint(transform, right, top);
+    const bottomLeft = forwardPoint(transform, left, bottom);
+    const bottomRight = forwardPoint(transform, right, bottom);
+    const minimumX = minimum(minimum(topLeft.x, topRight.x), minimum(bottomLeft.x, bottomRight.x));
+    const maximumX = maximum(maximum(topLeft.x, topRight.x), maximum(bottomLeft.x, bottomRight.x));
+    const minimumY = minimum(minimum(topLeft.y, topRight.y), minimum(bottomLeft.y, bottomRight.y));
+    const maximumY = maximum(maximum(topLeft.y, topRight.y), maximum(bottomLeft.y, bottomRight.y));
+    if (maximumX <= 0 || maximumY <= 0) { return; }
+    const denominator = scale.bottom * 65536;
+    const pixelLeft = minimum(frame.width(), maximum(0, minimumX) * scale.top / denominator);
+    const pixelTop = minimum(frame.height(), maximum(0, minimumY) * scale.top / denominator);
+    const pixelRight = minimum(frame.width(), (maximumX * scale.top + denominator - 1) / denominator);
+    const pixelBottom = minimum(frame.height(), (maximumY * scale.top + denominator - 1) / denominator);
+    let py = pixelTop;
+    while (py < pixelBottom) {
+        let px = pixelLeft;
+        while (px < pixelRight) {
+            let coverage = 0;
+            let subY = 0;
+            while (subY < 4) {
+                const sampleY = pixelSubsample(py, subY, scale.top, scale.bottom);
+                let subX = 0;
+                while (subX < 4) {
+                    const sampleX = pixelSubsample(px, subX, scale.top, scale.bottom);
+                    if (insideClips(view clips, sampleX, sampleY)) {
+                        const local = inversePoint(transform, sampleX, sampleY);
+                        if (local.valid && path.contains(local.x - origin.x, origin.y - local.y)) {
+                            coverage = coverage + 1;
+                        }
+                    }
+                    subX = subX + 1;
+                }
+                subY = subY + 1;
+            }
+            if (coverage > 0) {
+                const centerX = pixelCenter(px, scale.top, scale.bottom);
+                const centerY = pixelCenter(py, scale.top, scale.bottom);
+                const center = inversePoint(transform, centerX, centerY);
+                if (center.valid) {
+                    const color = samplePaint(view scene, paint, center.x, center.y);
+                    const alpha = (color % 256 * coverage + 8) / 16;
+                    (use frame).blend(px, py, color - color % 256 + alpha);
+                }
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+function drawText(view scene: Scene, command: i64, use frame: PixelFrame,
+    scaleTop: i64, scaleBottom: i64, transform: Affine,
+    view clips: List<ClipRegion>) {
+    const text = scene.textIndex(command);
+    let run = scene.textFirstRun(text);
+    const runEnd = run + scene.textRunCount(text);
+    let line = scene.textFirstLine(text);
+    const lineEnd = line + scene.textLineCount(text);
+    while (run < runEnd) {
+        const font = new FontSpec(scene.runFamily(run), scene.runWeight(run),
+            scene.runItalic(run), scene.runSize(run), scene.runLineHeight(run));
+        let glyph = scene.runFirstGlyph(run);
+        const glyphEnd = glyph + scene.runGlyphCount(run);
+        while (glyph < glyphEnd) {
+            while (line < lineEnd && glyph >= scene.lineFirstGlyph(line)
+                + scene.lineGlyphCount(line)) { line = line + 1; }
+            if (line >= lineEnd || glyph < scene.lineFirstGlyph(line)) { throw -22; }
+            const outline = outlineGlyph(view font, scene.glyphId(glyph));
+            const path = flattenGlyph(view outline);
+            const origin = MappedPoint {
+                x: scene.x(command) + scene.glyphX(glyph),
+                y: scene.y(command) + scene.lineBaseline(line) + scene.glyphY(glyph)
+            };
+            rasterGlyph(view scene, scene.runPaint(run), view path, origin,
+                use frame, RasterScale { top: scaleTop, bottom: scaleBottom },
+                transform, view clips);
+            glyph = glyph + 1;
+        }
+        run = run + 1;
+    }
+}
+
 // Rectangles, mitered rectangular borders, gradients, source-over alpha,
-// affine transforms and nested clips. Text and other joins are rejected
-// before allocating a frame; later passes extend this same entry.
+// affine transforms, nested clips and positioned glyph outlines. Other
+// stroke joins are rejected before allocating a frame.
 export function rasterScene(view scene: Scene, logicalWidth: i64, logicalHeight: i64,
     scaleTop: i64, scaleBottom: i64) -> PixelFrame {
     if (!scene.ready() || logicalWidth < 1 || logicalHeight < 1
@@ -208,6 +308,7 @@ export function rasterScene(view scene: Scene, logicalWidth: i64, logicalHeight:
     while (index < scene.length()) {
         const kind = scene.kind(index);
         if (kind !== SceneKind.FillRect && kind !== SceneKind.StrokeRect
+            && kind !== SceneKind.DrawText
             && kind !== SceneKind.PushClip && kind !== SceneKind.PopClip
             && kind !== SceneKind.PushTransform && kind !== SceneKind.PopTransform) { throw -38; }
         if (kind === SceneKind.StrokeRect
@@ -260,6 +361,9 @@ export function rasterScene(view scene: Scene, logicalWidth: i64, logicalHeight:
             (use clipStack).pop();
         } else if (kind === SceneKind.PushTransform || kind === SceneKind.PopTransform) {
             // The preflight pass already selected the active matrix.
+        } else if (kind === SceneKind.DrawText) {
+            drawText(view scene, index, use frame, scaleTop, scaleBottom,
+                transform, view clips);
         } else {
             if (isIdentity(transform) && transformedClips === 0) {
                 drawRect(view scene, index, use frame, scaleTop, scaleBottom, clip);

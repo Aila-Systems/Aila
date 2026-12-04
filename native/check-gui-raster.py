@@ -76,6 +76,29 @@ def main() -> None:
             assert color(raw, size[0], *center) != color(raw, size[0], *background)
             print(f"PASS Aila raster PNG {size[0]}x{size[1]}: CRC, zlib, pixels, repeatability")
 
+        for mode, size, scale in (
+            ("--native-text", (240, 96), 1.0),
+            ("--native-text-150", (360, 144), 1.5),
+        ):
+            outputs = [directory / f"{mode[2:]}-first.png", directory / f"{mode[2:]}-repeat.png"]
+            for output in outputs:
+                subprocess.run(
+                    [str(ROOT / "native/aila"), "run", "--manifest-path", "packages/gui/aila.toml",
+                     "--", str(output), mode],
+                    cwd=ROOT, check=True, capture_output=True, timeout=60,
+                )
+            assert outputs[0].read_bytes() == outputs[1].read_bytes()
+            raw = pixels(outputs[0], size)
+            assert color(raw, size[0], 0, 0) == (238, 243, 239, 255)
+            for top, bottom in ((15, 42), (45, 74)):
+                ink_pixels = sum(
+                    color(raw, size[0], x, y) == (28, 54, 72, 255)
+                    for y in range(int(top * scale), int(bottom * scale))
+                    for x in range(int(16 * scale), int(210 * scale))
+                )
+                assert ink_pixels > 10, (mode, top, ink_pixels)
+            print(f"PASS Aila text PNG {size[0]}x{size[1]}: CRC, two lines, repeatability")
+
 
 if __name__ == "__main__":
     main()

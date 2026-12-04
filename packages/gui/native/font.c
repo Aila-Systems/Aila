@@ -143,16 +143,18 @@ static int open_font(const uint8_t *family_bytes, uint16_t family_length,
     if (memchr(family, '\0', family_length)) return -22;
     FcPattern *request = api.fc_pattern_create();
     if (!request) return -12;
-    int font_weight = 80 + ((int)weight - 400) * 120 / 300;
-    if (font_weight < 0) font_weight = 0;
-    if (font_weight > 210) font_weight = 210;
-    if (!api.fc_pattern_add_string(request, "family", (const unsigned char *)family)
-        || !api.fc_pattern_add_integer(request, "weight", font_weight)
-        || !api.fc_pattern_add_integer(request, "slant", italic ? 100 : 0)) {
+    int font_weight = FC_WEIGHT_REGULAR
+        + ((int)weight - 400) * (FC_WEIGHT_BOLD - FC_WEIGHT_REGULAR) / 300;
+    if (font_weight < FC_WEIGHT_THIN) font_weight = FC_WEIGHT_THIN;
+    if (font_weight > FC_WEIGHT_BLACK) font_weight = FC_WEIGHT_BLACK;
+    if (!api.fc_pattern_add_string(request, FC_FAMILY, (const unsigned char *)family)
+        || !api.fc_pattern_add_integer(request, FC_WEIGHT, font_weight)
+        || !api.fc_pattern_add_integer(request, FC_SLANT,
+            italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN)) {
         api.fc_pattern_destroy(request);
         return -12;
     }
-    api.fc_config_substitute(NULL, request, 0);
+    api.fc_config_substitute(NULL, request, FcMatchPattern);
     api.fc_default_substitute(request);
     int match_result = 0;
     FcPattern *match = api.fc_font_match(NULL, request, &match_result);
@@ -161,12 +163,12 @@ static int open_font(const uint8_t *family_bytes, uint16_t family_length,
     unsigned char *file = NULL;
     unsigned char *resolved = NULL;
     int face_index = 0;
-    if (api.fc_pattern_get_string(match, "file", 0, &file) != 0
-        || api.fc_pattern_get_string(match, "family", 0, &resolved) != 0) {
+    if (api.fc_pattern_get_string(match, FC_FILE, 0, &file) != FcResultMatch
+        || api.fc_pattern_get_string(match, FC_FAMILY, 0, &resolved) != FcResultMatch) {
         api.fc_pattern_destroy(match);
         return -2;
     }
-    api.fc_pattern_get_integer(match, "index", 0, &face_index);
+    api.fc_pattern_get_integer(match, FC_INDEX, 0, &face_index);
     const size_t resolved_length = strlen((const char *)resolved);
     const size_t path_length = strlen((const char *)file);
     if (resolved_length > 255 || path_length > 4095) {
@@ -275,7 +277,8 @@ static void outline_command(OutlineWriter *writer, uint8_t verb,
         int32_t value = 0;
         if (index < coordinate_count) {
             const float coordinate = coordinates[index];
-            if (coordinate < (float)INT32_MIN || coordinate >= 2147483648.0f) {
+            if (coordinate != coordinate
+                || coordinate < (float)INT32_MIN || coordinate >= 2147483648.0f) {
                 writer->error = -22;
                 return;
             }
