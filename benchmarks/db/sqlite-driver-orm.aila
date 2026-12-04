@@ -1,0 +1,441 @@
+import { Arguments } from "std/cli";
+import { monotonicMillis } from "std/time";
+import { decodeUtf8 } from "std/string";
+import { Connection, ConnectionWork, Cursor, CursorMode, CursorWork, DbError, DbErrorCategory, DbKind,
+    DbValues, Registry, Statement, StatementWork, Transaction, TransactionWork, localConfig } from "db";
+import { open } from "db_native";
+import { register } from "db_sqlite";
+import { Cardinality, EntityManager, EntityMapper, EntityRows, EntitySchema, FetchPage, FetchPlan,
+    MappingError, SelectQuery, SqlDialect } from "orm";
+
+function expect(ok: bool) { if (!ok) { fail(); } }
+
+function mapped(result: Result<bool, MappingError>) {
+    match result { Err(reason) { fail(); } Ok(done) { expect(done); } }
+}
+
+function column(use schema: EntitySchema, name: Bytes) {
+    const result = (use schema).addColumn(name, DbKind.Integer, false);
+    match result { Err(reason) { fail(); } Ok(index) {} }
+}
+
+function orderSchema() -> EntitySchema {
+    const schema = new EntitySchema(Bytes("orders"), 3, 0);
+    column(use schema, Bytes("id"));
+    column(use schema, Bytes("item_id"));
+    column(use schema, Bytes("cents"));
+    mapped((use schema).setPrimaryKey(Bytes("id")));
+    mapped((use schema).seal());
+    return give schema;
+}
+
+function itemSchema(view orders: EntitySchema) -> EntitySchema {
+    const schema = new EntitySchema(Bytes("items"), 2, 1);
+    column(use schema, Bytes("id"));
+    column(use schema, Bytes("value"));
+    mapped((use schema).setPrimaryKey(Bytes("id")));
+    const relation = (use schema).addRelation(Bytes("orders"), Cardinality.OneToMany, Bytes("id"), view orders, Bytes("item_id"));
+    match relation { Err(reason) { fail(); } Ok(index) {} }
+    mapped((use schema).seal());
+    return give schema;
+}
+
+class Item {
+    id: i64;
+    value: i64;
+
+    init() { self.id = 0; self.value = 0; }
+    public method value(view self) -> i64 { return self.value; }
+    public method set(use self, id: i64, value: i64) { self.id = id; self.value = value; }
+
+    public method encode(view self, use row: DbValues) -> Result<bool, MappingError> {
+        (use row).addInteger(self.id);
+        (use row).addInteger(self.value);
+        return Result<bool, MappingError>.Ok(true);
+    }
+
+    public method decode(use self, view row: DbValues) -> Result<bool, MappingError> {
+        self.id = row.integer(0);
+        self.value = row.integer(1);
+        return Result<bool, MappingError>.Ok(true);
+    }
+}
+
+impl EntityMapper for Item;
+
+class Rows {
+    keys: DbValues;
+    width: i64;
+    sumColumn: i64;
+    count: i64;
+
+    init(width: i64, sumColumn: i64, keys: i64) {
+        self.keys = new DbValues(keys);
+        self.width = width;
+        self.sumColumn = sumColumn;
+        self.count = 0;
+    }
+
+    public method copyKeys(view self, use keys: DbValues) { (use keys).assign(view self.keys); }
+
+    public method run(use self, use cursor: Cursor, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const row = new DbValues(self.width);
+        let sum = 0;
+        while (true) {
+            const next = (use cursor).next(use row, use error);
+            match next {
+                Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); }
+                Ok(found) {
+                    if (!found) { return Result<i64, DbErrorCategory>.Ok(sum); }
+                    if (self.keys.capacity() !== 0) { (use self.keys).addInteger(row.integer(0)); }
+                    sum = sum + row.integer(self.sumColumn);
+                    self.count = self.count + 1;
+                }
+            }
+        }
+        return Result<i64, DbErrorCategory>.Ok(sum);
+    }
+
+    public method count(view self) -> i64 { return self.count; }
+}
+
+impl CursorWork for Rows;
+
+class RawRead {
+    input: DbValues;
+    output: Rows;
+
+    init(take input: DbValues, width: i64, sumColumn: i64, keys: i64) {
+        self.input = give input;
+        self.output = new Rows(width, sumColumn, keys);
+    }
+
+    public method count(view self) -> i64 { return self.output.count(); }
+    public method copyKeys(view self, use keys: DbValues) { self.output.copyKeys(use keys); }
+
+    public method run(use self, use statement: Statement, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        return (use statement).query(view self.input, CursorMode.Streamed, use self.output, use error);
+    }
+}
+
+impl StatementWork for RawRead;
+
+class RawWrite {
+    count: i64;
+    batch: bool;
+    commands: i64;
+
+    init(count: i64, batch: bool) { self.count = count; self.batch = batch; self.commands = 0; }
+    public method commands(view self) -> i64 { return self.commands; }
+
+    public method run(use self, use statement: Statement, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const values = new DbValues(2);
+        let index = 0;
+        while (index < self.count) {
+            let id = 128;
+            if (self.batch) { id = index + 1; }
+            (use values).clear();
+            (use values).addInteger(1000 + index);
+            (use values).addInteger(id);
+            const changed = (use statement).execute(view values, use error);
+            match changed {
+                Err(reason) { return changed; }
+                Ok(rows) { expect(rows === 1); }
+            }
+            self.commands = self.commands + 1;
+            index = index + 1;
+        }
+        return Result<i64, DbErrorCategory>.Ok(index);
+    }
+}
+
+impl StatementWork for RawWrite;
+
+class Workload {
+    engine: EntityManager;
+    items: EntitySchema;
+    plan: FetchPlan;
+    page: SelectQuery;
+    all: SelectQuery;
+    kind: Bytes;
+    orm: bool;
+    loops: i64;
+    verifyWrites: bool;
+    commands: i64;
+    prepares: i64;
+
+    init(kind: Bytes, orm: bool, loops: i64, verifyWrites: bool) {
+        const orders = orderSchema();
+        const items = itemSchema(view orders);
+        const plan = new FetchPlan(Bytes("item orders"), 0, 1, 3);
+        mapped((use plan).include(view items, Bytes("orders"), view orders));
+        const page = new SelectQuery(0, 0);
+        const limited = (use page).page(16, 8);
+        match limited { Err(reason) { fail(); } Ok(done) { expect(done); } }
+        self.items = give items;
+        self.engine = new EntityManager(SqlDialect.SQLite, CursorMode.Streamed, 1024, 32);
+        self.plan = give plan;
+        self.page = give page;
+        self.all = new SelectQuery(0, 0);
+        self.kind = kind;
+        self.orm = orm;
+        self.loops = loops;
+        self.verifyWrites = verifyWrites;
+        self.commands = 0;
+        self.prepares = 0;
+    }
+
+    public method commandCount(view self) -> i64 { return self.commands; }
+    public method prepareCount(view self) -> i64 { return self.prepares; }
+
+    method writes(use self, use transaction: Transaction, count: i64, batch: bool, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        if (!self.orm) {
+            const writer = new RawWrite(count, batch);
+            const result = (use transaction).prepare(Bytes("UPDATE items SET value = ? WHERE id = ?"), use writer, use error);
+            self.commands = self.commands + writer.commands();
+            self.prepares = self.prepares + 1;
+            return result;
+        }
+        const item = new Item();
+        let index = 0;
+        while (index < count) {
+            let id = 128;
+            if (batch) { id = index + 1; }
+            (use item).set(id, 1000 + index);
+            const updated = self.engine.update(use transaction, view self.items, view item, use error);
+            match updated {
+                Err(reason) { return updated; }
+                Ok(rows) { expect(rows === 1); }
+            }
+            self.commands = self.commands + 1;
+            self.prepares = self.prepares + 1;
+            index = index + 1;
+        }
+        return Result<i64, DbErrorCategory>.Ok(index);
+    }
+
+    method readRows(use self, use transaction: Transaction, point: bool, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        let sql = Bytes("SELECT id, value FROM items ORDER BY id");
+        let expected = 512;
+        const key = new DbValues(1);
+        if (point) {
+            sql = Bytes("SELECT id, value FROM items WHERE id = ?");
+            expected = 1;
+            (use key).addInteger(128);
+        }
+        self.commands = self.commands + 1;
+        self.prepares = self.prepares + 1;
+        if (!self.orm) {
+            const readRows = new RawRead(give key, 2, 1, 0);
+            const result = (use transaction).prepare(sql, use readRows, use error);
+            match result { Err(reason) { return result; } Ok(sum) { expect(readRows.count() === expected); } }
+            return result;
+        }
+        if (point) {
+            const item = new Item();
+            const loaded = self.engine.load(use transaction, view self.items, view key, use item, use error);
+            match loaded {
+                Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); }
+                Ok(found) { expect(found); }
+            }
+            return Result<i64, DbErrorCategory>.Ok(item.value());
+        }
+        const page = new EntityRows(2, 512);
+        const result = self.engine.loadList(use transaction, view self.items, view self.all, use page, use error);
+        match result { Err(reason) { return result; } Ok(rows) { expect(rows === 512); } }
+        const row = new DbValues(2);
+        let sum = 0;
+        let index = 0;
+        while (index < page.length()) {
+            expect(page.copyRow(index, use row));
+            sum = sum + row.integer(1);
+            index = index + 1;
+        }
+        return Result<i64, DbErrorCategory>.Ok(sum);
+    }
+
+    method readRelations(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        if (self.orm) {
+            const page = new FetchPage(16, 32, 128, 3);
+            const fetched = self.engine.fetch(use transaction, view self.items, view self.page, view self.plan, use page, use error);
+            match fetched { Err(reason) { return fetched; } Ok(rows) { expect(rows === 16); } }
+            expect(page.queryCount() === 2);
+            self.commands = self.commands + page.queryCount();
+            self.prepares = self.prepares + page.queryCount();
+            const row = new DbValues(3);
+            let sum = 0;
+            let root = 0;
+            while (root < page.length()) {
+                expect(page.copyRoot(root, use row));
+                expect(row.integer(0) === root + 9 && page.relatedCount(root, Bytes("orders")) === 2);
+                sum = sum + row.integer(1);
+                let child = 0;
+                while (child < 2) {
+                    expect(page.copyRelated(root, Bytes("orders"), child, use row));
+                    expect(row.integer(1) === root + 9 && row.integer(0) === (root + 9) * 2 + child);
+                    sum = sum + row.integer(2);
+                    child = child + 1;
+                }
+                root = root + 1;
+            }
+            return Result<i64, DbErrorCategory>.Ok(sum);
+        }
+        const limits = new DbValues(2);
+        (use limits).addInteger(16);
+        (use limits).addInteger(8);
+        const roots = new RawRead(give limits, 2, 1, 16);
+        const selected = (use transaction).prepare(Bytes("SELECT id, value FROM items ORDER BY id LIMIT ? OFFSET ?"), use roots, use error);
+        let sum = 0;
+        match selected {
+            Err(reason) { return selected; }
+            Ok(value) { expect(roots.count() === 16); sum = value; }
+        }
+        const keys = new DbValues(16);
+        roots.copyKeys(use keys);
+        const orders = new RawRead(give keys, 3, 2, 0);
+        const related = (use transaction).prepare(
+            Bytes("SELECT id, item_id, cents FROM orders WHERE item_id IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ORDER BY item_id, id"),
+            use orders, use error);
+        match related {
+            Err(reason) { return related; }
+            Ok(value) { expect(orders.count() === 32); sum = sum + value; }
+        }
+        self.commands = self.commands + 2;
+        self.prepares = self.prepares + 2;
+        return Result<i64, DbErrorCategory>.Ok(sum);
+    }
+
+    method checkWrite(use self, use transaction: Transaction, count: i64, batch: bool,
+        use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const updated = (use self).writes(use transaction, count, batch, use error);
+        match updated { Err(reason) { return updated; } Ok(rows) { expect(rows === count); } }
+        if (!self.verifyWrites) { return updated; }
+        let sql = Bytes("SELECT value FROM items WHERE id = ?");
+        let expected = 1000 + count - 1;
+        const keys = new DbValues(1);
+        if (batch) {
+            sql = Bytes("SELECT SUM(value) FROM items WHERE id <= ?");
+            expected = count * 1000 + count * (count - 1) / 2;
+            (use keys).addInteger(count);
+        } else {
+            (use keys).addInteger(128);
+        }
+        const check = new RawRead(give keys, 1, 0, 0);
+        const verified = (use transaction).prepare(sql, use check, use error);
+        match verified { Err(reason) { return verified; } Ok(value) { expect(check.count() === 1 && value === expected); } }
+        return updated;
+    }
+
+    public method run(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        if (self.kind === Bytes("prepared")) { return (use self).checkWrite(use transaction, self.loops, false, use error); }
+        if (self.kind === Bytes("batch")) { return (use self).checkWrite(use transaction, 16, true, use error); }
+        let sum = 0;
+        let index = 0;
+        while (index < self.loops) {
+            let result = Result<i64, DbErrorCategory>.Err(DbErrorCategory.InvalidState);
+            if (self.kind === Bytes("relations")) { result = (use self).readRelations(use transaction, use error); }
+            else { result = (use self).readRows(use transaction, self.kind === Bytes("point"), use error); }
+            match result { Err(reason) { return result; } Ok(value) { sum = sum + value; } }
+            index = index + 1;
+        }
+        return Result<i64, DbErrorCategory>.Ok(sum);
+    }
+}
+
+impl TransactionWork for Workload;
+
+record Outcome { sum: i64, commands: i64, prepares: i64, transactions: i64 }
+
+function phase(use connection: Connection, kind: Bytes, orm: bool, iterations: i64, verifyWrites: bool, use error: DbError) -> Outcome {
+    let count = 1;
+    if (kind === Bytes("batch")) { count = iterations; }
+    const work = new Workload(kind, orm, iterations, verifyWrites);
+    let sum = 0;
+    let iteration = 0;
+    while (iteration < count) {
+        const result = (use connection).begin(use work, use error);
+        match result { Err(reason) { fail(); } Ok(checksum) { sum = sum + checksum; } }
+        iteration = iteration + 1;
+    }
+    return Outcome { sum: sum, commands: work.commandCount(), prepares: work.prepareCount(), transactions: count };
+}
+
+function writeNumber(value: i64) {
+    if (value >= 10) { writeNumber(value / 10); }
+    write(48 + value % 10);
+}
+
+class Benchmark {
+    kind: Bytes;
+    orm: bool;
+    iterations: i64;
+    warmup: i64;
+    elapsed: i64;
+    checksum: i64;
+    commands: i64;
+    prepares: i64;
+    transactions: i64;
+
+    init(kind: Bytes, orm: bool, iterations: i64, warmup: i64) {
+        self.kind = kind;
+        self.orm = orm;
+        self.iterations = iterations;
+        self.warmup = warmup;
+        self.elapsed = 0;
+        self.checksum = 0;
+        self.commands = 0;
+        self.prepares = 0;
+        self.transactions = 0;
+    }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const warmed = phase(use connection, self.kind, self.orm, self.warmup, true, use error);
+        const started = monotonicMillis();
+        const timed = phase(use connection, self.kind, self.orm, self.iterations, false, use error);
+        self.elapsed = monotonicMillis() - started;
+        expect(timed.sum * self.warmup === warmed.sum * self.iterations);
+        self.checksum = timed.sum;
+        self.commands = timed.commands;
+        self.prepares = timed.prepares;
+        self.transactions = timed.transactions;
+        return Result<i64, DbErrorCategory>.Ok(timed.sum);
+    }
+
+    public method report(view self) io {
+        writeNumber(self.elapsed); write("\n");
+        writeNumber(self.checksum); write("\n");
+        writeNumber(self.commands); write("\n");
+        writeNumber(self.prepares); write("\n");
+        writeNumber(self.transactions); write("\n");
+    }
+}
+
+impl ConnectionWork for Benchmark;
+
+function number(view args: Arguments, index: i64) -> i64 {
+    const entry = args.get(index);
+    const text = decodeUtf8(entry.bytes());
+    return text.parseI64();
+}
+
+const args = new Arguments();
+const path = args.get(1);
+const scenario = args.get(2);
+const variant = args.get(3);
+const library = Bytes("database");
+const registry = new Registry(1);
+const registered = register(use registry, library);
+match registered { Err(reason) { fail(); } Ok(found) { expect(found); } }
+const kind = scenario.bytes();
+expect(kind === Bytes("prepared") || kind === Bytes("batch") || kind === Bytes("point") ||
+    kind === Bytes("scan") || kind === Bytes("relations"));
+const flavor = variant.bytes();
+expect(flavor === Bytes("direct") || flavor === Bytes("orm"));
+const iterations = number(view args, 4);
+const warmup = number(view args, 5);
+expect(iterations > 0 && warmup > 0);
+const work = new Benchmark(kind, flavor === Bytes("orm"), iterations, warmup);
+const config = localConfig(Bytes("sqlite"), path.bytes());
+const error = new DbError();
+const result = open(view registry, view config, use work, use error);
+match result { Err(reason) { fail(); } Ok(sum) { work.report(); } }
