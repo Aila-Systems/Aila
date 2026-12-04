@@ -113,7 +113,7 @@ grep -Fxq 'arg20' "$work/fields"
 # Allocation failure must diagnose storage growth and leave no partial ELF.
 awk 'BEGIN {
     printf "const long";
-    for (i = 0; i < 140000; i++) printf "abcdefgh";
+    for (i = 0; i < 400000; i++) printf "abcdefgh";
     print " = 65;";
 }' > "$work/allocation.aila"
 status=0

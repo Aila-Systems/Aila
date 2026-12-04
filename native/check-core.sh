@@ -219,7 +219,7 @@ reject_allocation "$work/script.aila" 'cannot grow the compiler work area' 50000
 # Limit the long literal to fail while growing source storage, before lowering.
 {
     printf 'write("'
-    head -c 6291456 /dev/zero | tr '\000' x
+    head -c 8388608 /dev/zero | tr '\000' x
     printf '");\n'
 } > "$work/long-text.aila"
 reject_allocation "$work/long-text.aila" 'cannot grow compiler text storage' 42000
