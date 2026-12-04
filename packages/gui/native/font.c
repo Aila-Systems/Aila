@@ -12,12 +12,20 @@ static struct {
     FcPattern *(*fc_pattern_create)(void);
     int (*fc_pattern_add_string)(FcPattern *, const char *, const unsigned char *);
     int (*fc_pattern_add_integer)(FcPattern *, const char *, int);
+    int (*fc_pattern_add_charset)(FcPattern *, const char *, const FcCharSet *);
     int (*fc_config_substitute)(void *, FcPattern *, int);
     void (*fc_default_substitute)(FcPattern *);
     FcPattern *(*fc_font_match)(void *, FcPattern *, int *);
+    FcFontSet *(*fc_font_sort)(void *, FcPattern *, int, FcCharSet **, int *);
+    void (*fc_font_set_destroy)(FcFontSet *);
     int (*fc_pattern_get_string)(const FcPattern *, const char *, int, unsigned char **);
     int (*fc_pattern_get_integer)(const FcPattern *, const char *, int, int *);
+    int (*fc_pattern_get_charset)(const FcPattern *, const char *, int, FcCharSet **);
     void (*fc_pattern_destroy)(FcPattern *);
+    FcCharSet *(*fc_charset_create)(void);
+    int (*fc_charset_add_char)(FcCharSet *, FcChar32);
+    int (*fc_charset_is_subset)(const FcCharSet *, const FcCharSet *);
+    void (*fc_charset_destroy)(FcCharSet *);
     hb_blob_t *(*hb_blob_create_from_file_or_fail)(const char *);
     void (*hb_blob_destroy)(hb_blob_t *);
     hb_face_t *(*hb_face_create)(hb_blob_t *, unsigned);
@@ -65,12 +73,20 @@ static int load_api(void)
     LOAD(fc_pattern_create, fontconfig, "FcPatternCreate");
     LOAD(fc_pattern_add_string, fontconfig, "FcPatternAddString");
     LOAD(fc_pattern_add_integer, fontconfig, "FcPatternAddInteger");
+    LOAD(fc_pattern_add_charset, fontconfig, "FcPatternAddCharSet");
     LOAD(fc_config_substitute, fontconfig, "FcConfigSubstitute");
     LOAD(fc_default_substitute, fontconfig, "FcDefaultSubstitute");
     LOAD(fc_font_match, fontconfig, "FcFontMatch");
+    LOAD(fc_font_sort, fontconfig, "FcFontSort");
+    LOAD(fc_font_set_destroy, fontconfig, "FcFontSetDestroy");
     LOAD(fc_pattern_get_string, fontconfig, "FcPatternGetString");
     LOAD(fc_pattern_get_integer, fontconfig, "FcPatternGetInteger");
+    LOAD(fc_pattern_get_charset, fontconfig, "FcPatternGetCharSet");
     LOAD(fc_pattern_destroy, fontconfig, "FcPatternDestroy");
+    LOAD(fc_charset_create, fontconfig, "FcCharSetCreate");
+    LOAD(fc_charset_add_char, fontconfig, "FcCharSetAddChar");
+    LOAD(fc_charset_is_subset, fontconfig, "FcCharSetIsSubset");
+    LOAD(fc_charset_destroy, fontconfig, "FcCharSetDestroy");
     LOAD(hb_blob_create_from_file_or_fail, harfbuzz, "hb_blob_create_from_file_or_fail");
     LOAD(hb_blob_destroy, harfbuzz, "hb_blob_destroy");
     LOAD(hb_face_create, harfbuzz, "hb_face_create");
@@ -151,6 +167,51 @@ static int open_font_file(const char *path, uint32_t face_index,
     return 0;
 }
 
+static FcPattern *font_request(const char *family, uint16_t weight,
+    uint8_t italic, const FcCharSet *coverage)
+{
+    FcPattern *request = api.fc_pattern_create();
+    if (!request) return NULL;
+    int font_weight = FC_WEIGHT_REGULAR
+        + ((int)weight - 400) * (FC_WEIGHT_BOLD - FC_WEIGHT_REGULAR) / 300;
+    if (font_weight < FC_WEIGHT_THIN) font_weight = FC_WEIGHT_THIN;
+    if (font_weight > FC_WEIGHT_BLACK) font_weight = FC_WEIGHT_BLACK;
+    if (!api.fc_pattern_add_string(request, FC_FAMILY, (const unsigned char *)family)
+        || !api.fc_pattern_add_integer(request, FC_WEIGHT, font_weight)
+        || !api.fc_pattern_add_integer(request, FC_SLANT,
+            italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN)
+        || (coverage && !api.fc_pattern_add_charset(request, FC_CHARSET, coverage))) {
+        api.fc_pattern_destroy(request);
+        return NULL;
+    }
+    api.fc_config_substitute(NULL, request, FcMatchPattern);
+    api.fc_default_substitute(request);
+    return request;
+}
+
+static int open_matched_font(FcPattern *match, uint32_t size,
+    hb_font_t **opened, char resolved_name[256],
+    char *resolved_path, uint32_t *resolved_index)
+{
+    unsigned char *file = NULL;
+    unsigned char *resolved = NULL;
+    int face_index = 0;
+    if (api.fc_pattern_get_string(match, FC_FILE, 0, &file) != FcResultMatch
+        || api.fc_pattern_get_string(match, FC_FAMILY, 0, &resolved) != FcResultMatch)
+        return -2;
+    api.fc_pattern_get_integer(match, FC_INDEX, 0, &face_index);
+    const size_t resolved_length = strlen((const char *)resolved);
+    const size_t path_length = strlen((const char *)file);
+    if (resolved_length > 255 || path_length < 1 || path_length > 4095
+        || face_index < 0) return -22;
+    char font_path[4096];
+    memcpy(resolved_name, resolved, resolved_length + 1);
+    memcpy(font_path, file, path_length + 1);
+    if (resolved_path) memcpy(resolved_path, file, path_length + 1);
+    if (resolved_index) *resolved_index = (uint32_t)face_index;
+    return open_font_file(font_path, (uint32_t)face_index, size, opened);
+}
+
 static int open_font(const uint8_t *family_bytes, uint16_t family_length,
     uint16_t weight, uint8_t italic, uint32_t size,
     hb_font_t **opened, char resolved_name[256],
@@ -163,48 +224,129 @@ static int open_font(const uint8_t *family_bytes, uint16_t family_length,
     memcpy(family, family_bytes, family_length);
     family[family_length] = '\0';
     if (memchr(family, '\0', family_length)) return -22;
-    FcPattern *request = api.fc_pattern_create();
+    FcPattern *request = font_request(family, weight, italic, NULL);
     if (!request) return -12;
-    int font_weight = FC_WEIGHT_REGULAR
-        + ((int)weight - 400) * (FC_WEIGHT_BOLD - FC_WEIGHT_REGULAR) / 300;
-    if (font_weight < FC_WEIGHT_THIN) font_weight = FC_WEIGHT_THIN;
-    if (font_weight > FC_WEIGHT_BLACK) font_weight = FC_WEIGHT_BLACK;
-    if (!api.fc_pattern_add_string(request, FC_FAMILY, (const unsigned char *)family)
-        || !api.fc_pattern_add_integer(request, FC_WEIGHT, font_weight)
-        || !api.fc_pattern_add_integer(request, FC_SLANT,
-            italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN)) {
-        api.fc_pattern_destroy(request);
-        return -12;
-    }
-    api.fc_config_substitute(NULL, request, FcMatchPattern);
-    api.fc_default_substitute(request);
     int match_result = 0;
     FcPattern *match = api.fc_font_match(NULL, request, &match_result);
     api.fc_pattern_destroy(request);
     if (!match) return -2;
-    unsigned char *file = NULL;
-    unsigned char *resolved = NULL;
-    int face_index = 0;
-    if (api.fc_pattern_get_string(match, FC_FILE, 0, &file) != FcResultMatch
-        || api.fc_pattern_get_string(match, FC_FAMILY, 0, &resolved) != FcResultMatch) {
-        api.fc_pattern_destroy(match);
-        return -2;
-    }
-    api.fc_pattern_get_integer(match, FC_INDEX, 0, &face_index);
-    const size_t resolved_length = strlen((const char *)resolved);
-    const size_t path_length = strlen((const char *)file);
-    if (resolved_length > 255 || path_length < 1 || path_length > 4095
-        || face_index < 0) {
-        api.fc_pattern_destroy(match);
-        return -22;
-    }
-    char font_path[4096];
-    memcpy(resolved_name, resolved, resolved_length + 1);
-    memcpy(font_path, file, path_length + 1);
-    if (resolved_path) memcpy(resolved_path, file, path_length + 1);
-    if (resolved_index) *resolved_index = (uint32_t)face_index;
+    const int result = open_matched_font(match, size, opened,
+        resolved_name, resolved_path, resolved_index);
     api.fc_pattern_destroy(match);
-    return open_font_file(font_path, (uint32_t)face_index, size, opened);
+    return result;
+}
+
+static int build_coverage(const uint8_t *text, uint32_t length, FcCharSet **result)
+{
+    FcCharSet *coverage = api.fc_charset_create();
+    if (!coverage) return -12;
+    uint32_t offset = 0;
+    while (offset < length) {
+        const uint8_t first = text[offset++];
+        uint32_t scalar = first;
+        uint32_t following = 0;
+        if (first >= 0xc2 && first <= 0xdf) {
+            scalar = first & 0x1f;
+            following = 1;
+        } else if (first >= 0xe0 && first <= 0xef) {
+            scalar = first & 0x0f;
+            following = 2;
+        } else if (first >= 0xf0 && first <= 0xf4) {
+            scalar = first & 0x07;
+            following = 3;
+        } else if (first >= 0x80) {
+            api.fc_charset_destroy(coverage);
+            return -22;
+        }
+        if (following > length - offset) {
+            api.fc_charset_destroy(coverage);
+            return -22;
+        }
+        for (uint32_t index = 0; index < following; ++index) {
+            const uint8_t next = text[offset++];
+            if ((next & 0xc0) != 0x80) {
+                api.fc_charset_destroy(coverage);
+                return -22;
+            }
+            scalar = (scalar << 6) | (next & 0x3f);
+        }
+        if ((following == 1 && scalar < 0x80)
+            || (following == 2 && scalar < 0x800)
+            || (following == 3 && scalar < 0x10000)
+            || (scalar >= 0xd800 && scalar <= 0xdfff)
+            || scalar > 0x10ffff) {
+            api.fc_charset_destroy(coverage);
+            return -22;
+        }
+        if (!api.fc_charset_add_char(coverage, scalar)) {
+            api.fc_charset_destroy(coverage);
+            return -12;
+        }
+    }
+    *result = coverage;
+    return 0;
+}
+
+// Prefer one face covering the entire line when the requested face contains
+// .notdef. A later multi-run path can split a line when no such face exists.
+static int open_covering_font(const uint8_t *family_bytes, uint16_t family_length,
+    uint16_t weight, uint8_t italic, uint32_t size,
+    const uint8_t *text, uint32_t text_length, hb_font_t **opened,
+    char resolved_name[256], char resolved_path[4096], uint32_t *resolved_index)
+{
+    FcCharSet *coverage = NULL;
+    const int built = build_coverage(text, text_length, &coverage);
+    if (built) return built;
+    char family[256];
+    memcpy(family, family_bytes, family_length);
+    family[family_length] = '\0';
+    FcPattern *request = font_request(family, weight, italic, coverage);
+    if (!request) { api.fc_charset_destroy(coverage); return -12; }
+    int sort_result = 0;
+    FcFontSet *candidates = api.fc_font_sort(NULL, request, 0, NULL, &sort_result);
+    api.fc_pattern_destroy(request);
+    int result = -2;
+    if (candidates) {
+        for (int index = 0; index < candidates->nfont; ++index) {
+            FcCharSet *available = NULL;
+            FcPattern *candidate = candidates->fonts[index];
+            if (api.fc_pattern_get_charset(candidate, FC_CHARSET, 0,
+                &available) != FcResultMatch
+                || !api.fc_charset_is_subset(coverage, available)) continue;
+            result = open_matched_font(candidate, size, opened,
+                resolved_name, resolved_path, resolved_index);
+            if (result == 0) break;
+        }
+        api.fc_font_set_destroy(candidates);
+    }
+    api.fc_charset_destroy(coverage);
+    return result;
+}
+
+static int shape_font(hb_font_t *font, const uint8_t *text, uint32_t text_length,
+    hb_buffer_t **shaped, hb_glyph_info_t **glyphs,
+    hb_glyph_position_t **positions, unsigned *count)
+{
+    hb_buffer_t *buffer = api.hb_buffer_create();
+    if (!buffer) return -12;
+    api.hb_buffer_add_utf8(buffer, (const char *)text,
+        (int)text_length, 0, (int)text_length);
+    api.hb_buffer_guess_segment_properties(buffer);
+    api.hb_shape(font, buffer, NULL, 0);
+    *glyphs = api.hb_buffer_get_glyph_infos(buffer, count);
+    *positions = api.hb_buffer_get_glyph_positions(buffer, NULL);
+    if (*count > 0 && (!*glyphs || !*positions)) {
+        api.hb_buffer_destroy(buffer);
+        return -5;
+    }
+    for (unsigned index = 0; index < *count; ++index) {
+        if ((*glyphs)[index].codepoint == 0) {
+            api.hb_buffer_destroy(buffer);
+            return -2;
+        }
+    }
+    *shaped = buffer;
+    return 0;
 }
 
 static int64_t shape(const uint8_t *input, size_t input_size,
@@ -225,33 +367,31 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     const int opened = open_font(input + 14, family_length, weight, italic, size,
         &font, resolved_name, resolved_path, &resolved_index);
     if (opened) return opened;
+    const uint8_t *text = input + 14 + family_length;
+    hb_buffer_t *buffer = NULL;
+    hb_glyph_info_t *glyphs = NULL;
+    hb_glyph_position_t *positions = NULL;
+    unsigned count = 0;
+    int shaped = shape_font(font, text, text_length,
+        &buffer, &glyphs, &positions, &count);
+    int used_coverage_fallback = 0;
+    if (shaped == -2) {
+        api.hb_font_destroy(font);
+        font = NULL;
+        const int chosen = open_covering_font(input + 14, family_length,
+            weight, italic, size, text, text_length, &font,
+            resolved_name, resolved_path, &resolved_index);
+        if (chosen) return chosen;
+        used_coverage_fallback = 1;
+        shaped = shape_font(font, text, text_length,
+            &buffer, &glyphs, &positions, &count);
+    }
+    if (shaped) { api.hb_font_destroy(font); return shaped; }
     hb_font_extents_t extents = {0};
     if (!api.hb_font_get_h_extents(font, &extents)) {
-        api.hb_font_destroy(font);
-        return -5;
-    }
-    hb_buffer_t *buffer = api.hb_buffer_create();
-    if (!buffer) { api.hb_font_destroy(font); return -12; }
-    api.hb_buffer_add_utf8(buffer, (const char *)(input + 14 + family_length),
-        (int)text_length, 0, (int)text_length);
-    api.hb_buffer_guess_segment_properties(buffer);
-    api.hb_shape(font, buffer, NULL, 0);
-    unsigned count = 0;
-    hb_glyph_info_t *glyphs = api.hb_buffer_get_glyph_infos(buffer, &count);
-    hb_glyph_position_t *positions = api.hb_buffer_get_glyph_positions(buffer, NULL);
-    if (count > 0 && (!glyphs || !positions)) {
         api.hb_buffer_destroy(buffer);
         api.hb_font_destroy(font);
         return -5;
-    }
-    // Glyph zero is the face's .notdef glyph. Do not silently paint a missing
-    // character as a replacement box; the caller must select another face.
-    for (unsigned index = 0; index < count; ++index) {
-        if (glyphs[index].codepoint == 0) {
-            api.hb_buffer_destroy(buffer);
-            api.hb_font_destroy(font);
-            return -2;
-        }
     }
     const size_t resolved_length = strlen(resolved_name);
     const size_t path_length = strlen(resolved_path);
@@ -262,7 +402,7 @@ static int64_t shape(const uint8_t *input, size_t input_size,
         api.hb_font_destroy(font);
         return -28;
     }
-    output[0] = family_length != resolved_length
+    output[0] = used_coverage_fallback || family_length != resolved_length
         || memcmp(input + 14, resolved_name, resolved_length) != 0;
     put_u16(output + 1, (uint16_t)resolved_length);
     memcpy(output + 3, resolved_name, resolved_length);
