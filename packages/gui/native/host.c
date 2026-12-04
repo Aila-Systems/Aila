@@ -15,7 +15,8 @@ typedef struct PangoFontDescription PangoFontDescription;
 typedef struct GtkWidget GtkWidget;
 typedef struct GdkEvent GdkEvent;
 
-enum { GUI_OPEN = 1, GUI_PRESENT = 2, GUI_NEXT = 3, GUI_CLOSE = 4, GUI_PNG = 5 };
+enum { GUI_OPEN = 1, GUI_PRESENT = 2, GUI_NEXT = 3, GUI_CLOSE = 4, GUI_PNG = 5,
+    GUI_MEASURE_TEXT = 6 };
 enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3, EVENT_POINTER_DOWN = 4,
     EVENT_POINTER_UP = 5, EVENT_KEY_DOWN = 6, EVENT_KEY_UP = 7,
     EVENT_CLOSE_REQUESTED = 9, EVENT_CLOSED = 10 };
@@ -40,6 +41,7 @@ static struct {
     void (*pango_show_layout)(CairoContext *, PangoLayout *);
     void (*pango_set_text)(PangoLayout *, const char *, int);
     void (*pango_set_font)(PangoLayout *, const PangoFontDescription *);
+    void (*pango_get_pixel_size)(PangoLayout *, int *, int *);
     PangoFontDescription *(*pango_font_from_string)(const char *);
     void (*pango_font_free)(PangoFontDescription *);
     void (*object_unref)(void *);
@@ -122,8 +124,9 @@ static int load_render_api(void)
     if (loaded) return 1;
     void *cairo = dlopen("libcairo.so.2", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
     void *pango = dlopen("libpangocairo-1.0.so.0", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+    void *pango_core = dlopen("libpango-1.0.so.0", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
     void *gobject = dlopen("libgobject-2.0.so.0", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-    if (!cairo || !pango || !gobject) return 0;
+    if (!cairo || !pango || !pango_core || !gobject) return 0;
 #define LOAD(field, library, symbol) do { \
     api.field = dlsym(library, symbol); \
     if (!api.field) return 0; \
@@ -146,6 +149,7 @@ static int load_render_api(void)
     LOAD(pango_show_layout, pango, "pango_cairo_show_layout");
     LOAD(pango_set_text, pango, "pango_layout_set_text");
     LOAD(pango_set_font, pango, "pango_layout_set_font_description");
+    LOAD(pango_get_pixel_size, pango_core, "pango_layout_get_pixel_size");
     LOAD(pango_font_from_string, pango, "pango_font_description_from_string");
     LOAD(pango_font_free, pango, "pango_font_description_free");
     LOAD(object_unref, gobject, "g_object_unref");
@@ -520,6 +524,46 @@ static int64_t render_png(const uint8_t *input, size_t count)
     return result;
 }
 
+static int64_t measure_text(const uint8_t *input, size_t count, uint8_t *output, size_t capacity)
+{
+    const uint8_t *cursor = input + 1;
+    const uint8_t *end = input + count;
+    uint16_t font, text_length;
+    if (!read_u16(&cursor, end, &font) || !read_u16(&cursor, end, &text_length)
+        || font < 1 || font > 4096 || end - cursor != text_length || capacity < 8)
+        return -EINVAL;
+    if (!load_render_api()) return -ENOSYS;
+    CairoSurface *surface = api.image_surface_create(0, 1, 1);
+    if (!surface) return -ENOMEM;
+    int64_t result = -ENOMEM;
+    if (api.surface_status(surface) == 0) {
+        CairoContext *context = api.create(surface);
+        if (context) {
+            char description[32];
+            snprintf(description, sizeof(description), "Sans %u", font);
+            PangoFontDescription *style = api.pango_font_from_string(description);
+            PangoLayout *layout = api.pango_create_layout(context);
+            if (style && layout) {
+                api.pango_set_font(layout, style);
+                api.pango_set_text(layout, (const char *)cursor, text_length);
+                int width = 0, height = 0;
+                api.pango_get_pixel_size(layout, &width, &height);
+                if (width >= 0 && height >= 0) {
+                    uint8_t *out = output;
+                    write_u32(&out, (uint32_t)width);
+                    write_u32(&out, (uint32_t)height);
+                    result = 8;
+                }
+            }
+            if (layout) api.object_unref(layout);
+            if (style) api.pango_font_free(style);
+            api.destroy(context);
+        }
+    }
+    api.surface_destroy(surface);
+    return result;
+}
+
 int64_t aila_bytes_v1(const uint8_t *input, size_t count, uint8_t *output, size_t capacity)
 {
     if (!input || count < 1) return -EINVAL;
@@ -530,5 +574,6 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count, uint8_t *output, size_
     if (input[0] == GUI_NEXT && count == 1) return next_event(output, capacity);
     if (input[0] == GUI_CLOSE && count == 1) return close_window();
     if (input[0] == GUI_PNG) return render_png(input, count);
+    if (input[0] == GUI_MEASURE_TEXT) return measure_text(input, count, output, capacity);
     return -EINVAL;
 }

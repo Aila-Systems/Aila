@@ -26,6 +26,18 @@ timeout 20s xvfb-run -a sh -c '
 ' sh "$work"
 [ ! -s "$work/error" ]
 grep -Fxq 'GUI window closed and reopened' "$work/output"
+timeout 20s xvfb-run -a sh -c '
+    set -eu
+    GDK_BACKEND=x11 packages/gui/target/debug/gui --window > "$1/forced.out" 2> "$1/forced.err" &
+    process=$!
+    trap '"'"'kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'"'"' EXIT
+    window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila GUI probe$")
+    xdotool windowclose "$window"
+    wait "$process"
+    trap - EXIT
+' sh "$work"
+grep -Fxq 'GUI window closed and reopened' "$work/forced.out"
+if grep -q 'uncaught exception' "$work/forced.err"; then cat "$work/forced.err"; exit 1; fi
 python3 - "$work/live.png" <<'PY'
 from pathlib import Path
 import subprocess
@@ -45,5 +57,5 @@ assert pixel(100, 180) == (255, 255, 255), pixel(100, 180)
 dark = sum(all(component < 100 for component in pixel(x, y))
            for y in range(64, 105) for x in range(56, 320))
 assert dark > 100, dark
-print("PASS GUI window: live Cairo/Pango pixels, Escape and reopen")
+print("PASS GUI window: live pixels, Escape, forced close and reopen")
 PY
