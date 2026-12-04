@@ -1192,6 +1192,45 @@ def check_register_doubling(work, verifier, opcodes, *, target=X86_TARGET, runne
     print(f"{target}: register doubling preserves wrap, live slots, and alternate multiply entries PASS", flush=True)
 
 
+def check_register_shifted_products(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"register-shifted-products{suffix}"
+    word_mask = (1 << 32) - 1
+    cases = (
+        (0, 7, ("lit", 3, 17), False, False),
+        (4, (1 << 63) - 1, ("lit", 3, 3), False, False),
+        (5, -(1 << 63), ("lit", 3, 5), True, False),
+        (5, -127, ("lit", 3, 9), False, False),
+        (5, -127, ("lit", 3, 17), True, False),
+        (7, -127, ("lit64", 3, 17, 0), False, False),
+        (7, 9, ("lit64", 3, 17, 1), False, False),
+        (5, 23, ("lit", 3, 17), False, True),
+    )
+    for count, initial, literal, in_place, bypass in cases:
+        factor = 13 if bypass else literal[2] + ((literal[3] << 32) if len(literal) > 3 else 0)
+        value = initial & ((1 << 64) - 1)
+        for _ in range(count):
+            value = (value * factor + 11) & ((1 << 64) - 1)
+        last_factor = factor if count else 13
+        path = (("jz", 4, "multiply"),) if bypass else ()
+        destination = 2 if in_place else 5
+        copy = () if in_place else (("mov", 2, destination),)
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("read", 1), ("lit64", 2, initial & word_mask, (initial >> 32) & word_mask),
+             ("lit", 3, 13), ("read", 4)),
+            ("head", ("jz", 1, "finish"), *path, literal),
+            ("multiply", ("mul", destination, 2, 3), ("add_immediate", destination, destination, 11),
+             *copy, ("add_immediate", 1, 1, -1), ("jmp", "head")),
+            ("finish", ("lit64", 6, value & word_mask, value >> 32), ("eq", 7, 2, 6),
+             ("lit64", 6, last_factor & word_mask, last_factor >> 32), ("eq", 6, 3, 6),
+             ("uand", 7, 7, 6), ("process_exit", 7)),
+        )
+        expect(run(verifier, "--register-loops", *arguments), 0, stdout=f"{labels['head']}\n".encode())
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image, input=bytes([count, 0])), 1)
+    print(f"{target}: shifted register products preserve wrapping, live multipliers and alternate entries PASS", flush=True)
+
+
 def check_register_unsigned_loops(work, verifier, opcodes, *, target=X86_TARGET, runner=()):
     image = work / "register-unsigned-loop"
     max_word = 2**64 - 1
@@ -1509,6 +1548,7 @@ def check_lowered(profile, work, catalog):
     check_register_unsigned_loops(work, verifier, opcodes)
     check_u32_operand_proofs(work, verifier, opcodes)
     check_signed_register_loops(work, verifier, opcodes)
+    check_register_shifted_products(work, verifier, opcodes)
     check_loop_offsets(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
     check_signed_counter_guards(work, verifier, opcodes)
@@ -9760,6 +9800,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_register_unsigned_loops(work, verifier, opcodes, target=target, runner=runner)
     check_u32_operand_proofs(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_signed_register_loops(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
+    check_register_shifted_products(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_loop_offsets(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
     check_signed_counter_guards(work, verifier, opcodes, target=target, runner=runner)
