@@ -1,0 +1,134 @@
+import { Connection, ConnectionWork, Cursor, CursorWork, DbError, DbErrorCategory, DbKind, DbValues,
+    Registry, Statement, StatementWork } from "db";
+import { open } from "db_native";
+import { Comparison, EntitySchema, MappingError, QueryError, SelectQuery, SortDirection, SqlDialect } from "orm";
+import { configure, readMode, registerDriver } from "./driver.aila";
+
+function expect(ok: bool) { if (!ok) { fail(); } }
+
+function mapped(result: Result<bool, MappingError>) {
+    match result { Ok(value) { expect(value); } Err(reason) { fail(); } }
+}
+
+function added(result: Result<i64, MappingError>) {
+    match result { Ok(value) {} Err(reason) { fail(); } }
+}
+
+function predicate(result: Result<i64, QueryError>) -> i64 {
+    match result { Ok(value) { return value; } Err(reason) { fail(); return -1; } }
+}
+
+function planned(result: Result<bool, QueryError>) {
+    match result { Ok(value) { expect(value); } Err(reason) { fail(); } }
+}
+
+function expectCount(result: Result<i64, DbErrorCategory>, count: i64) {
+    match result { Ok(value) { expect(value === count); } Err(reason) { fail(); } }
+}
+
+class FixtureWrite {
+    init() {}
+
+    public method run(use self, use statement: Statement, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const parameters = new DbValues(0);
+        return (use statement).execute(view parameters, use error);
+    }
+}
+
+impl StatementWork for FixtureWrite;
+
+class PageRows {
+    init() {}
+
+    public method run(use self, use cursor: Cursor, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const values = new DbValues(3);
+        let count = 0;
+        while (count < 3) {
+            const next = (use cursor).next(use values, use error);
+            match next { Ok(found) { expect(found); } Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); } }
+            if (count === 0) { expect(values.integer(0) === 2 && values.integer(1) === 1); }
+            else if (count === 1) { expect(values.integer(0) === 3 && values.integer(1) === 1); }
+            else { expect(values.integer(0) === 8 && values.kind(1) === DbKind.Null); }
+            count = count + 1;
+        }
+        const end = (use cursor).next(use values, use error);
+        match end { Ok(found) { expect(!found); } Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); } }
+        return Result<i64, DbErrorCategory>.Ok(count);
+    }
+}
+
+impl CursorWork for PageRows;
+
+class ReadPage {
+    parameters: DbValues;
+
+    init(take parameters: DbValues) { self.parameters = give parameters; }
+
+    public method run(use self, use statement: Statement, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const reader = new PageRows();
+        return (use statement).query(view self.parameters, readMode(), use reader, use error);
+    }
+}
+
+impl StatementWork for ReadPage;
+
+class QueryRoundtrip {
+    dialect: SqlDialect;
+
+    init(dialect: SqlDialect) { self.dialect = dialect; }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const writeFixture = new FixtureWrite();
+        expectCount((use connection).prepare(Bytes("DROP TABLE IF EXISTS aila_query_page"), use writeFixture, use error), 0);
+        let create = Bytes("CREATE TABLE aila_query_page (id INTEGER PRIMARY KEY, \"group\" INTEGER, title VARCHAR(64) NOT NULL)");
+        if (self.dialect === SqlDialect.MySQL) {
+            create = Bytes("CREATE TABLE aila_query_page (id INTEGER PRIMARY KEY, `group` INTEGER, title VARCHAR(64) NOT NULL) ENGINE=InnoDB");
+        }
+        expectCount((use connection).prepare(create, use writeFixture, use error), 0);
+        const seed = Bytes("INSERT INTO aila_query_page VALUES (3,1,'tie'), (2,1,'tie'), (8,NULL,'tail'), (4,0,'head'), (5,1,'excluded')");
+        expectCount((use connection).prepare(seed, use writeFixture, use error), 5);
+
+        const schema = new EntitySchema(Bytes("aila_query_page"), 3, 0);
+        added((use schema).addColumn(Bytes("id"), DbKind.Integer, false));
+        added((use schema).addColumn(Bytes("group"), DbKind.Integer, true));
+        added((use schema).addColumn(Bytes("title"), DbKind.Text, false));
+        mapped((use schema).setPrimaryKey(Bytes("id")));
+        mapped((use schema).seal());
+        const inputs = new DbValues(2);
+        (use inputs).addInteger(0);
+        (use inputs).addText(Bytes("excluded"));
+        const query = new SelectQuery(5, 1);
+        const nonnegative = predicate((use query).compare(Bytes("group"), Comparison.GreaterOrEqual, view inputs, 0));
+        const empty = predicate((use query).isNull(Bytes("group")));
+        const any = predicate((use query).or(nonnegative, empty));
+        const included = predicate((use query).compare(Bytes("title"), Comparison.NotEqual, view inputs, 1));
+        const filter = predicate((use query).and(any, included));
+        planned((use query).where(filter));
+        planned((use query).orderBy(Bytes("group"), SortDirection.Ascending));
+        planned((use query).page(3, 1));
+        const parameters = new DbValues(4);
+        const sql = query.render(view schema, self.dialect, 400, use parameters);
+        match sql {
+            Err(reason) { fail(); return Result<i64, DbErrorCategory>.Err(DbErrorCategory.BindOrType); }
+            Ok(text) {
+                const readPage = new ReadPage(give parameters);
+                expectCount((use connection).prepare(text, use readPage, use error), 3);
+            }
+        }
+        return (use connection).prepare(Bytes("DROP TABLE aila_query_page"), use writeFixture, use error);
+    }
+}
+
+impl ConnectionWork for QueryRoundtrip;
+
+const config = configure();
+let dialect = SqlDialect.SQLite;
+if (config.driver() === Bytes("postgres")) { dialect = SqlDialect.PostgreSQL; }
+if (config.driver() === Bytes("mysql")) { dialect = SqlDialect.MySQL; }
+const registry = new Registry(1);
+const registered = registerDriver(use registry, Bytes("database"));
+match registered { Ok(value) { expect(value); } Err(reason) { fail(); } }
+const work = new QueryRoundtrip(dialect);
+const error = new DbError();
+expectCount(open(view registry, view config, use work, use error), 0);
+write("PASS ORM filters and deterministic root page\n");

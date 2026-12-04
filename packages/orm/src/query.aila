@@ -1,0 +1,246 @@
+import { appendByte, appendBytes, freeze } from "std/bytes";
+import { DbKind, DbValues } from "db";
+import { SqlDialect, appendIdentifier, appendPlaceholder } from "./dialect.aila";
+import { EntitySchema } from "./schema.aila";
+
+export enum Comparison { Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual }
+export enum SortDirection { Ascending, Descending }
+export enum QueryError { Unsealed, UnknownColumn, InvalidPredicate, IncompatibleValue, InvalidPage, Capacity }
+
+enum PredicateKind { Compare, IsNull, And, Or }
+enum VisitPhase { First, Second, End }
+
+record Predicate { kind: PredicateKind, name: Bytes, comparison: Comparison, value: i64, left: i64, right: i64 }
+record SortColumn { name: Bytes, direction: SortDirection }
+record Visit { index: i64, phase: VisitPhase }
+
+function comparisonSql(comparison: Comparison) -> Bytes {
+    match comparison {
+        Comparison.Equal { return Bytes(" = "); }
+        Comparison.NotEqual { return Bytes(" <> "); }
+        Comparison.Less { return Bytes(" < "); }
+        Comparison.LessOrEqual { return Bytes(" <= "); }
+        Comparison.Greater { return Bytes(" > "); }
+        Comparison.GreaterOrEqual { return Bytes(" >= "); }
+    }
+}
+
+function selectRoot(use sql: Buffer<Byte>, view schema: EntitySchema, dialect: SqlDialect) {
+    appendBytes(use sql, Bytes("SELECT "));
+    let index = 0;
+    while (index < schema.columnCount()) {
+        if (index > 0) { appendBytes(use sql, Bytes(", ")); }
+        appendIdentifier(use sql, dialect, schema.columnName(index));
+        index = index + 1;
+    }
+    appendBytes(use sql, Bytes(" FROM "));
+    appendIdentifier(use sql, dialect, schema.table());
+}
+
+function appendOrdering(use sql: Buffer<Byte>, view schema: EntitySchema, dialect: SqlDialect,
+    column: i64, direction: SortDirection) {
+    const name = schema.columnName(column);
+    if (schema.columnNullable(column)) {
+        appendBytes(use sql, Bytes("CASE WHEN "));
+        appendIdentifier(use sql, dialect, name);
+        appendBytes(use sql, Bytes(" IS NULL THEN 1 ELSE 0 END, "));
+    }
+    appendIdentifier(use sql, dialect, name);
+    if (direction === SortDirection.Descending) { appendBytes(use sql, Bytes(" DESC")); }
+    else { appendBytes(use sql, Bytes(" ASC")); }
+}
+
+export class SelectQuery {
+    predicates: List<Predicate>;
+    arguments: DbValues;
+    ordering: List<SortColumn>;
+    predicateLimit: i64;
+    orderLimit: i64;
+    root: i64;
+    limited: bool;
+    limit: i64;
+    offset: i64;
+
+    init(predicates: i64, order: i64) {
+        self.predicates = new List<Predicate> (predicates);
+        self.arguments = new DbValues(predicates);
+        self.ordering = new List<SortColumn> (order);
+        self.predicateLimit = predicates;
+        self.orderLimit = order;
+        self.root = -1;
+        self.limited = false;
+        self.limit = 0;
+        self.offset = 0;
+    }
+
+    method add(use self, node: Predicate) -> Result<i64, QueryError> {
+        const index = self.predicates.length();
+        if (index >= self.predicateLimit) { return Result<i64, QueryError>.Err(QueryError.Capacity); }
+        (use self.predicates).append(node);
+        return Result<i64, QueryError>.Ok(index);
+    }
+
+    method hasPredicate(view self, index: i64) -> bool {
+        return index >= 0 && index < self.predicates.length();
+    }
+
+    public method compare(use self, column: Bytes, op: Comparison, view source: DbValues, index: i64) -> Result<i64, QueryError> {
+        if (index < 0 || index >= source.length() || source.kind(index) === DbKind.Null) {
+            return Result<i64, QueryError>.Err(QueryError.IncompatibleValue);
+        }
+        if (self.predicates.length() >= self.predicateLimit) { return Result<i64, QueryError>.Err(QueryError.Capacity); }
+        const value = self.arguments.length();
+        (use self.arguments).appendFrom(view source, index);
+        return (use self).add(Predicate { kind: PredicateKind.Compare, name: column,
+            comparison: op, value: value, left: -1, right: -1 });
+    }
+
+    public method isNull(use self, column: Bytes) -> Result<i64, QueryError> {
+        return (use self).add(Predicate { kind: PredicateKind.IsNull, name: column,
+            comparison: Comparison.Equal, value: -1, left: -1, right: -1 });
+    }
+
+    method group(use self, kind: PredicateKind, left: i64, right: i64) -> Result<i64, QueryError> {
+        if (!self.hasPredicate(left) || !self.hasPredicate(right)) {
+            return Result<i64, QueryError>.Err(QueryError.InvalidPredicate);
+        }
+        return (use self).add(Predicate { kind: kind, name: Bytes(""),
+            comparison: Comparison.Equal, value: -1, left: left, right: right });
+    }
+
+    public method and(use self, left: i64, right: i64) -> Result<i64, QueryError> {
+        return (use self).group(PredicateKind.And, left, right);
+    }
+
+    public method or(use self, left: i64, right: i64) -> Result<i64, QueryError> {
+        return (use self).group(PredicateKind.Or, left, right);
+    }
+
+    public method where(use self, root: i64) -> Result<bool, QueryError> {
+        if (!self.hasPredicate(root)) { return Result<bool, QueryError>.Err(QueryError.InvalidPredicate); }
+        self.root = root;
+        return Result<bool, QueryError>.Ok(true);
+    }
+
+    public method orderBy(use self, column: Bytes, direction: SortDirection) -> Result<bool, QueryError> {
+        if (self.ordering.length() >= self.orderLimit) { return Result<bool, QueryError>.Err(QueryError.Capacity); }
+        (use self.ordering).append(SortColumn { name: column, direction: direction });
+        return Result<bool, QueryError>.Ok(true);
+    }
+
+    public method page(use self, limit: i64, offset: i64) -> Result<bool, QueryError> {
+        if (limit < 0 || offset < 0) { return Result<bool, QueryError>.Err(QueryError.InvalidPage); }
+        self.limited = true;
+        self.limit = limit;
+        self.offset = offset;
+        return Result<bool, QueryError>.Ok(true);
+    }
+
+    method appendPredicate(view self, view schema: EntitySchema, dialect: SqlDialect,
+        use sql: Buffer<Byte>, use values: DbValues, node: Predicate) -> Result<bool, QueryError> {
+        const column = schema.findColumn(node.name);
+        if (column < 0) { return Result<bool, QueryError>.Err(QueryError.UnknownColumn); }
+        appendIdentifier(use sql, dialect, schema.columnName(column));
+        if (node.kind === PredicateKind.IsNull) {
+            appendBytes(use sql, Bytes(" IS NULL"));
+        } else {
+            if (self.arguments.kind(node.value) !== schema.columnKind(column)) {
+                return Result<bool, QueryError>.Err(QueryError.IncompatibleValue);
+            }
+            appendBytes(use sql, comparisonSql(node.comparison));
+            (use values).appendFrom(view self.arguments, node.value);
+            appendPlaceholder(use sql, dialect, values.length());
+        }
+        return Result<bool, QueryError>.Ok(true);
+    }
+
+    method appendWhere(view self, view schema: EntitySchema, dialect: SqlDialect,
+        use sql: Buffer<Byte>, use values: DbValues) -> Result<bool, QueryError> {
+        if (self.root < 0) { return Result<bool, QueryError>.Ok(true); }
+        appendBytes(use sql, Bytes(" WHERE "));
+        const stack = new List<Visit> (self.predicates.length());
+        (use stack).append(Visit { index: self.root, phase: VisitPhase.First });
+        while (stack.length() > 0) {
+            const top = stack.length() - 1;
+            const visit = stack.at(top);
+            const node = self.predicates.at(visit.index);
+            if (node.kind === PredicateKind.Compare || node.kind === PredicateKind.IsNull) {
+                const emitted = self.appendPredicate(view schema, dialect, use sql, use values, node);
+                match emitted {
+                    Err(reason) { return Result<bool, QueryError>.Err(reason); }
+                    Ok(valid) { (use stack).pop(); }
+                }
+            } else {
+                match visit.phase {
+                    VisitPhase.First {
+                        appendByte(use sql, 40);
+                        (use stack).set(top, Visit { index: visit.index, phase: VisitPhase.Second });
+                        (use stack).append(Visit { index: node.left, phase: VisitPhase.First });
+                    }
+                    VisitPhase.Second {
+                        if (node.kind === PredicateKind.And) { appendBytes(use sql, Bytes(" AND ")); }
+                        else { appendBytes(use sql, Bytes(" OR ")); }
+                        (use stack).set(top, Visit { index: visit.index, phase: VisitPhase.End });
+                        (use stack).append(Visit { index: node.right, phase: VisitPhase.First });
+                    }
+                    VisitPhase.End {
+                        appendByte(use sql, 41);
+                        (use stack).pop();
+                    }
+                }
+            }
+        }
+        return Result<bool, QueryError>.Ok(true);
+    }
+
+    method appendOrder(view self, view schema: EntitySchema, dialect: SqlDialect,
+        use sql: Buffer<Byte>) -> Result<bool, QueryError> {
+        appendBytes(use sql, Bytes(" ORDER BY "));
+        const key = schema.primaryKey();
+        let includesKey = false;
+        let index = 0;
+        while (index < self.ordering.length()) {
+            const order = self.ordering.at(index);
+            const column = schema.findColumn(order.name);
+            if (column < 0) { return Result<bool, QueryError>.Err(QueryError.UnknownColumn); }
+            if (column === key) { includesKey = true; }
+            if (index > 0) { appendBytes(use sql, Bytes(", ")); }
+            appendOrdering(use sql, view schema, dialect, column, order.direction);
+            index = index + 1;
+        }
+        if (!includesKey) {
+            if (index > 0) { appendBytes(use sql, Bytes(", ")); }
+            appendOrdering(use sql, view schema, dialect, key, SortDirection.Ascending);
+        }
+        return Result<bool, QueryError>.Ok(true);
+    }
+
+    public method render(view self, view schema: EntitySchema, dialect: SqlDialect,
+        sqlCapacity: i64, use parameters: DbValues) -> Result<Bytes, QueryError> {
+        if (!schema.sealed()) { return Result<Bytes, QueryError>.Err(QueryError.Unsealed); }
+        if (sqlCapacity <= 0) { return Result<Bytes, QueryError>.Err(QueryError.Capacity); }
+        const sql = Buffer.bytes(sqlCapacity);
+        const staged = new DbValues(parameters.capacity());
+        try {
+            selectRoot(use sql, view schema, dialect);
+            const where = self.appendWhere(view schema, dialect, use sql, use staged);
+            match where { Err(reason) { return Result<Bytes, QueryError>.Err(reason); } Ok(valid) {} }
+            const order = self.appendOrder(view schema, dialect, use sql);
+            match order { Err(reason) { return Result<Bytes, QueryError>.Err(reason); } Ok(valid) {} }
+            if (self.limited) {
+                appendBytes(use sql, Bytes(" LIMIT "));
+                (use staged).addInteger(self.limit);
+                appendPlaceholder(use sql, dialect, staged.length());
+                appendBytes(use sql, Bytes(" OFFSET "));
+                (use staged).addInteger(self.offset);
+                appendPlaceholder(use sql, dialect, staged.length());
+            }
+            const text = freeze(give sql);
+            (use parameters).assign(view staged);
+            return Result<Bytes, QueryError>.Ok(text);
+        } catch (reason) {
+            if (reason === -28 || reason === -2101) { return Result<Bytes, QueryError>.Err(QueryError.Capacity); }
+            throw reason;
+        }
+    }
+}

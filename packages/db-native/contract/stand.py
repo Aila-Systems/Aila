@@ -172,10 +172,11 @@ def postgres(directory, certificates, *, tls=True):
 
 if __name__ == "__main__":
     engine, *command = sys.argv[1:]
-    if engine != "mysql" or not command:
-        raise SystemExit("usage: stand.py mysql <command> [command arguments...]")
-    with tempfile.TemporaryDirectory(prefix="aila-mysql-") as work:
+    if engine not in ("mysql", "postgres") or not command:
+        raise SystemExit("usage: stand.py <mysql|postgres> <command> [command arguments...]")
+    stand = mysql if engine == "mysql" else postgres
+    with tempfile.TemporaryDirectory(prefix=f"aila-{engine}-") as work:
         directory = Path(work)
         certificates = create_certificates(directory)
-        with mysql(directory / "instance", certificates) as endpoint:
+        with stand(directory / "instance", certificates) as endpoint:
             subprocess.run([*command, *endpoint.arguments()], check=True)
