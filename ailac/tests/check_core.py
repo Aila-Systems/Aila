@@ -71,6 +71,10 @@ def reference_inputs(result):
     return result.stdout.split(b"\0")[1:-1]  # The reference lists its executable first.
 
 
+def source_target_context(target):
+    return f" [target {target[-1]}]".encode() if target else b""
+
+
 def reference_program(work, reference):
     seed = work / "seed"
     shutil.copy2(reference / SEED, seed)
@@ -4013,7 +4017,8 @@ def check_float_sources(profile, work, compiler, flags, *, target=(), runner=())
         before, after = marked.split("^")
         source.write_text(before + after)
         location = f"1:{len(before) + 1}: {message}".encode()
-        expect(run(compiler, "source", "compile", source, binary, *target), 2, os.fsencode(source) + b":" + location)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2,
+               os.fsencode(source) + b":" + location + source_target_context(target))
         expect(run(seed, *flags, "--check", source), 2, location)
         assert binary.read_bytes() == previous
     print(f"{profile}: float programs, {len(checks)} independently rounded literals and {len(errors)} diagnostics PASS", flush=True)
@@ -4445,7 +4450,8 @@ write(first.right.value);
         result = run(seed, *flags, "--check", source)
         assert result.returncode == 2 and result.stdout == b"", result
         assert result.stderr.splitlines()[0].removeprefix(path_prefix) == diagnostic, (marked, result.stderr)
-        expect(run(compiler, "source", "compile", source, binary, *target), 2, path_prefix + diagnostic)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2,
+               path_prefix + diagnostic + source_target_context(target))
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential record programs and {len(errors)} diagnostics PASS", flush=True)
 
@@ -5481,7 +5487,8 @@ write(byteAt(65));
         result = run(seed, *flags, "--check", source)
         assert result.returncode == 2 and result.stdout == b"", result
         assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
-        expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2,
+               prefix + diagnostic + source_target_context(target))
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential byte value programs and {len(errors)} diagnostics PASS", flush=True)
 
@@ -5542,7 +5549,8 @@ write(67);
     diagnostic = b"1:14: copyBytes expects a string literal"
     seed_result = run(seed, *flags, "--check", source)
     assert seed_result.returncode == 2 and seed_result.stderr.splitlines()[0].endswith(diagnostic), seed_result
-    expect(run(compiler, "source", "compile", source, binary, *target), 2, os.fsencode(source) + b":" + diagnostic)
+    expect(run(compiler, "source", "compile", source, binary, *target), 2,
+           os.fsencode(source) + b":" + diagnostic + source_target_context(target))
 
     if not typed:
         print(f"{profile}: argument cells, byte snapshots, byte search and little-endian reads match the reference PASS", flush=True)
@@ -5829,8 +5837,8 @@ write((use counter).item());
         result = run(seed, *flags, "--check", source)
         assert result.returncode == 2 and result.stdout == b"", result
         assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
-        target_context = f" [target {target[-1]}]".encode() if target else b""
-        expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic + target_context)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2,
+               prefix + diagnostic + source_target_context(target))
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential buffer programs and {len(errors)} diagnostics PASS", flush=True)
 
@@ -6071,8 +6079,9 @@ write("new payload");
     earlier = image.read_bytes()
     for name in ("inputFrom", "outputTo"):
         source.write_text(f"{name}(0);\n")
+        message = f"{source}:1:1: SAFE001 raw operation is unavailable in safe mode '{name}'".encode()
         expect(run(compiler, "source", "compile", source, image, "--manifest-path", manifest, *target), 2,
-               os.fsencode(source) + f":1:1: SAFE001 raw operation is unavailable in safe mode '{name}'".encode())
+               message + source_target_context(target))
     assert image.read_bytes() == earlier
     print(f"{profile}: redirected streams, binary data, path faults, descriptor reuse and output preservation PASS", flush=True)
 
@@ -6137,8 +6146,9 @@ def check_raw_files(profile, work, compiler, flags, *, target=(), runner=()):
     forbidden = package / "main.aila"
     forbidden.write_text("const status = linuxIo(52, 0, 0, 0);\n")
     previous = image.read_bytes()
+    message = f"{forbidden}:1:16: SAFE001 raw operation is unavailable in safe mode 'linuxIo'".encode()
     expect(run(compiler, "source", "compile", forbidden, image, "--manifest-path", manifest, *target), 2,
-           os.fsencode(forbidden) + b":1:16: SAFE001 raw operation is unavailable in safe mode 'linuxIo'")
+           message + source_target_context(target))
     assert image.read_bytes() == previous
 
     check_raw_stream_calls(work, compiler, target=target, runner=runner)
@@ -7301,7 +7311,8 @@ write(65);
         result = run(seed, *flags, "--check", source)
         assert result.returncode == 2 and result.stdout == b"", result
         assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
-        expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2,
+               prefix + diagnostic + source_target_context(target))
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential List/Slice/Deque programs and {len(errors)} diagnostics PASS", flush=True)
 
@@ -7428,7 +7439,8 @@ write(65);
         result = run(seed, *flags, "--check", source)
         assert result.returncode == 2 and result.stdout == b"", result
         assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
-        expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2,
+               prefix + diagnostic + source_target_context(target))
         assert binary.read_bytes() == previous
     source.write_text('''const capacity = 8388608;
 const map = new HashMap<i64, i64>(capacity);
@@ -7548,7 +7560,8 @@ match hash.get(equalKey) { None { fail(); } Some(value) { write(value); } }
         result = run(seed, *flags, "--check", source)
         assert result.returncode == 2 and result.stdout == b"", result
         assert result.stderr.splitlines()[0].removeprefix(prefix) == diagnostic, (marked, result.stderr)
-        expect(run(compiler, "source", "compile", source, binary, *target), 2, prefix + diagnostic)
+        expect(run(compiler, "source", "compile", source, binary, *target), 2,
+               prefix + diagnostic + source_target_context(target))
         assert binary.read_bytes() == previous
     print(f"{profile}: {len(cases)} differential SortedMap programs and {len(errors)} diagnostics PASS", flush=True)
 
@@ -9406,38 +9419,23 @@ while (attempt < 5) {
 def check_self_source_graph(profile, work, compiler, flags):
     source = ROOT / "src/main.aila"
     manifest = ROOT / "aila.toml"
-    lowered_dependency = os.fsencode(ROOT.parent / "stdlib/src/internal/generic-collections.aila")
     windows = "x86_64-pc-windows-msvc"
-    # The pinned seed's safe API allowlist predates the Windows filesystem
-    # adapter. Compare its import graph on identical sources in a raw copy,
-    # then check the original safe package with the new compiler below.
-    reference = work / "windows-reference"
-    shutil.copytree(source.parent, reference / "src")
-    reference_manifest = reference / "aila.toml"
-    configuration = manifest.read_text()
-    assert configuration.count('mode = "safe"') == 1
-    reference_manifest.write_text(configuration.replace('mode = "safe"', 'mode = "raw"'))
-    reference_prefix = os.fsencode(reference) + b"/"
-    source_prefix = os.fsencode(ROOT) + b"/"
-    seed_timeout = 240
+    # Compare identical compiler sources and SDK with the verified bootstrap,
+    # which supports the syntax and safe adapters used by this package.
+    seed_directory = ROOT.parent / "bootstrap/seed"
+    expect(run("sha256sum", "--check", "--quiet", seed_directory / "SHA256SUMS", cwd=ROOT.parent), 0)
+    oracle = work / "graph-bootstrap"
+    shutil.copy2(seed_directory / "ailac-linux-x86_64", oracle)
     for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
                    windows, "aarch64-apple-darwin"):
         options = ("--manifest-path", manifest, "--target", target)
-        if target == windows:
-            old = run(work / "seed", *flags, "--dependencies", reference / "src/main.aila",
-                      "--manifest-path", reference_manifest, "--target", target, timeout=seed_timeout)
-        else:
-            old = run(work / "seed", *flags, "--dependencies", source, *options, timeout=seed_timeout)
-        assert old.returncode == 0, old
-        paths = reference_inputs(old)
-        assert paths[-1:] == [lowered_dependency], old
-        if target == windows:
-            paths = [source_prefix + path.removeprefix(reference_prefix) if path.startswith(reference_prefix) else path
-                     for path in paths]
-            expect(run(compiler, *flags, "--check", "--package", *options), 0)
-        expected = b"\0".join(paths[:-1]) + b"\0"
+        reference = run(oracle, *flags, "--dependencies", source, *options, timeout=240)
+        assert reference.returncode == 0, reference
+        expected = b"\0".join(reference_inputs(reference)) + b"\0"
         expect(run(compiler, "source", "dependencies", source, *options), 0, stdout=expected)
-    print(f"{profile}: all five source graphs match explicit reference inputs, Windows safe package checked PASS", flush=True)
+        if target == windows:
+            expect(run(compiler, *flags, "--check", "--package", *options), 0)
+    print(f"{profile}: all five self-host source graphs match the bootstrap inputs, Windows safe package checked PASS", flush=True)
 
 
 def check_import_syntax(profile, work, compiler, flags):
@@ -9990,7 +9988,7 @@ def check_public_core(profile, work, compiler, *, target=(), runner=()):
 def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runner):
     check_raw_memory_copy(profile, work, compiler, flags, target=("--target", target), runner=runner)
     check_sequential_sums(profile, work, compiler, flags, target=("--target", target), runner=runner)
-    verifier = build_lowered_verifier(work, flags)
+    verifier = build_lowered_verifier(work, flags, compiler=compiler)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     suffix = ".exe" if target.endswith("windows-msvc") else ""
     check_required_float_effects(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
