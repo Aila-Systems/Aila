@@ -157,6 +157,15 @@ try { remainderFirst(-9223372036854775808i64, -1); fail(); } catch (reason) {
 write("division");
 """, (), b"\0", 0, b"division", b""),
     ("indexed reduction preserves order and faults", """
+function sumIndexed(limit: i64) -> i64 {
+    let total = 0;
+    let index = 0;
+    while (index < limit) {
+        total = total + memory[100 + memory[100 + index]];
+        index = index + 1;
+    }
+    return total;
+}
 function sumAndUpdate(limit: i64, increment: i64) -> i64 {
     let total = 0;
     let index = 0;
@@ -189,6 +198,21 @@ memory[104] = 8;
 try { sumAndUpdate(8, 3); fail(); } catch (reason) {
     if (reason !== -1004 || memory[104] !== 14) { throw reason; }
 }
+memory[0] = 10;
+memory[1048575] = 20;
+memory[100] = -100;
+memory[101] = 1048475;
+memory[102] = -100;
+memory[103] = 1048475;
+memory[104] = -100;
+if (sumAndUpdate(5, 3) !== 82 || memory[0] !== 19 || memory[1048575] !== 26) { fail(); }
+if (sumIndexed(5) !== 109 || memory[0] !== 19 || memory[1048575] !== 26) { fail(); }
+memory[101] = 1048476;
+try { sumAndUpdate(5, 3); fail(); } catch (reason) {
+    if (reason !== -1004 || memory[0] !== 22 || memory[1048575] !== 26) { throw reason; }
+}
+memory[101] = 9223372036854775807i64;
+try { sumIndexed(5); fail(); } catch (reason) { if (reason !== -1004) { throw reason; } }
 write("indexed");
 """, (), b"", 0, b"indexed", b""),
     ("sequential reduction preserves wrapping updates and span boundaries", """
