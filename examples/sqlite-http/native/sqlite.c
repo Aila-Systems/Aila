@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sqlite3.h>
 
@@ -212,8 +213,8 @@ static bool sql_space(const char *tail, const char *end)
     return true;
 }
 
-static int execute_statement(const struct SQLite *api, sqlite3 *database, struct Input *input,
-                             struct Output *output, int index)
+static int prepare_bound_statement(const struct SQLite *api, sqlite3 *database,
+                                   struct Input *input, sqlite3_stmt **statement)
 {
     int length = read_u16(input);
     if (length < 1 || length > SQL_LIMIT) return -EINVAL;
@@ -221,13 +222,20 @@ static int execute_statement(const struct SQLite *api, sqlite3 *database, struct
     int parameters = read_byte(input);
     if (sql == NULL || memchr(sql, 0, (size_t)length) != NULL || parameters < 0 || parameters > PARAM_LIMIT)
         return -EINVAL;
-    sqlite3_stmt *statement = NULL;
     const char *tail = NULL;
-    int status = sql_error(api->prepare(database, (const char *)sql, length, &statement, &tail));
+    int status = sql_error(api->prepare(database, (const char *)sql, length, statement, &tail));
     if (status == 0) {
-        if (statement == NULL || !sql_space(tail, (const char *)sql + length)) status = -EINVAL;
-        else status = bind_parameters(api, statement, input, parameters);
+        if (*statement == NULL || !sql_space(tail, (const char *)sql + length)) status = -EINVAL;
+        else status = bind_parameters(api, *statement, input, parameters);
     }
+    return status;
+}
+
+static int execute_statement(const struct SQLite *api, sqlite3 *database, struct Input *input,
+                             struct Output *output, int index)
+{
+    sqlite3_stmt *statement = NULL;
+    int status = prepare_bound_statement(api, database, input, &statement);
     if (status == 0) {
         int result;
         while ((result = api->step(statement)) == SQLITE_ROW) {
@@ -308,9 +316,164 @@ static int64_t execute_request(const struct SQLite *api, const uint8_t *bytes, s
     return (int64_t)(capacity - output.left);
 }
 
+enum { SESSION_FORMAT = 2 };
+enum SessionOperation {
+    SESSION_OPEN = 1, SESSION_BEGIN, SESSION_EXECUTE, SESSION_QUERY, SESSION_NEXT,
+    SESSION_FINISH_CURSOR, SESSION_ROLLBACK, SESSION_CLOSE
+};
+
+struct Session {
+    sqlite3_int64 id;
+    void *library;
+    struct SQLite api;
+    __typeof__(sqlite3_get_autocommit) *autocommit;
+    sqlite3 *database;
+    sqlite3_stmt *cursor;
+    struct Session *next;
+};
+
+// The safe FFI keeps this adapter loaded and calls it on the application thread.
+static struct Session *sessions;
+static sqlite3_int64 last_session;
+
+static int session_control(struct Session *session, const char *sql)
+{
+    const struct SQLite *api = &session->api;
+    int status = sql_error(api->set_authorizer(session->database, NULL, NULL));
+    if (status == 0) status = sql_error(api->exec(session->database, sql, NULL, NULL, NULL));
+    const int restored = sql_error(api->set_authorizer(session->database, authorizer, NULL));
+    return status != 0 ? status : restored;
+}
+
+static int finish_cursor(struct Session *session)
+{
+    sqlite3_stmt *cursor = session->cursor;
+    session->cursor = NULL;
+    return sql_error(session->api.finalize(cursor));
+}
+
+static int close_session(struct Session **link)
+{
+    struct Session *session = *link;
+    int status = finish_cursor(session);
+    if (!session->autocommit(session->database)) {
+        const int rolled_back = session_control(session, "ROLLBACK");
+        if (status == 0) status = rolled_back;
+    }
+    const int closed = sql_error(session->api.close(session->database));
+    if (closed != 0) return status != 0 ? status : closed;
+    *link = session->next;
+    dlclose(session->library);
+    free(session);
+    return status;
+}
+
+static int64_t open_session(struct Input *input, struct Output *output)
+{
+    if (output->left < 8) return -ENOSPC;
+    if (input->left < 1 || input->left > PATH_LIMIT || memchr(input->next, 0, input->left) != NULL)
+        return -EINVAL;
+    if (last_session == INT64_MAX) return -EOVERFLOW;
+    char path[PATH_LIMIT + 1];
+    memcpy(path, input->next, input->left);
+    path[input->left] = 0;
+    struct Session *session = calloc(1, sizeof(*session));
+    if (session == NULL) return -ENOMEM;
+    session->library = dlopen("libsqlite3.so.0", RTLD_NOW | RTLD_LOCAL);
+    int status = -ENOSYS;
+    if (session->library != NULL && load_sqlite(session->library, &session->api)) {
+        session->autocommit = dlsym(session->library, "sqlite3_get_autocommit");
+        if (session->autocommit != NULL) {
+            const struct SQLite *api = &session->api;
+            status = sql_error(api->open(path, &session->database,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_PRIVATECACHE, NULL));
+            if (status == 0) status = sql_error(api->busy_timeout(session->database, 500));
+            if (status == 0) status = sql_error(api->set_authorizer(session->database, authorizer, NULL));
+        }
+    }
+    if (status != 0) {
+        if (session->database != NULL) session->api.close(session->database);
+        if (session->library != NULL) dlclose(session->library);
+        free(session);
+        return status;
+    }
+    session->id = ++last_session;
+    session->next = sessions;
+    sessions = session;
+    for (size_t byte = 0; byte < 8; ++byte) output->next[byte] = (uint8_t)((uint64_t)session->id >> (8 * byte));
+    return 8;
+}
+
+static int session_statement(struct Session *session, struct Input *input, bool query)
+{
+    if (session->cursor != NULL) return -EBUSY;
+    const struct SQLite *api = &session->api;
+    sqlite3_stmt *statement = NULL;
+    int status = prepare_bound_statement(api, session->database, input, &statement);
+    if (status == 0 && (input->left != 0 || (api->column_count(statement) != 0) != query)) status = -EINVAL;
+    if (status == 0 && query) {
+        session->cursor = statement;
+        return 0;
+    }
+    if (status == 0) {
+        const int result = api->step(statement);
+        if (result != SQLITE_DONE) status = sql_error(result);
+    }
+    const int closed = sql_error(api->finalize(statement));
+    return status != 0 ? status : closed;
+}
+
+static int64_t next_row(struct Session *session, struct Output *output)
+{
+    if (session->cursor == NULL) return -EBADF;
+    const struct SQLite *api = &session->api;
+    const int result = api->step(session->cursor);
+    const size_t capacity = output->left;
+    if (result == SQLITE_ROW) {
+        const int status = write_row(api, session->cursor, output, 0);
+        if (status == 0) return (int64_t)(capacity - output->left);
+        finish_cursor(session);
+        return status;
+    }
+    const int closed = finish_cursor(session);
+    return result == SQLITE_DONE ? closed : sql_error(result);
+}
+
+static int64_t execute_session(const uint8_t *bytes, size_t length, uint8_t *target, size_t capacity)
+{
+    struct Input input = {bytes + 1, length - 1};
+    struct Output output = {target, capacity};
+    const int operation = read_byte(&input);
+    if (operation == SESSION_OPEN) return open_session(&input, &output);
+    sqlite3_int64 id;
+    if (!read_i64(&input, &id) || id <= 0) return -EINVAL;
+    struct Session **link = &sessions;
+    while (*link != NULL && (*link)->id != id) link = &(*link)->next;
+    struct Session *session = *link;
+    if (session == NULL) return -EBADF;
+    if (operation == SESSION_EXECUTE || operation == SESSION_QUERY)
+        return session_statement(session, &input, operation == SESSION_QUERY);
+    if (input.left != 0) return -EINVAL;
+    switch (operation) {
+    case SESSION_BEGIN:
+        return session->cursor == NULL ? session_control(session, "BEGIN") : -EBUSY;
+    case SESSION_NEXT:
+        return next_row(session, &output);
+    case SESSION_FINISH_CURSOR:
+        return finish_cursor(session);
+    case SESSION_ROLLBACK:
+        return session->cursor == NULL ? session_control(session, "ROLLBACK") : -EBUSY;
+    case SESSION_CLOSE:
+        return close_session(link);
+    default:
+        return -EINVAL;
+    }
+}
+
 int64_t aila_bytes_v1(const uint8_t *bytes, size_t length, uint8_t *target, size_t capacity)
 {
     if (length > INPUT_LIMIT || capacity > OUTPUT_LIMIT) return -E2BIG;
+    if (length != 0 && bytes[0] == SESSION_FORMAT) return execute_session(bytes, length, target, capacity);
     void *library = dlopen("libsqlite3.so.0", RTLD_NOW | RTLD_LOCAL);
     if (library == NULL) return -ENOSYS;
     struct SQLite api;

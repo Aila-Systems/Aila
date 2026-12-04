@@ -12,7 +12,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/driver/tests"
 cp -R examples/sqlite-http/aila.toml examples/sqlite-http/native examples/sqlite-http/src "$work/driver/"
-cp examples/sqlite-http/fixtures/driver.aila "$work/driver/tests/driver.aila"
+cp examples/sqlite-http/fixtures/driver.aila examples/sqlite-http/fixtures/session.aila "$work/driver/tests/"
 
 for profile in debug release; do
     record_example_profile "$profile" START
