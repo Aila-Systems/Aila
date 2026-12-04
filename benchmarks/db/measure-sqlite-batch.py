@@ -70,12 +70,47 @@ def sample(program, original, directory, mode, iterations):
             "digest": digest, "warmup_digest": warmup_digest, "command": command}
 
 
+def compare_programs(program, bridge_revision, output):
+    revision = subprocess.check_output(["git", "rev-parse", "--verify", bridge_revision + "^{commit}"],
+                                       cwd=ROOT, text=True).strip()
+    path = BRIDGE.relative_to(ROOT).as_posix()
+    old_bridge = subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT)
+    legacy_aila = ROOT / "stdlib/src/sqlite.aila"
+    old_aila = subprocess.check_output(["git", "show", f"{revision}:stdlib/src/sqlite.aila"], cwd=ROOT)
+    if old_aila != legacy_aila.read_bytes():
+        raise ValueError("the baseline and current legacy Aila API sources differ")
+    before = output / "baseline-program"
+    shutil.copytree(program.resolve().parent, before)
+    old_source = before / "baseline-sqlite.c"
+    old_source.write_bytes(old_bridge)
+    library = before / "libaila-sqlite.so"
+    build = ["sh", str(ROOT / "stdlib/native/build-ffi.sh"), str(old_source), str(library), "c"]
+    subprocess.run(build, cwd=ROOT, check=True)
+    return before / program.resolve().name, {
+        "revision": revision, "source_sha256": sha256(old_source), "library_sha256": sha256(library),
+        "current_library_sha256": sha256(program.resolve().with_name("libaila-sqlite.so")), "build_command": build,
+    }
+
+
+def summarize(samples, mode, iterations):
+    elapsed = sorted(item["elapsed_ms"] for item in samples)
+    percentile = (95 * len(elapsed) + 99) // 100 - 1
+    return {
+        "iterations": iterations, "statements_per_batch": 16 if mode == "batch-update" else 1,
+        "rows_per_batch": {"point-read": 1, "scan": ROW_COUNT, "batch-update": 0}[mode],
+        "min_ms": elapsed[0], "p50_us_per_batch": median(elapsed) * 1000 / iterations,
+        "p95_us_per_batch": elapsed[percentile] * 1000 / iterations,
+        "maximum_rss_kib": max(item["rss_kib"] for item in samples), "samples": samples,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ailac", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--cpu", type=int, default=min(os.sched_getaffinity(0)))
     parser.add_argument("--repeats", type=int, default=13)
+    parser.add_argument("--compare-revision", help="pair each run with the legacy SQLite bridge from this revision")
     args = parser.parse_args()
     if args.repeats < 5 or args.cpu not in os.sched_getaffinity(0):
         parser.error("requires at least five repeats and a CPU in the current affinity mask")
@@ -113,21 +148,36 @@ def main():
         "libffi": subprocess.check_output(["pkg-config", "--modversion", "libffi"], text=True).strip(),
         "build_command": build, "warmup_batches": WARMUP, "cases": {},
     }
+    programs = {"current": program}
+    if args.compare_revision:
+        baseline, description = compare_programs(program, args.compare_revision, output)
+        programs["baseline"] = baseline
+        report["baseline_bridge"] = description
     for mode, guess in CASES.items():
         calibrated = sample(program, original, output / f"{mode}-calibration", mode, guess)
         iterations = max(guess, min(50000, round(guess * 250 / max(calibrated["elapsed_ms"], 1))))
-        samples = [sample(program, original, output / f"{mode}-{index}", mode, iterations)
-                   for index in range(args.repeats)]
-        elapsed = sorted(item["elapsed_ms"] for item in samples)
-        percentile = (95 * len(elapsed) + 99) // 100 - 1
-        report["cases"][mode] = {
-            "iterations": iterations, "statements_per_batch": 16 if mode == "batch-update" else 1,
-            "rows_per_batch": {"point-read": 1, "scan": ROW_COUNT, "batch-update": 0}[mode],
-            "min_ms": elapsed[0], "p50_us_per_batch": median(elapsed) * 1000 / iterations,
-            "p95_us_per_batch": elapsed[percentile] * 1000 / iterations,
-            "maximum_rss_kib": max(item["rss_kib"] for item in samples), "samples": samples,
-        }
-        print(mode, json.dumps({k: v for k, v in report["cases"][mode].items() if k != "samples"}), flush=True)
+        samples = {name: [] for name in programs}
+        order = list(programs)
+        for index in range(args.repeats):
+            for name in order:
+                suffix = f"-{name}" if args.compare_revision else ""
+                item = sample(programs[name], original, output / f"{mode}-{index}{suffix}", mode, iterations)
+                samples[name].append(item)
+            order.reverse()
+        current = summarize(samples["current"], mode, iterations)
+        if args.compare_revision:
+            baseline = summarize(samples["baseline"], mode, iterations)
+            current["baseline"] = baseline
+            current["median_ratio"] = current["p50_us_per_batch"] / baseline["p50_us_per_batch"]
+            ratios = [after["elapsed_ms"] / before["elapsed_ms"] for after, before in
+                      zip(samples["current"], samples["baseline"], strict=True)]
+            current["paired_median_ratio"] = median(ratios)
+            current["paired_ratios"] = ratios
+        report["cases"][mode] = current
+        visible = {key: value for key, value in current.items() if key not in {"samples", "baseline", "paired_ratios"}}
+        if args.compare_revision:
+            visible["baseline_p50_us_per_batch"] = baseline["p50_us_per_batch"]
+        print(mode, json.dumps(visible), flush=True)
     (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
