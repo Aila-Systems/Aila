@@ -593,6 +593,42 @@ def check_guarded_call_frames(work, verifier, opcodes, *, target=X86_TARGET, run
     print(f"{target}: linked cleanup keeps the caller's resource with an empty slot mask PASS", flush=True)
 
 
+def check_scalar_call_continuations(work, verifier, opcodes, *, target=X86_TARGET, runner=()):
+    image = work / "scalar-call-continuation"
+    for protected, scalar, normal in ((False, True, 4), (True, True, 4), (False, False, 52)):
+        setup = (("try", "recover"),) if protected else ()
+        exit_handler = ("endtry",) if protected else ()
+        recover = (("recover", ("lit", 6, -34), ("eq", 6, 0, 6), ("jz", 6, "wrong"),
+                    ("write", 2), ("write", 4), "halt"), ("wrong", "fail")) if protected else ()
+        if scalar:
+            next_call = (("next", ("ubound", 0, 1, 64), ("add_immediate", 0, 0, 1), "ret"),)
+        else:
+            next_call = (("next", ("jz", 1, "unused"), ("add_immediate", 0, 4, 1), "ret"),
+                         ("unused", ("lit", 0, 0), "ret"))
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("read", 1), ("lit", 2, 65), ("lit", 4, 66), *setup,
+             ("invoke", "outer", 1, 1), *exit_handler, ("write", 0), "halt"),
+            *recover,
+            ("outer", ("lit", 2, 64), ("lit", 4, 1)),
+            ("inner_call", ("invoke", "inner", 1, 1), ("mov", 3, 0), ("invoke", "next", 3, 1),
+             ("add", 0, 0, 2), "ret"),
+            ("inner", ("lit", 2, 1), ("lit", 3, 2), ("lit", 4, 3), ("jz", 1, "raise"),
+             ("add", 0, 2, 3), ("sub", 0, 0, 4), ("add_immediate", 0, 0, 1), "ret"),
+            ("raise", ("lit", 5, -34), ("throw", 5)), *next_call,
+        )
+        for entry in ("outer", "inner", "next"):
+            arguments.extend(("--entry", str(labels[entry])))
+        plan = run(verifier, "--optimize", *arguments)
+        assert plan.returncode == 0, plan
+        assert f"guarded {labels['inner_call']} {normal} 60".encode() in plan.stdout.splitlines(), plan
+        for mode in ("--link", "--link-optimized"):
+            expect(run(verifier, mode, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image, input=b"\x02"), 0, stdout=b"B")
+            if protected:
+                expect(run(*runner, image, input=b"\x00"), 0, stdout=b"AB")
+    print(f"{target}: scalar call continuations shrink the normal mask and preserve unwind slots PASS", flush=True)
+
+
 def check_shared_cell_runtime(profile, work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
     acquire, release, reserve, read, write, revision, notify, wait = range(8)
     steps = []
@@ -1312,6 +1348,7 @@ def check_lowered(profile, work, catalog):
     check_record_inline(work, verifier, opcodes)
     check_record_loop(work, verifier, opcodes)
     check_immediate_operands(work, verifier, opcodes)
+    check_scalar_call_continuations(work, verifier, opcodes)
     check_inverted_comparisons(work, verifier, opcodes)
     check_conditional_updates(work, verifier, opcodes)
     check_register_branch_joins(work, verifier, opcodes)
@@ -9512,6 +9549,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_record_inline(work, verifier, opcodes, target=target, runner=runner)
     check_record_loop(work, verifier, opcodes, target=target, runner=runner)
     check_immediate_operands(work, verifier, opcodes, target=target, runner=runner)
+    check_scalar_call_continuations(work, verifier, opcodes, target=target, runner=runner)
     check_inverted_comparisons(work, verifier, opcodes, target=target, runner=runner)
     check_conditional_updates(work, verifier, opcodes, target=target, runner=runner)
     check_register_branch_joins(work, verifier, opcodes, target=target, runner=runner)

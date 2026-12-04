@@ -6,8 +6,8 @@ import { CoreBlocks, targetInstruction } from "../core/flow.aila";
 import { CoreOperation, CoreSlotEffect, CoreTransfer, instructionMayRaise, instructionOpcode, instructionOperation, instructionSlotEffect,
     instructionTransfer } from "../core/instructions.aila";
 import { CoreOperandField, CoreProgram } from "../core/program.aila";
-import { coreFirstArgumentSlot } from "../core/slots.aila";
-import { slotWrites } from "./dead_slots.aila";
+import { coreFirstArgumentSlot, coreResultSlot } from "../core/slots.aila";
+import { slotReads, slotWrites } from "./dead_slots.aila";
 
 record Caller { functionIndex: i64; next: i64; }
 record BodySlots { writes: u64; mayRaise: bool; requiresResourceFrame: bool; }
@@ -126,8 +126,49 @@ function includeCalleeWrites(use masks: List<u64>, view heads: List<i64>, view c
     }
 }
 
+function scalarCall(view plans: CallSlots, at: i64) -> bool {
+    if (plans.hasInlineResult(at)) { return true; }
+    match plans.registerLeaf(at) {
+        Some(leaf) { return true; }
+        None { return false; }
+    }
+}
+
+// A straight continuation to a framed return has no local catcher along
+// the path. Proven scalar callees use their incoming argument window and
+// publish only the result on return, even on a checked fallback.
+function returnLiveness(view program: CoreProgram, view plans: CallSlots, start: i64, fallback: u64) -> u64 {
+    let at = start;
+    while (at < program.instructionCount() && at - start < 16) {
+        const opcode = program.opcode(at);
+        const op = instructionOperation(opcode);
+        if (op === CoreOperation.Ret) { break; }
+        if (op !== CoreOperation.Invoke || !scalarCall(view plans, at)) {
+            if (instructionTransfer(opcode) !== CoreTransfer.Next || instructionSlotEffect(opcode) === CoreSlotEffect.Opaque) { return fallback; }
+        }
+        at = at + 1;
+    }
+    if (at >= program.instructionCount() || instructionOperation(program.opcode(at)) !== CoreOperation.Ret) { return fallback; }
+    const result = u64ShiftLeft(1u64, coreResultSlot());
+    let live = result;
+    while (at > start) {
+        at = at - 1;
+        const opcode = program.opcode(at);
+        const effect = instructionSlotEffect(opcode);
+        if (instructionOperation(opcode) === CoreOperation.Invoke) {
+            const first = program.operand(at, CoreOperandField.Second);
+            const count = program.operand(at, CoreOperandField.Third);
+            const arguments = u64ShiftLeft(u64ShiftLeft(1u64, count) - 1u64, first);
+            live = u64Or(u64And(live, u64Xor(maxU64(), result)), arguments);
+        } else {
+            live = u64Or(u64And(live, u64Xor(maxU64(), slotWrites(view program, at, effect))), slotReads(view program, at, effect));
+        }
+    }
+    return u64And(live, fallback);
+}
+
 export function planCallFrames(view program: CoreProgram, view blocks: CoreBlocks,
-    view entries: List<i64>, view incoming: List<u64>, use plans: CallSlots) {
+    view entries: List<i64>, view incoming: List<u64>, use plans: CallSlots, privateSlots: bool) {
     const count = entries.length();
     if (count === 0) { return; }
     const indices = new HashMap<i64, i64> (count);
@@ -170,6 +211,7 @@ export function planCallFrames(view program: CoreProgram, view blocks: CoreBlock
                     if (writes !== all) {
                         let live = all;
                         if (block + 1 < blocks.count()) { live = incoming.at(block + 1); }
+                        if (privateSlots) { live = returnLiveness(view program, view plans, instruction + 1, live); }
                         const clobbers = u64Or(writes, argumentClobbers(view program, instruction));
                         let unwind = 0u64;
                         if (body.mayRaise || body.requiresResourceFrame) { unwind = clobbers; }
