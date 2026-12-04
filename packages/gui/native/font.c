@@ -134,9 +134,27 @@ static void put_u32(uint8_t *output, uint32_t value)
     output[3] = (uint8_t)(value >> 24);
 }
 
+static int open_font_file(const char *path, uint32_t face_index,
+    uint32_t size, hb_font_t **opened)
+{
+    hb_blob_t *blob = api.hb_blob_create_from_file_or_fail(path);
+    if (!blob) return -2;
+    hb_face_t *face = api.hb_face_create(blob, face_index);
+    api.hb_blob_destroy(blob);
+    if (!face) return -2;
+    hb_font_t *font = api.hb_font_create(face);
+    api.hb_face_destroy(face);
+    if (!font) return -12;
+    api.hb_ot_font_set_funcs(font);
+    api.hb_font_set_scale(font, (int)size, (int)size);
+    *opened = font;
+    return 0;
+}
+
 static int open_font(const uint8_t *family_bytes, uint16_t family_length,
     uint16_t weight, uint8_t italic, uint32_t size,
-    hb_font_t **opened, char resolved_name[256])
+    hb_font_t **opened, char resolved_name[256],
+    char *resolved_path, uint32_t *resolved_index)
 {
     if (family_length < 1 || family_length > 255 || weight < 1 || weight > 1000
         || italic > 1 || size < 65536 || size > 268435456) return -22;
@@ -175,26 +193,18 @@ static int open_font(const uint8_t *family_bytes, uint16_t family_length,
     api.fc_pattern_get_integer(match, FC_INDEX, 0, &face_index);
     const size_t resolved_length = strlen((const char *)resolved);
     const size_t path_length = strlen((const char *)file);
-    if (resolved_length > 255 || path_length > 4095) {
+    if (resolved_length > 255 || path_length < 1 || path_length > 4095
+        || face_index < 0) {
         api.fc_pattern_destroy(match);
         return -22;
     }
     char font_path[4096];
     memcpy(resolved_name, resolved, resolved_length + 1);
     memcpy(font_path, file, path_length + 1);
-    hb_blob_t *blob = api.hb_blob_create_from_file_or_fail(font_path);
+    if (resolved_path) memcpy(resolved_path, file, path_length + 1);
+    if (resolved_index) *resolved_index = (uint32_t)face_index;
     api.fc_pattern_destroy(match);
-    if (!blob) return -2;
-    hb_face_t *face = api.hb_face_create(blob, (unsigned)face_index);
-    api.hb_blob_destroy(blob);
-    if (!face) return -2;
-    hb_font_t *font = api.hb_font_create(face);
-    api.hb_face_destroy(face);
-    if (!font) return -12;
-    api.hb_ot_font_set_funcs(font);
-    api.hb_font_set_scale(font, (int)size, (int)size);
-    *opened = font;
-    return 0;
+    return open_font_file(font_path, (uint32_t)face_index, size, opened);
 }
 
 static int64_t shape(const uint8_t *input, size_t input_size,
@@ -210,8 +220,10 @@ static int64_t shape(const uint8_t *input, size_t input_size,
         || input_size != 14u + family_length + text_length) return -22;
     hb_font_t *font = NULL;
     char resolved_name[256];
+    char resolved_path[4096];
+    uint32_t resolved_index = 0;
     const int opened = open_font(input + 14, family_length, weight, italic, size,
-        &font, resolved_name);
+        &font, resolved_name, resolved_path, &resolved_index);
     if (opened) return opened;
     hb_font_extents_t extents = {0};
     if (!api.hb_font_get_h_extents(font, &extents)) {
@@ -228,7 +240,9 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     hb_glyph_info_t *glyphs = api.hb_buffer_get_glyph_infos(buffer, &count);
     hb_glyph_position_t *positions = api.hb_buffer_get_glyph_positions(buffer, NULL);
     const size_t resolved_length = strlen(resolved_name);
-    const size_t required = 19u + resolved_length + (size_t)count * 24u;
+    const size_t path_length = strlen(resolved_path);
+    const size_t header_size = 25u + resolved_length + path_length;
+    const size_t required = header_size + (size_t)count * 24u;
     if (required > output_capacity || (count > 0 && (!glyphs || !positions))) {
         api.hb_buffer_destroy(buffer);
         api.hb_font_destroy(font);
@@ -238,11 +252,18 @@ static int64_t shape(const uint8_t *input, size_t input_size,
         || memcmp(input + 14, resolved_name, resolved_length) != 0;
     put_u16(output + 1, (uint16_t)resolved_length);
     memcpy(output + 3, resolved_name, resolved_length);
-    put_u32(output + 3 + resolved_length, (uint32_t)extents.ascender);
-    put_u32(output + 7 + resolved_length, (uint32_t)extents.descender);
-    put_u32(output + 11 + resolved_length, (uint32_t)extents.line_gap);
-    put_u32(output + 15 + resolved_length, count);
-    size_t cursor = 19u + resolved_length;
+    size_t cursor = 3u + resolved_length;
+    put_u16(output + cursor, (uint16_t)path_length);
+    cursor += 2;
+    memcpy(output + cursor, resolved_path, path_length);
+    cursor += path_length;
+    put_u32(output + cursor, resolved_index);
+    cursor += 4;
+    put_u32(output + cursor, (uint32_t)extents.ascender);
+    put_u32(output + cursor + 4, (uint32_t)extents.descender);
+    put_u32(output + cursor + 8, (uint32_t)extents.line_gap);
+    put_u32(output + cursor + 12, count);
+    cursor += 16;
     for (unsigned index = 0; index < count; ++index) {
         put_u32(output + cursor, glyphs[index].codepoint);
         put_u32(output + cursor + 4, glyphs[index].cluster);
@@ -369,7 +390,7 @@ static int64_t outline(const uint8_t *input, size_t input_size,
     hb_font_t *font = NULL;
     char resolved_name[256];
     const int opened = open_font(input + 14, family_length, get_u16(input + 3),
-        input[5], get_u32(input + 6), &font, resolved_name);
+        input[5], get_u32(input + 6), &font, resolved_name, NULL, NULL);
     if (opened) return opened;
     const uint32_t glyph = get_u32(input + 14 + family_length);
     hb_face_t *face = api.hb_font_get_face(font);
@@ -386,8 +407,34 @@ static int64_t outline(const uint8_t *input, size_t input_size,
     return result;
 }
 
-// Reuse one resolved face and one callback table for up to eight glyphs.
+// Reuse one opened face and one callback table for up to eight glyphs.
 // Each result keeps the single-outline wire format after a u32 count.
+static int64_t write_outline_batch(hb_font_t *font, const uint8_t *ids,
+    uint32_t count, uint8_t *output, size_t output_capacity)
+{
+    hb_face_t *face = api.hb_font_get_face(font);
+    if (!face) return -2;
+    const uint32_t glyph_count = api.hb_face_get_glyph_count(face);
+    for (uint32_t index = 0; index < count; ++index) {
+        if (get_u32(ids + index * 4) >= glyph_count) return -2;
+    }
+    hb_draw_funcs_t *functions = create_draw_funcs();
+    if (!functions) return -12;
+    put_u32(output, count);
+    size_t cursor = 4;
+    int64_t result = -28;
+    for (uint32_t index = 0; index < count; ++index) {
+        const uint32_t glyph = get_u32(ids + index * 4);
+        const int64_t written = write_glyph_outline(font, functions, glyph,
+            glyph_count, output + cursor, output_capacity - cursor);
+        if (written < 0) { result = written; break; }
+        cursor += (size_t)written;
+        result = (int64_t)cursor;
+    }
+    api.hb_draw_funcs_destroy(functions);
+    return result;
+}
+
 static int64_t outline_batch(const uint8_t *input, size_t input_size,
     uint8_t *output, size_t output_capacity)
 {
@@ -401,30 +448,37 @@ static int64_t outline_batch(const uint8_t *input, size_t input_size,
     hb_font_t *font = NULL;
     char resolved_name[256];
     const int opened = open_font(input + 14, family_length, get_u16(input + 3),
-        input[5], get_u32(input + 6), &font, resolved_name);
+        input[5], get_u32(input + 6), &font, resolved_name, NULL, NULL);
     if (opened) return opened;
-    hb_face_t *face = api.hb_font_get_face(font);
-    if (!face) { api.hb_font_destroy(font); return -2; }
-    const uint32_t glyph_count = api.hb_face_get_glyph_count(face);
-    const uint32_t count = glyph_bytes / 4;
-    for (uint32_t index = 0; index < count; ++index) {
-        const uint32_t glyph = get_u32(input + 14 + family_length + index * 4);
-        if (glyph >= glyph_count) { api.hb_font_destroy(font); return -2; }
-    }
-    hb_draw_funcs_t *functions = create_draw_funcs();
-    if (!functions) { api.hb_font_destroy(font); return -12; }
-    put_u32(output, count);
-    size_t cursor = 4;
-    int64_t result = -28;
-    for (uint32_t index = 0; index < count; ++index) {
-        const uint32_t glyph = get_u32(input + 14 + family_length + index * 4);
-        const int64_t written = write_glyph_outline(font, functions, glyph,
-            glyph_count, output + cursor, output_capacity - cursor);
-        if (written < 0) { result = written; break; }
-        cursor += (size_t)written;
-        result = (int64_t)cursor;
-    }
-    api.hb_draw_funcs_destroy(functions);
+    const int64_t result = write_outline_batch(font, input + 14 + family_length,
+        glyph_bytes / 4, output, output_capacity);
+    api.hb_font_destroy(font);
+    return result;
+}
+
+// The face reference is the exact Fontconfig file and collection index
+// returned by shaping. Drawing does not match the family a second time.
+static int64_t outline_batch_face(const uint8_t *input, size_t input_size,
+    uint8_t *output, size_t output_capacity)
+{
+    if (input_size < 18 || input[0] != 4 || output_capacity < 4) return -22;
+    const uint16_t path_length = get_u16(input + 1);
+    const uint32_t face_index = get_u32(input + 3);
+    const uint32_t size = get_u32(input + 7);
+    const uint16_t count = get_u16(input + 11);
+    if (path_length < 1 || path_length > 4095 || count < 1 || count > 8
+        || input[13] != 0 || size < 65536 || size > 268435456
+        || face_index > INT_MAX || input_size != 14u + path_length + (size_t)count * 4u
+        || memchr(input + 14, '\0', path_length)) return -22;
+    if (!load_draw_api()) return -38;
+    char path[4096];
+    memcpy(path, input + 14, path_length);
+    path[path_length] = '\0';
+    hb_font_t *font = NULL;
+    const int opened = open_font_file(path, face_index, size, &font);
+    if (opened) return opened;
+    const int64_t result = write_outline_batch(font, input + 14 + path_length,
+        count, output, output_capacity);
     api.hb_font_destroy(font);
     return result;
 }
@@ -437,5 +491,6 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
     if (input[0] == 1) return shape(input, input_size, output, output_capacity);
     if (input[0] == 2) return outline(input, input_size, output, output_capacity);
     if (input[0] == 3) return outline_batch(input, input_size, output, output_capacity);
+    if (input[0] == 4) return outline_batch_face(input, input_size, output, output_capacity);
     return -22;
 }
