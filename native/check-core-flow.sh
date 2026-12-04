@@ -17,6 +17,11 @@ cmp "$work/expected" "$work/actual"
 printf 'vector updates ok\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 
+"$compiler" --release tests/native/release-loop-dispatch.aila -o "$work/loop-dispatch"
+"$work/loop-dispatch" > "$work/actual"
+printf 'loop dispatch ok\n' > "$work/expected"
+cmp "$work/expected" "$work/actual"
+
 "$compiler" --release tests/native/unsigned.aila -o "$work/unsigned"
 "$work/unsigned" > "$work/actual"
 printf 'unsigned ok\n' > "$work/expected"

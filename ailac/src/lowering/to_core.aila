@@ -42,15 +42,17 @@ import { emitReplayNumber, replayLiteral } from "./replay_text.aila";
 import { OracleBindings } from "./property_bindings.aila";
 import { PropertyCapture } from "./property_capture.aila";
 import { PropertyOracle } from "./property_oracle.aila";
-import { ReplayMode, ReplayRequest } from "./replay_mode.aila";
+import { ReplayMode, LoweringRequest } from "./replay_mode.aila";
 import { StateReplayCatalog } from "./replay_state.aila";
 import { SliceSources, collectSliceSources } from "./slice_sources.aila";
 import { CollectionReuseSources, collectCollectionReuseSources } from "./collection_reuse_sources.aila";
+import { invariantLoopSelection } from "./loop_dispatch.aila";
 import { beginStateTransaction, checkReadCaptureClosed, checkStateTransaction, emitStateObserver, requireStateValue as requireVisibleState,
     stateVisibleValue } from "./state_transactions.aila";
 
 record StateAccess { state: i64; key: i64; action: SyntaxKind; field: i64; }
-record LoopLabels { head: i64; exit: i64; handlers: i64; scope: i64; }
+record LoopLabels { head: i64; exit: i64; handlers: i64; scope: i64; selection: i64; arm: i64; }
+record WhileBody { node: i64; locals: i64; exit: i64; selection: i64; arm: i64; }
 
 class ScalarLowering {
     branches: CoreBranches;
@@ -87,8 +89,9 @@ class ScalarLowering {
     sliceSources: SliceSources;
     collectionReuseSources: CollectionReuseSources;
     escapedCollections: HashSet<i64>;
+    loopDispatch: bool;
 
-    init(nodes: i64, base: i64, resources: bool, tracksReads: bool, replay: ReplayMode, capturePath: Bytes, debugPath: Bytes) {
+    init(nodes: i64, base: i64, resources: bool, tracksReads: bool, view request: LoweringRequest, debugPath: Bytes) {
         const branches = new CoreBranches();
         const functions = new HashMap<i64, i64> (nodes);
         const taskShapes = new HashMap<i64, i64> (nodes);
@@ -108,12 +111,13 @@ class ScalarLowering {
         self.observer = -1;
         self.stateDependencies = new StateDependencyLowering();
         self.traceOutput = new TraceOutput(nodes);
+        const replay = request.mode();
         const reportReplay = replay === ReplayMode.Report || replay === ReplayMode.Capture;
         self.traceInput = new TraceInputLowering(nodes, reportReplay);
         self.reportReplay = reportReplay;
         self.captureProperties = replay === ReplayMode.Capture;
         self.checkProperties = replay === ReplayMode.Oracle;
-        self.capturePath = capturePath;
+        self.capturePath = request.path();
         self.propertyCaptures = new HashMap<i64, i64> (nodes);
         self.replayNumber = -1;
         self.replayState = -1;
@@ -129,9 +133,11 @@ class ScalarLowering {
         self.trackResources = resources;
         self.ownerScopes = give ownerScopes;
         self.debug = new DebugLocations(debugPath);
+        self.loopDispatch = request.usesLoopDispatch();
     }
 
     public method debugEnabled(view self) -> bool { return self.debug.enabled(); }
+    public method usesLoopDispatch(view self) -> bool { return self.loopDispatch; }
     public method debugScope(view self) -> i64 { return self.debug.scope(); }
     public method debugLeaveScope(use self, previous: i64) { (use self.debug).leaveScope(previous); }
     public method debugEnterCallable(use self, callable: i64) { (use self.debug).enterCallable(callable); }
@@ -1449,23 +1455,56 @@ function lowerValue(view file: SourceFile, view tree: SyntaxTree, view facts: Sc
     }
 }
 
+function lowerWhile(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, body: WhileBody) {
+    const head = (use lowering).label();
+    (use lowering).bind(view core, head);
+    const first = core.instructionCount();
+    lowerValue(view file, view tree, view facts, use lowering, use core, tree.first(body.node), body.locals);
+    (use lowering).jumpIfZero(use core, body.locals, body.exit);
+    const nested = LoopLabels { head: head, exit: body.exit, handlers: lowering.handlerDepth(), scope: lowering.scope(),
+        selection: body.selection, arm: body.arm };
+    lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(body.node), body.locals, nested);
+    const allocation = lowering.loopCollectionInstruction(body.node);
+    if (allocation >= 0) {
+        (use core).considerCollectionReuse(first, allocation, core.instructionCount());
+        emit(use core, CoreOperation.ErasedTypeOp, 0, 0, 0);
+    }
+    (use lowering).jump(use core, head);
+}
+
 function lowerControl(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, locals: i64, loop: LoopLabels) {
+    if (node === loop.selection) {
+        lowerStatement(view file, view tree, view facts, use lowering, use core, loop.arm, locals, loop);
+        return;
+    }
     if (tree.kind(node) === SyntaxKind.While) {
-        const head = (use lowering).label();
         const exit = (use lowering).label();
-        (use lowering).bind(view core, head);
-        const first = core.instructionCount();
-        lowerValue(view file, view tree, view facts, use lowering, use core, tree.first(node), locals);
-        (use lowering).jumpIfZero(use core, locals, exit);
-        const nested = LoopLabels { head: head, exit: exit, handlers: lowering.handlerDepth(), scope: lowering.scope() };
-        lowerStatement(view file, view tree, view facts, use lowering, use core, tree.second(node), locals, nested);
-        const allocation = lowering.loopCollectionInstruction(node);
-        if (allocation >= 0) {
-            (use core).considerCollectionReuse(first, allocation, core.instructionCount());
-            emit(use core, CoreOperation.ErasedTypeOp, 0, 0, 0);
+        let selection = -1;
+        if (lowering.usesLoopDispatch() && loop.selection < 0) {
+            match invariantLoopSelection(view tree, view facts, node) {
+                Some(plan) {
+                    if (lowering.localSlot(plan.local) < locals) { selection = plan.node; }
+                }
+                None {}
+            }
         }
-        (use lowering).jump(use core, head);
+        let arm = -1;
+        if (selection >= 0) {
+            arm = selection;
+            while (tree.kind(arm) === SyntaxKind.If) {
+                const next = (use lowering).label();
+                lowerValue(view file, view tree, view facts, use lowering, use core, tree.first(arm), locals);
+                (use lowering).jumpIfZero(use core, locals, next);
+                lowerWhile(view file, view tree, view facts, use lowering, use core,
+                    WhileBody { node: node, locals: locals, exit: exit, selection: selection, arm: tree.second(arm) });
+                (use lowering).bind(view core, next);
+                arm = tree.third(arm);
+            }
+        }
+        lowerWhile(view file, view tree, view facts, use lowering, use core,
+            WhileBody { node: node, locals: locals, exit: exit, selection: selection, arm: arm });
         (use lowering).bind(view core, exit);
         return;
     }
@@ -2099,15 +2138,15 @@ function lowerNativeWorker(view facts: ScalarFacts, use core: CoreProgram, decla
 }
 
 export function lowerScalarProgram(use debug: DebugLocations, view units: SourceUnits, view tree: SyntaxTree, view facts: ScalarFacts,
-    use core: CoreProgram, use entries: List<i64>, view replayRequest: ReplayRequest, view bindings: OracleBindings) -> UnitDiagnostic {
+    use core: CoreProgram, use entries: List<i64>, view request: LoweringRequest, view bindings: OracleBindings) -> UnitDiagnostic {
     let base = 0;
     if (usesResultSlot(view tree, view facts)) { base = coreFirstArgumentSlot(); }
-    const replay = replayRequest.mode();
+    const replay = request.mode();
     const lowering = new ScalarLowering(tree.count() + facts.dispatchTargetCount(), base, usesOwnedResourceRuntime(view tree, view facts),
-        facts.tracksStateReads(), replay, replayRequest.path(), debug.path());
+        facts.tracksStateReads(), view request, debug.path());
     (use lowering).collectCollectionSources(view tree, view facts);
     const nativeWorkers = new List<i64> (tree.count());
-    const noLoop = LoopLabels { head: -1, exit: -1, handlers: 0, scope: 0 };
+    const noLoop = LoopLabels { head: -1, exit: -1, handlers: 0, scope: 0, selection: -1, arm: -1 };
     let unit = 0;
     try {
         let comparison = 0;
