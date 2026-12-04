@@ -1,9 +1,10 @@
-import { ScalarCall, ScalarFacts } from "../semantics/scalar_facts.aila";
+import { ObjectAccess, ScalarCall, ScalarFacts } from "../semantics/scalar_facts.aila";
+import { stateHelperDeclaration } from "../semantics/state_contracts.aila";
 import { SyntaxOperator } from "../syntax/operators.aila";
-import { SyntaxKind as Kind, SyntaxTree } from "../syntax/tree.aila";
+import { SyntaxKind as Kind, SyntaxTree, callableSignature } from "../syntax/tree.aila";
 import { ScalarType, unsignedType } from "../types/scalars.aila";
 
-record LoopSelection { node: i64; local: i64; }
+record LoopSelection { node: i64; local: i64; fallback: i64; }
 
 function integerType(type: ScalarType) -> bool {
     return unsignedType(type) || type === ScalarType.I8 || type === ScalarType.I16 ||
@@ -25,34 +26,69 @@ function selectorSlot(view tree: SyntaxTree, view facts: ScalarFacts, branch: i6
     return facts.localIndex(variable);
 }
 
-function hasDirectLoop(view tree: SyntaxTree, body: i64) -> bool {
-    if (tree.kind(body) === Kind.While) { return true; }
-    if (tree.kind(body) !== Kind.Block) { return false; }
-    let child = tree.first(body);
-    while (child >= 0) {
-        if (tree.kind(child) === Kind.While) { return true; }
-        child = tree.next(child);
+function borrowedScalarMethod(view tree: SyntaxTree, view facts: ScalarFacts, node: i64) -> bool {
+    const call = facts.callKind(node);
+    if (call !== ScalarCall.ObjectMethod && call !== ScalarCall.VirtualMethod) { return false; }
+    const result = facts.representation(node);
+    if ((!integerType(result) && result !== ScalarType.Boolean) || facts.typeIdentity(node) !== -1) { return false; }
+    const method = facts.callTarget(node);
+    if (method < 0 || stateHelperDeclaration(view tree, method)) { return false; }
+    const selfParameter = tree.first(callableSignature(view tree, method));
+    if (selfParameter < 0 || facts.access(selfParameter) !== ObjectAccess.View) { return false; }
+    const member = tree.first(node);
+    if (tree.kind(member) !== Kind.Member) { return false; }
+    let receiver = tree.first(member);
+    while (tree.kind(receiver) === Kind.Group) { receiver = tree.first(receiver); }
+    if (tree.kind(receiver) === Kind.Ownership) {
+        if (facts.access(receiver) !== ObjectAccess.View) { return false; }
+        receiver = tree.second(receiver);
+        while (tree.kind(receiver) === Kind.Group) { receiver = tree.first(receiver); }
+    }
+    return tree.kind(receiver) === Kind.Name && facts.typeIdentity(receiver) >= 0 && facts.draftReference(receiver) < 0;
+}
+
+// Only inspect arms that have already passed the bounded scalar walk.
+function hasLoopOrCall(view tree: SyntaxTree, node: i64) -> bool {
+    if (node < 0) { return false; }
+    const kind = tree.kind(node);
+    if (kind === Kind.While || kind === Kind.Call) { return true; }
+    if (kind === Kind.Block) {
+        let child = tree.first(node);
+        while (child >= 0) {
+            if (hasLoopOrCall(view tree, child)) { return true; }
+            child = tree.next(child);
+        }
+    } else if (kind === Kind.Group || kind === Kind.Expression) {
+        return hasLoopOrCall(view tree, tree.first(node));
+    } else if (kind === Kind.If || kind === Kind.Binary) {
+        return hasLoopOrCall(view tree, tree.second(node)) || hasLoopOrCall(view tree, tree.third(node));
+    } else if (kind === Kind.Assign || kind === Kind.Const || kind === Kind.Let || kind === Kind.Unary || kind === Kind.Index) {
+        return hasLoopOrCall(view tree, tree.second(node));
     }
     return false;
 }
 
-function selectionSlot(view tree: SyntaxTree, view facts: ScalarFacts, selection: i64) -> i64 {
-    const slot = selectorSlot(view tree, view facts, selection);
-    if (slot < 0) { return -1; }
+function selectionFallback(view tree: SyntaxTree, view facts: ScalarFacts, selection: i64, slot: i64) -> i64 {
     let branch = selection;
     let count = 0;
-    while (tree.kind(branch) === Kind.If) {
-        if (count === 3 || selectorSlot(view tree, view facts, branch) !== slot || !hasDirectLoop(view tree, tree.second(branch))) { return -1; }
+    while (branch >= 0 && tree.kind(branch) === Kind.If && count < 3 && selectorSlot(view tree, view facts, branch) === slot) {
         count = count + 1;
         branch = tree.third(branch);
-        if (branch < 0) { return -1; }
     }
-    if (!hasDirectLoop(view tree, branch)) { return -1; }
-    return slot;
+    return branch;
 }
 
-// Bound duplication and keep it within scalar code. Raw cells use their
-// own address space and cannot alias a named scalar in the Core frame.
+function worthwhileArms(view tree: SyntaxTree, selection: i64, fallback: i64) -> bool {
+    let branch = selection;
+    while (branch !== fallback) {
+        if (!hasLoopOrCall(view tree, tree.second(branch))) { return false; }
+        branch = tree.third(branch);
+    }
+    return hasLoopOrCall(view tree, branch);
+}
+
+// Raw cells and framed calls cannot alias a named scalar in the caller's
+// frame. Keep the bounded copy free of ownership transfers.
 function scalarBudget(view tree: SyntaxTree, view facts: ScalarFacts, node: i64, selector: i64, budget: i64) -> i64 {
     if (node < 0 || budget < 0) { return budget; }
     if (budget === 0) { return -1; }
@@ -76,6 +112,16 @@ function scalarBudget(view tree: SyntaxTree, view facts: ScalarFacts, node: i64,
     }
     if (kind === Kind.Group || kind === Kind.Expression) {
         return scalarBudget(view tree, view facts, tree.first(node), selector, left);
+    }
+    if (kind === Kind.Call) {
+        if (!borrowedScalarMethod(view tree, view facts, node)) { return -1; }
+        let operand = tree.second(node);
+        let remaining = left;
+        while (operand >= 0 && remaining >= 0) {
+            remaining = scalarBudget(view tree, view facts, operand, selector, remaining);
+            operand = tree.next(operand);
+        }
+        return remaining;
     }
     if (kind === Kind.Index || kind === Kind.Let || kind === Kind.Const || kind === Kind.Unary) {
         if (facts.ownerBinding(node) >= 0 || facts.draftReference(node) >= 0) { return -1; }
@@ -109,9 +155,12 @@ export function invariantLoopSelection(view tree: SyntaxTree, view facts: Scalar
     let child = tree.first(body);
     while (child >= 0) {
         if (tree.kind(child) === Kind.If) {
-            const slot = selectionSlot(view tree, view facts, child);
+            const slot = selectorSlot(view tree, view facts, child);
             if (slot >= 0 && scalarBudget(view tree, view facts, loop, slot, 192) >= 0) {
-                return Option<LoopSelection>.Some(LoopSelection { node: child, local: slot });
+                const fallback = selectionFallback(view tree, view facts, child, slot);
+                if (fallback >= 0 && worthwhileArms(view tree, child, fallback)) {
+                    return Option<LoopSelection>.Some(LoopSelection { node: child, local: slot, fallback: fallback });
+                }
             }
         }
         child = tree.next(child);
