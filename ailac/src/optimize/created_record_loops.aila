@@ -1,0 +1,149 @@
+import { BitSet } from "std/specialized-collections";
+import { CallSlots, RecordSite, scalarRecordFieldLimit } from "../core/call_slots.aila";
+import { CoreOperation as Op, CoreTransfer, instructionOperation, instructionTransfer } from "../core/instructions.aila";
+import { InlineRecord, RecordSumTerm } from "../core/inline_record.aila";
+import { LoopPlans } from "../core/loop_plans.aila";
+import { CoreOperandField as Field, CoreProgram, DivisionPair } from "../core/program.aila";
+import { coreResultSlot } from "../core/slots.aila";
+import { countdownSlot } from "./countdown_loop.aila";
+import { LoopExpressions } from "./loop_expressions.aila";
+import { pureScalar } from "./pure_scalar.aila";
+import { planRegisterExpressions } from "./register_expressions.aila";
+
+function scalar(use graph: LoopExpressions, slot: i64) -> i64 {
+    if (graph.current(slot) < 0) { return -1; }
+    return (use graph).read(slot);
+}
+
+function arithmetic(use graph: LoopExpressions, op: Op, left: i64, right: i64) -> i64 {
+    if (op === Op.Add || op === Op.Sub || op === Op.Mul) {
+        const literal = graph.node(right);
+        if (literal.op === Op.Lit && literal.left >= -2147483648i64 && literal.left <= 2147483647i64) {
+            let immediate = Op.AddImmediate;
+            if (op === Op.Sub) { immediate = Op.SubImmediate; }
+            else if (op === Op.Mul) { immediate = Op.MulImmediate; }
+            return (use graph).add(immediate, left, literal.left);
+        }
+    }
+    return (use graph).add(op, left, right);
+}
+
+function interpret(use graph: LoopExpressions, view program: CoreProgram, at: i64, op: Op) -> bool {
+    const first = program.operand(at, Field.First);
+    const second = program.operand(at, Field.Second);
+    const third = program.operand(at, Field.Third);
+    if (op === Op.Mov && graph.current(second) < 0) {
+        (use graph).write(first, -1);
+        return true;
+    }
+    if (op === Op.Lit || op === Op.Lit64 || op === Op.Mov || op === Op.ErasedTypeOp) {
+        return (use graph).interpretScalar(op, first, second, third);
+    }
+    const left = scalar(use graph, second);
+    if (left < 0) { return false; }
+    let right = third;
+    if (op === Op.Div || op === Op.Rem) {
+        if (program.divisionPair(at) !== DivisionPair.None) { return false; }
+        const divisor = scalar(use graph, third);
+        if (divisor < 0) { return false; }
+        const literal = graph.node(divisor);
+        if (literal.op !== Op.Lit || literal.left === 0 || literal.left === -1) { return false; }
+        right = literal.left;
+    } else if (op === Op.Add || op === Op.Sub || op === Op.Mul || op === Op.Uand || op === Op.Uxor) {
+        right = scalar(use graph, third);
+        if (right < 0) { return false; }
+        const value = arithmetic(use graph, op, left, right);
+        (use graph).write(first, value);
+        return true;
+    } else if (op !== Op.DivPower2 && op !== Op.RemPower2 && op !== Op.AddImmediate && op !== Op.SubImmediate &&
+        op !== Op.MulImmediate && op !== Op.AndImmediate) { return false; }
+    if (op === Op.AndImmediate && right < 0) { return false; }
+    const value = (use graph).add(op, left, right);
+    (use graph).write(first, value);
+    return true;
+}
+
+function appendFormula(use graph: LoopExpressions, view fields: List<i64>, view formula: InlineRecord, arguments: i64) -> bool {
+    let sum = -1;
+    if (formula.literal() !== 0) { sum = (use graph).add(Op.Lit, formula.literal(), 0); }
+    let term = 0;
+    while (term < formula.count()) {
+        const offset = formula.offset(term);
+        let value = -1;
+        if (formula.kind(term) === RecordSumTerm.Field) { value = fields.at(offset); }
+        else { value = scalar(use graph, arguments + offset); }
+        if (value < 0) { return false; }
+        const weight = formula.weight(term);
+        if (weight !== 1) { value = (use graph).add(Op.MulImmediate, value, weight); }
+        if (sum < 0) { sum = value; }
+        else { sum = (use graph).add(Op.Add, sum, value); }
+        term = term + 1;
+    }
+    if (sum < 0) { sum = (use graph).add(Op.Lit, 0, 0); }
+    (use graph).write(coreResultSlot(), sum);
+    return true;
+}
+
+function findTest(view program: CoreProgram, view targets: BitSet, head: i64, tail: i64) -> i64 {
+    let at = head;
+    while (at < tail) {
+        if (at !== head && targets.contains(at)) { return -1; }
+        const opcode = program.opcode(at);
+        if (instructionOperation(opcode) === Op.Jz && program.operand(at, Field.Second) === tail + 1) { return at; }
+        if (instructionTransfer(opcode) !== CoreTransfer.Next || !pureScalar(opcode)) { return -1; }
+        at = at + 1;
+    }
+    return -1;
+}
+
+// Keep one complete original iteration at the end. Its scalar writes
+// reproduce the scratch slots, so the register body only publishes values
+// read again before their next definition.
+export function planCreatedRecordLoop(view program: CoreProgram, view calls: CallSlots, view targets: BitSet,
+    use loops: LoopPlans, head: i64, tail: i64) {
+    const test = findTest(view program, view targets, head, tail);
+    if (test < 0 || targets.contains(tail)) { return; }
+    let allocation = -1;
+    let call = -1;
+    let at = test + 1;
+    while (at < tail) {
+        if (targets.contains(at)) { return; }
+        const op = instructionOperation(program.opcode(at));
+        if (op === Op.RecordAllocate) {
+            if (allocation >= 0 || calls.recordSite(at) !== RecordSite.Allocation) { return; }
+            allocation = at;
+        } else if (op === Op.Invoke) {
+            if (call >= 0 || allocation < 0 || calls.recordSite(at) !== RecordSite.Consume) { return; }
+            call = at;
+        }
+        at = at + 1;
+    }
+    if (call < 0) { return; }
+    const graph = new LoopExpressions((tail - test) * 2 + 96);
+    const fields = new List<i64> (scalarRecordFieldLimit());
+    while (fields.length() < scalarRecordFieldLimit()) { (use fields).append(-1); }
+    at = test + 1;
+    while (at < tail) {
+        const op = instructionOperation(program.opcode(at));
+        if (at === allocation) { (use graph).write(program.operand(at, Field.First), -1); }
+        else if (op === Op.RecordPut) {
+            if (at <= allocation || at >= call || calls.recordSite(at) !== RecordSite.StoreField ||
+                graph.current(program.operand(at, Field.First)) >= 0) { return; }
+            const value = scalar(use graph, program.operand(at, Field.Second));
+            if (value < 0) { return; }
+            (use fields).set(program.operand(at, Field.Third), value);
+        } else if (at === call) {
+            const formula = calls.inlineRecord(at);
+            if (!appendFormula(use graph, view fields, view formula, program.operand(at, Field.Second))) { return; }
+        } else if (!interpret(use graph, view program, at, op)) { return; }
+        at = at + 1;
+    }
+    const inputs = graph.readSlots();
+    const counter = countdownSlot(view program, head, test, call, tail, inputs);
+    if (counter < 0) { return; }
+    // Confirm the counter's definition after accounting for virtual writes.
+    const decrement = graph.node(graph.current(counter));
+    if (decrement.op !== Op.SubImmediate || decrement.left !== counter || decrement.right !== 1) { return; }
+    const written = u64And(inputs, graph.writtenSlots());
+    planRegisterExpressions(view graph, use loops, head, inputs, written, counter);
+}

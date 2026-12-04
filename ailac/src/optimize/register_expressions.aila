@@ -1,0 +1,139 @@
+import { countOnes, trailingZeros } from "std/u64";
+import { CoreOperation as Op } from "../core/instructions.aila";
+import { LoopPlans, RegisterBody } from "../core/loop_plans.aila";
+import { registerLeafSlotLimit } from "../core/register_leaf.aila";
+import { coreSlotCount } from "../core/slots.aila";
+import { LoopExpressions } from "./loop_expressions.aila";
+
+function bit(at: i64) -> u64 { return u64ShiftLeft(1u64, at); }
+
+function binary(op: Op) -> bool {
+    return op === Op.Add || op === Op.Sub || op === Op.Mul || op === Op.Uand || op === Op.Uxor;
+}
+
+function addUse(use uses: List<i64>, value: i64) {
+    (use uses).set(value, uses.at(value) + 1);
+}
+
+function consume(use uses: List<i64>, view locations: List<i64>, value: i64, free: u64) -> u64 {
+    const remaining = uses.at(value) - 1;
+    (use uses).set(value, remaining);
+    if (remaining === 0) { return u64Or(free, bit(locations.at(value))); }
+    return free;
+}
+
+// Bit zero is reserved for parallel copies, so it can signal exhaustion.
+function noRegister() -> u64 { return 1u64; }
+
+function scheduleValue(view graph: LoopExpressions, use steps: RegisterBody, use uses: List<i64>, use locations: List<i64>,
+    value: i64, available: u64) -> u64 {
+    if (locations.at(value) >= 0) { return available; }
+    const node = graph.node(value);
+    let free = available;
+    let left = 0;
+    let right = 0;
+    let immediate = node.right;
+    if (node.op === Op.Lit) { immediate = node.left; }
+    else {
+        free = scheduleValue(view graph, use steps, use uses, use locations, node.left, free);
+        if (free === noRegister()) { return free; }
+        left = locations.at(node.left);
+        if (binary(node.op)) {
+            free = scheduleValue(view graph, use steps, use uses, use locations, node.right, free);
+            if (free === noRegister()) { return free; }
+            right = locations.at(node.right);
+            free = consume(use uses, view locations, node.right, free);
+        }
+        free = consume(use uses, view locations, node.left, free);
+    }
+    if (free === 0u64) { return noRegister(); }
+    let target = trailingZeros(free);
+    if (left !== 0 && u64And(free, bit(left)) !== 0u64) { target = left; }
+    (use locations).set(value, target);
+    (use steps).append(node.op, target, left, right, immediate);
+    return u64Xor(free, bit(target));
+}
+
+function appendCopies(use steps: RegisterBody, use sources: List<i64>, pending: u64) {
+    let remaining = pending;
+    while (remaining !== 0u64) {
+        let used = 0u64;
+        let work = remaining;
+        while (work !== 0u64) {
+            used = u64Or(used, bit(sources.at(trailingZeros(work))));
+            work = u64And(work, work - 1u64);
+        }
+        const ready = u64And(remaining, u64Xor(remaining, used));
+        if (ready !== 0u64) {
+            const target = trailingZeros(ready);
+            (use steps).append(Op.Mov, target, sources.at(target), 0, 0);
+            remaining = u64Xor(remaining, bit(target));
+        } else {
+            // Register zero is scratch. Save a value before rotating a cycle.
+            const saved = trailingZeros(remaining);
+            (use steps).append(Op.Mov, 0, saved, 0, 0);
+            work = remaining;
+            while (work !== 0u64) {
+                const target = trailingZeros(work);
+                if (sources.at(target) === saved) { (use sources).set(target, 0); }
+                work = u64And(work, work - 1u64);
+            }
+        }
+    }
+}
+
+// Schedule the pure graph by demand so computed fields can be consumed
+// as soon as they are ready. Each input has a register home at both edges.
+export function planRegisterExpressions(view graph: LoopExpressions, use loops: LoopPlans, head: i64,
+    inputs: u64, writes: u64, counter: i64) {
+    const registers = registerLeafSlotLimit();
+    if (countOnes(inputs) >= registers) { return; }
+    const uses = new List<i64> (graph.valueCount());
+    const locations = new List<i64> (graph.valueCount());
+    while (uses.length() < graph.valueCount()) { (use uses).append(0); (use locations).append(-1); }
+    let free = bit(registers) - 2u64;
+    let home = 1;
+    let slots = inputs;
+    while (slots !== 0u64) {
+        const slot = trailingZeros(slots);
+        const output = graph.current(slot);
+        if (output < 0) { return; }
+        (use locations).set(slot, home);
+        addUse(use uses, output);
+        free = u64Xor(free, bit(home));
+        home = home + 1;
+        slots = u64And(slots, slots - 1u64);
+    }
+    let value = graph.valueCount();
+    while (value > coreSlotCount()) {
+        value = value - 1;
+        if (uses.at(value) === 0) { continue; }
+        const node = graph.node(value);
+        if (node.op !== Op.Lit) { addUse(use uses, node.left); }
+        if (binary(node.op)) { addUse(use uses, node.right); }
+    }
+
+    const steps = new RegisterBody(graph.valueCount() + registers * 2);
+    slots = writes;
+    while (slots !== 0u64) {
+        const output = graph.current(trailingZeros(slots));
+        free = scheduleValue(view graph, use steps, use uses, use locations, output, free);
+        if (free === noRegister()) { return; }
+        slots = u64And(slots, slots - 1u64);
+    }
+
+    const sources = new List<i64> (registers);
+    (use sources).append(0);
+    let pending = 0u64;
+    home = 1;
+    slots = inputs;
+    while (slots !== 0u64) {
+        const source = locations.at(graph.current(trailingZeros(slots)));
+        (use sources).append(source);
+        if (source !== home) { pending = u64Or(pending, bit(home)); }
+        home = home + 1;
+        slots = u64And(slots, slots - 1u64);
+    }
+    appendCopies(use steps, use sources, pending);
+    (use loops).saveCreatedRecord(head, inputs, writes, locations.at(counter), view steps);
+}
