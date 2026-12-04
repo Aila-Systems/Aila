@@ -1223,6 +1223,43 @@ def check_register_unsigned_loops(work, verifier, opcodes, *, target=X86_TARGET,
     print(f"{target}: register loops preserve unsigned overflow, borrow and prior writes PASS", flush=True)
 
 
+def check_u32_operand_proofs(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"u32-operand-proofs{suffix}"
+    maximum = (1 << 32) - 1
+    cases = (
+        ("u32mul", maximum, 1, True, True, b"D\xff"),
+        ("u32mul", maximum, maximum, True, True, b"AA!"),
+        ("u32mul", 1 << 63, 2, True, False, b"AA!"),
+        ("u32mul", 1 << 31, 2, False, True, b"AA!"),
+        ("u32add", maximum, 1, False, True, b"AA!"),
+        ("u32sub", 0, 1, False, True, b"AA!"),
+        ("u32sub", maximum + 2, maximum + 1, False, False, b"A\x01"),
+    )
+    output = (("write", 2), ("and_immediate", 3, 3, 255), ("write", 3))
+    for operation, left, right, in_loop, bounded, expected in cases:
+        pretest = (("jz", 1, "finish"),) if in_loop else ()
+        backedge = (("add_immediate", 2, 2, 1), ("add_immediate", 1, 1, -1), ("jmp", "head")) if in_loop else ()
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("lit", 1, 2), ("lit", 2, 64), ("lit", 3, 65),
+             ("try", "caught"), ("lit64", 4, left & maximum, left >> 32), ("lit64", 5, right & maximum, right >> 32)),
+            ("head", *pretest, ("add_immediate", 2, 2, 1)),
+            ("arithmetic", (operation, 3, 4, 5), *backedge),
+            ("finish", "endtry", *output, "halt"),
+            ("caught", ("lit", 6, -34), ("eq", 6, 0, 6), ("jz", 6, "unexpected"),
+             *output, ("lit", 6, 33), ("write", 6), "halt"),
+            ("unexpected", "fail"),
+        )
+        proof = f"{labels['arithmetic']}\n".encode() if bounded else b""
+        expect(run(verifier, "--narrow-unsigned", *arguments), 0, stdout=proof)
+        if in_loop:
+            plan = f"{labels['head']}\n".encode() if bounded else b""
+            expect(run(verifier, "--register-loops", *arguments), 0, stdout=plan)
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image), 0, stdout=expected)
+    print(f"{target}: u32 operand proofs preserve result bounds, raw wide inputs, and handler writes PASS", flush=True)
+
+
 def counter_range_cases():
     signed_limit = 2**63
     yield "uadd", 64, (
@@ -1435,6 +1472,7 @@ def check_lowered(profile, work, catalog):
     check_register_float_loops(work, verifier, opcodes)
     check_register_doubling(work, verifier, opcodes)
     check_register_unsigned_loops(work, verifier, opcodes)
+    check_u32_operand_proofs(work, verifier, opcodes)
     check_loop_offsets(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
     check_signed_counter_guards(work, verifier, opcodes)
@@ -9684,6 +9722,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_register_float_loops(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_register_doubling(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_register_unsigned_loops(work, verifier, opcodes, target=target, runner=runner)
+    check_u32_operand_proofs(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_loop_offsets(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
     check_signed_counter_guards(work, verifier, opcodes, target=target, runner=runner)
