@@ -1734,9 +1734,9 @@ def check_loop_offsets(work, verifier, opcodes, *, target=X86_TARGET, runner=(),
     print(f"{target}: hoisted wrapping offsets preserve loop entries, aliasing and visible slot writes PASS", flush=True)
 
 
-def check_lowered(profile, work, catalog):
+def check_lowered(profile, work, catalog, compiler):
     flags = ("--release",) if profile == "release" else ()
-    verifier = build_lowered_verifier(work, flags)
+    verifier = build_lowered_verifier(work, flags, compiler=compiler)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
     check_record_inline(work, verifier, opcodes)
     check_record_loop(work, verifier, opcodes)
@@ -1761,7 +1761,7 @@ def check_lowered(profile, work, catalog):
     check_full_raw_sums(work, verifier, opcodes)
     check_scalar_result_entries(work, verifier, opcodes)
     wrapper = work / "utf8-wrapper"
-    expect(run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
+    expect(run(compiler, *flags, "--manifest-path", ROOT / "aila.toml",
                ROOT / "tests/fixtures/utf8_wrapper.aila", "-o", wrapper), 0)
     expect(run(wrapper), 0)
     rows = [(row["name"], *[LOWERED_VALUES[row[f"lowered-{field}"]] for field in FIELDS]) for row in catalog]
@@ -9569,10 +9569,10 @@ const x86 = ;
 def check_native(profile, work, compiler, linker, catalog, recorded_calls):
     flags = ("--release",) if profile == "release" else ()
     encoder = work / "x86-encoding"
-    build = run(work / "seed", *flags, "--manifest-path", ROOT / "aila.toml",
+    build = run(compiler, *flags, "--manifest-path", ROOT / "aila.toml",
                 ROOT / "tests/fixtures/x86_encoding.aila", "-o", encoder)
     assert build.returncode == 0, (build.args, build.stderr)
-    encoded = bytes.fromhex("49b8 ffffffffffffffff 488b8424 f8ffffff 4f8b8ce7 00020000 0f84 05000000 e9 dbffffff c3 49ffe2 f3a4")
+    encoded = bytes.fromhex("49c7c0 ffffffff 488b4424 f8 4f8b8ce7 00020000 0f84 05000000 e9 e1ffffff c3 49ffe2 f3a4")
     expect(run(encoder), 0, stdout=encoded)
 
     def core(*instructions):
@@ -10127,7 +10127,7 @@ def check_profile(profile, work, reference, linker, catalog):
     expect(run(compiler, "core", "roundtrip", fixture), 0, stdout=historical)
     print(f"{profile}: {serialized} wire opcodes, {rejected} operand rejections and byte-identical roundtrips PASS", flush=True)
     check_flow(profile, work, compiler, catalog)
-    check_lowered(profile, work, catalog)
+    check_lowered(profile, work, catalog, compiler)
     check_storage(profile, work, compiler)
     check_native(profile, work, compiler, linker, catalog, historical)
     check_native_tasks(profile, work, compiler, linker)
@@ -10170,7 +10170,7 @@ def main():
                         check_native_buffer(profile, work, verifier, opcodes)
                 else:
                     check_flow(profile, work, compiler, catalog)
-                    check_lowered(profile, work, catalog)
+                    check_lowered(profile, work, catalog, compiler)
                     if profile == "release":
                         check_deep_call_frames(work, compiler)
             return
