@@ -1051,8 +1051,19 @@ def check_inverted_comparisons(work, verifier, opcodes, *, target=X86_TARGET, ru
         ("lt", 0, -1, "boolean", False, b"\x01F"),
         ("lt", -1, 7, "zero", False, b"\0T"),
         ("lt", 0, 7, "entry", False, b"F"),
+        ("f32lt", 0x3f800000, 0x40000000, "dead", True, b"T"),
+        ("f32le", 0, 0x80000000, "dead", True, b"T"),
+        ("f32lt", 0x7f800001, 0x3f800000, "dead", True, b"F"),
+        ("f64lt", 0xfff0000000000000, 0, "dead", True, b"T"),
+        ("f64le", 0, 0x7ff8000000000001, "dead", True, b"F"),
+        ("f64le", 0x7ff8000000000001, 0, "boolean", False, b"\x01F"),
     )
     for opcode, left, right, observed, fused, expected in cases:
+        if opcode.startswith("f"):
+            initial = (("lit64", 3, left & 0xffffffff, left >> 32),
+                       ("lit64", 5, right & 0xffffffff, right >> 32))
+        else:
+            initial = (("lit", 3, left), ("lit", 5, right))
         entry = (("jmp", "invert"),) if observed == "entry" else ()
         writes = ()
         if observed == "boolean":
@@ -1060,7 +1071,7 @@ def check_inverted_comparisons(work, verifier, opcodes, *, target=X86_TARGET, ru
         elif observed == "zero":
             writes = (("lit", 3, 0), ("write", 5))
         labels, arguments = lower_sections(opcodes,
-            ("main", ("lit", 3, left), ("lit", 5, right), *entry, (opcode, 3, 3, 5)),
+            ("main", *initial, *entry, (opcode, 3, 3, 5)),
             ("invert", ("lit", 5, 0), ("eq", 3, 3, 5)),
             ("branch", ("jz", 3, "true"), ("lit", 8, 70), ("jmp", "join")),
             ("true", ("lit", 8, 84)),
@@ -1071,7 +1082,7 @@ def check_inverted_comparisons(work, verifier, opcodes, *, target=X86_TARGET, ru
         for mode in ("--link", "--link-optimized"):
             expect(run(verifier, mode, target, image, "-1", "-1", "-1", *arguments), 0)
             expect(run(*runner, image), 0, stdout=expected)
-    print(f"{target}: inverted comparisons preserve signedness, slots and block entries PASS", flush=True)
+    print(f"{target}: inverted comparisons preserve signedness, NaN handling, slots and block entries PASS", flush=True)
 
 
 def check_conditional_updates(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
