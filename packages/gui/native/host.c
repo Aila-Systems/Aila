@@ -17,14 +17,16 @@ typedef struct GdkEvent GdkEvent;
 typedef struct GdkWindow GdkWindow;
 typedef struct GtkIMContext GtkIMContext;
 typedef struct PangoAttrList PangoAttrList;
+typedef struct GtkClipboard GtkClipboard;
 
 enum { GUI_OPEN = 1, GUI_PRESENT = 2, GUI_NEXT = 3, GUI_CLOSE = 4, GUI_PNG = 5,
-    GUI_MEASURE_TEXT = 6 };
+    GUI_MEASURE_TEXT = 6, GUI_START_TIMER = 7, GUI_CANCEL_TIMER = 8,
+    GUI_CLIPBOARD_SET = 9, GUI_CLIPBOARD_GET = 10 };
 enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3, EVENT_POINTER_DOWN = 4,
     EVENT_POINTER_UP = 5, EVENT_KEY_DOWN = 6, EVENT_KEY_UP = 7,
     EVENT_TEXT_COMMITTED = 8, EVENT_CLOSE_REQUESTED = 9, EVENT_CLOSED = 10,
     EVENT_COMPOSITION_CHANGED = 11, EVENT_COMPOSITION_ENDED = 12,
-    EVENT_FOCUS_ENTERED = 13, EVENT_FOCUS_LEFT = 14 };
+    EVENT_FOCUS_ENTERED = 13, EVENT_FOCUS_LEFT = 14, EVENT_TIMER_FIRED = 15 };
 enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9,
     KEY_EVENTS = 1 << 10 | 1 << 11, FOCUS_EVENTS = 1 << 14 };
 
@@ -43,6 +45,7 @@ static struct {
     void (*save)(CairoContext *);
     void (*restore)(CairoContext *);
     void (*clip)(CairoContext *);
+    void (*scale)(CairoContext *, double, double);
     PangoLayout *(*pango_create_layout)(CairoContext *);
     void (*pango_show_layout)(CairoContext *, PangoLayout *);
     void (*pango_set_text)(PangoLayout *, const char *, int);
@@ -79,6 +82,10 @@ static struct {
     void (*im_focus_in)(GtkIMContext *);
     void (*im_focus_out)(GtkIMContext *);
     void (*im_get_preedit)(GtkIMContext *, char **, PangoAttrList **, int *);
+    GtkClipboard *(*clipboard_get)(void *);
+    void (*clipboard_set_text)(GtkClipboard *, const char *, int);
+    char *(*clipboard_wait_for_text)(GtkClipboard *);
+    void *(*atom_intern_static_string)(const char *);
     unsigned long (*signal_connect_data)(void *, const char *, void (*)(void), void *, void *, int);
     void *(*object_ref_sink)(void *);
     int (*event_get_coords)(const GdkEvent *, double *, double *);
@@ -88,6 +95,8 @@ static struct {
     const char *(*keyval_name)(unsigned);
     int (*utf8_validate)(const char *, long, const char **);
     void (*free)(void *);
+    unsigned (*timeout_add)(unsigned, int (*)(void *), void *);
+    int (*source_remove)(unsigned);
 } gtk;
 
 static int gtk_loaded;
@@ -128,6 +137,10 @@ static int load_gtk_api(void)
     LOAD_GTK(im_focus_in, gtk_library, "gtk_im_context_focus_in");
     LOAD_GTK(im_focus_out, gtk_library, "gtk_im_context_focus_out");
     LOAD_GTK(im_get_preedit, gtk_library, "gtk_im_context_get_preedit_string");
+    LOAD_GTK(clipboard_get, gtk_library, "gtk_clipboard_get");
+    LOAD_GTK(clipboard_set_text, gtk_library, "gtk_clipboard_set_text");
+    LOAD_GTK(clipboard_wait_for_text, gtk_library, "gtk_clipboard_wait_for_text");
+    LOAD_GTK(atom_intern_static_string, gdk_library, "gdk_atom_intern_static_string");
     LOAD_GTK(signal_connect_data, gobject_library, "g_signal_connect_data");
     LOAD_GTK(object_ref_sink, gobject_library, "g_object_ref_sink");
     LOAD_GTK(event_get_coords, gdk_library, "gdk_event_get_coords");
@@ -137,6 +150,8 @@ static int load_gtk_api(void)
     LOAD_GTK(keyval_name, gdk_library, "gdk_keyval_name");
     LOAD_GTK(utf8_validate, glib_library, "g_utf8_validate");
     LOAD_GTK(free, glib_library, "g_free");
+    LOAD_GTK(timeout_add, glib_library, "g_timeout_add");
+    LOAD_GTK(source_remove, glib_library, "g_source_remove");
 #undef LOAD_GTK
     gtk_loaded = 1;
     return 1;
@@ -168,6 +183,7 @@ static int load_render_api(void)
     LOAD(save, cairo, "cairo_save");
     LOAD(restore, cairo, "cairo_restore");
     LOAD(clip, cairo, "cairo_clip");
+    LOAD(scale, cairo, "cairo_scale");
     LOAD(pango_create_layout, pango, "pango_cairo_create_layout");
     LOAD(pango_show_layout, pango, "pango_cairo_show_layout");
     LOAD(pango_set_text, pango, "pango_layout_set_text");
@@ -272,19 +288,26 @@ typedef struct {
     char text[4096];
 } WindowEvent;
 
+typedef struct {
+    uint32_t id, source_id;
+} WindowTimer;
+
 static struct {
     GtkWidget *window;
     GtkWidget *area;
     GtkIMContext *im;
+    uint16_t scale_top, scale_bottom;
     uint32_t id;
     uint8_t *display;
     size_t display_size;
     WindowEvent events[64];
+    WindowTimer timers[64];
     unsigned head, length;
     int overflow, destroyed, paint_error;
 } session;
 
 static uint32_t next_window_id;
+static uint32_t next_timer_id;
 
 static uint64_t now_millis(void)
 {
@@ -310,6 +333,8 @@ static int on_draw(GtkWidget *area, CairoContext *context, void *data)
     (void)area;
     (void)data;
     if (session.display) {
+        double scale = (double)session.scale_top / session.scale_bottom;
+        api.scale(context, scale, scale);
         const uint8_t *cursor = session.display + 1;
         const uint8_t *end = session.display + session.display_size;
         uint16_t commands;
@@ -325,8 +350,10 @@ static void on_resize(GtkWidget *area, void *allocation, void *data)
     (void)data;
     if (session.destroyed) return;
     WindowEvent event = { .kind = EVENT_RESIZED };
-    event.width = (uint32_t)gtk.widget_get_allocated_width(area);
-    event.height = (uint32_t)gtk.widget_get_allocated_height(area);
+    event.width = ((uint32_t)gtk.widget_get_allocated_width(area) * session.scale_bottom
+        + session.scale_top - 1) / session.scale_top;
+    event.height = ((uint32_t)gtk.widget_get_allocated_height(area) * session.scale_bottom
+        + session.scale_top - 1) / session.scale_top;
     queue_event(event);
 }
 
@@ -430,8 +457,8 @@ static int on_pointer(GtkWidget *area, GdkEvent *input, void *data)
     if (!gtk.event_get_coords(input, &x, &y)) return 0;
     gtk.event_get_button(input, &button);
     gtk.event_get_state(input, &modifiers);
-    event.x = (int32_t)x;
-    event.y = (int32_t)y;
+    event.x = (int32_t)(x * session.scale_bottom / session.scale_top);
+    event.y = (int32_t)(y * session.scale_bottom / session.scale_top);
     event.detail = button;
     event.modifiers = modifiers;
     queue_event(event);
@@ -444,10 +471,14 @@ static int64_t open_window(const uint8_t *input, size_t count, uint8_t *output, 
     const uint8_t *cursor = input + 1;
     const uint8_t *end = input + count;
     uint32_t width, height;
-    uint16_t title_length;
+    uint16_t scale_top, scale_bottom, title_length;
     if (!read_u32(&cursor, end, &width) || !read_u32(&cursor, end, &height)
+        || !read_u16(&cursor, end, &scale_top) || !read_u16(&cursor, end, &scale_bottom)
         || !read_u16(&cursor, end, &title_length) || width < 1 || height < 1
         || width > 10000 || height > 10000 || title_length < 1 || title_length > 256
+        || scale_top < 1 || scale_top > 1024 || scale_bottom < 1 || scale_bottom > 1024
+        || ((uint64_t)width * scale_top + scale_bottom - 1) / scale_bottom > 10000
+        || ((uint64_t)height * scale_top + scale_bottom - 1) / scale_bottom > 10000
         || end - cursor != title_length || capacity < 4) return -EINVAL;
     if (memchr(cursor, 0, title_length)) return -EINVAL;
     if (!load_render_api() || !load_gtk_api()) return -ENOSYS;
@@ -475,9 +506,13 @@ static int64_t open_window(const uint8_t *input, size_t count, uint8_t *output, 
     session.window = window;
     session.area = area;
     session.im = im;
+    session.scale_top = scale_top;
+    session.scale_bottom = scale_bottom;
     session.id = ++next_window_id;
     gtk.window_set_title(window, title);
-    gtk.window_set_default_size(window, (int)width, (int)height);
+    gtk.window_set_default_size(window,
+        (int)(((uint64_t)width * scale_top + scale_bottom - 1) / scale_bottom),
+        (int)(((uint64_t)height * scale_top + scale_bottom - 1) / scale_bottom));
     gtk.widget_set_can_focus(area, 1);
     gtk.widget_add_events(area, POINTER_EVENTS | KEY_EVENTS | FOCUS_EVENTS);
     gtk.container_add(window, area);
@@ -563,8 +598,8 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     write_u32(&cursor, (uint32_t)event->y);
     write_u32(&cursor, event->width);
     write_u32(&cursor, event->height);
-    write_u16(&cursor, 1);
-    write_u16(&cursor, 1);
+    write_u16(&cursor, session.scale_top);
+    write_u16(&cursor, session.scale_bottom);
     write_u32(&cursor, event->detail);
     write_u32(&cursor, event->modifiers);
     write_u16(&cursor, (uint16_t)key_length);
@@ -576,9 +611,96 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     return (int64_t)length;
 }
 
+static int timer_fired(void *data)
+{
+    WindowTimer *timer = data;
+    if (timer->source_id) {
+        uint32_t id = timer->id;
+        timer->id = 0;
+        timer->source_id = 0;
+        queue_event((WindowEvent){ .kind = EVENT_TIMER_FIRED, .detail = id });
+    }
+    return 0;
+}
+
+static int64_t start_timer(const uint8_t *input, size_t count, uint8_t *output, size_t capacity)
+{
+    if (!session.window || session.destroyed) return -EBADF;
+    const uint8_t *cursor = input + 1;
+    const uint8_t *end = input + count;
+    uint32_t delay;
+    if (!read_u32(&cursor, end, &delay) || cursor != end || delay < 1
+        || delay > 600000 || capacity < 4) return -EINVAL;
+    for (size_t index = 0; index < 64; ++index) {
+        WindowTimer *timer = &session.timers[index];
+        if (timer->source_id) continue;
+        timer->id = ++next_timer_id;
+        timer->source_id = gtk.timeout_add(delay, timer_fired, timer);
+        if (!timer->source_id) { timer->id = 0; return -ENOMEM; }
+        uint8_t *out = output;
+        write_u32(&out, timer->id);
+        return 4;
+    }
+    return -ENOSPC;
+}
+
+static int64_t cancel_timer(const uint8_t *input, size_t count)
+{
+    if (!session.window) return -EBADF;
+    const uint8_t *cursor = input + 1;
+    const uint8_t *end = input + count;
+    uint32_t id;
+    if (!read_u32(&cursor, end, &id) || cursor != end || id == 0) return -EINVAL;
+    for (size_t index = 0; index < 64; ++index) {
+        WindowTimer *timer = &session.timers[index];
+        if (timer->id != id || !timer->source_id) continue;
+        gtk.source_remove(timer->source_id);
+        timer->id = 0;
+        timer->source_id = 0;
+        return 0;
+    }
+    return -ENOENT;
+}
+
+static GtkClipboard *clipboard(void)
+{
+    return gtk.clipboard_get(gtk.atom_intern_static_string("CLIPBOARD"));
+}
+
+static int64_t set_clipboard(const uint8_t *input, size_t count)
+{
+    if (!session.window || session.destroyed) return -EBADF;
+    const uint8_t *cursor = input + 1;
+    const uint8_t *end = input + count;
+    uint16_t length;
+    if (!read_u16(&cursor, end, &length) || end - cursor != length
+        || memchr(cursor, 0, length)
+        || !gtk.utf8_validate((const char *)cursor, length, NULL)) return -EINVAL;
+    GtkClipboard *board = clipboard();
+    if (!board) return -ENODEV;
+    gtk.clipboard_set_text(board, (const char *)cursor, length);
+    return 0;
+}
+
+static int64_t get_clipboard(uint8_t *output, size_t capacity)
+{
+    if (!session.window || session.destroyed) return -EBADF;
+    GtkClipboard *board = clipboard();
+    if (!board) return -ENODEV;
+    char *content = gtk.clipboard_wait_for_text(board);
+    if (!content) return 0;
+    size_t length = strlen(content);
+    if (length > capacity) { gtk.free(content); return -ENOBUFS; }
+    memcpy(output, content, length);
+    gtk.free(content);
+    return (int64_t)length;
+}
+
 static int64_t close_window(void)
 {
     if (!session.window) return 0;
+    for (size_t index = 0; index < 64; ++index)
+        if (session.timers[index].source_id) gtk.source_remove(session.timers[index].source_id);
     GtkWidget *window = session.window;
     session.window = NULL;
     gtk.im_focus_out(session.im);
@@ -674,5 +796,9 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count, uint8_t *output, size_
     if (input[0] == GUI_CLOSE && count == 1) return close_window();
     if (input[0] == GUI_PNG) return render_png(input, count);
     if (input[0] == GUI_MEASURE_TEXT) return measure_text(input, count, output, capacity);
+    if (input[0] == GUI_START_TIMER) return start_timer(input, count, output, capacity);
+    if (input[0] == GUI_CANCEL_TIMER) return cancel_timer(input, count);
+    if (input[0] == GUI_CLIPBOARD_SET) return set_clipboard(input, count);
+    if (input[0] == GUI_CLIPBOARD_GET && count == 1) return get_clipboard(output, capacity);
     return -EINVAL;
 }
