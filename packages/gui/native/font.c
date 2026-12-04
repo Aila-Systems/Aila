@@ -2,21 +2,10 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
-
-typedef struct FcPattern FcPattern;
-typedef struct hb_blob_t hb_blob_t;
-typedef struct hb_face_t hb_face_t;
-typedef struct hb_font_t hb_font_t;
-typedef struct hb_buffer_t hb_buffer_t;
-
-typedef struct {
-    uint32_t codepoint, mask, cluster, reserved_one, reserved_two;
-} hb_glyph_info_t;
-typedef struct {
-    int32_t x_advance, y_advance, x_offset, y_offset;
-    uint32_t reserved;
-} hb_glyph_position_t;
-typedef struct { int32_t ascender, descender, line_gap; } hb_font_extents_t;
+#include <limits.h>
+#include <harfbuzz/hb.h>
+#include <harfbuzz/hb-ot.h>
+#include <fontconfig/fontconfig.h>
 
 static struct {
     int (*fc_init)(void);
@@ -45,9 +34,19 @@ static struct {
     void (*hb_shape)(hb_font_t *, hb_buffer_t *, const void *, unsigned);
     hb_glyph_info_t *(*hb_buffer_get_glyph_infos)(hb_buffer_t *, unsigned *);
     hb_glyph_position_t *(*hb_buffer_get_glyph_positions)(hb_buffer_t *, unsigned *);
+    hb_draw_funcs_t *(*hb_draw_funcs_create)(void);
+    void (*hb_draw_funcs_destroy)(hb_draw_funcs_t *);
+    void (*hb_draw_funcs_set_move_to_func)(hb_draw_funcs_t *, hb_draw_move_to_func_t, void *, hb_destroy_func_t);
+    void (*hb_draw_funcs_set_line_to_func)(hb_draw_funcs_t *, hb_draw_line_to_func_t, void *, hb_destroy_func_t);
+    void (*hb_draw_funcs_set_quadratic_to_func)(hb_draw_funcs_t *, hb_draw_quadratic_to_func_t, void *, hb_destroy_func_t);
+    void (*hb_draw_funcs_set_cubic_to_func)(hb_draw_funcs_t *, hb_draw_cubic_to_func_t, void *, hb_destroy_func_t);
+    void (*hb_draw_funcs_set_close_path_func)(hb_draw_funcs_t *, hb_draw_close_path_func_t, void *, hb_destroy_func_t);
+    hb_bool_t (*hb_font_draw_glyph_or_fail)(hb_font_t *, hb_codepoint_t, hb_draw_funcs_t *, void *);
 } api;
 
 static int loaded;
+static int draw_loaded;
+static void *harfbuzz_handle;
 
 static int load_api(void)
 {
@@ -55,6 +54,7 @@ static int load_api(void)
     void *fontconfig = dlopen("libfontconfig.so.1", RTLD_NOW | RTLD_LOCAL);
     void *harfbuzz = dlopen("libharfbuzz.so.0", RTLD_NOW | RTLD_LOCAL);
     if (!fontconfig || !harfbuzz) { loaded = -1; return 0; }
+    harfbuzz_handle = harfbuzz;
 #define LOAD(field, library, symbol) do { \
     api.field = dlsym(library, symbol); \
     if (!api.field) { loaded = -1; return 0; } \
@@ -90,6 +90,27 @@ static int load_api(void)
     return loaded > 0;
 }
 
+static int load_draw_api(void)
+{
+    if (draw_loaded) return draw_loaded > 0;
+    if (!load_api()) return 0;
+#define LOAD_DRAW(field, symbol) do { \
+    api.field = dlsym(harfbuzz_handle, symbol); \
+    if (!api.field) { draw_loaded = -1; return 0; } \
+} while (0)
+    LOAD_DRAW(hb_draw_funcs_create, "hb_draw_funcs_create");
+    LOAD_DRAW(hb_draw_funcs_destroy, "hb_draw_funcs_destroy");
+    LOAD_DRAW(hb_draw_funcs_set_move_to_func, "hb_draw_funcs_set_move_to_func");
+    LOAD_DRAW(hb_draw_funcs_set_line_to_func, "hb_draw_funcs_set_line_to_func");
+    LOAD_DRAW(hb_draw_funcs_set_quadratic_to_func, "hb_draw_funcs_set_quadratic_to_func");
+    LOAD_DRAW(hb_draw_funcs_set_cubic_to_func, "hb_draw_funcs_set_cubic_to_func");
+    LOAD_DRAW(hb_draw_funcs_set_close_path_func, "hb_draw_funcs_set_close_path_func");
+    LOAD_DRAW(hb_font_draw_glyph_or_fail, "hb_font_draw_glyph_or_fail");
+#undef LOAD_DRAW
+    draw_loaded = 1;
+    return 1;
+}
+
 static uint16_t get_u16(const uint8_t *input) { return (uint16_t)input[0] | (uint16_t)input[1] << 8; }
 static uint32_t get_u32(const uint8_t *input)
 {
@@ -109,21 +130,15 @@ static void put_u32(uint8_t *output, uint32_t value)
     output[3] = (uint8_t)(value >> 24);
 }
 
-static int64_t shape(const uint8_t *input, size_t input_size,
-    uint8_t *output, size_t output_capacity)
+static int open_font(const uint8_t *family_bytes, uint16_t family_length,
+    uint16_t weight, uint8_t italic, uint32_t size,
+    hb_font_t **opened, char resolved_name[256])
 {
-    if (input_size < 14 || input[0] != 1) return -22;
-    const uint16_t family_length = get_u16(input + 1);
-    const uint16_t weight = get_u16(input + 3);
-    const uint8_t italic = input[5];
-    const uint32_t size = get_u32(input + 6);
-    const uint32_t text_length = get_u32(input + 10);
     if (family_length < 1 || family_length > 255 || weight < 1 || weight > 1000
-        || italic > 1 || size < 65536 || size > 268435456
-        || text_length > 65535 || input_size != 14u + family_length + text_length) return -22;
+        || italic > 1 || size < 65536 || size > 268435456) return -22;
     if (!load_api()) return -38;
     char family[256];
-    memcpy(family, input + 14, family_length);
+    memcpy(family, family_bytes, family_length);
     family[family_length] = '\0';
     if (memchr(family, '\0', family_length)) return -22;
     FcPattern *request = api.fc_pattern_create();
@@ -158,7 +173,6 @@ static int64_t shape(const uint8_t *input, size_t input_size,
         api.fc_pattern_destroy(match);
         return -22;
     }
-    char resolved_name[256];
     char font_path[4096];
     memcpy(resolved_name, resolved, resolved_length + 1);
     memcpy(font_path, file, path_length + 1);
@@ -173,7 +187,27 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     if (!font) return -12;
     api.hb_ot_font_set_funcs(font);
     api.hb_font_set_scale(font, (int)size, (int)size);
-    hb_font_extents_t extents = {0, 0, 0};
+    *opened = font;
+    return 0;
+}
+
+static int64_t shape(const uint8_t *input, size_t input_size,
+    uint8_t *output, size_t output_capacity)
+{
+    if (input_size < 14 || input[0] != 1) return -22;
+    const uint16_t family_length = get_u16(input + 1);
+    const uint16_t weight = get_u16(input + 3);
+    const uint8_t italic = input[5];
+    const uint32_t size = get_u32(input + 6);
+    const uint32_t text_length = get_u32(input + 10);
+    if (family_length < 1 || family_length > 255 || text_length > 65535
+        || input_size != 14u + family_length + text_length) return -22;
+    hb_font_t *font = NULL;
+    char resolved_name[256];
+    const int opened = open_font(input + 14, family_length, weight, italic, size,
+        &font, resolved_name);
+    if (opened) return opened;
+    hb_font_extents_t extents = {0};
     if (!api.hb_font_get_h_extents(font, &extents)) {
         api.hb_font_destroy(font);
         return -5;
@@ -187,14 +221,15 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     unsigned count = 0;
     hb_glyph_info_t *glyphs = api.hb_buffer_get_glyph_infos(buffer, &count);
     hb_glyph_position_t *positions = api.hb_buffer_get_glyph_positions(buffer, NULL);
+    const size_t resolved_length = strlen(resolved_name);
     const size_t required = 19u + resolved_length + (size_t)count * 24u;
     if (required > output_capacity || (count > 0 && (!glyphs || !positions))) {
         api.hb_buffer_destroy(buffer);
         api.hb_font_destroy(font);
         return required > output_capacity ? -28 : -5;
     }
-    output[0] = strlen(family) != resolved_length
-        || memcmp(family, resolved_name, resolved_length) != 0;
+    output[0] = family_length != resolved_length
+        || memcmp(input + 14, resolved_name, resolved_length) != 0;
     put_u16(output + 1, (uint16_t)resolved_length);
     memcpy(output + 3, resolved_name, resolved_length);
     put_u32(output + 3 + resolved_length, (uint32_t)extents.ascender);
@@ -216,9 +251,119 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     return (int64_t)required;
 }
 
+// Outline packets contain a command count followed by fixed-size records:
+// verb:u8 (move, line, quadratic, cubic, close), then six signed 16.16
+// coordinates. Keeping the record size fixed makes the Aila reader simple.
+typedef struct {
+    uint8_t *output;
+    size_t capacity;
+    uint32_t count;
+    int error;
+} OutlineWriter;
+
+static void outline_command(OutlineWriter *writer, uint8_t verb,
+    const float *coordinates, unsigned coordinate_count)
+{
+    if (writer->error) return;
+    const size_t cursor = 4u + (size_t)writer->count * 25u;
+    if (writer->count >= 8192 || cursor + 25u > writer->capacity) {
+        writer->error = -28;
+        return;
+    }
+    writer->output[cursor] = verb;
+    for (unsigned index = 0; index < 6; ++index) {
+        int32_t value = 0;
+        if (index < coordinate_count) {
+            const float coordinate = coordinates[index];
+            if (coordinate < (float)INT32_MIN || coordinate >= 2147483648.0f) {
+                writer->error = -22;
+                return;
+            }
+            value = (int32_t)(coordinate < 0 ? coordinate - 0.5f : coordinate + 0.5f);
+        }
+        put_u32(writer->output + cursor + 1u + (size_t)index * 4u, (uint32_t)value);
+    }
+    writer->count += 1;
+}
+
+static void move_to(hb_draw_funcs_t *functions, void *data, hb_draw_state_t *state,
+    float x, float y, void *user_data)
+{
+    (void)functions; (void)state; (void)user_data;
+    const float coordinates[2] = {x, y};
+    outline_command(data, 1, coordinates, 2);
+}
+
+static void line_to(hb_draw_funcs_t *functions, void *data, hb_draw_state_t *state,
+    float x, float y, void *user_data)
+{
+    (void)functions; (void)state; (void)user_data;
+    const float coordinates[2] = {x, y};
+    outline_command(data, 2, coordinates, 2);
+}
+
+static void quadratic_to(hb_draw_funcs_t *functions, void *data, hb_draw_state_t *state,
+    float control_x, float control_y, float x, float y, void *user_data)
+{
+    (void)functions; (void)state; (void)user_data;
+    const float coordinates[4] = {control_x, control_y, x, y};
+    outline_command(data, 3, coordinates, 4);
+}
+
+static void cubic_to(hb_draw_funcs_t *functions, void *data, hb_draw_state_t *state,
+    float first_x, float first_y, float second_x, float second_y,
+    float x, float y, void *user_data)
+{
+    (void)functions; (void)state; (void)user_data;
+    const float coordinates[6] = {first_x, first_y, second_x, second_y, x, y};
+    outline_command(data, 4, coordinates, 6);
+}
+
+static void close_path(hb_draw_funcs_t *functions, void *data,
+    hb_draw_state_t *state, void *user_data)
+{
+    (void)functions; (void)state; (void)user_data;
+    outline_command(data, 5, NULL, 0);
+}
+
+static int64_t outline(const uint8_t *input, size_t input_size,
+    uint8_t *output, size_t output_capacity)
+{
+    if (input_size < 18 || input[0] != 2) return -22;
+    const uint16_t family_length = get_u16(input + 1);
+    if (family_length < 1 || family_length > 255
+        || get_u32(input + 10) != 4 || input_size != 18u + family_length
+        || output_capacity < 4) return -22;
+    if (!load_draw_api()) return -38;
+    hb_font_t *font = NULL;
+    char resolved_name[256];
+    const int opened = open_font(input + 14, family_length, get_u16(input + 3),
+        input[5], get_u32(input + 6), &font, resolved_name);
+    if (opened) return opened;
+    hb_draw_funcs_t *functions = api.hb_draw_funcs_create();
+    if (!functions) { api.hb_font_destroy(font); return -12; }
+    api.hb_draw_funcs_set_move_to_func(functions, move_to, NULL, NULL);
+    api.hb_draw_funcs_set_line_to_func(functions, line_to, NULL, NULL);
+    api.hb_draw_funcs_set_quadratic_to_func(functions, quadratic_to, NULL, NULL);
+    api.hb_draw_funcs_set_cubic_to_func(functions, cubic_to, NULL, NULL);
+    api.hb_draw_funcs_set_close_path_func(functions, close_path, NULL, NULL);
+    OutlineWriter writer = {output, output_capacity, 0, 0};
+    const hb_bool_t drawn = api.hb_font_draw_glyph_or_fail(font,
+        get_u32(input + 14 + family_length), functions, &writer);
+    api.hb_draw_funcs_destroy(functions);
+    api.hb_font_destroy(font);
+    if (writer.error) return writer.error;
+    if (!drawn) return -2;
+    put_u32(output, writer.count);
+    return 4 + (int64_t)writer.count * 25;
+}
+
 int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
     uint8_t *output, size_t output_capacity)
 {
     if (!input || !output) return -22;
-    return shape(input, input_size, output, output_capacity);
+    if (input_size < 1) return -22;
+    if (input[0] == 1) return shape(input, input_size, output, output_capacity);
+    if (input[0] == 2) return outline(input, input_size, output, output_capacity);
+    return -22;
 }
