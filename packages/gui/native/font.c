@@ -333,6 +333,30 @@ static void close_path(hb_draw_funcs_t *functions, void *data,
     outline_command(data, 5, NULL, 0);
 }
 
+static hb_draw_funcs_t *create_draw_funcs(void)
+{
+    hb_draw_funcs_t *functions = api.hb_draw_funcs_create();
+    if (!functions) return NULL;
+    api.hb_draw_funcs_set_move_to_func(functions, move_to, NULL, NULL);
+    api.hb_draw_funcs_set_line_to_func(functions, line_to, NULL, NULL);
+    api.hb_draw_funcs_set_quadratic_to_func(functions, quadratic_to, NULL, NULL);
+    api.hb_draw_funcs_set_cubic_to_func(functions, cubic_to, NULL, NULL);
+    api.hb_draw_funcs_set_close_path_func(functions, close_path, NULL, NULL);
+    return functions;
+}
+
+static int64_t write_glyph_outline(hb_font_t *font, hb_draw_funcs_t *functions,
+    uint32_t glyph, uint32_t glyph_count, uint8_t *output, size_t output_capacity)
+{
+    if (glyph >= glyph_count) return -2;
+    if (output_capacity < 4) return -28;
+    OutlineWriter writer = {output, output_capacity, 0, 0};
+    api.hb_font_draw_glyph(font, glyph, functions, &writer);
+    if (writer.error) return writer.error;
+    put_u32(output, writer.count);
+    return 4 + (int64_t)writer.count * 25;
+}
+
 static int64_t outline(const uint8_t *input, size_t input_size,
     uint8_t *output, size_t output_capacity)
 {
@@ -353,20 +377,56 @@ static int64_t outline(const uint8_t *input, size_t input_size,
         api.hb_font_destroy(font);
         return -2;
     }
-    hb_draw_funcs_t *functions = api.hb_draw_funcs_create();
+    hb_draw_funcs_t *functions = create_draw_funcs();
     if (!functions) { api.hb_font_destroy(font); return -12; }
-    api.hb_draw_funcs_set_move_to_func(functions, move_to, NULL, NULL);
-    api.hb_draw_funcs_set_line_to_func(functions, line_to, NULL, NULL);
-    api.hb_draw_funcs_set_quadratic_to_func(functions, quadratic_to, NULL, NULL);
-    api.hb_draw_funcs_set_cubic_to_func(functions, cubic_to, NULL, NULL);
-    api.hb_draw_funcs_set_close_path_func(functions, close_path, NULL, NULL);
-    OutlineWriter writer = {output, output_capacity, 0, 0};
-    api.hb_font_draw_glyph(font, glyph, functions, &writer);
+    const int64_t result = write_glyph_outline(font, functions, glyph,
+        api.hb_face_get_glyph_count(face), output, output_capacity);
     api.hb_draw_funcs_destroy(functions);
     api.hb_font_destroy(font);
-    if (writer.error) return writer.error;
-    put_u32(output, writer.count);
-    return 4 + (int64_t)writer.count * 25;
+    return result;
+}
+
+// Reuse one resolved face and one callback table for up to eight glyphs.
+// Each result keeps the single-outline wire format after a u32 count.
+static int64_t outline_batch(const uint8_t *input, size_t input_size,
+    uint8_t *output, size_t output_capacity)
+{
+    if (input_size < 18 || input[0] != 3 || output_capacity < 4) return -22;
+    const uint16_t family_length = get_u16(input + 1);
+    const uint32_t glyph_bytes = get_u32(input + 10);
+    if (family_length < 1 || family_length > 255
+        || glyph_bytes < 4 || glyph_bytes > 32 || glyph_bytes % 4 != 0
+        || input_size != 14u + family_length + glyph_bytes) return -22;
+    if (!load_draw_api()) return -38;
+    hb_font_t *font = NULL;
+    char resolved_name[256];
+    const int opened = open_font(input + 14, family_length, get_u16(input + 3),
+        input[5], get_u32(input + 6), &font, resolved_name);
+    if (opened) return opened;
+    hb_face_t *face = api.hb_font_get_face(font);
+    if (!face) { api.hb_font_destroy(font); return -2; }
+    const uint32_t glyph_count = api.hb_face_get_glyph_count(face);
+    const uint32_t count = glyph_bytes / 4;
+    for (uint32_t index = 0; index < count; ++index) {
+        const uint32_t glyph = get_u32(input + 14 + family_length + index * 4);
+        if (glyph >= glyph_count) { api.hb_font_destroy(font); return -2; }
+    }
+    hb_draw_funcs_t *functions = create_draw_funcs();
+    if (!functions) { api.hb_font_destroy(font); return -12; }
+    put_u32(output, count);
+    size_t cursor = 4;
+    int64_t result = -28;
+    for (uint32_t index = 0; index < count; ++index) {
+        const uint32_t glyph = get_u32(input + 14 + family_length + index * 4);
+        const int64_t written = write_glyph_outline(font, functions, glyph,
+            glyph_count, output + cursor, output_capacity - cursor);
+        if (written < 0) { result = written; break; }
+        cursor += (size_t)written;
+        result = (int64_t)cursor;
+    }
+    api.hb_draw_funcs_destroy(functions);
+    api.hb_font_destroy(font);
+    return result;
 }
 
 int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
@@ -376,5 +436,6 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
     if (input_size < 1) return -22;
     if (input[0] == 1) return shape(input, input_size, output, output_capacity);
     if (input[0] == 2) return outline(input, input_size, output, output_capacity);
+    if (input[0] == 3) return outline_batch(input, input_size, output, output_capacity);
     return -22;
 }
