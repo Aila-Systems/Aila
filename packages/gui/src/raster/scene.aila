@@ -16,6 +16,10 @@ record LocalPoint { x: i64; y: i64; valid: bool; }
 record MappedPoint { x: i64; y: i64; }
 record RasterScale { top: i64; bottom: i64; }
 record RasterArea { scale: RasterScale; damage: PixelBounds; }
+record StrokeShape {
+    left: i64; top: i64; right: i64; bottom: i64;
+    halfWidth: i64; joinStyle: StrokeJoin;
+}
 
 export class PixelRegion {
     leftEdge: i64;
@@ -124,11 +128,57 @@ function commandTransform(view scene: Scene, command: i64) -> Affine {
     };
 }
 
+function strokeShape(view scene: Scene, command: i64) -> StrokeShape {
+    const stroke = scene.strokeIndex(command);
+    let joinStyle = scene.strokeJoin(stroke);
+    const limit = scene.strokeMiterLimit(stroke);
+    if (joinStyle === StrokeJoin.Miter && limit * limit < 2 * 65536 * 65536) {
+        joinStyle = StrokeJoin.Bevel;
+    }
+    return StrokeShape {
+        left: scene.x(command), top: scene.y(command),
+        right: scene.x(command) + scene.width(command),
+        bottom: scene.y(command) + scene.height(command),
+        halfWidth: scene.strokeWidth(stroke) / 2, joinStyle: joinStyle
+    };
+}
+
+function insideStroke(shape: StrokeShape, x: i64, y: i64) -> bool {
+    const half = shape.halfWidth;
+    if (x < shape.left - half || x >= shape.right + half
+        || y < shape.top - half || y >= shape.bottom + half) { return false; }
+    if (x > shape.left + half && x < shape.right - half
+        && y > shape.top + half && y < shape.bottom - half) { return false; }
+    if (shape.joinStyle === StrokeJoin.Miter) { return true; }
+    let dx = 0;
+    let dy = 0;
+    if (x < shape.left) { dx = shape.left - x; }
+    else if (x >= shape.right) { dx = x - shape.right; }
+    if (y < shape.top) { dy = shape.top - y; }
+    else if (y >= shape.bottom) { dy = y - shape.bottom; }
+    if (dx === 0 || dy === 0) { return true; }
+    if (shape.joinStyle === StrokeJoin.Bevel) { return dx + dy <= half; }
+    return dx * dx + dy * dy <= half * half;
+}
+
+function blendCoverage(view scene: Scene, paint: i64, x: i64, y: i64,
+    coverage: i64, use frame: PixelFrame, pixelX: i64, pixelY: i64) {
+    if (coverage === 0) { return; }
+    const color = samplePaint(view scene, paint, x, y);
+    const alpha = (color % 256 * coverage + 8) / 16;
+    (use frame).blend(pixelX, pixelY, color - color % 256 + alpha);
+}
+
 function drawRect(view scene: Scene, command: i64, use frame: PixelFrame,
     scaleTop: i64, scaleBottom: i64, clip: ClipBounds, damage: PixelBounds) {
     const stroke = scene.kind(command) === SceneKind.StrokeRect;
     let halfStroke = 0;
-    if (stroke) { halfStroke = scene.strokeWidth(scene.strokeIndex(command)) / 2; }
+    let shape = StrokeShape { left: 0, top: 0, right: 0, bottom: 0,
+        halfWidth: 0, joinStyle: StrokeJoin.Miter };
+    if (stroke) {
+        shape = strokeShape(view scene, command);
+        halfStroke = shape.halfWidth;
+    }
     const left = scene.x(command) - halfStroke;
     const top = scene.y(command) - halfStroke;
     const right = scene.x(command) + scene.width(command) + halfStroke;
@@ -160,16 +210,34 @@ function drawRect(view scene: Scene, command: i64, use frame: PixelFrame,
         let px = pixelLeft;
         while (px < pixelRight) {
             const cx = pixelCenter(px, scaleTop, scaleBottom);
-            let covered = true;
-            if (stroke) {
-                covered = cx <= scene.x(command) + halfStroke
-                    || cx >= scene.x(command) + scene.width(command) - halfStroke
-                    || cy <= scene.y(command) + halfStroke
-                    || cy >= scene.y(command) + scene.height(command) - halfStroke;
-            }
-            if (covered) {
-                const color = samplePaint(view scene, scene.paint(command), cx, cy);
-                (use frame).blend(px, py, color);
+            if (stroke && shape.joinStyle !== StrokeJoin.Miter) {
+                let coverage = 0;
+                let subY = 0;
+                while (subY < 4) {
+                    const sampleY = pixelSubsample(py, subY, scaleTop, scaleBottom);
+                    let subX = 0;
+                    while (subX < 4) {
+                        const sampleX = pixelSubsample(px, subX, scaleTop, scaleBottom);
+                        if (contains(clip, sampleX, sampleY)
+                            && insideStroke(shape, sampleX, sampleY)) { coverage = coverage + 1; }
+                        subX = subX + 1;
+                    }
+                    subY = subY + 1;
+                }
+                blendCoverage(view scene, scene.paint(command), cx, cy,
+                    coverage, use frame, px, py);
+            } else {
+                let covered = true;
+                if (stroke) {
+                    covered = cx <= scene.x(command) + halfStroke
+                        || cx >= scene.x(command) + scene.width(command) - halfStroke
+                        || cy <= scene.y(command) + halfStroke
+                        || cy >= scene.y(command) + scene.height(command) - halfStroke;
+                }
+                if (covered) {
+                    const color = samplePaint(view scene, scene.paint(command), cx, cy);
+                    (use frame).blend(px, py, color);
+                }
             }
             px = px + 1;
         }
@@ -184,7 +252,12 @@ function drawMappedRect(view scene: Scene, command: i64, use frame: PixelFrame,
     view clips: List<ClipRegion>, damage: PixelBounds) {
     const stroke = scene.kind(command) === SceneKind.StrokeRect;
     let halfStroke = 0;
-    if (stroke) { halfStroke = scene.strokeWidth(scene.strokeIndex(command)) / 2; }
+    let shape = StrokeShape { left: 0, top: 0, right: 0, bottom: 0,
+        halfWidth: 0, joinStyle: StrokeJoin.Miter };
+    if (stroke) {
+        shape = strokeShape(view scene, command);
+        halfStroke = shape.halfWidth;
+    }
     const outer = ClipBounds {
         left: scene.x(command) - halfStroke, top: scene.y(command) - halfStroke,
         right: scene.x(command) + scene.width(command) + halfStroke,
@@ -214,7 +287,29 @@ function drawMappedRect(view scene: Scene, command: i64, use frame: PixelFrame,
         while (px < pixelRight) {
             const cx = pixelCenter(px, scaleTop, scaleBottom);
             const local = inversePoint(transform, cx, cy);
-            if (local.valid && contains(outer, local.x, local.y)
+            if (stroke && shape.joinStyle !== StrokeJoin.Miter) {
+                let coverage = 0;
+                let subY = 0;
+                while (subY < 4) {
+                    const sampleY = pixelSubsample(py, subY, scaleTop, scaleBottom);
+                    let subX = 0;
+                    while (subX < 4) {
+                        const sampleX = pixelSubsample(px, subX, scaleTop, scaleBottom);
+                        if (clips.length() === 0 || insideClips(view clips, sampleX, sampleY)) {
+                            const point = inversePoint(transform, sampleX, sampleY);
+                            if (point.valid && insideStroke(shape, point.x, point.y)) {
+                                coverage = coverage + 1;
+                            }
+                        }
+                        subX = subX + 1;
+                    }
+                    subY = subY + 1;
+                }
+                if (local.valid) {
+                    blendCoverage(view scene, scene.paint(command), local.x, local.y,
+                        coverage, use frame, px, py);
+                }
+            } else if (local.valid && contains(outer, local.x, local.y)
                 && insideClips(view clips, cx, cy)) {
                 let covered = true;
                 if (stroke) {
@@ -375,8 +470,6 @@ function prepareTransforms(view scene: Scene, logicalWidth: i64, logicalHeight: 
             && kind !== SceneKind.DrawText
             && kind !== SceneKind.PushClip && kind !== SceneKind.PopClip
             && kind !== SceneKind.PushTransform && kind !== SceneKind.PopTransform) { throw -38; }
-        if (kind === SceneKind.StrokeRect
-            && scene.strokeJoin(scene.strokeIndex(index)) !== StrokeJoin.Miter) { throw -38; }
         if (kind === SceneKind.PushTransform) {
             (use transformStack).append(activeTransform);
             activeTransform = compose(activeTransform, commandTransform(view scene, index));
@@ -449,9 +542,8 @@ function renderPreparedScene(view scene: Scene, use frame: PixelFrame,
     }
 }
 
-// Rectangles, mitered rectangular borders, gradients, source-over alpha,
-// affine transforms, nested clips and positioned glyph outlines. Other
-// stroke joins are rejected before allocating a frame.
+// Rectangles, miter/bevel/round rectangular borders, gradients, source-over
+// alpha, affine transforms, nested clips and positioned glyph outlines.
 export function rasterSceneExact(view scene: Scene, logicalWidth: i64, logicalHeight: i64,
     scaleTop: i64, scaleBottom: i64, pixelWidth: i64, pixelHeight: i64) -> PixelFrame {
     const transforms = prepareTransforms(view scene, logicalWidth, logicalHeight,
