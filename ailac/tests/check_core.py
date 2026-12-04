@@ -1231,6 +1231,41 @@ def check_register_shifted_products(work, verifier, opcodes, *, target=X86_TARGE
     print(f"{target}: shifted register products preserve wrapping, live multipliers and alternate entries PASS", flush=True)
 
 
+def check_fused_buffer_append(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"fused-buffer-append{suffix}"
+    allocate, length, at, append = 0, 1, 3, 5
+    cases = (
+        (1, None, 90, False, None, b"Z\x01Z"),
+        (3, 65, 90, False, None, b"A\x02Z"),
+        (1, 65, 90, False, -2101, b"ZA"),
+        (2, 65, 256, False, -22, b"\x00A"),
+        (3, 65, 90, True, None, b"A\x01A"),
+    )
+    for capacity, existing, value, bypass, fault, expected in cases:
+        fill = () if existing is None else (("lit", 2, existing), ("buffer_call", 5, 1, append))
+        branch = (("read", 6), ("jz", 6, "prepare_read")) if bypass else ()
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("lit", 5, capacity), ("buffer_call", 1, 5, allocate), *fill,
+             ("try", "recover"), ("lit", 2, value), *branch),
+            ("append", ("mov", 5, 2), ("mov", 4, 1), ("buffer_call", 4, 4, append)),
+            ("prepare_read", ("lit", 5, 0), ("mov", 4, 1), ("buffer_call", 4, 4, at)),
+            ("done", "endtry", ("write", 4), ("buffer_call", 6, 1, length), ("write", 6),
+             ("add_immediate", 2, 6, -1), ("buffer_call", 4, 1, at), ("write", 4), "halt"),
+            ("recover", ("lit", 6, fault or 0), ("eq", 6, 0, 6), ("jz", 6, "bad"),
+             ("and_immediate", 5, 5, 255), ("write", 5), ("lit", 2, 0), ("buffer_call", 4, 1, at), ("write", 4), "halt"),
+            ("bad", "fail"),
+        )
+        plan = run(verifier, "--optimize", *arguments)
+        assert plan.returncode == 0, plan
+        erased = set(plan.stdout.splitlines())
+        for at_offset in (1, 2):
+            assert (str(labels["prepare_read"] + at_offset).encode() in erased) == (not bypass), plan
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image, input=b"\x00"), 0, stdout=expected)
+    print(f"{target}: fused buffer append preserves first and tail bytes, faults, and alternate entries PASS", flush=True)
+
+
 def check_register_unsigned_loops(work, verifier, opcodes, *, target=X86_TARGET, runner=()):
     image = work / "register-unsigned-loop"
     max_word = 2**64 - 1
@@ -1549,6 +1584,7 @@ def check_lowered(profile, work, catalog):
     check_u32_operand_proofs(work, verifier, opcodes)
     check_signed_register_loops(work, verifier, opcodes)
     check_register_shifted_products(work, verifier, opcodes)
+    check_fused_buffer_append(work, verifier, opcodes)
     check_loop_offsets(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
     check_signed_counter_guards(work, verifier, opcodes)
@@ -1653,7 +1689,7 @@ def check_lowered(profile, work, catalog):
         (("bytes_length", 0, 1, 1), b"invalid operands"),
         (("bytes_at", 0, 1, 64), b"invalid operands"),
         (("buffer_call", 0, 1, -1), b"invalid operands"),
-        (("buffer_call", 0, 1, 27), b"invalid operands"),
+        (("buffer_call", 0, 1, 28), b"invalid operands"),
         (("buffer_call", 0, 59, 25), b"invalid operands"),
         (("buffer_call", 0, 59, 26), b"invalid operands"),
         (("buffer_call", 0, 61, 11), b"invalid operands"),
@@ -9801,6 +9837,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_u32_operand_proofs(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_signed_register_loops(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_register_shifted_products(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
+    check_fused_buffer_append(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_loop_offsets(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
     check_signed_counter_guards(work, verifier, opcodes, target=target, runner=runner)
