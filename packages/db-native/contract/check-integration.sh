@@ -10,6 +10,7 @@ cd "$(dirname "$0")/../../.."
 case "$driver" in
     sqlite)
         if [ "$#" -ne 0 ]; then exit 2; fi
+        sh packages/db-native/check.sh
         sh packages/db-sqlite/check.sh
         sh packages/orm/check.sh
         sh packages/orm/check-driver.sh sqlite

@@ -144,6 +144,8 @@ From `aila-tour`, run `aila build --workspace`, `aila test --workspace`, or `ail
 
 ## Example applications
 
+[SQL and ORM](sql-databases.md) · Driver setup, resource ownership, and a first SQLite application.
+
 Each example has its own commands, inputs, and system dependencies. Run the example commands from the Aila repository root unless the example says otherwise.
 
 | Example | What it demonstrates |
