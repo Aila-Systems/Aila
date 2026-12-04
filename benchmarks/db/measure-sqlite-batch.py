@@ -16,6 +16,12 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = ROOT / "examples/sqlite-http/native/sqlite.c"
+BRIDGE_SOURCES = (
+    ROOT / "packages/db-sqlite/native/sqlite.c",
+    ROOT / "packages/db-sqlite/native/scopes.h",
+    ROOT / "packages/db-native/native/wire.h",
+    BRIDGE,
+)
 SOURCE = Path(__file__).with_name("sqlite-batch.aila")
 CASES = {"point-read": 500, "scan": 300, "batch-update": 200}
 WARMUP = 25
@@ -77,12 +83,15 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True)
     sdk = args.ailac.resolve(strict=True)
-    workspace = output / "build-input"
+    layout = output / "build-input"
+    workspace = layout / "examples/sqlite-http"
     (workspace / "src").mkdir(parents=True)
     (workspace / "native").mkdir()
     (workspace / "aila.toml").write_text(MANIFEST)
     shutil.copyfile(SOURCE, workspace / "src/main.aila")
     shutil.copyfile(BRIDGE, workspace / "native/sqlite.c")
+    for package in ("db-native", "db-sqlite"):
+        shutil.copytree(ROOT / "packages" / package / "native", layout / "packages" / package / "native")
     build = [str(ROOT / "native/aila"), "build", "--release", "--manifest-path", str(workspace / "aila.toml"),
              "--target-dir", str(output / "build")]
     with (output / "build.log").open("w") as log:
@@ -97,7 +106,8 @@ def main():
         "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "compiler": str(sdk), "compiler_sha256": sha256(sdk), "program_sha256": sha256(program),
         "legacy_sqlite_sha256": sha256(ROOT / "stdlib/src/sqlite.aila"),
-        "fixture_sha256": sha256(original), "source_sha256": sha256(SOURCE), "bridge_sha256": sha256(BRIDGE),
+        "fixture_sha256": sha256(original), "source_sha256": sha256(SOURCE), "bridge_sha256": sha256(BRIDGE_SOURCES[0]),
+        "bridge_sources": {str(source.relative_to(ROOT)): sha256(source) for source in BRIDGE_SOURCES},
         "sqlite_headers": subprocess.check_output(["pkg-config", "--modversion", "sqlite3"], text=True).strip(),
         "fixture_sqlite": sqlite3.sqlite_version,
         "libffi": subprocess.check_output(["pkg-config", "--modversion", "libffi"], text=True).strip(),
