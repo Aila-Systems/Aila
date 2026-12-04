@@ -718,11 +718,16 @@ static int64_t render_png(const uint8_t *input, size_t count)
     const uint8_t *cursor = input + 1;
     const uint8_t *end = input + count;
     uint32_t width, height;
-    uint16_t path_length, commands;
+    uint16_t scale_top, scale_bottom, path_length, commands;
     if (!read_u32(&cursor, end, &width) || !read_u32(&cursor, end, &height)
+        || !read_u16(&cursor, end, &scale_top) || !read_u16(&cursor, end, &scale_bottom)
         || !read_u16(&cursor, end, &path_length) || !width || !height || width > 10000 || height > 10000
-        || (uint64_t)width * height > 16777216
+        || scale_top < 1 || scale_top > 1024 || scale_bottom < 1 || scale_bottom > 1024
         || !path_length || path_length > 4095 || end - cursor < path_length) return -EINVAL;
+    uint64_t device_width = ((uint64_t)width * scale_top + scale_bottom - 1) / scale_bottom;
+    uint64_t device_height = ((uint64_t)height * scale_top + scale_bottom - 1) / scale_bottom;
+    if (!device_width || !device_height || device_width > 10000 || device_height > 10000
+        || device_width * device_height > 16777216) return -EINVAL;
     if (memchr(cursor, 0, path_length)) return -EINVAL;
     char path[4096];
     memcpy(path, cursor, path_length);
@@ -730,12 +735,14 @@ static int64_t render_png(const uint8_t *input, size_t count)
     cursor += path_length;
     if (!read_u16(&cursor, end, &commands)) return -EINVAL;
     if (!load_render_api()) return -ENOSYS;
-    CairoSurface *surface = api.image_surface_create(0, (int)width, (int)height);
+    CairoSurface *surface = api.image_surface_create(0, (int)device_width, (int)device_height);
     if (!surface) return -ENOMEM;
     int result = -ENOMEM;
     if (api.surface_status(surface) == 0) {
         CairoContext *context = api.create(surface);
         if (context) {
+            double scale = (double)scale_top / scale_bottom;
+            api.scale(context, scale, scale);
             result = paint(context, &cursor, end, commands);
             api.destroy(context);
             if (!result && api.surface_write_to_png(surface, path) != 0) result = -EIO;
