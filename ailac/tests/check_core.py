@@ -1055,6 +1055,27 @@ def check_conditional_updates(work, verifier, opcodes, *, target=X86_TARGET, run
     print(f"{target}: branchless updates preserve wrap, operand order and shared entries PASS", flush=True)
 
 
+def check_register_branch_joins(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"register-branch-joins{suffix}"
+    for count, enter_join, expected in ((4, False, b"BC"), (0, False, b"@A"), (4, True, b"?B")):
+        entry = (("jmp", "outside"),) if enter_join else ()
+        outside = (("outside", ("jmp", "join")),) if enter_join else ()
+        _, arguments = lower_sections(opcodes,
+            ("main", ("lit", 1, count), ("lit", 2, -1), ("lit", 3, 3), ("lit", 4, 2),
+             ("lit", 5, 0), ("lit", 6, 0), *entry),
+            ("head", ("jz", 1, "finish"), ("lt", 7, 2, 5), ("jz", 7, "decrease"),
+             ("add", 2, 2, 3), ("add_immediate", 6, 6, 1), ("jmp", "join")),
+            ("decrease", ("sub", 2, 2, 4)),
+            ("join", ("add_immediate", 1, 1, -1), ("jmp", "head")),
+            ("finish", ("add_immediate", 2, 2, 65), ("write", 2), ("add_immediate", 6, 6, 65), ("write", 6), "halt"),
+            *outside,
+        )
+        for mode in ("--link", "--link-optimized"):
+            expect(run(verifier, mode, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image), 0, stdout=expected)
+    print(f"{target}: scalar branch joins preserve the result and alternate entries PASS", flush=True)
+
+
 def counter_range_cases():
     signed_limit = 2**63
     yield "uadd", 64, (
@@ -1262,6 +1283,7 @@ def check_lowered(profile, work, catalog):
     check_immediate_operands(work, verifier, opcodes)
     check_inverted_comparisons(work, verifier, opcodes)
     check_conditional_updates(work, verifier, opcodes)
+    check_register_branch_joins(work, verifier, opcodes)
     check_loop_offsets(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
     check_signed_counter_guards(work, verifier, opcodes)
@@ -9460,6 +9482,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_immediate_operands(work, verifier, opcodes, target=target, runner=runner)
     check_inverted_comparisons(work, verifier, opcodes, target=target, runner=runner)
     check_conditional_updates(work, verifier, opcodes, target=target, runner=runner)
+    check_register_branch_joins(work, verifier, opcodes, target=target, runner=runner)
     check_loop_offsets(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
     check_signed_counter_guards(work, verifier, opcodes, target=target, runner=runner)
