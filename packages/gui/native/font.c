@@ -239,14 +239,28 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     unsigned count = 0;
     hb_glyph_info_t *glyphs = api.hb_buffer_get_glyph_infos(buffer, &count);
     hb_glyph_position_t *positions = api.hb_buffer_get_glyph_positions(buffer, NULL);
+    if (count > 0 && (!glyphs || !positions)) {
+        api.hb_buffer_destroy(buffer);
+        api.hb_font_destroy(font);
+        return -5;
+    }
+    // Glyph zero is the face's .notdef glyph. Do not silently paint a missing
+    // character as a replacement box; the caller must select another face.
+    for (unsigned index = 0; index < count; ++index) {
+        if (glyphs[index].codepoint == 0) {
+            api.hb_buffer_destroy(buffer);
+            api.hb_font_destroy(font);
+            return -2;
+        }
+    }
     const size_t resolved_length = strlen(resolved_name);
     const size_t path_length = strlen(resolved_path);
     const size_t header_size = 25u + resolved_length + path_length;
     const size_t required = header_size + (size_t)count * 24u;
-    if (required > output_capacity || (count > 0 && (!glyphs || !positions))) {
+    if (required > output_capacity) {
         api.hb_buffer_destroy(buffer);
         api.hb_font_destroy(font);
-        return required > output_capacity ? -28 : -5;
+        return -28;
     }
     output[0] = family_length != resolved_length
         || memcmp(input + 14, resolved_name, resolved_length) != 0;
