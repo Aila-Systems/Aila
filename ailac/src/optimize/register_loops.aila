@@ -1,7 +1,7 @@
 import { countOnes } from "std/u64";
 import { BitSet } from "std/specialized-collections";
-import { branchInstructionOmitted } from "../core/comparison_branches.aila";
-import { targetInstruction } from "../core/flow.aila";
+import { branchInstructionOmitted, branchableIntegerComparison } from "../core/comparison_branches.aila";
+import { explicitEntries, targetInstruction } from "../core/flow.aila";
 import { CoreOperation as Op, instructionOperation, instructionSlotEffect } from "../core/instructions.aila";
 import { LoopPlans } from "../core/loop_plans.aila";
 import { CoreOperandField as Field, CoreProgram } from "../core/program.aila";
@@ -28,23 +28,26 @@ function overlapsSpecialLoop(view loops: LoopPlans, head: i64) -> bool {
     }
 }
 
-function inspectRegisterLoop(view program: CoreProgram, view targets: BitSet, view shared: BitSet, use loops: LoopPlans, head: i64, tail: i64) {
-    if (overlapsSpecialLoop(view loops, head)) { return; }
-    const hasOffsets = loops.hasHoistedOffsets();
+record RegisterLoopPlan { tail: i64; exitBranch: i64; slots: u64; writes: u64; checked: bool; }
+
+function inspectRegisterLoop(view program: CoreProgram, view targets: BitSet, view shared: BitSet, view loops: LoopPlans,
+    head: i64, tail: i64, guarded: bool) -> Option<RegisterLoopPlan> {
+    if (!guarded && overlapsSpecialLoop(view loops, head)) { return Option<RegisterLoopPlan>.None; }
+    const hasOffsets = !guarded && loops.hasHoistedOffsets();
     let allowed = 0u64;
     let slots = 0u64;
     let written = 0u64;
     let operations = 0;
-    let exits: bool = false;
+    let exitBranch = -1;
     let checked: bool = false;
     let internalBranch: bool = false;
     let narrowOperations: bool = false;
     let at = head;
     while (at < tail) {
-        if (at !== head && targets.contains(at) && u64And(allowed, bit(at - head)) === 0u64) { return; }
+        if (at !== head && targets.contains(at) && u64And(allowed, bit(at - head)) === 0u64) { return Option<RegisterLoopPlan>.None; }
         if (hasOffsets) {
             match loops.hoistedOffset(at) {
-                Some(plan) { return; }
+                Some(plan) { return Option<RegisterLoopPlan>.None; }
                 None {}
             }
         }
@@ -54,17 +57,17 @@ function inspectRegisterLoop(view program: CoreProgram, view targets: BitSet, vi
             const branch = program.comparisonBranch(at);
             if (branch.update >= 0) {
                 const entries = foldedEntries(view program, view shared, at, head, tail);
-                if (entries === 0u64) { return; }
+                if (entries === 0u64) { return Option<RegisterLoopPlan>.None; }
                 allowed = u64Or(allowed, entries);
                 slots = u64Or(slots, slotReads(view program, branch.update, instructionSlotEffect(program.opcode(branch.update))));
                 written = u64Or(written, bit(program.operand(branch.update, Field.First)));
             } else {
                 const target = targetInstruction(view program, at);
                 if (target === tail + 1) {
-                    if (exits) { return; }
-                    exits = true;
+                    if (exitBranch >= 0) { return Option<RegisterLoopPlan>.None; }
+                    exitBranch = at;
                 } else {
-                    if (target <= at || target > tail || shared.contains(target)) { return; }
+                    if (target <= at || target > tail || shared.contains(target)) { return Option<RegisterLoopPlan>.None; }
                     allowed = u64Or(allowed, bit(target - head));
                     internalBranch = true;
                 }
@@ -74,9 +77,11 @@ function inspectRegisterLoop(view program: CoreProgram, view targets: BitSet, vi
             } else { slots = u64Or(slots, bit(program.operand(at, Field.First))); }
         } else if (op !== Op.ErasedTypeOp && !branchInstructionOmitted(view program, at, op)) {
             const kind = registerOperation(op, program.operand(at, Field.Third));
-            if (kind === RegisterOperation.Unsupported) {
-                if (!program.canNarrowUnsigned(at)) { return; }
+            if (kind === RegisterOperation.Unsupported && !branchableIntegerComparison(op)) {
+                if (!program.canNarrowUnsigned(at)) { return Option<RegisterLoopPlan>.None; }
                 narrowOperations = true;
+            } else if (kind === RegisterOperation.Unsupported && !guarded) {
+                return Option<RegisterLoopPlan>.None;
             }
             checked = checked || narrowOperations || kind === RegisterOperation.UnsignedCheck;
             const effect = instructionSlotEffect(opcode);
@@ -86,10 +91,18 @@ function inspectRegisterLoop(view program: CoreProgram, view targets: BitSet, vi
         }
         at = at + 1;
     }
-    if (targets.contains(tail) && u64And(allowed, bit(tail - head)) === 0u64) { return; }
-    if (!exits || operations < 4 || (internalBranch && !narrowOperations)) { return; }
+    if (targets.contains(tail) && u64And(allowed, bit(tail - head)) === 0u64) { return Option<RegisterLoopPlan>.None; }
+    if (exitBranch < 0 || operations < 4 || (internalBranch && !narrowOperations && !guarded)) { return Option<RegisterLoopPlan>.None; }
     const used = u64Or(slots, written);
-    if (countOnes(used) <= registerLeafSlotLimit()) { (use loops).saveRegisterLoop(head, tail, used, written, checked); }
+    if (countOnes(used) > registerLeafSlotLimit() || (guarded && checked)) { return Option<RegisterLoopPlan>.None; }
+    return Option<RegisterLoopPlan>.Some(RegisterLoopPlan { tail: tail, exitBranch: exitBranch, slots: used, writes: written, checked: checked });
+}
+
+export function planGuardedRegisterLoop(view body: CoreProgram, view loops: LoopPlans) -> Option<RegisterLoopPlan> {
+    const entries = new List<i64> (0);
+    const shared = new BitSet(body.instructionCount());
+    const targets = explicitEntries(view body, view entries, use shared);
+    return inspectRegisterLoop(view body, view targets, view shared, view loops, 0, body.instructionCount() - 2, true);
 }
 
 export function planRegisterLoops(view program: CoreProgram, view targets: BitSet, view shared: BitSet, use loops: LoopPlans) {
@@ -97,7 +110,12 @@ export function planRegisterLoops(view program: CoreProgram, view targets: BitSe
     while (tail + 1 < program.instructionCount()) {
         if (instructionOperation(program.opcode(tail)) === Op.Jmp && !program.branchInstructionOmitted(tail)) {
             const head = targetInstruction(view program, tail);
-            if (head < tail && tail - head < 64) { inspectRegisterLoop(view program, view targets, view shared, use loops, head, tail); }
+            if (head < tail && tail - head < 64) {
+                match inspectRegisterLoop(view program, view targets, view shared, view loops, head, tail, false) {
+                    Some(plan) { (use loops).saveRegisterLoop(head, plan.tail, plan.slots, plan.writes, plan.checked); }
+                    None {}
+                }
+            }
         }
         tail = tail + 1;
     }

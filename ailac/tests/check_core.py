@@ -1140,6 +1140,8 @@ def check_signed_counter_guards(work, verifier, opcodes, *, target=X86_TARGET, r
             ("late-fault", bound - 2, bound + 2, 5, 67, True),
             ("empty", bound, bound + 1, 0, 0, True),
             ("reverse", 2, 0, 4, 14, True),
+            ("observed-reset", -bound, -bound + 4, 4, 7, True),
+            ("observed-no-reset", -bound, -bound + 4, 3, 3, True),
             ("changed-limit", -bound, -bound + 4, 3, 3, False),
             ("alternate-entry", -bound, -bound + 4, 3, 65, False),
             ("unrelated-check", -bound, -bound + 4, 3, 65, True),
@@ -1147,6 +1149,7 @@ def check_signed_counter_guards(work, verifier, opcodes, *, target=X86_TARGET, r
         for scenario, first, past, repetitions, expected, planned in cases:
             mutation = (("add_immediate", 4, 4, 1),) if scenario == "changed-limit" else ()
             unrelated = (("ibound", 11, 12, 8),) if scenario == "unrelated-check" else ()
+            observed = (("add", 7, 7, 8),) if scenario.startswith("observed-") else ()
             alternate = (("lit", 9, 0), ("jz", 9, "outside")) if scenario == "alternate-entry" else ()
             outside = (("outside", ("lit64", 3, 0, 2**31), ("jmp", "head")),) if alternate else ()
             labels, arguments = lower_sections(opcodes,
@@ -1157,7 +1160,7 @@ def check_signed_counter_guards(work, verifier, opcodes, *, target=X86_TARGET, r
                  ("ibound", 5, 3, width), *unrelated, ("and_immediate", 5, 5, 15), ("add", 7, 7, 5),
                  ("add_immediate", 3, 3, 1), ("eq", 8, 3, 4), ("jz", 8, "advance"), ("mov", 3, 2)),
                 ("advance", *mutation, ("add_immediate", 6, 6, -1), ("jmp", "head")),
-                ("finish", "endtry", ("process_exit", 7)),
+                ("finish", "endtry", *observed, ("process_exit", 7)),
                 ("caught", ("lit", 8, -34), ("eq", 8, 0, 8), ("jz", 8, "unexpected"),
                  ("add_immediate", 10, 10, 64), ("process_exit", 10)),
                 ("unexpected", "fail"), *outside,
