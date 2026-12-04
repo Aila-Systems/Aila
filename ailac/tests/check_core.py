@@ -1076,6 +1076,37 @@ def check_register_branch_joins(work, verifier, opcodes, *, target=X86_TARGET, r
     print(f"{target}: scalar branch joins preserve the result and alternate entries PASS", flush=True)
 
 
+def check_register_unsigned_loops(work, verifier, opcodes, *, target=X86_TARGET, runner=()):
+    image = work / "register-unsigned-loop"
+    max_word = 2**64 - 1
+    cases = (
+        ("uadd", max_word - 2, 1, 1, 2, b"B\xff"),
+        ("uadd", max_word - 1, 1, 1, 2, b"B\xff!"),
+        ("usub", 1, 1, -1, 2, b"B\x00!"),
+        ("u32add", 2**32 - 2, 1, 1, 2, b"B\xff!"),
+        ("u32add", max_word - 1, 2, 1, 2, b"AA!"),
+        ("u32sub", max_word - 1, max_word - 66, 1, 2, b"BB"),
+        ("u32sub", 2**32 + 1, 1, 1, 2, b"AA!"),
+        ("u32sub", 0, 1, 1, 0, b"@A"),
+    )
+    for operation, left, right, step, count, expected in cases:
+        _, arguments = lower_sections(opcodes,
+            ("main", ("read", 1), ("lit", 2, 64), ("lit", 3, 65),
+             ("lit64", 4, left % 2**32, left // 2**32), ("lit64", 5, right % 2**32, right // 2**32),
+             ("try", "caught")),
+            ("head", ("jz", 1, "finish"), ("add_immediate", 2, 2, 1), (operation, 3, 4, 5),
+             ("add_immediate", 4, 4, step), ("add_immediate", 1, 1, -1), ("jmp", "head")),
+            ("finish", "endtry", ("write", 2), ("and_immediate", 3, 3, 255), ("write", 3), "halt"),
+            ("caught", ("lit", 6, -34), ("eq", 6, 0, 6), ("jz", 6, "unexpected"),
+             ("write", 2), ("and_immediate", 3, 3, 255), ("write", 3), ("lit", 6, 33), ("write", 6), "halt"),
+            ("unexpected", "fail"),
+        )
+        for mode in ("--link", "--link-optimized"):
+            expect(run(verifier, mode, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image, input=bytes([count])), 0, stdout=expected)
+    print(f"{target}: register loops preserve unsigned overflow, borrow and prior writes PASS", flush=True)
+
+
 def counter_range_cases():
     signed_limit = 2**63
     yield "uadd", 64, (
@@ -1284,6 +1315,7 @@ def check_lowered(profile, work, catalog):
     check_inverted_comparisons(work, verifier, opcodes)
     check_conditional_updates(work, verifier, opcodes)
     check_register_branch_joins(work, verifier, opcodes)
+    check_register_unsigned_loops(work, verifier, opcodes)
     check_loop_offsets(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
     check_signed_counter_guards(work, verifier, opcodes)
@@ -9483,6 +9515,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_inverted_comparisons(work, verifier, opcodes, target=target, runner=runner)
     check_conditional_updates(work, verifier, opcodes, target=target, runner=runner)
     check_register_branch_joins(work, verifier, opcodes, target=target, runner=runner)
+    check_register_unsigned_loops(work, verifier, opcodes, target=target, runner=runner)
     check_loop_offsets(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
     check_signed_counter_guards(work, verifier, opcodes, target=target, runner=runner)

@@ -50,11 +50,13 @@ function comparisonCondition(op: Op, onTrue: bool) -> Condition {
     return Condition.NotEqual;
 }
 
-function emitRegisterBranch(use code: MachineCode, view machine: RuntimeMachine, view program: CoreProgram, at: i64, slots: u64, exit: i64) {
+function emitRegisterBranch(use code: MachineCode, view machine: RuntimeMachine, view program: CoreProgram, at: i64, slots: u64, exit: i64, inverted: bool) {
     const branch = program.comparisonBranch(at);
     if (branch.comparison < 0) {
         (view machine).test(use code, valueRegister(slots, program.operand(at, Field.First)));
-        (view machine).branch(use code, Condition.Equal, exit);
+        let condition = Condition.Equal;
+        if (inverted) { condition = Condition.NotEqual; }
+        (view machine).branch(use code, condition, exit);
         return;
     }
     const comparison = branch.comparison;
@@ -63,7 +65,7 @@ function emitRegisterBranch(use code: MachineCode, view machine: RuntimeMachine,
     const op = instructionOperation(program.opcode(comparison));
     if (branch.update < 0) {
         (view machine).compare(use code, left, right);
-        (view machine).branch(use code, comparisonCondition(op, branch.onTrue), exit);
+        (view machine).branch(use code, comparisonCondition(op, branch.onTrue !== inverted), exit);
         return;
     }
     const update = branch.update;
@@ -76,15 +78,33 @@ function emitRegisterBranch(use code: MachineCode, view machine: RuntimeMachine,
     (view machine).add(use code, destination, Register.Count);
 }
 
-function emitNarrowUnsigned(use code: MachineCode, view machine: RuntimeMachine, op: Op, destination: Register,
-    left: Register, right: Register, fault: i64) {
+function emitCheckedUnsigned(use code: MachineCode, view machine: RuntimeMachine, op: Op, destination: Register,
+    left: Register, right: Register, fault: i64, narrow: bool) {
     const action = integerAction(op);
     (view machine).move(use code, Register.Count, left);
-    if (action === IntegerAction.Add) { (view machine).add(use code, Register.Count, right); }
-    else if (action === IntegerAction.Subtract) { (view machine).subtract(use code, Register.Count, right); }
-    else { (view machine).multiply(use code, Register.Count, right); }
-    (view machine).compareImmediate(use code, Register.Count, u64Bits(unsignedMaximum(operationWidth(op))));
-    (view machine).branch(use code, Condition.Above, fault);
+    if (action === IntegerAction.Add) {
+        (view machine).add(use code, Register.Count, right);
+        if (!narrow) {
+            (view machine).compare(use code, Register.Count, left);
+            (view machine).branch(use code, Condition.Below, fault);
+        }
+    } else if (action === IntegerAction.Subtract) {
+        if (!narrow) {
+            (view machine).compare(use code, left, right);
+            (view machine).branch(use code, Condition.Below, fault);
+        }
+        (view machine).subtract(use code, Register.Count, right);
+    } else { (view machine).multiply(use code, Register.Count, right); }
+    const width = operationWidth(op);
+    if (width < 64) {
+        const maximum = u64Bits(unsignedMaximum(width));
+        if (width <= 16) { (view machine).compareImmediate(use code, Register.Count, maximum); }
+        else {
+            (view machine).immediate(use code, Register.Argument, maximum);
+            (view machine).compare(use code, Register.Count, Register.Argument);
+        }
+        (view machine).branch(use code, Condition.Above, fault);
+    }
     (view machine).move(use code, destination, Register.Count);
 }
 
@@ -98,7 +118,7 @@ function emitLoopInstruction(use code: MachineCode, view machine: RuntimeMachine
         const target = targetInstruction(view program, at);
         let label = body.exit;
         if (target <= body.tail) { label = target + body.base; }
-        emitRegisterBranch(use code, view machine, view program, at, slots, label);
+        emitRegisterBranch(use code, view machine, view program, at, slots, label, false);
     } else if (op !== Op.ErasedTypeOp && !branchInstructionOmitted(view program, at, op)) {
         if (op === Op.Jmp) {
             (view machine).jump(use code, targetInstruction(view program, at) + body.base);
@@ -114,7 +134,7 @@ function emitLoopInstruction(use code: MachineCode, view machine: RuntimeMachine
             right = valueRegister(slots, third);
             if (branchableIntegerComparison(op)) {
                 (view machine).compareValue(use code, destination, left, right, comparisonCondition(op, true));
-            } else { emitNarrowUnsigned(use code, view machine, op, destination, left, right, body.fault); }
+            } else { emitCheckedUnsigned(use code, view machine, op, destination, left, right, body.fault, program.canNarrowUnsigned(at)); }
             return;
         }
         if (kind === RegisterOperation.Binary) { right = valueRegister(slots, third); }
@@ -122,19 +142,42 @@ function emitLoopInstruction(use code: MachineCode, view machine: RuntimeMachine
     }
 }
 
+// A pure pretest can be reused as the conditional backedge.
+function loopPretest(view program: CoreProgram, head: i64, tail: i64) -> i64 {
+    let at = head;
+    while (at < tail) {
+        const op = instructionOperation(program.opcode(at));
+        if (op === Op.Jz && targetInstruction(view program, at) === tail + 1 && program.comparisonBranch(at).update < 0) {
+            return at;
+        }
+        if (op !== Op.ErasedTypeOp && !branchInstructionOmitted(view program, at, op)) { return -1; }
+        at = at + 1;
+    }
+    return -1;
+}
+
 function emitLoopBody(use code: MachineCode, view machine: RuntimeMachine, view program: CoreProgram,
     head: i64, body: LoopBody) {
     const loop = (use code).newLabel();
     loadSlots(use code, view machine, body.slots);
-    (use code).bind(loop);
+    const pretest = loopPretest(view program, head, body.tail);
     let at = head;
+    if (pretest >= 0) {
+        emitRegisterBranch(use code, view machine, view program, pretest, body.slots, body.exit, false);
+        at = pretest + 1;
+    }
+    (use code).bind(loop);
     while (at < body.tail) {
         if (at !== head) { (use code).bind(at + body.base); }
         emitLoopInstruction(use code, view machine, view program, at, body);
         at = at + 1;
     }
     (use code).bind(body.tail + body.base);
-    (view machine).jump(use code, loop);
+    if (pretest < 0) { (view machine).jump(use code, loop); }
+    else {
+        emitRegisterBranch(use code, view machine, view program, pretest, body.slots, loop, true);
+        if (body.fault >= 0) { (view machine).jump(use code, body.exit); }
+    }
 }
 
 // The guarded copy lives in its own label range. Its exit publishes the frame
