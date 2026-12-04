@@ -1125,6 +1125,35 @@ def check_register_branch_joins(work, verifier, opcodes, *, target=X86_TARGET, r
     print(f"{target}: scalar branch joins preserve the result and alternate entries PASS", flush=True)
 
 
+def check_register_float_loops(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"register-float-loops{suffix}"
+    cases = (
+        ("i64f32", "<f", -(2**24) - 1, 4, (("add", 8, 8, 7),), 4, True),
+        ("i64f64", "<d", -(2**53) - 1, 4, (("add", 8, 8, 7),), 4, True),
+        ("i64f64", "<d", -(2**53) - 1, 0, (("add", 8, 8, 7),), 0, True),
+        ("i64f32", "<f", -(2**24) - 1, 4, (("rem_power2", 8, 7, 2), ("add", 8, 8, 7)), 2, False),
+        ("i64f32", "<f", -(2**24) - 1, 4, (("u32add", 8, 8, 7),), 4, False),
+    )
+    for operation, fmt, start, count, update, progress, planned in cases:
+        words = [int.from_bytes(struct.pack(fmt, start + step), "little") for step in range(count)]
+        bits = words[-1] if words else 0
+        low_total = sum(word & 255 for word in words)
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("lit", 1, count), ("lit64", 3, start & 0xFFFFFFFF, (start >> 32) & 0xFFFFFFFF),
+             ("lit", 4, 255), ("lit", 5, 0), ("lit", 6, 1), ("lit", 7, 1), ("lit", 8, 0), ("lit", 9, 0)),
+            ("head", ("jz", 1, "finish"), (operation, 9, 3), ("uand", 2, 9, 4), ("add", 5, 5, 2),
+             ("add", 3, 3, 6), *update, ("add_immediate", 1, 1, -1), ("jmp", "head")),
+            ("finish", ("lit", 10, progress), ("eq", 8, 8, 10), ("lit64", 10, bits & 0xFFFFFFFF, bits >> 32),
+             ("eq", 9, 9, 10), ("lit", 10, low_total), ("eq", 5, 5, 10), ("uand", 8, 8, 9), ("uand", 8, 8, 5), ("process_exit", 8)),
+        )
+        report = f"{labels['head']}\n".encode() if planned else b""
+        expect(run(verifier, "--register-loops", *arguments), 0, stdout=report)
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image), 1)
+    print(f"{target}: nine-slot float loops preserve rounding, exit values, and scratch register reservations PASS", flush=True)
+
+
 def check_register_unsigned_loops(work, verifier, opcodes, *, target=X86_TARGET, runner=()):
     image = work / "register-unsigned-loop"
     max_word = 2**64 - 1
@@ -1365,6 +1394,7 @@ def check_lowered(profile, work, catalog):
     check_inverted_comparisons(work, verifier, opcodes)
     check_conditional_updates(work, verifier, opcodes)
     check_register_branch_joins(work, verifier, opcodes)
+    check_register_float_loops(work, verifier, opcodes)
     check_register_unsigned_loops(work, verifier, opcodes)
     check_loop_offsets(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
@@ -9612,6 +9642,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_inverted_comparisons(work, verifier, opcodes, target=target, runner=runner)
     check_conditional_updates(work, verifier, opcodes, target=target, runner=runner)
     check_register_branch_joins(work, verifier, opcodes, target=target, runner=runner)
+    check_register_float_loops(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_register_unsigned_loops(work, verifier, opcodes, target=target, runner=runner)
     check_loop_offsets(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
