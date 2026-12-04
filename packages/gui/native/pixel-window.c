@@ -19,7 +19,10 @@ typedef struct GtkClipboard GtkClipboard;
 enum { WINDOW_OPEN = 1, WINDOW_PRESENT = 2, WINDOW_PUMP = 3,
     WINDOW_CAPTURE = 4, WINDOW_CLOSE = 5, WINDOW_NEXT = 6,
     WINDOW_REQUEST_CLOSE = 7, WINDOW_CLIPBOARD_SET = 8,
-    WINDOW_CLIPBOARD_GET = 9 };
+    WINDOW_CLIPBOARD_GET = 9, WINDOW_MINIMIZE = 10,
+    WINDOW_MAXIMIZE = 11, WINDOW_RESTORE = 12,
+    WINDOW_BEGIN_MOVE = 13, WINDOW_BEGIN_RESIZE = 14,
+    WINDOW_STATE = 15 };
 enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3,
     EVENT_POINTER_DOWN = 4, EVENT_POINTER_UP = 5, EVENT_KEY_DOWN = 6,
     EVENT_KEY_UP = 7, EVENT_TEXT_COMMITTED = 8, EVENT_CLOSE_REQUESTED = 9,
@@ -34,6 +37,8 @@ typedef struct {
     uint64_t at_millis;
     int32_t x, y;
     uint32_t width, height, detail, modifiers;
+    int32_t root_x, root_y;
+    uint32_t native_time;
     char key[64];
     char text[4096];
 } WindowEvent;
@@ -51,6 +56,12 @@ static struct {
     void (*window_set_title)(GtkWidget *, const char *);
     void (*window_set_decorated)(GtkWidget *, int);
     void (*window_close)(GtkWidget *);
+    void (*window_iconify)(GtkWidget *);
+    void (*window_deiconify)(GtkWidget *);
+    void (*window_maximize)(GtkWidget *);
+    void (*window_unmaximize)(GtkWidget *);
+    void (*window_begin_move_drag)(GtkWidget *, int, int, int, uint32_t);
+    void (*window_begin_resize_drag)(GtkWidget *, int, int, int, int, uint32_t);
     GtkWidget *(*image_new)(void);
     void (*image_set_from_pixbuf)(GtkWidget *, GdkPixbuf *);
     void (*container_add)(GtkWidget *, GtkWidget *);
@@ -66,8 +77,12 @@ static struct {
     int (*widget_get_scale_factor)(GtkWidget *);
     int (*main_iteration_do)(int);
     void (*window_process_updates)(GdkWindow *, int);
+    int (*window_get_state)(GdkWindow *);
     unsigned long (*signal_connect_data)(void *, const char *, void (*)(void), void *, void *, int);
     int (*event_get_coords)(const GdkEvent *, double *, double *);
+    int (*event_get_event_type)(const GdkEvent *);
+    int (*event_get_root_coords)(const GdkEvent *, double *, double *);
+    uint32_t (*event_get_time)(const GdkEvent *);
     int (*event_get_button)(const GdkEvent *, unsigned *);
     int (*event_get_keyval)(const GdkEvent *, unsigned *);
     int (*event_get_state)(const GdkEvent *, unsigned *);
@@ -107,6 +122,12 @@ static struct {
     EventQueue events;
     uint32_t width, height, id;
     uint16_t scale_top, scale_bottom;
+    int32_t press_root_x, press_root_y;
+    uint32_t press_button, press_time;
+    int press_ready;
+    const GdkEvent *last_native_event;
+    uint32_t last_native_time;
+    uint8_t last_native_kind;
     int destroyed;
 } session;
 static uint32_t next_window_id;
@@ -131,6 +152,12 @@ static int load_api(void)
     LOAD(window_set_title, gtk, "gtk_window_set_title");
     LOAD(window_set_decorated, gtk, "gtk_window_set_decorated");
     LOAD(window_close, gtk, "gtk_window_close");
+    LOAD(window_iconify, gtk, "gtk_window_iconify");
+    LOAD(window_deiconify, gtk, "gtk_window_deiconify");
+    LOAD(window_maximize, gtk, "gtk_window_maximize");
+    LOAD(window_unmaximize, gtk, "gtk_window_unmaximize");
+    LOAD(window_begin_move_drag, gtk, "gtk_window_begin_move_drag");
+    LOAD(window_begin_resize_drag, gtk, "gtk_window_begin_resize_drag");
     LOAD(image_new, gtk, "gtk_image_new");
     LOAD(image_set_from_pixbuf, gtk, "gtk_image_set_from_pixbuf");
     LOAD(container_add, gtk, "gtk_container_add");
@@ -146,8 +173,12 @@ static int load_api(void)
     LOAD(widget_get_scale_factor, gtk, "gtk_widget_get_scale_factor");
     LOAD(main_iteration_do, gtk, "gtk_main_iteration_do");
     LOAD(window_process_updates, gdk, "gdk_window_process_updates");
+    LOAD(window_get_state, gdk, "gdk_window_get_state");
     LOAD(signal_connect_data, gobject, "g_signal_connect_data");
     LOAD(event_get_coords, gdk, "gdk_event_get_coords");
+    LOAD(event_get_event_type, gdk, "gdk_event_get_event_type");
+    LOAD(event_get_root_coords, gdk, "gdk_event_get_root_coords");
+    LOAD(event_get_time, gdk, "gdk_event_get_time");
     LOAD(event_get_button, gdk, "gdk_event_get_button");
     LOAD(event_get_keyval, gdk, "gdk_event_get_keyval");
     LOAD(event_get_state, gdk, "gdk_event_get_state");
@@ -239,6 +270,20 @@ static void queue_event(WindowEvent event)
     ++queue->length;
 }
 
+// GTK can route one GdkEvent through the same toplevel signal twice when a
+// windowless child is present. A duplicate must not activate a control twice.
+static int first_native_event(const GdkEvent *input, uint8_t kind)
+{
+    if (!input) return 1;
+    const uint32_t time = api.event_get_time(input);
+    if (session.last_native_event == input && session.last_native_time == time
+        && session.last_native_kind == kind) return 0;
+    session.last_native_event = input;
+    session.last_native_time = time;
+    session.last_native_kind = kind;
+    return 1;
+}
+
 static void on_resize(GtkWidget *image, void *allocation, void *data)
 {
     (void)allocation;
@@ -254,8 +299,8 @@ static void on_resize(GtkWidget *image, void *allocation, void *data)
 static int on_delete(GtkWidget *window, GdkEvent *event, void *data)
 {
     (void)window;
-    (void)event;
     (void)data;
+    if (!first_native_event(event, EVENT_CLOSE_REQUESTED)) return 1;
     queue_event((WindowEvent){ .kind = EVENT_CLOSE_REQUESTED });
     return 1;
 }
@@ -271,10 +316,12 @@ static void on_destroy(GtkWidget *window, void *data)
 static int on_key(GtkWidget *window, GdkEvent *input, void *data)
 {
     (void)window;
+    const uint8_t kind = (uint8_t)(uintptr_t)data;
+    if (!first_native_event(input, kind)) return 0;
     unsigned keyval = 0, modifiers = 0;
     if (!api.event_get_keyval(input, &keyval)) return 0;
     api.event_get_state(input, &modifiers);
-    WindowEvent event = { .kind = (uint8_t)(uintptr_t)data,
+    WindowEvent event = { .kind = kind,
         .detail = keyval, .modifiers = modifiers };
     const char *name = api.keyval_name(keyval);
     if (name && strlen(name) < sizeof(event.key)) strcpy(event.key, name);
@@ -331,8 +378,8 @@ static void on_realize(GtkWidget *window, void *data)
 static int on_focus(GtkWidget *window, GdkEvent *event, void *data)
 {
     (void)window;
-    (void)event;
     const uint8_t kind = (uint8_t)(uintptr_t)data;
+    if (!first_native_event(event, kind)) return 0;
     if (kind == EVENT_FOCUS_ENTERED) api.im_focus_in(session.im);
     else api.im_focus_out(session.im);
     queue_event((WindowEvent){ .kind = kind });
@@ -342,15 +389,23 @@ static int on_focus(GtkWidget *window, GdkEvent *event, void *data)
 static int on_pointer(GtkWidget *window, GdkEvent *input, void *data)
 {
     (void)window;
+    const uint8_t kind = (uint8_t)(uintptr_t)data;
+    if (kind == EVENT_POINTER_DOWN
+        && api.event_get_event_type(input) != 4) return 0;
+    if (!first_native_event(input, kind)) return 0;
     double x = 0, y = 0;
     unsigned button = 0, modifiers = 0;
+    double root_x = 0, root_y = 0;
     if (!api.event_get_coords(input, &x, &y)) return 0;
+    api.event_get_root_coords(input, &root_x, &root_y);
     api.event_get_button(input, &button);
     api.event_get_state(input, &modifiers);
-    queue_event((WindowEvent){ .kind = (uint8_t)(uintptr_t)data,
+    queue_event((WindowEvent){ .kind = kind,
         .x = (int32_t)(x * session.scale_bottom / session.scale_top),
         .y = (int32_t)(y * session.scale_bottom / session.scale_top),
-        .detail = button, .modifiers = modifiers });
+        .detail = button, .modifiers = modifiers,
+        .root_x = (int32_t)root_x, .root_y = (int32_t)root_y,
+        .native_time = api.event_get_time(input) });
     return 0;
 }
 
@@ -383,6 +438,13 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     put_u16(&cursor, (uint16_t)text_length);
     memcpy(cursor, event->key, key_length);
     memcpy(cursor + key_length, event->text, text_length);
+    session.press_ready = event->kind == EVENT_POINTER_DOWN && event->detail != 0;
+    if (session.press_ready) {
+        session.press_root_x = event->root_x;
+        session.press_root_y = event->root_y;
+        session.press_button = event->detail;
+        session.press_time = event->native_time;
+    }
     queue->head = (queue->head + 1) % 64;
     --queue->length;
     return (int64_t)length;
@@ -582,6 +644,40 @@ static int64_t get_clipboard(uint8_t *output, size_t capacity)
     return (int64_t)length;
 }
 
+static int64_t window_action(const uint8_t *input, size_t count)
+{
+    if (!session.window) return -EBADF;
+    const uint8_t action = input[0];
+    if (action == WINDOW_MINIMIZE && count == 1) {
+        api.window_iconify(session.window);
+        return 0;
+    }
+    if (action == WINDOW_MAXIMIZE && count == 1) {
+        api.window_maximize(session.window);
+        return 0;
+    }
+    if (action == WINDOW_RESTORE && count == 1) {
+        api.window_unmaximize(session.window);
+        api.window_deiconify(session.window);
+        return 0;
+    }
+    if (!session.press_ready || session.press_button > 5) return -EINVAL;
+    if (action == WINDOW_BEGIN_MOVE && count == 1) {
+        api.window_begin_move_drag(session.window, (int)session.press_button,
+            session.press_root_x, session.press_root_y, session.press_time);
+        session.press_ready = 0;
+        return 0;
+    }
+    if (action == WINDOW_BEGIN_RESIZE && count == 2 && input[1] < 8) {
+        api.window_begin_resize_drag(session.window, input[1],
+            (int)session.press_button, session.press_root_x, session.press_root_y,
+            session.press_time);
+        session.press_ready = 0;
+        return 0;
+    }
+    return -EINVAL;
+}
+
 static int64_t close_window(void)
 {
     if (!session.window) return 0;
@@ -613,5 +709,17 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
     if (input[0] == WINDOW_CLIPBOARD_SET) return set_clipboard(input, count);
     if (input[0] == WINDOW_CLIPBOARD_GET && count == 1)
         return get_clipboard(output, capacity);
+    if (input[0] >= WINDOW_MINIMIZE && input[0] <= WINDOW_BEGIN_RESIZE)
+        return window_action(input, count);
+    if (input[0] == WINDOW_STATE && count == 1) {
+        if (!session.window) return -EBADF;
+        if (capacity < 2) return -ENOBUFS;
+        GdkWindow *window = api.widget_get_window(session.window);
+        if (!window) return -EIO;
+        const int flags = api.window_get_state(window);
+        output[0] = !!(flags & (1 << 1));
+        output[1] = !!(flags & (1 << 2));
+        return 2;
+    }
     return -EINVAL;
 }

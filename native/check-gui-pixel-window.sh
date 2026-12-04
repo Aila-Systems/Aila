@@ -44,6 +44,24 @@ grep -Fxq 'PIXEL INPUT PASS' "$work/input.out"
 printf 'PASS GUI pixel window events: scaled pointer, Cyrillic commit, external clipboard, Escape\n'
 
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
+    timeout 20s xvfb-run -a sh -c '
+    set -eu
+    packages/gui/target/debug/gui --pixel-window-drag-probe > "$1/drag.out" 2> "$1/drag.err" &
+    process=$!
+    trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
+    window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila pixel drag$")
+    xdotool windowfocus "$window" mousemove --window "$window" 40 20 click 1
+    xdotool windowfocus "$window" mousemove --window "$window" 220 80 click 1
+    xdotool windowfocus "$window" key Escape
+    wait "$process"
+    trap - EXIT
+' sh "$work"
+[ ! -s "$work/drag.err" ]
+printf 'MOVE REQUESTED\nRESIZE REQUESTED\n' > "$work/drag.expected"
+cmp -s "$work/drag.expected" "$work/drag.out"
+printf 'PASS GUI pixel window drag requests: one native action per click\n'
+
+env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
     timeout 20s xvfb-run -a packages/gui/target/debug/gui --pixel-window-close \
     > "$work/close.out" 2> "$work/close.err"
 [ ! -s "$work/close.err" ]
