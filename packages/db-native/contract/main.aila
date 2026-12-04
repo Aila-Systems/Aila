@@ -1,0 +1,259 @@
+import { appendByte, byteAt, byteLength, freeze } from "std/bytes";
+import { Connection, ConnectionWork, Cursor, CursorMode, CursorWork, DbError, DbErrorCategory, DbKind,
+    DbValues, Registry, Statement, StatementWork, Transaction, TransactionWork } from "db";
+import { open } from "db_native";
+import { configure, createTableSql, deleteSql, insertSql, readMode, registerDriver, updateSql } from "./driver.aila";
+
+function expect(condition: bool, label: Bytes) {
+    if (condition) { return; }
+    let offset = 0;
+    while (offset < byteLength(label)) {
+        writeError(byteAt(label, offset));
+        offset = offset + 1;
+    }
+    writeError(10);
+    fail();
+}
+
+function expectCount(result: Result<i64, DbErrorCategory>, count: i64, label: Bytes) {
+    match result { Ok(value) { expect(value === count, label); } Err(reason) { expect(false, label); } }
+}
+
+function expectReason(result: Result<i64, DbErrorCategory>, wanted: DbErrorCategory, label: Bytes) {
+    match result { Err(reason) { expect(reason === wanted, label); } Ok(value) { expect(false, label); } }
+}
+
+function fixtureBlob() -> Bytes {
+    const bytes = Buffer.bytes(4);
+    appendByte(use bytes, 65);
+    appendByte(use bytes, 0);
+    appendByte(use bytes, 255);
+    appendByte(use bytes, 66);
+    return freeze(give bytes);
+}
+
+function setInsertValues(use values: DbValues, id: i64) {
+    (use values).clear();
+    (use values).addInteger(id);
+    (use values).addBool(id % 2 !== 0);
+    if (id === 2) {
+        (use values).addFloat(-2.5);
+        (use values).addText(Bytes(""));
+        (use values).addBytes(Bytes(""));
+        (use values).addText(Bytes("present"));
+    } else {
+        (use values).addFloat(1.25);
+        (use values).addText(Bytes("кошка 🐈"));
+        (use values).addBytes(fixtureBlob());
+        (use values).addNull();
+    }
+}
+
+class InsertRows {
+    start: i64;
+    count: i64;
+    rejectMissing: bool;
+
+    init(start: i64, count: i64, rejectMissing: bool) {
+        self.start = start;
+        self.count = count;
+        self.rejectMissing = rejectMissing;
+    }
+
+    public method run(use self, use statement: Statement, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const parameters = new DbValues(6);
+        if (self.rejectMissing) {
+            const missing = (use statement).execute(view parameters, use error);
+            expectReason(missing, DbErrorCategory.BindOrType, Bytes("bind rejects missing parameters"));
+        }
+        let index = 0;
+        while (index < self.count) {
+            setInsertValues(use parameters, self.start + index);
+            const outcome = (use statement).execute(view parameters, use error);
+            match outcome {
+                Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); }
+                Ok(affected) { expect(affected === 1, Bytes("insert affected rows")); }
+            }
+            index = index + 1;
+        }
+        return Result<i64, DbErrorCategory>.Ok(index);
+    }
+}
+
+impl StatementWork for InsertRows;
+
+class RunSql {
+    parameters: DbValues;
+
+    init(take parameters: DbValues) { self.parameters = give parameters; }
+
+    public method run(use self, use statement: Statement, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        return (use statement).execute(view self.parameters, use error);
+    }
+}
+
+impl StatementWork for RunSql;
+
+enum ReadStrategy { Complete, Early, TooSmall }
+
+function verifyRow(view row: DbValues, id: i64, edited: bool) {
+    expect(row.length() === 6 && row.integer(0) === id, Bytes("row id and width"));
+    expect(row.boolean(1) === (id % 2 !== 0), Bytes("bool round trip"));
+    if (id === 2) {
+        expect(row.number(2) === -2.5, Bytes("negative float round trip"));
+        expect(row.text(3) === Bytes("") && row.bytes(4) === Bytes(""), Bytes("empty text and BLOB"));
+        expect(row.text(5) === Bytes("present"), Bytes("nullable text when present"));
+    } else {
+        let title = Bytes("кошка 🐈");
+        if (id === 1 && edited) { title = Bytes("edited"); }
+        expect(row.number(2) === 1.25 && row.text(3) === title, Bytes("float and Unicode round trip"));
+        expect(row.bytes(4) === fixtureBlob() && row.kind(5) === DbKind.Null, Bytes("BLOB with zero byte and NULL"));
+    }
+}
+
+class ReadRows {
+    strategy: ReadStrategy;
+    edited: bool;
+    mode: CursorMode;
+
+    init(strategy: ReadStrategy, edited: bool, mode: CursorMode) {
+        self.strategy = strategy;
+        self.edited = edited;
+        self.mode = mode;
+    }
+
+    public method run(use self, use cursor: Cursor, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        expect(cursor.mode() === self.mode, Bytes("cursor mode"));
+        let rowCapacity = 6;
+        if (self.strategy === ReadStrategy.TooSmall) { rowCapacity = 1; }
+        const row = new DbValues(rowCapacity);
+        let count = 0;
+        while (self.strategy !== ReadStrategy.Early || count === 0) {
+            const next = (use cursor).next(use row, use error);
+            match next {
+                Err(reason) {
+                    if (self.strategy === ReadStrategy.TooSmall) {
+                        expect(row.length() === 0, Bytes("capacity failure publishes no row"));
+                    }
+                    return Result<i64, DbErrorCategory>.Err(reason);
+                }
+                Ok(found) {
+                    if (!found) { return Result<i64, DbErrorCategory>.Ok(count); }
+                    let id = count + 1;
+                    if (self.edited && count === 1) { id = 3; }
+                    verifyRow(view row, id, self.edited);
+                    count = count + 1;
+                }
+            }
+        }
+        return Result<i64, DbErrorCategory>.Ok(count);
+    }
+}
+
+impl CursorWork for ReadRows;
+
+class ReadStatement {
+    strategy: ReadStrategy;
+    edited: bool;
+
+    init(strategy: ReadStrategy, edited: bool) {
+        self.strategy = strategy;
+        self.edited = edited;
+    }
+
+    public method run(use self, use statement: Statement, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const parameters = new DbValues(0);
+        const mode = readMode();
+        const reader = new ReadRows(self.strategy, self.edited, mode);
+        return (use statement).query(view parameters, mode, use reader, use error);
+    }
+}
+
+impl StatementWork for ReadStatement;
+
+enum TransactionEnd { Commit, Rollback, Leave }
+
+class WriteInTransaction {
+    id: i64;
+    ending: TransactionEnd;
+
+    init(id: i64, ending: TransactionEnd) {
+        self.id = id;
+        self.ending = ending;
+    }
+
+    public method run(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const insert = new InsertRows(self.id, 1, false);
+        expectCount((use transaction).prepare(insertSql(), use insert, use error), 1, Bytes("transaction insert"));
+        if (self.ending === TransactionEnd.Leave) { return Result<i64, DbErrorCategory>.Ok(1); }
+        let ended = Result<bool, DbErrorCategory>.Err(DbErrorCategory.Driver);
+        if (self.ending === TransactionEnd.Commit) { ended = (use transaction).commit(use error); }
+        else { ended = (use transaction).rollback(use error); }
+        match ended {
+            Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); }
+            Ok(value) { expect(value, Bytes("transaction ended")); }
+        }
+        return Result<i64, DbErrorCategory>.Ok(1);
+    }
+}
+
+impl TransactionWork for WriteInTransaction;
+
+class RunContract {
+    init() {}
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const empty = new DbValues(0);
+        const schema = new RunSql(give empty);
+        expectCount((use connection).prepare(Bytes("DROP TABLE IF EXISTS aila_driver_contract"), use schema, use error),
+            0, Bytes("drop previous test table"));
+        expectCount((use connection).prepare(createTableSql(), use schema, use error), 0, Bytes("create test table"));
+        const insert = new InsertRows(1, 2, true);
+        expectCount((use connection).prepare(insertSql(), use insert, use error), 2, Bytes("repeat prepared insert"));
+        const duplicate = new InsertRows(1, 1, false);
+        expectReason((use connection).prepare(insertSql(), use duplicate, use error), DbErrorCategory.Constraint, Bytes("duplicate key"));
+        expect(byteLength(error.message()) > 0, Bytes("constraint has safe diagnostic"));
+
+        const ordered = Bytes("SELECT id, enabled, score, title, payload, optional_text FROM aila_driver_contract ORDER BY id");
+        const early = new ReadStatement(ReadStrategy.Early, false);
+        expectCount((use connection).prepare(ordered, use early, use error), 1, Bytes("early cursor exit"));
+        const tooSmall = new ReadStatement(ReadStrategy.TooSmall, false);
+        expectReason((use connection).prepare(ordered, use tooSmall, use error), DbErrorCategory.Capacity, Bytes("row exceeds capacity"));
+        const all = new ReadStatement(ReadStrategy.Complete, false);
+        expectCount((use connection).prepare(ordered, use all, use error), 2, Bytes("read all after early exit and error"));
+
+        const commit = new WriteInTransaction(3, TransactionEnd.Commit);
+        expectCount((use connection).begin(use commit, use error), 1, Bytes("explicit commit"));
+        const rollback = new WriteInTransaction(4, TransactionEnd.Rollback);
+        expectCount((use connection).begin(use rollback, use error), 1, Bytes("explicit rollback"));
+        const leave = new WriteInTransaction(5, TransactionEnd.Leave);
+        expectCount((use connection).begin(use leave, use error), 1, Bytes("rollback on scope exit"));
+
+        const changes = new DbValues(2);
+        (use changes).addText(Bytes("edited"));
+        (use changes).addInteger(1);
+        const update = new RunSql(give changes);
+        expectCount((use connection).prepare(updateSql(), use update, use error), 1, Bytes("update by id"));
+        const keys = new DbValues(1);
+        (use keys).addInteger(2);
+        const delete = new RunSql(give keys);
+        expectCount((use connection).prepare(deleteSql(), use delete, use error), 1, Bytes("delete by id"));
+        const finalRows = new ReadStatement(ReadStrategy.Complete, true);
+        expectCount((use connection).prepare(ordered, use finalRows, use error), 2, Bytes("committed, rolled back and deleted rows"));
+        expectCount((use connection).prepare(Bytes("DROP TABLE aila_driver_contract"), use schema, use error),
+            0, Bytes("drop test table"));
+        return Result<i64, DbErrorCategory>.Ok(1);
+    }
+}
+
+impl ConnectionWork for RunContract;
+
+const registry = new Registry(1);
+const registration = registerDriver(use registry, Bytes("database"));
+match registration { Ok(value) { expect(value, Bytes("register driver")); } Err(reason) { expect(false, Bytes("register driver")); } }
+const config = configure();
+const work = new RunContract();
+const error = new DbError();
+const result = open(view registry, view config, use work, use error);
+expectCount(result, 1, Bytes("open and run driver contract"));
+write("PASS shared SQL driver contract\n");

@@ -35,3 +35,5 @@ for profile in debug release; do
     if [ "$profile" = release ]; then flag=--release; fi
     "$root/native/aila" test ${flag:+"$flag"} --manifest-path "$work/aila.toml" --target-dir "$work/build"
 done
+
+sh packages/db-native/contract/check.sh sqlite "$library"
