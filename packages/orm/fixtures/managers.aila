@@ -1,7 +1,7 @@
 import { Connection, ConnectionWork, CursorMode, DbError, DbErrorCategory, DbValues, Registry, Statement,
     StatementWork, Transaction, TransactionWork } from "db";
 import { open } from "db_native";
-import { DataManager, EntityManager, EntityRows, MappingError, SelectQuery, SqlDialect } from "orm";
+import { DataManager, EntityManager, EntityRows, EntitySchema, MappingError, SelectQuery, SqlDialect } from "orm";
 import { Customer, customerSchema } from "../fixtures/customer.aila";
 import { configure, readMode, registerDriver } from "./driver.aila";
 
@@ -17,6 +17,18 @@ function state(result: Result<bool, DbErrorCategory>, expected: bool) {
 
 function mapped(result: Result<bool, MappingError>) {
     match result { Ok(value) { expect(value); } Err(reason) { fail(); } }
+}
+
+function failed(result: Result<i64, DbErrorCategory>, category: DbErrorCategory) {
+    match result { Err(reason) { expect(reason === category); } Ok(value) { fail(); } }
+}
+
+function openFixture(use work: ConnectionWork, use error: DbError) -> Result<i64, DbErrorCategory> {
+    const config = configure();
+    const registry = new Registry(1);
+    const registered = registerDriver(use registry, Bytes("database"));
+    match registered { Ok(value) { expect(value); } Err(reason) { fail(); } }
+    return open(view registry, view config, use work, use error);
 }
 
 class FixtureSql {
@@ -60,7 +72,7 @@ class MixedTransaction {
         const replacement = new Customer(1, Bytes("ORM edit"), 0, Option<Bytes>.None);
         count(facade.saveIn(use transaction, view schema, view replacement, use error), 1);
         state(facade.loadIn(use transaction, view schema, view key, use loaded, use error), true);
-        expect(loaded.name() === Bytes("ORM edit"));
+        expect(loaded.name() === Bytes("ORM edit") && loaded.version() === 1);
 
         const second = new Customer(2, Bytes("temporary"), 0, Option<Bytes>.None);
         count(manager.insert(use transaction, view schema, view second, use error), 1);
@@ -74,6 +86,51 @@ class MixedTransaction {
 }
 
 impl TransactionWork for MixedTransaction;
+
+class ConcurrentEdit {
+    dialect: SqlDialect;
+    mode: CursorMode;
+
+    init(dialect: SqlDialect, mode: CursorMode) { self.dialect = dialect; self.mode = mode; }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const schema = customerSchema();
+        mapped((use schema).seal());
+        const manager = new DataManager(self.dialect, self.mode, 800, 16);
+        const key = new DbValues(1);
+        (use key).addInteger(83);
+        const original = new Customer(0, Bytes(""), 0, Option<Bytes>.None);
+        state(manager.load(use connection, view schema, view key, use original, use error), true);
+        expect(original.name() === Bytes("shared") && original.version() === 4);
+        const changed = new Customer(original.id(), Bytes("second connection"), original.version(), original.note());
+        return manager.save(use connection, view schema, view changed, use error);
+    }
+}
+
+impl ConnectionWork for ConcurrentEdit;
+
+class ConflictedTransaction {
+    stale: Customer;
+    dialect: SqlDialect;
+    mode: CursorMode;
+
+    init(take stale: Customer, dialect: SqlDialect, mode: CursorMode) {
+        self.stale = give stale;
+        self.dialect = dialect;
+        self.mode = mode;
+    }
+
+    public method run(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const schema = customerSchema();
+        mapped((use schema).seal());
+        const manager = new EntityManager(self.dialect, self.mode, 800, 16);
+        const temporary = new Customer(89, Bytes("should roll back"), 0, Option<Bytes>.None);
+        count(manager.insert(use transaction, view schema, view temporary, use error), 1);
+        return manager.update(use transaction, view schema, view self.stale, use error);
+    }
+}
+
+impl TransactionWork for ConflictedTransaction;
 
 class ManagerRoundtrip {
     dialect: SqlDialect;
@@ -91,7 +148,39 @@ class ManagerRoundtrip {
         mapped((use schema).seal());
         const customer = new Customer(0, Bytes(""), 0, Option<Bytes>.None);
         mapped(self.detached.decode(0, view schema, use customer));
-        expect(customer.id() === 81 && customer.name() === Bytes("saved"));
+        expect(customer.id() === 81 && customer.name() === Bytes("saved") && customer.version() === 1);
+    }
+
+    public method checkVersions(view self, use connection: Connection, view schema: EntitySchema,
+        use error: DbError) io {
+        const manager = new DataManager(self.dialect, self.mode, 800, 16);
+        const original = new Customer(83, Bytes("shared"), 4, Option<Bytes>.None);
+        count(manager.create(use connection, view schema, view original, use error), 1);
+        const key = new DbValues(1);
+        (use key).addInteger(83);
+        const stale = new Customer(0, Bytes(""), 0, Option<Bytes>.None);
+        state(manager.load(use connection, view schema, view key, use stale, use error), true);
+        expect(stale.version() === 4);
+        const other = new ConcurrentEdit(self.dialect, self.mode);
+        count(openFixture(use other, use error), 1);
+        failed(manager.save(use connection, view schema, view stale, use error), DbErrorCategory.BusyOrConflict);
+        expect(error.message() === Bytes("entity key or version changed"));
+        failed(manager.remove(use connection, view schema, view stale, use error), DbErrorCategory.BusyOrConflict);
+
+        const transaction = new ConflictedTransaction(give stale, self.dialect, self.mode);
+        failed((use connection).begin(use transaction, use error), DbErrorCategory.BusyOrConflict);
+        const loaded = new Customer(0, Bytes(""), 0, Option<Bytes>.None);
+        state(manager.load(use connection, view schema, view key, use loaded, use error), true);
+        expect(loaded.name() === Bytes("second connection") && loaded.version() === 5);
+        count(manager.remove(use connection, view schema, view loaded, use error), 1);
+        (use key).clear();
+        (use key).addInteger(89);
+        state(manager.load(use connection, view schema, view key, use loaded, use error), false);
+
+        const maximum = new Customer(84, Bytes("last version"), 9223372036854775807i64, Option<Bytes>.None);
+        count(manager.create(use connection, view schema, view maximum, use error), 1);
+        failed(manager.save(use connection, view schema, view maximum, use error), DbErrorCategory.BindOrType);
+        count(manager.remove(use connection, view schema, view maximum, use error), 1);
     }
 
     public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
@@ -121,6 +210,7 @@ class ManagerRoundtrip {
         count(facade.create(use connection, view schema, view removed, use error), 1);
         count(facade.remove(use connection, view schema, view removed, use error), 1);
 
+        self.checkVersions(use connection, view schema, use error);
         const all = new SelectQuery(0, 0);
         const bounded = new EntityRows(4, 0);
         const failed = facade.loadList(use connection, view schema, view all, use bounded, use error);
@@ -137,11 +227,8 @@ const config = configure();
 let dialect = SqlDialect.SQLite;
 if (config.driver() === Bytes("postgres")) { dialect = SqlDialect.PostgreSQL; }
 if (config.driver() === Bytes("mysql")) { dialect = SqlDialect.MySQL; }
-const registry = new Registry(1);
-const registered = registerDriver(use registry, Bytes("database"));
-match registered { Ok(value) { expect(value); } Err(reason) { fail(); } }
 const work = new ManagerRoundtrip(dialect, readMode());
 const error = new DbError();
-count(open(view registry, view config, use work, use error), 1);
+count(openFixture(use work, use error), 1);
 work.checkDetached();
-write("PASS ORM transaction facades and detached rows\n");
+write("PASS ORM transaction facades, detached rows and version conflicts\n");

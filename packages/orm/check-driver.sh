@@ -26,6 +26,11 @@ for fixture in query-page managers; do
         flag=
         if [ "$profile" = release ]; then flag=--release; fi
         native/aila build ${flag:+"$flag"} --manifest-path "$work/aila.toml" --target-dir "$work/build-$fixture"
-        "$work/build-$fixture/$profile/db-contract" "$@"
+        binary="$work/build-$fixture/$profile/db-contract"
+        if [ "$driver" = sqlite ] && [ "$fixture" = managers ]; then
+            "$binary" "$work/managers-$profile.sqlite"
+        else
+            "$binary" "$@"
+        fi
     done
 done
