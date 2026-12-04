@@ -1,0 +1,239 @@
+import { Connection, ConnectionWork, CursorMode, DbError, DbErrorCategory, DbKind, DbValues, Registry, Statement,
+    StatementWork, Transaction, TransactionWork } from "db";
+import { open } from "db_native";
+import { Cardinality, DataManager, EntityMapper, EntitySchema, FetchPage, FetchPlan, MappingError,
+    RelationState, SelectQuery, SqlDialect } from "orm";
+import { configure, readMode, registerDriver } from "./driver.aila";
+
+function expect(ok: bool) { if (!ok) { fail(); } }
+
+function mapped(result: Result<bool, MappingError>) {
+    match result { Ok(value) { expect(value); } Err(reason) { fail(); } }
+}
+
+function added(result: Result<i64, MappingError>) {
+    match result { Ok(value) {} Err(reason) { fail(); } }
+}
+
+function count(result: Result<i64, DbErrorCategory>, expected: i64) {
+    match result { Ok(value) { expect(value === expected); } Err(reason) { fail(); } }
+}
+
+function failed(result: Result<i64, DbErrorCategory>, expected: DbErrorCategory) {
+    match result { Err(reason) { expect(reason === expected); } Ok(value) { fail(); } }
+}
+
+function limit(use query: SelectQuery, length: i64, offset: i64) {
+    const result = (use query).page(length, offset);
+    match result { Ok(value) { expect(value); } Err(reason) { fail(); } }
+}
+
+function ordersSchema() -> EntitySchema {
+    const schema = new EntitySchema(Bytes("fetch_orders"), 3, 0);
+    added((use schema).addColumn(Bytes("id"), DbKind.Integer, false));
+    added((use schema).addColumn(Bytes("customer_id"), DbKind.Integer, false));
+    added((use schema).addColumn(Bytes("title"), DbKind.Text, false));
+    mapped((use schema).setPrimaryKey(Bytes("id")));
+    mapped((use schema).seal());
+    return give schema;
+}
+
+function repsSchema() -> EntitySchema {
+    const schema = new EntitySchema(Bytes("fetch_reps"), 2, 0);
+    added((use schema).addColumn(Bytes("id"), DbKind.Integer, false));
+    added((use schema).addColumn(Bytes("name"), DbKind.Text, false));
+    mapped((use schema).setPrimaryKey(Bytes("id")));
+    mapped((use schema).seal());
+    return give schema;
+}
+
+function clientsSchema(view orders: EntitySchema, view reps: EntitySchema) -> EntitySchema {
+    const schema = new EntitySchema(Bytes("fetch_clients"), 3, 2);
+    added((use schema).addColumn(Bytes("id"), DbKind.Integer, false));
+    added((use schema).addColumn(Bytes("name"), DbKind.Text, false));
+    added((use schema).addColumn(Bytes("rep_id"), DbKind.Integer, true));
+    mapped((use schema).setPrimaryKey(Bytes("id")));
+    added((use schema).addRelation(Bytes("orders"), Cardinality.OneToMany, Bytes("id"), view orders, Bytes("customer_id")));
+    added((use schema).addRelation(Bytes("rep"), Cardinality.ManyToOne, Bytes("rep_id"), view reps, Bytes("id")));
+    mapped((use schema).seal());
+    return give schema;
+}
+
+class Client {
+    id: i64;
+    name: Bytes;
+    rep: Option<i64>;
+
+    init() { self.id = 0; self.name = Bytes(""); self.rep = Option<i64>.None; }
+
+    public method check(view self) { expect(self.id === 2 && self.name === Bytes("two")); }
+
+    public method encode(view self, use row: DbValues) -> Result<bool, MappingError> {
+        (use row).addInteger(self.id);
+        (use row).addText(self.name);
+        const rep = self.rep;
+        match rep {
+            Some(id) { (use row).addInteger(id); }
+            None { (use row).addNull(); }
+        }
+        return Result<bool, MappingError>.Ok(true);
+    }
+
+    public method decode(use self, view row: DbValues) -> Result<bool, MappingError> {
+        self.id = row.integer(0);
+        self.name = row.text(1);
+        self.rep = Option<i64>.None;
+        if (row.kind(2) !== DbKind.Null) { self.rep = Option<i64>.Some(row.integer(2)); }
+        return Result<bool, MappingError>.Ok(true);
+    }
+}
+
+impl EntityMapper for Client;
+
+class Raw {
+    init() {}
+
+    public method run(use self, use statement: Statement, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const parameters = new DbValues(0);
+        return (use statement).execute(view parameters, use error);
+    }
+}
+
+impl StatementWork for Raw;
+
+class EmptyFetch {
+    dialect: SqlDialect;
+    mode: CursorMode;
+
+    init(dialect: SqlDialect, mode: CursorMode) { self.dialect = dialect; self.mode = mode; }
+
+    public method run(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const orders = ordersSchema();
+        const reps = repsSchema();
+        const clients = clientsSchema(view orders, view reps);
+        const plan = new FetchPlan(Bytes("empty"), 0, 1, 3);
+        mapped((use plan).include(view clients, Bytes("orders"), view orders));
+        const query = new SelectQuery(0, 0);
+        limit(use query, 0, 0);
+        const page = new FetchPage(0, 0, 0, 3);
+        const manager = new DataManager(self.dialect, self.mode, 800, 2);
+        count(manager.fetchIn(use transaction, view clients, view query, view plan, use page, use error), 0);
+        expect(page.queryCount() === 1 && page.length() === 0);
+        const rolled = (use transaction).rollback(use error);
+        match rolled { Ok(value) { expect(value); } Err(reason) { fail(); } }
+        return Result<i64, DbErrorCategory>.Ok(0);
+    }
+}
+
+impl TransactionWork for EmptyFetch;
+
+class FetchFixture {
+    dialect: SqlDialect;
+    mode: CursorMode;
+    page: FetchPage;
+
+    init(dialect: SqlDialect, mode: CursorMode) {
+        self.dialect = dialect;
+        self.mode = mode;
+        self.page = new FetchPage(5, 24, 80, 3);
+    }
+
+    public method checkDetached(view self) {
+        const orders = ordersSchema();
+        const reps = repsSchema();
+        const clients = clientsSchema(view orders, view reps);
+        const row = new DbValues(3);
+        expect(self.page.planName() === Bytes("clients with orders and reps"));
+        expect(self.page.queryCount() === 7 && self.page.length() === 5);
+        let index = 0;
+        while (index < self.page.length()) {
+            expect(self.page.copyRoot(index, use row) && row.integer(0) === index + 2);
+            index = index + 1;
+        }
+        expect(self.page.relatedCount(0, Bytes("orders")) === 2);
+        expect(self.page.copyRelated(0, Bytes("orders"), 1, use row) && row.integer(0) === 22 && row.integer(1) === 2);
+        expect(self.page.relatedCount(1, Bytes("orders")) === 0);
+        expect(self.page.relationState(1, Bytes("orders")) === RelationState.Loaded);
+        expect(self.page.relatedCount(2, Bytes("orders")) === 1 && self.page.relatedCount(4, Bytes("orders")) === 3);
+        expect(self.page.relationState(0, Bytes("rep")) === RelationState.Loaded);
+        expect(self.page.copyRelated(0, Bytes("rep"), 0, use row) && row.text(1) === Bytes("shared"));
+        expect(self.page.copyRelated(3, Bytes("rep"), 0, use row) && row.text(1) === Bytes("shared"));
+        expect(self.page.relationState(1, Bytes("rep")) === RelationState.Null);
+        expect(self.page.relationState(4, Bytes("rep")) === RelationState.Null);
+        expect(self.page.relationState(2, Bytes("unused")) === RelationState.Unloaded);
+        const client = new Client();
+        mapped(self.page.decodeRoot(0, view clients, use client));
+        client.check();
+        expect(self.page.queryCount() === 7);
+    }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const raw = new Raw();
+        count((use connection).prepare(Bytes("DROP TABLE IF EXISTS fetch_orders"), use raw, use error), 0);
+        count((use connection).prepare(Bytes("DROP TABLE IF EXISTS fetch_clients"), use raw, use error), 0);
+        count((use connection).prepare(Bytes("DROP TABLE IF EXISTS fetch_reps"), use raw, use error), 0);
+        count((use connection).prepare(Bytes("CREATE TABLE fetch_reps (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"), use raw, use error), 0);
+        count((use connection).prepare(Bytes("CREATE TABLE fetch_clients (id INTEGER PRIMARY KEY, name TEXT NOT NULL, rep_id INTEGER REFERENCES fetch_reps(id))"), use raw, use error), 0);
+        count((use connection).prepare(Bytes("CREATE TABLE fetch_orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES fetch_clients(id), title TEXT NOT NULL)"), use raw, use error), 0);
+        count((use connection).prepare(Bytes("INSERT INTO fetch_reps VALUES (100,'shared'),(101,'solo')"), use raw, use error), 2);
+        count((use connection).prepare(Bytes("INSERT INTO fetch_clients VALUES (1,'one',NULL),(2,'two',100),(3,'three',NULL),(4,'four',101),(5,'five',100),(6,'six',NULL),(7,'seven',NULL)"), use raw, use error), 7);
+        count((use connection).prepare(Bytes("INSERT INTO fetch_orders VALUES (11,1,'outside'),(22,2,'second'),(21,2,'first'),(41,4,'first'),(61,6,'first'),(62,6,'second'),(63,6,'third'),(71,7,'outside')"), use raw, use error), 8);
+
+        const orders = ordersSchema();
+        const reps = repsSchema();
+        const clients = clientsSchema(view orders, view reps);
+        const query = new SelectQuery(0, 0);
+        limit(use query, 5, 1);
+        const full = new FetchPlan(Bytes("clients with orders and reps"), 0, 2, 5);
+        mapped((use full).include(view clients, Bytes("orders"), view orders));
+        mapped((use full).include(view clients, Bytes("rep"), view reps));
+        const manager = new DataManager(self.dialect, self.mode, 800, 2);
+        count(manager.fetch(use connection, view clients, view query, view full, use self.page, use error), 5);
+
+        const partial = new FetchPlan(Bytes("client names and orders"), 1, 1, 3);
+        mapped((use partial).select(Bytes("name")));
+        const orderFields = new List<Bytes> (1);
+        (use orderFields).append(Bytes("title"));
+        mapped((use partial).includeColumns(view clients, Bytes("orders"), view orders, view orderFields));
+        const projection = new FetchPage(5, 24, 80, 3);
+        count(manager.fetch(use connection, view clients, view query, view partial, use projection, use error), 5);
+        const row = new DbValues(3);
+        expect(projection.columnCount() === 1 && projection.columnName(0) === Bytes("name"));
+        expect(projection.copyRoot(0, use row) && row.length() === 1 && row.text(0) === Bytes("two"));
+        expect(projection.relationState(0, Bytes("rep")) === RelationState.Unloaded);
+        expect(projection.copyRelated(0, Bytes("orders"), 0, use row) && row.length() === 1 && row.text(0) === Bytes("first"));
+        const client = new Client();
+        const readOnly = projection.decodeRoot(0, view clients, use client);
+        match readOnly { Err(reason) { expect(reason === MappingError.ReadOnlyProjection); } Ok(value) { fail(); } }
+        expect(projection.queryCount() === 4);
+
+        const invalid = new FetchPlan(Bytes("bad"), 1, 0, 0);
+        mapped((use invalid).select(Bytes("invalid")));
+        failed(manager.fetch(use connection, view clients, view query, view invalid, use projection, use error), DbErrorCategory.BindOrType);
+        expect(projection.queryCount() === 4 && projection.planName() === Bytes("client names and orders"));
+        const small = new FetchPage(5, 1, 80, 3);
+        failed(manager.fetch(use connection, view clients, view query, view full, use small, use error), DbErrorCategory.Capacity);
+        expect(small.length() === 0);
+        const empty = new EmptyFetch(self.dialect, self.mode);
+        count((use connection).begin(use empty, use error), 0);
+
+        count((use connection).prepare(Bytes("DROP TABLE fetch_orders"), use raw, use error), 0);
+        count((use connection).prepare(Bytes("DROP TABLE fetch_clients"), use raw, use error), 0);
+        return (use connection).prepare(Bytes("DROP TABLE fetch_reps"), use raw, use error);
+    }
+}
+
+impl ConnectionWork for FetchFixture;
+
+const config = configure();
+let dialect = SqlDialect.SQLite;
+if (config.driver() === Bytes("postgres")) { dialect = SqlDialect.PostgreSQL; }
+if (config.driver() === Bytes("mysql")) { dialect = SqlDialect.MySQL; }
+const registry = new Registry(1);
+const registered = registerDriver(use registry, Bytes("database"));
+match registered { Ok(value) { expect(value); } Err(reason) { fail(); } }
+const work = new FetchFixture(dialect, readMode());
+const error = new DbError();
+count(open(view registry, view config, use work, use error), 0);
+work.checkDetached();
+write("PASS ORM FetchPlan with projections and bounded relation queries\n");

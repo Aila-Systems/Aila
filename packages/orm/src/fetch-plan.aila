@@ -1,0 +1,249 @@
+import { appendByte, appendBytes, byteLength, freeze } from "std/bytes";
+import { DbKind, DbValues } from "db";
+import { SqlDialect, appendIdentifier, appendPlaceholder } from "./dialect.aila";
+import { Cardinality, EntitySchema, MappingError } from "./schema.aila";
+import { QueryError } from "./query.aila";
+
+record FetchRelation {
+    name: Bytes, kind: Cardinality, source: Bytes, sourceKind: DbKind, table: Bytes, target: Bytes, key: Bytes, first: i64, width: i64
+}
+
+record FetchColumn { name: Bytes, kind: DbKind, nullable: bool }
+
+function qualified(use sql: Buffer<Byte>, dialect: SqlDialect, alias: Bytes, column: Bytes) {
+    appendBytes(use sql, alias);
+    appendByte(use sql, 46);
+    appendIdentifier(use sql, dialect, column);
+}
+
+export class FetchPlan {
+    name: Bytes;
+    rootTable: Bytes;
+    columns: List<Bytes>;
+    relations: List<FetchRelation>;
+    targetColumns: List<FetchColumn>;
+    columnLimit: i64;
+    relationLimit: i64;
+    targetLimit: i64;
+
+    init(name: Bytes, columns: i64, relations: i64, relatedColumns: i64) {
+        if (byteLength(name) === 0 || columns < 0 || relations < 0 || relatedColumns < 0) { throw -22; }
+        self.name = name;
+        self.rootTable = Bytes("");
+        self.columns = new List<Bytes> (columns);
+        self.relations = new List<FetchRelation> (relations);
+        self.targetColumns = new List<FetchColumn> (relatedColumns);
+        self.columnLimit = columns;
+        self.relationLimit = relations;
+        self.targetLimit = relatedColumns;
+    }
+
+    public method name(view self) -> Bytes { return self.name; }
+    public method full(view self) -> bool { return self.columns.length() === 0; }
+    public method visibleColumns(view self, view schema: EntitySchema) -> i64 {
+        if (self.full()) { return schema.columnCount(); }
+        return self.columns.length();
+    }
+
+    public method relationCount(view self) -> i64 { return self.relations.length(); }
+    public method relationName(view self, relation: i64) -> Bytes { return self.relations.at(relation).name; }
+    public method relationKind(view self, relation: i64) -> Cardinality { return self.relations.at(relation).kind; }
+    public method relationWidth(view self, relation: i64) -> i64 { return self.relations.at(relation).width; }
+
+    public method select(use self, column: Bytes) -> Result<bool, MappingError> {
+        if (byteLength(column) === 0) { return Result<bool, MappingError>.Err(MappingError.InvalidIdentifier); }
+        let index = 0;
+        while (index < self.columns.length()) {
+            if (self.columns.at(index) === column) { return Result<bool, MappingError>.Err(MappingError.DuplicateMapping); }
+            index = index + 1;
+        }
+        if (self.columns.length() === self.columnLimit) { return Result<bool, MappingError>.Err(MappingError.Capacity); }
+        (use self.columns).append(column);
+        return Result<bool, MappingError>.Ok(true);
+    }
+
+    public method includeColumns(use self, view root: EntitySchema, relation: Bytes,
+        view target: EntitySchema, view columns: List<Bytes>) -> Result<bool, MappingError> {
+        if (!root.sealed() || !target.sealed()) { return Result<bool, MappingError>.Err(MappingError.Unsealed); }
+        const index = root.findRelation(relation);
+        if (index < 0 || target.table() !== root.relationTargetTable(index) ||
+            (self.relations.length() > 0 && root.table() !== self.rootTable)) {
+            return Result<bool, MappingError>.Err(MappingError.InvalidRelation);
+        }
+        let existing = 0;
+        while (existing < self.relations.length()) {
+            if (self.relations.at(existing).name === relation) {
+                return Result<bool, MappingError>.Err(MappingError.DuplicateMapping);
+            }
+            existing = existing + 1;
+        }
+        const targetColumn = root.relationTargetColumn(index);
+        const link = target.findColumn(targetColumn);
+        const source = root.relationSource(index);
+        const kind = root.relationKind(index);
+        if (link < 0 || target.columnKind(link) !== root.columnKind(source) ||
+            (kind === Cardinality.ManyToOne && link !== target.primaryKey())) {
+            return Result<bool, MappingError>.Err(MappingError.InvalidRelation);
+        }
+        let width = columns.length();
+        if (width === 0) { width = target.columnCount(); }
+        if (self.relations.length() === self.relationLimit || width > self.targetLimit - self.targetColumns.length()) {
+            return Result<bool, MappingError>.Err(MappingError.Capacity);
+        }
+        const indices = new List<i64> (width);
+        let ordinal = 0;
+        while (ordinal < width) {
+            let column = ordinal;
+            if (columns.length() > 0) {
+                column = target.findColumn(columns.at(ordinal));
+                if (column < 0) { return Result<bool, MappingError>.Err(MappingError.UnknownColumn); }
+                let previous = 0;
+                while (previous < ordinal) {
+                    if (indices.at(previous) === column) { return Result<bool, MappingError>.Err(MappingError.DuplicateMapping); }
+                    previous = previous + 1;
+                }
+            }
+            (use indices).append(column);
+            ordinal = ordinal + 1;
+        }
+        const first = self.targetColumns.length();
+        ordinal = 0;
+        while (ordinal < width) {
+            const column = indices.at(ordinal);
+            (use self.targetColumns).append(FetchColumn { name: target.columnName(column), kind: target.columnKind(column),
+                nullable: target.columnNullable(column) });
+            ordinal = ordinal + 1;
+        }
+        self.rootTable = root.table();
+        (use self.relations).append(FetchRelation { name: relation, kind: kind, source: root.columnName(source),
+            sourceKind: root.columnKind(source), table: target.table(), target: targetColumn,
+            key: target.columnName(target.primaryKey()), first: first, width: width });
+        return Result<bool, MappingError>.Ok(true);
+    }
+
+    public method include(use self, view root: EntitySchema, relation: Bytes, view target: EntitySchema) -> Result<bool, MappingError> {
+        const columns = new List<Bytes> (0);
+        return (use self).includeColumns(view root, relation, view target, view columns);
+    }
+
+    method copyFrom(use self, view source: FetchPlan) {
+        self.rootTable = source.rootTable;
+        let index = 0;
+        while (index < source.columns.length()) { (use self.columns).append(source.columns.at(index)); index = index + 1; }
+        index = 0;
+        while (index < source.relations.length()) { (use self.relations).append(source.relations.at(index)); index = index + 1; }
+        index = 0;
+        while (index < source.targetColumns.length()) {
+            (use self.targetColumns).append(source.targetColumns.at(index));
+            index = index + 1;
+        }
+    }
+
+    public method snapshot(view self) -> FetchPlan {
+        const copy = new FetchPlan(self.name, self.columns.length(), self.relations.length(), self.targetColumns.length());
+        (use copy).copyFrom(view self);
+        return give copy;
+    }
+
+    public method rootColumns(view self, view schema: EntitySchema, use indices: List<i64>) -> Result<i64, MappingError> {
+        if (!schema.sealed()) { return Result<i64, MappingError>.Err(MappingError.Unsealed); }
+        if (self.relations.length() > 0 && schema.table() !== self.rootTable) {
+            return Result<i64, MappingError>.Err(MappingError.InvalidRelation);
+        }
+        let index = 0;
+        while (index < self.relations.length()) {
+            const relation = self.relations.at(index);
+            const mapped = schema.findRelation(relation.name);
+            if (mapped < 0 || schema.relationKind(mapped) !== relation.kind || schema.relationTargetTable(mapped) !== relation.table ||
+                schema.relationTargetColumn(mapped) !== relation.target ||
+                schema.columnName(schema.relationSource(mapped)) !== relation.source ||
+                schema.columnKind(schema.relationSource(mapped)) !== relation.sourceKind) {
+                return Result<i64, MappingError>.Err(MappingError.InvalidRelation);
+            }
+            index = index + 1;
+        }
+        let width = self.columns.length();
+        if (self.full()) { width = schema.columnCount(); }
+        let key = -1;
+        index = 0;
+        while (index < width) {
+            let column = index;
+            if (!self.full()) { column = schema.findColumn(self.columns.at(index)); }
+            if (column < 0) { return Result<i64, MappingError>.Err(MappingError.UnknownColumn); }
+            (use indices).append(column);
+            if (column === schema.primaryKey()) { key = index; }
+            index = index + 1;
+        }
+        if (key < 0 && self.relations.length() > 0) {
+            key = width;
+            (use indices).append(schema.primaryKey());
+        }
+        return Result<i64, MappingError>.Ok(key);
+    }
+
+    public method checkRelated(view self, relationIndex: i64, view row: DbValues) -> Result<bool, MappingError> {
+        const relation = self.relations.at(relationIndex);
+        if (row.length() !== relation.width + 1) { return Result<bool, MappingError>.Err(MappingError.WrongWidth); }
+        let index = 0;
+        while (index < relation.width) {
+            const column = self.targetColumns.at(relation.first + index);
+            const kind = row.kind(index + 1);
+            if (kind === DbKind.Null) {
+                if (!column.nullable) { return Result<bool, MappingError>.Err(MappingError.UnexpectedNull); }
+            } else if (kind !== column.kind) {
+                return Result<bool, MappingError>.Err(MappingError.WrongKind);
+            }
+            index = index + 1;
+        }
+        return Result<bool, MappingError>.Ok(true);
+    }
+
+    public method relatedSql(view self, index: i64, dialect: SqlDialect, rootKey: Bytes,
+        count: i64, sqlCapacity: i64) -> Result<Bytes, QueryError> {
+        const relation = self.relations.at(index);
+        const sql = Buffer.bytes(sqlCapacity);
+        const root = Bytes("r");
+        const target = Bytes("t");
+        try {
+            appendBytes(use sql, Bytes("SELECT "));
+            qualified(use sql, dialect, root, rootKey);
+            let column = 0;
+            while (column < relation.width) {
+                appendBytes(use sql, Bytes(", "));
+                qualified(use sql, dialect, target, self.targetColumns.at(relation.first + column).name);
+                column = column + 1;
+            }
+            appendBytes(use sql, Bytes(" FROM "));
+            appendIdentifier(use sql, dialect, self.rootTable);
+            appendBytes(use sql, Bytes(" AS r INNER JOIN "));
+            appendIdentifier(use sql, dialect, relation.table);
+            appendBytes(use sql, Bytes(" AS t ON "));
+            if (relation.kind === Cardinality.ManyToOne) {
+                qualified(use sql, dialect, target, relation.target);
+                appendBytes(use sql, Bytes(" = "));
+                qualified(use sql, dialect, root, relation.source);
+            } else {
+                qualified(use sql, dialect, root, relation.source);
+                appendBytes(use sql, Bytes(" = "));
+                qualified(use sql, dialect, target, relation.target);
+            }
+            appendBytes(use sql, Bytes(" WHERE "));
+            qualified(use sql, dialect, root, rootKey);
+            appendBytes(use sql, Bytes(" IN ("));
+            let parameter = 0;
+            while (parameter < count) {
+                if (parameter > 0) { appendBytes(use sql, Bytes(", ")); }
+                appendPlaceholder(use sql, dialect, parameter + 1);
+                parameter = parameter + 1;
+            }
+            appendBytes(use sql, Bytes(") ORDER BY "));
+            qualified(use sql, dialect, root, rootKey);
+            appendBytes(use sql, Bytes(", "));
+            qualified(use sql, dialect, target, relation.key);
+            return Result<Bytes, QueryError>.Ok(freeze(give sql));
+        } catch (reason) {
+            if (reason === -28) { return Result<Bytes, QueryError>.Err(QueryError.Capacity); }
+            throw reason;
+        }
+    }
+}

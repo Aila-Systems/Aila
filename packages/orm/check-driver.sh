@@ -20,7 +20,7 @@ mkdir -p "$work/fixtures" "$work/src"
 cp packages/orm/fixtures/customer.aila "$work/fixtures/"
 printf '%s\n' 'export { EntityMapper, EntitySchema, MappingError } from "orm";' > "$work/src/lib.aila"
 
-for fixture in query-page managers; do
+for fixture in query-page managers fetch; do
     sh packages/db-native/contract/stage.sh "$driver" "$library" "$work" "packages/orm/fixtures/$fixture.aila" orm
     for profile in debug release; do
         flag=

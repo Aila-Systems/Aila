@@ -1,0 +1,226 @@
+import { Connection, CursorMode, DbError, DbErrorCategory, DbKind, DbValues, Transaction, TransactionWork } from "db";
+import { SqlDialect } from "./dialect.aila";
+import { mappingFailure, queryFailure, report } from "./diagnostics.aila";
+import { FetchPage } from "./fetch-page.aila";
+import { FetchPlan } from "./fetch-plan.aila";
+import { Operation, OperationKind, commitResult } from "./operation.aila";
+import { ManagerOptions } from "./manager-options.aila";
+import { QueryError, SelectQuery } from "./query.aila";
+import { EntitySchema } from "./schema.aila";
+
+record FetchSettings {
+    dialect: SqlDialect, mode: CursorMode, sqlCapacity: i64, batchSize: i64,
+    width: i64, keyIndex: i64, keyName: Bytes, keyKind: DbKind
+}
+
+function batchLimit(dialect: SqlDialect, requested: i64) -> i64 {
+    let limit = 65535;
+    if (dialect === SqlDialect.SQLite) { limit = 999; }
+    if (requested < limit) { return requested; }
+    return limit;
+}
+
+export class FetchWork {
+    root: Operation;
+    page: FetchPage;
+    plan: FetchPlan;
+    keys: DbValues;
+    settings: FetchSettings;
+
+    init(take root: Operation, take page: FetchPage, take plan: FetchPlan, settings: FetchSettings) {
+        self.keys = new DbValues(page.rootCapacity());
+        self.root = give root;
+        self.page = give page;
+        self.plan = give plan;
+        self.settings = settings;
+    }
+
+    public method planned(view self) -> Result<Bytes, DbErrorCategory> { return self.root.planned(); }
+
+    method loadRoot(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const result = (use self.root).executeIn(use transaction, use error);
+        let count = 0;
+        match result {
+            Err(reason) { return result; }
+            Ok(rows) { count = rows; }
+        }
+        (use self.page).counted();
+        const row = new DbValues(self.settings.width);
+        let index = 0;
+        while (index < count) {
+            if (!self.root.copyRow(index, use row)) {
+                return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.Driver, Bytes("root row is missing")));
+            }
+            const appended = (use self.page).appendRoot(view row);
+            match appended {
+                Err(reason) { return Result<i64, DbErrorCategory>.Err(mappingFailure(use error, reason)); }
+                Ok(value) {}
+            }
+            if (self.plan.relationCount() > 0) {
+                if (row.kind(self.settings.keyIndex) !== self.settings.keyKind) {
+                    return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.BindOrType, Bytes("invalid root key")));
+                }
+                (use self.keys).appendFrom(view row, self.settings.keyIndex);
+            }
+            index = index + 1;
+        }
+        return result;
+    }
+
+    method loadBatch(use self, use transaction: Transaction, relation: i64, first: i64, count: i64, sql: Bytes,
+        use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const arguments = new DbValues(count);
+        let index = 0;
+        while (index < count) { (use arguments).appendFrom(view self.keys, first + index); index = index + 1; }
+        const width = self.plan.relationWidth(relation);
+        const operation = new Operation(Result<Bytes, DbErrorCategory>.Ok(sql), give arguments, OperationKind.Read,
+            self.settings.mode, width + 1, self.page.availableRelated(width));
+        const result = (use operation).executeIn(use transaction, use error);
+        let rows = 0;
+        match result {
+            Err(reason) { return result; }
+            Ok(value) { rows = value; }
+        }
+        (use self.page).counted();
+        const row = new DbValues(width + 1);
+        index = 0;
+        while (index < rows) {
+            if (!operation.copyRow(index, use row)) {
+                return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.Driver, Bytes("related row is missing")));
+            }
+            const checked = self.plan.checkRelated(relation, view row);
+            match checked {
+                Err(reason) { return Result<i64, DbErrorCategory>.Err(mappingFailure(use error, reason)); }
+                Ok(valid) {}
+            }
+            let root = first;
+            while (root < first + count && !self.keys.sameValue(root, view row, 0)) { root = root + 1; }
+            if (root === first + count) {
+                return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.Driver, Bytes("related row has no root in the page")));
+            }
+            const appended = (use self.page).appendRelated(root, relation, view row);
+            match appended {
+                Err(reason) { return Result<i64, DbErrorCategory>.Err(mappingFailure(use error, reason)); }
+                Ok(value) {}
+            }
+            index = index + 1;
+        }
+        return result;
+    }
+
+    method loadRelation(use self, use transaction: Transaction, relation: i64, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        let first = 0;
+        while (first < self.keys.length()) {
+            let count = self.keys.length() - first;
+            if (count > self.settings.batchSize) { count = self.settings.batchSize; }
+            let command = self.plan.relatedSql(relation, self.settings.dialect, self.settings.keyName, count, self.settings.sqlCapacity);
+            while (count > 1) {
+                match command {
+                    Ok(sql) { break; }
+                    Err(reason) {
+                        if (reason !== QueryError.Capacity) { break; }
+                        count = count / 2;
+                        command = self.plan.relatedSql(relation, self.settings.dialect, self.settings.keyName, count, self.settings.sqlCapacity);
+                    }
+                }
+            }
+            match command {
+                Err(reason) { return Result<i64, DbErrorCategory>.Err(queryFailure(use error, reason)); }
+                Ok(sql) {
+                    const loaded = (use self).loadBatch(use transaction, relation, first, count, sql, use error);
+                    match loaded { Err(reason) { return loaded; } Ok(rows) {} }
+                }
+            }
+            first = first + count;
+        }
+        return Result<i64, DbErrorCategory>.Ok(first);
+    }
+
+    public method executeIn(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const result = (use self).loadRoot(use transaction, use error);
+        match result { Err(reason) { return result; } Ok(rows) {} }
+        let relation = 0;
+        while (relation < self.plan.relationCount()) {
+            const loaded = (use self).loadRelation(use transaction, relation, use error);
+            match loaded { Err(reason) { return loaded; } Ok(rows) {} }
+            relation = relation + 1;
+        }
+        return result;
+    }
+
+    public method run(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const result = (use self).executeIn(use transaction, use error);
+        return commitResult(use transaction, result, use error);
+    }
+
+    public method publish(view self, result: Result<i64, DbErrorCategory>, use output: FetchPage,
+        use error: DbError) -> Result<i64, DbErrorCategory> {
+        match result {
+            Err(reason) { return result; }
+            Ok(rows) {
+                if (!(use output).assign(view self.page)) {
+                    return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.Capacity, Bytes("fetch page exceeds capacity")));
+                }
+                return result;
+            }
+        }
+    }
+}
+
+impl TransactionWork for FetchWork;
+
+function resolveRoot(view plan: FetchPlan, view schema: EntitySchema, parameterCapacity: i64,
+    view output: FetchPage, use indices: List<i64>, use error: DbError) -> Result<i64, DbErrorCategory> {
+    if (plan.visibleColumns(view schema) > output.layoutCapacity() || plan.relationCount() > output.layoutCapacity() ||
+        (plan.relationCount() > 0 && parameterCapacity === 0)) {
+        return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.Capacity, Bytes("fetch plan exceeds layout or parameter capacity")));
+    }
+    const position = plan.rootColumns(view schema, use indices);
+    match position {
+        Err(reason) { return Result<i64, DbErrorCategory>.Err(mappingFailure(use error, reason)); }
+        Ok(index) { return Result<i64, DbErrorCategory>.Ok(index); }
+    }
+}
+
+export function prepareFetch(view schema: EntitySchema, view query: SelectQuery, view plan: FetchPlan, view output: FetchPage,
+    view options: ManagerOptions, use error: DbError) -> FetchWork {
+    const dialect = options.dialect();
+    const mode = options.mode();
+    const sqlCapacity = options.sqlCapacity();
+    const parameterCapacity = options.parameterCapacity();
+    const indices = new List<i64> (schema.columnCount() + 1);
+    const parameters = new DbValues(parameterCapacity);
+    const page = new FetchPage(output.rootCapacity(), output.relatedCapacity(), output.valueCapacity(), output.layoutCapacity());
+    const resolved = resolveRoot(view plan, view schema, parameterCapacity, view output, use indices, use error);
+    let command = Result<Bytes, DbErrorCategory>.Err(DbErrorCategory.InvalidState);
+    let keyIndex = -1;
+    let keyName = Bytes("");
+    let keyKind = DbKind.Null;
+    match resolved {
+        Err(reason) { command = Result<Bytes, DbErrorCategory>.Err(reason); }
+        Ok(index) {
+            keyIndex = index;
+            keyName = schema.columnName(schema.primaryKey());
+            keyKind = schema.columnKind(schema.primaryKey());
+            (use page).configure(view plan, view schema, view indices);
+            const rendered = query.renderProjection(view schema, dialect, view indices, sqlCapacity, use parameters);
+            match rendered {
+                Err(reason) { command = Result<Bytes, DbErrorCategory>.Err(queryFailure(use error, reason)); }
+                Ok(sql) { command = Result<Bytes, DbErrorCategory>.Ok(sql); }
+            }
+        }
+    }
+    const settings = FetchSettings { dialect: dialect, mode: mode, sqlCapacity: sqlCapacity,
+        batchSize: batchLimit(dialect, parameterCapacity), width: indices.length(), keyIndex: keyIndex, keyName: keyName, keyKind: keyKind };
+    const operation = new Operation(command, give parameters, OperationKind.Read, mode, indices.length(), output.rootCapacity());
+    const snapshot = plan.snapshot();
+    return new FetchWork(give operation, give page, give snapshot, settings);
+}
+
+export function fetchStandalone(use connection: Connection, use work: FetchWork, use error: DbError) -> Result<i64, DbErrorCategory> {
+    const command = work.planned();
+    match command {
+        Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); }
+        Ok(sql) { return (use connection).begin(use work, use error); }
+    }
+}
