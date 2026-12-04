@@ -1,0 +1,191 @@
+import { Connection, CursorMode, DbError, DbErrorCategory, DbValues, Transaction } from "db";
+import { SqlDialect } from "./dialect.aila";
+import { queryFailure, report } from "./diagnostics.aila";
+import { EntityMapper } from "./mapper.aila";
+import { Mutation, renderMutation } from "./mutation.aila";
+import { Operation, executeStandalone } from "./operation.aila";
+import { Comparison, SelectQuery } from "./query.aila";
+import { EntityRows } from "./rows.aila";
+import { EntitySchema } from "./schema.aila";
+
+record ManagerConfig { dialect: SqlDialect, mode: CursorMode, sqlCapacity: i64, parameterCapacity: i64 }
+
+function options(dialect: SqlDialect, mode: CursorMode, sqlCapacity: i64, parameterCapacity: i64) -> ManagerConfig {
+    if (sqlCapacity <= 0 || parameterCapacity < 0) { throw -28; }
+    return ManagerConfig { dialect: dialect, mode: mode, sqlCapacity: sqlCapacity, parameterCapacity: parameterCapacity };
+}
+
+function planMutation(config: ManagerConfig, view schema: EntitySchema, view entity: EntityMapper,
+    kind: Mutation, use error: DbError) -> Operation {
+    const parameters = new DbValues(config.parameterCapacity);
+    const command = renderMutation(view schema, view entity, kind, config.dialect, config.sqlCapacity, use parameters, use error);
+    return new Operation(command, give parameters, false, config.mode, 0, 0);
+}
+
+function selectSql(config: ManagerConfig, view schema: EntitySchema, view query: SelectQuery,
+    use parameters: DbValues, use error: DbError) -> Result<Bytes, DbErrorCategory> {
+    const command = query.render(view schema, config.dialect, config.sqlCapacity, use parameters);
+    match command {
+        Err(reason) { return Result<Bytes, DbErrorCategory>.Err(queryFailure(use error, reason)); }
+        Ok(sql) { return Result<Bytes, DbErrorCategory>.Ok(sql); }
+    }
+}
+
+function planSelect(config: ManagerConfig, view schema: EntitySchema, view query: SelectQuery,
+    view rows: EntityRows, use error: DbError) -> Operation {
+    const parameters = new DbValues(config.parameterCapacity);
+    let command = Result<Bytes, DbErrorCategory>.Err(DbErrorCategory.BindOrType);
+    if (rows.columnCount() !== schema.columnCount()) {
+        command = Result<Bytes, DbErrorCategory>.Err(report(use error, DbErrorCategory.BindOrType, Bytes("destination width differs from entity schema")));
+    } else {
+        command = selectSql(config, view schema, view query, use parameters, use error);
+    }
+    return new Operation(command, give parameters, true, config.mode, schema.columnCount(), rows.capacity());
+}
+
+function keySql(config: ManagerConfig, view schema: EntitySchema, view key: DbValues,
+    use parameters: DbValues, use error: DbError) -> Result<Bytes, DbErrorCategory> {
+    if (!schema.sealed()) {
+        return Result<Bytes, DbErrorCategory>.Err(report(use error, DbErrorCategory.InvalidState, Bytes("entity schema must be sealed")));
+    }
+    if (key.length() !== 1 || key.kind(0) !== schema.columnKind(schema.primaryKey())) {
+        return Result<Bytes, DbErrorCategory>.Err(report(use error, DbErrorCategory.BindOrType, Bytes("wrong entity key type")));
+    }
+    const query = new SelectQuery(1, 0);
+    const root = (use query).compare(schema.columnName(schema.primaryKey()), Comparison.Equal, view key, 0);
+    match root {
+        Err(reason) { return Result<Bytes, DbErrorCategory>.Err(queryFailure(use error, reason)); }
+        Ok(index) { (use query).where(index); }
+    }
+    (use query).page(1, 0);
+    return selectSql(config, view schema, view query, use parameters, use error);
+}
+
+function planLoad(config: ManagerConfig, view schema: EntitySchema, view key: DbValues, use error: DbError) -> Operation {
+    const parameters = new DbValues(config.parameterCapacity);
+    const command = keySql(config, view schema, view key, use parameters, use error);
+    return new Operation(command, give parameters, true, config.mode, schema.columnCount(), 1);
+}
+
+function loadResult(result: Result<i64, DbErrorCategory>, view operation: Operation, view schema: EntitySchema,
+    use entity: EntityMapper, use error: DbError) -> Result<bool, DbErrorCategory> {
+    match result {
+        Err(reason) { return Result<bool, DbErrorCategory>.Err(reason); }
+        Ok(count) { return operation.load(view schema, use entity, use error); }
+    }
+}
+
+function listResult(result: Result<i64, DbErrorCategory>, view operation: Operation, view schema: EntitySchema,
+    use rows: EntityRows, use error: DbError) -> Result<i64, DbErrorCategory> {
+    match result {
+        Err(reason) { return result; }
+        Ok(count) { return operation.publish(view schema, use rows, use error); }
+    }
+}
+
+export class EntityManager {
+    config: ManagerConfig;
+
+    init(dialect: SqlDialect, mode: CursorMode, sqlCapacity: i64, parameterCapacity: i64) {
+        self.config = options(dialect, mode, sqlCapacity, parameterCapacity);
+    }
+
+    public method insert(view self, use transaction: Transaction, view schema: EntitySchema,
+        view entity: EntityMapper, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const operation = planMutation(self.config, view schema, view entity, Mutation.Insert, use error);
+        return (use operation).executeIn(use transaction, use error);
+    }
+
+    public method update(view self, use transaction: Transaction, view schema: EntitySchema,
+        view entity: EntityMapper, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const operation = planMutation(self.config, view schema, view entity, Mutation.Update, use error);
+        return (use operation).executeIn(use transaction, use error);
+    }
+
+    public method delete(view self, use transaction: Transaction, view schema: EntitySchema,
+        view entity: EntityMapper, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const operation = planMutation(self.config, view schema, view entity, Mutation.Delete, use error);
+        return (use operation).executeIn(use transaction, use error);
+    }
+
+    public method load(view self, use transaction: Transaction, view schema: EntitySchema,
+        view key: DbValues, use entity: EntityMapper, use error: DbError) -> Result<bool, DbErrorCategory> io {
+        const operation = planLoad(self.config, view schema, view key, use error);
+        const result = (use operation).executeIn(use transaction, use error);
+        return loadResult(result, view operation, view schema, use entity, use error);
+    }
+
+    public method loadList(view self, use transaction: Transaction, view schema: EntitySchema,
+        view query: SelectQuery, use rows: EntityRows, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const operation = planSelect(self.config, view schema, view query, view rows, use error);
+        const result = (use operation).executeIn(use transaction, use error);
+        return listResult(result, view operation, view schema, use rows, use error);
+    }
+}
+
+export class DataManager {
+    config: ManagerConfig;
+    explicit: EntityManager;
+
+    init(dialect: SqlDialect, mode: CursorMode, sqlCapacity: i64, parameterCapacity: i64) {
+        self.config = options(dialect, mode, sqlCapacity, parameterCapacity);
+        self.explicit = new EntityManager(dialect, mode, sqlCapacity, parameterCapacity);
+    }
+
+    public method create(view self, use connection: Connection, view schema: EntitySchema,
+        view entity: EntityMapper, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const operation = planMutation(self.config, view schema, view entity, Mutation.Insert, use error);
+        return executeStandalone(use connection, use operation, use error);
+    }
+
+    public method save(view self, use connection: Connection, view schema: EntitySchema,
+        view entity: EntityMapper, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const operation = planMutation(self.config, view schema, view entity, Mutation.Update, use error);
+        return executeStandalone(use connection, use operation, use error);
+    }
+
+    public method remove(view self, use connection: Connection, view schema: EntitySchema,
+        view entity: EntityMapper, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const operation = planMutation(self.config, view schema, view entity, Mutation.Delete, use error);
+        return executeStandalone(use connection, use operation, use error);
+    }
+
+    public method load(view self, use connection: Connection, view schema: EntitySchema,
+        view key: DbValues, use entity: EntityMapper, use error: DbError) -> Result<bool, DbErrorCategory> io {
+        const operation = planLoad(self.config, view schema, view key, use error);
+        const result = executeStandalone(use connection, use operation, use error);
+        return loadResult(result, view operation, view schema, use entity, use error);
+    }
+
+    public method loadList(view self, use connection: Connection, view schema: EntitySchema,
+        view query: SelectQuery, use rows: EntityRows, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const operation = planSelect(self.config, view schema, view query, view rows, use error);
+        const result = executeStandalone(use connection, use operation, use error);
+        return listResult(result, view operation, view schema, use rows, use error);
+    }
+
+    public method createIn(view self, use transaction: Transaction, view schema: EntitySchema,
+        view entity: EntityMapper, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        return self.explicit.insert(use transaction, view schema, view entity, use error);
+    }
+
+    public method saveIn(view self, use transaction: Transaction, view schema: EntitySchema,
+        view entity: EntityMapper, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        return self.explicit.update(use transaction, view schema, view entity, use error);
+    }
+
+    public method removeIn(view self, use transaction: Transaction, view schema: EntitySchema,
+        view entity: EntityMapper, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        return self.explicit.delete(use transaction, view schema, view entity, use error);
+    }
+
+    public method loadIn(view self, use transaction: Transaction, view schema: EntitySchema,
+        view key: DbValues, use entity: EntityMapper, use error: DbError) -> Result<bool, DbErrorCategory> io {
+        return self.explicit.load(use transaction, view schema, view key, use entity, use error);
+    }
+
+    public method loadListIn(view self, use transaction: Transaction, view schema: EntitySchema,
+        view query: SelectQuery, use rows: EntityRows, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        return self.explicit.loadList(use transaction, view schema, view query, use rows, use error);
+    }
+}

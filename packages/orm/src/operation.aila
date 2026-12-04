@@ -1,0 +1,148 @@
+import { Connection, Cursor, CursorMode, CursorWork, DbError, DbErrorCategory, DbValues, Statement,
+    StatementWork, Transaction, TransactionWork } from "db";
+import { mappingFailure, report } from "./diagnostics.aila";
+import { EntityMapper } from "./mapper.aila";
+import { EntityRows } from "./rows.aila";
+import { EntitySchema } from "./schema.aila";
+
+class CollectRows {
+    result: EntityRows;
+
+    init(width: i64, capacity: i64) { self.result = new EntityRows(width, capacity); }
+
+    public method run(use self, use cursor: Cursor, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const row = new DbValues(self.result.columnCount());
+        let more = true;
+        while (more) {
+            const next = (use cursor).next(use row, use error);
+            match next {
+                Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); }
+                Ok(found) {
+                    more = found;
+                    if (found && !(use self.result).append(view row)) {
+                        return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.Capacity, Bytes("entity rows exceed capacity")));
+                    }
+                }
+            }
+        }
+        return Result<i64, DbErrorCategory>.Ok(self.result.length());
+    }
+
+    public method publish(view self, view schema: EntitySchema, use output: EntityRows, use error: DbError) -> Result<i64, DbErrorCategory> {
+        const row = new DbValues(self.result.columnCount());
+        let index = 0;
+        while (index < self.result.length()) {
+            self.result.copyRow(index, use row);
+            const checked = schema.validate(view row);
+            match checked {
+                Err(reason) { return Result<i64, DbErrorCategory>.Err(mappingFailure(use error, reason)); }
+                Ok(valid) {}
+            }
+            index = index + 1;
+        }
+        if (!(use output).assign(view self.result)) {
+            return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.Capacity, Bytes("destination cannot hold entity rows")));
+        }
+        return Result<i64, DbErrorCategory>.Ok(index);
+    }
+
+    public method load(view self, view schema: EntitySchema, use output: EntityMapper, use error: DbError) -> Result<bool, DbErrorCategory> {
+        const decoded = self.result.decode(0, view schema, use output);
+        match decoded {
+            Err(reason) { return Result<bool, DbErrorCategory>.Err(mappingFailure(use error, reason)); }
+            Ok(found) { return Result<bool, DbErrorCategory>.Ok(found); }
+        }
+    }
+}
+
+impl CursorWork for CollectRows;
+
+class RunStatement {
+    parameters: DbValues;
+    collector: CollectRows;
+    reading: bool;
+    mode: CursorMode;
+
+    init(take parameters: DbValues, reading: bool, mode: CursorMode, width: i64, capacity: i64) {
+        self.parameters = give parameters;
+        self.collector = new CollectRows(width, capacity);
+        self.reading = reading;
+        self.mode = mode;
+    }
+
+    public method run(use self, use statement: Statement, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        if (self.reading) {
+            return (use statement).query(view self.parameters, self.mode, use self.collector, use error);
+        }
+        return (use statement).execute(view self.parameters, use error);
+    }
+
+    public method publish(view self, view schema: EntitySchema, use output: EntityRows, use error: DbError) -> Result<i64, DbErrorCategory> {
+        return self.collector.publish(view schema, use output, use error);
+    }
+
+    public method load(view self, view schema: EntitySchema, use output: EntityMapper, use error: DbError) -> Result<bool, DbErrorCategory> {
+        return self.collector.load(view schema, use output, use error);
+    }
+}
+
+impl StatementWork for RunStatement;
+
+export class Operation {
+    command: Result<Bytes, DbErrorCategory>;
+    statement: RunStatement;
+
+    init(command: Result<Bytes, DbErrorCategory>, take parameters: DbValues, reading: bool, mode: CursorMode,
+        width: i64, capacity: i64) {
+        self.command = command;
+        self.statement = new RunStatement(give parameters, reading, mode, width, capacity);
+    }
+
+    public method planned(view self) -> Result<Bytes, DbErrorCategory> { return self.command; }
+
+    public method executeIn(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const command = self.command;
+        match command {
+            Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); }
+            Ok(sql) { return (use transaction).prepare(sql, use self.statement, use error); }
+        }
+    }
+
+    public method run(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const result = (use self).executeIn(use transaction, use error);
+        match result {
+            Err(reason) { return result; }
+            Ok(value) {
+                const committed = (use transaction).commit(use error);
+                match committed {
+                    Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); }
+                    Ok(done) {
+                        if (!done) {
+                            return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.InvalidState,
+                                Bytes("transaction did not commit")));
+                        }
+                        return result;
+                    }
+                }
+            }
+        }
+    }
+
+    public method publish(view self, view schema: EntitySchema, use output: EntityRows, use error: DbError) -> Result<i64, DbErrorCategory> {
+        return self.statement.publish(view schema, use output, use error);
+    }
+
+    public method load(view self, view schema: EntitySchema, use output: EntityMapper, use error: DbError) -> Result<bool, DbErrorCategory> {
+        return self.statement.load(view schema, use output, use error);
+    }
+}
+
+impl TransactionWork for Operation;
+
+export function executeStandalone(use connection: Connection, use operation: Operation, use error: DbError) -> Result<i64, DbErrorCategory> {
+    const planned = operation.planned();
+    match planned {
+        Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); }
+        Ok(sql) { return (use connection).begin(use operation, use error); }
+    }
+}

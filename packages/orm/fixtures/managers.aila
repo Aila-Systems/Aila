@@ -1,0 +1,147 @@
+import { Connection, ConnectionWork, CursorMode, DbError, DbErrorCategory, DbValues, Registry, Statement,
+    StatementWork, Transaction, TransactionWork } from "db";
+import { open } from "db_native";
+import { DataManager, EntityManager, EntityRows, MappingError, SelectQuery, SqlDialect } from "orm";
+import { Customer, customerSchema } from "../fixtures/customer.aila";
+import { configure, readMode, registerDriver } from "./driver.aila";
+
+function expect(ok: bool) { if (!ok) { fail(); } }
+
+function count(result: Result<i64, DbErrorCategory>, expected: i64) {
+    match result { Ok(value) { expect(value === expected); } Err(reason) { fail(); } }
+}
+
+function state(result: Result<bool, DbErrorCategory>, expected: bool) {
+    match result { Ok(value) { expect(value === expected); } Err(reason) { fail(); } }
+}
+
+function mapped(result: Result<bool, MappingError>) {
+    match result { Ok(value) { expect(value); } Err(reason) { fail(); } }
+}
+
+class FixtureSql {
+    parameters: DbValues;
+
+    init(take parameters: DbValues) { self.parameters = give parameters; }
+
+    public method run(use self, use statement: Statement, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        return (use statement).execute(view self.parameters, use error);
+    }
+}
+
+impl StatementWork for FixtureSql;
+
+class MixedTransaction {
+    dialect: SqlDialect;
+    mode: CursorMode;
+
+    init(dialect: SqlDialect, mode: CursorMode) { self.dialect = dialect; self.mode = mode; }
+
+    public method run(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const schema = customerSchema();
+        mapped((use schema).seal());
+        const facade = new DataManager(self.dialect, self.mode, 800, 16);
+        const manager = new EntityManager(self.dialect, self.mode, 800, 16);
+        const customer = new Customer(1, Bytes("draft"), 0, Option<Bytes>.None);
+        count(facade.createIn(use transaction, view schema, view customer, use error), 1);
+        const bindings = new DbValues(2);
+        (use bindings).addText(Bytes("raw edit"));
+        (use bindings).addInteger(1);
+        const raw = new FixtureSql(give bindings);
+        let statement = Bytes("UPDATE customer SET name = ? WHERE id = ?");
+        if (self.dialect === SqlDialect.PostgreSQL) { statement = Bytes("UPDATE customer SET name = $1 WHERE id = $2"); }
+        count((use transaction).prepare(statement, use raw, use error), 1);
+
+        const key = new DbValues(1);
+        (use key).addInteger(1);
+        const loaded = new Customer(0, Bytes(""), 0, Option<Bytes>.None);
+        state(manager.load(use transaction, view schema, view key, use loaded, use error), true);
+        expect(loaded.name() === Bytes("raw edit"));
+        const replacement = new Customer(1, Bytes("ORM edit"), 0, Option<Bytes>.None);
+        count(facade.saveIn(use transaction, view schema, view replacement, use error), 1);
+        state(facade.loadIn(use transaction, view schema, view key, use loaded, use error), true);
+        expect(loaded.name() === Bytes("ORM edit"));
+
+        const second = new Customer(2, Bytes("temporary"), 0, Option<Bytes>.None);
+        count(manager.insert(use transaction, view schema, view second, use error), 1);
+        count(manager.delete(use transaction, view schema, view second, use error), 1);
+        const all = new SelectQuery(0, 0);
+        const rows = new EntityRows(4, 2);
+        count(facade.loadListIn(use transaction, view schema, view all, use rows, use error), 1);
+        state((use transaction).rollback(use error), true);
+        return Result<i64, DbErrorCategory>.Ok(1);
+    }
+}
+
+impl TransactionWork for MixedTransaction;
+
+class ManagerRoundtrip {
+    dialect: SqlDialect;
+    mode: CursorMode;
+    detached: EntityRows;
+
+    init(dialect: SqlDialect, mode: CursorMode) {
+        self.dialect = dialect;
+        self.mode = mode;
+        self.detached = new EntityRows(4, 2);
+    }
+
+    public method checkDetached(view self) {
+        const schema = customerSchema();
+        mapped((use schema).seal());
+        const customer = new Customer(0, Bytes(""), 0, Option<Bytes>.None);
+        mapped(self.detached.decode(0, view schema, use customer));
+        expect(customer.id() === 81 && customer.name() === Bytes("saved"));
+    }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const empty = new DbValues(0);
+        const schemaSql = new FixtureSql(give empty);
+        count((use connection).prepare(Bytes("DROP TABLE IF EXISTS customer"), use schemaSql, use error), 0);
+        let create = Bytes("CREATE TABLE customer (id INTEGER PRIMARY KEY, name TEXT NOT NULL, version BIGINT NOT NULL, note TEXT)");
+        if (self.dialect === SqlDialect.MySQL) {
+            create = Bytes("CREATE TABLE customer (id INTEGER PRIMARY KEY, name TEXT NOT NULL, version BIGINT NOT NULL, note TEXT) ENGINE=InnoDB");
+        }
+        count((use connection).prepare(create, use schemaSql, use error), 0);
+        const mixed = new MixedTransaction(self.dialect, self.mode);
+        count((use connection).begin(use mixed, use error), 1);
+
+        const schema = customerSchema();
+        mapped((use schema).seal());
+        const facade = new DataManager(self.dialect, self.mode, 800, 16);
+        const first = new Customer(81, Bytes("new"), 0, Option<Bytes>.None);
+        const saved = new Customer(81, Bytes("saved"), 0, Option<Bytes>.Some(Bytes("note")));
+        const removed = new Customer(82, Bytes("removed"), 0, Option<Bytes>.None);
+        const key = new DbValues(1);
+        (use key).addInteger(1);
+        const check = new Customer(0, Bytes(""), 0, Option<Bytes>.None);
+        state(facade.load(use connection, view schema, view key, use check, use error), false);
+        count(facade.create(use connection, view schema, view first, use error), 1);
+        count(facade.save(use connection, view schema, view saved, use error), 1);
+        count(facade.create(use connection, view schema, view removed, use error), 1);
+        count(facade.remove(use connection, view schema, view removed, use error), 1);
+
+        const all = new SelectQuery(0, 0);
+        const bounded = new EntityRows(4, 0);
+        const failed = facade.loadList(use connection, view schema, view all, use bounded, use error);
+        match failed { Err(reason) { expect(reason === DbErrorCategory.Capacity); } Ok(value) { fail(); } }
+        count(facade.loadList(use connection, view schema, view all, use self.detached, use error), 1);
+        count((use connection).prepare(Bytes("DROP TABLE customer"), use schemaSql, use error), 0);
+        return Result<i64, DbErrorCategory>.Ok(1);
+    }
+}
+
+impl ConnectionWork for ManagerRoundtrip;
+
+const config = configure();
+let dialect = SqlDialect.SQLite;
+if (config.driver() === Bytes("postgres")) { dialect = SqlDialect.PostgreSQL; }
+if (config.driver() === Bytes("mysql")) { dialect = SqlDialect.MySQL; }
+const registry = new Registry(1);
+const registered = registerDriver(use registry, Bytes("database"));
+match registered { Ok(value) { expect(value); } Err(reason) { fail(); } }
+const work = new ManagerRoundtrip(dialect, readMode());
+const error = new DbError();
+count(open(view registry, view config, use work, use error), 1);
+work.checkDetached();
+write("PASS ORM transaction facades and detached rows\n");
