@@ -4,6 +4,7 @@ driver=$1
 library=$(realpath -e -- "$2")
 work=$(realpath -e -- "$3")
 entry=$(realpath -e -- "$4")
+package=${6:-db-contract}
 orm_dependency=
 if [ "${5:-}" = orm ]; then orm_dependency='orm = { path = "../../packages/orm" }'; fi
 cd "$(dirname "$0")/../../.."
@@ -18,7 +19,7 @@ cp "$entry" "$work/src/main.aila"
 cp "packages/db-$driver/fixtures/contract-driver.aila" "$work/src/driver.aila"
 cat > "$work/aila.toml" <<TOML
 [package]
-name = "db-contract"
+name = "$package"
 version = "0.1.0"
 mode = "safe"
 trusted-adapters = [$adapters]

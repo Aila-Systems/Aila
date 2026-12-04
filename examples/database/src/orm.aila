@@ -1,0 +1,169 @@
+import { Connection, ConnectionWork, DbError, DbErrorCategory, DbValues, Transaction, TransactionWork } from "db";
+import { DataManager, EntityManager, FetchPage, FetchPlan, MappingError, QueryError, SelectQuery, SqlDialect } from "orm";
+import { Customer, Order, customerSchema, orderSchema } from "./entities.aila";
+import { cursorMode, driverName, printLine, withDatabase } from "./session.aila";
+
+function expect(condition: bool) { if (!condition) { fail(); } }
+
+function rows(result: Result<i64, DbErrorCategory>, expected: i64) {
+    match result { Err(reason) { fail(); } Ok(count) { expect(count === expected); } }
+}
+
+function found(result: Result<bool, DbErrorCategory>, expected: bool) {
+    match result { Err(reason) { fail(); } Ok(value) { expect(value === expected); } }
+}
+
+function conflict(result: Result<i64, DbErrorCategory>) {
+    match result { Err(reason) { expect(reason === DbErrorCategory.BusyOrConflict); } Ok(count) { fail(); } }
+}
+
+function mapped(result: Result<bool, MappingError>) {
+    match result { Err(reason) { fail(); } Ok(value) { expect(value); } }
+}
+
+function pageLimit(result: Result<bool, QueryError>) {
+    match result { Err(reason) { fail(); } Ok(value) { expect(value); } }
+}
+
+function key(id: i64) -> DbValues {
+    const key = new DbValues(1);
+    (use key).addInteger(id);
+    return give key;
+}
+
+class Seed {
+    dialect: SqlDialect;
+
+    init(dialect: SqlDialect) { self.dialect = dialect; }
+
+    public method run(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const orders = orderSchema();
+        const customers = customerSchema(view orders);
+        const manager = new EntityManager(self.dialect, cursorMode(), 1024, 16);
+        const alex = new Customer(1, Bytes("Alex"), 0);
+        const mina = new Customer(2, Bytes("Mina"), 0);
+        const noah = new Customer(3, Bytes("Noah"), 0);
+        const yan = new Customer(4, Bytes("Yan"), 0);
+        rows(manager.insert(use transaction, view customers, view alex, use error), 1);
+        rows(manager.insert(use transaction, view customers, view mina, use error), 1);
+        rows(manager.insert(use transaction, view customers, view noah, use error), 1);
+        rows(manager.insert(use transaction, view customers, view yan, use error), 1);
+        const first = new Order(11, 1, 1500);
+        const second = new Order(21, 2, 2000);
+        const third = new Order(22, 2, 2500);
+        rows(manager.insert(use transaction, view orders, view first, use error), 1);
+        rows(manager.insert(use transaction, view orders, view second, use error), 1);
+        rows(manager.insert(use transaction, view orders, view third, use error), 1);
+        found((use transaction).commit(use error), true);
+        return Result<i64, DbErrorCategory>.Ok(4);
+    }
+}
+
+impl TransactionWork for Seed;
+
+class EditFromSecondConnection {
+    dialect: SqlDialect;
+
+    init(dialect: SqlDialect) { self.dialect = dialect; }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const orders = orderSchema();
+        const customers = customerSchema(view orders);
+        const manager = new DataManager(self.dialect, cursorMode(), 1024, 16);
+        const id = key(2);
+        const current = new Customer(0, Bytes(""), 0);
+        found(manager.load(use connection, view customers, view id, use current, use error), true);
+        expect(current.version() === 1);
+        (use current).rename(Bytes("Mina, confirmed"));
+        return manager.save(use connection, view customers, view current, use error);
+    }
+}
+
+impl ConnectionWork for EditFromSecondConnection;
+
+class ConflictingEdit {
+    dialect: SqlDialect;
+    stale: Customer;
+
+    init(dialect: SqlDialect, take stale: Customer) {
+        self.dialect = dialect;
+        self.stale = give stale;
+    }
+
+    public method run(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const orders = orderSchema();
+        const customers = customerSchema(view orders);
+        const manager = new EntityManager(self.dialect, cursorMode(), 1024, 16);
+        const provisional = new Customer(99, Bytes("Provisional"), 0);
+        rows(manager.insert(use transaction, view customers, view provisional, use error), 1);
+        return manager.update(use transaction, view customers, view self.stale, use error);
+    }
+}
+
+impl TransactionWork for ConflictingEdit;
+
+class RunOrm {
+    dialect: SqlDialect;
+
+    init(dialect: SqlDialect) { self.dialect = dialect; }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const seed = new Seed(self.dialect);
+        rows((use connection).begin(use seed, use error), 4);
+        const orders = orderSchema();
+        const customers = customerSchema(view orders);
+        const manager = new DataManager(self.dialect, cursorMode(), 1024, 16);
+
+        const plan = new FetchPlan(Bytes("customers with orders"), 0, 1, 3);
+        mapped((use plan).include(view customers, Bytes("orders"), view orders));
+        const query = new SelectQuery(0, 0);
+        pageLimit((use query).page(2, 1));
+        const page = new FetchPage(2, 8, 32, 3);
+        rows(manager.fetch(use connection, view customers, view query, view plan, use page, use error), 2);
+        expect(page.queryCount() === 2);
+        expect(page.relatedCount(0, Bytes("orders")) === 2 && page.relatedCount(1, Bytes("orders")) === 0);
+        const order = new DbValues(3);
+        expect(page.copyRelated(0, Bytes("orders"), 1, use order) && order.integer(2) === 2500);
+        const customer = new Customer(0, Bytes(""), 0);
+        mapped(page.decodeRoot(0, view customers, use customer));
+        expect(customer.id() === 2 && customer.name() === Bytes("Mina"));
+        printLine(customer.name());
+        write("Fetched two customers with their orders using two SELECTs.\n");
+
+        (use customer).rename(Bytes("Mina, edited"));
+        rows(manager.save(use connection, view customers, view customer, use error), 1);
+        const id = key(customer.id());
+        found(manager.load(use connection, view customers, view id, use customer, use error), true);
+        expect(customer.version() === 1 && customer.name() === Bytes("Mina, edited"));
+
+        const second = new EditFromSecondConnection(self.dialect);
+        rows(withDatabase(use second, use error), 1);
+        (use customer).rename(Bytes("Stale edit"));
+        conflict(manager.save(use connection, view customers, view customer, use error));
+        const attempt = new ConflictingEdit(self.dialect, give customer);
+        conflict((use connection).begin(use attempt, use error));
+
+        const current = new Customer(0, Bytes(""), 0);
+        found(manager.load(use connection, view customers, view id, use current, use error), true);
+        expect(current.version() === 2 && current.name() === Bytes("Mina, confirmed"));
+        const missing = key(99);
+        found(manager.load(use connection, view customers, view missing, use current, use error), false);
+        write("A stale version conflicted and the provisional insert rolled back.\n");
+        printLine(current.name());
+        return Result<i64, DbErrorCategory>.Ok(2);
+    }
+}
+
+impl ConnectionWork for RunOrm;
+
+const driver = driverName();
+let dialect = SqlDialect.SQLite;
+if (driver === Bytes("postgres")) { dialect = SqlDialect.PostgreSQL; }
+if (driver === Bytes("mysql")) { dialect = SqlDialect.MySQL; }
+const example = new RunOrm(dialect);
+const error = new DbError();
+const result = withDatabase(use example, use error);
+match result {
+    Err(reason) { printLine(error.message()); fail(); }
+    Ok(count) { expect(count === 2); }
+}
