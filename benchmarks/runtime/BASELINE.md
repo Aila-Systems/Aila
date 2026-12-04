@@ -3565,3 +3565,25 @@ GPS replay и DataFrame сохранили результаты при 0,990× �
 При сравнении с `9f39ec1` повторы `i8-compare` на начальном значении 4 242 и `i64-compare` на обоих входах остались нестабильными. Против `80d9015` все три контрольные строки `i64-compare`, `u32-compare` и `u16-convert` вошли в допуск. [Предыдущая сборка](../../target/runtime-perf/register-branch-joins.6rpmEZrf/register-signed-release.MzS7ON6z/prior) · [Повторы](../../target/runtime-perf/register-branch-joins.6rpmEZrf/register-signed-release.MzS7ON6z/repeat-prior) · [Первая Aila](../../target/runtime-perf/register-branch-joins.6rpmEZrf/register-signed-release.MzS7ON6z/frozen)
 
 В обоих профилях проверены переполнение, корректные крайние значения и публикация слотов на Linux x86-64, Linux AArch64 и RISC-V под QEMU и Windows x86-64 под Wine. Для macOS arm64 собраны объекты числового теста, нативный запуск `NOT_RUN`. Прошли проверки Core и наборы из 7 тестов компилятора и 44 тестов stdlib. GPS replay и DataFrame сохранили результаты и бинарники. Два поколения самосборки совпали. В трёх чередующихся сборках одинакового исходника медианы составили 3,26 и 3,20 с, пиковая RSS 650 772 и 650 776 КиБ. Размер вырос на 4 КиБ до 9 134 080 байтов. [Проверки по целям](../../target/runtime-perf/register-branch-joins.6rpmEZrf/register-signed-release.MzS7ON6z/cross.log) · [Прикладная проверка](../../target/runtime-perf/register-branch-joins.6rpmEZrf/register-signed-release.MzS7ON6z/app-check.VzKu5rFF/report/report.json)
+
+### Сдвиг и сложение вместо константного умножения
+
+В двоичной пробе `loop-reduction` на том же адресе непосредственное умножение на 17 дало 0,971–0,979× времени исходного цикла. Сдвиг со сложением дал 0,794–0,798×. Девять чередующихся пар, 190 млн итераций на каждом из двух входов. Совпали дайджесты, в том числе в коротких проверках при состоянии 0 и 65 535. [Изолированные пробы](../../target/runtime-perf/register-branch-joins.6rpmEZrf/reduction-current.0fquBwmg/arithmetic-chains.json)
+
+На `4ef0a1c` общий регистровый план заменяет умножение на множитель вида 2ᵏ + 1, если перед ним неизбежно загружается этот литерал. Любой переход в обход загрузки оставляет обычное умножение. Множитель сохраняется в исходном слоте, результат вычисляется по модулю 2⁶⁴. x86-64 использует `lea` для доступных масштабов или сдвиг со сложением, AArch64 — сложение со сдвинутым операндом, RISC-V — сдвиг и сложение. [Доказательство в Core](../../ailac/src/optimize/register_loops.aila) · [Машинное понижение](../../ailac/src/backend/register_loop.aila)
+
+| Сценарий | После / `b6bfde2` | После / `80d9015` |
+| --- | ---: | ---: |
+| `loop-reduction` | 0,810–0,825× | 0,898× |
+| `branch-predictable` | 0,870–0,876× | 0,857–0,862× |
+| `branch-mixed` | 0,874–0,884× | 0,616–0,650× |
+
+Две серии по девять пар, CPU 8 с предыдущей сборкой и CPU 6 с первой Aila. Контрольный числовой бинарник совпал побайтно с `b6bfde2`, `call-leaf` сохранил 1,000× времени `b6bfde2`. Повторы `i64-compare` против первой Aila на CPU 6 дали нестабильные серии. [Предыдущая сборка](../../target/runtime-perf/register-branch-joins.6rpmEZrf/shifted-products-release.f4maYEO8/prior) · [Первая Aila](../../target/runtime-perf/register-branch-joins.6rpmEZrf/shifted-products-release.f4maYEO8/frozen)
+
+Фикстура проверила запись в регистр источника, переполнение, пустой цикл, наблюдаемый множитель и переход в обход литерала. Оба профиля прошли на Linux x86-64, Linux AArch64 и RISC-V под QEMU и Windows x86-64 под Wine. Для macOS arm64 собраны объекты редукции, нативный запуск `NOT_RUN`. Прошли проверки Core и наборы из 7 тестов компилятора и 44 тестов stdlib. GPS replay и DataFrame сохранили результаты и бинарники. Два поколения самосборки совпали. В трёх чередующихся сборках одинакового исходника медианы составили 3,29 и 3,30 с, пиковая RSS 651 032 и 651 040 КиБ. Размер вырос на 8 КиБ до 9 142 272 байтов. [Проверки по целям](../../target/runtime-perf/register-branch-joins.6rpmEZrf/shifted-products-release.f4maYEO8/cross.log) · [Прикладная проверка](../../target/runtime-perf/register-branch-joins.6rpmEZrf/shifted-products-release.f4maYEO8/app-report/report.json)
+
+### Сохранение и восстановление слотов при вызове с Result
+
+При 12 млн итераций `call-owned-result-ok` на `b6bfde2` выполнил 6,79 млрд инструкций против 5,77 млрд у первой Aila, `call-owned-result-error` — 6,92 против 5,88 млрд. Число промахов предсказания было около 1,5–1,8 тыс. в обеих сборках. На горячем участке вызова с `Result` новый компилятор сохраняет семь соседних слотов и восстанавливает их после возврата. [Счётчики и машинный код](../../target/runtime-perf/register-branch-joins.6rpmEZrf/owned-result-current.0Wzmd2Ls)
+
+Проба с восстановлением только живых слотов на обычном возврате сохранила полный снимок для раскрутки. Она дала 0,991–1,009× на `Ok`, 0,991× на `Err` и 1,010–1,015× на контрольных вызовах с владеющим буфером. Изменение не вошло в штатную сборку. [Парные замеры](../../target/runtime-perf/register-branch-joins.6rpmEZrf/normal-snapshot-restore.FG0RsIaE/prior)
