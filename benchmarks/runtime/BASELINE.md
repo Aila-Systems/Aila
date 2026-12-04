@@ -3772,3 +3772,33 @@ GPS replay и DataFrame сохранили результаты при 0,990× �
 В двух сериях по девять пар на CPU 8 короткое последовательное обновление заняло 0,850–0,859× времени `39df03f`. В двух сериях по 13 пар на CPU 6 оно заняло 0,959× времени первой Aila. Длинное обновление заняло 0,991–1,000× времени `39df03f`. Контрольные строки против `39df03f` не превысили 1,027×. Дайджесты совпали. [Предыдущая сборка](../../target/runtime-perf/register-branch-joins.6rpmEZrf/invariant-dispatch-build.e9SMOwPn/prior) · [Первая Aila](../../target/runtime-perf/register-branch-joins.6rpmEZrf/invariant-dispatch-build.e9SMOwPn/frozen)
 
 Проверены пустой цикл, все исходы, обратный порядок операндов сравнения, `break`, `continue`, присваивание селектору и его объявление внутри цикла. Ошибка границ сохранила записи в ячейки перед отказом. Набор прошёл в обоих профилях на Linux x86-64, Linux AArch64 и RISC-V под QEMU и Windows x86-64 под Wine. Для macOS arm64 собраны объекты, нативный запуск `NOT_RUN`. Прошли проверки Core, отладочной карты, 7 тестов компилятора и 44 теста stdlib. GPS replay и DataFrame сохранили результаты и бинарники. Два поколения самосборки совпали. В трёх чередующихся сборках медиана осталась 3,26 с, пиковая RSS составила 657 188 и 657 152 КиБ. Размер вырос на 28 КиБ до 9 109 504 байтов. [Межплатформенные проверки](../../target/runtime-perf/register-branch-joins.6rpmEZrf/invariant-dispatch-build.e9SMOwPn/cross.log) · [Прикладная проверка](../../target/runtime-perf/register-branch-joins.6rpmEZrf/invariant-dispatch-build.e9SMOwPn/app-report/report.json)
+
+### Выравнивание длинного сравнения байтов
+
+На 8 млн сравнений по 4096 байтов на CPU 10 сборка `39df03f` дала 403 и 402 мс, первая Aila — 352 и 416 мс. Горячий путь `39df03f` использовал одни и те же адреса кода на обоих входах. Начала её диапазонов имели смещения 56 и 8 от границы строки кэша. У первой Aila получены пары 40 и 48, 56 и 0. [Профиль, машинный код и адреса](../../target/runtime-perf/register-branch-joins.6rpmEZrf/bytes-long-profile.DPOeqbMH)
+
+Проба выравнивания первого источника после сравнения начального вектора дала 0,943–0,949× времени `ed90ebc`. Обработка хвоста последним перекрывающимся блоком AVX2 вместо перехода на SSE2 дала вместе с выравниванием 0,878–0,885×. Последний блок начинается внутри уже проверенного диапазона и заканчивается ровно на границе обоих входов. [Раздельные пробы](../../target/runtime-perf/register-branch-joins.6rpmEZrf/bytes-long-profile.DPOeqbMH/alignment-pairs.json) · [Эмиттер](../../ailac/src/runtime/linux/bytes.aila)
+
+| Сценарий на `b817d82` | К `ed90ebc` | К первой Aila |
+| --- | ---: | ---: |
+| `byte-equal-large` | 0,877–0,880× | 0,847–0,991× |
+| `byte-different-tail-large` | 0,879–0,880× | 0,853–1,000× |
+| `byte-equal-short` | 1,000× | 1,000–1,009× |
+| `byte-different-tail-short` | 0,991–1,008× | 1,018–1,026× |
+
+Две серии по девять пар прошли против `ed90ebc` на CPU 8. С первой Aila выполнены две серии по 13 пар на CPU 6. Дайджесты совпали на всех контролях, в том числе при поиске байта и подстроки UTF-8. [Предыдущая сборка](../../target/runtime-perf/register-branch-joins.6rpmEZrf/aligned-byte-release.af25IpsJ/prior) · [Первая Aila](../../target/runtime-perf/register-branch-joins.6rpmEZrf/aligned-byte-release.af25IpsJ/frozen)
+
+Проверены длины вокруг границ блоков, отличия по обе стороны векторных границ и каждая позиция на 513 байтах. Тесты прошли в обоих профилях на Linux x86-64, Linux AArch64 и RISC-V под QEMU и Windows x86-64 под Wine. На Linux x86-64 прошли повторы с принудительным выбором SSE2. Для macOS arm64 собраны объекты, нативный запуск `NOT_RUN`. Прошли проверки Core и наборы из 7 тестов компилятора и 44 тестов stdlib. GPS replay и DataFrame сохранили результаты при 1,002× и 0,991× времени предыдущей сборки. Два поколения самосборки совпали. В трёх чередующихся сборках медиана составила 3,30 и 3,36 с, пиковая RSS осталась 657 408 КиБ. Размер вырос на 4 КиБ до 9 113 600 байтов. [Межплатформенные проверки](../../target/runtime-perf/register-branch-joins.6rpmEZrf/aligned-byte-release.af25IpsJ/cross.log) · [SSE2](../../target/runtime-perf/register-branch-joins.6rpmEZrf/aligned-byte-release.af25IpsJ/force-sse2-release.log) · [Прикладная проверка](../../target/runtime-perf/register-branch-joins.6rpmEZrf/aligned-byte-release.af25IpsJ/app-report/report.json)
+
+### Выбор режима перед циклом вызовов методов
+
+В диагностическом исходнике выбор метода и протокола перенесён перед внешним циклом. Выбор из двух реализаций по меняющемуся состоянию остался в теле выбранного цикла. На CPU 12 совпали дайджесты в девяти чередующихся парах на каждый вход. [Исходник](../../target/runtime-perf/register-branch-joins.6rpmEZrf/method-dispatch-probe.hi91IPXn/methods-unswitched.aila) · [Парные замеры](../../target/runtime-perf/register-branch-joins.6rpmEZrf/method-dispatch-probe.hi91IPXn/unswitched-source-pairs.json)
+
+| Сценарий | К `ed90ebc` | К первой Aila |
+| --- | ---: | ---: |
+| `call-interface-single` | 0,771–0,776× | 0,831–0,837× |
+| `call-virtual-single` | 0,831–0,838× | 0,831–0,837× |
+| `call-method` | 0,908–0,915× | 0,828–0,833× |
+| `call-interface-mixed` | 0,592–0,595× | 0,466–0,471× |
+
+Штатный анализ выбора режима на `ed90ebc` допускает скалярные тела с вложенными циклами. Для вызовов нужен отдельный критерий допустимости. Ветви должны сохранять контракты аргументов и обработчиков, а селектор оставаться неизменным при вызове.
