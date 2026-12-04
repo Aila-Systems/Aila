@@ -1,0 +1,185 @@
+import { BinaryReader, BinaryWriter } from "std/binary";
+import { appendByte, byteLength } from "std/bytes";
+import { Cursor, CursorMode, CursorWork, DbError, DbErrorCategory, DbFeature, DbValues, Statement, supports } from "db";
+import { command, completeScope, lostSession, replyEmpty, replyInteger, report } from "./scopes.aila";
+import { exchange } from "./transport.aila";
+import { WireOperation, encodedValuesSize, newRequest, readValues, writeValues } from "./wire.aila";
+
+class NativeCursor {
+    adapter: Bytes;
+    session: i64;
+    statement: i64;
+    cursorMode: CursorMode;
+    ended: bool;
+    closed: bool;
+    tainted: bool;
+
+    init(adapter: Bytes, session: i64, statement: i64, mode: CursorMode) {
+        self.adapter = adapter;
+        self.session = session;
+        self.statement = statement;
+        self.cursorMode = mode;
+        self.ended = false;
+        self.closed = false;
+        self.tainted = false;
+    }
+
+    public method mode(view self) -> CursorMode { return self.cursorMode; }
+    public method poisoned(view self) -> bool { return self.tainted; }
+
+    public method next(use self, use row: DbValues, use error: DbError) -> Result<bool, DbErrorCategory> io {
+        if (self.closed) { return Result<bool, DbErrorCategory>.Err(report(use error, DbErrorCategory.Closed)); }
+        if (self.ended) {
+            (use error).clear();
+            return Result<bool, DbErrorCategory>.Ok(false);
+        }
+        const request = newRequest(WireOperation.Next, self.session, self.statement, 0);
+        const rowReplyCapacity = 1024 * 1024;
+        const reply = exchange(self.adapter, give request, rowReplyCapacity, use error);
+        match reply {
+            Err(reason) {
+                self.ended = true;
+                self.tainted = lostSession(reason);
+                return Result<bool, DbErrorCategory>.Err(reason);
+            }
+            Ok(response) {
+                if (byteLength(response) === 1) {
+                    self.ended = true;
+                    return Result<bool, DbErrorCategory>.Ok(false);
+                }
+                const reader = new BinaryReader(response, true);
+                (use reader).seek(1);
+                try {
+                    const decoded = readValues(use reader);
+                    if (reader.remaining() !== 0) { throw -74; }
+                    (use row).assign(view decoded);
+                    return Result<bool, DbErrorCategory>.Ok(true);
+                } catch (code) {
+                    self.ended = true;
+                    if (code === -28) { return Result<bool, DbErrorCategory>.Err(report(use error, DbErrorCategory.Capacity)); }
+                    self.tainted = true;
+                    return Result<bool, DbErrorCategory>.Err(report(use error, DbErrorCategory.Driver));
+                }
+            }
+        }
+    }
+
+    public method close(use self, use error: DbError) -> Result<bool, DbErrorCategory> io {
+        if (self.closed) {
+            (use error).clear();
+            return Result<bool, DbErrorCategory>.Ok(false);
+        }
+        self.closed = true;
+        const result = command(self.adapter, WireOperation.Finish, self.session, self.statement, use error);
+        match result {
+            Err(reason) { self.tainted = true; }
+            Ok(closed) {}
+        }
+        return result;
+    }
+}
+
+impl Cursor for NativeCursor;
+
+export class NativeStatement {
+    adapter: Bytes;
+    session: i64;
+    statement: i64;
+    flags: u64;
+    closed: bool;
+    tainted: bool;
+
+    init(adapter: Bytes, session: i64, statement: i64, flags: u64) {
+        self.adapter = adapter;
+        self.session = session;
+        self.statement = statement;
+        self.flags = flags;
+        self.closed = false;
+        self.tainted = false;
+    }
+
+    public method poisoned(view self) -> bool { return self.tainted; }
+
+    method availability(view self) -> Option<DbErrorCategory> {
+        if (self.closed) { return Option<DbErrorCategory>.Some(DbErrorCategory.Closed); }
+        if (self.tainted) { return Option<DbErrorCategory>.Some(DbErrorCategory.InvalidState); }
+        return Option<DbErrorCategory>.None;
+    }
+
+    public method execute(use self, view parameters: DbValues, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const unavailable = self.availability();
+        match unavailable {
+            Some(reason) { return Result<i64, DbErrorCategory>.Err(report(use error, reason)); }
+            None {}
+        }
+        const request = newRequest(WireOperation.Execute, self.session, self.statement, encodedValuesSize(view parameters));
+        const writer = new BinaryWriter(true);
+        writeValues(view writer, use request, view parameters);
+        const result = replyInteger(self.adapter, give request, use error);
+        match result {
+            Err(reason) { self.tainted = lostSession(reason); }
+            Ok(affected) {
+                if (affected < 0) {
+                    self.tainted = true;
+                    return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.Driver));
+                }
+            }
+        }
+        return result;
+    }
+
+    public method query(use self, view parameters: DbValues, mode: CursorMode, use work: CursorWork,
+        use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const unavailable = self.availability();
+        match unavailable {
+            Some(reason) { return Result<i64, DbErrorCategory>.Err(report(use error, reason)); }
+            None {}
+        }
+        let feature = DbFeature.StreamedRows;
+        let modeCode = 1;
+        if (mode === CursorMode.Buffered) {
+            feature = DbFeature.BufferedRows;
+            modeCode = 2;
+        }
+        if (!supports(self.flags, feature)) {
+            return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.Unsupported));
+        }
+        const request = newRequest(WireOperation.Query, self.session, self.statement, 1 + encodedValuesSize(view parameters));
+        const writer = new BinaryWriter(true);
+        appendByte(use request, modeCode);
+        writeValues(view writer, use request, view parameters);
+        const started = replyEmpty(self.adapter, give request, use error);
+        match started {
+            Err(reason) {
+                self.tainted = lostSession(reason);
+                return Result<i64, DbErrorCategory>.Err(reason);
+            }
+            Ok(value) {}
+        }
+        const cursor = new NativeCursor(self.adapter, self.session, self.statement, mode);
+        let outcome = Result<i64, DbErrorCategory>.Err(DbErrorCategory.Driver);
+        let thrown = Option<i64>.None;
+        try { outcome = (use work).run(use cursor, use error); }
+        catch (code) { thrown = Option<i64>.Some(code); }
+        const cleanupError = new DbError();
+        const cleanup = (use cursor).close(use cleanupError);
+        self.tainted = cursor.poisoned();
+        return completeScope(outcome, thrown, cleanup, use error, view cleanupError);
+    }
+
+    public method close(use self, use error: DbError) -> Result<bool, DbErrorCategory> io {
+        if (self.closed) {
+            (use error).clear();
+            return Result<bool, DbErrorCategory>.Ok(false);
+        }
+        self.closed = true;
+        const result = command(self.adapter, WireOperation.Release, self.session, self.statement, use error);
+        match result {
+            Err(reason) { self.tainted = true; }
+            Ok(closed) {}
+        }
+        return result;
+    }
+}
+
+impl Statement for NativeStatement;

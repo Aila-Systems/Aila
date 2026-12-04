@@ -1,0 +1,223 @@
+import { BinaryWriter } from "std/binary";
+import { Connection, ConnectionWork, Cursor, CursorMode, CursorWork, DbError, DbErrorCategory, DbFeature, DbValues,
+    DriverFeatures, Registry, Statement, StatementWork, Transaction, TransactionWork, localConfig, tcpConfig } from "db";
+import { WireOperation, encodedValuesSize, exchange, newRequest, open, writeValues } from "db_native";
+
+enum Scenario { Normal, Exception, UnknownCommit, FailedCleanup, Close }
+enum Read { All, Empty, Early, Failed, Throw, TooSmall }
+
+function expect(value: bool) { if (!value) { fail(); } }
+
+function expectCount(result: Result<i64, DbErrorCategory>, count: i64) {
+    match result { Ok(value) { expect(value === count); } Err(reason) { fail(); } }
+}
+
+function expectState(result: Result<bool, DbErrorCategory>, state: bool) {
+    match result { Ok(value) { expect(value === state); } Err(reason) { fail(); } }
+}
+
+function expectReason(result: Result<i64, DbErrorCategory>, wanted: DbErrorCategory) {
+    match result { Err(reason) { expect(reason === wanted); } Ok(value) { fail(); } }
+}
+
+function expectReadError(result: Result<bool, DbErrorCategory>, wanted: DbErrorCategory) {
+    match result { Err(reason) { expect(reason === wanted); } Ok(value) { fail(); } }
+}
+
+function expectActiveCursorRejection(use error: DbError) {
+    const parameters = new DbValues(1);
+    (use parameters).addInteger(1);
+    const wireSession = 1;
+    const wireStatement = 42;
+    const request = newRequest(WireOperation.Execute, wireSession, wireStatement, encodedValuesSize(view parameters));
+    const writer = new BinaryWriter(true);
+    writeValues(view writer, use request, view parameters);
+    const rejected = exchange(Bytes("scopes"), give request, 32, use error);
+    match rejected { Err(reason) { expect(reason === DbErrorCategory.InvalidState); } Ok(value) { fail(); } }
+}
+
+class InspectCursor {
+    strategy: Read;
+
+    init(strategy: Read) { self.strategy = strategy; }
+
+    public method run(use self, use cursor: Cursor, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        expect(cursor.mode() === CursorMode.Streamed);
+        if (self.strategy === Read.TooSmall) {
+            const row = new DbValues(0);
+            expectReadError((use cursor).next(use row, use error), DbErrorCategory.Capacity);
+            return Result<i64, DbErrorCategory>.Ok(0);
+        }
+        const row = new DbValues(1);
+        if (self.strategy === Read.Empty) {
+            expectState((use cursor).next(use row, use error), false);
+            expect(row.length() === 0);
+            return Result<i64, DbErrorCategory>.Ok(0);
+        }
+        expectState((use cursor).next(use row, use error), true);
+        expect(row.length() === 1 && row.integer(0) === 17);
+        if (self.strategy === Read.Throw) { throw -441; }
+        if (self.strategy === Read.Failed) {
+            const next = (use cursor).next(use row, use error);
+            expectReadError(next, DbErrorCategory.Constraint);
+            expect(row.length() === 1 && row.integer(0) === 17);
+            return Result<i64, DbErrorCategory>.Err(DbErrorCategory.Constraint);
+        }
+        if (self.strategy === Read.All) {
+            expectActiveCursorRejection(use error);
+            expectState((use cursor).next(use row, use error), false);
+            expectState((use cursor).next(use row, use error), false);
+        } else {
+            expectState((use cursor).close(use error), true);
+            expectState((use cursor).close(use error), false);
+            expectReadError((use cursor).next(use row, use error), DbErrorCategory.Closed);
+        }
+        return Result<i64, DbErrorCategory>.Ok(17);
+    }
+}
+
+impl CursorWork for InspectCursor;
+
+class RunStatement {
+    scenario: Scenario;
+
+    init(scenario: Scenario) { self.scenario = scenario; }
+
+    public method run(use self, use statement: Statement, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const parameters = new DbValues(1);
+        if (self.scenario === Scenario.Exception) {
+            const throwing = new InspectCursor(Read.Throw);
+            return (use statement).query(view parameters, CursorMode.Streamed, use throwing, use error);
+        }
+        if (self.scenario === Scenario.FailedCleanup) {
+            const failing = new InspectCursor(Read.Failed);
+            return (use statement).query(view parameters, CursorMode.Streamed, use failing, use error);
+        }
+        expect(self.scenario === Scenario.Normal);
+        (use parameters).addInteger(1);
+        expectCount((use statement).execute(view parameters, use error), 1);
+        (use parameters).clear();
+        (use parameters).addInteger(2);
+        expectCount((use statement).execute(view parameters, use error), 1);
+        (use parameters).clear();
+        const all = new InspectCursor(Read.All);
+        expectReason((use statement).query(view parameters, CursorMode.Buffered, use all, use error), DbErrorCategory.Unsupported);
+        const empty = new InspectCursor(Read.Empty);
+        expectCount((use statement).query(view parameters, CursorMode.Streamed, use empty, use error), 0);
+        expectCount((use statement).query(view parameters, CursorMode.Streamed, use all, use error), 17);
+        const early = new InspectCursor(Read.Early);
+        expectCount((use statement).query(view parameters, CursorMode.Streamed, use early, use error), 17);
+        const failing = new InspectCursor(Read.Failed);
+        expectReason((use statement).query(view parameters, CursorMode.Streamed, use failing, use error), DbErrorCategory.Constraint);
+        expect(error.sqlState() === Bytes("23505") && error.message() === Bytes("database constraint violation"));
+        const small = new InspectCursor(Read.TooSmall);
+        expectCount((use statement).query(view parameters, CursorMode.Streamed, use small, use error), 0);
+        expectState((use statement).close(use error), true);
+        expectState((use statement).close(use error), false);
+        expectReason((use statement).execute(view parameters, use error), DbErrorCategory.Closed);
+        return Result<i64, DbErrorCategory>.Ok(17);
+    }
+}
+
+impl StatementWork for RunStatement;
+
+class RunTransaction {
+    scenario: Scenario;
+
+    init(scenario: Scenario) { self.scenario = scenario; }
+
+    public method run(use self, use transaction: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const work = new RunStatement(self.scenario);
+        if (self.scenario === Scenario.UnknownCommit) {
+            expectReadError((use transaction).commit(use error), DbErrorCategory.CommitUnknown);
+            expect(error.sqlState() === Bytes("08006") && error.message() === Bytes("database commit outcome is unknown"));
+            const probe = new DbError();
+            expectReadError((use transaction).commit(use probe), DbErrorCategory.InvalidState);
+            expectReadError((use transaction).rollback(use probe), DbErrorCategory.InvalidState);
+            return Result<i64, DbErrorCategory>.Err(DbErrorCategory.CommitUnknown);
+        }
+        if (self.scenario === Scenario.Close) {
+            expectState((use transaction).commit(use error), true);
+            expectReadError((use transaction).commit(use error), DbErrorCategory.InvalidState);
+            return Result<i64, DbErrorCategory>.Ok(0);
+        }
+        if (self.scenario === Scenario.Normal) {
+            expectReason((use transaction).prepare(Bytes("BEGIN"), use work, use error), DbErrorCategory.InvalidState);
+        }
+        return (use transaction).prepare(Bytes("work"), use work, use error);
+    }
+}
+
+impl TransactionWork for RunTransaction;
+
+class RunConnection {
+    scenario: Scenario;
+
+    init(scenario: Scenario) { self.scenario = scenario; }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        if (self.scenario === Scenario.Close) {
+            expectState((use connection).close(use error), true);
+            expectState((use connection).close(use error), false);
+            const transaction = new RunTransaction(Scenario.Normal);
+            expectReason((use connection).begin(use transaction, use error), DbErrorCategory.Closed);
+            return Result<i64, DbErrorCategory>.Ok(0);
+        }
+        if (self.scenario === Scenario.FailedCleanup) {
+            const statement = new RunStatement(Scenario.FailedCleanup);
+            const result = (use connection).prepare(Bytes("work"), use statement, use error);
+            expectReason(result, DbErrorCategory.Constraint);
+            const probe = new DbError();
+            expectReason((use connection).prepare(Bytes("work"), use statement, use probe), DbErrorCategory.InvalidState);
+            return result;
+        }
+        const transaction = new RunTransaction(self.scenario);
+        const result = (use connection).begin(use transaction, use error);
+        if (self.scenario === Scenario.Normal) {
+            expectCount(result, 17);
+            const committed = new RunTransaction(Scenario.Close);
+            expectCount((use connection).begin(use committed, use error), 0);
+        }
+        if (self.scenario === Scenario.UnknownCommit) {
+            const probe = new DbError();
+            expectReason((use connection).begin(use transaction, use probe), DbErrorCategory.InvalidState);
+        }
+        return result;
+    }
+}
+
+impl ConnectionWork for RunConnection;
+
+const registry = new Registry(1);
+const features = new DriverFeatures();
+(use features).allow(DbFeature.LocalConnection);
+(use features).allow(DbFeature.VerifiedTls);
+(use features).allow(DbFeature.ConnectTimeout);
+(use features).allow(DbFeature.QueryTimeout);
+(use features).allow(DbFeature.StreamedRows);
+expectState((use registry).register(Bytes("test"), Bytes("scopes"), view features), true);
+const config = localConfig(Bytes("test"), Bytes("db"));
+const error = new DbError();
+const normal = new RunConnection(Scenario.Normal);
+expectCount(open(view registry, view config, use normal, use error), 17);
+
+const exceptional = new RunConnection(Scenario.Exception);
+let caught = 0;
+try { open(view registry, view config, use exceptional, use error); }
+catch (code) { caught = code; }
+expect(caught === -441);
+
+const tcp = tcpConfig(Bytes("test"), Bytes("db"), Bytes("db"), 5432, Bytes("u"), Bytes("secret"), Bytes("ca"));
+(use tcp).setTimeouts(100, 200);
+const uncertain = new RunConnection(Scenario.UnknownCommit);
+expectReason(open(view registry, view tcp, use uncertain, use error), DbErrorCategory.CommitUnknown);
+expect(error.sqlState() === Bytes("08006") && error.message() === Bytes("database commit outcome is unknown"));
+
+const cleanupFailure = new RunConnection(Scenario.FailedCleanup);
+expectReason(open(view registry, view config, use cleanupFailure, use error), DbErrorCategory.Constraint);
+expect(error.sqlState() === Bytes("23505") && error.message() === Bytes("database constraint violation"));
+const cleanup = error.cleanupCategory();
+match cleanup { Some(reason) { expect(reason === DbErrorCategory.Driver); } None { fail(); } }
+
+const closing = new RunConnection(Scenario.Close);
+expectCount(open(view registry, view config, use closing, use error), 0);

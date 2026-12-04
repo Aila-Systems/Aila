@@ -6,9 +6,9 @@ mkdir -p target
 work=$(mktemp -d "$root/target/db-native-check.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/src" "$work/tests" "$work/native"
-cp packages/db-native/fixtures/transport.aila packages/db-native/fixtures/wire.aila "$work/tests/"
+cp packages/db-native/fixtures/scopes.aila packages/db-native/fixtures/transport.aila packages/db-native/fixtures/wire.aila "$work/tests/"
 cp packages/db-native/fixtures/transport.aila "$work/src/main.aila"
-cp packages/db-native/fixtures/mock.c "$work/native/"
+cp packages/db-native/fixtures/mock.c packages/db-native/fixtures/scopes.c "$work/native/"
 cat > "$work/aila.toml" <<'TOML'
 [package]
 name = "db-native-transport-check"
@@ -25,6 +25,7 @@ bridge = "toolchain"
 
 [ffi.adapters]
 mock = { source = "native/mock.c", library = "libaila-db-mock.so" }
+scopes = { source = "native/scopes.c", library = "libaila-db-scopes.so" }
 TOML
 
 for profile in debug release; do

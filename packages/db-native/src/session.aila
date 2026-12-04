@@ -1,0 +1,240 @@
+import { BinaryWriter } from "std/binary";
+import { appendByte, byteLength } from "std/bytes";
+import { Connection, ConnectionConfig, ConnectionWork, DbError, DbErrorCategory, DbFeature, DbTransport,
+    Registry, StatementWork, Transaction, TransactionWork, supports } from "db";
+import { command, completeScope, lostSession, replyInteger, report } from "./scopes.aila";
+import { NativeStatement } from "./statement.aila";
+import { WireOperation, encodedSpanSize, errorMessage, newRequest, writeSpan } from "./wire.aila";
+
+class SessionHealth {
+    tainted: bool;
+
+    init() { self.tainted = false; }
+    public method poisoned(view self) -> bool { return self.tainted; }
+    public method poison(use self) { self.tainted = true; }
+}
+
+function prepareOn(adapter: Bytes, session: i64, flags: u64, sql: Bytes, use work: StatementWork,
+    use error: DbError, use health: SessionHealth) -> Result<i64, DbErrorCategory> {
+    const request = newRequest(WireOperation.Prepare, session, 0, encodedSpanSize(sql));
+    const writer = new BinaryWriter(true);
+    writeSpan(view writer, use request, sql);
+    const prepared = replyInteger(adapter, give request, use error);
+    let handle = 0;
+    match prepared {
+        Err(reason) {
+            if (lostSession(reason)) { (use health).poison(); }
+            return Result<i64, DbErrorCategory>.Err(reason);
+        }
+        Ok(value) { handle = value; }
+    }
+    if (handle <= 0) {
+        (use health).poison();
+        return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.Driver));
+    }
+    const statement = new NativeStatement(adapter, session, handle, flags);
+    let outcome = Result<i64, DbErrorCategory>.Err(DbErrorCategory.Driver);
+    let thrown = Option<i64>.None;
+    try { outcome = (use work).run(use statement, use error); }
+    catch (code) { thrown = Option<i64>.Some(code); }
+    const cleanupError = new DbError();
+    const cleanup = (use statement).close(use cleanupError);
+    if (statement.poisoned()) { (use health).poison(); }
+    return completeScope(outcome, thrown, cleanup, use error, view cleanupError);
+}
+
+class NativeTransaction {
+    adapter: Bytes;
+    session: i64;
+    flags: u64;
+    active: bool;
+    health: SessionHealth;
+
+    init(adapter: Bytes, session: i64, flags: u64) {
+        self.adapter = adapter;
+        self.session = session;
+        self.flags = flags;
+        self.active = true;
+        self.health = new SessionHealth();
+    }
+
+    public method poisoned(view self) -> bool { return self.health.poisoned(); }
+
+    public method prepare(use self, sql: Bytes, use work: StatementWork, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        if (!self.active || self.health.poisoned()) {
+            return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.InvalidState));
+        }
+        return prepareOn(self.adapter, self.session, self.flags, sql, use work, use error, use self.health);
+    }
+
+    public method commit(use self, use error: DbError) -> Result<bool, DbErrorCategory> io {
+        if (!self.active || self.health.poisoned()) {
+            return Result<bool, DbErrorCategory>.Err(report(use error, DbErrorCategory.InvalidState));
+        }
+        const result = command(self.adapter, WireOperation.Commit, self.session, 0, use error);
+        match result {
+            Ok(committed) { self.active = false; }
+            Err(reason) {
+                if (lostSession(reason) || reason === DbErrorCategory.Timeout) {
+                    self.active = false;
+                    (use self.health).poison();
+                    const nativeCode = error.nativeCode();
+                    const state = error.sqlState();
+                    (use error).set(nativeCode, state, errorMessage(DbErrorCategory.CommitUnknown));
+                    return Result<bool, DbErrorCategory>.Err(DbErrorCategory.CommitUnknown);
+                }
+            }
+        }
+        return result;
+    }
+
+    public method finish(use self, use error: DbError) -> Result<bool, DbErrorCategory> io {
+        if (!self.active || self.health.poisoned()) { return Result<bool, DbErrorCategory>.Ok(false); }
+        self.active = false;
+        const result = command(self.adapter, WireOperation.Rollback, self.session, 0, use error);
+        match result {
+            Err(reason) { (use self.health).poison(); }
+            Ok(rolledBack) {}
+        }
+        return result;
+    }
+
+    public method rollback(use self, use error: DbError) -> Result<bool, DbErrorCategory> io {
+        if (!self.active || self.health.poisoned()) {
+            return Result<bool, DbErrorCategory>.Err(report(use error, DbErrorCategory.InvalidState));
+        }
+        return (use self).finish(use error);
+    }
+}
+
+impl Transaction for NativeTransaction;
+
+class NativeConnection {
+    adapter: Bytes;
+    session: i64;
+    flags: u64;
+    closed: bool;
+    health: SessionHealth;
+
+    init(adapter: Bytes, session: i64, flags: u64) {
+        self.adapter = adapter;
+        self.session = session;
+        self.flags = flags;
+        self.closed = false;
+        self.health = new SessionHealth();
+    }
+
+    method availability(view self) -> Option<DbErrorCategory> {
+        if (self.closed) { return Option<DbErrorCategory>.Some(DbErrorCategory.Closed); }
+        if (self.health.poisoned()) { return Option<DbErrorCategory>.Some(DbErrorCategory.InvalidState); }
+        return Option<DbErrorCategory>.None;
+    }
+
+    public method prepare(use self, sql: Bytes, use work: StatementWork, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const unavailable = self.availability();
+        match unavailable {
+            Some(reason) { return Result<i64, DbErrorCategory>.Err(report(use error, reason)); }
+            None {}
+        }
+        return prepareOn(self.adapter, self.session, self.flags, sql, use work, use error, use self.health);
+    }
+
+    public method begin(use self, use work: TransactionWork, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const unavailable = self.availability();
+        match unavailable {
+            Some(reason) { return Result<i64, DbErrorCategory>.Err(report(use error, reason)); }
+            None {}
+        }
+        const begun = command(self.adapter, WireOperation.Begin, self.session, 0, use error);
+        match begun {
+            Err(reason) {
+                if (lostSession(reason)) { (use self.health).poison(); }
+                return Result<i64, DbErrorCategory>.Err(reason);
+            }
+            Ok(value) {}
+        }
+        const transaction = new NativeTransaction(self.adapter, self.session, self.flags);
+        let outcome = Result<i64, DbErrorCategory>.Err(DbErrorCategory.Driver);
+        let thrown = Option<i64>.None;
+        try { outcome = (use work).run(use transaction, use error); }
+        catch (code) { thrown = Option<i64>.Some(code); }
+        const cleanupError = new DbError();
+        const cleanup = (use transaction).finish(use cleanupError);
+        if (transaction.poisoned()) { (use self.health).poison(); }
+        return completeScope(outcome, thrown, cleanup, use error, view cleanupError);
+    }
+
+    public method close(use self, use error: DbError) -> Result<bool, DbErrorCategory> io {
+        if (self.closed) {
+            (use error).clear();
+            return Result<bool, DbErrorCategory>.Ok(false);
+        }
+        self.closed = true;
+        return command(self.adapter, WireOperation.Close, self.session, 0, use error);
+    }
+}
+
+impl Connection for NativeConnection;
+
+function openRequest(view config: ConnectionConfig, transport: i64) -> Buffer<Byte> {
+    const connectionFields = 1 + 3 * 8;
+    const payload = connectionFields + encodedSpanSize(config.database()) + encodedSpanSize(config.host())
+        + encodedSpanSize(config.user()) + encodedSpanSize(config.password()) + encodedSpanSize(config.rootCertificate());
+    const request = newRequest(WireOperation.Open, 0, 0, payload);
+    const writer = new BinaryWriter(true);
+    appendByte(use request, transport);
+    writer.writeI64(use request, config.port());
+    writer.writeI64(use request, config.connectTimeoutMillis());
+    writer.writeI64(use request, config.queryTimeoutMillis());
+    writeSpan(view writer, use request, config.database());
+    writeSpan(view writer, use request, config.host());
+    writeSpan(view writer, use request, config.user());
+    writeSpan(view writer, use request, config.password());
+    writeSpan(view writer, use request, config.rootCertificate());
+    return give request;
+}
+
+export function open(view registry: Registry, view config: ConnectionConfig, use work: ConnectionWork,
+    use error: DbError) -> Result<i64, DbErrorCategory> {
+    const selected = registry.lookup(config.driver());
+    let adapter = Bytes("");
+    match selected {
+        Err(reason) { return Result<i64, DbErrorCategory>.Err(report(use error, reason)); }
+        Ok(value) { adapter = value; }
+    }
+    const capabilities = registry.features(config.driver());
+    let flags = 0u64;
+    match capabilities {
+        Err(reason) { return Result<i64, DbErrorCategory>.Err(report(use error, reason)); }
+        Ok(value) { flags = value; }
+    }
+    let transport = 0;
+    let feature = DbFeature.LocalConnection;
+    if (config.transport() === DbTransport.VerifiedTcp) {
+        transport = 1;
+        feature = DbFeature.VerifiedTls;
+        if (config.port() < 1 || config.port() > 65535 || byteLength(config.host()) === 0) {
+            return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.BindOrType));
+        }
+    }
+    if (!supports(flags, feature) || (config.connectTimeoutMillis() > 0 && !supports(flags, DbFeature.ConnectTimeout))
+        || (config.queryTimeoutMillis() > 0 && !supports(flags, DbFeature.QueryTimeout))) {
+        return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.Unsupported));
+    }
+    const request = openRequest(view config, transport);
+    const opened = replyInteger(adapter, give request, use error);
+    let handle = 0;
+    match opened {
+        Err(reason) { return Result<i64, DbErrorCategory>.Err(reason); }
+        Ok(value) { handle = value; }
+    }
+    if (handle <= 0) { return Result<i64, DbErrorCategory>.Err(report(use error, DbErrorCategory.Driver)); }
+    const connection = new NativeConnection(adapter, handle, flags);
+    let outcome = Result<i64, DbErrorCategory>.Err(DbErrorCategory.Driver);
+    let thrown = Option<i64>.None;
+    try { outcome = (use work).run(use connection, use error); }
+    catch (code) { thrown = Option<i64>.Some(code); }
+    const cleanupError = new DbError();
+    const cleanup = (use connection).close(use cleanupError);
+    return completeScope(outcome, thrown, cleanup, use error, view cleanupError);
+}
