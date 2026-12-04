@@ -387,6 +387,25 @@ def check_native_file_reuse(profile, work, verifier, opcodes, *, target, runner,
     print(f"{profile} {target}: file records recycle without reviving stale handles PASS", flush=True)
 
 
+def check_slot_optimization_cases(work, verifier, opcodes, cases, image, target, runner):
+    for instructions, removed, status, args in cases:
+        arguments = lower_arguments(opcodes, *instructions)
+        expect(run(verifier, "--optimize", *arguments), 0, stdout=removed)
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image, *args, cwd=work), status)
+
+
+def check_required_float_effects(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    cases = (
+        ((("lit64", 1, 0xC0C00000, 0xDA), ("lit64", 2, 0x40000000, 0xCC), ("f32div", 3, 1, 2),
+          ("bits32", 3, 3), ("lit64", 4, 0xC0400000, 0), ("eq", 5, 3, 4), ("process_exit", 5)), b"3\n", 1, ()),
+        ((("lit", 1, 0), ("lit64", 2, 0x3F800000, 0), ("f32div", 3, 2, 1), ("process_exit", 0)), b"", 0, ()),
+    )
+    check_slot_optimization_cases(work, verifier, opcodes, cases, work / f"required-float-effects{suffix}", target, runner)
+    print(f"{target}: native float operations preserve required effects and canonical word results PASS", flush=True)
+
+
 def check_dead_slots(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
     cases = (
         ((("lit", 1, 11), ("mov", 2, 1), ("mov", 3, 2), ("lit", 1, 29),
@@ -426,13 +445,7 @@ def check_dead_slots(work, verifier, opcodes, *, target=X86_TARGET, runner=(), s
         ((("lit", 1, 1), ("lit", 2, 0), ("argv", 3, 1, 2), ("out", 2), ("try", 7, 0),
           ("lit", 63, 42), "halt", ("process_exit", 63)), b"", 42, ("absent/output",)),
     )
-    image = work / f"slot-liveness{suffix}"
-    for instructions, removed, status, args in cases:
-        arguments = lower_arguments(opcodes, *instructions)
-        expect(run(verifier, "--optimize", *arguments), 0, stdout=removed)
-        for action in ("--link", "--link-optimized"):
-            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
-            expect(run(*runner, image, *args, cwd=work), status)
+    check_slot_optimization_cases(work, verifier, opcodes, cases, work / f"slot-liveness{suffix}", target, runner)
     print(f"{target}: liveness across loop edges, exceptions and calls, and removal of dead chains PASS", flush=True)
 
 
@@ -1485,6 +1498,7 @@ def check_lowered(profile, work, catalog):
     if profile == "release":
         check_compact_call_frames(work, verifier, opcodes)
         check_dead_slots(work, verifier, opcodes)
+        check_required_float_effects(work, verifier, opcodes)
     check_owned_resource_diagnostics(profile, work, verifier, opcodes)
     check_native_bytes(profile, work, verifier, opcodes)
     check_native_buffer(profile, work, verifier, opcodes)
@@ -9589,6 +9603,8 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_sequential_sums(profile, work, compiler, flags, target=("--target", target), runner=runner)
     verifier = build_lowered_verifier(work, flags)
     opcodes = {row["name"]: int(row["opcode"]) for row in catalog}
+    suffix = ".exe" if target.endswith("windows-msvc") else ""
+    check_required_float_effects(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_record_inline(work, verifier, opcodes, target=target, runner=runner)
     check_record_loop(work, verifier, opcodes, target=target, runner=runner)
     check_immediate_operands(work, verifier, opcodes, target=target, runner=runner)

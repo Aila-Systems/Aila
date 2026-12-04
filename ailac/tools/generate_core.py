@@ -76,6 +76,7 @@ SLOT_EFFECTS = {
     "checked-unary": ("CheckedUnary", (0, 1)),
     "checked-binary": ("CheckedBinary", (0, 1, 2)),
     "required-unary": ("RequiredUnary", (0, 1)),
+    "required-binary": ("RequiredBinary", (0, 1, 2)),
 }
 
 
