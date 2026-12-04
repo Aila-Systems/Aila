@@ -14,13 +14,19 @@ typedef struct PangoLayout PangoLayout;
 typedef struct PangoFontDescription PangoFontDescription;
 typedef struct GtkWidget GtkWidget;
 typedef struct GdkEvent GdkEvent;
+typedef struct GdkWindow GdkWindow;
+typedef struct GtkIMContext GtkIMContext;
+typedef struct PangoAttrList PangoAttrList;
 
 enum { GUI_OPEN = 1, GUI_PRESENT = 2, GUI_NEXT = 3, GUI_CLOSE = 4, GUI_PNG = 5,
     GUI_MEASURE_TEXT = 6 };
 enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3, EVENT_POINTER_DOWN = 4,
     EVENT_POINTER_UP = 5, EVENT_KEY_DOWN = 6, EVENT_KEY_UP = 7,
-    EVENT_CLOSE_REQUESTED = 9, EVENT_CLOSED = 10 };
-enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9, KEY_EVENTS = 1 << 10 | 1 << 11 };
+    EVENT_TEXT_COMMITTED = 8, EVENT_CLOSE_REQUESTED = 9, EVENT_CLOSED = 10,
+    EVENT_COMPOSITION_CHANGED = 11, EVENT_COMPOSITION_ENDED = 12,
+    EVENT_FOCUS_ENTERED = 13, EVENT_FOCUS_LEFT = 14 };
+enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9,
+    KEY_EVENTS = 1 << 10 | 1 << 11, FOCUS_EVENTS = 1 << 14 };
 
 static struct {
     CairoSurface *(*image_surface_create)(int, int, int);
@@ -42,6 +48,7 @@ static struct {
     void (*pango_set_text)(PangoLayout *, const char *, int);
     void (*pango_set_font)(PangoLayout *, const PangoFontDescription *);
     void (*pango_get_pixel_size)(PangoLayout *, int *, int *);
+    void (*pango_attr_unref)(PangoAttrList *);
     PangoFontDescription *(*pango_font_from_string)(const char *);
     void (*pango_font_free)(PangoFontDescription *);
     void (*object_unref)(void *);
@@ -62,9 +69,16 @@ static struct {
     void (*widget_grab_focus)(GtkWidget *);
     void (*widget_queue_draw)(GtkWidget *);
     void (*widget_destroy)(GtkWidget *);
+    GdkWindow *(*widget_get_window)(GtkWidget *);
     int (*widget_get_allocated_width)(GtkWidget *);
     int (*widget_get_allocated_height)(GtkWidget *);
     int (*main_iteration_do)(int);
+    GtkIMContext *(*im_multicontext_new)(void);
+    void (*im_set_client_window)(GtkIMContext *, GdkWindow *);
+    int (*im_filter_keypress)(GtkIMContext *, GdkEvent *);
+    void (*im_focus_in)(GtkIMContext *);
+    void (*im_focus_out)(GtkIMContext *);
+    void (*im_get_preedit)(GtkIMContext *, char **, PangoAttrList **, int *);
     unsigned long (*signal_connect_data)(void *, const char *, void (*)(void), void *, void *, int);
     void *(*object_ref_sink)(void *);
     int (*event_get_coords)(const GdkEvent *, double *, double *);
@@ -73,6 +87,7 @@ static struct {
     int (*event_get_state)(const GdkEvent *, unsigned *);
     const char *(*keyval_name)(unsigned);
     int (*utf8_validate)(const char *, long, const char **);
+    void (*free)(void *);
 } gtk;
 
 static int gtk_loaded;
@@ -103,9 +118,16 @@ static int load_gtk_api(void)
     LOAD_GTK(widget_grab_focus, gtk_library, "gtk_widget_grab_focus");
     LOAD_GTK(widget_queue_draw, gtk_library, "gtk_widget_queue_draw");
     LOAD_GTK(widget_destroy, gtk_library, "gtk_widget_destroy");
+    LOAD_GTK(widget_get_window, gtk_library, "gtk_widget_get_window");
     LOAD_GTK(widget_get_allocated_width, gtk_library, "gtk_widget_get_allocated_width");
     LOAD_GTK(widget_get_allocated_height, gtk_library, "gtk_widget_get_allocated_height");
     LOAD_GTK(main_iteration_do, gtk_library, "gtk_main_iteration_do");
+    LOAD_GTK(im_multicontext_new, gtk_library, "gtk_im_multicontext_new");
+    LOAD_GTK(im_set_client_window, gtk_library, "gtk_im_context_set_client_window");
+    LOAD_GTK(im_filter_keypress, gtk_library, "gtk_im_context_filter_keypress");
+    LOAD_GTK(im_focus_in, gtk_library, "gtk_im_context_focus_in");
+    LOAD_GTK(im_focus_out, gtk_library, "gtk_im_context_focus_out");
+    LOAD_GTK(im_get_preedit, gtk_library, "gtk_im_context_get_preedit_string");
     LOAD_GTK(signal_connect_data, gobject_library, "g_signal_connect_data");
     LOAD_GTK(object_ref_sink, gobject_library, "g_object_ref_sink");
     LOAD_GTK(event_get_coords, gdk_library, "gdk_event_get_coords");
@@ -114,6 +136,7 @@ static int load_gtk_api(void)
     LOAD_GTK(event_get_state, gdk_library, "gdk_event_get_state");
     LOAD_GTK(keyval_name, gdk_library, "gdk_keyval_name");
     LOAD_GTK(utf8_validate, glib_library, "g_utf8_validate");
+    LOAD_GTK(free, glib_library, "g_free");
 #undef LOAD_GTK
     gtk_loaded = 1;
     return 1;
@@ -150,6 +173,7 @@ static int load_render_api(void)
     LOAD(pango_set_text, pango, "pango_layout_set_text");
     LOAD(pango_set_font, pango, "pango_layout_set_font_description");
     LOAD(pango_get_pixel_size, pango_core, "pango_layout_get_pixel_size");
+    LOAD(pango_attr_unref, pango_core, "pango_attr_list_unref");
     LOAD(pango_font_from_string, pango, "pango_font_description_from_string");
     LOAD(pango_font_free, pango, "pango_font_description_free");
     LOAD(object_unref, gobject, "g_object_unref");
@@ -243,13 +267,15 @@ typedef struct {
     uint32_t window_id;
     int32_t x, y;
     uint32_t width, height;
-    uint16_t detail, modifiers;
+    uint32_t detail, modifiers;
     char key[64];
+    char text[4096];
 } WindowEvent;
 
 static struct {
     GtkWidget *window;
     GtkWidget *area;
+    GtkIMContext *im;
     uint32_t id;
     uint8_t *display;
     size_t display_size;
@@ -328,13 +354,70 @@ static int on_key(GtkWidget *area, GdkEvent *input, void *data)
     unsigned keyval = 0, modifiers = 0;
     if (!gtk.event_get_keyval(input, &keyval)) return 0;
     gtk.event_get_state(input, &modifiers);
-    WindowEvent event = { .kind = kind, .detail = (uint16_t)keyval, .modifiers = (uint16_t)modifiers };
+    WindowEvent event = { .kind = kind, .detail = keyval, .modifiers = modifiers };
     const char *name = gtk.keyval_name(keyval);
     if (name) {
         const size_t length = strlen(name);
         if (length < sizeof(event.key)) memcpy(event.key, name, length + 1);
     }
+    if (!event.key[0]) snprintf(event.key, sizeof(event.key), "Key_0x%08x", keyval);
     queue_event(event);
+    return session.im ? gtk.im_filter_keypress(session.im, input) : 0;
+}
+
+static void on_commit(GtkIMContext *im, const char *content, void *data)
+{
+    (void)im;
+    (void)data;
+    if (!content || !*content) return;
+    size_t length = strlen(content);
+    if (length >= sizeof(((WindowEvent *)0)->text)) { session.overflow = 1; return; }
+    WindowEvent event = { .kind = EVENT_TEXT_COMMITTED };
+    memcpy(event.text, content, length + 1);
+    queue_event(event);
+}
+
+static void on_preedit_changed(GtkIMContext *im, void *data)
+{
+    (void)data;
+    char *content = NULL;
+    PangoAttrList *attributes = NULL;
+    int cursor = 0;
+    gtk.im_get_preedit(im, &content, &attributes, &cursor);
+    if (content && *content) {
+        size_t length = strlen(content);
+        if (length >= sizeof(((WindowEvent *)0)->text)) session.overflow = 1;
+        else {
+            WindowEvent event = { .kind = EVENT_COMPOSITION_CHANGED };
+            memcpy(event.text, content, length + 1);
+            queue_event(event);
+        }
+    }
+    if (attributes) api.pango_attr_unref(attributes);
+    if (content) gtk.free(content);
+}
+
+static void on_preedit_end(GtkIMContext *im, void *data)
+{
+    (void)im;
+    (void)data;
+    queue_event((WindowEvent){ .kind = EVENT_COMPOSITION_ENDED });
+}
+
+static void on_realize(GtkWidget *area, void *data)
+{
+    (void)data;
+    if (session.im) gtk.im_set_client_window(session.im, gtk.widget_get_window(area));
+}
+
+static int on_focus(GtkWidget *area, GdkEvent *event, void *data)
+{
+    (void)area;
+    (void)event;
+    uint8_t kind = (uint8_t)(uintptr_t)data;
+    if (kind == EVENT_FOCUS_ENTERED) gtk.im_focus_in(session.im);
+    else gtk.im_focus_out(session.im);
+    queue_event((WindowEvent){ .kind = kind });
     return 0;
 }
 
@@ -349,8 +432,8 @@ static int on_pointer(GtkWidget *area, GdkEvent *input, void *data)
     gtk.event_get_state(input, &modifiers);
     event.x = (int32_t)x;
     event.y = (int32_t)y;
-    event.detail = (uint16_t)button;
-    event.modifiers = (uint16_t)modifiers;
+    event.detail = button;
+    event.modifiers = modifiers;
     queue_event(event);
     return 0;
 }
@@ -377,21 +460,26 @@ static int64_t open_window(const uint8_t *input, size_t count, uint8_t *output, 
     char title[257];
     memcpy(title, cursor, title_length);
     title[title_length] = 0;
+    GtkIMContext *im = gtk.im_multicontext_new();
+    if (!im) return -ENOMEM;
     GtkWidget *window = gtk.window_new(0);
     GtkWidget *area = gtk.drawing_area_new();
     if (!window || !area) {
         if (window) gtk.widget_destroy(window);
+        if (area) gtk.widget_destroy(area);
+        api.object_unref(im);
         return -ENOMEM;
     }
     gtk.object_ref_sink(window);
     memset(&session, 0, sizeof(session));
     session.window = window;
     session.area = area;
+    session.im = im;
     session.id = ++next_window_id;
     gtk.window_set_title(window, title);
     gtk.window_set_default_size(window, (int)width, (int)height);
     gtk.widget_set_can_focus(area, 1);
-    gtk.widget_add_events(area, POINTER_EVENTS | KEY_EVENTS);
+    gtk.widget_add_events(area, POINTER_EVENTS | KEY_EVENTS | FOCUS_EVENTS);
     gtk.container_add(window, area);
 #define CONNECT(instance, signal, callback, user) \
     gtk.signal_connect_data(instance, signal, (void (*)(void))callback, user, NULL, 0)
@@ -399,11 +487,17 @@ static int64_t open_window(const uint8_t *input, size_t count, uint8_t *output, 
     CONNECT(window, "destroy", on_destroy, NULL);
     CONNECT(area, "draw", on_draw, NULL);
     CONNECT(area, "size-allocate", on_resize, NULL);
+    CONNECT(area, "realize", on_realize, NULL);
+    CONNECT(area, "focus-in-event", on_focus, (void *)(uintptr_t)EVENT_FOCUS_ENTERED);
+    CONNECT(area, "focus-out-event", on_focus, (void *)(uintptr_t)EVENT_FOCUS_LEFT);
     CONNECT(area, "key-press-event", on_key, (void *)(uintptr_t)EVENT_KEY_DOWN);
     CONNECT(area, "key-release-event", on_key, (void *)(uintptr_t)EVENT_KEY_UP);
     CONNECT(area, "motion-notify-event", on_pointer, (void *)(uintptr_t)EVENT_POINTER_MOVE);
     CONNECT(area, "button-press-event", on_pointer, (void *)(uintptr_t)EVENT_POINTER_DOWN);
     CONNECT(area, "button-release-event", on_pointer, (void *)(uintptr_t)EVENT_POINTER_UP);
+    CONNECT(im, "commit", on_commit, NULL);
+    CONNECT(im, "preedit-changed", on_preedit_changed, NULL);
+    CONNECT(im, "preedit-end", on_preedit_end, NULL);
 #undef CONNECT
     queue_event((WindowEvent){ .kind = EVENT_OPENED });
     gtk.widget_show_all(window);
@@ -458,7 +552,8 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     if (!session.length) return -EBADF;
     const WindowEvent *event = &session.events[session.head];
     size_t key_length = strlen(event->key);
-    size_t length = 41 + key_length;
+    size_t text_length = strlen(event->text);
+    size_t length = 45 + key_length + text_length;
     if (capacity < length) return -ENOBUFS;
     uint8_t *cursor = output;
     *cursor++ = event->kind;
@@ -470,11 +565,12 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     write_u32(&cursor, event->height);
     write_u16(&cursor, 1);
     write_u16(&cursor, 1);
-    write_u16(&cursor, event->detail);
-    write_u16(&cursor, event->modifiers);
+    write_u32(&cursor, event->detail);
+    write_u32(&cursor, event->modifiers);
     write_u16(&cursor, (uint16_t)key_length);
-    write_u16(&cursor, 0);
+    write_u16(&cursor, (uint16_t)text_length);
     memcpy(cursor, event->key, key_length);
+    memcpy(cursor + key_length, event->text, text_length);
     session.head = (session.head + 1) % 64;
     --session.length;
     return (int64_t)length;
@@ -485,8 +581,11 @@ static int64_t close_window(void)
     if (!session.window) return 0;
     GtkWidget *window = session.window;
     session.window = NULL;
+    gtk.im_focus_out(session.im);
+    gtk.im_set_client_window(session.im, NULL);
     if (!session.destroyed) gtk.widget_destroy(window);
     api.object_unref(window);
+    api.object_unref(session.im);
     free(session.display);
     memset(&session, 0, sizeof(session));
     return 0;
