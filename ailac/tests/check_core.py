@@ -1260,6 +1260,41 @@ def check_u32_operand_proofs(work, verifier, opcodes, *, target=X86_TARGET, runn
     print(f"{target}: u32 operand proofs preserve result bounds, raw wide inputs, and handler writes PASS", flush=True)
 
 
+def check_signed_register_loops(work, verifier, opcodes, *, target=X86_TARGET, runner=(), suffix=""):
+    image = work / f"signed-register-loops{suffix}"
+    word_mask = (1 << 32) - 1
+    cases = (
+        ("i8add", -128, 0, -128),
+        ("i8add", 127, 1, None),
+        ("i16sub", -32768, 1, None),
+        ("i16mul", -128, 127, -16256),
+        ("i32sub", -(1 << 31), 1, None),
+        ("i32add", -(1 << 63), -(1 << 63), 0),
+        ("i32mul", 1 << 32, 1 << 32, 0),
+        ("i32mul", -(1 << 31), -1, None),
+    )
+    for operation, left, right, result in cases:
+        value = result if result is not None else 0
+        expected = b"DA" if result is not None else b"AA!"
+        labels, arguments = lower_sections(opcodes,
+            ("main", ("lit", 1, 2), ("lit", 2, 64), ("lit", 3, 65),
+             ("lit64", 4, left & word_mask, (left >> 32) & word_mask),
+             ("lit64", 5, right & word_mask, (right >> 32) & word_mask), ("try", "caught")),
+            ("head", ("jz", 1, "finish"), ("add_immediate", 2, 2, 1), (operation, 3, 4, 5),
+             ("add_immediate", 2, 2, 1), ("add_immediate", 1, 1, -1), ("jmp", "head")),
+            ("finish", "endtry", ("write", 2), ("lit64", 6, value & word_mask, (value >> 32) & word_mask),
+             ("eq", 6, 3, 6), ("add_immediate", 6, 6, 64), ("write", 6), "halt"),
+            ("caught", ("lit", 6, -34), ("eq", 6, 0, 6), ("jz", 6, "unexpected"),
+             ("write", 2), ("write", 3), ("lit", 6, 33), ("write", 6), "halt"),
+            ("unexpected", "fail"),
+        )
+        expect(run(verifier, "--register-loops", *arguments), 0, stdout=f"{labels['head']}\n".encode())
+        for action in ("--link", "--link-optimized"):
+            expect(run(verifier, action, target, image, "-1", "-1", "-1", *arguments), 0)
+            expect(run(*runner, image), 0, stdout=expected)
+    print(f"{target}: signed register loops preserve result width, wrapping Core arithmetic and faults PASS", flush=True)
+
+
 def counter_range_cases():
     signed_limit = 2**63
     yield "uadd", 64, (
@@ -1473,6 +1508,7 @@ def check_lowered(profile, work, catalog):
     check_register_doubling(work, verifier, opcodes)
     check_register_unsigned_loops(work, verifier, opcodes)
     check_u32_operand_proofs(work, verifier, opcodes)
+    check_signed_register_loops(work, verifier, opcodes)
     check_loop_offsets(work, verifier, opcodes)
     check_counter_ranges(work, verifier, opcodes)
     check_signed_counter_guards(work, verifier, opcodes)
@@ -9723,6 +9759,7 @@ def check_value_runtime(profile, work, compiler, flags, catalog, *, target, runn
     check_register_doubling(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_register_unsigned_loops(work, verifier, opcodes, target=target, runner=runner)
     check_u32_operand_proofs(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
+    check_signed_register_loops(work, verifier, opcodes, target=target, runner=runner, suffix=suffix)
     check_loop_offsets(work, verifier, opcodes, target=target, runner=runner)
     check_counter_ranges(work, verifier, opcodes, target=target, runner=runner)
     check_signed_counter_guards(work, verifier, opcodes, target=target, runner=runner)
