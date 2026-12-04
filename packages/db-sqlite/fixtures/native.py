@@ -1,68 +1,16 @@
 #!/usr/bin/env python3
 """Exercise SQLite-specific behavior at the named adapter boundary."""
 
-import ctypes
 import sqlite3
-import struct
 import sys
 import time
 from pathlib import Path
 
-
-OPEN, CLOSE, BEGIN, COMMIT, ROLLBACK, PREPARE, RELEASE, EXECUTE, QUERY, NEXT, FINISH = range(1, 12)
-SUCCESS, CONSTRAINT, BIND_OR_TYPE, BUSY, UNSUPPORTED, CLOSED, INVALID, CAPACITY = 0, 4, 5, 6, 7, 8, 9, 11
-NULL, BOOL, INTEGER, FLOAT, TEXT, BLOB = range(6)
-
-
-def span(value):
-    return struct.pack("<I", len(value)) + value
-
-
-def values(*cells):
-    output = struct.pack("<I", len(cells))
-    for kind, value in cells:
-        output += bytes([kind])
-        if kind == BOOL:
-            output += bytes([value])
-        elif kind == INTEGER:
-            output += struct.pack("<q", value)
-        elif kind == FLOAT:
-            output += struct.pack("<d", value)
-        elif kind in (TEXT, BLOB):
-            output += span(value)
-    return output
-
-
-def load_adapter(path):
-    adapter = ctypes.CDLL(path).aila_bytes_v1
-    adapter.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
-    adapter.restype = ctypes.c_int64
-
-    def call(operation, session=0, statement=0, payload=b"", capacity=32, status=SUCCESS):
-        data = struct.pack("<BBqq", 0x44, operation, session, statement) + payload
-        output = ctypes.create_string_buffer(capacity)
-        size = adapter(data, len(data), output, capacity)
-        assert 0 < size <= capacity, (operation, size)
-        reply = output.raw[:size]
-        assert reply[0] == status, (operation, session, statement, reply)
-        return reply[1:]
-
-    return call
-
-
-def integer(data):
-    return struct.unpack("<q", data)[0]
-
-
-def configure(database):
-    return struct.pack("<Bqqq", 0, 0, 0, 0) + span(database) + 4 * span(b"")
-
-
-def statement(call, session, sql, *parameters, status=SUCCESS):
-    handle = integer(call(PREPARE, session, payload=span(sql)))
-    result = call(EXECUTE, session, handle, values(*parameters), status=status)
-    call(RELEASE, session, handle)
-    return result
+from wire import (
+    BEGIN, BIND_OR_TYPE, BLOB, BOOL, BUSY, CAPACITY, CLOSE, CLOSED, COMMIT, CONSTRAINT,
+    EXECUTE, FINISH, FLOAT, INTEGER, INVALID, NEXT, NULL, OPEN, PREPARE, QUERY, RELEASE,
+    ROLLBACK, TEXT, UNSUPPORTED, configure, integer, load_adapter, span, statement, values,
+)
 
 
 def check_file(call, filename):

@@ -10,7 +10,7 @@ cp packages/db-sqlite/fixtures/session.aila "$work/src/main.aila"
 cp packages/db-sqlite/fixtures/session.aila "$work/tests/"
 library="$work/native/libaila-sqlite.so"
 sh stdlib/native/build-ffi.sh packages/db-sqlite/native/sqlite.c "$library" c
-python3 packages/db-sqlite/fixtures/native.py "$library" "$work/check.sqlite"
+PYTHONPATH="$root/packages/db-native/contract" python3 -B packages/db-sqlite/fixtures/native.py "$library" "$work/check.sqlite"
 cat > "$work/aila.toml" <<'TOML'
 [package]
 name = "db-sqlite-check"
