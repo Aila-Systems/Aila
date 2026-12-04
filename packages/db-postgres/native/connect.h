@@ -4,16 +4,6 @@
 #include <stdio.h>
 #include <time.h>
 
-static char *pg_copy_span(struct DbSpan value)
-{
-    if (memchr(value.data, 0, value.length) != NULL) return NULL;
-    char *text = malloc((size_t)value.length + 1);
-    if (text == NULL) return NULL;
-    memcpy(text, value.data, value.length);
-    text[value.length] = 0;
-    return text;
-}
-
 static int64_t pg_clock_ms(void)
 {
     struct timespec now;
@@ -75,11 +65,11 @@ static enum DbStatus pg_open_connection(const struct DbOpenConfig *config, PGcon
         (config->password.length == 0 && pg_env_is_set("PGPASSWORD"))) return DB_BIND_OR_TYPE;
     if (config->query_timeout_ms > INT_MAX) return DB_BIND_OR_TYPE;
 
-    char *database = pg_copy_span(config->database);
-    char *host = pg_copy_span(config->host);
-    char *user = pg_copy_span(config->user);
-    char *password = pg_copy_span(config->password);
-    char *certificate = pg_copy_span(config->root_certificate);
+    char *database = db_copy_c_string(config->database);
+    char *host = db_copy_c_string(config->host);
+    char *user = db_copy_c_string(config->user);
+    char *password = db_copy_c_string(config->password);
+    char *certificate = db_copy_c_string(config->root_certificate);
     PGconn *connection = NULL;
     if (database != NULL && host != NULL && user != NULL && password != NULL && certificate != NULL) {
         char port[sizeof("65535")];

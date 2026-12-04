@@ -170,7 +170,7 @@ static struct PgReply pg_prepare(struct PgSession *session, struct DbReader *inp
     if (session->statement == INT64_MAX || output->left < 8) return (struct PgReply){.status = DB_CAPACITY};
     struct DbSpan bytes;
     if (!db_read_span(input, &bytes) || input->left != 0 || bytes.length == 0) return (struct PgReply){.status = DB_BIND_OR_TYPE};
-    char *sql = pg_copy_span(bytes);
+    char *sql = db_copy_c_string(bytes);
     if (sql == NULL) return (struct PgReply){.status = DB_BIND_OR_TYPE};
     const enum DbStatus valid = pg_check_sql(sql);
     if (valid != DB_SUCCESS) {

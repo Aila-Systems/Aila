@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum { DB_WIRE_FORMAT = 0x44 };
@@ -62,6 +63,16 @@ struct DbCell {
     double number;
     struct DbSpan data;
 };
+
+static inline char *db_copy_c_string(struct DbSpan value)
+{
+    if (memchr(value.data, 0, value.length) != NULL) return NULL;
+    char *text = malloc((size_t)value.length + 1);
+    if (text == NULL) return NULL;
+    memcpy(text, value.data, value.length);
+    text[value.length] = 0;
+    return text;
+}
 
 static inline const uint8_t *db_take(struct DbReader *reader, size_t length)
 {

@@ -6,7 +6,8 @@ if [ "$#" -lt 2 ]; then
 fi
 driver=$1
 case "$driver" in
-    sqlite|postgres|mysql) ;;
+    sqlite|postgres) adapters='"std/ffi-bytes"' ;;
+    mysql) adapters='"std/ffi-bytes", "std/bytes"' ;;
     *) printf 'unknown SQL driver: %s\n' "$driver" >&2; exit 2 ;;
 esac
 library=$(realpath -e -- "$2")
@@ -25,7 +26,7 @@ cat > "$work/aila.toml" <<TOML
 name = "db-contract"
 version = "0.1.0"
 mode = "safe"
-trusted-adapters = ["std/ffi-bytes"]
+trusted-adapters = [$adapters]
 
 [dependencies]
 db = { path = "../../packages/db" }
