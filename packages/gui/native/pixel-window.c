@@ -36,7 +36,7 @@ typedef struct {
     uint8_t kind;
     uint64_t at_millis;
     int32_t x, y;
-    uint32_t width, height, detail, modifiers;
+    uint32_t width, height, surface_width, surface_height, detail, modifiers;
     int32_t root_x, root_y;
     uint32_t native_time;
     char key[64];
@@ -122,6 +122,7 @@ static struct {
     EventQueue events;
     uint32_t width, height, id;
     uint16_t scale_top, scale_bottom;
+    int presented;
     int32_t press_root_x, press_root_y;
     uint32_t press_button, press_time;
     int press_ready;
@@ -262,6 +263,10 @@ static void queue_event(WindowEvent event)
         WindowEvent *last = &queue->entries[(queue->head + queue->length - 1) % 64];
         if (last->kind == EVENT_POINTER_MOVE) { *last = event; return; }
     }
+    if (event.kind == EVENT_RESIZED && queue->length) {
+        WindowEvent *last = &queue->entries[(queue->head + queue->length - 1) % 64];
+        if (last->kind == EVENT_RESIZED) { *last = event; return; }
+    }
     if (queue->length == 64) {
         if (event.kind != EVENT_POINTER_MOVE) queue->overflow = 1;
         return;
@@ -284,16 +289,26 @@ static int first_native_event(const GdkEvent *input, uint8_t kind)
     return 1;
 }
 
-static void on_resize(GtkWidget *image, void *allocation, void *data)
+static void on_resize(GtkWidget *window, void *allocation, void *data)
 {
     (void)allocation;
     (void)data;
     if (session.destroyed) return;
-    const uint32_t width = (uint32_t)api.widget_get_allocated_width(image);
-    const uint32_t height = (uint32_t)api.widget_get_allocated_height(image);
+    const uint32_t width = (uint32_t)api.widget_get_allocated_width(window);
+    const uint32_t height = (uint32_t)api.widget_get_allocated_height(window);
+    if (!width || !height || width > 10000 || height > 10000
+        || (uint64_t)width * height > 16777216) {
+        session.events.overflow = 1;
+        return;
+    }
+    if (session.presented) {
+        session.width = width;
+        session.height = height;
+    }
     queue_event((WindowEvent){ .kind = EVENT_RESIZED,
         .width = (uint32_t)(((uint64_t)width * session.scale_bottom + session.scale_top - 1) / session.scale_top),
-        .height = (uint32_t)(((uint64_t)height * session.scale_bottom + session.scale_top - 1) / session.scale_top) });
+        .height = (uint32_t)(((uint64_t)height * session.scale_bottom + session.scale_top - 1) / session.scale_top),
+        .surface_width = width, .surface_height = height });
 }
 
 static int on_delete(GtkWidget *window, GdkEvent *event, void *data)
@@ -413,8 +428,16 @@ static int64_t next_event(uint8_t *output, size_t capacity)
 {
     if (!session.window) return -EBADF;
     EventQueue *queue = &session.events;
-    while (!queue->length && !queue->overflow && !session.destroyed)
-        api.main_iteration_do(1);
+    for (;;) {
+        while (!queue->length && !queue->overflow && !session.destroyed)
+            api.main_iteration_do(1);
+        if (!queue->length || queue->overflow) break;
+        const WindowEvent *front = &queue->entries[queue->head];
+        if (front->kind != EVENT_RESIZED || (front->surface_width == session.width
+            && front->surface_height == session.height)) break;
+        queue->head = (queue->head + 1) % 64;
+        --queue->length;
+    }
     if (queue->overflow) { queue->overflow = 0; return -ENOBUFS; }
     if (!queue->length) return -EBADF;
     const WindowEvent *event = &queue->entries[queue->head];
@@ -432,8 +455,8 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     put_u32_at(&cursor, event->height);
     put_u16(&cursor, session.scale_top);
     put_u16(&cursor, session.scale_bottom);
-    put_u32_at(&cursor, event->detail);
-    put_u32_at(&cursor, event->modifiers);
+    put_u32_at(&cursor, event->kind == EVENT_RESIZED ? event->surface_width : event->detail);
+    put_u32_at(&cursor, event->kind == EVENT_RESIZED ? event->surface_height : event->modifiers);
     put_u16(&cursor, (uint16_t)key_length);
     put_u16(&cursor, (uint16_t)text_length);
     memcpy(cursor, event->key, key_length);
@@ -515,7 +538,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
     api.signal_connect_data(instance, signal, (void (*)(void))callback, user, NULL, 0)
     CONNECT(window, "delete-event", on_delete, NULL);
     CONNECT(window, "destroy", on_destroy, NULL);
-    CONNECT(image, "size-allocate", on_resize, NULL);
+    CONNECT(window, "size-allocate", on_resize, NULL);
     CONNECT(window, "realize", on_realize, NULL);
     CONNECT(window, "focus-in-event", on_focus, (void *)(uintptr_t)EVENT_FOCUS_ENTERED);
     CONNECT(window, "focus-out-event", on_focus, (void *)(uintptr_t)EVENT_FOCUS_LEFT);
@@ -554,6 +577,7 @@ static int64_t present_window(const uint8_t *input, size_t count)
     api.image_set_from_pixbuf(session.image, frame);
     api.object_unref(frame);
     api.widget_queue_draw(session.image);
+    session.presented = 1;
     return 0;
 }
 

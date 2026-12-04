@@ -46,4 +46,38 @@ for scale in 100 150; do
     magick "$work/live.png" -depth 8 rgba:- > "$work/live.rgba"
     cmp -s "$work/headless.rgba" "$work/live.rgba"
     printf 'PASS GUI Aila chrome %s%%: headless and X11 pixels, close button\n' "$scale"
+
+    resized_width=640
+    resized_height=360
+    resized_close_x=620
+    resized_close_y=16
+    if [ "$scale" = 150 ]; then
+        resized_width=901
+        resized_height=541
+        resized_close_x=850
+        resized_close_y=24
+    fi
+    env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
+        timeout 20s xvfb-run -a -s '-screen 0 1920x1080x24' sh -c '
+        set -eu
+        packages/gui/target/debug/gui "$2" > "$1/resize.out" 2> "$1/resize.err" &
+        process=$!
+        trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
+        window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila chrome$")
+        xdotool windowsize "$window" "$3" "$4"
+        sleep 0.4
+        import -window "$window" "$1/resized.png"
+        xdotool windowfocus "$window" mousemove --window "$window" "$5" "$6" click 1
+        wait "$process"
+        trap - EXIT
+    ' sh "$work" "$mode" "$resized_width" "$resized_height" \
+        "$resized_close_x" "$resized_close_y"
+    [ ! -s "$work/resize.err" ]
+    printf 'CHROME FRAME PASS\nCHROME RESIZED\nCHROME CLOSED\n' > "$work/resize.expected"
+    cmp -s "$work/resize.expected" "$work/resize.out"
+    [ "$(identify -format '%wx%h' "$work/resized.png")" = "${resized_width}x${resized_height}" ]
+    edge_x=$((resized_width - 2))
+    edge_y=$((resized_height - 2))
+    [ "$(magick "$work/resized.png" -format "%[pixel:p{${edge_x},${edge_y}}]" info:)" = 'srgb(238,243,239)' ]
+    printf 'PASS GUI Aila chrome %s%%: resized surface, pixel readback, close button\n' "$scale"
 done
