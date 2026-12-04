@@ -3,15 +3,44 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct GtkWidget GtkWidget;
 typedef struct GdkWindow GdkWindow;
 typedef struct GdkPixbuf GdkPixbuf;
+typedef struct GdkEvent GdkEvent;
+typedef struct GtkIMContext GtkIMContext;
+typedef struct PangoAttrList PangoAttrList;
 
 enum { WINDOW_OPEN = 1, WINDOW_PRESENT = 2, WINDOW_PUMP = 3,
-    WINDOW_CAPTURE = 4, WINDOW_CLOSE = 5 };
+    WINDOW_CAPTURE = 4, WINDOW_CLOSE = 5, WINDOW_NEXT = 6,
+    WINDOW_REQUEST_CLOSE = 7 };
+enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3,
+    EVENT_POINTER_DOWN = 4, EVENT_POINTER_UP = 5, EVENT_KEY_DOWN = 6,
+    EVENT_KEY_UP = 7, EVENT_TEXT_COMMITTED = 8, EVENT_CLOSE_REQUESTED = 9,
+    EVENT_CLOSED = 10, EVENT_COMPOSITION_CHANGED = 11,
+    EVENT_COMPOSITION_ENDED = 12, EVENT_FOCUS_ENTERED = 13,
+    EVENT_FOCUS_LEFT = 14 };
+enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9,
+    KEY_EVENTS = 1 << 10 | 1 << 11, FOCUS_EVENTS = 1 << 14 };
+
+typedef struct {
+    uint8_t kind;
+    uint64_t at_millis;
+    int32_t x, y;
+    uint32_t width, height, detail, modifiers;
+    char key[64];
+    char text[4096];
+} WindowEvent;
+
+typedef struct {
+    WindowEvent entries[64];
+    unsigned head, length;
+    int overflow;
+} EventQueue;
 
 static struct {
     int (*init_check)(int *, char ***);
@@ -19,6 +48,7 @@ static struct {
     void (*window_set_default_size)(GtkWidget *, int, int);
     void (*window_set_title)(GtkWidget *, const char *);
     void (*window_set_decorated)(GtkWidget *, int);
+    void (*window_close)(GtkWidget *);
     GtkWidget *(*image_new)(void);
     void (*image_set_from_pixbuf)(GtkWidget *, GdkPixbuf *);
     void (*container_add)(GtkWidget *, GtkWidget *);
@@ -26,9 +56,28 @@ static struct {
     void (*widget_destroy)(GtkWidget *);
     GdkWindow *(*widget_get_window)(GtkWidget *);
     void (*widget_queue_draw)(GtkWidget *);
+    void (*widget_set_can_focus)(GtkWidget *, int);
+    void (*widget_add_events)(GtkWidget *, int);
+    void (*widget_grab_focus)(GtkWidget *);
+    int (*widget_get_allocated_width)(GtkWidget *);
+    int (*widget_get_allocated_height)(GtkWidget *);
     int (*widget_get_scale_factor)(GtkWidget *);
     int (*main_iteration_do)(int);
     void (*window_process_updates)(GdkWindow *, int);
+    unsigned long (*signal_connect_data)(void *, const char *, void (*)(void), void *, void *, int);
+    int (*event_get_coords)(const GdkEvent *, double *, double *);
+    int (*event_get_button)(const GdkEvent *, unsigned *);
+    int (*event_get_keyval)(const GdkEvent *, unsigned *);
+    int (*event_get_state)(const GdkEvent *, unsigned *);
+    const char *(*keyval_name)(unsigned);
+    GtkIMContext *(*im_multicontext_new)(void);
+    void (*im_set_client_window)(GtkIMContext *, GdkWindow *);
+    int (*im_filter_keypress)(GtkIMContext *, GdkEvent *);
+    void (*im_focus_in)(GtkIMContext *);
+    void (*im_focus_out)(GtkIMContext *);
+    void (*im_get_preedit)(GtkIMContext *, char **, PangoAttrList **, int *);
+    void (*pango_attr_unref)(PangoAttrList *);
+    void (*glib_free)(void *);
     int (*utf8_validate)(const char *, long, const char **);
     void *(*object_ref_sink)(void *);
     void (*object_unref)(void *);
@@ -48,7 +97,11 @@ static pthread_t owner_thread;
 static struct {
     GtkWidget *window;
     GtkWidget *image;
+    GtkIMContext *im;
+    EventQueue events;
     uint32_t width, height, id;
+    uint16_t scale_top, scale_bottom;
+    int destroyed;
 } session;
 static uint32_t next_window_id;
 
@@ -60,7 +113,8 @@ static int load_api(void)
     void *pixbuf = dlopen("libgdk_pixbuf-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
     void *glib = dlopen("libglib-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
     void *gobject = dlopen("libgobject-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
-    if (!gtk || !gdk || !pixbuf || !glib || !gobject) { loaded = -1; return 0; }
+    void *pango = dlopen("libpango-1.0.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!gtk || !gdk || !pixbuf || !glib || !gobject || !pango) { loaded = -1; return 0; }
 #define LOAD(field, library, symbol) do { \
     api.field = dlsym(library, symbol); \
     if (!api.field) { loaded = -1; return 0; } \
@@ -70,6 +124,7 @@ static int load_api(void)
     LOAD(window_set_default_size, gtk, "gtk_window_set_default_size");
     LOAD(window_set_title, gtk, "gtk_window_set_title");
     LOAD(window_set_decorated, gtk, "gtk_window_set_decorated");
+    LOAD(window_close, gtk, "gtk_window_close");
     LOAD(image_new, gtk, "gtk_image_new");
     LOAD(image_set_from_pixbuf, gtk, "gtk_image_set_from_pixbuf");
     LOAD(container_add, gtk, "gtk_container_add");
@@ -77,9 +132,28 @@ static int load_api(void)
     LOAD(widget_destroy, gtk, "gtk_widget_destroy");
     LOAD(widget_get_window, gtk, "gtk_widget_get_window");
     LOAD(widget_queue_draw, gtk, "gtk_widget_queue_draw");
+    LOAD(widget_set_can_focus, gtk, "gtk_widget_set_can_focus");
+    LOAD(widget_add_events, gtk, "gtk_widget_add_events");
+    LOAD(widget_grab_focus, gtk, "gtk_widget_grab_focus");
+    LOAD(widget_get_allocated_width, gtk, "gtk_widget_get_allocated_width");
+    LOAD(widget_get_allocated_height, gtk, "gtk_widget_get_allocated_height");
     LOAD(widget_get_scale_factor, gtk, "gtk_widget_get_scale_factor");
     LOAD(main_iteration_do, gtk, "gtk_main_iteration_do");
     LOAD(window_process_updates, gdk, "gdk_window_process_updates");
+    LOAD(signal_connect_data, gobject, "g_signal_connect_data");
+    LOAD(event_get_coords, gdk, "gdk_event_get_coords");
+    LOAD(event_get_button, gdk, "gdk_event_get_button");
+    LOAD(event_get_keyval, gdk, "gdk_event_get_keyval");
+    LOAD(event_get_state, gdk, "gdk_event_get_state");
+    LOAD(keyval_name, gdk, "gdk_keyval_name");
+    LOAD(im_multicontext_new, gtk, "gtk_im_multicontext_new");
+    LOAD(im_set_client_window, gtk, "gtk_im_context_set_client_window");
+    LOAD(im_filter_keypress, gtk, "gtk_im_context_filter_keypress");
+    LOAD(im_focus_in, gtk, "gtk_im_context_focus_in");
+    LOAD(im_focus_out, gtk, "gtk_im_context_focus_out");
+    LOAD(im_get_preedit, gtk, "gtk_im_context_get_preedit_string");
+    LOAD(pango_attr_unref, pango, "pango_attr_list_unref");
+    LOAD(glib_free, glib, "g_free");
     LOAD(utf8_validate, glib, "g_utf8_validate");
     LOAD(object_ref_sink, gobject, "g_object_ref_sink");
     LOAD(object_unref, gobject, "g_object_unref");
@@ -112,6 +186,196 @@ static void put_u32(uint8_t *output, uint32_t value)
     output[1] = (uint8_t)(value >> 8);
     output[2] = (uint8_t)(value >> 16);
     output[3] = (uint8_t)(value >> 24);
+}
+
+static void put_u16(uint8_t **output, uint16_t value)
+{
+    *(*output)++ = (uint8_t)value;
+    *(*output)++ = (uint8_t)(value >> 8);
+}
+
+static void put_u32_at(uint8_t **output, uint32_t value)
+{
+    put_u32(*output, value);
+    *output += 4;
+}
+
+static void put_u64(uint8_t **output, uint64_t value)
+{
+    put_u32_at(output, (uint32_t)value);
+    put_u32_at(output, (uint32_t)(value >> 32));
+}
+
+static uint64_t now_millis(void)
+{
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time)) return 0;
+    return (uint64_t)time.tv_sec * 1000 + (uint64_t)time.tv_nsec / 1000000;
+}
+
+static void queue_event(WindowEvent event)
+{
+    EventQueue *queue = &session.events;
+    event.at_millis = now_millis();
+    if (event.kind == EVENT_POINTER_MOVE && queue->length) {
+        WindowEvent *last = &queue->entries[(queue->head + queue->length - 1) % 64];
+        if (last->kind == EVENT_POINTER_MOVE) { *last = event; return; }
+    }
+    if (queue->length == 64) {
+        if (event.kind != EVENT_POINTER_MOVE) queue->overflow = 1;
+        return;
+    }
+    queue->entries[(queue->head + queue->length) % 64] = event;
+    ++queue->length;
+}
+
+static void on_resize(GtkWidget *image, void *allocation, void *data)
+{
+    (void)allocation;
+    (void)data;
+    if (session.destroyed) return;
+    const uint32_t width = (uint32_t)api.widget_get_allocated_width(image);
+    const uint32_t height = (uint32_t)api.widget_get_allocated_height(image);
+    queue_event((WindowEvent){ .kind = EVENT_RESIZED,
+        .width = (uint32_t)(((uint64_t)width * session.scale_bottom + session.scale_top - 1) / session.scale_top),
+        .height = (uint32_t)(((uint64_t)height * session.scale_bottom + session.scale_top - 1) / session.scale_top) });
+}
+
+static int on_delete(GtkWidget *window, GdkEvent *event, void *data)
+{
+    (void)window;
+    (void)event;
+    (void)data;
+    queue_event((WindowEvent){ .kind = EVENT_CLOSE_REQUESTED });
+    return 1;
+}
+
+static void on_destroy(GtkWidget *window, void *data)
+{
+    (void)window;
+    (void)data;
+    session.destroyed = 1;
+    queue_event((WindowEvent){ .kind = EVENT_CLOSED });
+}
+
+static int on_key(GtkWidget *window, GdkEvent *input, void *data)
+{
+    (void)window;
+    unsigned keyval = 0, modifiers = 0;
+    if (!api.event_get_keyval(input, &keyval)) return 0;
+    api.event_get_state(input, &modifiers);
+    WindowEvent event = { .kind = (uint8_t)(uintptr_t)data,
+        .detail = keyval, .modifiers = modifiers };
+    const char *name = api.keyval_name(keyval);
+    if (name && strlen(name) < sizeof(event.key)) strcpy(event.key, name);
+    if (!event.key[0]) snprintf(event.key, sizeof(event.key), "Key_0x%08x", keyval);
+    queue_event(event);
+    return session.im ? api.im_filter_keypress(session.im, input) : 0;
+}
+
+static void on_commit(GtkIMContext *im, const char *content, void *data)
+{
+    (void)im;
+    (void)data;
+    if (!content || !*content) return;
+    const size_t length = strlen(content);
+    if (length >= sizeof(((WindowEvent *)0)->text)) { session.events.overflow = 1; return; }
+    WindowEvent event = { .kind = EVENT_TEXT_COMMITTED };
+    memcpy(event.text, content, length + 1);
+    queue_event(event);
+}
+
+static void on_preedit_changed(GtkIMContext *im, void *data)
+{
+    (void)data;
+    char *content = NULL;
+    PangoAttrList *attributes = NULL;
+    int cursor = 0;
+    api.im_get_preedit(im, &content, &attributes, &cursor);
+    if (content && *content) {
+        const size_t length = strlen(content);
+        if (length >= sizeof(((WindowEvent *)0)->text)) session.events.overflow = 1;
+        else {
+            WindowEvent event = { .kind = EVENT_COMPOSITION_CHANGED };
+            memcpy(event.text, content, length + 1);
+            queue_event(event);
+        }
+    }
+    if (attributes) api.pango_attr_unref(attributes);
+    if (content) api.glib_free(content);
+}
+
+static void on_preedit_end(GtkIMContext *im, void *data)
+{
+    (void)im;
+    (void)data;
+    queue_event((WindowEvent){ .kind = EVENT_COMPOSITION_ENDED });
+}
+
+static void on_realize(GtkWidget *window, void *data)
+{
+    (void)data;
+    if (session.im) api.im_set_client_window(session.im, api.widget_get_window(window));
+}
+
+static int on_focus(GtkWidget *window, GdkEvent *event, void *data)
+{
+    (void)window;
+    (void)event;
+    const uint8_t kind = (uint8_t)(uintptr_t)data;
+    if (kind == EVENT_FOCUS_ENTERED) api.im_focus_in(session.im);
+    else api.im_focus_out(session.im);
+    queue_event((WindowEvent){ .kind = kind });
+    return 0;
+}
+
+static int on_pointer(GtkWidget *window, GdkEvent *input, void *data)
+{
+    (void)window;
+    double x = 0, y = 0;
+    unsigned button = 0, modifiers = 0;
+    if (!api.event_get_coords(input, &x, &y)) return 0;
+    api.event_get_button(input, &button);
+    api.event_get_state(input, &modifiers);
+    queue_event((WindowEvent){ .kind = (uint8_t)(uintptr_t)data,
+        .x = (int32_t)(x * session.scale_bottom / session.scale_top),
+        .y = (int32_t)(y * session.scale_bottom / session.scale_top),
+        .detail = button, .modifiers = modifiers });
+    return 0;
+}
+
+static int64_t next_event(uint8_t *output, size_t capacity)
+{
+    if (!session.window) return -EBADF;
+    EventQueue *queue = &session.events;
+    while (!queue->length && !queue->overflow && !session.destroyed)
+        api.main_iteration_do(1);
+    if (queue->overflow) { queue->overflow = 0; return -ENOBUFS; }
+    if (!queue->length) return -EBADF;
+    const WindowEvent *event = &queue->entries[queue->head];
+    const size_t key_length = strlen(event->key);
+    const size_t text_length = strlen(event->text);
+    const size_t length = 45 + key_length + text_length;
+    if (capacity < length) return -ENOBUFS;
+    uint8_t *cursor = output;
+    *cursor++ = event->kind;
+    put_u64(&cursor, event->at_millis);
+    put_u32_at(&cursor, session.id);
+    put_u32_at(&cursor, (uint32_t)event->x);
+    put_u32_at(&cursor, (uint32_t)event->y);
+    put_u32_at(&cursor, event->width);
+    put_u32_at(&cursor, event->height);
+    put_u16(&cursor, session.scale_top);
+    put_u16(&cursor, session.scale_bottom);
+    put_u32_at(&cursor, event->detail);
+    put_u32_at(&cursor, event->modifiers);
+    put_u16(&cursor, (uint16_t)key_length);
+    put_u16(&cursor, (uint16_t)text_length);
+    memcpy(cursor, event->key, key_length);
+    memcpy(cursor + key_length, event->text, text_length);
+    queue->head = (queue->head + 1) % 64;
+    --queue->length;
+    return (int64_t)length;
 }
 
 static void release_pixels(unsigned char *pixels, void *data)
@@ -149,24 +413,52 @@ static int64_t open_window(const uint8_t *input, size_t count,
     char title[257];
     memcpy(title, input + 15, title_length);
     title[title_length] = 0;
+    GtkIMContext *im = api.im_multicontext_new();
+    if (!im) return -ENOMEM;
     GtkWidget *window = api.window_new(0);
     GtkWidget *image = api.image_new();
     if (!window || !image) {
         if (window) api.widget_destroy(window);
         if (image) api.widget_destroy(image);
+        api.object_unref(im);
         return -ENOMEM;
     }
     api.object_ref_sink(window);
+    memset(&session, 0, sizeof(session));
     api.window_set_title(window, title);
     api.window_set_decorated(window, 0);
     api.window_set_default_size(window, (int)width, (int)height);
+    api.widget_set_can_focus(window, 1);
+    api.widget_add_events(window, POINTER_EVENTS | KEY_EVENTS | FOCUS_EVENTS);
     api.container_add(window, image);
     session.window = window;
     session.image = image;
+    session.im = im;
     session.width = (uint32_t)width;
     session.height = (uint32_t)height;
+    session.scale_top = scale_top;
+    session.scale_bottom = scale_bottom;
     session.id = ++next_window_id;
+#define CONNECT(instance, signal, callback, user) \
+    api.signal_connect_data(instance, signal, (void (*)(void))callback, user, NULL, 0)
+    CONNECT(window, "delete-event", on_delete, NULL);
+    CONNECT(window, "destroy", on_destroy, NULL);
+    CONNECT(image, "size-allocate", on_resize, NULL);
+    CONNECT(window, "realize", on_realize, NULL);
+    CONNECT(window, "focus-in-event", on_focus, (void *)(uintptr_t)EVENT_FOCUS_ENTERED);
+    CONNECT(window, "focus-out-event", on_focus, (void *)(uintptr_t)EVENT_FOCUS_LEFT);
+    CONNECT(window, "key-press-event", on_key, (void *)(uintptr_t)EVENT_KEY_DOWN);
+    CONNECT(window, "key-release-event", on_key, (void *)(uintptr_t)EVENT_KEY_UP);
+    CONNECT(window, "motion-notify-event", on_pointer, (void *)(uintptr_t)EVENT_POINTER_MOVE);
+    CONNECT(window, "button-press-event", on_pointer, (void *)(uintptr_t)EVENT_POINTER_DOWN);
+    CONNECT(window, "button-release-event", on_pointer, (void *)(uintptr_t)EVENT_POINTER_UP);
+    CONNECT(im, "commit", on_commit, NULL);
+    CONNECT(im, "preedit-changed", on_preedit_changed, NULL);
+    CONNECT(im, "preedit-end", on_preedit_end, NULL);
+#undef CONNECT
+    queue_event((WindowEvent){ .kind = EVENT_OPENED });
     api.widget_show_all(window);
+    api.widget_grab_focus(window);
     put_u32(output, session.id);
     return 4;
 }
@@ -249,9 +541,11 @@ static int64_t close_window(void)
 {
     if (!session.window) return 0;
     GtkWidget *window = session.window;
-    memset(&session, 0, sizeof(session));
+    GtkIMContext *im = session.im;
     api.widget_destroy(window);
     api.object_unref(window);
+    api.object_unref(im);
+    memset(&session, 0, sizeof(session));
     return 0;
 }
 
@@ -265,5 +559,11 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
     if (input[0] == WINDOW_PUMP && count == 1) return pump_window();
     if (input[0] == WINDOW_CAPTURE && count == 1) return capture_window(output, capacity);
     if (input[0] == WINDOW_CLOSE && count == 1) return close_window();
+    if (input[0] == WINDOW_NEXT && count == 1) return next_event(output, capacity);
+    if (input[0] == WINDOW_REQUEST_CLOSE && count == 1) {
+        if (!session.window) return -EBADF;
+        api.window_close(session.window);
+        return 0;
+    }
     return -EINVAL;
 }
