@@ -8,6 +8,7 @@
 #include <string.h>
 #include <time.h>
 #include "window-timers.h"
+#include "window-wire.h"
 
 typedef struct GtkWidget GtkWidget;
 typedef struct GdkWindow GdkWindow;
@@ -18,43 +19,12 @@ typedef struct PangoAttrList PangoAttrList;
 typedef struct GtkClipboard GtkClipboard;
 typedef struct _cairo_surface cairo_surface_t;
 
-enum { WINDOW_OPEN = 1, WINDOW_PRESENT = 2, WINDOW_PUMP = 3,
-    WINDOW_CAPTURE = 4, WINDOW_CLOSE = 5, WINDOW_NEXT = 6,
-    WINDOW_REQUEST_CLOSE = 7, WINDOW_CLIPBOARD_SET = 8,
-    WINDOW_CLIPBOARD_GET = 9, WINDOW_MINIMIZE = 10,
-    WINDOW_MAXIMIZE = 11, WINDOW_RESTORE = 12,
-    WINDOW_BEGIN_MOVE = 13, WINDOW_BEGIN_RESIZE = 14,
-    WINDOW_STATE = 15, WINDOW_START_TIMER = 16, WINDOW_CANCEL_TIMER = 17,
-    WINDOW_RESET_IME = 18, WINDOW_IME_CURSOR = 19 };
-enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3,
-    EVENT_POINTER_DOWN = 4, EVENT_POINTER_UP = 5, EVENT_KEY_DOWN = 6,
-    EVENT_KEY_UP = 7, EVENT_TEXT_COMMITTED = 8, EVENT_CLOSE_REQUESTED = 9,
-    EVENT_CLOSED = 10, EVENT_COMPOSITION_CHANGED = 11,
-    EVENT_COMPOSITION_ENDED = 12, EVENT_FOCUS_ENTERED = 13,
-    EVENT_FOCUS_LEFT = 14, EVENT_TIMER_FIRED = 15, EVENT_WHEEL = 16 };
 enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9,
     KEY_EVENTS = 1 << 10 | 1 << 11, FOCUS_EVENTS = 1 << 14,
     SCROLL_EVENTS = 1 << 21 | 1 << 23 };
 enum { GDK_WHEEL_UP, GDK_WHEEL_DOWN, GDK_WHEEL_LEFT, GDK_WHEEL_RIGHT };
 enum { WHEEL_PIXELS_PER_STEP = 40 };
 enum { GTK_ALIGN_START = 1 };
-
-typedef struct {
-    uint8_t kind;
-    uint64_t at_millis;
-    int32_t x, y, wheel_x, wheel_y;
-    uint32_t width, height, surface_width, surface_height, detail, modifiers;
-    int32_t root_x, root_y;
-    uint32_t native_time;
-    char key[64];
-    char text[4096];
-} WindowEvent;
-
-typedef struct {
-    WindowEvent entries[64];
-    unsigned head, length;
-    int overflow;
-} EventQueue;
 
 typedef struct { int x, y, width, height; } WindowRectangle;
 
@@ -271,43 +241,6 @@ static int load_api(void)
     return 1;
 }
 
-static uint16_t get_u16(const uint8_t *input)
-{
-    return (uint16_t)input[0] | (uint16_t)input[1] << 8;
-}
-
-static uint32_t get_u32(const uint8_t *input)
-{
-    return (uint32_t)input[0] | (uint32_t)input[1] << 8
-        | (uint32_t)input[2] << 16 | (uint32_t)input[3] << 24;
-}
-
-static void put_u32(uint8_t *output, uint32_t value)
-{
-    output[0] = (uint8_t)value;
-    output[1] = (uint8_t)(value >> 8);
-    output[2] = (uint8_t)(value >> 16);
-    output[3] = (uint8_t)(value >> 24);
-}
-
-static void put_u16(uint8_t **output, uint16_t value)
-{
-    *(*output)++ = (uint8_t)value;
-    *(*output)++ = (uint8_t)(value >> 8);
-}
-
-static void put_u32_at(uint8_t **output, uint32_t value)
-{
-    put_u32(*output, value);
-    *output += 4;
-}
-
-static void put_u64(uint8_t **output, uint64_t value)
-{
-    put_u32_at(output, (uint32_t)value);
-    put_u32_at(output, (uint32_t)(value >> 32));
-}
-
 static uint64_t now_millis(void)
 {
     struct timespec time;
@@ -317,24 +250,8 @@ static uint64_t now_millis(void)
 
 static WindowEvent *queue_event(WindowEvent event)
 {
-    EventQueue *queue = &session.events;
     event.at_millis = now_millis();
-    if (event.kind == EVENT_POINTER_MOVE && queue->length) {
-        WindowEvent *last = &queue->entries[(queue->head + queue->length - 1) % 64];
-        if (last->kind == EVENT_POINTER_MOVE) { *last = event; return last; }
-    }
-    if (event.kind == EVENT_RESIZED && queue->length) {
-        WindowEvent *last = &queue->entries[(queue->head + queue->length - 1) % 64];
-        if (last->kind == EVENT_RESIZED) { *last = event; return last; }
-    }
-    if (queue->length == 64) {
-        if (event.kind != EVENT_POINTER_MOVE) queue->overflow = 1;
-        return NULL;
-    }
-    WindowEvent *queued = &queue->entries[(queue->head + queue->length) % 64];
-    *queued = event;
-    ++queue->length;
-    return queued;
+    return queue_window_event(&session.events, event);
 }
 
 // GTK can route one GdkEvent through the same toplevel signal twice when a
@@ -589,26 +506,9 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     if (queue->overflow) { queue->overflow = 0; return -ENOBUFS; }
     if (!queue->length) return -EBADF;
     const WindowEvent *event = &queue->entries[queue->head];
-    const size_t key_length = strlen(event->key);
-    const size_t text_length = strlen(event->text);
-    const size_t length = 45 + key_length + text_length;
-    if (capacity < length) return -ENOBUFS;
-    uint8_t *cursor = output;
-    *cursor++ = event->kind;
-    put_u64(&cursor, event->at_millis);
-    put_u32_at(&cursor, session.id);
-    put_u32_at(&cursor, (uint32_t)event->x);
-    put_u32_at(&cursor, (uint32_t)event->y);
-    put_u32_at(&cursor, event->kind == EVENT_WHEEL ? (uint32_t)event->wheel_x : event->width);
-    put_u32_at(&cursor, event->kind == EVENT_WHEEL ? (uint32_t)event->wheel_y : event->height);
-    put_u16(&cursor, (uint16_t)(session.scale_top * session.device_scale));
-    put_u16(&cursor, session.scale_bottom);
-    put_u32_at(&cursor, event->kind == EVENT_RESIZED ? event->surface_width : event->detail);
-    put_u32_at(&cursor, event->kind == EVENT_RESIZED ? event->surface_height : event->modifiers);
-    put_u16(&cursor, (uint16_t)key_length);
-    put_u16(&cursor, (uint16_t)text_length);
-    memcpy(cursor, event->key, key_length);
-    memcpy(cursor + key_length, event->text, text_length);
+    const int64_t length = encode_window_event(event, session.id,
+        (uint16_t)(session.scale_top * session.device_scale), session.scale_bottom, output, capacity);
+    if (length < 0) return length;
     session.press_ready = event->kind == EVENT_POINTER_DOWN && event->detail != 0;
     if (session.press_ready) {
         session.press_root_x = event->root_x;
@@ -618,7 +518,7 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     }
     queue->head = (queue->head + 1) % 64;
     --queue->length;
-    return (int64_t)length;
+    return length;
 }
 
 static void release_pixels(unsigned char *pixels, void *data)

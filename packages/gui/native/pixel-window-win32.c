@@ -1,0 +1,499 @@
+#define WIN32_LEAN_AND_MEAN
+#define _WIN32_WINNT 0x0a00
+#include <windows.h>
+#include <windowsx.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <wchar.h>
+#include "window-wire.h"
+
+/* The protocol uses Unix-style error numbers, independently of the Win32 CRT. */
+enum { DENIED = 1, MISSING = 2, IO_ERROR = 5, CLOSED = 9, RETRY = 11,
+    OUT_OF_MEMORY = 12, BUSY = 16, NO_DISPLAY = 19, INVALID = 22,
+    OUT_OF_SPACE = 28, UNSUPPORTED = 38, OVERFLOW = 75 };
+enum { TIMER_SLOTS = 64, MAX_TIMER_DELAY = 600000, WHEEL_STEP_PIXELS = 40 };
+
+static const wchar_t window_class[] = L"AilaPixelWindow";
+static DWORD owner_thread;
+static uint32_t last_window_id, last_timer_id;
+static struct {
+    HWND window;
+    EventQueue events;
+    uint8_t *frame;
+    uint32_t id, width, height, frame_width, frame_height;
+    uint16_t scale_top, scale_bottom;
+    uint32_t timers[TIMER_SLOTS];
+    int destroyed, press_ready;
+    POINT press_at;
+    wchar_t high_surrogate;
+} session;
+
+static void enqueue(WindowEvent event)
+{
+    event.at_millis = GetTickCount64();
+    queue_window_event(&session.events, event);
+}
+
+static int valid_surface(uint32_t width, uint32_t height)
+{
+    return width && height && width <= 10000 && height <= 10000
+        && (uint64_t)width * height <= 16777216;
+}
+
+static void resize_surface(uint32_t width, uint32_t height)
+{
+    if (!valid_surface(width, height)) { session.events.overflow = 1; return; }
+    if (session.width == width && session.height == height) return;
+    session.width = width;
+    session.height = height;
+    enqueue((WindowEvent){ .kind = EVENT_RESIZED,
+        .width = (width * session.scale_bottom + session.scale_top - 1) / session.scale_top,
+        .height = (height * session.scale_bottom + session.scale_top - 1) / session.scale_top,
+        .surface_width = width, .surface_height = height });
+}
+
+static BITMAPINFO bitmap_info(uint32_t width, uint32_t height)
+{
+    return (BITMAPINFO){ .bmiHeader = { .biSize = sizeof(BITMAPINFOHEADER),
+        .biWidth = (LONG)width, .biHeight = -(LONG)height,
+        .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB } };
+}
+
+static void paint_frame(HWND window)
+{
+    PAINTSTRUCT paint;
+    HDC dc = BeginPaint(window, &paint);
+    if (!session.frame || session.frame_width < session.width || session.frame_height < session.height)
+        FillRect(dc, &paint.rcPaint, GetSysColorBrush(COLOR_WINDOW));
+    if (session.frame) {
+        const BITMAPINFO info = bitmap_info(session.frame_width, session.frame_height);
+        SetDIBitsToDevice(dc, 0, 0, session.frame_width, session.frame_height, 0, 0, 0,
+            session.frame_height, session.frame, &info, DIB_RGB_COLORS);
+    }
+    EndPaint(window, &paint);
+}
+
+static uint32_t modifiers(void)
+{
+    return (GetKeyState(VK_SHIFT) < 0 ? 1u : 0u)
+        | (GetKeyState(VK_CONTROL) < 0 ? 4u : 0u)
+        | (GetKeyState(VK_MENU) < 0 ? 8u : 0u);
+}
+
+static const char *key_name(WPARAM key)
+{
+    switch (key) {
+    case VK_BACK: return "BackSpace";
+    case VK_TAB: return "Tab";
+    case VK_RETURN: return "Return";
+    case VK_ESCAPE: return "Escape";
+    case VK_SPACE: return "space";
+    case VK_PRIOR: return "Page_Up";
+    case VK_NEXT: return "Page_Down";
+    case VK_END: return "End";
+    case VK_HOME: return "Home";
+    case VK_LEFT: return "Left";
+    case VK_UP: return "Up";
+    case VK_RIGHT: return "Right";
+    case VK_DOWN: return "Down";
+    case VK_INSERT: return "Insert";
+    case VK_DELETE: return "Delete";
+    case VK_SHIFT: return "Shift_L";
+    case VK_CONTROL: return "Control_L";
+    case VK_MENU: return "Alt_L";
+    case VK_F1: return "F1";
+    case VK_F2: return "F2";
+    case VK_F3: return "F3";
+    case VK_F4: return "F4";
+    case VK_F5: return "F5";
+    case VK_F6: return "F6";
+    default: return NULL;
+    }
+}
+
+static void keyboard_event(UINT message, WPARAM key, LPARAM details)
+{
+    WindowEvent event = { .kind = (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
+        ? EVENT_KEY_DOWN : EVENT_KEY_UP, .detail = (uint32_t)((details >> 16) & 0x1ff),
+        .modifiers = modifiers() };
+    const char *name = key_name(key);
+    if (name) strcpy(event.key, name);
+    else if (key >= 'A' && key <= 'Z')
+        event.key[0] = (char)(key + ((event.modifiers & 1) ? 0 : 'a' - 'A'));
+    else if (key >= '0' && key <= '9') event.key[0] = (char)key;
+    else snprintf(event.key, sizeof(event.key), "Key_0x%08lx", (unsigned long)key);
+    enqueue(event);
+}
+
+static void character_event(wchar_t character)
+{
+    if (character >= 0xd800 && character <= 0xdbff) {
+        session.high_surrogate = character;
+        return;
+    }
+    wchar_t units[2] = { character, 0 };
+    int length = 1;
+    if (character >= 0xdc00 && character <= 0xdfff && session.high_surrogate) {
+        units[0] = session.high_surrogate;
+        units[1] = character;
+        length = 2;
+    }
+    session.high_surrogate = 0;
+    if (character < 32 || character == 127) return;
+    WindowEvent event = { .kind = EVENT_TEXT_COMMITTED };
+    const int written = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, units, length,
+        event.text, sizeof(event.text) - 1, NULL, NULL);
+    if (written > 0) enqueue(event);
+}
+
+static void pointer_event(HWND window, UINT message, WPARAM flags, LPARAM packed)
+{
+    POINT point = { GET_X_LPARAM(packed), GET_Y_LPARAM(packed) };
+    WindowEvent event = { .kind = EVENT_POINTER_MOVE, .modifiers = modifiers() };
+    if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) {
+        ScreenToClient(window, &point);
+        const int steps = GET_WHEEL_DELTA_WPARAM(flags);
+        const int delta = steps * WHEEL_STEP_PIXELS / WHEEL_DELTA;
+        if (!delta) return;
+        event.kind = EVENT_WHEEL;
+        if (message == WM_MOUSEHWHEEL) event.wheel_x = delta;
+        else event.wheel_y = -delta;
+    } else if (message != WM_MOUSEMOVE) {
+        event.kind = (message == WM_LBUTTONDOWN || message == WM_MBUTTONDOWN
+            || message == WM_RBUTTONDOWN || message == WM_XBUTTONDOWN) ? EVENT_POINTER_DOWN : EVENT_POINTER_UP;
+        if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP) event.detail = 1;
+        else if (message == WM_MBUTTONDOWN || message == WM_MBUTTONUP) event.detail = 2;
+        else if (message == WM_RBUTTONDOWN || message == WM_RBUTTONUP) event.detail = 3;
+        else event.detail = GET_XBUTTON_WPARAM(flags) == XBUTTON1 ? 4 : 5;
+    }
+    event.x = point.x * session.scale_bottom / session.scale_top;
+    event.y = point.y * session.scale_bottom / session.scale_top;
+    ClientToScreen(window, &point);
+    event.root_x = point.x;
+    event.root_y = point.y;
+    enqueue(event);
+}
+
+static int timer_index(uint32_t id)
+{
+    if (id) for (int index = 0; index < TIMER_SLOTS; ++index)
+        if (session.timers[index] == id) return index;
+    return -1;
+}
+
+static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM first, LPARAM second)
+{
+    switch (message) {
+    case WM_NCCALCSIZE: return 0;
+    case WM_NCHITTEST: return HTCLIENT;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: paint_frame(window); return 0;
+    case WM_SIZE:
+        if (first != SIZE_MINIMIZED) resize_surface(LOWORD(second), HIWORD(second));
+        return 0;
+    case WM_CLOSE: enqueue((WindowEvent){ .kind = EVENT_CLOSE_REQUESTED }); return 0;
+    case WM_DESTROY: session.destroyed = 1; enqueue((WindowEvent){ .kind = EVENT_CLOSED }); return 0;
+    case WM_SETFOCUS: enqueue((WindowEvent){ .kind = EVENT_FOCUS_ENTERED }); return 0;
+    case WM_KILLFOCUS:
+        session.high_surrogate = 0;
+        enqueue((WindowEvent){ .kind = EVENT_FOCUS_LEFT });
+        return 0;
+    case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+    case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+    case WM_XBUTTONDOWN: case WM_XBUTTONUP: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+        pointer_event(window, message, first, second);
+        return message == WM_XBUTTONDOWN || message == WM_XBUTTONUP;
+    case WM_KEYDOWN: case WM_KEYUP: keyboard_event(message, first, second); return 0;
+    case WM_SYSKEYDOWN: case WM_SYSKEYUP: keyboard_event(message, first, second); break;
+    case WM_CHAR: character_event((wchar_t)first); return 0;
+    case WM_TIMER: {
+        const int index = timer_index((uint32_t)first);
+        if (index >= 0) {
+            KillTimer(window, first);
+            session.timers[index] = 0;
+            enqueue((WindowEvent){ .kind = EVENT_TIMER_FIRED, .detail = (uint32_t)first });
+        }
+        return 0;
+    }
+    }
+    return DefWindowProcW(window, message, first, second);
+}
+
+static int64_t open_window(const uint8_t *input, size_t count, uint8_t *output, size_t capacity)
+{
+    if (session.window) return -BUSY;
+    if (count < 15 || capacity < 8) return -INVALID;
+    const uint32_t width = get_u32(input + 1), height = get_u32(input + 5);
+    const uint16_t top = get_u16(input + 9), bottom = get_u16(input + 11), title_size = get_u16(input + 13);
+    if (!width || !height || width > 10000 || height > 10000 || !top || top > 1024
+        || !bottom || bottom > 1024 || !title_size || title_size > 256 || count != 15u + title_size
+        || memchr(input + 15, 0, title_size)) return -INVALID;
+    const uint32_t pixel_width = (width * top + bottom - 1) / bottom;
+    const uint32_t pixel_height = (height * top + bottom - 1) / bottom;
+    if (!valid_surface(pixel_width, pixel_height)) return -INVALID;
+    wchar_t title[257];
+    const int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)input + 15,
+        title_size, title, 256);
+    if (!units) return -INVALID;
+    title[units] = 0;
+    if (last_window_id == UINT32_MAX) return -OVERFLOW;
+    HINSTANCE instance = GetModuleHandleW(NULL);
+    if (!owner_thread) {
+        const WNDCLASSW definition = { .lpfnWndProc = window_proc, .hInstance = instance,
+            .lpszClassName = window_class, .hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512)) };
+        if (!RegisterClassW(&definition)) return -NO_DISPLAY;
+        owner_thread = GetCurrentThreadId();
+    }
+    session.width = pixel_width;
+    session.height = pixel_height;
+    session.scale_top = top;
+    session.scale_bottom = bottom;
+    session.id = ++last_window_id;
+    enqueue((WindowEvent){ .kind = EVENT_OPENED });
+    DPI_AWARENESS_CONTEXT dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    session.window = CreateWindowExW(0, window_class, title,
+        WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, pixel_width, pixel_height, NULL, NULL, instance, NULL);
+    if (dpi) SetThreadDpiAwarenessContext(dpi);
+    if (!session.window) { memset(&session, 0, sizeof(session)); return -NO_DISPLAY; }
+    ShowWindow(session.window, SW_SHOW);
+    put_u32(output, session.id);
+    put_u32(output + 4, 1);
+    return 8;
+}
+
+static int64_t present_window(const uint8_t *input, size_t count)
+{
+    if (count < 9 || get_u32(input + 1) != session.width || get_u32(input + 5) != session.height)
+        return -INVALID;
+    const size_t size = (size_t)session.width * session.height * 4;
+    if (count != size + 9) return -INVALID;
+    if (session.frame_width != session.width || session.frame_height != session.height) {
+        uint8_t *frame = realloc(session.frame, size);
+        if (!frame) return -OUT_OF_MEMORY;
+        session.frame = frame;
+        session.frame_width = session.width;
+        session.frame_height = session.height;
+    }
+    const COLORREF background = GetSysColor(COLOR_WINDOW);
+    for (size_t offset = 0; offset < size; offset += 4) {
+        const uint8_t *pixel = input + 9 + offset;
+        const unsigned alpha = pixel[3], remaining = 255 - alpha;
+        session.frame[offset] = (uint8_t)((pixel[2] * alpha + GetBValue(background) * remaining + 127) / 255);
+        session.frame[offset + 1] = (uint8_t)((pixel[1] * alpha + GetGValue(background) * remaining + 127) / 255);
+        session.frame[offset + 2] = (uint8_t)((pixel[0] * alpha + GetRValue(background) * remaining + 127) / 255);
+        session.frame[offset + 3] = 0;
+    }
+    InvalidateRect(session.window, NULL, FALSE);
+    return 0;
+}
+
+static void dispatch(MSG *message)
+{
+    TranslateMessage(message);
+    DispatchMessageW(message);
+}
+
+static int64_t pump_window(void)
+{
+    MSG message;
+    for (unsigned count = 0; count < 32 && PeekMessageW(&message, session.window, 0, 0, PM_REMOVE); ++count)
+        dispatch(&message);
+    UpdateWindow(session.window);
+    return 0;
+}
+
+static int64_t capture_window(uint8_t *output, size_t capacity)
+{
+    pump_window();
+    const size_t size = (size_t)session.width * session.height * 4;
+    if (capacity < size) return -WINDOW_NO_BUFFER;
+    HDC client = GetDC(session.window);
+    if (!client) return -IO_ERROR;
+    const BITMAPINFO info = bitmap_info(session.width, session.height);
+    void *pixels = NULL;
+    HBITMAP bitmap = CreateDIBSection(client, &info, DIB_RGB_COLORS, &pixels, NULL, 0);
+    HDC copy = CreateCompatibleDC(client);
+    HGDIOBJ previous = bitmap && copy ? SelectObject(copy, bitmap) : NULL;
+    const BOOL read = previous && BitBlt(copy, 0, 0, session.width, session.height, client, 0, 0, SRCCOPY);
+    if (read) {
+        GdiFlush();
+        const uint8_t *source = pixels;
+        for (size_t offset = 0; offset < size; offset += 4) {
+            output[offset] = source[offset + 2];
+            output[offset + 1] = source[offset + 1];
+            output[offset + 2] = source[offset];
+            output[offset + 3] = 255;
+        }
+    }
+    if (previous) SelectObject(copy, previous);
+    if (bitmap) DeleteObject(bitmap);
+    if (copy) DeleteDC(copy);
+    ReleaseDC(session.window, client);
+    return read ? (int64_t)size : -IO_ERROR;
+}
+
+static int64_t next_event(uint8_t *output, size_t capacity)
+{
+    EventQueue *queue = &session.events;
+    for (;;) {
+        if (queue->overflow) { queue->overflow = 0; return -WINDOW_NO_BUFFER; }
+        if (!queue->length) {
+            if (session.destroyed) return -CLOSED;
+            MSG message;
+            if (GetMessageW(&message, session.window, 0, 0) <= 0) return -CLOSED;
+            dispatch(&message);
+            continue;
+        }
+        const WindowEvent *event = &queue->entries[queue->head];
+        if (event->kind != EVENT_RESIZED || (event->surface_width == session.width
+            && event->surface_height == session.height)) {
+            const int64_t length = encode_window_event(event, session.id,
+                session.scale_top, session.scale_bottom, output, capacity);
+            if (length < 0) return length;
+            session.press_ready = event->kind == EVENT_POINTER_DOWN && event->detail == 1;
+            session.press_at = (POINT){ event->root_x, event->root_y };
+            queue->head = (queue->head + 1) % 64;
+            --queue->length;
+            return length;
+        }
+        queue->head = (queue->head + 1) % 64;
+        --queue->length;
+    }
+}
+
+static int64_t start_timer(uint32_t delay, uint8_t *output, size_t capacity)
+{
+    if (!delay || delay > MAX_TIMER_DELAY || capacity < 4) return -INVALID;
+    if (last_timer_id == UINT32_MAX) return -OVERFLOW;
+    for (int index = 0; index < TIMER_SLOTS; ++index) {
+        if (session.timers[index]) continue;
+        if (!SetTimer(session.window, last_timer_id + 1u, delay, NULL)) return -OUT_OF_MEMORY;
+        session.timers[index] = ++last_timer_id;
+        put_u32(output, last_timer_id);
+        return 4;
+    }
+    return -OUT_OF_SPACE;
+}
+
+static int64_t cancel_timer(uint32_t id)
+{
+    if (!id) return -INVALID;
+    const int index = timer_index(id);
+    if (index < 0) return -MISSING;
+    KillTimer(session.window, id);
+    session.timers[index] = 0;
+    return 0;
+}
+
+static int64_t begin_drag(WPARAM edge)
+{
+    if (!session.press_ready) return -INVALID;
+    session.press_ready = 0;
+    ReleaseCapture();
+    return PostMessageW(session.window, WM_NCLBUTTONDOWN, edge,
+        MAKELPARAM(session.press_at.x, session.press_at.y)) ? 0 : -IO_ERROR;
+}
+
+static int64_t set_clipboard(const uint8_t *input, size_t count)
+{
+    if (count < 3) return -INVALID;
+    const uint16_t length = get_u16(input + 1);
+    if (count != 3u + length || memchr(input + 3, 0, length)) return -INVALID;
+    const char *content = (const char *)input + 3;
+    int units = 0;
+    if (length) {
+        units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, content, length, NULL, 0);
+        if (!units) return -INVALID;
+    }
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, (size_t)(units + 1) * sizeof(wchar_t));
+    if (!data) return -OUT_OF_MEMORY;
+    wchar_t *text = GlobalLock(data);
+    if (!text) { GlobalFree(data); return -IO_ERROR; }
+    if (units && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, content, length, text, units) != units) {
+        GlobalUnlock(data); GlobalFree(data); return -INVALID;
+    }
+    text[units] = 0;
+    GlobalUnlock(data);
+    if (!OpenClipboard(session.window)) { GlobalFree(data); return -RETRY; }
+    const HANDLE transferred = EmptyClipboard() ? SetClipboardData(CF_UNICODETEXT, data) : NULL;
+    CloseClipboard();
+    if (!transferred) { GlobalFree(data); return -IO_ERROR; }
+    return 0;
+}
+
+static int64_t clipboard_utf8(HGLOBAL data, uint8_t *output, size_t capacity)
+{
+    const size_t limit = GlobalSize(data) / sizeof(wchar_t);
+    const wchar_t *text = GlobalLock(data);
+    if (!text) return -IO_ERROR;
+    const wchar_t *end = wmemchr(text, 0, limit);
+    int64_t result = -INVALID;
+    if (end == text) result = 0;
+    else if (end && end - text <= INT_MAX) {
+        const int length = (int)(end - text);
+        const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text,
+            length, NULL, 0, NULL, NULL);
+        if (bytes > 0) {
+            if ((size_t)bytes > capacity) result = -WINDOW_NO_BUFFER;
+            else if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, length,
+                (char *)output, bytes, NULL, NULL) == bytes) result = bytes;
+        }
+    }
+    GlobalUnlock(data);
+    return result;
+}
+
+static int64_t get_clipboard(uint8_t *output, size_t capacity)
+{
+    if (!OpenClipboard(session.window)) return -RETRY;
+    HGLOBAL data = GetClipboardData(CF_UNICODETEXT);
+    const int64_t result = data ? clipboard_utf8(data, output, capacity) : 0;
+    CloseClipboard();
+    return result;
+}
+
+__declspec(dllexport) int64_t aila_bytes_v1(const uint8_t *input, size_t count,
+    uint8_t *output, size_t capacity)
+{
+    if (!input || !count || (capacity && !output)) return -INVALID;
+    if (owner_thread && owner_thread != GetCurrentThreadId()) return -DENIED;
+    if (input[0] == WINDOW_OPEN) return open_window(input, count, output, capacity);
+    if (input[0] == WINDOW_CLOSE && count == 1) {
+        if (session.window && !session.destroyed && !DestroyWindow(session.window)) return -IO_ERROR;
+        free(session.frame);
+        memset(&session, 0, sizeof(session));
+        return 0;
+    }
+    if (!session.window) return -CLOSED;
+    if (input[0] == WINDOW_NEXT && count == 1) return next_event(output, capacity);
+    if (session.destroyed) return -CLOSED;
+    if (input[0] == WINDOW_PRESENT) return present_window(input, count);
+    if (input[0] == WINDOW_PUMP && count == 1) return pump_window();
+    if (input[0] == WINDOW_CAPTURE && count == 1) return capture_window(output, capacity);
+    if (input[0] == WINDOW_REQUEST_CLOSE && count == 1)
+        return PostMessageW(session.window, WM_CLOSE, 0, 0) ? 0 : -IO_ERROR;
+    if (input[0] == WINDOW_MINIMIZE && count == 1) { ShowWindow(session.window, SW_MINIMIZE); return 0; }
+    if (input[0] == WINDOW_MAXIMIZE && count == 1) { ShowWindow(session.window, SW_MAXIMIZE); return 0; }
+    if (input[0] == WINDOW_RESTORE && count == 1) { ShowWindow(session.window, SW_RESTORE); return 0; }
+    if (input[0] == WINDOW_STATE && count == 1) {
+        if (capacity < 2) return -WINDOW_NO_BUFFER;
+        output[0] = !!IsIconic(session.window);
+        output[1] = !!IsZoomed(session.window);
+        return 2;
+    }
+    if (input[0] == WINDOW_BEGIN_MOVE && count == 1) return begin_drag(HTCAPTION);
+    if (input[0] == WINDOW_BEGIN_RESIZE && count == 2 && input[1] < 8) {
+        static const WPARAM edges[] = { HTTOPLEFT, HTTOP, HTTOPRIGHT, HTLEFT,
+            HTRIGHT, HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT };
+        return begin_drag(edges[input[1]]);
+    }
+    if (input[0] == WINDOW_START_TIMER && count == 5) return start_timer(get_u32(input + 1), output, capacity);
+    if (input[0] == WINDOW_CANCEL_TIMER && count == 5) return cancel_timer(get_u32(input + 1));
+    if (input[0] == WINDOW_CLIPBOARD_SET) return set_clipboard(input, count);
+    if (input[0] == WINDOW_CLIPBOARD_GET && count == 1) return get_clipboard(output, capacity);
+    if ((input[0] == WINDOW_RESET_IME && count == 1)
+        || (input[0] == WINDOW_IME_CURSOR && count == 9)) return -UNSUPPORTED;
+    return -INVALID;
+}
