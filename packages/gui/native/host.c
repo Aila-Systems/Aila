@@ -408,11 +408,11 @@ static void on_preedit_changed(GtkIMContext *im, void *data)
     PangoAttrList *attributes = NULL;
     int cursor = 0;
     gtk.im_get_preedit(im, &content, &attributes, &cursor);
-    if (content && *content) {
+    if (content) {
         size_t length = strlen(content);
         if (length >= sizeof(((WindowEvent *)0)->text)) session.overflow = 1;
         else {
-            WindowEvent event = { .kind = EVENT_COMPOSITION_CHANGED };
+            WindowEvent event = { .kind = EVENT_COMPOSITION_CHANGED, .detail = (uint32_t)cursor };
             memcpy(event.text, content, length + 1);
             queue_event(event);
         }
