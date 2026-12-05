@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
 require_example_commands GUI "${CC:-cc}" pkg-config Xvfb xvfb-run xdotool timeout
-pkg-config --exists gtk+-3.0 cairo pangocairo libffi || skip_example_check GUI 'GTK, Cairo, PangoCairo or libffi development files are missing'
+pkg-config --exists gtk+-3.0 || skip_example_check GUI 'GTK development files are missing'
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -48,4 +48,4 @@ timeout 20s xvfb-run -a sh -c '
 printf 'Привет\n' > "$work/expected"
 cmp "$work/expected" "$work/actual"
 [ ! -s "$work/error" ]
-printf '%s\n' 'PASS GUI platform: GTK, Cairo, PangoCairo, libffi and Cyrillic keyboard input under Xvfb'
+printf '%s\n' 'PASS GUI platform: GTK and Cyrillic keyboard input under Xvfb'

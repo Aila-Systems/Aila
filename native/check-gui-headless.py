@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Check the Aila display list through the real Cairo/PangoCairo adapter."""
+"""Check the native Aila reference scene without a display."""
 
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -16,51 +17,28 @@ def pixels(path: Path, expected):
     assert data.startswith(b"\x89PNG\r\n\x1a\n")
     offset = 8
     compressed = bytearray()
-    width = height = channels = 0
+    width = height = 0
     while offset < len(data):
         length = struct.unpack_from(">I", data, offset)[0]
         kind = data[offset + 4 : offset + 8]
         chunk = data[offset + 8 : offset + 8 + length]
+        checksum = struct.unpack_from(">I", data, offset + 8 + length)[0]
+        assert zlib.crc32(kind + chunk) == checksum
         offset += length + 12
         if kind == b"IHDR":
             width, height, depth, color, *_ = struct.unpack(">IIBBBBB", chunk)
-            assert depth == 8 and color in (2, 6)
-            channels = 3 if color == 2 else 4
+            assert (depth, color) == (8, 6)
         elif kind == b"IDAT":
             compressed.extend(chunk)
         elif kind == b"IEND":
             break
     assert (width, height) == expected, (width, height, expected)
     stream = zlib.decompress(compressed)
-    stride = width * channels
-    previous = bytearray(stride)
-    rows = []
-    index = 0
-    for _ in range(height):
-        filtering = stream[index]
-        index += 1
-        row = bytearray(stream[index : index + stride])
-        index += stride
-        for column in range(stride):
-            left = row[column - channels] if column >= channels else 0
-            above = previous[column]
-            upper_left = previous[column - channels] if column >= channels else 0
-            if filtering == 1:
-                row[column] = (row[column] + left) & 255
-            elif filtering == 2:
-                row[column] = (row[column] + above) & 255
-            elif filtering == 3:
-                row[column] = (row[column] + (left + above) // 2) & 255
-            elif filtering == 4:
-                estimate = left + above - upper_left
-                distances = (abs(estimate - left), abs(estimate - above), abs(estimate - upper_left))
-                chosen = (left, above, upper_left)[distances.index(min(distances))]
-                row[column] = (row[column] + chosen) & 255
-            else:
-                assert filtering == 0
-        rows.append(row)
-        previous = row
-    return channels, rows
+    stride = 1 + width * 4
+    assert len(stream) == stride * height
+    assert all(stream[index] == 0 for index in range(0, len(stream), stride))
+    rows = [stream[index + 1:index + stride] for index in range(0, len(stream), stride)]
+    return 4, rows
 
 
 def color(channels, rows, x, y):
@@ -68,6 +46,9 @@ def color(channels, rows, x, y):
 
 
 def main():
+    environment = os.environ.copy()
+    environment.pop("DISPLAY", None)
+    environment.pop("WAYLAND_DISPLAY", None)
     with tempfile.TemporaryDirectory(prefix="aila-gui-headless-") as temporary:
         directory = Path(temporary)
         for profile in ("debug", "release"):
@@ -80,7 +61,7 @@ def main():
                 command.extend(("--", str(output)))
                 if scale == "150":
                     command.append("--scale-150")
-                subprocess.run(command, cwd=ROOT, check=True, capture_output=True, timeout=60)
+                subprocess.run(command, cwd=ROOT, env=environment, check=True, timeout=60)
                 channels, rows = pixels(output, expected)
                 assert color(channels, rows, 0, 0) == (238, 243, 239)
                 if scale == "100":
@@ -97,7 +78,7 @@ def main():
                 dark = sum(all(component < 100 for component in color(channels, rows, x, y))
                            for y in range(y0, y1) for x in range(x0, x1))
                 assert dark > 100, (profile, scale, dark)
-                print(f"PASS GUI {profile} {scale}%: {expected[0]}x{expected[1]} Cairo/Pango, clip and text")
+                print(f"PASS GUI {profile} {scale}%: {expected[0]}x{expected[1]} Aila RGBA, PNG checksums, clip and text")
 
 
 if __name__ == "__main__":

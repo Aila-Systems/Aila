@@ -138,15 +138,17 @@ status=0
 grep -Fq '"code":"PKG042"' "$work/diagnostic.err"
 sed -i 's/mode = "raw"/mode = "safe"/' "$work/first/aila.toml"
 
-# The actual GUI package has three C adapters. Neither consumer declares one.
+# The GUI package owns the font and pixel-window adapters. Neither consumer declares one.
 for app in first second; do
     sed "s@provider = .*@gui = { path = \"$project/packages/gui\" }@" \
         "$work/$app/aila.toml" | sed '/^other = /d' > "$work/$app/gui.toml"
-    cp "$work/$app/gui.toml" "$work/$app/aila.toml"
+    sed 's/^trusted-adapters = .*/trusted-adapters = ["std\/ffi-bytes", "std\/bytes"]/' \
+        "$work/$app/gui.toml" > "$work/$app/aila.toml"
     cat > "$work/$app/src/main.aila" <<'AILA'
-import { colorRgba, measureText } from "gui";
+import { FontSpec, colorRgba, shapeTextLine } from "gui";
 if (colorRgba(1, 2, 3, 255) !== 16909311) { fail(); }
-const metrics = measureText(Bytes("gui"), Bytes("A"), 12);
+const font = new FontSpec(Bytes("Sans"), 400, false, 12 * 65536, 16 * 65536);
+const metrics = shapeTextLine(view font, Bytes("A"), 0);
 if (metrics.width() < 1 || metrics.height() < 1) { fail(); }
 write("gui ok\n");
 AILA
