@@ -7,6 +7,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native/aila build --manifest-path examples/gui-purchases/aila.toml --target-dir "$work/build"
 program="$work/build/debug/gui-purchases"
+fixtures=${AILA_GUI_FIXTURE_DIR:-}
+if [ -n "$fixtures" ]; then fixtures=$(cd "$fixtures" && pwd); fi
 
 for scale in 100 150; do
     run="$work/$scale"
@@ -20,11 +22,11 @@ for scale in 100 150; do
         set -eu
         run=$3
         left=$((146 * $4 / 100))
-        top=$((36 * $4 / 100))
+        top=$(((32 + 36) * $4 / 100))
         width=$((754 * $4 / 100))
         height=$((478 * $4 / 100))
         sideX=$((40 * $4 / 100))
-        reportY=$((50 * $4 / 100))
+        reportY=$(((32 + 50) * $4 / 100))
         process=
         finish() {
             if [ -n "$process" ]; then kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :; fi
@@ -77,6 +79,21 @@ for scale in 100 150; do
         xdotool key Return
         await_frame body draft 1
 
+        # A click dragged out of the system button must leave the draft open.
+        closeX=$((880 * $4 / 100))
+        titleY=$((16 * $4 / 100))
+        bodyY=$((96 * $4 / 100))
+        xdotool mousemove --window "$window" "$closeX" "$titleY" mousedown 1
+        xdotool mousemove --window "$window" "$closeX" "$bodyY" mouseup 1
+        xdotool key ctrl+Tab
+        await_frame body journal 1
+        xdotool key Return
+        await_frame body draft 1
+        xdotool mousemove --window "$window" "$closeX" "$titleY" click 1
+        await_frame body draft 0
+        xdotool key Return
+        await_frame body draft 1
+
         xdotool key ctrl+w
         await_frame body draft 0
         xdotool key Return
@@ -105,6 +122,7 @@ for scale in 100 150; do
 
         xdotool mousemove --window "$window" "$sideX" "$reportY" click 1
         await_frame body journal 0
+        if [ "$4" = 150 ] && [ -n "$5" ]; then cp "$run/live.png" "$5/report.png"; fi
         cp "$run/body.rgba" "$run/report.rgba"
         xdotool key equal
         await_frame body report 0
@@ -122,7 +140,7 @@ for scale in 100 150; do
         xdotool key --delay 230 Escape Escape
         wait "$process"
         process=
-    ' sh "$program" "--window$suffix" "$run" "$scale"; then
+    ' sh "$program" "--window$suffix" "$run" "$scale" "$fixtures"; then
         cat "$run/error" "$run/output" >&2
         exit 1
     fi

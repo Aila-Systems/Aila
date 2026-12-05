@@ -37,6 +37,7 @@ enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9,
     SCROLL_EVENTS = 1 << 21 | 1 << 23 };
 enum { GDK_WHEEL_UP, GDK_WHEEL_DOWN, GDK_WHEEL_LEFT, GDK_WHEEL_RIGHT };
 enum { WHEEL_PIXELS_PER_STEP = 40 };
+enum { GTK_ALIGN_START = 1 };
 
 typedef struct {
     uint8_t kind;
@@ -72,12 +73,18 @@ static struct {
     GtkWidget *(*image_new)(void);
     void (*image_set_from_pixbuf)(GtkWidget *, GdkPixbuf *);
     void (*image_set_from_surface)(GtkWidget *, cairo_surface_t *);
+    GtkWidget *(*overlay_new)(void);
+    GtkWidget *(*drawing_area_new)(void);
+    void (*overlay_add_overlay)(GtkWidget *, GtkWidget *);
+    void (*overlay_set_overlay_pass_through)(GtkWidget *, GtkWidget *, int);
     void (*container_add)(GtkWidget *, GtkWidget *);
     void (*widget_show_all)(GtkWidget *);
     void (*widget_destroy)(GtkWidget *);
     GdkWindow *(*widget_get_window)(GtkWidget *);
     void (*widget_queue_draw)(GtkWidget *);
     void (*widget_set_can_focus)(GtkWidget *, int);
+    void (*widget_set_halign)(GtkWidget *, int);
+    void (*widget_set_valign)(GtkWidget *, int);
     void (*widget_add_events)(GtkWidget *, int);
     void (*widget_grab_focus)(GtkWidget *);
     int (*widget_get_allocated_width)(GtkWidget *);
@@ -190,12 +197,18 @@ static int load_api(void)
     LOAD(image_new, gtk, "gtk_image_new");
     LOAD(image_set_from_pixbuf, gtk, "gtk_image_set_from_pixbuf");
     LOAD(image_set_from_surface, gtk, "gtk_image_set_from_surface");
+    LOAD(overlay_new, gtk, "gtk_overlay_new");
+    LOAD(drawing_area_new, gtk, "gtk_drawing_area_new");
+    LOAD(overlay_add_overlay, gtk, "gtk_overlay_add_overlay");
+    LOAD(overlay_set_overlay_pass_through, gtk, "gtk_overlay_set_overlay_pass_through");
     LOAD(container_add, gtk, "gtk_container_add");
     LOAD(widget_show_all, gtk, "gtk_widget_show_all");
     LOAD(widget_destroy, gtk, "gtk_widget_destroy");
     LOAD(widget_get_window, gtk, "gtk_widget_get_window");
     LOAD(widget_queue_draw, gtk, "gtk_widget_queue_draw");
     LOAD(widget_set_can_focus, gtk, "gtk_widget_set_can_focus");
+    LOAD(widget_set_halign, gtk, "gtk_widget_set_halign");
+    LOAD(widget_set_valign, gtk, "gtk_widget_set_valign");
     LOAD(widget_add_events, gtk, "gtk_widget_add_events");
     LOAD(widget_grab_focus, gtk, "gtk_widget_grab_focus");
     LOAD(widget_get_allocated_width, gtk, "gtk_widget_get_allocated_width");
@@ -629,10 +642,17 @@ static int64_t open_window(const uint8_t *input, size_t count,
     GtkIMContext *im = api.im_multicontext_new();
     if (!im) return -ENOMEM;
     GtkWidget *window = api.window_new(0);
+    GtkWidget *overlay = api.overlay_new();
+    GtkWidget *canvas = api.drawing_area_new();
     GtkWidget *image = api.image_new();
-    if (!window || !image) {
-        if (window) api.widget_destroy(window);
-        if (image) api.widget_destroy(image);
+    if (!window || !overlay || !canvas || !image) {
+        GtkWidget *widgets[] = { window, overlay, canvas, image };
+        for (size_t i = 0; i < sizeof(widgets) / sizeof(*widgets); ++i) {
+            if (!widgets[i]) continue;
+            api.object_ref_sink(widgets[i]);
+            api.widget_destroy(widgets[i]);
+            api.object_unref(widgets[i]);
+        }
         api.object_unref(im);
         return -ENOMEM;
     }
@@ -643,7 +663,14 @@ static int64_t open_window(const uint8_t *input, size_t count,
     api.window_set_default_size(window, (int)width, (int)height);
     api.widget_set_can_focus(window, 1);
     api.widget_add_events(window, POINTER_EVENTS | KEY_EVENTS | FOCUS_EVENTS | SCROLL_EVENTS);
-    api.container_add(window, image);
+    // The last frame's dimensions must not constrain the next window size.
+    // GtkOverlay measures only its main child, which has no intrinsic size.
+    api.container_add(window, overlay);
+    api.container_add(overlay, canvas);
+    api.widget_set_halign(image, GTK_ALIGN_START);
+    api.widget_set_valign(image, GTK_ALIGN_START);
+    api.overlay_add_overlay(overlay, image);
+    api.overlay_set_overlay_pass_through(overlay, image, 1);
     session.window = window;
     session.image = image;
     session.im = im;

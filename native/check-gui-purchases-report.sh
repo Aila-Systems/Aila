@@ -21,13 +21,13 @@ set -eu
 run=$3
 scale=$4
 left=$((146 * scale / 100))
-body_top=$((36 * scale / 100))
-preview_top=$((64 * scale / 100))
+body_top=$(((32 + 36) * scale / 100))
+preview_top=$(((32 + 64) * scale / 100))
 width=$((754 * scale / 100))
 body_height=$((298 * scale / 100))
 preview_height=$((270 * scale / 100))
 window_width=$((900 * scale / 100))
-window_height=$((360 * scale / 100))
+window_height=$(((32 + 360) * scale / 100))
 
 xdotool mousemove 1540 920
 "$1" "$2" > "$run/output" 2> "$run/error" &
@@ -57,8 +57,8 @@ await_frame() {
 }
 
 click_at() {
-    xdotool mousemove --window "$window" "$(($1 * scale / 100))" "$(($2 * scale / 100))" click 1
-    xdotool mousemove --window "$window" "$((800 * scale / 100))" "$((125 * scale / 100))"
+    xdotool mousemove --window "$window" "$(($1 * scale / 100))" "$(((32 + $2) * scale / 100))" click 1
+    xdotool mousemove --window "$window" "$((800 * scale / 100))" "$(((32 + 125) * scale / 100))"
 }
 
 for attempt in $(seq 1 50); do

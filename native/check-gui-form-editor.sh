@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run xdotool import magick timeout python3 cmp
+require_example_commands GUI xvfb-run xdotool xmodmap import magick timeout python3 cmp
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -10,6 +10,9 @@ native/aila build --manifest-path examples/gui-form-editor/aila.toml --target-di
 native/aila build --manifest-path examples/gui-purchases/aila.toml --target-dir "$work/purchases"
 editor="$work/editor/debug/gui-form-editor"
 purchases="$work/purchases/debug/gui-purchases"
+fixtures=${AILA_GUI_FIXTURE_DIR:-}
+if [ -n "$fixtures" ]; then fixtures=$(cd "$fixtures" && pwd); fi
+printf '<dead_acute> <e> : "é" U00E9\n' > "$work/compose"
 
 for scale in 100 150; do
     run="$work/$scale"
@@ -18,9 +21,9 @@ for scale in 100 150; do
     if [ "$scale" = 150 ]; then suffix=-150; fi
     env -u DISPLAY -u WAYLAND_DISPLAY "$editor" "--png$suffix" "$run/layout" "$run/start.png"
     magick "$run/start.png" -depth 8 rgba:- > "$run/start.rgba"
-    if ! env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
+    if ! env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 LC_ALL=C.UTF-8 XCOMPOSEFILE="$work/compose" \
         timeout 100s xvfb-run -a -s '-screen 0 1600x1000x24' sh -s -- \
-        "$editor" "$purchases" "$suffix" "$run" "$scale" <<'SH'
+        "$editor" "$purchases" "$suffix" "$run" "$scale" "$fixtures" <<'SH'
 set -eu
 editor=$1
 purchases=$2
@@ -29,15 +32,21 @@ run=$4
 scale=$5
 directory="$run/layout"
 layout="$directory/purchase-form.json"
-editor_width=$((754 * scale / 100))
+inset=$((2 * scale / 100))
+editor_width=$(((754 - 4) * scale / 100))
 requisites_height=$((28 * scale / 100))
-editor_top=$((320 * scale / 100))
+editor_top=$(((32 + 320) * scale / 100))
 client_left=$((146 * scale / 100))
-client_top=$((72 * scale / 100))
-body_top=$((36 * scale / 100))
+client_top=$(((32 + 72) * scale / 100))
+body_top=$(((32 + 36) * scale / 100))
 body_height=$((478 * scale / 100))
 process=
+owner=
 cleanup() {
+    if [ -n "$owner" ]; then
+        kill "$owner" 2>/dev/null || :
+        wait "$owner" 2>/dev/null || :
+    fi
     if [ -n "$process" ]; then
         kill "$process" 2>/dev/null || :
         wait "$process" 2>/dev/null || :
@@ -54,13 +63,13 @@ start_editor() {
 }
 
 close_editor() {
-    xdotool key Escape
+    xdotool mousemove --window "$window" "$((735 * scale / 100))" "$((16 * scale / 100))" click 1
     wait "$process"
     process=
 }
 
 click_at() {
-    xdotool mousemove --window "$window" "$(($1 * scale / 100))" "$(($2 * scale / 100))" click 1
+    xdotool mousemove --window "$window" "$(($1 * scale / 100))" "$(((32 + $2) * scale / 100))" click 1
 }
 
 capture() { import -window "$window" "$run/live.png"; }
@@ -69,7 +78,7 @@ capture_area() {
     comparison=${5:-equal}
     for attempt in $(seq 1 50); do
         capture
-        magick "$run/live.png" -crop "$editor_width"x"$3"+"$1"+"$2" +repage \
+        magick "$run/live.png" -crop "$editor_width"x"$3"+"$(($1 + inset))"+"$2" +repage \
             -depth 8 rgba:- > "$run/area.rgba"
         if [ "$4" = any ]; then return; fi
         if cmp -s "$4" "$run/area.rgba"; then
@@ -90,12 +99,25 @@ for attempt in $(seq 1 50); do
     sleep .1
 done
 cmp "$run/start.rgba" "$run/live.rgba"
-capture_area 0 "$editor_top" "$requisites_height" any
-cp "$run/area.rgba" "$run/original.rgba"
-
 click_at 520 130
-xdotool key ctrl+a
-xdotool type --clearmodifiers --delay 120 'Vendor'
+xmodmap -e 'keycode 200 = dead_acute'
+python3 native/check-gui-clipboard.py --own 'Контрагент е́' > "$run/clipboard.log" 2> "$run/clipboard.err" &
+owner=$!
+for attempt in $(seq 1 50); do
+    if grep -Fxq READY "$run/clipboard.log"; then break; fi
+    sleep .1
+done
+grep -Fxq READY "$run/clipboard.log"
+xdotool key --delay 240 ctrl+a ctrl+v End dead_acute e ctrl+a ctrl+c
+for attempt in $(seq 1 50); do
+    copied=$(python3 native/check-gui-clipboard.py --read 2>/dev/null || :)
+    if [ "$copied" = 'Контрагент е́é' ]; then break; fi
+    sleep .1
+done
+[ "$copied" = 'Контрагент е́é' ]
+kill "$owner" 2>/dev/null || :
+wait "$owner" 2>/dev/null || :
+owner=
 click_at 520 170
 click_at 520 210
 xdotool key ctrl+s
@@ -109,15 +131,18 @@ import sys
 with open(sys.argv[1], encoding="utf-8") as file:
     data = json.load(file)
 assert data == {
-    "format": 1, "element": 4, "field": "supplier", "caption": "Vendor",
+    "format": 1, "element": 4, "field": "supplier", "caption": "Контрагент е́é",
     "required": False, "supplierFirst": False,
 }, data
 PY
-capture_area 0 "$editor_top" "$requisites_height" "$run/original.rgba" different
-cp "$run/area.rgba" "$run/edited.rgba"
+"$editor" "--png$suffix" "$directory" "$run/saved.png"
+magick "$run/saved.png" -crop "${editor_width}x${requisites_height}+${inset}+${editor_top}" +repage \
+    -depth 8 rgba:- > "$run/edited.rgba"
+capture_area 0 "$editor_top" "$requisites_height" "$run/edited.rgba"
 close_editor
 start_editor
 capture_area 0 "$editor_top" "$requisites_height" "$run/edited.rgba"
+if [ "$scale" = 150 ] && [ -n "$6" ]; then cp "$run/live.png" "$6/form-editor.png"; fi
 
 cp "$layout" "$run/good.json"
 python3 - "$layout" <<'PY'

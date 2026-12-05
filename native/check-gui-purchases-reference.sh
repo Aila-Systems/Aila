@@ -7,6 +7,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native/aila build --manifest-path examples/gui-purchases/aila.toml --target-dir "$work/build"
 program="$work/build/debug/gui-purchases"
+fixtures=${AILA_GUI_FIXTURE_DIR:-}
+if [ -n "$fixtures" ]; then fixtures=$(cd "$fixtures" && pwd); fi
 
 for scale in 100 150; do
     run="$work/$scale"
@@ -26,8 +28,10 @@ PY
         timeout 120s xvfb-run -a -s '-screen 0 1600x1000x24' sh -c '
         set -eu
         run=$3
+        scale=$4
+        snapshots=$5
         left=$((146 * $4 / 100))
-        top=$((36 * $4 / 100))
+        top=$(((32 + 36) * $4 / 100))
         width=$((754 * $4 / 100))
         height=$((478 * $4 / 100))
         invoice="$run/data/invoice-1.aila-data"
@@ -90,6 +94,7 @@ PY
             process=$!
             window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila · Закупки$")
             await_frame full start 1
+            fixture journal
             xdotool windowfocus --sync "$window"
             cp "$run/body.rgba" "$run/initial.rgba"
             xdotool key ctrl+f
@@ -104,10 +109,15 @@ PY
             changed group journal
             xdotool key Return
             changed journal card
+            fixture invoice
+        }
+        fixture() {
+            if [ "$scale" = 150 ] && [ -n "$snapshots" ]; then cp "$run/live.png" "$snapshots/$1.png"; fi
         }
         start "$1" "$2"
         xdotool key F5
         changed card supplier
+        fixture supplier-picker
         xdotool key F4
         changed supplier browse
         xdotool key Escape
@@ -167,13 +177,13 @@ PY
         start "$1" "$2"
         await_frame body final-card 1
         inode=$(stat -c %i "$invoice")
-        xdotool mousemove --window "$window" "$((735 * $4 / 100))" "$((51 * $4 / 100))" click 1
+        xdotool mousemove --window "$window" "$((735 * $4 / 100))" "$(((32 + 51) * $4 / 100))" click 1
         await_replacement "$inode"
         cmp "$invoice" "$run/menu-saved"
         xdotool key --delay 230 Escape Escape
         wait "$process"
         process=
-    ' sh "$program" "--window$suffix" "$run" "$scale"; then
+    ' sh "$program" "--window$suffix" "$run" "$scale" "$fixtures"; then
         cat "$run/error" "$run/output" >&2
         exit 1
     fi

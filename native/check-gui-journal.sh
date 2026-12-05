@@ -20,7 +20,7 @@ for scale in 100 150; do
         set -eu
         run=$3
         left=$((146 * $4 / 100))
-        top=$((36 * $4 / 100))
+        top=$(((32 + 36) * $4 / 100))
         width=$((754 * $4 / 100))
         height=$((478 * $4 / 100))
         "$1" "$2" > "$run/output" 2> "$run/error" &
