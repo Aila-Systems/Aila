@@ -13,31 +13,52 @@ native/aila build --manifest-path examples/gui-report/aila.toml
 
 for scale in 100 150; do
     png=--png
+    page_png=--page-png
     resized_png=--png-resized
     window_mode=--window
     width=400
     height=300
     resized_width=640
     resized_height=360
+    page_width=320
+    page_height=240
+    header_x=280
+    header_y=40
+    total_x=20
+    total_y=196
     if [ "$scale" = 150 ]; then
         png=--png-150
+        page_png=--page-png-150
         resized_png=--png-resized-150
         window_mode=--window-150
         width=600
         height=450
         resized_width=901
         resized_height=541
+        page_width=480
+        page_height=360
+        header_x=420
+        header_y=60
+        total_x=30
+        total_y=294
     fi
-    rm -f -- "$work/headless.png" "$work/headless-resized.png"
+    rm -f -- "$work/headless.png" "$work/headless-resized.png" "$work/page.png"
     examples/gui-report/target/debug/gui-report "$png" "$work/headless.png" \
         > "$work/headless.out" 2> "$work/headless.err"
+    examples/gui-report/target/debug/gui-report "$page_png" "$work/page.png" \
+        > "$work/page.out" 2> "$work/page.err"
     examples/gui-report/target/debug/gui-report "$resized_png" "$work/headless-resized.png" \
         > "$work/headless-resized.out" 2> "$work/headless-resized.err"
     [ ! -s "$work/headless.err" ]
+    [ ! -s "$work/page.err" ]
     [ ! -s "$work/headless-resized.err" ]
     grep -Fxq 'REPORT PNG PASS' "$work/headless.out"
+    grep -Fxq 'REPORT PNG PASS' "$work/page.out"
     grep -Fxq 'REPORT PNG PASS' "$work/headless-resized.out"
     [ "$(identify -format '%wx%h' "$work/headless.png")" = "${width}x${height}" ]
+    [ "$(identify -format '%wx%h' "$work/page.png")" = "${page_width}x${page_height}" ]
+    [ "$(magick "$work/page.png" -format "%[pixel:p{${header_x},${header_y}}]" info:)" = 'srgba(218,234,248,1)' ]
+    [ "$(magick "$work/page.png" -format "%[pixel:p{${total_x},${total_y}}]" info:)" = 'srgba(255,239,190,1)' ]
 
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
         timeout 45s xvfb-run -a -s '-screen 0 1920x1080x24' sh -c '
