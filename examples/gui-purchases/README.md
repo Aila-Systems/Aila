@@ -34,3 +34,5 @@ native/check-gui-invoice-lines.sh
 native/check-gui-purchases-shell.sh
 native/check-gui-purchases-reference.sh
 ```
+
+[Замеры времени кадра и пиковой RSS](../../tech_doc/GUI-PURCHASES-PERFORMANCE.md) охватывают журналы из 32 и 10 000 накладных при 100% и 150%.

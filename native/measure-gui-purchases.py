@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+import argparse
+import csv
+import ctypes
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import statistics
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SAMPLE_COLUMNS = (
+    "frame", "total_ms", "layout_ms", "input_ms", "scene_ms", "shaping_ms",
+    "raster_ms", "present_ms", "visible", "created",
+)
+
+
+def versioned_libraries():
+    gtk = ctypes.CDLL("libgtk-3.so.0")
+    gtk_version = ".".join(str(getattr(gtk, f"gtk_get_{part}_version")())
+                           for part in ("major", "minor", "micro"))
+    harfbuzz = ctypes.CDLL("libharfbuzz.so.0")
+    harfbuzz.hb_version_string.restype = ctypes.c_char_p
+    fontconfig = ctypes.CDLL("libfontconfig.so.1")
+    fc = fontconfig.FcGetVersion()
+    return {
+        "gtk": gtk_version,
+        "harfbuzz": harfbuzz.hb_version_string().decode(),
+        "fontconfig": f"{fc // 10000}.{fc // 100 % 100}.{fc % 100}",
+    }
+
+
+def cpu_model():
+    for row in Path("/proc/cpuinfo").read_text().splitlines():
+        name, _, value = row.partition(":")
+        if name.strip() == "model name":
+            return value.strip()
+    return platform.machine()
+
+
+def quantiles(values):
+    ordered = sorted(values)
+    return {"p50": statistics.median(ordered), "p95": ordered[math.ceil(len(ordered) * 0.95) - 1]}
+
+
+def read_samples(output):
+    reader = csv.DictReader(output.splitlines(), delimiter="\t")
+    if reader.fieldnames != list(SAMPLE_COLUMNS):
+        raise ValueError(f"Unexpected frame columns {reader.fieldnames}")
+    samples = [{key: int(row[key]) for key in SAMPLE_COLUMNS} for row in reader]
+    if [row["frame"] for row in samples] != list(range(1, 33)):
+        raise ValueError("Expected 32 measured frames")
+    for row in samples:
+        phases = ("layout_ms", "input_ms", "scene_ms", "raster_ms", "present_ms")
+        if (min(row.values()) < 0 or row["total_ms"] != sum(row[part] for part in phases)
+                or row["shaping_ms"] > row["scene_ms"]
+                or not row["visible"] <= row["created"] <= row["visible"] + 4):
+            raise ValueError(f"Unexpected frame or row counts {row}")
+    return samples
+
+
+def measure(binary, directory, count, scale, environment):
+    rss = directory / "rss.txt"
+    option = "--measure" if scale == 100 else "--measure-150"
+    run = subprocess.run(
+        ["timeout", "120s", "xvfb-run", "-a", "-s", "-screen 0 1600x1000x24",
+         "/usr/bin/time", "-f", "%M", "-o", str(rss), str(binary), option, str(count)],
+        check=True, stdout=subprocess.PIPE, text=True, env=environment,
+    )
+    samples = read_samples(run.stdout)
+    return {
+        "records": count,
+        "scale_percent": scale,
+        "peak_rss_kib": int(rss.read_text()),
+        "milliseconds": {phase: quantiles([row[phase] for row in samples])
+                         for phase in SAMPLE_COLUMNS[1:8]},
+        "visible_rows": sorted({row["visible"] for row in samples}),
+        "created_rows": sorted({row["created"] for row in samples}),
+        "sample_values": [[row[column] for column in SAMPLE_COLUMNS] for row in samples],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Measure frame phases in the live Aila purchases journal.")
+    parser.add_argument("--output", type=Path, help="Record the raw samples and summary in a JSON file.")
+    args = parser.parse_args()
+    environment = os.environ.copy()
+    environment.pop("WAYLAND_DISPLAY", None)
+    environment.update(GDK_BACKEND="x11", GDK_SCALE="1")
+    font = subprocess.check_output(["fc-match", "-f", "%{family}\n", "Sans"], text=True).strip()
+    compiler = Path(environment.get("AILAC", ROOT / "target/native/ailac"))
+    with compiler.open("rb") as stream:
+        compiler_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+    with tempfile.TemporaryDirectory(prefix="aila-purchases-measure-") as work:
+        directory = Path(work)
+        target = directory / "build"
+        subprocess.run(["native/aila", "build", "--release", "--manifest-path",
+                        "examples/gui-purchases/aila.toml", "--target-dir", str(target)],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        binary = target / "release" / "gui-purchases"
+        cases = []
+        for scale in (100, 150):
+            small = measure(binary, directory, 32, scale, environment)
+            large = measure(binary, directory, 10000, scale, environment)
+            if (small["visible_rows"] != large["visible_rows"]
+                    or small["created_rows"] != large["created_rows"]):
+                raise ValueError(f"Grid materialized a different number of rows at {scale}%")
+            cases.extend((small, large))
+    data = {
+        "platform": platform.platform(),
+        "cpu": cpu_model(),
+        "libraries": versioned_libraries(),
+        "display": "Xvfb X11, 1600x1000x24, GDK_SCALE=1",
+        "window_logical_pixels": [900, 540],
+        "font": font,
+        "theme": "Compact, Sans",
+        "build": "release",
+        "compiler_sha256": compiler_sha,
+        "scenario": "Alternating Page Down and Page Up, relayout and draw; GDK pump included in present",
+        "warmup_frames": 8,
+        "quantiles": "p50 median; p95 nearest rank",
+        "sample_columns": SAMPLE_COLUMNS,
+        "cases": cases,
+    }
+    report = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if args.output is None:
+        print(report, end="")
+    else:
+        args.output.write_text(report)
+
+
+if __name__ == "__main__":
+    main()

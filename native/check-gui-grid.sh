@@ -17,6 +17,11 @@ for scale in 100 150; do
     env -u DISPLAY -u WAYLAND_DISPLAY "$program" "--end-png$suffix" "$run/end.png"
     magick "$run/start.png" -depth 8 rgba:- > "$run/start.rgba"
     magick "$run/end.png" -depth 8 rgba:- > "$run/end.rgba"
+    pinned_width=$((92 * scale / 100))
+    header_height=$((32 * scale / 100))
+    magick "$run/start.png" -crop "$pinned_width"x"$header_height"+0+0 +repage -depth 8 rgba:- > "$run/pinned-start.rgba"
+    magick "$run/end.png" -crop "$pinned_width"x"$header_height"+0+0 +repage -depth 8 rgba:- > "$run/pinned-end.rgba"
+    cmp "$run/pinned-start.rgba" "$run/pinned-end.rgba"
     if cmp -s "$run/start.rgba" "$run/end.rgba"; then
         echo 'Grid beginning and end rendered identically' >&2
         exit 1
@@ -53,5 +58,5 @@ for scale in 100 150; do
     ' sh "$program" "--window$suffix" "$run"
     [ ! -s "$run/error" ]
     grep -Fxq 'GRID CLOSED' "$run/output"
-    printf 'PASS Grid %s%%: exact PNG parity, keyboard to row 10000 and horizontal reveal\n' "$scale"
+    printf 'PASS Grid %s%%: exact PNG parity, keyboard to row 10000 and fixed header during horizontal reveal\n' "$scale"
 done
