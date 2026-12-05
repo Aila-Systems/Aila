@@ -527,28 +527,85 @@ static int shape_font(hb_font_t *font, const ShapeItem *item,
     return 0;
 }
 
+// Select without shaping or requiring metrics from the primary face. The
+// response is also the optional suffix accepted by subsequent shape calls.
+static int64_t select_primary_face(const uint8_t *input, size_t length,
+    uint8_t *output, size_t capacity)
+{
+    enum { HEADER_SIZE = 10 };
+    if (length < HEADER_SIZE) return -22;
+    const uint16_t requested = get_u16(input + 1);
+    if (length != HEADER_SIZE + (size_t)requested) return -22;
+    hb_font_t *font = NULL;
+    char name[256];
+    char path[FONT_PATH_LIMIT];
+    uint32_t index = 0;
+    const int opened = open_font(input + HEADER_SIZE, requested,
+        get_u16(input + 3), input[5], get_u32(input + 6), &font, name, path, &index);
+    if (opened) return opened;
+    api.hb_font_destroy(font);
+    const size_t name_length = strlen(name);
+    const size_t path_length = strlen(path);
+    const size_t required = 6 + name_length + path_length;
+    if (name_length == 0) return -5;
+    if (required > capacity) return -28;
+    put_u32(output, index);
+    put_u16(output + 4, (uint16_t)name_length);
+    memcpy(output + 6, name, name_length);
+    memcpy(output + 6 + name_length, path, path_length);
+    return (int64_t)required;
+}
+
+// A wrapping operation can pass its primary match back to the provider.
+// Fontconfig is still consulted when that face disappears or lacks coverage.
+static int open_primary_face(const uint8_t *input, size_t length, uint32_t size,
+    hb_font_t **font, char name[256], char path[FONT_PATH_LIMIT], uint32_t *index)
+{
+    if (length < 8) return -22;
+    const uint32_t face_index = get_u32(input);
+    const uint16_t name_length = get_u16(input + 4);
+    if (face_index > INT_MAX || name_length < 1 || name_length > 255
+        || name_length >= length - 6) return -22;
+    const size_t path_length = length - 6 - name_length;
+    const uint8_t *face_path = input + 6 + name_length;
+    if (path_length >= FONT_PATH_LIMIT || memchr(input + 6, '\0', name_length)
+        || memchr(face_path, '\0', path_length)) return -22;
+    if (!load_api()) return -38;
+    memcpy(name, input + 6, name_length);
+    name[name_length] = '\0';
+    memcpy(path, face_path, path_length);
+    path[path_length] = '\0';
+    *index = face_index;
+    return open_font_file(path, face_index, size, font);
+}
+
 static int64_t shape(const uint8_t *input, size_t input_size,
     uint8_t *output, size_t output_capacity)
 {
-    enum { HEADER_SIZE = 26, SUBSTITUTED_FAMILY = 1, UNSAFE_BREAK = 2, COVERAGE_FALLBACK = 4 };
+    enum { HEADER_SIZE = 26, PRIMARY_FACE = 8 };
+    enum { SUBSTITUTED_FAMILY = 1, UNSAFE_BREAK = 2, COVERAGE_FALLBACK = 4 };
     if (input_size < HEADER_SIZE || (input[0] != 1 && input[0] != 5)) return -22;
     const int raw_clusters = input[0] == 5;
     const uint16_t family_length = get_u16(input + 1);
     const uint16_t weight = get_u16(input + 3);
     const uint8_t italic = input[5] & 1;
-    const uint8_t flow = input[5] >> 1;
+    const uint8_t flow = (input[5] >> 1) & 3;
+    const int has_primary = input[5] & PRIMARY_FACE;
     const uint32_t size = get_u32(input + 6);
     const uint32_t text_length = get_u32(input + 10);
     const uint32_t first = get_u32(input + 14);
     const uint32_t count_bytes = get_u32(input + 18);
     const uint32_t script = get_u32(input + 22);
-    if (family_length < 1 || family_length > 255 || text_length > 65535 || flow > 2
-        || input_size != HEADER_SIZE + (size_t)family_length + text_length
+    const size_t text_end = HEADER_SIZE + (size_t)family_length + text_length;
+    if (family_length < 1 || family_length > 255 || weight < 1 || weight > 1000
+        || size < 65536 || size > 268435456 || text_length > 65535 || flow > 2
+        || input[5] > 15 || input_size < text_end || (!has_primary && input_size != text_end)
         || first > text_length || count_bytes > text_length - first) return -22;
     hb_direction_t direction = HB_DIRECTION_INVALID;
     if (flow == 1) direction = HB_DIRECTION_LTR;
     if (flow == 2) direction = HB_DIRECTION_RTL;
     const uint8_t *family = input + HEADER_SIZE;
+    if (memchr(family, '\0', family_length)) return -22;
     const ShapeItem item = {
         .text = family + family_length, .length = text_length,
         .first = first, .count = count_bytes, .direction = direction, .script = (hb_script_t)script
@@ -557,8 +614,15 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     char resolved_name[256];
     char resolved_path[FONT_PATH_LIMIT];
     uint32_t resolved_index = 0;
-    const int opened = open_font(family, family_length, weight, italic, size,
-        &font, resolved_name, resolved_path, &resolved_index);
+    int opened = -2;
+    if (has_primary) {
+        opened = open_primary_face(input + text_end, input_size - text_end, size,
+            &font, resolved_name, resolved_path, &resolved_index);
+    }
+    if (opened == -2) {
+        opened = open_font(family, family_length, weight, italic, size,
+            &font, resolved_name, resolved_path, &resolved_index);
+    }
     if (opened) return opened;
     hb_buffer_t *buffer = NULL;
     hb_glyph_info_t *glyphs = NULL;
@@ -844,5 +908,6 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
     if (input[0] == 3) return outline_batch(input, input_size, output, output_capacity);
     if (input[0] == 4) return outline_batch_face(input, input_size, output, output_capacity);
     if (input[0] == 5) return shape(input, input_size, output, output_capacity);
+    if (input[0] == 6) return select_primary_face(input, input_size, output, output_capacity);
     return -22;
 }
