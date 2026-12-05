@@ -44,6 +44,7 @@ static struct {
     hb_buffer_t *(*hb_buffer_create)(void);
     void (*hb_buffer_destroy)(hb_buffer_t *);
     void (*hb_buffer_add_utf8)(hb_buffer_t *, const char *, int, unsigned, int);
+    void (*hb_buffer_set_direction)(hb_buffer_t *, hb_direction_t);
     void (*hb_buffer_guess_segment_properties)(hb_buffer_t *);
     void (*hb_shape)(hb_font_t *, hb_buffer_t *, const void *, unsigned);
     hb_glyph_info_t *(*hb_buffer_get_glyph_infos)(hb_buffer_t *, unsigned *);
@@ -242,6 +243,7 @@ static int load_api(void)
     LOAD(hb_buffer_create, harfbuzz, "hb_buffer_create");
     LOAD(hb_buffer_destroy, harfbuzz, "hb_buffer_destroy");
     LOAD(hb_buffer_add_utf8, harfbuzz, "hb_buffer_add_utf8");
+    LOAD(hb_buffer_set_direction, harfbuzz, "hb_buffer_set_direction");
     LOAD(hb_buffer_guess_segment_properties, harfbuzz, "hb_buffer_guess_segment_properties");
     LOAD(hb_shape, harfbuzz, "hb_shape");
     LOAD(hb_buffer_get_glyph_infos, harfbuzz, "hb_buffer_get_glyph_infos");
@@ -484,14 +486,23 @@ static int open_covering_font(const uint8_t *family_bytes, uint16_t family_lengt
     return result;
 }
 
-static int shape_font(hb_font_t *font, const uint8_t *text, uint32_t text_length,
+typedef struct {
+    const uint8_t *text;
+    uint32_t length;
+    uint32_t first;
+    uint32_t count;
+    hb_direction_t direction;
+} ShapeItem;
+
+static int shape_font(hb_font_t *font, const ShapeItem *item,
     hb_buffer_t **shaped, hb_glyph_info_t **glyphs,
     hb_glyph_position_t **positions, unsigned *count, int allow_missing)
 {
     hb_buffer_t *buffer = api.hb_buffer_create();
     if (!buffer) return -12;
-    api.hb_buffer_add_utf8(buffer, (const char *)text,
-        (int)text_length, 0, (int)text_length);
+    api.hb_buffer_add_utf8(buffer, (const char *)item->text,
+        (int)item->length, item->first, (int)item->count);
+    if (item->direction != HB_DIRECTION_INVALID) api.hb_buffer_set_direction(buffer, item->direction);
     api.hb_buffer_guess_segment_properties(buffer);
     api.hb_shape(font, buffer, NULL, 0);
     *glyphs = api.hb_buffer_get_glyph_infos(buffer, count);
@@ -515,39 +526,51 @@ static int shape_font(hb_font_t *font, const uint8_t *text, uint32_t text_length
 static int64_t shape(const uint8_t *input, size_t input_size,
     uint8_t *output, size_t output_capacity)
 {
-    if (input_size < 14 || (input[0] != 1 && input[0] != 5)) return -22;
+    enum { HEADER_SIZE = 22 };
+    if (input_size < HEADER_SIZE || (input[0] != 1 && input[0] != 5)) return -22;
     const int raw_clusters = input[0] == 5;
     const uint16_t family_length = get_u16(input + 1);
     const uint16_t weight = get_u16(input + 3);
-    const uint8_t italic = input[5];
+    const uint8_t italic = input[5] & 1;
+    const uint8_t flow = input[5] >> 1;
     const uint32_t size = get_u32(input + 6);
     const uint32_t text_length = get_u32(input + 10);
-    if (family_length < 1 || family_length > 255 || text_length > 65535
-        || input_size != 14u + family_length + text_length) return -22;
+    const uint32_t first = get_u32(input + 14);
+    const uint32_t count_bytes = get_u32(input + 18);
+    if (family_length < 1 || family_length > 255 || text_length > 65535 || flow > 2
+        || input_size != HEADER_SIZE + (size_t)family_length + text_length
+        || first > text_length || count_bytes > text_length - first) return -22;
+    hb_direction_t direction = HB_DIRECTION_INVALID;
+    if (flow == 1) direction = HB_DIRECTION_LTR;
+    if (flow == 2) direction = HB_DIRECTION_RTL;
+    const uint8_t *family = input + HEADER_SIZE;
+    const ShapeItem item = {
+        .text = family + family_length, .length = text_length,
+        .first = first, .count = count_bytes, .direction = direction
+    };
     hb_font_t *font = NULL;
     char resolved_name[256];
     char resolved_path[FONT_PATH_LIMIT];
     uint32_t resolved_index = 0;
-    const int opened = open_font(input + 14, family_length, weight, italic, size,
+    const int opened = open_font(family, family_length, weight, italic, size,
         &font, resolved_name, resolved_path, &resolved_index);
     if (opened) return opened;
-    const uint8_t *text = input + 14 + family_length;
     hb_buffer_t *buffer = NULL;
     hb_glyph_info_t *glyphs = NULL;
     hb_glyph_position_t *positions = NULL;
     unsigned count = 0;
-    int shaped = shape_font(font, text, text_length,
+    int shaped = shape_font(font, &item,
         &buffer, &glyphs, &positions, &count, raw_clusters);
     int used_coverage_fallback = 0;
     if (shaped == -2 && !raw_clusters) {
         api.hb_font_destroy(font);
         font = NULL;
-        const int chosen = open_covering_font(input + 14, family_length,
-            weight, italic, size, text, text_length, &font,
+        const int chosen = open_covering_font(family, family_length,
+            weight, italic, size, item.text + item.first, item.count, &font,
             resolved_name, resolved_path, &resolved_index);
         if (chosen) return chosen;
         used_coverage_fallback = 1;
-        shaped = shape_font(font, text, text_length,
+        shaped = shape_font(font, &item,
             &buffer, &glyphs, &positions, &count, 0);
     }
     if (shaped) { api.hb_font_destroy(font); return shaped; }
@@ -567,7 +590,7 @@ static int64_t shape(const uint8_t *input, size_t input_size,
         return -28;
     }
     output[0] = used_coverage_fallback || family_length != resolved_length
-        || memcmp(input + 14, resolved_name, resolved_length) != 0;
+        || memcmp(family, resolved_name, resolved_length) != 0;
     put_u16(output + 1, (uint16_t)resolved_length);
     memcpy(output + 3, resolved_name, resolved_length);
     size_t cursor = 3u + resolved_length;

@@ -1,12 +1,12 @@
 import { appendBytes, appendBytesRange, byteAt, byteLength, freeze } from "std/bytes";
+import { BidiDirection, BidiParagraph, needsBidiOrdering } from "std/bidi";
 import { GraphemeBoundaries } from "std/grapheme";
 import { LineBreaks, allowsEmergencyLineBreak } from "std/line-break";
 import { String, decodeUtf8, utf8ScalarWidth } from "std/string";
 import { FontSpec } from "./spec.aila";
-import { GlyphRun, TextLayout } from "./layout.aila";
-import { shapeTextLine } from "./shaping.aila";
+import { TextLayout, appendPositionedRun } from "./layout.aila";
+import { shapeBidiLine, shapeTextLine } from "./shaping.aila";
 
-record LineSpan { first: i64; last: i64; showHyphen: bool; }
 record WordRange { first: i64; last: i64; paragraphEnd: i64; }
 
 function slice(source: Bytes, first: i64, last: i64) -> Bytes {
@@ -31,6 +31,49 @@ function lineText(source: Bytes, first: i64, last: i64, showHyphen: bool) -> Byt
     return freeze(give output);
 }
 
+class ParagraphLayout {
+    start: i64;
+    bidi: BidiParagraph;
+    reorder: bool;
+
+    init(source: Bytes, first: i64, last: i64) {
+        self.start = first;
+        const text = decodeUtf8(slice(source, first, last));
+        self.reorder = needsBidiOrdering(view text);
+        if (self.reorder) { self.bidi = new BidiParagraph(view text, BidiDirection.Auto); }
+        else {
+            const empty = decodeUtf8(Bytes(""));
+            self.bidi = new BidiParagraph(view empty, BidiDirection.Auto);
+        }
+    }
+
+    public method shape(view self, view font: FontSpec, source: Bytes, paint: i64,
+        first: i64, last: i64, hyphen: bool) -> TextLayout io {
+        const visible = lineText(source, first, last, hyphen);
+        if (!self.reorder) { return shapeTextLine(view font, visible, paint); }
+        return shapeBidiLine(view font, visible, paint, view self.bidi,
+            self.bidi.scalarIndex(first - self.start), self.bidi.scalarIndex(last - self.start));
+    }
+}
+
+function appendLine(use layout: TextLayout, view shaped: TextLayout, first: i64, last: i64, height: i64) {
+    const line = layout.lineCount();
+    const firstGlyph = layout.glyphCount();
+    if (line >= 65535 || line >= 1073741824 / height
+        || shaped.runCount() > 65535 - layout.runCount()
+        || shaped.glyphCount() > 1048576 - firstGlyph) { throw -22; }
+    let index = 0;
+    while (index < shaped.runCount()) {
+        const end = shaped.runByteEnd(index);
+        let originalEnd = first + end;
+        if (end === byteLength(shaped.content())) { originalEnd = last; }
+        appendPositionedRun(use layout, view shaped, index, first, originalEnd, 0, 0);
+        index = index + 1;
+    }
+    (use layout).addLine(first, last, firstGlyph, shaped.glyphCount(),
+        shaped.lineBaseline(0) + line * height, shaped.width());
+}
+
 function graphemeBoundary(view boundaries: GraphemeBoundaries, offset: i64) -> bool {
     return boundaries.at(boundaries.indexAtOrAfter(offset)) === offset;
 }
@@ -45,10 +88,11 @@ function clusterBoundary(view shaped: TextLayout, offset: i64) -> bool {
 }
 
 function fitLongWord(view font: FontSpec, source: Bytes, view text: String,
-    view boundaries: GraphemeBoundaries, range: WordRange, paint: i64, limit: i64) -> i64 {
+    view boundaries: GraphemeBoundaries, view paragraph: ParagraphLayout,
+    range: WordRange, paint: i64, limit: i64) -> i64 {
     const first = range.first;
     const end = range.last;
-    const whole = shapeTextLine(view font, slice(source, first, end), paint);
+    const whole = paragraph.shape(view font, source, paint, first, end, false);
     let cursor = first;
     let best = first;
     let spacesAfterZeroWidth = false;
@@ -70,7 +114,7 @@ function fitLongWord(view font: FontSpec, source: Bytes, view text: String,
             }
         }
         const showHyphen = showSoftHyphen(source, first, cursor, range.paragraphEnd);
-        const candidate = shapeTextLine(view font, lineText(source, first, cursor, showHyphen), paint);
+        const candidate = paragraph.shape(view font, source, paint, first, cursor, showHyphen);
         if (candidate.width() > limit && best > first) { break; }
         best = cursor;
         if (candidate.width() > limit) { break; }
@@ -86,17 +130,20 @@ export function shapeTextWrapped(view font: FontSpec, source: Bytes,
     if (paint < 0 || maxWidth < 1 || maxWidth > 1073741824 || length > 65535) { throw -22; }
     const validated = decodeUtf8(source);
     if (validated.byteLength() !== length) { throw -22; }
-    const spans = new List<LineSpan> (length + 1);
+    const layout = new TextLayout(source, 65535, 1048576, 65535);
     const lineBreaks = new LineBreaks(view validated);
     const graphemes = new GraphemeBoundaries(view validated);
     let paragraphStart = 0;
     let firstBreak = 0;
+    let maximumWidth = 0;
     while (firstBreak < lineBreaks.count()) {
         let lastBreak = firstBreak;
         while (!lineBreaks.mandatory(lastBreak)) { lastBreak = lastBreak + 1; }
         const paragraphEnd = lineBreaks.contentEnd(lastBreak);
+        const paragraph = new ParagraphLayout(source, paragraphStart, paragraphEnd);
         if (paragraphStart === paragraphEnd) {
-            (use spans).append(LineSpan { first: paragraphStart, last: paragraphEnd, showHyphen: false });
+            const shaped = shapeTextLine(view font, Bytes(""), paint);
+            appendLine(use layout, view shaped, paragraphStart, paragraphEnd, font.lineHeight());
         }
         let lineStart = paragraphStart;
         let nextBreak = firstBreak;
@@ -107,11 +154,10 @@ export function shapeTextWrapped(view font: FontSpec, source: Bytes,
                 const stop = lineBreaks.contentEnd(probe);
                 if (stop === paragraphEnd || graphemeBoundary(view graphemes, stop)) {
                     const showHyphen = showSoftHyphen(source, lineStart, stop, paragraphEnd);
-                    const candidate = shapeTextLine(view font,
-                        lineText(source, lineStart, stop, showHyphen), paint);
+                    const candidate = paragraph.shape(view font, source, paint, lineStart, stop, showHyphen);
                     if (candidate.width() > maxWidth) {
                         if (lineEnd === lineStart) {
-                            lineEnd = fitLongWord(view font, source, view validated, view graphemes,
+                            lineEnd = fitLongWord(view font, source, view validated, view graphemes, view paragraph,
                                 WordRange { first: lineStart, last: stop, paragraphEnd: paragraphEnd }, paint, maxWidth);
                         }
                         break;
@@ -120,9 +166,10 @@ export function shapeTextWrapped(view font: FontSpec, source: Bytes,
                 }
                 probe = probe + 1;
             }
-            (use spans).append(LineSpan {
-                first: lineStart, last: lineEnd, showHyphen: showSoftHyphen(source, lineStart, lineEnd, paragraphEnd)
-            });
+            const shaped = paragraph.shape(view font, source, paint, lineStart, lineEnd,
+                showSoftHyphen(source, lineStart, lineEnd, paragraphEnd));
+            appendLine(use layout, view shaped, lineStart, lineEnd, font.lineHeight());
+            if (shaped.width() > maximumWidth) { maximumWidth = shaped.width(); }
             lineStart = lineEnd;
             while (nextBreak <= lastBreak && lineBreaks.contentEnd(nextBreak) <= lineEnd) {
                 nextBreak = nextBreak + 1;
@@ -131,56 +178,10 @@ export function shapeTextWrapped(view font: FontSpec, source: Bytes,
         paragraphStart = lineBreaks.at(lastBreak);
         firstBreak = lastBreak + 1;
         if (paragraphStart === length && paragraphEnd < length) {
-            (use spans).append(LineSpan { first: length, last: length, showHyphen: false });
+            const shaped = shapeTextLine(view font, Bytes(""), paint);
+            appendLine(use layout, view shaped, length, length, font.lineHeight());
         }
     }
-    const lineCount = spans.length();
-    if (lineCount > 65535 || lineCount > 1073741824 / font.lineHeight()) { throw -22; }
-    const layout = new TextLayout(source, 65535, 1048576, lineCount);
-    let line = 0;
-    let maximumWidth = 0;
-    while (line < lineCount) {
-        const span = spans.at(line);
-        const shapedText = lineText(source, span.first, span.last, span.showHyphen);
-        const shaped = shapeTextLine(view font, shapedText, paint);
-        const firstGlyph = layout.glyphCount();
-        if (shaped.runCount() > 65535 - layout.runCount()
-            || shaped.glyphCount() > 1048576 - firstGlyph) { throw -22; }
-        let runIndex = 0;
-        while (runIndex < shaped.runCount()) {
-            const actualFont = new FontSpec(shaped.runFamily(runIndex),
-                shaped.runWeight(runIndex), shaped.runItalic(runIndex),
-                shaped.runSize(runIndex), shaped.runLineHeight(runIndex));
-            const first = shaped.runFirstGlyph(runIndex);
-            const count = shaped.runGlyphCount(runIndex);
-            let runEnd = span.first + shaped.runByteEnd(runIndex);
-            if (span.showHyphen && shaped.runByteEnd(runIndex) === byteLength(shapedText)) {
-                runEnd = span.last;
-            }
-            const run = new GlyphRun(give actualFont,
-                span.first + shaped.runByteStart(runIndex),
-                runEnd,
-                shaped.runPaint(runIndex), count);
-            (use run).setResolution(shaped.runRequestedFamily(runIndex),
-                shaped.runUsedFallback(runIndex));
-            (use run).setFace(shaped.runFacePath(runIndex),
-                shaped.runFaceIndex(runIndex));
-            let glyph = first;
-            while (glyph < first + count) {
-                (use run).addGlyph(shaped.glyphId(glyph),
-                    span.first + shaped.glyphCluster(glyph),
-                    shaped.glyphX(glyph), shaped.glyphY(glyph),
-                    shaped.glyphAdvanceX(glyph), shaped.glyphAdvanceY(glyph));
-                glyph = glyph + 1;
-            }
-            (use layout).addRun(view run);
-            runIndex = runIndex + 1;
-        }
-        (use layout).addLine(span.first, span.last, firstGlyph, shaped.glyphCount(),
-            shaped.lineBaseline(0) + line * font.lineHeight(), shaped.width());
-        if (shaped.width() > maximumWidth) { maximumWidth = shaped.width(); }
-        line = line + 1;
-    }
-    (use layout).finish(maximumWidth, lineCount * font.lineHeight());
+    (use layout).finish(maximumWidth, layout.lineCount() * font.lineHeight());
     return give layout;
 }

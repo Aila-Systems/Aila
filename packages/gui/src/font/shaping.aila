@@ -1,11 +1,15 @@
 import { BinaryWriter } from "std/binary";
 import { appendBytes, appendBytesRange, byteLength, freeze } from "std/bytes";
+import { BidiDirection, BidiParagraph, needsBidiOrdering } from "std/bidi";
 import { decodeUtf8 } from "std/string";
 import { FontSpec } from "./spec.aila";
 import { FontPacketReader } from "./packet.aila";
 import { GlyphRun, TextLayout } from "./layout.aila";
+import { LineFragments } from "./line-fragments.aila";
 
 record FontSpan { first: i64; last: i64; path: Bytes; index: i64; }
+record DirectionSpan { first: i64; last: i64; level: i64; }
+record ShapeRange { first: i64; last: i64; }
 
 function slice(source: Bytes, first: i64, last: i64) -> Bytes {
     const output = Buffer.bytes(last - first);
@@ -15,26 +19,32 @@ function slice(source: Bytes, first: i64, last: i64) -> Bytes {
 
 // Mode 1 resolves coverage; mode 5 exposes the initial face's HarfBuzz
 // clusters, including glyph zero, only to the fallback planner below.
-function shapePacket(view font: FontSpec, source: Bytes, paint: i64, mode: i64) -> TextLayout {
+function shapePacket(view font: FontSpec, context: Bytes, range: ShapeRange,
+    paint: i64, mode: i64, direction: BidiDirection) -> TextLayout {
     const family = font.family();
     const familyLength = byteLength(family);
-    const textLength = byteLength(source);
-    if (paint < 0 || textLength > 65535) { throw -22; }
+    const contextLength = byteLength(context);
+    const textLength = range.last - range.first;
+    if (paint < 0 || contextLength > 65535 || range.first < 0 || textLength < 0
+        || range.last > contextLength) { throw -22; }
     const checkedFamily = decodeUtf8(family);
-    const checkedText = decodeUtf8(source);
-    if (checkedFamily.byteLength() !== familyLength
-        || checkedText.byteLength() !== textLength) { throw -22; }
+    if (checkedFamily.byteLength() !== familyLength) { throw -22; }
     const writer = new BinaryWriter(true);
-    const request = Buffer.bytes(14 + familyLength + textLength);
+    const request = Buffer.bytes(22 + familyLength + contextLength);
     (view writer).writeU8(use request, u8(mode));
     (view writer).writeU16(use request, u16(familyLength));
     (view writer).writeU16(use request, u16(font.weight()));
-    if (font.italic()) { (view writer).writeU8(use request, 1u8); }
-    else { (view writer).writeU8(use request, 0u8); }
+    let style = 0;
+    if (font.italic()) { style = 1; }
+    if (direction === BidiDirection.LeftToRight) { style = style + 2; }
+    if (direction === BidiDirection.RightToLeft) { style = style + 4; }
+    (view writer).writeU8(use request, u8(style));
     (view writer).writeU32(use request, u32(font.size()));
+    (view writer).writeU32(use request, u32(contextLength));
+    (view writer).writeU32(use request, u32(range.first));
     (view writer).writeU32(use request, u32(textLength));
     appendBytes(use request, family);
-    appendBytes(use request, source);
+    appendBytes(use request, context);
     const outputCapacity = 25 + 255 + 4095 + textLength * 48;
     const reader = new FontPacketReader(outputCapacity);
     const count = (use reader).receive(use request);
@@ -61,6 +71,7 @@ function shapePacket(view font: FontSpec, source: Bytes, paint: i64, mode: i64) 
     const run = new GlyphRun(give actualFont, 0, textLength, paint, glyphCount);
     (use run).setResolution(family, substitution === 1u8);
     (use run).setFace(facePath, faceIndex);
+    (use run).setRightToLeft(direction === BidiDirection.RightToLeft);
     let penX = 0;
     let penY = 0;
     let minimumX = 0;
@@ -68,7 +79,7 @@ function shapePacket(view font: FontSpec, source: Bytes, paint: i64, mode: i64) 
     let glyph = 0;
     while (glyph < glyphCount) {
         const id = i64((use reader).readU32());
-        const cluster = i64((use reader).readU32());
+        const cluster = i64((use reader).readU32()) - range.first;
         const advanceX = i64((use reader).readI32());
         const advanceY = i64((use reader).readI32());
         const offsetX = i64((use reader).readI32());
@@ -89,6 +100,8 @@ function shapePacket(view font: FontSpec, source: Bytes, paint: i64, mode: i64) 
     if (font.lineHeight() > fontHeight) {
         baseline = baseline + (font.lineHeight() - fontHeight) / 2;
     }
+    let source = context;
+    if (textLength !== contextLength) { source = slice(context, range.first, range.last); }
     const layout = new TextLayout(source, 1, glyphCount, 1);
     (use layout).addRun(view run);
     (use layout).addLine(0, textLength, 0, glyphCount, baseline, measuredWidth);
@@ -98,23 +111,22 @@ function shapePacket(view font: FontSpec, source: Bytes, paint: i64, mode: i64) 
 
 // Prefer one face for the whole line. Only when no face covers it, use the
 // first face's cluster boundaries to split the text into resolvable runs.
-export function shapeTextLine(view font: FontSpec, source: Bytes, paint: i64) -> TextLayout {
+function shapeDirectional(view font: FontSpec, source: Bytes, paint: i64, direction: BidiDirection) -> TextLayout {
+    const textLength = byteLength(source);
+    const wholeRange = ShapeRange { first: 0, last: textLength };
     try {
-        const whole = shapePacket(view font, source, paint, 1);
+        const whole = shapePacket(view font, source, wholeRange, paint, 1, direction);
         return give whole;
     } catch (reason) {
         if (reason !== -2) { throw reason; }
     }
-    const raw = shapePacket(view font, source, paint, 5);
-    const textLength = byteLength(source);
+    const raw = shapePacket(view font, source, wholeRange, paint, 5, direction);
     const count = raw.glyphCount();
     if (count < 1 || textLength < 1) { throw -2; }
     const boundaries = new List<i64> (count + 2);
     const missing = new List<bool> (count + 1);
     (use boundaries).append(0);
     const descending = raw.glyphCluster(0) > raw.glyphCluster(count - 1);
-    // Reordering several faces in a right-to-left line needs a bidi pass.
-    if (descending) { throw -38; }
     let glyph = 0;
     let last = 0;
     let clusterMissing: bool = false;
@@ -145,7 +157,7 @@ export function shapeTextLine(view font: FontSpec, source: Bytes, paint: i64) ->
         let selectedPath = raw.runFacePath(0);
         let selectedIndex = raw.runFaceIndex(0);
         if (missing.at(clusterIndex)) {
-            const selected = shapePacket(view font, slice(source, start, stop), paint, 1);
+            const selected = shapePacket(view font, source, ShapeRange { first: start, last: stop }, paint, 1, direction);
             selectedPath = selected.runFacePath(0);
             selectedIndex = selected.runFaceIndex(0);
         }
@@ -162,48 +174,79 @@ export function shapeTextLine(view font: FontSpec, source: Bytes, paint: i64) ->
     }
     (use spans).append(FontSpan { first: first, last: end,
         path: path, index: faceIndex });
-    const layout = new TextLayout(source, spans.length(), textLength * 2, 1);
-    let penX = 0;
-    let penY = 0;
-    let minimumX = 0;
-    let maximumX = 0;
-    let baseline = 0;
+    const fragments = new LineFragments(source, spans.length());
+    const order = new List<i64> (spans.length());
     let runIndex = 0;
     while (runIndex < spans.length()) {
         const span = spans.at(runIndex);
-        const shaped = shapePacket(view font, slice(source, span.first, span.last), paint, 1);
-        if (shaped.runCount() !== 1) { throw -5; }
-        const actualFont = new FontSpec(shaped.runFamily(0), font.weight(), font.italic(),
-            font.size(), font.lineHeight());
-        const run = new GlyphRun(give actualFont, span.first, span.last,
-            paint, shaped.glyphCount());
-        (use run).setResolution(font.family(), shaped.runUsedFallback(0));
-        (use run).setFace(shaped.runFacePath(0), shaped.runFaceIndex(0));
-        if (shaped.lineBaseline(0) > baseline) { baseline = shaped.lineBaseline(0); }
-        let runAdvanceX = 0;
-        let runAdvanceY = 0;
-        glyph = 0;
-        while (glyph < shaped.glyphCount()) {
-            const x = penX + shaped.glyphX(glyph);
-            const y = shaped.glyphY(glyph) - penY;
-            const advanceX = shaped.glyphAdvanceX(glyph);
-            const advanceY = shaped.glyphAdvanceY(glyph);
-            (use run).addGlyph(shaped.glyphId(glyph),
-                span.first + shaped.glyphCluster(glyph), x, y, advanceX, advanceY);
-            if (x < minimumX) { minimumX = x; }
-            if (x + advanceX > maximumX) { maximumX = x + advanceX; }
-            runAdvanceX = runAdvanceX + advanceX;
-            runAdvanceY = runAdvanceY - advanceY;
-            glyph = glyph + 1;
-        }
-        penX = penX + runAdvanceX;
-        penY = penY + runAdvanceY;
-        (use layout).addRun(view run);
+        const shaped = shapePacket(view font, source, ShapeRange { first: span.first, last: span.last }, paint, 1, direction);
+        (use fragments).append(view shaped, span.first);
+        let visual = runIndex;
+        if (direction === BidiDirection.RightToLeft) { visual = spans.length() - 1 - runIndex; }
+        (use order).append(visual);
         runIndex = runIndex + 1;
     }
-    let measuredWidth = maximumX - minimumX;
-    if (measuredWidth < 0) { measuredWidth = 0; }
-    (use layout).addLine(0, textLength, 0, layout.glyphCount(), baseline, measuredWidth);
-    (use layout).finish(measuredWidth, font.lineHeight());
-    return give layout;
+    return fragments.layout(view order, font.lineHeight());
+}
+
+function shapeWithLevel(view font: FontSpec, source: Bytes, paint: i64, level: i64) -> TextLayout {
+    if (level % 2 === 1) { return shapeDirectional(view font, source, paint, BidiDirection.RightToLeft); }
+    return shapeDirectional(view font, source, paint, BidiDirection.LeftToRight);
+}
+
+// The paragraph indices refer to the unmodified text. The input to shaping
+// may end in the visible replacement for a discretionary soft hyphen.
+export function shapeBidiLine(view font: FontSpec, source: Bytes, paint: i64,
+    view paragraph: BidiParagraph, first: i64, last: i64) -> TextLayout {
+    const text = decodeUtf8(source);
+    const line = paragraph.line(first, last);
+    const startByte = paragraph.byteOffset(first);
+    const spans = new List<DirectionSpan> (line.length());
+    const spanOf = new List<i64> (line.length());
+    let scalar = 0;
+    let start = 0;
+    let level = -1;
+    while (scalar < line.length()) {
+        const current = line.level(scalar);
+        if (current >= 0 && current !== level) {
+            if (level >= 0) {
+                const end = paragraph.byteOffset(first + scalar) - startByte;
+                (use spans).append(DirectionSpan { first: start, last: end, level: level });
+                start = end;
+            }
+            level = current;
+        }
+        (use spanOf).append(spans.length());
+        scalar = scalar + 1;
+    }
+    if (spans.length() === 0) {
+        if (level < 0) { level = paragraph.baseLevel(); }
+        return shapeWithLevel(view font, source, paint, level);
+    }
+    (use spans).append(DirectionSpan { first: start, last: text.byteLength(), level: level });
+    const fragments = new LineFragments(source, spans.length());
+    let index = 0;
+    while (index < spans.length()) {
+        const span = spans.at(index);
+        const shaped = shapeWithLevel(view font, slice(source, span.first, span.last), paint, span.level);
+        (use fragments).append(view shaped, span.first);
+        index = index + 1;
+    }
+    const order = new List<i64> (spans.length());
+    let previous = -1;
+    index = 0;
+    while (index < line.visualCount()) {
+        const span = spanOf.at(line.logicalIndex(index) - first);
+        if (span !== previous) { (use order).append(span); previous = span; }
+        index = index + 1;
+    }
+    return fragments.layout(view order, font.lineHeight());
+}
+
+export function shapeTextLine(view font: FontSpec, source: Bytes, paint: i64) -> TextLayout {
+    if (paint < 0 || byteLength(source) > 65535) { throw -22; }
+    const text = decodeUtf8(source);
+    if (!needsBidiOrdering(view text)) { return shapeDirectional(view font, source, paint, BidiDirection.Auto); }
+    const paragraph = new BidiParagraph(view text, BidiDirection.Auto);
+    return shapeBidiLine(view font, source, paint, view paragraph, 0, paragraph.length());
 }
