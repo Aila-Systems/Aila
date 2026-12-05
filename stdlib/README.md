@@ -207,6 +207,12 @@ if (word.byteLength() !== 4 || word.scalarLength() !== 2) { fail(); }
 
 Таблицы обновляются командой `python3 native/generate-line-break-properties.py ПУТЬ_К_UCD`. Нужны `LineBreak.txt`, `EastAsianWidth.txt`, `UnicodeData.txt` и `emoji/emoji-data.txt`. Команда `python3 native/check-unicode-line-breaks.py ПУТЬ_К_UCD/auxiliary/LineBreakTest.txt` сверяет границы с официальными примерами той же версии. Обязательные разрывы и смещения содержимого отдельно проверяет [тест stdlib](tests/line-break.aila). [Набор проверок Unicode](https://www.unicode.org/Public/17.0.0/ucd/auxiliary/LineBreakTest.txt) · [Лицензия данных Unicode](third-party/Unicode-LICENSE.txt)
 
+### Письменности Unicode
+
+`std/script` возвращает значение Script для скаляра в виде четырёхбайтового тега ISO 15924. `scriptTag(scalar)` помещает первый ASCII-символ в старший байт. `specificScript(tag)` отличает конкретную письменность от `Common`, `Inherited` и `Unknown`. `scriptExtensionOverride(scalar)` возвращает сцепленные теги явно заданного множества Script_Extensions. Пустая последовательность означает, что действует значение Script. `packedScriptTag(bytes, offset)` читает тег по байтовому смещению, `includesScript(bytes, tag)` проверяет его наличие. Недопустимый скаляр даёт `-22`. [UAX #24](https://www.unicode.org/reports/tr24/tr24-39.html)
+
+Таблицы Unicode 17.0.0 обновляются командой `python3 native/generate-script-properties.py ПУТЬ_К_UCD` из файлов `Scripts.txt`, `ScriptExtensions.txt` и `PropertyValueAliases.txt`. В нативной сверке проверены все 1 112 064 скаляра. [Тест stdlib](tests/script.aila) · [Лицензия данных Unicode](third-party/Unicode-LICENSE.txt)
+
 ### Двунаправленный текст
 
 `std/bidi` определяет уровни и визуальный порядок скаляров по Unicode 17.0.0. `new BidiParagraph(view text, BidiDirection.Auto)` выбирает направление по первому сильному символу вне изолятов. `LeftToRight` и `RightToLeft` задают направление явно. `length()` возвращает число скаляров, `byteOffset(index)` переводит индекс скаляра в исходное байтовое смещение, включая конец строки. `scalarIndex(byteOffset)` выполняет обратное преобразование на границах скаляров и возвращает ошибку `-22` для других смещений. `resolvedLevel(index)` даёт уровень в абзаце до сброса концевых пробелов выбранной строки. Параграф может завершаться разделителем класса `B`. Разделитель внутри входа даёт `-22`.

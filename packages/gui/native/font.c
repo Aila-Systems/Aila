@@ -45,6 +45,7 @@ static struct {
     void (*hb_buffer_destroy)(hb_buffer_t *);
     void (*hb_buffer_add_utf8)(hb_buffer_t *, const char *, int, unsigned, int);
     void (*hb_buffer_set_direction)(hb_buffer_t *, hb_direction_t);
+    void (*hb_buffer_set_script)(hb_buffer_t *, hb_script_t);
     void (*hb_buffer_guess_segment_properties)(hb_buffer_t *);
     void (*hb_shape)(hb_font_t *, hb_buffer_t *, const void *, unsigned);
     hb_glyph_info_t *(*hb_buffer_get_glyph_infos)(hb_buffer_t *, unsigned *);
@@ -244,6 +245,7 @@ static int load_api(void)
     LOAD(hb_buffer_destroy, harfbuzz, "hb_buffer_destroy");
     LOAD(hb_buffer_add_utf8, harfbuzz, "hb_buffer_add_utf8");
     LOAD(hb_buffer_set_direction, harfbuzz, "hb_buffer_set_direction");
+    LOAD(hb_buffer_set_script, harfbuzz, "hb_buffer_set_script");
     LOAD(hb_buffer_guess_segment_properties, harfbuzz, "hb_buffer_guess_segment_properties");
     LOAD(hb_shape, harfbuzz, "hb_shape");
     LOAD(hb_buffer_get_glyph_infos, harfbuzz, "hb_buffer_get_glyph_infos");
@@ -492,6 +494,7 @@ typedef struct {
     uint32_t first;
     uint32_t count;
     hb_direction_t direction;
+    hb_script_t script;
 } ShapeItem;
 
 static int shape_font(hb_font_t *font, const ShapeItem *item,
@@ -503,6 +506,7 @@ static int shape_font(hb_font_t *font, const ShapeItem *item,
     api.hb_buffer_add_utf8(buffer, (const char *)item->text,
         (int)item->length, item->first, (int)item->count);
     if (item->direction != HB_DIRECTION_INVALID) api.hb_buffer_set_direction(buffer, item->direction);
+    if (item->script != HB_SCRIPT_INVALID) api.hb_buffer_set_script(buffer, item->script);
     api.hb_buffer_guess_segment_properties(buffer);
     api.hb_shape(font, buffer, NULL, 0);
     *glyphs = api.hb_buffer_get_glyph_infos(buffer, count);
@@ -526,7 +530,7 @@ static int shape_font(hb_font_t *font, const ShapeItem *item,
 static int64_t shape(const uint8_t *input, size_t input_size,
     uint8_t *output, size_t output_capacity)
 {
-    enum { HEADER_SIZE = 22 };
+    enum { HEADER_SIZE = 26 };
     if (input_size < HEADER_SIZE || (input[0] != 1 && input[0] != 5)) return -22;
     const int raw_clusters = input[0] == 5;
     const uint16_t family_length = get_u16(input + 1);
@@ -537,6 +541,7 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     const uint32_t text_length = get_u32(input + 10);
     const uint32_t first = get_u32(input + 14);
     const uint32_t count_bytes = get_u32(input + 18);
+    const uint32_t script = get_u32(input + 22);
     if (family_length < 1 || family_length > 255 || text_length > 65535 || flow > 2
         || input_size != HEADER_SIZE + (size_t)family_length + text_length
         || first > text_length || count_bytes > text_length - first) return -22;
@@ -546,7 +551,7 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     const uint8_t *family = input + HEADER_SIZE;
     const ShapeItem item = {
         .text = family + family_length, .length = text_length,
-        .first = first, .count = count_bytes, .direction = direction
+        .first = first, .count = count_bytes, .direction = direction, .script = (hb_script_t)script
     };
     hb_font_t *font = NULL;
     char resolved_name[256];
