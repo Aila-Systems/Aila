@@ -530,7 +530,7 @@ static int shape_font(hb_font_t *font, const ShapeItem *item,
 static int64_t shape(const uint8_t *input, size_t input_size,
     uint8_t *output, size_t output_capacity)
 {
-    enum { HEADER_SIZE = 26 };
+    enum { HEADER_SIZE = 26, SUBSTITUTED_FAMILY = 1, UNSAFE_BREAK = 2, COVERAGE_FALLBACK = 4 };
     if (input_size < HEADER_SIZE || (input[0] != 1 && input[0] != 5)) return -22;
     const int raw_clusters = input[0] == 5;
     const uint16_t family_length = get_u16(input + 1);
@@ -594,8 +594,10 @@ static int64_t shape(const uint8_t *input, size_t input_size,
         api.hb_font_destroy(font);
         return -28;
     }
-    output[0] = used_coverage_fallback || family_length != resolved_length
-        || memcmp(family, resolved_name, resolved_length) != 0;
+    output[0] = 0;
+    if (used_coverage_fallback || family_length != resolved_length
+        || memcmp(family, resolved_name, resolved_length) != 0) output[0] |= SUBSTITUTED_FAMILY;
+    if (used_coverage_fallback) output[0] |= COVERAGE_FALLBACK;
     put_u16(output + 1, (uint16_t)resolved_length);
     memcpy(output + 3, resolved_name, resolved_length);
     size_t cursor = 3u + resolved_length;
@@ -611,6 +613,9 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     put_u32(output + cursor + 12, count);
     cursor += 16;
     for (unsigned index = 0; index < count; ++index) {
+        if (hb_glyph_info_get_glyph_flags(&glyphs[index]) & HB_GLYPH_FLAG_UNSAFE_TO_BREAK) {
+            output[0] |= UNSAFE_BREAK;
+        }
         put_u32(output + cursor, glyphs[index].codepoint);
         put_u32(output + cursor + 4, glyphs[index].cluster);
         put_u32(output + cursor + 8, (uint32_t)positions[index].x_advance);
