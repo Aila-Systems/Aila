@@ -15,6 +15,7 @@ typedef struct GdkEvent GdkEvent;
 typedef struct GtkIMContext GtkIMContext;
 typedef struct PangoAttrList PangoAttrList;
 typedef struct GtkClipboard GtkClipboard;
+typedef struct _cairo_surface cairo_surface_t;
 
 enum { WINDOW_OPEN = 1, WINDOW_PRESENT = 2, WINDOW_PUMP = 3,
     WINDOW_CAPTURE = 4, WINDOW_CLOSE = 5, WINDOW_NEXT = 6,
@@ -64,6 +65,7 @@ static struct {
     void (*window_begin_resize_drag)(GtkWidget *, int, int, int, int, uint32_t);
     GtkWidget *(*image_new)(void);
     void (*image_set_from_pixbuf)(GtkWidget *, GdkPixbuf *);
+    void (*image_set_from_surface)(GtkWidget *, cairo_surface_t *);
     void (*container_add)(GtkWidget *, GtkWidget *);
     void (*widget_show_all)(GtkWidget *);
     void (*widget_destroy)(GtkWidget *);
@@ -105,6 +107,8 @@ static struct {
     GdkPixbuf *(*pixbuf_new_from_data)(const unsigned char *, int, int, int,
         int, int, int, void (*)(unsigned char *, void *), void *);
     GdkPixbuf *(*pixbuf_get_from_window)(GdkWindow *, int, int, int, int);
+    cairo_surface_t *(*surface_from_pixbuf)(const GdkPixbuf *, int, GdkWindow *);
+    void (*surface_destroy)(cairo_surface_t *);
     unsigned char *(*pixbuf_get_pixels)(GdkPixbuf *);
     int (*pixbuf_get_rowstride)(GdkPixbuf *);
     int (*pixbuf_get_n_channels)(GdkPixbuf *);
@@ -122,6 +126,7 @@ static struct {
     EventQueue events;
     uint32_t width, height, id;
     uint16_t scale_top, scale_bottom;
+    uint32_t device_scale;
     int presented;
     int32_t press_root_x, press_root_y;
     uint32_t press_button, press_time;
@@ -145,7 +150,10 @@ static int load_api(void)
     void *glib = dlopen("libglib-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
     void *gobject = dlopen("libgobject-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
     void *pango = dlopen("libpango-1.0.so.0", RTLD_NOW | RTLD_LOCAL);
-    if (!gtk || !gdk || !pixbuf || !glib || !gobject || !pango) { loaded = -1; return 0; }
+    void *cairo = dlopen("libcairo.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!gtk || !gdk || !pixbuf || !glib || !gobject || !pango || !cairo) {
+        loaded = -1; return 0;
+    }
 #define LOAD(field, library, symbol) do { \
     api.field = dlsym(library, symbol); \
     if (!api.field) { loaded = -1; return 0; } \
@@ -164,6 +172,7 @@ static int load_api(void)
     LOAD(window_begin_resize_drag, gtk, "gtk_window_begin_resize_drag");
     LOAD(image_new, gtk, "gtk_image_new");
     LOAD(image_set_from_pixbuf, gtk, "gtk_image_set_from_pixbuf");
+    LOAD(image_set_from_surface, gtk, "gtk_image_set_from_surface");
     LOAD(container_add, gtk, "gtk_container_add");
     LOAD(widget_show_all, gtk, "gtk_widget_show_all");
     LOAD(widget_destroy, gtk, "gtk_widget_destroy");
@@ -204,6 +213,8 @@ static int load_api(void)
     LOAD(object_unref, gobject, "g_object_unref");
     LOAD(pixbuf_new_from_data, pixbuf, "gdk_pixbuf_new_from_data");
     LOAD(pixbuf_get_from_window, gdk, "gdk_pixbuf_get_from_window");
+    LOAD(surface_from_pixbuf, gdk, "gdk_cairo_surface_create_from_pixbuf");
+    LOAD(surface_destroy, cairo, "cairo_surface_destroy");
     LOAD(pixbuf_get_pixels, pixbuf, "gdk_pixbuf_get_pixels");
     LOAD(pixbuf_get_rowstride, pixbuf, "gdk_pixbuf_get_rowstride");
     LOAD(pixbuf_get_n_channels, pixbuf, "gdk_pixbuf_get_n_channels");
@@ -310,19 +321,30 @@ static void on_resize(GtkWidget *window, void *allocation, void *data)
     if (session.destroyed) return;
     const uint32_t width = (uint32_t)api.widget_get_allocated_width(window);
     const uint32_t height = (uint32_t)api.widget_get_allocated_height(window);
-    if (!width || !height || width > 10000 || height > 10000
-        || (uint64_t)width * height > 16777216) {
+    const int device_scale = api.widget_get_scale_factor(window);
+    if (device_scale < 1 || device_scale > 8 || !width || !height
+        || (uint64_t)width * device_scale > 10000
+        || (uint64_t)height * device_scale > 10000
+        || (uint64_t)width * height * device_scale * device_scale > 16777216) {
         session.events.overflow = 1;
         return;
     }
+    session.device_scale = (uint32_t)device_scale;
     if (session.presented) {
-        session.width = width;
-        session.height = height;
+        session.width = width * session.device_scale;
+        session.height = height * session.device_scale;
     }
     queue_event((WindowEvent){ .kind = EVENT_RESIZED,
         .width = (uint32_t)(((uint64_t)width * session.scale_bottom + session.scale_top - 1) / session.scale_top),
         .height = (uint32_t)(((uint64_t)height * session.scale_bottom + session.scale_top - 1) / session.scale_top),
-        .surface_width = width, .surface_height = height });
+        .surface_width = width * session.device_scale,
+        .surface_height = height * session.device_scale });
+}
+
+static void on_scale_changed(GtkWidget *window, void *property, void *data)
+{
+    (void)property;
+    on_resize(window, NULL, data);
 }
 
 static int on_delete(GtkWidget *window, GdkEvent *event, void *data)
@@ -470,7 +492,7 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     put_u32_at(&cursor, (uint32_t)event->y);
     put_u32_at(&cursor, event->width);
     put_u32_at(&cursor, event->height);
-    put_u16(&cursor, session.scale_top);
+    put_u16(&cursor, (uint16_t)(session.scale_top * session.device_scale));
     put_u16(&cursor, session.scale_bottom);
     put_u32_at(&cursor, event->kind == EVENT_RESIZED ? event->surface_width : event->detail);
     put_u32_at(&cursor, event->kind == EVENT_RESIZED ? event->surface_height : event->modifiers);
@@ -500,7 +522,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
     uint8_t *output, size_t capacity)
 {
     if (session.window) return -EBUSY;
-    if (count < 15 || capacity < 4) return -EINVAL;
+    if (count < 15 || capacity < 8) return -EINVAL;
     const uint32_t logical_width = get_u32(input + 1);
     const uint32_t logical_height = get_u32(input + 5);
     const uint16_t scale_top = get_u16(input + 9);
@@ -550,12 +572,14 @@ static int64_t open_window(const uint8_t *input, size_t count,
     session.height = (uint32_t)height;
     session.scale_top = scale_top;
     session.scale_bottom = scale_bottom;
+    session.device_scale = 1;
     session.id = ++next_window_id;
 #define CONNECT(instance, signal, callback, user) \
     api.signal_connect_data(instance, signal, (void (*)(void))callback, user, NULL, 0)
     CONNECT(window, "delete-event", on_delete, NULL);
     CONNECT(window, "destroy", on_destroy, NULL);
     CONNECT(window, "size-allocate", on_resize, NULL);
+    CONNECT(window, "notify::scale-factor", on_scale_changed, NULL);
     CONNECT(window, "realize", on_realize, NULL);
     CONNECT(window, "focus-in-event", on_focus, (void *)(uintptr_t)EVENT_FOCUS_ENTERED);
     CONNECT(window, "focus-out-event", on_focus, (void *)(uintptr_t)EVENT_FOCUS_LEFT);
@@ -571,8 +595,24 @@ static int64_t open_window(const uint8_t *input, size_t count,
     queue_event((WindowEvent){ .kind = EVENT_OPENED });
     api.widget_show_all(window);
     api.widget_grab_focus(window);
+    const int device_scale = api.widget_get_scale_factor(window);
+    if (device_scale < 1 || device_scale > 8
+        || width * (uint64_t)device_scale > 10000
+        || height * (uint64_t)device_scale > 10000
+        || width * height * (uint64_t)device_scale * device_scale > 16777216) {
+        session.destroyed = 1;
+        api.widget_destroy(window);
+        api.object_unref(window);
+        api.object_unref(im);
+        memset(&session, 0, sizeof(session));
+        return -EINVAL;
+    }
+    session.device_scale = (uint32_t)device_scale;
+    session.width = (uint32_t)(width * session.device_scale);
+    session.height = (uint32_t)(height * session.device_scale);
     put_u32(output, session.id);
-    return 4;
+    put_u32(output + 4, session.device_scale);
+    return 8;
 }
 
 static int64_t present_window(const uint8_t *input, size_t count)
@@ -591,7 +631,17 @@ static int64_t present_window(const uint8_t *input, size_t count)
     GdkPixbuf *frame = api.pixbuf_new_from_data(copy, 0, 1, 8,
         (int)width, (int)height, (int)width * 4, release_pixels, NULL);
     if (!frame) { free(copy); return -ENOMEM; }
-    api.image_set_from_pixbuf(session.image, frame);
+    if (session.device_scale == 1) {
+        api.image_set_from_pixbuf(session.image, frame);
+    } else {
+        // GDK only wraps the Aila pixels for HiDPI presentation. It does not
+        // draw the scene; the surface reference is released after GTK retains it.
+        cairo_surface_t *surface = api.surface_from_pixbuf(frame,
+            (int)session.device_scale, api.widget_get_window(session.window));
+        if (!surface) { api.object_unref(frame); return -ENOMEM; }
+        api.image_set_from_surface(session.image, surface);
+        api.surface_destroy(surface);
+    }
     api.object_unref(frame);
     api.widget_queue_draw(session.image);
     session.presented = 1;
@@ -618,27 +668,24 @@ static int64_t capture_window(uint8_t *output, size_t capacity)
     GdkWindow *window = api.widget_get_window(session.window);
     if (!window) return -EIO;
     GdkPixbuf *capture = api.pixbuf_get_from_window(window, 0, 0,
-        (int)session.width, (int)session.height);
+        (int)(session.width / session.device_scale),
+        (int)(session.height / session.device_scale));
     if (!capture) return -EIO;
     const int width = api.pixbuf_get_width(capture);
     const int height = api.pixbuf_get_height(capture);
     const int channels = api.pixbuf_get_n_channels(capture);
     const int stride = api.pixbuf_get_rowstride(capture);
-    const int native_scale = api.widget_get_scale_factor(session.window);
     unsigned char *pixels = api.pixbuf_get_pixels(capture);
-    if (native_scale < 1 || native_scale > 8
-        || width != (int)session.width * native_scale
-        || height != (int)session.height * native_scale
+    if (width != (int)session.width || height != (int)session.height
         || (channels != 3 && channels != 4) || stride < width * channels || !pixels) {
         api.object_unref(capture);
         return -EIO;
     }
-    // GTK may rasterize one logical image pixel to several device pixels.
-    // Read one device sample per logical pixel for the frame parity probe.
+    // The returned GDK pixels are already at the physical surface scale.
     for (uint32_t y = 0; y < session.height; ++y) {
         for (uint32_t x = 0; x < session.width; ++x) {
-            const unsigned char *source = pixels + (size_t)y * native_scale * (size_t)stride
-                + (size_t)x * native_scale * channels;
+            const unsigned char *source = pixels + (size_t)y * (size_t)stride
+                + (size_t)x * channels;
             unsigned char *destination = output + ((size_t)y * session.width + x) * 4u;
             destination[0] = source[0];
             destination[1] = source[1];

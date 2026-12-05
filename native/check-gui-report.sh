@@ -118,3 +118,40 @@ for scale in 100 150; do
     [ "$(magick "$work/resized.png" -format "%[pixel:p{${edge_x},${edge_y}}]" info:)" = 'srgb(235,239,244)' ]
     printf 'PASS GUI report %s%%: headless and X11 pixels, page, zoom, scroll, resize\n' "$scale"
 done
+
+# Exercise GTK's native 2x surface scale independently of application zoom.
+for hidpi in 200 300; do
+    window_mode=--window
+    geometry=800x600
+    if [ "$hidpi" = 300 ]; then
+        window_mode=--window-150
+        geometry=1200x900
+    fi
+    rm -f -- "$work/hidpi-headless.png" "$work/hidpi-live.png"
+    examples/gui-report/target/debug/gui-report "--png-$hidpi" "$work/hidpi-headless.png" \
+        > "$work/hidpi-headless.out" 2> "$work/hidpi-headless.err"
+    [ ! -s "$work/hidpi-headless.err" ]
+    grep -Fxq 'REPORT PNG PASS' "$work/hidpi-headless.out"
+    env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=2 \
+        timeout 30s xvfb-run -a -s '-screen 0 1920x1080x24' sh -c '
+        set -eu
+        examples/gui-report/target/debug/gui-report "$2" > "$1/hidpi-window.out" 2> "$1/hidpi-window.err" &
+        process=$!
+        trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
+        window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila report preview$")
+        sleep 0.4
+        import -window "$window" "$1/hidpi-live.png"
+        xdotool windowfocus "$window" key Escape
+        wait "$process"
+        trap - EXIT
+    ' sh "$work" "$window_mode"
+    [ ! -s "$work/hidpi-window.err" ]
+    grep -Fxq 'REPORT WINDOW CLOSED' "$work/hidpi-window.out"
+    [ "$(identify -format '%wx%h' "$work/hidpi-headless.png")" = "$geometry" ]
+    [ "$(identify -format '%wx%h' "$work/hidpi-live.png")" = "$geometry" ]
+    magick "$work/hidpi-headless.png" -depth 8 rgba:- > "$work/hidpi-headless.rgba"
+    magick "$work/hidpi-live.png" -depth 8 rgba:- > "$work/hidpi-live.rgba"
+    cmp -s "$work/hidpi-headless.rgba" "$work/hidpi-live.rgba"
+    printf 'PASS GUI report native 2x with %s%% app zoom: %s pixel parity\n' \
+        "$((hidpi / 2))" "$geometry"
+done
