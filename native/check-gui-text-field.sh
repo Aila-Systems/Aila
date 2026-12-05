@@ -143,10 +143,16 @@ for scale in 100 150; do
     prefix=${copied%%x*}
     suffix=${copied#*x}
     [ "$prefix$suffix" = "$long_text" ]
+
+    provide_clipboard "abאבcd"
+    xdotool key --delay 100 ctrl+a ctrl+v Home Right shift+Right shift+Right ctrl+c
+    expect_clipboard "bא"
+    xdotool key --delay 100 Home Right Right Right Right shift+Left ctrl+c
+    expect_clipboard "א"
     xdotool key Escape
     wait "$app"
     ' sh "$run" "$mode" "$scale"
     [ ! -s "$run/form.err" ]
     grep -Fxq 'FORM CLOSED' "$run/form.out"
-    printf 'PASS text field %s%%: GTK clipboard, grapheme deletion, mouse selection, scrolled caret, IME commit and focus switch\n' "$scale"
+    printf 'PASS text field %s%%: GTK clipboard, grapheme deletion, mouse selection, scrolled caret, bidi arrows, IME commit and focus switch\n' "$scale"
 done

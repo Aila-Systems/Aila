@@ -1,75 +1,184 @@
-import { byteLength } from "std/bytes";
 import { GraphemeBoundaries } from "std/grapheme";
+import { decodeUtf8 } from "std/string";
 import { TextLayout } from "./layout.aila";
 
-// Use the shaped pen positions. When several graphemes share a ligature,
-// divide its advance between those graphemes.
-export function caretX(view layout: TextLayout, view boundaries: GraphemeBoundaries,
-    byteOffset: i64) -> i64 {
-    const count = layout.glyphCount();
-    if (count === 0) { return 0; }
-    const length = byteLength(layout.content());
-    const rtl = layout.glyphCluster(0) > layout.glyphCluster(count - 1);
-    let glyph = 0;
-    let x = 0;
-    let previousCluster = length;
-    while (glyph < count) {
+// A boundary can have one position on each side of a direction change.
+export enum CaretEdge { Leading, Trailing }
+record CaretPosition { byteOffset: i64; edge: CaretEdge; }
+
+export function caretPosition(offset: i64, edge: CaretEdge) -> CaretPosition {
+    return CaretPosition { byteOffset: offset, edge: edge };
+}
+
+function unsetPosition() -> i64 { return -9223372036854775807i64; }
+
+function distance(a: i64, b: i64) -> i64 {
+    if (a < b) { return b - a; }
+    return a - b;
+}
+
+class CaretEdges {
+    leading: List<i64>;
+    trailing: List<i64>;
+
+    init(size: i64) {
+        self.leading = new List<i64> (size);
+        self.trailing = new List<i64> (size);
+        let index = 0;
+        while (index < size) {
+            (use self.leading).append(unsetPosition());
+            (use self.trailing).append(unsetPosition());
+            index = index + 1;
+        }
+    }
+
+    public method position(view self, index: i64, edge: CaretEdge) -> i64 {
+        const leading = self.leading.at(index);
+        const trailing = self.trailing.at(index);
+        if (edge === CaretEdge.Trailing && trailing !== unsetPosition()) { return trailing; }
+        if (leading !== unsetPosition()) { return leading; }
+        if (trailing !== unsetPosition()) { return trailing; }
+        return 0;
+    }
+
+    // Several graphemes can share a ligature. Divide the cluster advance
+    // among them while keeping pen positions independent of glyph offsets.
+    public method place(use self, first: i64, last: i64, x: i64, advance: i64, rtl: bool) {
+        if (first >= last) { return; }
+        let index = first;
+        while (index <= last) {
+            let distanceFromLeft = index - first;
+            if (rtl) { distanceFromLeft = last - index; }
+            const where = x + advance * distanceFromLeft / (last - first);
+            if (index < last) { (use self.leading).set(index, where); }
+            if (index > first) { (use self.trailing).set(index, where); }
+            index = index + 1;
+        }
+    }
+}
+
+function placeRun(view layout: TextLayout, view boundaries: GraphemeBoundaries,
+    use edges: CaretEdges, run: i64) {
+    let glyph = layout.runFirstGlyph(run);
+    const end = glyph + layout.runGlyphCount(run);
+    const endByte = layout.runByteEnd(run);
+    if (glyph === end) { return; }
+    const rtl = layout.runRightToLeft(run) || layout.glyphCluster(glyph) > layout.glyphCluster(end - 1);
+    let x = layout.runPenX(run);
+    let previousCluster = endByte;
+    while (glyph < end) {
         const first = layout.glyphCluster(glyph);
         let advance = 0;
-        while (glyph < count && layout.glyphCluster(glyph) === first) {
+        while (glyph < end && layout.glyphCluster(glyph) === first) {
             advance = advance + layout.glyphAdvanceX(glyph);
             glyph = glyph + 1;
         }
-        let last = length;
+        let last = endByte;
         if (rtl) { last = previousCluster; }
-        else if (glyph < count) { last = layout.glyphCluster(glyph); }
-        if (byteOffset >= first && byteOffset <= last) {
-            if (byteOffset === first) {
-                if (rtl) { return x + advance; }
-                return x;
-            }
-            if (byteOffset === last) {
-                if (rtl) { return x; }
-                return x + advance;
-            }
-            const firstIndex = boundaries.indexAtOrAfter(first);
-            const lastIndex = boundaries.indexAtOrAfter(last);
-            let distance = 0;
-            if (lastIndex > firstIndex) {
-                const index = boundaries.indexAtOrAfter(byteOffset);
-                distance = advance * (index - firstIndex) / (lastIndex - firstIndex);
-            }
-            if (rtl) { return x + advance - distance; }
-            return x + distance;
-        }
+        else if (glyph < end) { last = layout.glyphCluster(glyph); }
+        (use edges).place(boundaries.indexAtOrAfter(first), boundaries.indexAtOrAfter(last), x, advance, rtl);
         x = x + advance;
         previousCluster = first;
     }
-    if (rtl || byteOffset >= length) { return x; }
-    return 0;
 }
 
-export function nearestCaret(view layout: TextLayout, view boundaries: GraphemeBoundaries,
-    x: i64) -> i64 {
-    const count = boundaries.count();
-    const firstX = caretX(view layout, view boundaries, 0);
-    const lastX = caretX(view layout, view boundaries, boundaries.at(count));
-    if (firstX === lastX) { return 0; }
-    let order = 1;
-    if (lastX < firstX) { order = -1; }
-    const target = x * order;
-    if (target <= firstX * order) { return 0; }
-    if (target >= lastX * order) { return boundaries.at(count); }
-    let first = 0;
-    let last = count;
-    while (last - first > 1) {
-        const index = (first + last) / 2;
-        const position = caretX(view layout, view boundaries, boundaries.at(index)) * order;
-        if (position < target) { first = index; }
-        else { last = index; }
+export class CaretMap {
+    boundaries: GraphemeBoundaries;
+    edges: CaretEdges;
+
+    init(view layout: TextLayout) {
+        if (layout.lineCount() > 1) { throw -22; }
+        const text = decodeUtf8(layout.content());
+        self.boundaries = new GraphemeBoundaries(view text);
+        self.edges = new CaretEdges(self.boundaries.count() + 1);
+        let run = 0;
+        while (run < layout.runCount()) {
+            placeRun(view layout, view self.boundaries, use self.edges, run);
+            run = run + 1;
+        }
     }
-    const before = caretX(view layout, view boundaries, boundaries.at(first)) * order;
-    const after = caretX(view layout, view boundaries, boundaries.at(last)) * order;
-    if (target - before <= after - target) { return boundaries.at(first); }
-    return boundaries.at(last);
+
+    public method x(view self, caret: CaretPosition) -> i64 {
+        return self.edges.position(self.boundaries.indexAtOrAfter(caret.byteOffset), caret.edge);
+    }
+
+    method boundary(view self, index: i64, edge: CaretEdge) -> CaretPosition {
+        return CaretPosition { byteOffset: self.boundaries.at(index), edge: edge };
+    }
+
+    public method nearest(view self, target: i64) -> CaretPosition {
+        let bestIndex = 0;
+        let bestEdge = CaretEdge.Leading;
+        let bestDistance = -1;
+        let index = 0;
+        while (index < self.boundaries.count()) {
+            const leading = self.edges.position(index, CaretEdge.Leading);
+            const trailing = self.edges.position(index + 1, CaretEdge.Trailing);
+            if (leading !== trailing) {
+                let where = leading;
+                let boundary = index;
+                let edge = CaretEdge.Leading;
+                if (distance(target, trailing) < distance(target, leading)) {
+                    where = trailing;
+                    boundary = index + 1;
+                    edge = CaretEdge.Trailing;
+                }
+                const within = target >= leading && target < trailing
+                    || target >= trailing && target < leading;
+                if (within) { return (view self).boundary(boundary, edge); }
+                const delta = distance(target, where);
+                if (bestDistance < 0 || delta < bestDistance) {
+                    bestIndex = boundary;
+                    bestEdge = edge;
+                    bestDistance = delta;
+                }
+            }
+            index = index + 1;
+        }
+        return (view self).boundary(bestIndex, bestEdge);
+    }
+
+    public method step(view self, from: CaretPosition, right: bool) -> CaretPosition {
+        const origin = (view self).x(from);
+        let bestIndex = 0;
+        let bestEdge = CaretEdge.Leading;
+        let bestDistance = -1;
+        let visible = false;
+        let index = 0;
+        while (index < self.boundaries.count()) {
+            const leading = self.edges.position(index, CaretEdge.Leading);
+            const trailing = self.edges.position(index + 1, CaretEdge.Trailing);
+            if (leading !== trailing) {
+                visible = true;
+                let where = leading;
+                let boundary = index;
+                let edge = CaretEdge.Leading;
+                if (right && trailing > leading || !right && trailing < leading) {
+                    where = trailing;
+                    boundary = index + 1;
+                    edge = CaretEdge.Trailing;
+                }
+                if (right && where > origin || !right && where < origin) {
+                    const delta = distance(origin, where);
+                    if (bestDistance < 0 || delta < bestDistance) {
+                        bestIndex = boundary;
+                        bestEdge = edge;
+                        bestDistance = delta;
+                    }
+                }
+            }
+            index = index + 1;
+        }
+        if (!visible) {
+            index = self.boundaries.indexAtOrAfter(from.byteOffset);
+            if (right && index < self.boundaries.count()) {
+                return (view self).boundary(index + 1, CaretEdge.Trailing);
+            }
+            if (!right && index > 0) {
+                return (view self).boundary(index - 1, CaretEdge.Leading);
+            }
+        }
+        if (bestDistance >= 0) { return (view self).boundary(bestIndex, bestEdge); }
+        return from;
+    }
 }
