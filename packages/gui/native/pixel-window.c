@@ -129,6 +129,9 @@ static struct {
     const GdkEvent *last_native_event;
     uint32_t last_native_time;
     uint8_t last_native_kind;
+    uint32_t last_native_detail, last_native_modifiers;
+    int32_t last_native_x, last_native_y;
+    int32_t last_native_root_x, last_native_root_y;
     int destroyed;
 } session;
 static uint32_t next_window_id;
@@ -277,15 +280,26 @@ static void queue_event(WindowEvent event)
 
 // GTK can route one GdkEvent through the same toplevel signal twice when a
 // windowless child is present. A duplicate must not activate a control twice.
-static int first_native_event(const GdkEvent *input, uint8_t kind)
+static int first_native_event(const GdkEvent *input, const WindowEvent *event)
 {
     if (!input) return 1;
     const uint32_t time = api.event_get_time(input);
     if (session.last_native_event == input && session.last_native_time == time
-        && session.last_native_kind == kind) return 0;
+        && session.last_native_kind == event->kind
+        && session.last_native_detail == event->detail
+        && session.last_native_modifiers == event->modifiers
+        && session.last_native_x == event->x && session.last_native_y == event->y
+        && session.last_native_root_x == event->root_x
+        && session.last_native_root_y == event->root_y) return 0;
     session.last_native_event = input;
     session.last_native_time = time;
-    session.last_native_kind = kind;
+    session.last_native_kind = event->kind;
+    session.last_native_detail = event->detail;
+    session.last_native_modifiers = event->modifiers;
+    session.last_native_x = event->x;
+    session.last_native_y = event->y;
+    session.last_native_root_x = event->root_x;
+    session.last_native_root_y = event->root_y;
     return 1;
 }
 
@@ -315,8 +329,9 @@ static int on_delete(GtkWidget *window, GdkEvent *event, void *data)
 {
     (void)window;
     (void)data;
-    if (!first_native_event(event, EVENT_CLOSE_REQUESTED)) return 1;
-    queue_event((WindowEvent){ .kind = EVENT_CLOSE_REQUESTED });
+    const WindowEvent request = { .kind = EVENT_CLOSE_REQUESTED };
+    if (!first_native_event(event, &request)) return 1;
+    queue_event(request);
     return 1;
 }
 
@@ -332,12 +347,12 @@ static int on_key(GtkWidget *window, GdkEvent *input, void *data)
 {
     (void)window;
     const uint8_t kind = (uint8_t)(uintptr_t)data;
-    if (!first_native_event(input, kind)) return 0;
     unsigned keyval = 0, modifiers = 0;
     if (!api.event_get_keyval(input, &keyval)) return 0;
     api.event_get_state(input, &modifiers);
     WindowEvent event = { .kind = kind,
         .detail = keyval, .modifiers = modifiers };
+    if (!first_native_event(input, &event)) return 0;
     const char *name = api.keyval_name(keyval);
     if (name && strlen(name) < sizeof(event.key)) strcpy(event.key, name);
     if (!event.key[0]) snprintf(event.key, sizeof(event.key), "Key_0x%08x", keyval);
@@ -394,10 +409,11 @@ static int on_focus(GtkWidget *window, GdkEvent *event, void *data)
 {
     (void)window;
     const uint8_t kind = (uint8_t)(uintptr_t)data;
-    if (!first_native_event(event, kind)) return 0;
+    const WindowEvent focus = { .kind = kind };
+    if (!first_native_event(event, &focus)) return 0;
     if (kind == EVENT_FOCUS_ENTERED) api.im_focus_in(session.im);
     else api.im_focus_out(session.im);
-    queue_event((WindowEvent){ .kind = kind });
+    queue_event(focus);
     return 0;
 }
 
@@ -407,7 +423,6 @@ static int on_pointer(GtkWidget *window, GdkEvent *input, void *data)
     const uint8_t kind = (uint8_t)(uintptr_t)data;
     if (kind == EVENT_POINTER_DOWN
         && api.event_get_event_type(input) != 4) return 0;
-    if (!first_native_event(input, kind)) return 0;
     double x = 0, y = 0;
     unsigned button = 0, modifiers = 0;
     double root_x = 0, root_y = 0;
@@ -415,12 +430,14 @@ static int on_pointer(GtkWidget *window, GdkEvent *input, void *data)
     api.event_get_root_coords(input, &root_x, &root_y);
     api.event_get_button(input, &button);
     api.event_get_state(input, &modifiers);
-    queue_event((WindowEvent){ .kind = kind,
+    const WindowEvent event = { .kind = kind,
         .x = (int32_t)(x * session.scale_bottom / session.scale_top),
         .y = (int32_t)(y * session.scale_bottom / session.scale_top),
         .detail = button, .modifiers = modifiers,
         .root_x = (int32_t)root_x, .root_y = (int32_t)root_y,
-        .native_time = api.event_get_time(input) });
+        .native_time = api.event_get_time(input) };
+    if (!first_native_event(input, &event)) return 0;
+    queue_event(event);
     return 0;
 }
 
