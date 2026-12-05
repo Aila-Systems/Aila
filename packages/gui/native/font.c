@@ -325,7 +325,7 @@ static int open_covering_font(const uint8_t *family_bytes, uint16_t family_lengt
 
 static int shape_font(hb_font_t *font, const uint8_t *text, uint32_t text_length,
     hb_buffer_t **shaped, hb_glyph_info_t **glyphs,
-    hb_glyph_position_t **positions, unsigned *count)
+    hb_glyph_position_t **positions, unsigned *count, int allow_missing)
 {
     hb_buffer_t *buffer = api.hb_buffer_create();
     if (!buffer) return -12;
@@ -339,10 +339,12 @@ static int shape_font(hb_font_t *font, const uint8_t *text, uint32_t text_length
         api.hb_buffer_destroy(buffer);
         return -5;
     }
-    for (unsigned index = 0; index < *count; ++index) {
-        if ((*glyphs)[index].codepoint == 0) {
-            api.hb_buffer_destroy(buffer);
-            return -2;
+    if (!allow_missing) {
+        for (unsigned index = 0; index < *count; ++index) {
+            if ((*glyphs)[index].codepoint == 0) {
+                api.hb_buffer_destroy(buffer);
+                return -2;
+            }
         }
     }
     *shaped = buffer;
@@ -352,7 +354,8 @@ static int shape_font(hb_font_t *font, const uint8_t *text, uint32_t text_length
 static int64_t shape(const uint8_t *input, size_t input_size,
     uint8_t *output, size_t output_capacity)
 {
-    if (input_size < 14 || input[0] != 1) return -22;
+    if (input_size < 14 || (input[0] != 1 && input[0] != 5)) return -22;
+    const int raw_clusters = input[0] == 5;
     const uint16_t family_length = get_u16(input + 1);
     const uint16_t weight = get_u16(input + 3);
     const uint8_t italic = input[5];
@@ -373,9 +376,9 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     hb_glyph_position_t *positions = NULL;
     unsigned count = 0;
     int shaped = shape_font(font, text, text_length,
-        &buffer, &glyphs, &positions, &count);
+        &buffer, &glyphs, &positions, &count, raw_clusters);
     int used_coverage_fallback = 0;
-    if (shaped == -2) {
+    if (shaped == -2 && !raw_clusters) {
         api.hb_font_destroy(font);
         font = NULL;
         const int chosen = open_covering_font(input + 14, family_length,
@@ -384,7 +387,7 @@ static int64_t shape(const uint8_t *input, size_t input_size,
         if (chosen) return chosen;
         used_coverage_fallback = 1;
         shaped = shape_font(font, text, text_length,
-            &buffer, &glyphs, &positions, &count);
+            &buffer, &glyphs, &positions, &count, 0);
     }
     if (shaped) { api.hb_font_destroy(font); return shaped; }
     hb_font_extents_t extents = {0};
@@ -646,5 +649,6 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
     if (input[0] == 2) return outline(input, input_size, output, output_capacity);
     if (input[0] == 3) return outline_batch(input, input_size, output, output_capacity);
     if (input[0] == 4) return outline_batch_face(input, input_size, output, output_capacity);
+    if (input[0] == 5) return shape(input, input_size, output, output_capacity);
     return -22;
 }

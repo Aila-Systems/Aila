@@ -1,13 +1,21 @@
 import { BinaryReader, BinaryWriter } from "std/binary";
-import { appendBytes, byteLength, freeze } from "std/bytes";
+import { appendBytes, appendBytesRange, byteLength, freeze } from "std/bytes";
 import { callBytes } from "std/ffi-bytes";
 import { decodeUtf8 } from "std/string";
 import { FontSpec } from "./spec.aila";
 import { GlyphRun, TextLayout } from "./layout.aila";
 
-// Fontconfig resolves the requested family, HarfBuzz shapes one line. The
-// resolved family is retained in TextLayout.runFamily for fallback reporting.
-export function shapeTextLine(view font: FontSpec, source: Bytes, paint: i64) -> TextLayout {
+record FontSpan { first: i64; last: i64; path: Bytes; index: i64; }
+
+function slice(source: Bytes, first: i64, last: i64) -> Bytes {
+    const output = Buffer.bytes(last - first);
+    appendBytesRange(use output, source, first, last - first);
+    return freeze(give output);
+}
+
+// Mode 1 resolves coverage; mode 5 exposes the initial face's HarfBuzz
+// clusters, including glyph zero, only to the fallback planner below.
+function shapePacket(view font: FontSpec, source: Bytes, paint: i64, mode: i64) -> TextLayout {
     const family = font.family();
     const familyLength = byteLength(family);
     const textLength = byteLength(source);
@@ -18,7 +26,7 @@ export function shapeTextLine(view font: FontSpec, source: Bytes, paint: i64) ->
         || checkedText.byteLength() !== textLength) { throw -22; }
     const writer = new BinaryWriter(true);
     const request = Buffer.bytes(14 + familyLength + textLength);
-    (view writer).writeU8(use request, 1u8);
+    (view writer).writeU8(use request, u8(mode));
     (view writer).writeU16(use request, u16(familyLength));
     (view writer).writeU16(use request, u16(font.weight()));
     if (font.italic()) { (view writer).writeU8(use request, 1u8); }
@@ -91,6 +99,108 @@ export function shapeTextLine(view font: FontSpec, source: Bytes, paint: i64) ->
     const layout = new TextLayout(source, 1, glyphCount, 1);
     (use layout).addRun(view run);
     (use layout).addLine(0, textLength, 0, glyphCount, baseline, measuredWidth);
+    (use layout).finish(measuredWidth, font.lineHeight());
+    return give layout;
+}
+
+// Prefer one face for the whole line. Only when no face covers it, use the
+// first face's cluster boundaries to split the text into resolvable runs.
+export function shapeTextLine(view font: FontSpec, source: Bytes, paint: i64) -> TextLayout {
+    try {
+        const whole = shapePacket(view font, source, paint, 1);
+        return give whole;
+    } catch (reason) {
+        if (reason !== -2) { throw reason; }
+    }
+    const raw = shapePacket(view font, source, paint, 5);
+    const textLength = byteLength(source);
+    const count = raw.glyphCount();
+    if (count < 1 || textLength < 1) { throw -2; }
+    const boundaries = new List<i64> (count + 2);
+    (use boundaries).append(0);
+    const descending = raw.glyphCluster(0) > raw.glyphCluster(count - 1);
+    // Reordering several faces in a right-to-left line needs a bidi pass.
+    if (descending) { throw -38; }
+    let glyph = 0;
+    let last = 0;
+    while (glyph < count) {
+        let index = glyph;
+        if (descending) { index = count - 1 - glyph; }
+        const cluster = raw.glyphCluster(index);
+        if (cluster > last && cluster < textLength) {
+            (use boundaries).append(cluster);
+            last = cluster;
+        }
+        glyph = glyph + 1;
+    }
+    (use boundaries).append(textLength);
+    const spans = new List<FontSpan> (boundaries.length() - 1);
+    let first = 0;
+    let end = 0;
+    let path = Bytes("");
+    let faceIndex = -1;
+    let clusterIndex = 0;
+    while (clusterIndex + 1 < boundaries.length()) {
+        const start = boundaries.at(clusterIndex);
+        const stop = boundaries.at(clusterIndex + 1);
+        const selected = shapePacket(view font, slice(source, start, stop), paint, 1);
+        const selectedPath = selected.runFacePath(0);
+        const selectedIndex = selected.runFaceIndex(0);
+        if (end > first && (selectedPath !== path || selectedIndex !== faceIndex)) {
+            (use spans).append(FontSpan { first: first, last: end,
+                path: path, index: faceIndex });
+            first = start;
+        }
+        if (end === first) { first = start; }
+        end = stop;
+        path = selectedPath;
+        faceIndex = selectedIndex;
+        clusterIndex = clusterIndex + 1;
+    }
+    (use spans).append(FontSpan { first: first, last: end,
+        path: path, index: faceIndex });
+    const layout = new TextLayout(source, spans.length(), textLength * 2, 1);
+    let penX = 0;
+    let penY = 0;
+    let minimumX = 0;
+    let maximumX = 0;
+    let baseline = 0;
+    let runIndex = 0;
+    while (runIndex < spans.length()) {
+        const span = spans.at(runIndex);
+        const shaped = shapePacket(view font, slice(source, span.first, span.last), paint, 1);
+        if (shaped.runCount() !== 1) { throw -5; }
+        const actualFont = new FontSpec(shaped.runFamily(0), font.weight(), font.italic(),
+            font.size(), font.lineHeight());
+        const run = new GlyphRun(give actualFont, span.first, span.last,
+            paint, shaped.glyphCount());
+        (use run).setResolution(font.family(), shaped.runUsedFallback(0));
+        (use run).setFace(shaped.runFacePath(0), shaped.runFaceIndex(0));
+        if (shaped.lineBaseline(0) > baseline) { baseline = shaped.lineBaseline(0); }
+        let runAdvanceX = 0;
+        let runAdvanceY = 0;
+        glyph = 0;
+        while (glyph < shaped.glyphCount()) {
+            const x = penX + shaped.glyphX(glyph);
+            const y = shaped.glyphY(glyph) - penY;
+            const advanceX = shaped.glyphAdvanceX(glyph);
+            const advanceY = shaped.glyphAdvanceY(glyph);
+            (use run).addGlyph(shaped.glyphId(glyph),
+                span.first + shaped.glyphCluster(glyph), x, y, advanceX, advanceY);
+            if (x < minimumX) { minimumX = x; }
+            if (x + advanceX > maximumX) { maximumX = x + advanceX; }
+            runAdvanceX = runAdvanceX + advanceX;
+            runAdvanceY = runAdvanceY - advanceY;
+            glyph = glyph + 1;
+        }
+        penX = penX + runAdvanceX;
+        penY = penY + runAdvanceY;
+        (use layout).addRun(view run);
+        runIndex = runIndex + 1;
+    }
+    let measuredWidth = maximumX - minimumX;
+    if (measuredWidth < 0) { measuredWidth = 0; }
+    (use layout).addLine(0, textLength, 0, layout.glyphCount(), baseline, measuredWidth);
     (use layout).finish(measuredWidth, font.lineHeight());
     return give layout;
 }
