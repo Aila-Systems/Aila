@@ -31,14 +31,17 @@ enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3,
     EVENT_KEY_UP = 7, EVENT_TEXT_COMMITTED = 8, EVENT_CLOSE_REQUESTED = 9,
     EVENT_CLOSED = 10, EVENT_COMPOSITION_CHANGED = 11,
     EVENT_COMPOSITION_ENDED = 12, EVENT_FOCUS_ENTERED = 13,
-    EVENT_FOCUS_LEFT = 14, EVENT_TIMER_FIRED = 15 };
+    EVENT_FOCUS_LEFT = 14, EVENT_TIMER_FIRED = 15, EVENT_WHEEL = 16 };
 enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9,
-    KEY_EVENTS = 1 << 10 | 1 << 11, FOCUS_EVENTS = 1 << 14 };
+    KEY_EVENTS = 1 << 10 | 1 << 11, FOCUS_EVENTS = 1 << 14,
+    SCROLL_EVENTS = 1 << 21 | 1 << 23 };
+enum { GDK_WHEEL_UP, GDK_WHEEL_DOWN, GDK_WHEEL_LEFT, GDK_WHEEL_RIGHT };
+enum { WHEEL_PIXELS_PER_STEP = 40 };
 
 typedef struct {
     uint8_t kind;
     uint64_t at_millis;
-    int32_t x, y;
+    int32_t x, y, wheel_x, wheel_y;
     uint32_t width, height, surface_width, surface_height, detail, modifiers;
     int32_t root_x, root_y;
     uint32_t native_time;
@@ -94,6 +97,8 @@ static struct {
     int (*event_get_root_coords)(const GdkEvent *, double *, double *);
     uint32_t (*event_get_time)(const GdkEvent *);
     int (*event_get_button)(const GdkEvent *, unsigned *);
+    int (*event_get_scroll_direction)(const GdkEvent *, int *);
+    int (*event_get_scroll_deltas)(const GdkEvent *, double *, double *);
     int (*event_get_keyval)(const GdkEvent *, unsigned *);
     int (*event_get_state)(const GdkEvent *, unsigned *);
     const char *(*keyval_name)(unsigned);
@@ -210,6 +215,8 @@ static int load_api(void)
     LOAD(event_get_root_coords, gdk, "gdk_event_get_root_coords");
     LOAD(event_get_time, gdk, "gdk_event_get_time");
     LOAD(event_get_button, gdk, "gdk_event_get_button");
+    LOAD(event_get_scroll_direction, gdk, "gdk_event_get_scroll_direction");
+    LOAD(event_get_scroll_deltas, gdk, "gdk_event_get_scroll_deltas");
     LOAD(event_get_keyval, gdk, "gdk_event_get_keyval");
     LOAD(event_get_state, gdk, "gdk_event_get_state");
     LOAD(keyval_name, gdk, "gdk_keyval_name");
@@ -498,6 +505,43 @@ static int on_pointer(GtkWidget *window, GdkEvent *input, void *data)
     return 0;
 }
 
+static int32_t wheel_pixels(double delta)
+{
+    const double pixels = delta * WHEEL_PIXELS_PER_STEP;
+    if (pixels >= INT32_MAX) return INT32_MAX;
+    if (pixels <= INT32_MIN) return INT32_MIN;
+    if (pixels != pixels) return 0;
+    return (int32_t)(pixels + (pixels < 0 ? -0.5 : 0.5));
+}
+
+static int on_wheel(GtkWidget *window, GdkEvent *input, void *data)
+{
+    (void)window;
+    (void)data;
+    double x = 0, y = 0, dx = 0, dy = 0;
+    if (!api.event_get_coords(input, &x, &y)) return 0;
+    if (!api.event_get_scroll_deltas(input, &dx, &dy)) {
+        int direction = 0;
+        if (!api.event_get_scroll_direction(input, &direction)) return 0;
+        switch (direction) {
+        case GDK_WHEEL_UP: dy = -1; break;
+        case GDK_WHEEL_DOWN: dy = 1; break;
+        case GDK_WHEEL_LEFT: dx = -1; break;
+        case GDK_WHEEL_RIGHT: dx = 1; break;
+        default: return 0;
+        }
+    }
+    const int32_t wheel_x = wheel_pixels(dx), wheel_y = wheel_pixels(dy);
+    if (!wheel_x && !wheel_y) return 1;
+    unsigned modifiers = 0;
+    api.event_get_state(input, &modifiers);
+    queue_event((WindowEvent){ .kind = EVENT_WHEEL,
+        .x = (int32_t)(x * session.scale_bottom / session.scale_top),
+        .y = (int32_t)(y * session.scale_bottom / session.scale_top),
+        .wheel_x = wheel_x, .wheel_y = wheel_y, .modifiers = modifiers });
+    return 1;
+}
+
 static int64_t next_event(uint8_t *output, size_t capacity)
 {
     if (!session.window) return -EBADF;
@@ -525,8 +569,8 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     put_u32_at(&cursor, session.id);
     put_u32_at(&cursor, (uint32_t)event->x);
     put_u32_at(&cursor, (uint32_t)event->y);
-    put_u32_at(&cursor, event->width);
-    put_u32_at(&cursor, event->height);
+    put_u32_at(&cursor, event->kind == EVENT_WHEEL ? (uint32_t)event->wheel_x : event->width);
+    put_u32_at(&cursor, event->kind == EVENT_WHEEL ? (uint32_t)event->wheel_y : event->height);
     put_u16(&cursor, (uint16_t)(session.scale_top * session.device_scale));
     put_u16(&cursor, session.scale_bottom);
     put_u32_at(&cursor, event->kind == EVENT_RESIZED ? event->surface_width : event->detail);
@@ -598,7 +642,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
     api.window_set_decorated(window, 0);
     api.window_set_default_size(window, (int)width, (int)height);
     api.widget_set_can_focus(window, 1);
-    api.widget_add_events(window, POINTER_EVENTS | KEY_EVENTS | FOCUS_EVENTS);
+    api.widget_add_events(window, POINTER_EVENTS | KEY_EVENTS | FOCUS_EVENTS | SCROLL_EVENTS);
     api.container_add(window, image);
     session.window = window;
     session.image = image;
@@ -623,6 +667,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
     CONNECT(window, "motion-notify-event", on_pointer, (void *)(uintptr_t)EVENT_POINTER_MOVE);
     CONNECT(window, "button-press-event", on_pointer, (void *)(uintptr_t)EVENT_POINTER_DOWN);
     CONNECT(window, "button-release-event", on_pointer, (void *)(uintptr_t)EVENT_POINTER_UP);
+    CONNECT(window, "scroll-event", on_wheel, NULL);
     CONNECT(im, "commit", on_commit, NULL);
     CONNECT(im, "preedit-changed", on_preedit_changed, NULL);
     CONNECT(im, "preedit-end", on_preedit_end, NULL);
