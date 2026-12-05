@@ -132,6 +132,7 @@ for hidpi in 200 300; do
         > "$work/hidpi-headless.out" 2> "$work/hidpi-headless.err"
     [ ! -s "$work/hidpi-headless.err" ]
     grep -Fxq 'REPORT PNG PASS' "$work/hidpi-headless.out"
+    magick "$work/hidpi-headless.png" -depth 8 rgba:- > "$work/hidpi-headless.rgba"
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=2 \
         timeout 30s xvfb-run -a -s '-screen 0 1920x1080x24' sh -c '
         set -eu
@@ -139,8 +140,18 @@ for hidpi in 200 300; do
         process=$!
         trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
         window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila report preview$")
-        sleep 0.4
-        import -window "$window" "$1/hidpi-live.png"
+        attempts=0
+        while :; do
+            import -window "$window" "$1/hidpi-live.png"
+            magick "$1/hidpi-live.png" -depth 8 rgba:- > "$1/hidpi-live.rgba"
+            if cmp -s "$1/hidpi-headless.rgba" "$1/hidpi-live.rgba"; then break; fi
+            attempts=$((attempts + 1))
+            [ "$attempts" -lt 40 ] || {
+                echo "X11 frame did not match headless output after 40 captures" >&2
+                exit 1
+            }
+            sleep 0.2
+        done
         xdotool windowfocus "$window" key Escape
         wait "$process"
         trap - EXIT
@@ -149,8 +160,6 @@ for hidpi in 200 300; do
     grep -Fxq 'REPORT WINDOW CLOSED' "$work/hidpi-window.out"
     [ "$(identify -format '%wx%h' "$work/hidpi-headless.png")" = "$geometry" ]
     [ "$(identify -format '%wx%h' "$work/hidpi-live.png")" = "$geometry" ]
-    magick "$work/hidpi-headless.png" -depth 8 rgba:- > "$work/hidpi-headless.rgba"
-    magick "$work/hidpi-live.png" -depth 8 rgba:- > "$work/hidpi-live.rgba"
     cmp -s "$work/hidpi-headless.rgba" "$work/hidpi-live.rgba"
     printf 'PASS GUI report native 2x with %s%% app zoom: %s pixel parity\n' \
         "$((hidpi / 2))" "$geometry"

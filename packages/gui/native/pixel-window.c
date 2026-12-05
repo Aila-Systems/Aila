@@ -56,6 +56,7 @@ static struct {
     void (*window_set_default_size)(GtkWidget *, int, int);
     void (*window_set_title)(GtkWidget *, const char *);
     void (*window_set_decorated)(GtkWidget *, int);
+    void (*window_present)(GtkWidget *);
     void (*window_close)(GtkWidget *);
     void (*window_iconify)(GtkWidget *);
     void (*window_deiconify)(GtkWidget *);
@@ -79,6 +80,9 @@ static struct {
     int (*widget_get_scale_factor)(GtkWidget *);
     int (*main_iteration_do)(int);
     void (*window_process_updates)(GdkWindow *, int);
+    unsigned long (*wayland_window_get_type)(void);
+    void (*wayland_window_announce_csd)(GdkWindow *);
+    int (*type_check_instance_is_a)(void *, unsigned long);
     int (*window_get_state)(GdkWindow *);
     unsigned long (*signal_connect_data)(void *, const char *, void (*)(void), void *, void *, int);
     int (*event_get_coords)(const GdkEvent *, double *, double *);
@@ -163,6 +167,7 @@ static int load_api(void)
     LOAD(window_set_default_size, gtk, "gtk_window_set_default_size");
     LOAD(window_set_title, gtk, "gtk_window_set_title");
     LOAD(window_set_decorated, gtk, "gtk_window_set_decorated");
+    LOAD(window_present, gtk, "gtk_window_present");
     LOAD(window_close, gtk, "gtk_window_close");
     LOAD(window_iconify, gtk, "gtk_window_iconify");
     LOAD(window_deiconify, gtk, "gtk_window_deiconify");
@@ -186,6 +191,9 @@ static int load_api(void)
     LOAD(widget_get_scale_factor, gtk, "gtk_widget_get_scale_factor");
     LOAD(main_iteration_do, gtk, "gtk_main_iteration_do");
     LOAD(window_process_updates, gdk, "gdk_window_process_updates");
+    api.wayland_window_get_type = dlsym(gdk, "gdk_wayland_window_get_type");
+    api.wayland_window_announce_csd = dlsym(gdk, "gdk_wayland_window_announce_csd");
+    LOAD(type_check_instance_is_a, gobject, "g_type_check_instance_is_a");
     LOAD(window_get_state, gdk, "gdk_window_get_state");
     LOAD(signal_connect_data, gobject, "g_signal_connect_data");
     LOAD(event_get_coords, gdk, "gdk_event_get_coords");
@@ -424,7 +432,12 @@ static void on_preedit_end(GtkIMContext *im, void *data)
 static void on_realize(GtkWidget *window, void *data)
 {
     (void)data;
-    if (session.im) api.im_set_client_window(session.im, api.widget_get_window(window));
+    GdkWindow *native = api.widget_get_window(window);
+    if (session.im) api.im_set_client_window(session.im, native);
+    if (native && api.wayland_window_get_type && api.wayland_window_announce_csd
+        && api.type_check_instance_is_a(native, api.wayland_window_get_type())) {
+        api.wayland_window_announce_csd(native);
+    }
 }
 
 static int on_focus(GtkWidget *window, GdkEvent *event, void *data)
@@ -594,6 +607,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
 #undef CONNECT
     queue_event((WindowEvent){ .kind = EVENT_OPENED });
     api.widget_show_all(window);
+    api.window_present(window);
     api.widget_grab_focus(window);
     const int device_scale = api.widget_get_scale_factor(window);
     if (device_scale < 1 || device_scale > 8
