@@ -25,7 +25,7 @@ enum { WINDOW_OPEN = 1, WINDOW_PRESENT = 2, WINDOW_PUMP = 3,
     WINDOW_MAXIMIZE = 11, WINDOW_RESTORE = 12,
     WINDOW_BEGIN_MOVE = 13, WINDOW_BEGIN_RESIZE = 14,
     WINDOW_STATE = 15, WINDOW_START_TIMER = 16, WINDOW_CANCEL_TIMER = 17,
-    WINDOW_RESET_IME = 18 };
+    WINDOW_RESET_IME = 18, WINDOW_IME_CURSOR = 19 };
 enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3,
     EVENT_POINTER_DOWN = 4, EVENT_POINTER_UP = 5, EVENT_KEY_DOWN = 6,
     EVENT_KEY_UP = 7, EVENT_TEXT_COMMITTED = 8, EVENT_CLOSE_REQUESTED = 9,
@@ -55,6 +55,8 @@ typedef struct {
     unsigned head, length;
     int overflow;
 } EventQueue;
+
+typedef struct { int x, y, width, height; } WindowRectangle;
 
 static struct {
     int (*init_check)(int *, char ***);
@@ -111,6 +113,7 @@ static struct {
     const char *(*keyval_name)(unsigned);
     GtkIMContext *(*im_multicontext_new)(void);
     void (*im_set_client_window)(GtkIMContext *, GdkWindow *);
+    void (*im_set_cursor_location)(GtkIMContext *, const WindowRectangle *);
     int (*im_filter_keypress)(GtkIMContext *, GdkEvent *);
     void (*im_focus_in)(GtkIMContext *);
     void (*im_focus_out)(GtkIMContext *);
@@ -235,6 +238,7 @@ static int load_api(void)
     LOAD(keyval_name, gdk, "gdk_keyval_name");
     LOAD(im_multicontext_new, gtk, "gtk_im_multicontext_new");
     LOAD(im_set_client_window, gtk, "gtk_im_context_set_client_window");
+    LOAD(im_set_cursor_location, gtk, "gtk_im_context_set_cursor_location");
     LOAD(im_filter_keypress, gtk, "gtk_im_context_filter_keypress");
     LOAD(im_focus_in, gtk, "gtk_im_context_focus_in");
     LOAD(im_focus_out, gtk, "gtk_im_context_focus_out");
@@ -886,6 +890,27 @@ static int64_t close_window(void)
     return 0;
 }
 
+static int64_t set_ime_cursor(const uint8_t *input, size_t count)
+{
+    if (!session.window || session.destroyed) return -EBADF;
+    if (count != 9) return -EINVAL;
+    const uint32_t left = get_u16(input + 1);
+    const uint32_t top = get_u16(input + 3);
+    const uint32_t right = left + get_u16(input + 5);
+    const uint32_t bottom = top + get_u16(input + 7);
+    if (right > session.width || bottom > session.height) return -EINVAL;
+    const uint32_t scale = session.device_scale;
+    const int x = (int)(left / scale);
+    const int y = (int)(top / scale);
+    const WindowRectangle area = {
+        x, y,
+        right > left ? (int)((right + scale - 1) / scale) - x : 0,
+        bottom > top ? (int)((bottom + scale - 1) / scale) - y : 0
+    };
+    api.im_set_cursor_location(session.im, &area);
+    return 0;
+}
+
 int64_t aila_bytes_v1(const uint8_t *input, size_t count,
     uint8_t *output, size_t capacity)
 {
@@ -936,5 +961,6 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
         session.resetting_ime = 0;
         return 0;
     }
+    if (input[0] == WINDOW_IME_CURSOR) return set_ime_cursor(input, count);
     return -EINVAL;
 }
