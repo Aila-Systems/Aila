@@ -5,10 +5,24 @@ import { EntryName, Path } from "std/path";
 import { FileReader, Reader, Writer, readExact, writeAll } from "std/stream";
 import { invoiceLimit, numberBytes, withLabel } from "./invoices.aila";
 
-record SavedInvoice { invoice: i64; snapshot: Bytes; }
+record SavedInvoice { invoice: i64; positions: Bytes; supplier: Bytes; }
+
+export class InvoiceSnapshot {
+    positions: Bytes;
+    supplier: Bytes;
+
+    init(positions: Bytes, supplier: Bytes) {
+        self.positions = positions;
+        self.supplier = supplier;
+    }
+
+    public method lines(view self) -> Bytes { return self.positions; }
+    public method supplierName(view self) -> Bytes { return self.supplier; }
+}
 
 function documentMagic() -> Bytes { return Bytes("AILA-INVOICE"); }
-function documentFormat() -> i64 { return 1; }
+function linesOnlyFormat() -> i64 { return 1; }
+function documentFormat() -> i64 { return 2; }
 function documentName(invoice: i64) -> EntryName {
     const stem = withLabel(Bytes("invoice-"), numberBytes(invoice));
     return new EntryName(withLabel(stem, Bytes(".aila-data")));
@@ -17,13 +31,15 @@ function documentName(invoice: i64) -> EntryName {
 class InvoiceWrite {
     content: Bytes;
 
-    init(invoice: i64, data: Bytes) {
+    init(invoice: i64, data: Bytes, supplier: Bytes) {
         const magic = documentMagic();
-        const buffer = Buffer.bytes(byteLength(magic) + 16 + byteLength(data));
+        const buffer = Buffer.bytes(byteLength(magic) + 24 + byteLength(supplier) + byteLength(data));
         appendBytes(use buffer, magic);
         const writer = new BinaryWriter(true);
         writer.writeI64(use buffer, documentFormat());
         writer.writeI64(use buffer, invoice);
+        writer.writeI64(use buffer, byteLength(supplier));
+        appendBytes(use buffer, supplier);
         appendBytes(use buffer, data);
         self.content = freeze(give buffer);
     }
@@ -38,13 +54,13 @@ class InvoiceWrite {
 }
 impl AtomicWrite for InvoiceWrite;
 
-function readDocument(path: Bytes, invoice: i64) -> Bytes {
+function readDocument(path: Bytes, invoice: i64) -> InvoiceSnapshot {
     const file = openRead(path);
     const fileSize = fileByteLength(use file);
     const magic = documentMagic();
     const magicLength = byteLength(magic);
     const headerLength = magicLength + 16;
-    if (fileSize < u64(headerLength + 8) || fileSize > u64(headerLength + 8 + 1000 * 32)) { throw -84; }
+    if (fileSize < u64(headerLength + 8) || fileSize > u64(headerLength + 104 + 8 + 1000 * 32)) { throw -84; }
     const length = i64(fileSize);
     const source: Reader = new FileReader(give file);
     const buffer = Buffer.bytes(length);
@@ -54,12 +70,21 @@ function readDocument(path: Bytes, invoice: i64) -> Bytes {
     const reader = new BinaryReader(data, true);
     const signature = Buffer.bytes(magicLength);
     (use reader).readIntoBuffer(use signature, magicLength);
-    if (freeze(give signature) !== magic || (use reader).readI64() !== documentFormat()
-        || (use reader).readI64() !== invoice) { throw -84; }
+    if (freeze(give signature) !== magic) { throw -84; }
+    const format = (use reader).readI64();
+    if ((format !== documentFormat() && format !== linesOnlyFormat()) || (use reader).readI64() !== invoice) { throw -84; }
+    let supplier = Bytes("");
+    if (format === documentFormat()) {
+        const supplierLength = (use reader).readI64();
+        if (supplierLength < 1 || supplierLength > 96 || supplierLength > reader.remaining() - 8) { throw -84; }
+        const name = Buffer.bytes(supplierLength);
+        (use reader).readIntoBuffer(use name, supplierLength);
+        supplier = freeze(give name);
+    }
     const size = reader.remaining();
     const snapshot = Buffer.bytes(size);
     (use reader).readIntoBuffer(use snapshot, size);
-    return freeze(give snapshot);
+    return new InvoiceSnapshot(freeze(give snapshot), supplier);
 }
 
 export class InvoiceStore {
@@ -80,26 +105,30 @@ export class InvoiceStore {
         return -1;
     }
 
-    public method load(view self, invoice: i64) -> Bytes io {
+    public method load(view self, invoice: i64) -> InvoiceSnapshot io {
         if (invoice < 1 || invoice > invoiceLimit()) { throw -22; }
         if (self.path === Bytes("")) {
             const index = (view self).indexOf(invoice);
-            if (index >= 0) { return self.saved.at(index).snapshot; }
-            return Bytes("");
+            if (index >= 0) {
+                const stored = self.saved.at(index);
+                return new InvoiceSnapshot(stored.positions, stored.supplier);
+            }
+            return new InvoiceSnapshot(Bytes(""), Bytes(""));
         }
         const root = new Path(self.path);
         const name = documentName(invoice);
         const path = root.join(view name);
         try { return readDocument(path.bytes(), invoice); }
         catch (reason) { if (reason !== -2) { throw reason; } }
-        return Bytes("");
+        return new InvoiceSnapshot(Bytes(""), Bytes(""));
     }
 
-    public method save(use self, invoice: i64, snapshot: Bytes) -> i64 io {
-        if (invoice < 1 || invoice > invoiceLimit() || byteLength(snapshot) < 8) { throw -22; }
+    public method save(use self, invoice: i64, snapshot: Bytes, supplier: Bytes) -> i64 io {
+        if (invoice < 1 || invoice > invoiceLimit() || byteLength(snapshot) < 8
+            || byteLength(supplier) < 1 || byteLength(supplier) > 96) { throw -22; }
         if (self.path === Bytes("")) {
             const index = (view self).indexOf(invoice);
-            const value = SavedInvoice { invoice: invoice, snapshot: snapshot };
+            const value = SavedInvoice { invoice: invoice, positions: snapshot, supplier: supplier };
             if (index < 0) { (use self.saved).append(value); }
             else { (use self.saved).set(index, value); }
             return 0;
@@ -107,7 +136,7 @@ export class InvoiceStore {
         const name = documentName(invoice);
         const file = openReadFollowing(self.path);
         const directory = new Directory(give file);
-        const operation = new InvoiceWrite(invoice, snapshot);
+        const operation = new InvoiceWrite(invoice, snapshot, supplier);
         return (use directory).atomicWritePermissions(view name, use operation, 384);
     }
 }

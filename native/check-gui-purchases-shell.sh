@@ -52,6 +52,7 @@ for scale in 100 150; do
             exit 1
         }
         start() {
+            xdotool mousemove 1540 920
             "$1" "$2" --data-dir "$run/data" >> "$run/output" 2>> "$run/error" &
             process=$!
             window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila · Закупки$")
