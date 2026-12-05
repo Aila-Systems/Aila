@@ -1,0 +1,226 @@
+import { BidiClass, bidiClass, bidiClassPropertyPage } from "./internal/bidi-properties.aila";
+import { BidiDirection, explicitLevels, isolateInitiator, levelDirection, matchIsolates, paragraphLevel } from "./internal/bidi-embedding.aila";
+import { resolveBidiSequence } from "./internal/bidi-sequence.aila";
+import { propertyInPage } from "./internal/unicode-property-pages.aila";
+import { String, utf8ScalarWidth } from "./string.aila";
+export { BidiDirection } from "./internal/bidi-embedding.aila";
+
+record LevelRun { first: i64; last: i64; level: i64; }
+
+function classOf(scalar: i64) -> BidiClass {
+    return bidiClass(propertyInPage(bidiClassPropertyPage(scalar / 4096), scalar % 4096, 2));
+}
+
+function surroundingDirection(level: i64, adjacent: i64) -> BidiClass {
+    if (level >= adjacent) { return levelDirection(level); }
+    return levelDirection(adjacent);
+}
+
+// X10 connects level runs through matching isolates, then runs W and N
+// with embedding levels still intact for every other sequence.
+function resolveSequences(view original: List<BidiClass>, view scalars: List<i64>,
+    view matching: List<i64>, view levels: List<i64>, use types: List<BidiClass>, base: i64) {
+    const visible = new List<i64> (levels.length());
+    const runOf = new List<i64> (levels.length());
+    const runs = new List<LevelRun> (levels.length());
+    let index = 0;
+    let first = 0;
+    let runLevel = -1;
+    while (index < levels.length()) {
+        const level = levels.at(index);
+        if (level >= 0) {
+            if (level !== runLevel) {
+                if (runLevel >= 0) {
+                    (use runs).append(LevelRun { first: first, last: visible.length(), level: runLevel });
+                }
+                first = visible.length();
+                runLevel = level;
+            }
+            (use runOf).append(runs.length());
+            (use visible).append(index);
+        } else { (use runOf).append(-1); }
+        index = index + 1;
+    }
+    if (runLevel >= 0) { (use runs).append(LevelRun { first: first, last: visible.length(), level: runLevel }); }
+    const successor = new List<i64> (runs.length());
+    const incoming = new List<bool> (runs.length());
+    index = 0;
+    while (index < runs.length()) {
+        (use incoming).append(false);
+        index = index + 1;
+    }
+    index = 0;
+    while (index < runs.length()) {
+        const run = runs.at(index);
+        const last = visible.at(run.last - 1);
+        let next = -1;
+        if (isolateInitiator(original.at(last)) && matching.at(last) >= 0) {
+            const linked = runOf.at(matching.at(last));
+            if (linked > index) {
+                next = linked;
+                (use incoming).set(linked, true);
+            }
+        }
+        (use successor).append(next);
+        index = index + 1;
+    }
+    const sequence = new List<i64> (visible.length());
+    index = 0;
+    while (index < runs.length()) {
+        if (!incoming.at(index)) {
+            (use sequence).clear();
+            const begin = runs.at(index);
+            let end = begin;
+            let current = index;
+            while (current >= 0) {
+                end = runs.at(current);
+                let item = end.first;
+                while (item < end.last) {
+                    (use sequence).append(visible.at(item));
+                    item = item + 1;
+                }
+                current = successor.at(current);
+            }
+            let precedingLevel = base;
+            if (begin.first > 0) { precedingLevel = levels.at(visible.at(begin.first - 1)); }
+            let followingLevel = base;
+            if (end.last < visible.length() && !isolateInitiator(original.at(visible.at(end.last - 1)))) {
+                followingLevel = levels.at(visible.at(end.last));
+            }
+            resolveBidiSequence(view original, view scalars, use types, view sequence, begin.level,
+                surroundingDirection(begin.level, precedingLevel), surroundingDirection(begin.level, followingLevel));
+        }
+        index = index + 1;
+    }
+}
+
+function resolveImplicit(view types: List<BidiClass>, use levels: List<i64>) {
+    let index = 0;
+    while (index < levels.length()) {
+        const level = levels.at(index);
+        if (level >= 0) {
+            const kind = types.at(index);
+            if (level % 2 === 0) {
+                if (kind === BidiClass.R) { (use levels).set(index, level + 1); }
+                else if (kind === BidiClass.AN || kind === BidiClass.EN) { (use levels).set(index, level + 2); }
+            } else if (kind !== BidiClass.R) { (use levels).set(index, level + 1); }
+        }
+        index = index + 1;
+    }
+}
+
+function canResetLineLevel(kind: BidiClass) -> bool {
+    return kind === BidiClass.WS || kind === BidiClass.PDI || isolateInitiator(kind);
+}
+
+function reorderLine(use visual: List<i64>, view levels: List<i64>, first: i64, highest: i64, lowestOdd: i64) {
+    let threshold = highest;
+    while (threshold >= lowestOdd) {
+        let index = 0;
+        while (index < visual.length()) {
+            if (levels.at(visual.at(index) - first) >= threshold) {
+                let end = index + 1;
+                while (end < visual.length() && levels.at(visual.at(end) - first) >= threshold) { end = end + 1; }
+                let left = index;
+                let right = end - 1;
+                while (left < right) {
+                    const value = visual.at(left);
+                    (use visual).set(left, visual.at(right));
+                    (use visual).set(right, value);
+                    left = left + 1;
+                    right = right - 1;
+                }
+                index = end;
+            } else { index = index + 1; }
+        }
+        threshold = threshold - 1;
+    }
+}
+
+// L1 resets line-end whitespace before L2 reorders the surviving scalars.
+export class BidiLine {
+    levels: List<i64>;
+    visual: List<i64>;
+
+    init(base: i64, view original: List<BidiClass>, view paragraphLevels: List<i64>, first: i64, last: i64) {
+        if (base < 0 || base > 1 || original.length() !== paragraphLevels.length()
+            || first < 0 || last < first || last > original.length()) { throw -22; }
+        const levels = new List<i64> (last - first);
+        const visual = new List<i64> (last - first);
+        let index = first;
+        while (index < last) {
+            (use levels).append(paragraphLevels.at(index));
+            if (paragraphLevels.at(index) >= 0) { (use visual).append(index); }
+            index = index + 1;
+        }
+        let resetting = true;
+        let highest = 0;
+        let lowestOdd = 127;
+        index = last - 1;
+        while (index >= first) {
+            let level = levels.at(index - first);
+            if (level >= 0) {
+                const kind = original.at(index);
+                if (kind === BidiClass.B || kind === BidiClass.S) { resetting = true; level = base; }
+                else if (resetting && canResetLineLevel(kind)) { level = base; }
+                else { resetting = false; }
+                (use levels).set(index - first, level);
+                if (level > highest) { highest = level; }
+                if (level % 2 === 1 && level < lowestOdd) { lowestOdd = level; }
+            }
+            index = index - 1;
+        }
+        reorderLine(use visual, view levels, first, highest, lowestOdd);
+        self.levels = give levels;
+        self.visual = give visual;
+    }
+
+    public method length(view self) -> i64 { return self.levels.length(); }
+    public method level(view self, index: i64) -> i64 { return self.levels.at(index); }
+    public method visualCount(view self) -> i64 { return self.visual.length(); }
+    public method logicalIndex(view self, visualIndex: i64) -> i64 { return self.visual.at(visualIndex); }
+}
+
+// The paragraph keeps logical scalar indices and UTF-8 byte positions.
+// A paragraph separator, if present, must be the last scalar.
+export class BidiParagraph {
+    offsets: List<i64>;
+    original: List<BidiClass>;
+    levels: List<i64>;
+    base: i64;
+
+    init(view text: String, direction: BidiDirection) {
+        const length = text.byteLength();
+        const offsets = new List<i64> (length + 1);
+        const original = new List<BidiClass> (length);
+        const types = new List<BidiClass> (length);
+        const scalars = new List<i64> (length);
+        let offset = 0;
+        while (offset < length) {
+            const scalar = text.scalarAt(offset);
+            const kind = classOf(scalar);
+            (use offsets).append(offset);
+            (use original).append(kind);
+            (use scalars).append(scalar);
+            offset = offset + utf8ScalarWidth(scalar);
+            if (kind === BidiClass.B && offset < length) { throw -22; }
+        }
+        (use offsets).append(length);
+        const matching = matchIsolates(view original);
+        const base = paragraphLevel(view original, view matching, direction);
+        const levels = explicitLevels(view original, view matching, use types, base);
+        resolveSequences(view original, view scalars, view matching, view levels, use types, base);
+        resolveImplicit(view types, use levels);
+        self.offsets = give offsets;
+        self.original = give original;
+        self.levels = give levels;
+        self.base = base;
+    }
+
+    public method length(view self) -> i64 { return self.original.length(); }
+    public method byteOffset(view self, index: i64) -> i64 { return self.offsets.at(index); }
+    public method baseLevel(view self) -> i64 { return self.base; }
+    public method line(view self, first: i64, last: i64) -> BidiLine {
+        return new BidiLine(self.base, view self.original, view self.levels, first, last);
+    }
+}

@@ -207,6 +207,14 @@ if (word.byteLength() !== 4 || word.scalarLength() !== 2) { fail(); }
 
 Таблицы обновляются командой `python3 native/generate-line-break-properties.py ПУТЬ_К_UCD`. Нужны `LineBreak.txt`, `EastAsianWidth.txt`, `UnicodeData.txt` и `emoji/emoji-data.txt`. Команда `python3 native/check-unicode-line-breaks.py ПУТЬ_К_UCD/auxiliary/LineBreakTest.txt` сверяет границы с официальными примерами той же версии. Обязательные разрывы и смещения содержимого отдельно проверяет [тест stdlib](tests/line-break.aila). [Набор проверок Unicode](https://www.unicode.org/Public/17.0.0/ucd/auxiliary/LineBreakTest.txt) · [Лицензия данных Unicode](third-party/Unicode-LICENSE.txt)
 
+### Двунаправленный текст
+
+`std/bidi` определяет уровни и визуальный порядок скаляров по Unicode 17.0.0. `new BidiParagraph(view text, BidiDirection.Auto)` выбирает направление по первому сильному символу вне изолятов. `LeftToRight` и `RightToLeft` задают направление явно. `length()` возвращает число скаляров, `byteOffset(index)` переводит индекс скаляра в исходное байтовое смещение, включая конец строки. Параграф может завершаться разделителем класса `B`. Разделитель внутри входа даёт `-22`.
+
+`paragraph.line(first, last)` принимает полуоткрытый диапазон скаляров после выбора переноса. `line.level(index)` использует индекс от начала строки и возвращает `-1` для знаков, исключённых по правилу X9. `line.logicalIndex(visualIndex)` переводит визуальную позицию в индекс скаляра от начала параграфа. `line.visualCount()` учитывает исключения X9. Выбор шрифтов, зеркальные глифы и позиционирование выполняет шрифтовой слой. [UAX #9](https://www.unicode.org/reports/tr9/tr9-51.html)
+
+Таблицы обновляются командой `python3 native/generate-bidi-properties.py ПУТЬ_К_UCD` из `extracted/DerivedBidiClass.txt` и `BidiBrackets.txt`. Команда `python3 native/check-unicode-bidi.py ПУТЬ_К_UCD` сверяет уровни и порядок с файлами `BidiTest.txt` и `BidiCharacterTest.txt`. [Тест stdlib](tests/bidi.aila) · [Набор Unicode по классам](https://www.unicode.org/Public/17.0.0/ucd/BidiTest.txt) · [Набор Unicode по символам](https://www.unicode.org/Public/17.0.0/ucd/BidiCharacterTest.txt)
+
 ## Целые числа
 
 `std/u64` расширяет встроенный `u64`. Есть семейства checked, wrapping, saturating и overflowing, возведение в степень, сдвиги, циклические сдвиги, обращение битов, подсчёт битов, логарифм, целый квадратный корень, перенос и заём для многословной арифметики. Проверяемые операции возвращают `Option`, а операции с флагом переполнения возвращают число и `bool`. `tryParseU64` и `tryParseU64Radix` возвращают `Result<u64, i64>`. Десятичный и шестнадцатеричный вывод и преобразование в восемь байтов обрабатывают весь диапазон от нуля до `18446744073709551615`. [Тесты `std/u64`](tests/u64.aila) · [Операции Rust `u64`](https://doc.rust-lang.org/std/primitive.u64.html)
