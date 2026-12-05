@@ -1,7 +1,7 @@
 import { BinaryWriter } from "std/binary";
-import { appendBytes, appendBytesRange, byteLength, freeze } from "std/bytes";
+import { appendBytes, appendBytesRange, byteAt, byteLength, freeze } from "std/bytes";
 import { BidiDirection, BidiParagraph, needsBidiOrdering } from "std/bidi";
-import { decodeUtf8 } from "std/string";
+import { decodeUtf8, utf8ScalarAt, utf8ScalarWidth } from "std/string";
 import { FontSpec } from "./spec.aila";
 import { FontPacketReader } from "./packet.aila";
 import { GlyphRun, TextLayout } from "./layout.aila";
@@ -9,24 +9,37 @@ import { LineFragments } from "./line-fragments.aila";
 
 record FontSpan { first: i64; last: i64; path: Bytes; index: i64; }
 record DirectionSpan { first: i64; last: i64; level: i64; }
-record ShapeRange { first: i64; last: i64; }
+record ShapeRange { contextFirst: i64; first: i64; last: i64; contextLast: i64; }
 
-function slice(source: Bytes, first: i64, last: i64) -> Bytes {
+export function fontTextSlice(source: Bytes, first: i64, last: i64) -> Bytes {
+    if (first === 0 && last === byteLength(source)) { return source; }
     const output = Buffer.bytes(last - first);
     appendBytesRange(use output, source, first, last - first);
     return freeze(give output);
 }
 
+function discretionaryHyphen(source: Bytes, first: i64, last: i64) -> Bytes {
+    const hyphen = Bytes("‐");
+    const prefix = last - first - 2;
+    if (prefix < 0 || byteAt(source, last - 2) !== 0xc2 || byteAt(source, last - 1) !== 0xad) { throw -22; }
+    const output = Buffer.bytes(prefix + byteLength(hyphen));
+    appendBytesRange(use output, source, first, prefix);
+    appendBytes(use output, hyphen);
+    return freeze(give output);
+}
+
 // Mode 1 resolves coverage; mode 5 exposes the initial face's HarfBuzz
 // clusters, including glyph zero, only to the fallback planner below.
-function shapePacket(view font: FontSpec, context: Bytes, range: ShapeRange,
+function shapePacket(view font: FontSpec, source: Bytes, range: ShapeRange,
     paint: i64, mode: i64, direction: BidiDirection) -> TextLayout {
     const family = font.family();
     const familyLength = byteLength(family);
-    const contextLength = byteLength(context);
+    const contextLength = range.contextLast - range.contextFirst;
+    const offset = range.first - range.contextFirst;
     const textLength = range.last - range.first;
-    if (paint < 0 || contextLength > 65535 || range.first < 0 || textLength < 0
-        || range.last > contextLength) { throw -22; }
+    if (paint < 0 || contextLength > 65535 || range.contextFirst < 0
+        || offset < 0 || textLength < 0 || range.last > range.contextLast
+        || range.contextLast > byteLength(source)) { throw -22; }
     const checkedFamily = decodeUtf8(family);
     if (checkedFamily.byteLength() !== familyLength) { throw -22; }
     const writer = new BinaryWriter(true);
@@ -41,10 +54,11 @@ function shapePacket(view font: FontSpec, context: Bytes, range: ShapeRange,
     (view writer).writeU8(use request, u8(style));
     (view writer).writeU32(use request, u32(font.size()));
     (view writer).writeU32(use request, u32(contextLength));
-    (view writer).writeU32(use request, u32(range.first));
+    (view writer).writeU32(use request, u32(offset));
     (view writer).writeU32(use request, u32(textLength));
     appendBytes(use request, family);
-    appendBytes(use request, context);
+    if (contextLength === byteLength(source)) { appendBytes(use request, source); }
+    else { appendBytesRange(use request, source, range.contextFirst, contextLength); }
     const outputCapacity = 25 + 255 + 4095 + textLength * 48;
     const reader = new FontPacketReader(outputCapacity);
     const count = (use reader).receive(use request);
@@ -79,7 +93,7 @@ function shapePacket(view font: FontSpec, context: Bytes, range: ShapeRange,
     let glyph = 0;
     while (glyph < glyphCount) {
         const id = i64((use reader).readU32());
-        const cluster = i64((use reader).readU32()) - range.first;
+        const cluster = i64((use reader).readU32()) - offset;
         const advanceX = i64((use reader).readI32());
         const advanceY = i64((use reader).readI32());
         const offsetX = i64((use reader).readI32());
@@ -100,9 +114,7 @@ function shapePacket(view font: FontSpec, context: Bytes, range: ShapeRange,
     if (font.lineHeight() > fontHeight) {
         baseline = baseline + (font.lineHeight() - fontHeight) / 2;
     }
-    let source = context;
-    if (textLength !== contextLength) { source = slice(context, range.first, range.last); }
-    const layout = new TextLayout(source, 1, glyphCount, 1);
+    const layout = new TextLayout(fontTextSlice(source, range.first, range.last), 1, glyphCount, 1);
     (use layout).addRun(view run);
     (use layout).addLine(0, textLength, 0, glyphCount, baseline, measuredWidth);
     (use layout).finish(measuredWidth, font.lineHeight());
@@ -111,16 +123,16 @@ function shapePacket(view font: FontSpec, context: Bytes, range: ShapeRange,
 
 // Prefer one face for the whole line. Only when no face covers it, use the
 // first face's cluster boundaries to split the text into resolvable runs.
-function shapeDirectional(view font: FontSpec, source: Bytes, paint: i64, direction: BidiDirection) -> TextLayout {
-    const textLength = byteLength(source);
-    const wholeRange = ShapeRange { first: 0, last: textLength };
+function shapeDirectional(view font: FontSpec, source: Bytes, range: ShapeRange,
+    paint: i64, direction: BidiDirection) -> TextLayout {
+    const textLength = range.last - range.first;
     try {
-        const whole = shapePacket(view font, source, wholeRange, paint, 1, direction);
+        const whole = shapePacket(view font, source, range, paint, 1, direction);
         return give whole;
     } catch (reason) {
         if (reason !== -2) { throw reason; }
     }
-    const raw = shapePacket(view font, source, wholeRange, paint, 5, direction);
+    const raw = shapePacket(view font, source, range, paint, 5, direction);
     const count = raw.glyphCount();
     if (count < 1 || textLength < 1) { throw -2; }
     const boundaries = new List<i64> (count + 2);
@@ -157,7 +169,9 @@ function shapeDirectional(view font: FontSpec, source: Bytes, paint: i64, direct
         let selectedPath = raw.runFacePath(0);
         let selectedIndex = raw.runFaceIndex(0);
         if (missing.at(clusterIndex)) {
-            const selected = shapePacket(view font, source, ShapeRange { first: start, last: stop }, paint, 1, direction);
+            const cluster = ShapeRange { contextFirst: range.contextFirst,
+                first: range.first + start, last: range.first + stop, contextLast: range.contextLast };
+            const selected = shapePacket(view font, source, cluster, paint, 1, direction);
             selectedPath = selected.runFacePath(0);
             selectedIndex = selected.runFaceIndex(0);
         }
@@ -174,12 +188,14 @@ function shapeDirectional(view font: FontSpec, source: Bytes, paint: i64, direct
     }
     (use spans).append(FontSpan { first: first, last: end,
         path: path, index: faceIndex });
-    const fragments = new LineFragments(source, spans.length());
+    const fragments = new LineFragments(raw.content(), spans.length());
     const order = new List<i64> (spans.length());
     let runIndex = 0;
     while (runIndex < spans.length()) {
         const span = spans.at(runIndex);
-        const shaped = shapePacket(view font, source, ShapeRange { first: span.first, last: span.last }, paint, 1, direction);
+        const part = ShapeRange { contextFirst: range.contextFirst, first: range.first + span.first,
+            last: range.first + span.last, contextLast: range.contextLast };
+        const shaped = shapePacket(view font, source, part, paint, 1, direction);
         (use fragments).append(view shaped, span.first);
         let visual = runIndex;
         if (direction === BidiDirection.RightToLeft) { visual = spans.length() - 1 - runIndex; }
@@ -189,28 +205,90 @@ function shapeDirectional(view font: FontSpec, source: Bytes, paint: i64, direct
     return fragments.layout(view order, font.lineHeight());
 }
 
-function shapeWithLevel(view font: FontSpec, source: Bytes, paint: i64, level: i64) -> TextLayout {
-    if (level % 2 === 1) { return shapeDirectional(view font, source, paint, BidiDirection.RightToLeft); }
-    return shapeDirectional(view font, source, paint, BidiDirection.LeftToRight);
+function shapeVisible(view font: FontSpec, source: Bytes, range: ShapeRange,
+    paint: i64, direction: BidiDirection, hyphen: bool) -> TextLayout {
+    if (!hyphen) { return shapeDirectional(view font, source, range, paint, direction); }
+    const updated = discretionaryHyphen(source, range.contextFirst, range.last);
+    const end = byteLength(updated);
+    const visible = ShapeRange { contextFirst: 0, first: range.first - range.contextFirst,
+        last: end, contextLast: end };
+    return shapeDirectional(view font, updated, visible, paint, direction);
 }
 
-// The paragraph indices refer to the unmodified text. The input to shaping
-// may end in the visible replacement for a discretionary soft hyphen.
+// HarfBuzz keeps five Unicode scalars on each side of the item in add_utf8.
+// Send those neighbors without copying the rest of the paragraph per item.
+function contextScalars() -> i64 { return 5; }
+
+export function shapeTextRange(view font: FontSpec, source: Bytes, paint: i64,
+    first: i64, last: i64, hyphen: bool) -> TextLayout {
+    const length = byteLength(source);
+    if (first < 0 || last < first || last > length) { throw -22; }
+    let before = first;
+    let seen = 0;
+    while (before > 0 && seen < contextScalars()) {
+        before = before - 1;
+        while (before > 0 && byteAt(source, before) >= 128 && byteAt(source, before) < 192) {
+            before = before - 1;
+        }
+        seen = seen + 1;
+    }
+    let after = last;
+    seen = 0;
+    while (after < length && seen < contextScalars() && !hyphen) {
+        after = after + utf8ScalarWidth(utf8ScalarAt(source, after));
+        seen = seen + 1;
+    }
+    const range = ShapeRange { contextFirst: before, first: first, last: last, contextLast: after };
+    return shapeVisible(view font, source, range, paint, BidiDirection.Auto, hyphen);
+}
+
+function sameLevelContext(view paragraph: BidiParagraph, boundary: i64, level: i64, before: bool) -> i64 {
+    let edge = boundary;
+    let seen = 0;
+    while (seen < contextScalars()) {
+        let index = edge;
+        if (before) { index = edge - 1; }
+        if (index < 0 || index >= paragraph.length()) { break; }
+        const adjacent = paragraph.resolvedLevel(index);
+        if (adjacent !== level && adjacent !== -1) { break; }
+        if (before) { edge = index; }
+        else { edge = index + 1; }
+        seen = seen + 1;
+    }
+    return paragraph.byteOffset(edge);
+}
+
+function shapeBidiSpan(view font: FontSpec, source: Bytes, paint: i64, view paragraph: BidiParagraph,
+    span: DirectionSpan, lineFirst: i64, lineLast: i64, hyphen: bool) -> TextLayout {
+    const first = paragraph.byteOffset(span.first);
+    const last = paragraph.byteOffset(span.last);
+    let before = first;
+    let after = last;
+    if (span.first === lineFirst) { before = sameLevelContext(view paragraph, span.first, span.level, true); }
+    if (span.last === lineLast && !hyphen) {
+        after = sameLevelContext(view paragraph, span.last, span.level, false);
+    }
+    const range = ShapeRange { contextFirst: before, first: first, last: last, contextLast: after };
+    let direction = BidiDirection.LeftToRight;
+    if (span.level % 2 === 1) { direction = BidiDirection.RightToLeft; }
+    return shapeVisible(view font, source, range, paint, direction, hyphen);
+}
+
+// The paragraph and its source include the context outside the chosen line.
 export function shapeBidiLine(view font: FontSpec, source: Bytes, paint: i64,
-    view paragraph: BidiParagraph, first: i64, last: i64) -> TextLayout {
-    const text = decodeUtf8(source);
+    view paragraph: BidiParagraph, first: i64, last: i64, hyphen: bool) -> TextLayout {
     const line = paragraph.line(first, last);
     const startByte = paragraph.byteOffset(first);
     const spans = new List<DirectionSpan> (line.length());
     const spanOf = new List<i64> (line.length());
     let scalar = 0;
-    let start = 0;
+    let start = first;
     let level = -1;
     while (scalar < line.length()) {
         const current = line.level(scalar);
         if (current >= 0 && current !== level) {
             if (level >= 0) {
-                const end = paragraph.byteOffset(first + scalar) - startByte;
+                const end = first + scalar;
                 (use spans).append(DirectionSpan { first: start, last: end, level: level });
                 start = end;
             }
@@ -221,15 +299,21 @@ export function shapeBidiLine(view font: FontSpec, source: Bytes, paint: i64,
     }
     if (spans.length() === 0) {
         if (level < 0) { level = paragraph.baseLevel(); }
-        return shapeWithLevel(view font, source, paint, level);
+        return shapeBidiSpan(view font, source, paint, view paragraph,
+            DirectionSpan { first: first, last: last, level: level }, first, last, hyphen);
     }
-    (use spans).append(DirectionSpan { first: start, last: text.byteLength(), level: level });
-    const fragments = new LineFragments(source, spans.length());
+    (use spans).append(DirectionSpan { first: start, last: last, level: level });
+    const endByte = paragraph.byteOffset(last);
+    let visible = Bytes("");
+    if (hyphen) { visible = discretionaryHyphen(source, startByte, endByte); }
+    else { visible = fontTextSlice(source, startByte, endByte); }
+    const fragments = new LineFragments(visible, spans.length());
     let index = 0;
     while (index < spans.length()) {
         const span = spans.at(index);
-        const shaped = shapeWithLevel(view font, slice(source, span.first, span.last), paint, span.level);
-        (use fragments).append(view shaped, span.first);
+        const shaped = shapeBidiSpan(view font, source, paint, view paragraph,
+            span, first, last, hyphen && span.last === last);
+        (use fragments).append(view shaped, paragraph.byteOffset(span.first) - startByte);
         index = index + 1;
     }
     const order = new List<i64> (spans.length());
@@ -244,9 +328,13 @@ export function shapeBidiLine(view font: FontSpec, source: Bytes, paint: i64,
 }
 
 export function shapeTextLine(view font: FontSpec, source: Bytes, paint: i64) -> TextLayout {
-    if (paint < 0 || byteLength(source) > 65535) { throw -22; }
+    const length = byteLength(source);
+    if (paint < 0 || length > 65535) { throw -22; }
     const text = decodeUtf8(source);
-    if (!needsBidiOrdering(view text)) { return shapeDirectional(view font, source, paint, BidiDirection.Auto); }
+    if (!needsBidiOrdering(view text)) {
+        return shapeDirectional(view font, source,
+            ShapeRange { contextFirst: 0, first: 0, last: length, contextLast: length }, paint, BidiDirection.Auto);
+    }
     const paragraph = new BidiParagraph(view text, BidiDirection.Auto);
-    return shapeBidiLine(view font, source, paint, view paragraph, 0, paragraph.length());
+    return shapeBidiLine(view font, source, paint, view paragraph, 0, paragraph.length(), false);
 }
