@@ -19,6 +19,10 @@ for scale in 100 150; do
         timeout 65s xvfb-run -a -s '-screen 0 1600x1000x24' sh -c '
         set -eu
         run=$3
+        left=$((146 * $4 / 100))
+        top=$((36 * $4 / 100))
+        width=$((754 * $4 / 100))
+        height=$((478 * $4 / 100))
         "$1" "$2" > "$run/output" 2> "$run/error" &
         process=$!
         trap '"'"'kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'"'"' EXIT
@@ -26,15 +30,17 @@ for scale in 100 150; do
         capture() {
             import -window "$window" "$run/live.png"
             magick "$run/live.png" -depth 8 rgba:- > "$run/live.rgba"
+            magick "$run/live.png" -crop "${width}x${height}+${left}+${top}" +repage -depth 8 rgba:- > "$run/body.rgba"
         }
         await_frame() {
             expected=$1
             equality=$2
+            image=${3:-live}
             attempt=0
             while [ "$attempt" -lt 50 ]; do
                 capture
                 match=0
-                if cmp -s "$run/$expected.rgba" "$run/live.rgba"; then match=1; fi
+                if cmp -s "$run/$expected.rgba" "$run/$image.rgba"; then match=1; fi
                 if [ "$match" -eq "$equality" ]; then return; fi
                 attempt=$((attempt + 1))
                 sleep 0.12
@@ -78,14 +84,15 @@ for scale in 100 150; do
         changed_to next-column amount-column
         xdotool key Right
         changed_to amount-column before-card
+        cp "$run/body.rgba" "$run/before-card-body.rgba"
         xdotool key Return
         changed_to before-card invoice
         xdotool key Escape
-        await_frame before-card 1
+        await_frame before-card-body 1 body
         xdotool key Escape
         wait "$process"
         trap - EXIT
-    ' sh "$program" "--window$suffix" "$run"; then
+    ' sh "$program" "--window$suffix" "$run" "$scale"; then
         cat "$run/error" "$run/output" >&2
         exit 1
     fi

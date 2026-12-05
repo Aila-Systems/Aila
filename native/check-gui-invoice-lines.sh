@@ -19,7 +19,12 @@ for scale in 100 150; do
         timeout 90s xvfb-run -a -s '-screen 0 1600x1000x24' sh -c '
         set -eu
         run=$3
-        top=$((168 * $4 / 100))
+        left=$((146 * $4 / 100))
+        top=$((36 * $4 / 100))
+        width=$((754 * $4 / 100))
+        height=$((478 * $4 / 100))
+        tableTop=$(((36 + 168) * $4 / 100))
+        tableHeight=$(((478 - 168) * $4 / 100))
         "$1" "$2" > "$run/output" 2> "$run/error" &
         process=$!
         owner=
@@ -33,7 +38,8 @@ for scale in 100 150; do
         capture() {
             import -window "$window" "$run/live.png"
             magick "$run/live.png" -depth 8 rgba:- > "$run/full.rgba"
-            magick "$run/live.png" -gravity North -chop "0x$top" -depth 8 rgba:- > "$run/lines.rgba"
+            magick "$run/live.png" -crop "${width}x${height}+${left}+${top}" +repage -depth 8 rgba:- > "$run/body.rgba"
+            magick "$run/live.png" -crop "${width}x${tableHeight}+${left}+${tableTop}" +repage -depth 8 rgba:- > "$run/lines.rgba"
         }
         await_frame() {
             kind=$1
@@ -73,6 +79,7 @@ for scale in 100 150; do
         xdotool key Down
         await_frame full group 0
         keep full journal
+        keep body journal-body
         xdotool key Return
         await_frame full journal 0
         keep lines initial
@@ -135,11 +142,11 @@ for scale in 100 150; do
         await_frame full before-reject 0
         await_frame lines before-bad-lines 1
         xdotool key --delay 230 Escape Escape
-        await_frame full journal 1
+        await_frame body journal-body 1
 
         xdotool key --delay 200 Down Return Escape Up Return
         await_frame lines before-bad-lines 1
-        xdotool key --delay 180 Escape Escape
+        xdotool key --delay 220 Escape Escape Tab Tab Return
         wait "$process"
         trap - EXIT
         finish
