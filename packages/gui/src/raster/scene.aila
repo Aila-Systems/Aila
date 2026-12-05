@@ -1,5 +1,7 @@
 import { byteLength } from "std/bytes";
+import { GuiRect } from "../geometry.aila";
 import { PixelFrame } from "./frame.aila";
+import { GlyphMasks, glyphMaskCapacity } from "./glyph-masks.aila";
 import { samplePaint } from "./paint.aila";
 import { Scene, SceneKind } from "../scene/tree.aila";
 import { PaintKind } from "../scene/paint.aila";
@@ -15,8 +17,10 @@ record Affine { a: i64; b: i64; c: i64; d: i64; x: i64; y: i64; }
 record ClipRegion { bounds: ClipBounds; transform: Affine; }
 record LocalPoint { x: i64; y: i64; valid: bool; }
 record MappedPoint { x: i64; y: i64; }
-record GlyphPlacement { x: i64; y: i64; paint: i64; }
+record GlyphPlacement { x: i64; y: i64; paint: i64; face: i64; glyph: i64; }
+record MaskPosition { phaseX: i64; phaseY: i64; shiftX: i64; shiftY: i64; }
 record RasterScale { top: i64; bottom: i64; }
+record RasterViewport { width: i64; height: i64; scale: RasterScale; }
 record RasterArea { scale: RasterScale; damage: PixelBounds; clip: ClipBounds; transform: Affine; }
 record ClipState { direct: ClipBounds; world: ClipBounds; transformed: bool; smooth: bool; }
 record SavedClip { state: ClipState; complex: bool; }
@@ -592,12 +596,40 @@ function coverGlyphSpans(view scanline: GlyphScanline, use coverage: List<i64>,
 
 function glyphSampleRows() -> i64 { return 256; }
 
+// Shifting by scale.bottom logical pixels moves all samples by exactly
+// scale.top physical pixels, including at a fractional scale.
+function maskPosition(origin: GlyphPlacement, area: RasterArea) -> MaskPosition {
+    const period = area.scale.bottom * 65536;
+    const x = origin.x + area.transform.x;
+    const y = origin.y + area.transform.y;
+    const phaseX = (x % period + period) % period;
+    const phaseY = (y % period + period) % period;
+    return MaskPosition {
+        phaseX: phaseX, phaseY: phaseY,
+        shiftX: (x - phaseX) / period * area.scale.top,
+        shiftY: (y - phaseY) / period * area.scale.top
+    };
+}
+
+function unclippedMask(bounds: PixelBounds, area: RasterArea) -> bool {
+    const unit = area.scale.bottom * 65536;
+    const numerator = area.scale.top;
+    const limit = coordinateLimit();
+    return bounds.left >= area.damage.left && bounds.top >= area.damage.top
+        && bounds.right <= area.damage.right && bounds.bottom <= area.damage.bottom
+        && bounds.left * unit >= maximum(area.clip.left, area.transform.x - limit) * numerator
+        && bounds.top * unit >= maximum(area.clip.top, area.transform.y - limit) * numerator
+        && bounds.right * unit <= minimum(area.clip.right, area.transform.x + limit + 1) * numerator
+        && bounds.bottom * unit <= minimum(area.clip.bottom, area.transform.y + limit + 1) * numerator;
+}
+
 class GlyphRasterScratch {
     scanline: GlyphScanline;
     scanlines: GlyphScanlines;
     sampleRows: List<i64>;
     coverage: List<i64>;
     columns: List<i64>;
+    masks: GlyphMasks;
     crossingCapacity: i64;
     columnCapacity: i64;
 
@@ -607,8 +639,47 @@ class GlyphRasterScratch {
         self.sampleRows = new List<i64> (glyphSampleRows());
         self.coverage = new List<i64> (width);
         self.columns = new List<i64> (width * 4);
+        self.masks = new GlyphMasks();
         self.crossingCapacity = edges;
         self.columnCapacity = width;
+    }
+
+    public method maskFace(use self, file: Bytes, faceIndex: i64, size: i64) -> i64 {
+        return (use self.masks).face(file, faceIndex, size);
+    }
+
+    public method clearMasks(use self) { (use self.masks).clear(); }
+
+    public method paintCached(use self, view scene: Scene, origin: GlyphPlacement, use frame: PixelFrame,
+        area: RasterArea, view clips: List<ClipRegion>) -> bool {
+        if (origin.face < 0 || !isTranslation(area.transform) || clips.length() !== 0
+            || scene.paintKind(origin.paint) !== PaintKind.Solid) { return false; }
+        const position = maskPosition(origin, area);
+        const slot = self.masks.find(origin.face, origin.glyph, position.phaseX, position.phaseY);
+        if (slot < 0) { return false; }
+        const mask = self.masks.bounds(slot);
+        const left = mask.x() + position.shiftX;
+        const top = mask.y() + position.shiftY;
+        const bounds = PixelBounds { left: left, top: top, right: left + mask.w(), bottom: top + mask.h() };
+        if (!unclippedMask(bounds, area)) { return false; }
+
+        const color = scene.paintColor(origin.paint);
+        const alpha = color % 256;
+        let offset = self.masks.sampleOffset(slot);
+        let y = top;
+        while (y < bounds.bottom) {
+            let x = left;
+            while (x < bounds.right) {
+                const covered = (use self.masks).sample(offset);
+                if (covered > 0) {
+                    (use frame).blend(x, y, color - alpha + (alpha * covered + 8) / 16);
+                }
+                x = x + 1;
+                offset = offset + 1;
+            }
+            y = y + 1;
+        }
+        return true;
     }
 
     method prepareScanlines(use self, view path: GlyphPath,
@@ -675,10 +746,27 @@ class GlyphRasterScratch {
         let startSample = 0;
         let endSample = 0;
         let scannedRows = false;
+        let maskOffset = -1;
         if (spans) {
             startSample = maximum(pixelLeft * 4, firstSampleAt(maximum(world.left, transform.x - limit), scale));
             endSample = minimum(pixelRight * 4, firstSampleAt(minimum(world.right, transform.x + limit + 1), scale));
             scannedRows = (use self).prepareScanlines(view path, pixelTop, pixelBottom, origin.y + transform.y, scale);
+            if (origin.face >= 0 && scene.paintKind(origin.paint) === PaintKind.Solid
+                && width * (pixelBottom - pixelTop) <= glyphMaskCapacity()
+                && topLeft.x >= 0 && topLeft.y >= 0
+                && pixelLeft === topLeft.x * scale.top / denominator
+                && pixelTop === topLeft.y * scale.top / denominator
+                && pixelRight === (bottomRight.x * scale.top + denominator - 1) / denominator
+                && pixelBottom === (bottomRight.y * scale.top + denominator - 1) / denominator
+                && unclippedMask(PixelBounds {
+                    left: pixelLeft, top: pixelTop, right: pixelRight, bottom: pixelBottom
+                }, area)) {
+                const position = maskPosition(origin, area);
+                const bounds = new GuiRect(pixelLeft - position.shiftX, pixelTop - position.shiftY,
+                    width, pixelBottom - pixelTop);
+                maskOffset = (use self.masks).begin(origin.face, origin.glyph,
+                    position.phaseX, position.phaseY, view bounds);
+            }
         }
         let px = pixelLeft;
         while (px < pixelRight) {
@@ -756,6 +844,9 @@ class GlyphRasterScratch {
                 }
                 subY = subY + 1;
             }
+            if (maskOffset >= 0) {
+                (use self.masks).writeRow(maskOffset + (py - pixelTop) * width, view self.coverage);
+            }
             px = pixelLeft;
             while (px < pixelRight) {
                 const column = px - pixelLeft;
@@ -792,6 +883,7 @@ function runOutlines(view scene: Scene, run: i64, view font: FontSpec,
 function drawOutline(view scene: Scene, view outline: GlyphOutline, origin: GlyphPlacement,
     use frame: PixelFrame, area: RasterArea, view clips: List<ClipRegion>,
     use path: GlyphPath, use scratch: GlyphRasterScratch) {
+    if ((use scratch).paintCached(view scene, origin, use frame, area, view clips)) { return; }
     if (outline.length() * 16 <= path.capacity()) {
         flattenGlyphInto(view outline, use path);
         (use scratch).draw(view scene, view path, origin, use frame, area, view clips);
@@ -812,6 +904,7 @@ function drawText(view scene: Scene, command: i64, use frame: PixelFrame,
     while (run < runEnd) {
         const font = new FontSpec(scene.runRequestedFamily(run), scene.runWeight(run),
             scene.runItalic(run), scene.runSize(run), scene.runLineHeight(run));
+        const face = (use scratch).maskFace(scene.runFacePath(run), scene.runFaceIndex(run), scene.runSize(run));
         let glyph = scene.runFirstGlyph(run);
         const glyphEnd = glyph + scene.runGlyphCount(run);
         while (glyph < glyphEnd) {
@@ -832,7 +925,7 @@ function drawText(view scene: Scene, command: i64, use frame: PixelFrame,
                 const origin = GlyphPlacement {
                     x: scene.x(command) + scene.glyphX(glyph),
                     y: scene.y(command) + scene.lineBaseline(line) + scene.glyphY(glyph),
-                    paint: scene.runPaint(run)
+                    paint: scene.runPaint(run), face: face, glyph: scene.glyphId(glyph)
                 };
                 if ((use batch).nextInto(use outline)) {
                     drawOutline(view scene, view outline, origin, use frame, area, view clips,
@@ -890,88 +983,6 @@ function prepareTransforms(view scene: Scene, logicalWidth: i64, logicalHeight: 
     return give transforms;
 }
 
-function renderPreparedScene(view scene: Scene, use frame: PixelFrame,
-    view transforms: List<Affine>, logicalWidth: i64, logicalHeight: i64,
-    scale: RasterScale, damage: PixelBounds, reset: bool) {
-    const scaleTop = scale.top;
-    const scaleBottom = scale.bottom;
-    if (damage.left === damage.right || damage.top === damage.bottom) { return; }
-    (use frame).setTextCaret(0, 0, 0, 0);
-    if (reset) { (use frame).clearRect(damage.left, damage.top, damage.right, damage.bottom); }
-    const clipStack = new List<SavedClip> (scene.length());
-    const clips = new List<ClipRegion> (scene.length());
-    // Reuse storage for ordinary glyphs across the scene. The draw path
-    // allocates larger storage on demand for oversized or transformed glyphs.
-    const outline = new GlyphOutline(64);
-    const path = new GlyphPath(1024);
-    const glyphScratch = new GlyphRasterScratch(64, 1024);
-    const limit = coordinateLimit();
-    let mask = ClipState {
-        direct: ClipBounds { left: 0, top: 0, right: logicalWidth * 65536, bottom: logicalHeight * 65536 },
-        world: ClipBounds { left: -limit, top: -limit, right: limit + 1, bottom: limit + 1 },
-        transformed: false, smooth: false
-    };
-    let index = 0;
-    const caret = scene.textCaretCommand();
-    while (index < scene.length()) {
-        const kind = scene.kind(index);
-        const transform = transforms.at(index);
-        if (kind === SceneKind.PushClip) {
-            const bounds = ClipBounds {
-                left: scene.x(index), top: scene.y(index),
-                right: scene.x(index) + scene.width(index), bottom: scene.y(index) + scene.height(index)
-            };
-            const untransformed = isIdentity(transform);
-            const complex = !isTranslation(transform);
-            (use clipStack).append(SavedClip { state: mask, complex: complex });
-            let direct = mask.direct;
-            let world = mask.world;
-            if (untransformed) { direct = intersection(direct, bounds); }
-            if (complex) { (use clips).append(ClipRegion { bounds: bounds, transform: transform }); }
-            else { world = intersection(world, translatedClip(bounds, transform)); }
-            mask = ClipState {
-                direct: direct, world: world, transformed: mask.transformed || !untransformed,
-                smooth: mask.smooth || !pixelAlignedTranslation(transform, scaleTop, scaleBottom)
-            };
-        } else if (kind === SceneKind.PopClip) {
-            const saved = clipStack.at(clipStack.length() - 1);
-            if (saved.complex) { (use clips).pop(); }
-            mask = saved.state;
-            (use clipStack).pop();
-        } else if (kind === SceneKind.PushTransform || kind === SceneKind.PopTransform) {
-            // The preflight pass already selected the active matrix.
-        } else if (kind === SceneKind.DrawText) {
-            drawText(view scene, index, use frame, view clips,
-                RasterArea { scale: scale, damage: damage, clip: mask.world, transform: transform },
-                use outline, use path, use glyphScratch);
-        } else {
-            if (index === caret) {
-                trackTextCaret(view scene, index, use frame, scale, transform, mask.world, view clips);
-            }
-            if (isIdentity(transform) && !mask.transformed) {
-                drawRect(view scene, index, use frame, scaleTop, scaleBottom, mask.direct, damage);
-            } else {
-                drawMappedRect(view scene, index, use frame, scale,
-                    transform, view clips, mask, damage);
-            }
-        }
-        index = index + 1;
-    }
-}
-
-// Rectangles, miter/bevel/round rectangular borders, gradients, source-over
-// alpha, affine transforms, nested clips and positioned glyph outlines.
-export function rasterSceneExact(view scene: Scene, logicalWidth: i64, logicalHeight: i64,
-    scaleTop: i64, scaleBottom: i64, pixelWidth: i64, pixelHeight: i64) -> PixelFrame {
-    const transforms = prepareTransforms(view scene, logicalWidth, logicalHeight,
-        scaleTop, scaleBottom, pixelWidth, pixelHeight);
-    const frame = new PixelFrame(pixelWidth, pixelHeight);
-    renderPreparedScene(view scene, use frame, view transforms, logicalWidth, logicalHeight,
-        RasterScale { top: scaleTop, bottom: scaleBottom }, PixelBounds { left: 0, top: 0,
-            right: pixelWidth, bottom: pixelHeight }, false);
-    return give frame;
-}
-
 function startsWithBackground(view scene: Scene, width: i64, height: i64) -> bool {
     if (scene.length() === 0 || scene.kind(0) !== SceneKind.FillRect) { return false; }
     const paint = scene.paint(0);
@@ -980,16 +991,140 @@ function startsWithBackground(view scene: Scene, width: i64, height: i64) -> boo
         && scene.x(0) + scene.width(0) >= width * 65536 && scene.y(0) + scene.height(0) >= height * 65536;
 }
 
+// Reuse working storage across frames while resolving the current scene's
+// font faces and coverage again on every draw.
+export class SceneRasterizer {
+    outline: GlyphOutline;
+    path: GlyphPath;
+    scratch: GlyphRasterScratch;
+
+    init() {
+        self.outline = new GlyphOutline(64);
+        self.path = new GlyphPath(1024);
+        self.scratch = new GlyphRasterScratch(64, 1024);
+    }
+
+    method renderPrepared(use self, view scene: Scene, use frame: PixelFrame,
+        view transforms: List<Affine>, viewport: RasterViewport, damage: PixelBounds, reset: bool) io {
+        const scale = viewport.scale;
+        const scaleTop = scale.top;
+        const scaleBottom = scale.bottom;
+        if (damage.left === damage.right || damage.top === damage.bottom) { return; }
+        (use frame).setTextCaret(0, 0, 0, 0);
+        if (reset) { (use frame).clearRect(damage.left, damage.top, damage.right, damage.bottom); }
+        const clipStack = new List<SavedClip> (scene.length());
+        const clips = new List<ClipRegion> (scene.length());
+        (use self.scratch).clearMasks();
+        const limit = coordinateLimit();
+        let mask = ClipState {
+            direct: ClipBounds { left: 0, top: 0, right: viewport.width * 65536, bottom: viewport.height * 65536 },
+            world: ClipBounds { left: -limit, top: -limit, right: limit + 1, bottom: limit + 1 },
+            transformed: false, smooth: false
+        };
+        let index = 0;
+        const caret = scene.textCaretCommand();
+        while (index < scene.length()) {
+            const kind = scene.kind(index);
+            const transform = transforms.at(index);
+            if (kind === SceneKind.PushClip) {
+                const bounds = ClipBounds {
+                    left: scene.x(index), top: scene.y(index),
+                    right: scene.x(index) + scene.width(index), bottom: scene.y(index) + scene.height(index)
+                };
+                const untransformed = isIdentity(transform);
+                const complex = !isTranslation(transform);
+                (use clipStack).append(SavedClip { state: mask, complex: complex });
+                let direct = mask.direct;
+                let world = mask.world;
+                if (untransformed) { direct = intersection(direct, bounds); }
+                if (complex) { (use clips).append(ClipRegion { bounds: bounds, transform: transform }); }
+                else { world = intersection(world, translatedClip(bounds, transform)); }
+                mask = ClipState {
+                    direct: direct, world: world, transformed: mask.transformed || !untransformed,
+                    smooth: mask.smooth || !pixelAlignedTranslation(transform, scaleTop, scaleBottom)
+                };
+            } else if (kind === SceneKind.PopClip) {
+                const saved = clipStack.at(clipStack.length() - 1);
+                if (saved.complex) { (use clips).pop(); }
+                mask = saved.state;
+                (use clipStack).pop();
+            } else if (kind === SceneKind.PushTransform || kind === SceneKind.PopTransform) {
+                // The preflight pass already selected the active matrix.
+            } else if (kind === SceneKind.DrawText) {
+                drawText(view scene, index, use frame, view clips,
+                    RasterArea { scale: scale, damage: damage, clip: mask.world, transform: transform },
+                    use self.outline, use self.path, use self.scratch);
+            } else {
+                if (index === caret) {
+                    trackTextCaret(view scene, index, use frame, scale, transform, mask.world, view clips);
+                }
+                if (isIdentity(transform) && !mask.transformed) {
+                    drawRect(view scene, index, use frame, scaleTop, scaleBottom, mask.direct, damage);
+                } else {
+                    drawMappedRect(view scene, index, use frame, scale,
+                        transform, view clips, mask, damage);
+                }
+            }
+            index = index + 1;
+        }
+    }
+
+    public method drawExact(use self, view scene: Scene, logicalWidth: i64, logicalHeight: i64,
+        scaleTop: i64, scaleBottom: i64, pixelWidth: i64, pixelHeight: i64) -> PixelFrame io {
+        const transforms = prepareTransforms(view scene, logicalWidth, logicalHeight,
+            scaleTop, scaleBottom, pixelWidth, pixelHeight);
+        const frame = new PixelFrame(pixelWidth, pixelHeight);
+        (use self).renderPrepared(view scene, use frame, view transforms,
+            RasterViewport { width: logicalWidth, height: logicalHeight,
+                scale: RasterScale { top: scaleTop, bottom: scaleBottom } },
+            PixelBounds { left: 0, top: 0, right: pixelWidth, bottom: pixelHeight }, false);
+        return give frame;
+    }
+
+    public method drawInto(use self, view scene: Scene, use frame: PixelFrame,
+        logicalWidth: i64, logicalHeight: i64, scaleTop: i64, scaleBottom: i64) io {
+        const width = frame.width();
+        const height = frame.height();
+        const transforms = prepareTransforms(view scene, logicalWidth, logicalHeight,
+            scaleTop, scaleBottom, width, height);
+        const reset = !startsWithBackground(view scene, logicalWidth, logicalHeight);
+        (use self).renderPrepared(view scene, use frame, view transforms,
+            RasterViewport { width: logicalWidth, height: logicalHeight,
+                scale: RasterScale { top: scaleTop, bottom: scaleBottom } },
+            PixelBounds { left: 0, top: 0, right: width, bottom: height }, reset);
+    }
+
+    public method drawRegion(use self, view scene: Scene, use frame: PixelFrame,
+        logicalWidth: i64, logicalHeight: i64, scaleTop: i64, scaleBottom: i64,
+        view region: PixelRegion) io {
+        const left = region.left();
+        const top = region.top();
+        const right = region.right();
+        const bottom = region.bottom();
+        if (left < 0 || top < 0 || right > frame.width() || bottom > frame.height()
+            || left > right || top > bottom) { throw -22; }
+        const transforms = prepareTransforms(view scene, logicalWidth, logicalHeight,
+            scaleTop, scaleBottom, frame.width(), frame.height());
+        (use self).renderPrepared(view scene, use frame, view transforms,
+            RasterViewport { width: logicalWidth, height: logicalHeight,
+                scale: RasterScale { top: scaleTop, bottom: scaleBottom } },
+            PixelBounds { left: left, top: top, right: right, bottom: bottom }, true);
+    }
+}
+
+// Rectangles, miter/bevel/round rectangular borders, gradients, source-over
+// alpha, affine transforms, nested clips and positioned glyph outlines.
+export function rasterSceneExact(view scene: Scene, logicalWidth: i64, logicalHeight: i64,
+    scaleTop: i64, scaleBottom: i64, pixelWidth: i64, pixelHeight: i64) -> PixelFrame {
+    const renderer = new SceneRasterizer();
+    return (use renderer).drawExact(view scene, logicalWidth, logicalHeight, scaleTop, scaleBottom,
+        pixelWidth, pixelHeight);
+}
+
 export function rasterSceneInto(view scene: Scene, use frame: PixelFrame,
     logicalWidth: i64, logicalHeight: i64, scaleTop: i64, scaleBottom: i64) {
-    const width = frame.width();
-    const height = frame.height();
-    const transforms = prepareTransforms(view scene, logicalWidth, logicalHeight,
-        scaleTop, scaleBottom, width, height);
-    const reset = !startsWithBackground(view scene, logicalWidth, logicalHeight);
-    renderPreparedScene(view scene, use frame, view transforms, logicalWidth, logicalHeight,
-        RasterScale { top: scaleTop, bottom: scaleBottom },
-        PixelBounds { left: 0, top: 0, right: width, bottom: height }, reset);
+    const renderer = new SceneRasterizer();
+    (use renderer).drawInto(view scene, use frame, logicalWidth, logicalHeight, scaleTop, scaleBottom);
 }
 
 // Redraw the current scene inside a physical pixel rectangle. The caller
@@ -997,17 +1132,9 @@ export function rasterSceneInto(view scene: Scene, use frame: PixelFrame,
 export function rasterSceneRegion(view scene: Scene, use frame: PixelFrame,
     logicalWidth: i64, logicalHeight: i64, scaleTop: i64, scaleBottom: i64,
     view region: PixelRegion) {
-    const left = region.left();
-    const top = region.top();
-    const right = region.right();
-    const bottom = region.bottom();
-    if (left < 0 || top < 0 || right > frame.width() || bottom > frame.height()
-        || left > right || top > bottom) { throw -22; }
-    const transforms = prepareTransforms(view scene, logicalWidth, logicalHeight,
-        scaleTop, scaleBottom, frame.width(), frame.height());
-    renderPreparedScene(view scene, use frame, view transforms, logicalWidth, logicalHeight,
-        RasterScale { top: scaleTop, bottom: scaleBottom }, PixelBounds { left: left, top: top,
-            right: right, bottom: bottom }, true);
+    const renderer = new SceneRasterizer();
+    (use renderer).drawRegion(view scene, use frame, logicalWidth, logicalHeight, scaleTop, scaleBottom,
+        view region);
 }
 
 export function rasterScene(view scene: Scene, logicalWidth: i64, logicalHeight: i64,
