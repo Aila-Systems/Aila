@@ -201,6 +201,12 @@ if (word.byteLength() !== 4 || word.scalarLength() !== 2) { fail(); }
 
 Таблицы обновляются командой `python3 native/generate-grapheme-properties.py ПУТЬ_К_UCD`, где каталог содержит `auxiliary/GraphemeBreakProperty.txt`, `DerivedCoreProperties.txt` и `emoji/emoji-data.txt`. Команда `python3 native/check-unicode-graphemes.py ПУТЬ_К_UCD/auxiliary/GraphemeBreakTest.txt` сверяет границы с официальными примерами той же версии. [Лицензия данных Unicode](third-party/Unicode-LICENSE.txt)
 
+### Перенос строк
+
+`std/line-break` экспортирует `LineBreaks(view text)` для проверенной строки UTF-8. `count()` возвращает число допустимых границ, `at(index)` — смещение следующей строки, `mandatory(index)` отличает обязательный разрыв. `contentEnd(index)` возвращает конец текста строки перед разделителем. Для `CRLF` он указывает на `CR`, а `at(index)` — после `LF`. Конец строки всегда обязательный, у пустого текста он находится на смещении 0. Применяется алгоритм по умолчанию для Unicode 17.0.0. [UAX #14](https://www.unicode.org/reports/tr14/tr14-55.html)
+
+Таблицы обновляются командой `python3 native/generate-line-break-properties.py ПУТЬ_К_UCD`. Нужны `LineBreak.txt`, `EastAsianWidth.txt`, `UnicodeData.txt` и `emoji/emoji-data.txt`. Команда `python3 native/check-unicode-line-breaks.py ПУТЬ_К_UCD/auxiliary/LineBreakTest.txt` сверяет границы с официальными примерами той же версии. Обязательные разрывы и смещения содержимого отдельно проверяет [тест stdlib](tests/line-break.aila). [Набор проверок Unicode](https://www.unicode.org/Public/17.0.0/ucd/auxiliary/LineBreakTest.txt) · [Лицензия данных Unicode](third-party/Unicode-LICENSE.txt)
+
 ## Целые числа
 
 `std/u64` расширяет встроенный `u64`. Есть семейства checked, wrapping, saturating и overflowing, возведение в степень, сдвиги, циклические сдвиги, обращение битов, подсчёт битов, логарифм, целый квадратный корень, перенос и заём для многословной арифметики. Проверяемые операции возвращают `Option`, а операции с флагом переполнения возвращают число и `bool`. `tryParseU64` и `tryParseU64Radix` возвращают `Result<u64, i64>`. Десятичный и шестнадцатеричный вывод и преобразование в восемь байтов обрабатывают весь диапазон от нуля до `18446744073709551615`. [Тесты `std/u64`](tests/u64.aila) · [Операции Rust `u64`](https://doc.rust-lang.org/std/primitive.u64.html)
