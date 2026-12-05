@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 #include <pthread.h>
+#include "window-timers.h"
 
 typedef struct CairoSurface CairoSurface;
 typedef struct CairoContext CairoContext;
@@ -288,10 +289,6 @@ typedef struct {
     char text[4096];
 } WindowEvent;
 
-typedef struct {
-    uint32_t id, source_id;
-} WindowTimer;
-
 static struct {
     GtkWidget *window;
     GtkWidget *area;
@@ -301,13 +298,12 @@ static struct {
     uint8_t *display;
     size_t display_size;
     WindowEvent events[64];
-    WindowTimer timers[64];
     unsigned head, length;
     int overflow, destroyed, paint_error;
 } session;
 
 static uint32_t next_window_id;
-static uint32_t next_timer_id;
+static GuiTimers timers;
 
 static uint64_t now_millis(void)
 {
@@ -371,6 +367,7 @@ static void on_destroy(GtkWidget *window, void *data)
     (void)window;
     (void)data;
     session.destroyed = 1;
+    gui_timers_clear(&timers, gtk.source_remove);
     queue_event((WindowEvent){ .kind = EVENT_CLOSED });
 }
 
@@ -611,16 +608,9 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     return (int64_t)length;
 }
 
-static int timer_fired(void *data)
+static void emit_timer(uint32_t id)
 {
-    WindowTimer *timer = data;
-    if (timer->source_id) {
-        uint32_t id = timer->id;
-        timer->id = 0;
-        timer->source_id = 0;
-        queue_event((WindowEvent){ .kind = EVENT_TIMER_FIRED, .detail = id });
-    }
-    return 0;
+    queue_event((WindowEvent){ .kind = EVENT_TIMER_FIRED, .detail = id });
 }
 
 static int64_t start_timer(const uint8_t *input, size_t count, uint8_t *output, size_t capacity)
@@ -629,19 +619,11 @@ static int64_t start_timer(const uint8_t *input, size_t count, uint8_t *output, 
     const uint8_t *cursor = input + 1;
     const uint8_t *end = input + count;
     uint32_t delay;
-    if (!read_u32(&cursor, end, &delay) || cursor != end || delay < 1
-        || delay > 600000 || capacity < 4) return -EINVAL;
-    for (size_t index = 0; index < 64; ++index) {
-        WindowTimer *timer = &session.timers[index];
-        if (timer->source_id) continue;
-        timer->id = ++next_timer_id;
-        timer->source_id = gtk.timeout_add(delay, timer_fired, timer);
-        if (!timer->source_id) { timer->id = 0; return -ENOMEM; }
-        uint8_t *out = output;
-        write_u32(&out, timer->id);
-        return 4;
-    }
-    return -ENOSPC;
+    if (!read_u32(&cursor, end, &delay) || cursor != end || capacity < 4) return -EINVAL;
+    const int64_t id = gui_timer_start(&timers, delay, gtk.timeout_add, emit_timer);
+    if (id < 0) return id;
+    write_u32(&output, (uint32_t)id);
+    return 4;
 }
 
 static int64_t cancel_timer(const uint8_t *input, size_t count)
@@ -650,16 +632,8 @@ static int64_t cancel_timer(const uint8_t *input, size_t count)
     const uint8_t *cursor = input + 1;
     const uint8_t *end = input + count;
     uint32_t id;
-    if (!read_u32(&cursor, end, &id) || cursor != end || id == 0) return -EINVAL;
-    for (size_t index = 0; index < 64; ++index) {
-        WindowTimer *timer = &session.timers[index];
-        if (timer->id != id || !timer->source_id) continue;
-        gtk.source_remove(timer->source_id);
-        timer->id = 0;
-        timer->source_id = 0;
-        return 0;
-    }
-    return -ENOENT;
+    if (!read_u32(&cursor, end, &id) || cursor != end) return -EINVAL;
+    return gui_timer_cancel(&timers, id, gtk.source_remove);
 }
 
 static GtkClipboard *clipboard(void)
@@ -699,8 +673,7 @@ static int64_t get_clipboard(uint8_t *output, size_t capacity)
 static int64_t close_window(void)
 {
     if (!session.window) return 0;
-    for (size_t index = 0; index < 64; ++index)
-        if (session.timers[index].source_id) gtk.source_remove(session.timers[index].source_id);
+    gui_timers_clear(&timers, gtk.source_remove);
     GtkWidget *window = session.window;
     session.window = NULL;
     gtk.im_focus_out(session.im);

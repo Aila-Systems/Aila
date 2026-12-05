@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "window-timers.h"
 
 typedef struct GtkWidget GtkWidget;
 typedef struct GdkWindow GdkWindow;
@@ -23,13 +24,13 @@ enum { WINDOW_OPEN = 1, WINDOW_PRESENT = 2, WINDOW_PUMP = 3,
     WINDOW_CLIPBOARD_GET = 9, WINDOW_MINIMIZE = 10,
     WINDOW_MAXIMIZE = 11, WINDOW_RESTORE = 12,
     WINDOW_BEGIN_MOVE = 13, WINDOW_BEGIN_RESIZE = 14,
-    WINDOW_STATE = 15 };
+    WINDOW_STATE = 15, WINDOW_START_TIMER = 16, WINDOW_CANCEL_TIMER = 17 };
 enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3,
     EVENT_POINTER_DOWN = 4, EVENT_POINTER_UP = 5, EVENT_KEY_DOWN = 6,
     EVENT_KEY_UP = 7, EVENT_TEXT_COMMITTED = 8, EVENT_CLOSE_REQUESTED = 9,
     EVENT_CLOSED = 10, EVENT_COMPOSITION_CHANGED = 11,
     EVENT_COMPOSITION_ENDED = 12, EVENT_FOCUS_ENTERED = 13,
-    EVENT_FOCUS_LEFT = 14 };
+    EVENT_FOCUS_LEFT = 14, EVENT_TIMER_FIRED = 15 };
 enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9,
     KEY_EVENTS = 1 << 10 | 1 << 11, FOCUS_EVENTS = 1 << 14 };
 
@@ -79,6 +80,8 @@ static struct {
     int (*widget_get_allocated_height)(GtkWidget *);
     int (*widget_get_scale_factor)(GtkWidget *);
     int (*main_iteration_do)(int);
+    GuiTimeoutAdd timeout_add;
+    GuiSourceRemove source_remove;
     void (*window_process_updates)(GdkWindow *, int);
     unsigned long (*wayland_window_get_type)(void);
     void (*wayland_window_announce_csd)(GdkWindow *);
@@ -144,6 +147,7 @@ static struct {
     int destroyed;
 } session;
 static uint32_t next_window_id;
+static GuiTimers timers;
 
 static int load_api(void)
 {
@@ -190,6 +194,8 @@ static int load_api(void)
     LOAD(widget_get_allocated_height, gtk, "gtk_widget_get_allocated_height");
     LOAD(widget_get_scale_factor, gtk, "gtk_widget_get_scale_factor");
     LOAD(main_iteration_do, gtk, "gtk_main_iteration_do");
+    LOAD(timeout_add, glib, "g_timeout_add");
+    LOAD(source_remove, glib, "g_source_remove");
     LOAD(window_process_updates, gdk, "gdk_window_process_updates");
     api.wayland_window_get_type = dlsym(gdk, "gdk_wayland_window_get_type");
     api.wayland_window_announce_csd = dlsym(gdk, "gdk_wayland_window_announce_csd");
@@ -370,7 +376,13 @@ static void on_destroy(GtkWidget *window, void *data)
     (void)window;
     (void)data;
     session.destroyed = 1;
+    gui_timers_clear(&timers, api.source_remove);
     queue_event((WindowEvent){ .kind = EVENT_CLOSED });
+}
+
+static void emit_timer(uint32_t id)
+{
+    queue_event((WindowEvent){ .kind = EVENT_TIMER_FIRED, .detail = id });
 }
 
 static int on_key(GtkWidget *window, GdkEvent *input, void *data)
@@ -822,6 +834,18 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
         output[0] = !!(flags & (1 << 1));
         output[1] = !!(flags & (1 << 2));
         return 2;
+    }
+    if (input[0] == WINDOW_START_TIMER && count == 5) {
+        if (!session.window || session.destroyed) return -EBADF;
+        if (capacity < 4) return -EINVAL;
+        const int64_t id = gui_timer_start(&timers, get_u32(input + 1), api.timeout_add, emit_timer);
+        if (id < 0) return id;
+        put_u32(output, (uint32_t)id);
+        return 4;
+    }
+    if (input[0] == WINDOW_CANCEL_TIMER && count == 5) {
+        if (!session.window) return -EBADF;
+        return gui_timer_cancel(&timers, get_u32(input + 1), api.source_remove);
     }
     return -EINVAL;
 }

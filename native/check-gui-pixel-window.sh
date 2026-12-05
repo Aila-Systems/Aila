@@ -67,3 +67,62 @@ env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
 [ ! -s "$work/close.err" ]
 grep -Fxq 'PIXEL INPUT PASS' "$work/close.out"
 printf 'PASS GUI pixel window close request: GTK action, Aila event\n'
+
+mkdir -p "$work/timer/src"
+cat > "$work/timer/aila.toml" <<TOML
+[package]
+name = "pixel-timer"
+version = "0.1.0"
+mode = "safe"
+trusted-adapters = ["std/ffi-bytes", "std/bytes"]
+[dependencies]
+gui = { path = "$PWD/packages/gui" }
+TOML
+cat > "$work/timer/src/main.aila" <<'AILA'
+import { GuiEventKind, PixelWindow } from "gui";
+
+function expectTimer(use window: PixelWindow, id: i64) {
+    let waiting = true;
+    while (waiting) {
+        const event = (use window).next();
+        if (event.kind() === GuiEventKind.TimerFired) {
+            if (event.detail() !== id || event.windowId() !== window.id()) { fail(); }
+            waiting = false;
+        }
+    }
+}
+
+function expectInactiveTimer(use window: PixelWindow, id: i64) {
+    let missing = false;
+    try { (use window).cancelTimer(id); }
+    catch (reason) { if (reason !== -2) { throw reason; } missing = true; }
+    if (!missing) { fail(); }
+}
+
+const window = new PixelWindow();
+(use window).open(64, 48, Bytes("Aila timer probe"));
+const cancelled = (use window).startTimer(15);
+(use window).cancelTimer(cancelled);
+expectInactiveTimer(use window, cancelled);
+const first = (use window).startTimer(60);
+expectTimer(use window, first);
+expectInactiveTimer(use window, first);
+const pendingAtClose = (use window).startTimer(15);
+const firstWindow = window.id();
+(use window).close();
+(use window).open(64, 48, Bytes("Aila timer reopened"));
+if (window.id() === firstWindow) { fail(); }
+expectInactiveTimer(use window, pendingAtClose);
+const last = (use window).startTimer(60);
+if (last <= pendingAtClose) { fail(); }
+expectTimer(use window, last);
+(use window).close();
+write("PIXEL TIMER PASS\n");
+AILA
+native/aila build --manifest-path "$work/timer/aila.toml"
+env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
+    timeout 20s xvfb-run -a "$work/timer/target/debug/pixel-timer" \
+    > "$work/timer.out" 2> "$work/timer.err"
+[ ! -s "$work/timer.err" ]
+grep -Fxq 'PIXEL TIMER PASS' "$work/timer.out"
+printf 'PASS GUI pixel window timers: one shot, cancel, close and reopen\n'
