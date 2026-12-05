@@ -1,4 +1,4 @@
-import { appendBytesRange, byteLength, freeze } from "std/bytes";
+import { appendBytes, appendBytesRange, byteAt, byteLength, freeze } from "std/bytes";
 import { GraphemeBoundaries } from "std/grapheme";
 import { LineBreaks, allowsEmergencyLineBreak } from "std/line-break";
 import { String, decodeUtf8, utf8ScalarWidth } from "std/string";
@@ -6,11 +6,28 @@ import { FontSpec } from "./spec.aila";
 import { GlyphRun, TextLayout } from "./layout.aila";
 import { shapeTextLine } from "./shaping.aila";
 
-record LineSpan { first: i64; last: i64; }
+record LineSpan { first: i64; last: i64; showHyphen: bool; }
+record WordRange { first: i64; last: i64; paragraphEnd: i64; }
 
 function slice(source: Bytes, first: i64, last: i64) -> Bytes {
     const output = Buffer.bytes(last - first);
     appendBytesRange(use output, source, first, last - first);
+    return freeze(give output);
+}
+
+function showSoftHyphen(source: Bytes, first: i64, last: i64, paragraphEnd: i64) -> bool {
+    // U+00AD occupies two UTF-8 bytes and is visible only at a chosen soft break.
+    return last - first >= 2 && last < paragraphEnd
+        && byteAt(source, last - 2) === 0xc2 && byteAt(source, last - 1) === 0xad;
+}
+
+function lineText(source: Bytes, first: i64, last: i64, showHyphen: bool) -> Bytes {
+    if (!showHyphen) { return slice(source, first, last); }
+    const hyphen = Bytes("‐");
+    const prefix = last - first - 2;
+    const output = Buffer.bytes(prefix + byteLength(hyphen));
+    appendBytesRange(use output, source, first, prefix);
+    appendBytes(use output, hyphen);
     return freeze(give output);
 }
 
@@ -28,7 +45,9 @@ function clusterBoundary(view shaped: TextLayout, offset: i64) -> bool {
 }
 
 function fitLongWord(view font: FontSpec, source: Bytes, view text: String,
-    view boundaries: GraphemeBoundaries, first: i64, end: i64, paint: i64, limit: i64) -> i64 {
+    view boundaries: GraphemeBoundaries, range: WordRange, paint: i64, limit: i64) -> i64 {
+    const first = range.first;
+    const end = range.last;
     const whole = shapeTextLine(view font, slice(source, first, end), paint);
     let cursor = first;
     let best = first;
@@ -45,12 +64,13 @@ function fitLongWord(view font: FontSpec, source: Bytes, view text: String,
             if (boundaries.at(grapheme) !== cursor
                 || !clusterBoundary(view whole, cursor - first)) { continue; }
             const firstInGrapheme = text.scalarAt(boundaries.at(grapheme - 1));
-            if (!allowsEmergencyLineBreak(previous, next)
+            if (next === 0xad || !allowsEmergencyLineBreak(previous, next)
                 || (firstInGrapheme !== previous && !allowsEmergencyLineBreak(firstInGrapheme, next))) {
                 continue;
             }
         }
-        const candidate = shapeTextLine(view font, slice(source, first, cursor), paint);
+        const showHyphen = showSoftHyphen(source, first, cursor, range.paragraphEnd);
+        const candidate = shapeTextLine(view font, lineText(source, first, cursor, showHyphen), paint);
         if (candidate.width() > limit && best > first) { break; }
         best = cursor;
         if (candidate.width() > limit) { break; }
@@ -76,7 +96,7 @@ export function shapeTextWrapped(view font: FontSpec, source: Bytes,
         while (!lineBreaks.mandatory(lastBreak)) { lastBreak = lastBreak + 1; }
         const paragraphEnd = lineBreaks.contentEnd(lastBreak);
         if (paragraphStart === paragraphEnd) {
-            (use spans).append(LineSpan { first: paragraphStart, last: paragraphEnd });
+            (use spans).append(LineSpan { first: paragraphStart, last: paragraphEnd, showHyphen: false });
         }
         let lineStart = paragraphStart;
         let nextBreak = firstBreak;
@@ -86,11 +106,13 @@ export function shapeTextWrapped(view font: FontSpec, source: Bytes,
             while (probe <= lastBreak) {
                 const stop = lineBreaks.contentEnd(probe);
                 if (stop === paragraphEnd || graphemeBoundary(view graphemes, stop)) {
-                    const candidate = shapeTextLine(view font, slice(source, lineStart, stop), paint);
+                    const showHyphen = showSoftHyphen(source, lineStart, stop, paragraphEnd);
+                    const candidate = shapeTextLine(view font,
+                        lineText(source, lineStart, stop, showHyphen), paint);
                     if (candidate.width() > maxWidth) {
                         if (lineEnd === lineStart) {
                             lineEnd = fitLongWord(view font, source, view validated, view graphemes,
-                                lineStart, stop, paint, maxWidth);
+                                WordRange { first: lineStart, last: stop, paragraphEnd: paragraphEnd }, paint, maxWidth);
                         }
                         break;
                     }
@@ -98,7 +120,9 @@ export function shapeTextWrapped(view font: FontSpec, source: Bytes,
                 }
                 probe = probe + 1;
             }
-            (use spans).append(LineSpan { first: lineStart, last: lineEnd });
+            (use spans).append(LineSpan {
+                first: lineStart, last: lineEnd, showHyphen: showSoftHyphen(source, lineStart, lineEnd, paragraphEnd)
+            });
             lineStart = lineEnd;
             while (nextBreak <= lastBreak && lineBreaks.contentEnd(nextBreak) <= lineEnd) {
                 nextBreak = nextBreak + 1;
@@ -107,7 +131,7 @@ export function shapeTextWrapped(view font: FontSpec, source: Bytes,
         paragraphStart = lineBreaks.at(lastBreak);
         firstBreak = lastBreak + 1;
         if (paragraphStart === length && paragraphEnd < length) {
-            (use spans).append(LineSpan { first: length, last: length });
+            (use spans).append(LineSpan { first: length, last: length, showHyphen: false });
         }
     }
     const lineCount = spans.length();
@@ -117,7 +141,8 @@ export function shapeTextWrapped(view font: FontSpec, source: Bytes,
     let maximumWidth = 0;
     while (line < lineCount) {
         const span = spans.at(line);
-        const shaped = shapeTextLine(view font, slice(source, span.first, span.last), paint);
+        const shapedText = lineText(source, span.first, span.last, span.showHyphen);
+        const shaped = shapeTextLine(view font, shapedText, paint);
         const firstGlyph = layout.glyphCount();
         if (shaped.runCount() > 65535 - layout.runCount()
             || shaped.glyphCount() > 1048576 - firstGlyph) { throw -22; }
@@ -128,9 +153,13 @@ export function shapeTextWrapped(view font: FontSpec, source: Bytes,
                 shaped.runSize(runIndex), shaped.runLineHeight(runIndex));
             const first = shaped.runFirstGlyph(runIndex);
             const count = shaped.runGlyphCount(runIndex);
+            let runEnd = span.first + shaped.runByteEnd(runIndex);
+            if (span.showHyphen && shaped.runByteEnd(runIndex) === byteLength(shapedText)) {
+                runEnd = span.last;
+            }
             const run = new GlyphRun(give actualFont,
                 span.first + shaped.runByteStart(runIndex),
-                span.first + shaped.runByteEnd(runIndex),
+                runEnd,
                 shaped.runPaint(runIndex), count);
             (use run).setResolution(shaped.runRequestedFamily(runIndex),
                 shaped.runUsedFallback(runIndex));
