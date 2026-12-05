@@ -1,0 +1,148 @@
+import { byteAt, byteLength } from "./bytes.aila";
+import { GraphemeKind, IndicKind, graphemeKind, graphemePropertyPage,
+    indicKind } from "./internal/grapheme-properties.aila";
+import { String, utf8ScalarWidth } from "./string.aila";
+
+record GraphemeProperties { kind: GraphemeKind; indic: IndicKind; pictograph: bool; }
+enum IndicChain { None, Consonant, Linked }
+enum EmojiChain { None, Pictograph, Joiner }
+
+record BreakContext {
+    previous: GraphemeKind;
+    indic: IndicChain;
+    emoji: EmojiChain;
+    oddIndicators: bool;
+}
+
+function packedHex(data: Bytes, start: i64, digits: i64) -> i64 {
+    let value = 0;
+    let index = 0;
+    while (index < digits) {
+        const digit = byteAt(data, start + index);
+        if (digit <= 57) { value = value * 16 + digit - 48; }
+        else { value = value * 16 + digit - 87; }
+        index = index + 1;
+    }
+    return value;
+}
+
+function packedProperties(scalar: i64) -> i64 {
+    const pageSize = 4096;
+    const recordSize = 8;
+    const page = graphemePropertyPage(scalar / pageSize);
+    const offset = scalar % pageSize;
+    let low = 0;
+    let high = byteLength(page) / recordSize;
+    while (low < high) {
+        const middle = (low + high) / 2;
+        const position = middle * recordSize;
+        if (offset > packedHex(page, position + 3, 3)) {
+            low = middle + 1;
+        } else if (offset < packedHex(page, position, 3)) {
+            high = middle;
+        } else {
+            return packedHex(page, position + 6, 2);
+        }
+    }
+    return 0;
+}
+
+function properties(scalar: i64) -> GraphemeProperties {
+    if (scalar < 128) {
+        let kind = GraphemeKind.Other;
+        if (scalar === 13) { kind = GraphemeKind.CR; }
+        else if (scalar === 10) { kind = GraphemeKind.LF; }
+        else if (scalar < 32 || scalar === 127) { kind = GraphemeKind.Control; }
+        return GraphemeProperties { kind: kind, indic: IndicKind.None, pictograph: false };
+    }
+    if (scalar >= 0xac00 && scalar <= 0xd7a3) {
+        let kind = GraphemeKind.LVT;
+        if ((scalar - 0xac00) % 28 === 0) { kind = GraphemeKind.LV; }
+        return GraphemeProperties { kind: kind, indic: IndicKind.None, pictograph: false };
+    }
+    const flags = packedProperties(scalar);
+    return GraphemeProperties {
+        kind: graphemeKind(flags % 16), indic: indicKind(flags / 16 % 4),
+        pictograph: flags >= 64
+    };
+}
+
+function control(kind: GraphemeKind) -> bool {
+    return kind === GraphemeKind.Control || kind === GraphemeKind.CR || kind === GraphemeKind.LF;
+}
+
+// UAX #29 extended grapheme rules, in their required order.
+function breaks(context: BreakContext, current: GraphemeProperties) -> bool {
+    const before = context.previous;
+    const after = current.kind;
+    if (before === GraphemeKind.CR && after === GraphemeKind.LF) { return false; }
+    if (control(before) || control(after)) { return true; }
+    if (before === GraphemeKind.L && (after === GraphemeKind.L || after === GraphemeKind.V
+        || after === GraphemeKind.LV || after === GraphemeKind.LVT)) { return false; }
+    if ((before === GraphemeKind.LV || before === GraphemeKind.V)
+        && (after === GraphemeKind.V || after === GraphemeKind.T)) { return false; }
+    if ((before === GraphemeKind.LVT || before === GraphemeKind.T)
+        && after === GraphemeKind.T) { return false; }
+    if (after === GraphemeKind.Extend || after === GraphemeKind.ZWJ
+        || after === GraphemeKind.SpacingMark || before === GraphemeKind.Prepend) { return false; }
+    if (context.indic === IndicChain.Linked && current.indic === IndicKind.Consonant) { return false; }
+    if (context.emoji === EmojiChain.Joiner && current.pictograph) { return false; }
+    return after !== GraphemeKind.RegionalIndicator || !context.oddIndicators;
+}
+
+function advance(context: BreakContext, current: GraphemeProperties) -> BreakContext {
+    let indic = IndicChain.None;
+    if (current.indic === IndicKind.Consonant) {
+        indic = IndicChain.Consonant;
+    } else if (current.indic === IndicKind.Linker && context.indic !== IndicChain.None) {
+        indic = IndicChain.Linked;
+    } else if (current.indic === IndicKind.Extend) {
+        indic = context.indic;
+    }
+    let emoji = EmojiChain.None;
+    if (current.pictograph || (current.kind === GraphemeKind.Extend
+        && context.emoji === EmojiChain.Pictograph)) {
+        emoji = EmojiChain.Pictograph;
+    } else if (current.kind === GraphemeKind.ZWJ && context.emoji === EmojiChain.Pictograph) {
+        emoji = EmojiChain.Joiner;
+    }
+    return BreakContext { previous: current.kind, indic: indic, emoji: emoji,
+        oddIndicators: current.kind === GraphemeKind.RegionalIndicator && !context.oddIndicators };
+}
+
+// Offsets are byte positions into the original UTF-8. Both 0 and the end
+// are boundaries. The empty string has one boundary and no graphemes.
+export class GraphemeBoundaries {
+    offsets: List<i64>;
+
+    init(view text: String) {
+        self.offsets = new List<i64> (text.byteLength() + 1);
+        (use self.offsets).append(0);
+        let offset = 0;
+        let context = BreakContext { previous: GraphemeKind.Other,
+            indic: IndicChain.None, emoji: EmojiChain.None, oddIndicators: false };
+        while (offset < text.byteLength()) {
+            const scalar = text.scalarAt(offset);
+            const current = properties(scalar);
+            if (offset > 0 && breaks(context, current)) { (use self.offsets).append(offset); }
+            context = advance(context, current);
+            offset = offset + utf8ScalarWidth(scalar);
+        }
+        if (offset > 0) { (use self.offsets).append(offset); }
+    }
+
+    public method count(view self) -> i64 { return self.offsets.length() - 1; }
+    public method at(view self, index: i64) -> i64 { return self.offsets.at(index); }
+
+    public method indexAtOrAfter(view self, byteOffset: i64) -> i64 {
+        let first = 0;
+        let last = self.offsets.length() - 1;
+        if (byteOffset < 0 || byteOffset > self.offsets.at(last)) { throw -2101; }
+        while (first < last) {
+            const middle = (first + last) / 2;
+            if (self.offsets.at(middle) < byteOffset) { first = middle + 1; }
+            else { last = middle; }
+        }
+        return first;
+    }
+}

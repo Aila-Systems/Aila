@@ -195,6 +195,12 @@ if (word.byteLength() !== 4 || word.scalarLength() !== 2) { fail(); }
 
 `StringBuilder(capacity)` резервирует локальный буфер с ёмкостью в байтах. Вызовы `append`, `appendChar` и `appendI64` дописывают целый фрагмент либо сохраняют содержимое при ошибке. `(give builder).finish()` потребляет построитель и возвращает отдельную строку. `parseI64()` принимает ASCII-цифры и необязательный минус, сообщает `-22` для неверного текста и `-34` при переполнении. [Тесты строк](tests/string.aila)
 
+### Границы графем
+
+`std/grapheme` экспортирует `GraphemeBoundaries(view text)` для проверенной строки UTF-8. `count()` возвращает число графем, `at(index)` возвращает их границы в байтах от начала строки. Есть границы 0 и конца строки. У пустой строки одна граница и ноль графем. `indexAtOrAfter(byteOffset)` находит индекс ближайшей границы справа или точно на указанной позиции. Модуль реализован на Aila по правилам расширенных графем Unicode 17.0.0. [UAX #29](https://www.unicode.org/reports/tr29/tr29-47.html)
+
+Таблицы обновляются командой `python3 native/generate-grapheme-properties.py ПУТЬ_К_UCD`, где каталог содержит `auxiliary/GraphemeBreakProperty.txt`, `DerivedCoreProperties.txt` и `emoji/emoji-data.txt`. Команда `python3 native/check-unicode-graphemes.py ПУТЬ_К_UCD/auxiliary/GraphemeBreakTest.txt` сверяет границы с официальными примерами той же версии. [Лицензия данных Unicode](third-party/Unicode-LICENSE.txt)
+
 ## Целые числа
 
 `std/u64` расширяет встроенный `u64`. Есть семейства checked, wrapping, saturating и overflowing, возведение в степень, сдвиги, циклические сдвиги, обращение битов, подсчёт битов, логарифм, целый квадратный корень, перенос и заём для многословной арифметики. Проверяемые операции возвращают `Option`, а операции с флагом переполнения возвращают число и `bool`. `tryParseU64` и `tryParseU64Radix` возвращают `Result<u64, i64>`. Десятичный и шестнадцатеричный вывод и преобразование в восемь байтов обрабатывают весь диапазон от нуля до `18446744073709551615`. [Тесты `std/u64`](tests/u64.aila) · [Операции Rust `u64`](https://doc.rust-lang.org/std/primitive.u64.html)
