@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read the Aila window clipboard through GTK from a separate process."""
+"""Read or provide the GTK clipboard from a separate process."""
 
 import ctypes
 import sys
@@ -19,6 +19,14 @@ glib.g_free.argtypes = [ctypes.c_void_p]
 
 selection = gdk.gdk_atom_intern_static_string(b"CLIPBOARD")
 clipboard = gtk.gtk_clipboard_get(selection)
+if len(sys.argv) == 3 and sys.argv[1] == "--own":
+    value = sys.argv[2].encode("utf-8")
+    gtk.gtk_clipboard_set_text.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    gtk.gtk_clipboard_set_text.restype = None
+    gtk.gtk_clipboard_set_text(clipboard, value, len(value))
+    print("READY", flush=True)
+    gtk.gtk_main()
+    sys.exit(0)
 result = gtk.gtk_clipboard_wait_for_text(clipboard)
 assert result, "clipboard is empty"
 try:

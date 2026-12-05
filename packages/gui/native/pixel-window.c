@@ -24,7 +24,8 @@ enum { WINDOW_OPEN = 1, WINDOW_PRESENT = 2, WINDOW_PUMP = 3,
     WINDOW_CLIPBOARD_GET = 9, WINDOW_MINIMIZE = 10,
     WINDOW_MAXIMIZE = 11, WINDOW_RESTORE = 12,
     WINDOW_BEGIN_MOVE = 13, WINDOW_BEGIN_RESIZE = 14,
-    WINDOW_STATE = 15, WINDOW_START_TIMER = 16, WINDOW_CANCEL_TIMER = 17 };
+    WINDOW_STATE = 15, WINDOW_START_TIMER = 16, WINDOW_CANCEL_TIMER = 17,
+    WINDOW_RESET_IME = 18 };
 enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3,
     EVENT_POINTER_DOWN = 4, EVENT_POINTER_UP = 5, EVENT_KEY_DOWN = 6,
     EVENT_KEY_UP = 7, EVENT_TEXT_COMMITTED = 8, EVENT_CLOSE_REQUESTED = 9,
@@ -101,6 +102,7 @@ static struct {
     int (*im_filter_keypress)(GtkIMContext *, GdkEvent *);
     void (*im_focus_in)(GtkIMContext *);
     void (*im_focus_out)(GtkIMContext *);
+    void (*im_reset)(GtkIMContext *);
     void (*im_get_preedit)(GtkIMContext *, char **, PangoAttrList **, int *);
     void (*pango_attr_unref)(PangoAttrList *);
     void (*glib_free)(void *);
@@ -145,6 +147,7 @@ static struct {
     int32_t last_native_x, last_native_y;
     int32_t last_native_root_x, last_native_root_y;
     int destroyed;
+    int resetting_ime;
 } session;
 static uint32_t next_window_id;
 static GuiTimers timers;
@@ -215,6 +218,7 @@ static int load_api(void)
     LOAD(im_filter_keypress, gtk, "gtk_im_context_filter_keypress");
     LOAD(im_focus_in, gtk, "gtk_im_context_focus_in");
     LOAD(im_focus_out, gtk, "gtk_im_context_focus_out");
+    LOAD(im_reset, gtk, "gtk_im_context_reset");
     LOAD(im_get_preedit, gtk, "gtk_im_context_get_preedit_string");
     LOAD(pango_attr_unref, pango, "pango_attr_list_unref");
     LOAD(glib_free, glib, "g_free");
@@ -283,24 +287,26 @@ static uint64_t now_millis(void)
     return (uint64_t)time.tv_sec * 1000 + (uint64_t)time.tv_nsec / 1000000;
 }
 
-static void queue_event(WindowEvent event)
+static WindowEvent *queue_event(WindowEvent event)
 {
     EventQueue *queue = &session.events;
     event.at_millis = now_millis();
     if (event.kind == EVENT_POINTER_MOVE && queue->length) {
         WindowEvent *last = &queue->entries[(queue->head + queue->length - 1) % 64];
-        if (last->kind == EVENT_POINTER_MOVE) { *last = event; return; }
+        if (last->kind == EVENT_POINTER_MOVE) { *last = event; return last; }
     }
     if (event.kind == EVENT_RESIZED && queue->length) {
         WindowEvent *last = &queue->entries[(queue->head + queue->length - 1) % 64];
-        if (last->kind == EVENT_RESIZED) { *last = event; return; }
+        if (last->kind == EVENT_RESIZED) { *last = event; return last; }
     }
     if (queue->length == 64) {
         if (event.kind != EVENT_POINTER_MOVE) queue->overflow = 1;
-        return;
+        return NULL;
     }
-    queue->entries[(queue->head + queue->length) % 64] = event;
+    WindowEvent *queued = &queue->entries[(queue->head + queue->length) % 64];
+    *queued = event;
     ++queue->length;
+    return queued;
 }
 
 // GTK can route one GdkEvent through the same toplevel signal twice when a
@@ -398,15 +404,18 @@ static int on_key(GtkWidget *window, GdkEvent *input, void *data)
     const char *name = api.keyval_name(keyval);
     if (name && strlen(name) < sizeof(event.key)) strcpy(event.key, name);
     if (!event.key[0]) snprintf(event.key, sizeof(event.key), "Key_0x%08x", keyval);
-    queue_event(event);
-    return session.im ? api.im_filter_keypress(session.im, input) : 0;
+    WindowEvent *queued = queue_event(event);
+    const int handled = session.im && api.im_filter_keypress(session.im, input);
+    // Keep the key before any preedit/commit events queued by the filter.
+    if (queued) queued->x = handled;
+    return handled;
 }
 
 static void on_commit(GtkIMContext *im, const char *content, void *data)
 {
     (void)im;
     (void)data;
-    if (!content || !*content) return;
+    if (session.resetting_ime || !content || !*content) return;
     const size_t length = strlen(content);
     if (length >= sizeof(((WindowEvent *)0)->text)) { session.events.overflow = 1; return; }
     WindowEvent event = { .kind = EVENT_TEXT_COMMITTED };
@@ -417,6 +426,7 @@ static void on_commit(GtkIMContext *im, const char *content, void *data)
 static void on_preedit_changed(GtkIMContext *im, void *data)
 {
     (void)data;
+    if (session.resetting_ime) return;
     char *content = NULL;
     PangoAttrList *attributes = NULL;
     int cursor = 0;
@@ -438,7 +448,7 @@ static void on_preedit_end(GtkIMContext *im, void *data)
 {
     (void)im;
     (void)data;
-    queue_event((WindowEvent){ .kind = EVENT_COMPOSITION_ENDED });
+    if (!session.resetting_ime) queue_event((WindowEvent){ .kind = EVENT_COMPOSITION_ENDED });
 }
 
 static void on_realize(GtkWidget *window, void *data)
@@ -846,6 +856,13 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
     if (input[0] == WINDOW_CANCEL_TIMER && count == 5) {
         if (!session.window) return -EBADF;
         return gui_timer_cancel(&timers, get_u32(input + 1), api.source_remove);
+    }
+    if (input[0] == WINDOW_RESET_IME && count == 1) {
+        if (!session.window || session.destroyed) return -EBADF;
+        session.resetting_ime = 1;
+        api.im_reset(session.im);
+        session.resetting_ime = 0;
+        return 0;
     }
     return -EINVAL;
 }

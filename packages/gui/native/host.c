@@ -312,16 +312,18 @@ static uint64_t now_millis(void)
     return (uint64_t)time.tv_sec * 1000 + (uint64_t)time.tv_nsec / 1000000;
 }
 
-static void queue_event(WindowEvent event)
+static WindowEvent *queue_event(WindowEvent event)
 {
     event.at_millis = now_millis();
     event.window_id = session.id;
     if (session.length == 64) {
         if (event.kind != EVENT_POINTER_MOVE) session.overflow = 1;
-        return;
+        return NULL;
     }
-    session.events[(session.head + session.length) % 64] = event;
+    WindowEvent *queued = &session.events[(session.head + session.length) % 64];
+    *queued = event;
     ++session.length;
+    return queued;
 }
 
 static int on_draw(GtkWidget *area, CairoContext *context, void *data)
@@ -385,8 +387,11 @@ static int on_key(GtkWidget *area, GdkEvent *input, void *data)
         if (length < sizeof(event.key)) memcpy(event.key, name, length + 1);
     }
     if (!event.key[0]) snprintf(event.key, sizeof(event.key), "Key_0x%08x", keyval);
-    queue_event(event);
-    return session.im ? gtk.im_filter_keypress(session.im, input) : 0;
+    WindowEvent *queued = queue_event(event);
+    const int handled = session.im && gtk.im_filter_keypress(session.im, input);
+    // Key packets use the otherwise unused X field for the IME disposition.
+    if (queued) queued->x = handled;
+    return handled;
 }
 
 static void on_commit(GtkIMContext *im, const char *content, void *data)
