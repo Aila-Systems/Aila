@@ -2,19 +2,11 @@ import { monotonicMillis } from "std/time";
 import { Paint, PaintKind } from "./paint.aila";
 import { Stroke, StrokeCap, StrokeJoin, Transform } from "./geometry.aila";
 import { FontResolution, GlyphPositions, TextLayout } from "../font/layout.aila";
-import { shapeTextLine } from "../font/shaping.aila";
+import { ShapingFont, shapeLineWithFont } from "../font/shaping.aila";
 import { FontSpec } from "../font/spec.aila";
+import { SceneCommands, SceneKind, maximumSceneCommands } from "./commands.aila";
 
-export enum SceneKind { FillRect, StrokeRect, DrawText, PushClip, PopClip, PushTransform, PopTransform }
-
-export function maximumSceneCommands() -> i64 { return 1048576; }
-
-record SceneCommand {
-    kind: SceneKind;
-    x: i64; y: i64; width: i64; height: i64;
-    paint: i64;
-    detail: i64;
-}
+export { SceneKind, maximumSceneCommands } from "./commands.aila";
 
 record ScenePaint {
     kind: PaintKind; color: i64;
@@ -47,11 +39,11 @@ record SceneOffsets {
     texts: i64; runs: i64; glyphs: i64; lines: i64;
 }
 
-function commandDetail(command: SceneCommand, offsets: SceneOffsets) -> i64 {
-    if (command.kind === SceneKind.StrokeRect) { return command.detail + offsets.strokes; }
-    if (command.kind === SceneKind.PushTransform) { return command.detail + offsets.transforms; }
-    if (command.kind === SceneKind.DrawText) { return command.detail + offsets.texts; }
-    return command.detail;
+function commandDetail(kind: SceneKind, detail: i64, offsets: SceneOffsets) -> i64 {
+    if (kind === SceneKind.StrokeRect) { return detail + offsets.strokes; }
+    if (kind === SceneKind.PushTransform) { return detail + offsets.transforms; }
+    if (kind === SceneKind.DrawText) { return detail + offsets.texts; }
+    return detail;
 }
 
 function checkSceneCapacity(commandCapacity: i64, paintCapacity: i64, stopCapacity: i64,
@@ -67,7 +59,7 @@ function checkSceneCapacity(commandCapacity: i64, paintCapacity: i64, stopCapaci
 // All scene positions and lengths use signed 16.16 logical pixels. An index
 // returned by addPaint remains stable until the scene is reset.
 export class Scene {
-    commands: List<SceneCommand>;
+    commands: SceneCommands;
     paints: List<ScenePaint>;
     stops: List<SceneStop>;
     strokes: List<SceneStroke>;
@@ -90,7 +82,7 @@ export class Scene {
     init(commandCapacity: i64, paintCapacity: i64, stopCapacity: i64,
         runCapacity: i64, glyphCapacity: i64, lineCapacity: i64) {
         checkSceneCapacity(commandCapacity, paintCapacity, stopCapacity, runCapacity, glyphCapacity, lineCapacity);
-        self.commands = new List<SceneCommand> (maximumSceneCommands());
+        self.commands = new SceneCommands();
         self.paints = new List<ScenePaint> (65535);
         self.stops = new List<SceneStop> (1048576);
         self.strokes = new List<SceneStroke> (maximumSceneCommands());
@@ -140,10 +132,7 @@ export class Scene {
         if (x < -1073741824 || x > 1073741824 || y < -1073741824 || y > 1073741824
             || width < 0 || width > 1073741824 || height < 0 || height > 1073741824) { throw -22; }
         if (self.commands.length() >= self.commandLimit) { throw -28; }
-        (use self.commands).append(SceneCommand {
-            kind: kind, x: x, y: y, width: width, height: height,
-            paint: paint, detail: detail
-        });
+        (use self.commands).append(kind, x, y, width, height, paint, detail);
     }
 
     public method addPaint(use self, view paint: Paint) -> i64 {
@@ -285,15 +274,29 @@ export class Scene {
     public method timesText(view self) -> bool { return self.timeText; }
     public method textShapingMillis(view self) -> i64 { return self.shapeMillis; }
 
-    public method shapeLine(use self, view font: FontSpec, text: Bytes, paint: i64) -> TextLayout io {
-        if (!self.timeText) { return shapeTextLine(view font, text, paint); }
-        const start = monotonicMillis();
-        if (start < 0) { throw start; }
-        const layout = shapeTextLine(view font, text, paint);
-        const end = monotonicMillis();
-        if (end < 0) { throw end; }
-        self.shapeMillis = self.shapeMillis + end - start;
+    method shapeMeasuredLine(use self, use font: ShapingFont, text: Bytes, paint: i64, selectPrimary: bool) -> TextLayout io {
+        let start = 0;
+        if (self.timeText) {
+            start = monotonicMillis();
+            if (start < 0) { throw start; }
+        }
+        if (selectPrimary) { (use font).resolvePrimary(); }
+        const layout = shapeLineWithFont(view font, text, paint);
+        if (self.timeText) {
+            const end = monotonicMillis();
+            if (end < 0) { throw end; }
+            self.shapeMillis = self.shapeMillis + end - start;
+        }
         return give layout;
+    }
+
+    public method shapeLine(use self, view font: FontSpec, text: Bytes, paint: i64) -> TextLayout io {
+        const unresolved = new ShapingFont(view font);
+        return (use self).shapeMeasuredLine(use unresolved, text, paint, false);
+    }
+
+    public method shapePreparedLine(use self, use font: ShapingFont, text: Bytes, paint: i64) -> TextLayout io {
+        return (use self).shapeMeasuredLine(use font, text, paint, true);
     }
 
     method appendDrawData(use self, view child: Scene, offsets: SceneOffsets) {
@@ -385,11 +388,12 @@ export class Scene {
         const commandStart = self.commands.length();
         let index = 0;
         while (index < child.commands.length()) {
-            const command = child.commands.at(index);
-            let paint = command.paint;
+            const kind = child.commands.kind(index);
+            let paint = child.commands.paint(index);
             if (paint >= 0) { paint = paint + offsets.paints; }
-            (use self).add(command.kind, command.x, command.y, command.width, command.height,
-                paint, commandDetail(command, offsets));
+            (use self).add(kind, child.commands.x(index), child.commands.y(index),
+                child.commands.width(index), child.commands.height(index),
+                paint, commandDetail(kind, child.commands.detail(index), offsets));
             index = index + 1;
         }
         if (child.textCaretCommand() >= 0) { self.caretCommand = commandStart + child.textCaretCommand(); }
@@ -401,23 +405,23 @@ export class Scene {
     public method glyphCount(view self) -> i64 { return self.glyphs.length(); }
     public method lineCount(view self) -> i64 { return self.lines.length(); }
     public method length(view self) -> i64 { return self.commands.length(); }
-    public method kind(view self, index: i64) -> SceneKind { return self.commands.at(index).kind; }
-    public method x(view self, index: i64) -> i64 { return self.commands.at(index).x; }
-    public method y(view self, index: i64) -> i64 { return self.commands.at(index).y; }
-    public method width(view self, index: i64) -> i64 { return self.commands.at(index).width; }
-    public method height(view self, index: i64) -> i64 { return self.commands.at(index).height; }
-    public method paint(view self, index: i64) -> i64 { return self.commands.at(index).paint; }
+    public method kind(view self, index: i64) -> SceneKind { return self.commands.kind(index); }
+    public method x(view self, index: i64) -> i64 { return self.commands.x(index); }
+    public method y(view self, index: i64) -> i64 { return self.commands.y(index); }
+    public method width(view self, index: i64) -> i64 { return self.commands.width(index); }
+    public method height(view self, index: i64) -> i64 { return self.commands.height(index); }
+    public method paint(view self, index: i64) -> i64 { return self.commands.paint(index); }
     public method strokeIndex(view self, command: i64) -> i64 {
         if (self.kind(command) !== SceneKind.StrokeRect) { throw -22; }
-        return self.commands.at(command).detail;
+        return self.commands.detail(command);
     }
     public method transformIndex(view self, command: i64) -> i64 {
         if (self.kind(command) !== SceneKind.PushTransform) { throw -22; }
-        return self.commands.at(command).detail;
+        return self.commands.detail(command);
     }
     public method textIndex(view self, command: i64) -> i64 {
         if (self.kind(command) !== SceneKind.DrawText) { throw -22; }
-        return self.commands.at(command).detail;
+        return self.commands.detail(command);
     }
 
     public method paintCount(view self) -> i64 { return self.paints.length(); }

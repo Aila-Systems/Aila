@@ -15,10 +15,17 @@ record ShapeRange { contextFirst: i64; first: i64; last: i64; contextLast: i64; 
 export class ShapingFont {
     style: FontSpec;
     primaryFaceValue: Bytes;
+    primaryFamilyValue: Bytes;
+    primaryPathValue: Bytes;
+    primaryIndexValue: i64;
 
-    init(view font: FontSpec, primaryFace: Bytes) {
+    init(view font: FontSpec) {
         self.style = new FontSpec(font.family(), font.weight(), font.italic(), font.size(), font.lineHeight());
-        self.primaryFaceValue = primaryFace;
+        const empty = Bytes("");
+        self.primaryFaceValue = empty;
+        self.primaryFamilyValue = empty;
+        self.primaryPathValue = empty;
+        self.primaryIndexValue = 0;
     }
 
     public method family(view self) -> Bytes { return self.style.family(); }
@@ -27,6 +34,42 @@ export class ShapingFont {
     public method size(view self) -> i64 { return self.style.size(); }
     public method lineHeight(view self) -> i64 { return self.style.lineHeight(); }
     public method primaryFace(view self) -> Bytes { return self.primaryFaceValue; }
+    public method primaryFamily(view self) -> Bytes { return self.primaryFamilyValue; }
+    public method primaryPath(view self) -> Bytes { return self.primaryPathValue; }
+    public method primaryIndex(view self) -> i64 { return self.primaryIndexValue; }
+
+    // Select without a coverage constraint. Each probe can still resolve a
+    // different face if its text contains a glyph the primary face lacks.
+    public method resolvePrimary(use self) io {
+        if (byteLength(self.primaryFaceValue) > 0) { return; }
+        const family = self.style.family();
+        const length = byteLength(family);
+        const validated = decodeUtf8(family);
+        if (validated.byteLength() !== length) { throw -22; }
+        const writer = new BinaryWriter(true);
+        const request = Buffer.bytes(10 + length);
+        (view writer).writeU8(use request, 6u8);
+        (view writer).writeU16(use request, u16(length));
+        (view writer).writeU16(use request, u16(self.style.weight()));
+        let style = 0u8;
+        if (self.style.italic()) { style = 1u8; }
+        (view writer).writeU8(use request, style);
+        (view writer).writeU32(use request, u32(self.style.size()));
+        appendBytes(use request, family);
+        const reader = new FontPacketReader(6 + 255 + 4095);
+        const count = (use reader).receive(use request);
+        if (count < 8) { throw -5; }
+        const index = i64((use reader).readU32());
+        const nameLength = i64((use reader).readU16());
+        const pathLength = reader.remaining() - nameLength;
+        if (index > 2147483647 || nameLength < 1 || nameLength > 255
+            || pathLength < 1 || pathLength > 4095) { throw -5; }
+        self.primaryFamilyValue = (use reader).readBytes(nameLength);
+        self.primaryPathValue = (use reader).readBytes(pathLength);
+        self.primaryIndexValue = index;
+        (use reader).seek(0);
+        self.primaryFaceValue = (use reader).readBytes(count);
+    }
 }
 
 export function fontTextSlice(source: Bytes, first: i64, last: i64) -> Bytes {
@@ -58,11 +101,13 @@ function shapePacket(view font: ShapingFont, source: Bytes, range: ShapeRange,
     if (paint < 0 || contextLength > 65535 || range.contextFirst < 0
         || offset < 0 || textLength < 0 || range.last > range.contextLast
         || range.contextLast > byteLength(source)) { throw -22; }
-    const checkedFamily = decodeUtf8(family);
-    if (checkedFamily.byteLength() !== familyLength) { throw -22; }
-    const writer = new BinaryWriter(true);
     const primaryFace = font.primaryFace();
     const primaryLength = byteLength(primaryFace);
+    if (primaryLength === 0) {
+        const checkedFamily = decodeUtf8(family);
+        if (checkedFamily.byteLength() !== familyLength) { throw -22; }
+    }
+    const writer = new BinaryWriter(true);
     const request = Buffer.bytes(26 + familyLength + contextLength + primaryLength);
     (view writer).writeU8(use request, u8(mode));
     (view writer).writeU16(use request, u16(familyLength));
@@ -85,22 +130,31 @@ function shapePacket(view font: ShapingFont, source: Bytes, range: ShapeRange,
     const outputCapacity = 25 + 255 + 4095 + textLength * 48;
     const reader = new FontPacketReader(outputCapacity);
     const count = (use reader).receive(use request);
-    if (count < 26) { throw -5; }
+    if (count < 17) { throw -5; }
     // Bits 0 through 2 record family substitution, unsafe cluster breaks and
     // coverage fallback. A family alias resolves to the same primary face
     // for every slice, while a coverage fallback can change with the text.
-    const flags = (use reader).readU8();
-    if (flags > 7u8) { throw -5; }
-    const resolvedLength = i64((use reader).readU16());
-    if (resolvedLength < 1 || resolvedLength > 255
-        || reader.remaining() < resolvedLength + 2 + 1 + 4 + 16) { throw -5; }
-    const actualFamily = (use reader).readBytes(resolvedLength);
-    const pathLength = i64((use reader).readU16());
-    if (pathLength < 1 || pathLength > 4095
-        || reader.remaining() < pathLength + 4 + 16) { throw -5; }
-    const facePath = (use reader).readBytes(pathLength);
-    const faceIndex = i64((use reader).readU32());
-    if (faceIndex > 2147483647) { throw -5; }
+    // Bit 3 identifies the compact reply that uses the requested face metadata.
+    const response = (use reader).readU8();
+    if (response > 15u8) { throw -5; }
+    const flags = response % 8u8;
+    let actualFamily = font.primaryFamily();
+    let facePath = font.primaryPath();
+    let faceIndex = font.primaryIndex();
+    if (response >= 8u8) {
+        if (primaryLength === 0 || flags >= 4u8) { throw -5; }
+    } else {
+        const resolvedLength = i64((use reader).readU16());
+        if (resolvedLength < 1 || resolvedLength > 255
+            || reader.remaining() < resolvedLength + 2 + 1 + 4 + 16) { throw -5; }
+        actualFamily = (use reader).readBytes(resolvedLength);
+        const pathLength = i64((use reader).readU16());
+        if (pathLength < 1 || pathLength > 4095
+            || reader.remaining() < pathLength + 4 + 16) { throw -5; }
+        facePath = (use reader).readBytes(pathLength);
+        faceIndex = i64((use reader).readU32());
+        if (faceIndex > 2147483647) { throw -5; }
+    }
     const ascent = i64((use reader).readI32());
     const descent = i64((use reader).readI32());
     const gap = i64((use reader).readI32());
@@ -153,27 +207,9 @@ function shapePacket(view font: ShapingFont, source: Bytes, range: ShapeRange,
     return give layout;
 }
 
-// Select without a coverage constraint. Wrap probes still resolve a fallback
-// independently if their visible text contains a glyph the primary lacks.
 export function resolveWrappingFont(view font: FontSpec) -> ShapingFont {
-    const family = font.family();
-    const length = byteLength(family);
-    const validated = decodeUtf8(family);
-    if (validated.byteLength() !== length) { throw -22; }
-    const writer = new BinaryWriter(true);
-    const request = Buffer.bytes(10 + length);
-    (view writer).writeU8(use request, 6u8);
-    (view writer).writeU16(use request, u16(length));
-    (view writer).writeU16(use request, u16(font.weight()));
-    let style = 0u8;
-    if (font.italic()) { style = 1u8; }
-    (view writer).writeU8(use request, style);
-    (view writer).writeU32(use request, u32(font.size()));
-    appendBytes(use request, family);
-    const reader = new FontPacketReader(6 + 255 + 4095);
-    const count = (use reader).receive(use request);
-    if (count < 8) { throw -5; }
-    const resolved = new ShapingFont(view font, (use reader).readBytes(count));
+    const resolved = new ShapingFont(view font);
+    (use resolved).resolvePrimary();
     return give resolved;
 }
 
@@ -452,9 +488,13 @@ function shapeUnwrappedLine(view font: ShapingFont, source: Bytes, paint: i64) -
     return shapeBidiLine(view font, source, paint, view paragraph, 0, paragraph.length(), false);
 }
 
-export function shapeTextLine(view font: FontSpec, source: Bytes, paint: i64) -> TextLayout {
-    const unresolved = new ShapingFont(view font, Bytes(""));
-    const layout = shapeUnwrappedLine(view unresolved, source, paint);
+export function shapeLineWithFont(view font: ShapingFont, source: Bytes, paint: i64) -> TextLayout {
+    const layout = shapeUnwrappedLine(view font, source, paint);
     if (!layout.ready()) { throw -22; }
     return give layout;
+}
+
+export function shapeTextLine(view font: FontSpec, source: Bytes, paint: i64) -> TextLayout {
+    const unresolved = new ShapingFont(view font);
+    return shapeLineWithFont(view unresolved, source, paint);
 }

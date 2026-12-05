@@ -619,6 +619,7 @@ static int64_t shape(const uint8_t *input, size_t input_size,
         opened = open_primary_face(input + text_end, input_size - text_end, size,
             &font, resolved_name, resolved_path, &resolved_index);
     }
+    const int opened_primary = opened == 0;
     if (opened == -2) {
         opened = open_font(family, family_length, weight, italic, size,
             &font, resolved_name, resolved_path, &resolved_index);
@@ -651,7 +652,8 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     }
     const size_t resolved_length = strlen(resolved_name);
     const size_t path_length = strlen(resolved_path);
-    const size_t header_size = 25u + resolved_length + path_length;
+    const int reused_primary = opened_primary && !used_coverage_fallback;
+    const size_t header_size = reused_primary ? 17u : 25u + resolved_length + path_length;
     const size_t required = header_size + (size_t)count * 24u;
     if (required > output_capacity) {
         api.hb_buffer_destroy(buffer);
@@ -662,15 +664,22 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     if (used_coverage_fallback || family_length != resolved_length
         || memcmp(family, resolved_name, resolved_length) != 0) output[0] |= SUBSTITUTED_FAMILY;
     if (used_coverage_fallback) output[0] |= COVERAGE_FALLBACK;
-    put_u16(output + 1, (uint16_t)resolved_length);
-    memcpy(output + 3, resolved_name, resolved_length);
-    size_t cursor = 3u + resolved_length;
-    put_u16(output + cursor, (uint16_t)path_length);
-    cursor += 2;
-    memcpy(output + cursor, resolved_path, path_length);
-    cursor += path_length;
-    put_u32(output + cursor, resolved_index);
-    cursor += 4;
+    size_t cursor = 1u;
+    if (reused_primary) {
+        // The input already names this exact face. Only its metrics and glyphs follow.
+        output[0] |= PRIMARY_FACE;
+    } else {
+        put_u16(output + cursor, (uint16_t)resolved_length);
+        cursor += 2;
+        memcpy(output + cursor, resolved_name, resolved_length);
+        cursor += resolved_length;
+        put_u16(output + cursor, (uint16_t)path_length);
+        cursor += 2;
+        memcpy(output + cursor, resolved_path, path_length);
+        cursor += path_length;
+        put_u32(output + cursor, resolved_index);
+        cursor += 4;
+    }
     put_u32(output + cursor, (uint32_t)extents.ascender);
     put_u32(output + cursor + 4, (uint32_t)extents.descender);
     put_u32(output + cursor + 8, (uint32_t)extents.line_gap);
