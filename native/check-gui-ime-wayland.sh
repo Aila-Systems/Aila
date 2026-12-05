@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run xdotool kwin_wayland dbus-run-session ibus ibus-daemon timeout python3
+require_example_commands GUI xvfb-run xdotool kwin_wayland dbus-run-session ibus ibus-daemon wl-copy wl-paste timeout python3
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -20,7 +20,9 @@ env -u DISPLAY GDK_BACKEND=wayland ibus-daemon --address="$IBUS_ADDRESS" \
     --panel=disable --emoji-extension=disable > "$run/ibus.log" 2>&1 &
 ibus_pid=$!
 app=
+owner=
 cleanup() {
+    if [ -n "$owner" ]; then kill "$owner" 2>/dev/null || :; wait "$owner" 2>/dev/null || :; fi
     if [ -n "$app" ]; then kill "$app" 2>/dev/null || :; wait "$app" 2>/dev/null || :; fi
     kill "$ibus_pid" 2>/dev/null || :
     wait "$ibus_pid" 2>/dev/null || :
@@ -57,11 +59,32 @@ for attempt in $(seq 1 50); do
     if [ -s "$run/layout/purchase-form.json" ]; then break; fi
     sleep .1
 done
+cp "$run/layout/purchase-form.json" "$run/hangul.json"
+
+timeout 12s ibus engine xkb:us::eng
+incoming="е́🙂 Контрагент"
+env -u DISPLAY wl-copy --foreground --type 'text/plain;charset=utf-8' "$incoming" > "$run/clipboard.log" 2>&1 &
+owner=$!
+sleep .4
+mouse mousemove "$((left + 517 * scale / 100))" "$((top + 159 * scale / 100))" click 1
+mouse key --delay 180 ctrl+a ctrl+v End x ctrl+a ctrl+c
+expected="${incoming}x"
+for attempt in $(seq 1 24); do
+    copied=$(timeout 1s env -u DISPLAY wl-paste --no-newline 2>/dev/null || :)
+    if [ "$copied" = "$expected" ]; then break; fi
+    sleep .1
+done
+[ "$copied" = "$expected" ]
+mouse mousemove "$((left + 177 * scale / 100))" "$((top + 46 * scale / 100))" click 1
+for attempt in $(seq 1 50); do
+    if [ "$(grep -Fxc 'LAYOUT SAVED' "$run/app.log")" -eq 2 ]; then break; fi
+    sleep .1
+done
 mouse key alt+F4
 wait "$app"
 app=
 grep -Fxq 'FORM EDITOR CLOSED' "$run/app.log"
-python3 - "$run" "$scale" <<'PY'
+python3 - "$run" "$scale" "$expected" <<'PY'
 import json
 import re
 import sys
@@ -81,10 +104,12 @@ for logical_x in (386, 456):
 assert (0, 0, 0, 0) in rectangles, rectangles
 assert "member -> 'UpdatePreeditTextWithMode'" in trace
 assert "member -> 'CommitText'" in trace
-layout = json.loads((root / "layout/purchase-form.json").read_text())
+layout = json.loads((root / "hangul.json").read_text())
 assert layout["caption"] == "가나 ", layout
+layout = json.loads((root / "layout/purchase-form.json").read_text())
+assert layout["caption"] == sys.argv[3], layout
 PY
-printf 'PASS Wayland IBus %s%%: caret followed Home/End, preedit and Hangul commit saved\n' "$scale"
+printf 'PASS Wayland IBus %s%%: caret, Hangul composition and external clipboard saved\n' "$scale"
 SH
 chmod +x "$work/actions"
 export AILA_IME_PROGRAM="$work/build/debug/gui-form-editor" LIBGL_ALWAYS_SOFTWARE=1 LC_ALL=C.UTF-8

@@ -163,6 +163,10 @@ static struct {
     int32_t last_native_root_x, last_native_root_y;
     int destroyed;
     int resetting_ime;
+    int focused;
+    int ime_focused;
+    int caret_driven_ime;
+    int caret_visible;
 } session;
 static uint32_t next_window_id;
 static GuiTimers timers;
@@ -429,7 +433,8 @@ static int on_key(GtkWidget *window, GdkEvent *input, void *data)
     if (name && strlen(name) < sizeof(event.key)) strcpy(event.key, name);
     if (!event.key[0]) snprintf(event.key, sizeof(event.key), "Key_0x%08x", keyval);
     WindowEvent *queued = queue_event(event);
-    const int handled = session.im && api.im_filter_keypress(session.im, input);
+    const int handled = session.im && (!session.caret_driven_ime || session.caret_visible)
+        && api.im_filter_keypress(session.im, input);
     // Keep the key before any preedit/commit events queued by the filter.
     if (queued) queued->x = handled;
     return handled;
@@ -486,14 +491,22 @@ static void on_realize(GtkWidget *window, void *data)
     }
 }
 
+static void set_ime_focus(int focused)
+{
+    if (session.ime_focused == focused) return;
+    session.ime_focused = focused;
+    if (focused) api.im_focus_in(session.im);
+    else api.im_focus_out(session.im);
+}
+
 static int on_focus(GtkWidget *window, GdkEvent *event, void *data)
 {
     (void)window;
     const uint8_t kind = (uint8_t)(uintptr_t)data;
     const WindowEvent focus = { .kind = kind };
     if (!first_native_event(event, &focus)) return 0;
-    if (kind == EVENT_FOCUS_ENTERED) api.im_focus_in(session.im);
-    else api.im_focus_out(session.im);
+    session.focused = kind == EVENT_FOCUS_ENTERED;
+    set_ime_focus(session.focused && (!session.caret_driven_ime || session.caret_visible));
     queue_event(focus);
     return 0;
 }
@@ -907,7 +920,18 @@ static int64_t set_ime_cursor(const uint8_t *input, size_t count)
         right > left ? (int)((right + scale - 1) / scale) - x : 0,
         bottom > top ? (int)((bottom + scale - 1) / scale) - y : 0
     };
+    const int visible = area.width > 0 && area.height > 0;
+    if (!session.caret_driven_ime || !visible) {
+        /* Leaving the raw context or changing fields must not commit an
+           unfinished composition into the next control. */
+        session.resetting_ime = 1;
+        set_ime_focus(0);
+        session.resetting_ime = 0;
+    }
+    session.caret_driven_ime = 1;
+    session.caret_visible = visible;
     api.im_set_cursor_location(session.im, &area);
+    set_ime_focus(session.focused && visible);
     return 0;
 }
 
