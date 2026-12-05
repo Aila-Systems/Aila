@@ -1,0 +1,185 @@
+import { appendBytes, appendBytesRange, byteLength, freeze } from "std/bytes";
+import { GraphemeBoundaries } from "std/grapheme";
+import { String, decodeUtf8, utf8ScalarWidth } from "std/string";
+
+export enum TextMove { Previous, Next, Start, End }
+
+function checkedLine(value: Bytes) -> String {
+    const text = decodeUtf8(value);
+    let offset = 0;
+    while (offset < text.byteLength()) {
+        const scalar = text.scalarAt(offset);
+        if (scalar < 32 || scalar === 127 || scalar === 0x85
+            || scalar === 0x2028 || scalar === 0x2029) { throw -22; }
+        offset = offset + utf8ScalarWidth(scalar);
+    }
+    return give text;
+}
+
+function splice(value: Bytes, first: i64, last: i64, insertion: Bytes) -> Bytes {
+    const size = byteLength(value);
+    const result = Buffer.bytes(size - (last - first) + byteLength(insertion));
+    appendBytesRange(use result, value, 0, first);
+    appendBytes(use result, insertion);
+    appendBytesRange(use result, value, last, size - last);
+    return freeze(give result);
+}
+
+function segment(value: Bytes) -> GraphemeBoundaries {
+    const text = decodeUtf8(value);
+    return new GraphemeBoundaries(view text);
+}
+
+// Selection and cursor positions are UTF-8 byte offsets at grapheme boundaries.
+// The platform's IME cursor is a scalar offset within the temporary preedit.
+export class TextEdit {
+    value: Bytes;
+    maxBytes: i64;
+    anchorByte: i64;
+    cursorByte: i64;
+    composing: bool;
+    preedit: Bytes;
+    preeditByteCursor: i64;
+
+    init(value: Bytes, maxBytes: i64) {
+        if (maxBytes < 0 || maxBytes > 65535) { throw -22; }
+        if (byteLength(value) > maxBytes) { throw -7; }
+        const text = checkedLine(value);
+        self.value = value;
+        self.maxBytes = maxBytes;
+        self.anchorByte = text.byteLength();
+        self.cursorByte = self.anchorByte;
+        self.composing = false;
+        self.preedit = Bytes("");
+        self.preeditByteCursor = 0;
+    }
+
+    public method text(view self) -> Bytes { return self.value; }
+    public method cursor(view self) -> i64 { return self.cursorByte; }
+    public method anchor(view self) -> i64 { return self.anchorByte; }
+
+    public method selectionStart(view self) -> i64 {
+        if (self.cursorByte < self.anchorByte) { return self.cursorByte; }
+        return self.anchorByte;
+    }
+
+    public method selectionEnd(view self) -> i64 {
+        if (self.cursorByte > self.anchorByte) { return self.cursorByte; }
+        return self.anchorByte;
+    }
+
+    public method selection(view self) -> Bytes {
+        const first = self.selectionStart();
+        const length = self.selectionEnd() - first;
+        const result = Buffer.bytes(length);
+        appendBytesRange(use result, self.value, first, length);
+        return freeze(give result);
+    }
+
+    public method select(use self, anchor: i64, cursor: i64) {
+        const boundaries = segment(self.value);
+        const anchorIndex = boundaries.indexAtOrAfter(anchor);
+        const cursorIndex = boundaries.indexAtOrAfter(cursor);
+        if (boundaries.at(anchorIndex) !== anchor || boundaries.at(cursorIndex) !== cursor) {
+            throw -2101;
+        }
+        self.anchorByte = anchor;
+        self.cursorByte = cursor;
+    }
+
+    public method selectAll(use self) {
+        self.anchorByte = 0;
+        self.cursorByte = byteLength(self.value);
+    }
+
+    public method move(use self, direction: TextMove, extend: bool) {
+        let next = self.cursorByte;
+        if (direction === TextMove.Start) { next = 0; }
+        else if (direction === TextMove.End) { next = byteLength(self.value); }
+        else if (!extend && self.anchorByte !== self.cursorByte) {
+            if (direction === TextMove.Previous) { next = self.selectionStart(); }
+            else { next = self.selectionEnd(); }
+        } else {
+            const boundaries = segment(self.value);
+            const index = boundaries.indexAtOrAfter(next);
+            if (direction === TextMove.Previous && index > 0) {
+                next = boundaries.at(index - 1);
+            } else if (direction === TextMove.Next && index < boundaries.count()) {
+                next = boundaries.at(index + 1);
+            }
+        }
+        self.cursorByte = next;
+        if (!extend) { self.anchorByte = next; }
+    }
+
+    public method cancelComposition(use self) {
+        self.composing = false;
+        self.preedit = Bytes("");
+        self.preeditByteCursor = 0;
+    }
+
+    method replaceRange(use self, first: i64, last: i64, insertion: Bytes) {
+        if (byteLength(self.value) - (last - first) + byteLength(insertion) > self.maxBytes) {
+            throw -7;
+        }
+        const value = splice(self.value, first, last, insertion);
+        const text = checkedLine(value);
+        const boundaries = new GraphemeBoundaries(view text);
+        // A new combining sequence can span the insertion boundary.
+        const cursor = boundaries.at(boundaries.indexAtOrAfter(first + byteLength(insertion)));
+        self.value = value;
+        self.cursorByte = cursor;
+        self.anchorByte = cursor;
+        (use self).cancelComposition();
+    }
+
+    public method replace(use self, insertion: Bytes) {
+        const first = self.selectionStart();
+        const last = self.selectionEnd();
+        (use self).replaceRange(first, last, insertion);
+    }
+
+    public method erase(use self, forward: bool) {
+        let first = self.selectionStart();
+        let last = self.selectionEnd();
+        if (first === last) {
+            const boundaries = segment(self.value);
+            const cursor = boundaries.indexAtOrAfter(first);
+            if (forward && cursor < boundaries.count()) {
+                last = boundaries.at(cursor + 1);
+            } else if (!forward && cursor > 0) {
+                first = boundaries.at(cursor - 1);
+            }
+        }
+        if (first !== last) { (use self).replaceRange(first, last, Bytes("")); }
+    }
+
+    public method compose(use self, preedit: Bytes, scalarCursor: i64) {
+        if (scalarCursor < 0) { throw -22; }
+        const removed = self.selectionEnd() - self.selectionStart();
+        if (byteLength(self.value) - removed + byteLength(preedit) > self.maxBytes) { throw -7; }
+        const text = checkedLine(preedit);
+        let byteCursor = 0;
+        let scalar = 0;
+        while (scalar < scalarCursor && byteCursor < text.byteLength()) {
+            byteCursor = byteCursor + utf8ScalarWidth(text.scalarAt(byteCursor));
+            scalar = scalar + 1;
+        }
+        if (scalar !== scalarCursor) { throw -22; }
+        self.composing = true;
+        self.preedit = preedit;
+        self.preeditByteCursor = byteCursor;
+    }
+
+    public method hasComposition(view self) -> bool { return self.composing; }
+    public method displayText(view self) -> Bytes {
+        if (self.composing) {
+            return splice(self.value, self.selectionStart(), self.selectionEnd(), self.preedit);
+        }
+        return self.value;
+    }
+    public method displayCursor(view self) -> i64 {
+        if (self.composing) { return self.selectionStart() + self.preeditByteCursor; }
+        return self.cursor();
+    }
+}
