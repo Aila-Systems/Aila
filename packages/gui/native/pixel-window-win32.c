@@ -14,6 +14,44 @@ enum { DENIED = 1, MISSING = 2, IO_ERROR = 5, CLOSED = 9, RETRY = 11,
     OUT_OF_SPACE = 28, UNSUPPORTED = 38, OVERFLOW = 75 };
 enum { TIMER_SLOTS = 64, MAX_TIMER_DELAY = 600000, WHEEL_STEP_PIXELS = 40 };
 
+typedef struct {
+    int (WINAPI *present)(HDC, int, int, DWORD, DWORD, int, int, UINT, UINT,
+        const void *, const BITMAPINFO *, UINT);
+    HBITMAP (WINAPI *bitmap)(HDC, const BITMAPINFO *, UINT, void **, HANDLE, DWORD);
+    HDC (WINAPI *copy_context)(HDC);
+    HGDIOBJ (WINAPI *select)(HDC, HGDIOBJ);
+    BOOL (WINAPI *copy)(HDC, int, int, int, int, HDC, int, int, DWORD);
+    BOOL (WINAPI *flush)(void);
+    BOOL (WINAPI *free_bitmap)(HGDIOBJ);
+    BOOL (WINAPI *free_context)(HDC);
+} WindowGdi;
+
+static WindowGdi gdi;
+
+static int load_gdi(void)
+{
+    if (gdi.present) return 1;
+    const HMODULE library = LoadLibraryExW(L"gdi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!library) return 0;
+    WindowGdi next;
+#define LOAD_GDI(field, name) do { \
+    const FARPROC symbol = GetProcAddress(library, name); \
+    if (!symbol) { FreeLibrary(library); return 0; } \
+    memcpy(&next.field, &symbol, sizeof(next.field)); \
+} while (0)
+    LOAD_GDI(present, "SetDIBitsToDevice");
+    LOAD_GDI(bitmap, "CreateDIBSection");
+    LOAD_GDI(copy_context, "CreateCompatibleDC");
+    LOAD_GDI(select, "SelectObject");
+    LOAD_GDI(copy, "BitBlt");
+    LOAD_GDI(flush, "GdiFlush");
+    LOAD_GDI(free_bitmap, "DeleteObject");
+    LOAD_GDI(free_context, "DeleteDC");
+#undef LOAD_GDI
+    gdi = next;
+    return 1;
+}
+
 static const wchar_t window_class[] = L"AilaPixelWindow";
 static DWORD owner_thread;
 static uint32_t last_window_id, last_timer_id;
@@ -68,7 +106,7 @@ static void paint_frame(HWND window)
         FillRect(dc, &paint.rcPaint, GetSysColorBrush(COLOR_WINDOW));
     if (session.frame) {
         const BITMAPINFO info = bitmap_info(session.frame_width, session.frame_height);
-        SetDIBitsToDevice(dc, 0, 0, session.frame_width, session.frame_height, 0, 0, 0,
+        gdi.present(dc, 0, 0, session.frame_width, session.frame_height, 0, 0, 0,
             session.frame_height, session.frame, &info, DIB_RGB_COLORS);
     }
     EndPaint(window, &paint);
@@ -238,6 +276,7 @@ static int64_t open_window(const uint8_t *input, size_t count, uint8_t *output, 
     if (!units) return -INVALID;
     title[units] = 0;
     if (last_window_id == UINT32_MAX) return -OVERFLOW;
+    if (!load_gdi()) return -UNSUPPORTED;
     HINSTANCE instance = GetModuleHandleW(NULL);
     if (!owner_thread) {
         const WNDCLASSW definition = { .lpfnWndProc = window_proc, .hInstance = instance,
@@ -313,12 +352,12 @@ static int64_t capture_window(uint8_t *output, size_t capacity)
     if (!client) return -IO_ERROR;
     const BITMAPINFO info = bitmap_info(session.width, session.height);
     void *pixels = NULL;
-    HBITMAP bitmap = CreateDIBSection(client, &info, DIB_RGB_COLORS, &pixels, NULL, 0);
-    HDC copy = CreateCompatibleDC(client);
-    HGDIOBJ previous = bitmap && copy ? SelectObject(copy, bitmap) : NULL;
-    const BOOL read = previous && BitBlt(copy, 0, 0, session.width, session.height, client, 0, 0, SRCCOPY);
+    HBITMAP bitmap = gdi.bitmap(client, &info, DIB_RGB_COLORS, &pixels, NULL, 0);
+    HDC copy = gdi.copy_context(client);
+    HGDIOBJ previous = bitmap && copy ? gdi.select(copy, bitmap) : NULL;
+    const BOOL read = previous && gdi.copy(copy, 0, 0, session.width, session.height, client, 0, 0, SRCCOPY);
     if (read) {
-        GdiFlush();
+        gdi.flush();
         const uint8_t *source = pixels;
         for (size_t offset = 0; offset < size; offset += 4) {
             output[offset] = source[offset + 2];
@@ -327,9 +366,9 @@ static int64_t capture_window(uint8_t *output, size_t capacity)
             output[offset + 3] = 255;
         }
     }
-    if (previous) SelectObject(copy, previous);
-    if (bitmap) DeleteObject(bitmap);
-    if (copy) DeleteDC(copy);
+    if (previous) gdi.select(copy, previous);
+    if (bitmap) gdi.free_bitmap(bitmap);
+    if (copy) gdi.free_context(copy);
     ReleaseDC(session.window, client);
     return read ? (int64_t)size : -IO_ERROR;
 }

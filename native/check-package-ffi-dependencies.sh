@@ -70,6 +70,51 @@ AILA
     test ! -d "$work/$app/native"
 done
 
+# Target selection precedes path validation, including during lock and plan resolution.
+provider="$work/provider/aila.toml"
+app="$work/first/aila.toml"
+windows=x86_64-pc-windows-msvc
+cp "$provider" "$work/provider/default.toml"
+cp "$work/provider/native/upper.c" "$work/provider/native/upper-win.c"
+cat >> "$provider" <<'TOML'
+
+[ffi.adapters.windows]
+upper = { source = "native/upper-win.c", library = "libupper.dll" }
+TOML
+cp "$provider" "$work/provider/platforms.toml"
+sed -i 's@"native/upper.c"@"native/inactive.c"@' "$provider"
+"$compiler" --adapters --package --manifest-path "$app" --target "$windows" > "$work/platform-adapters"
+grep -Fxq 'ffi upper libupper.dll' "$work/platform-adapters"
+if grep -Fq 'libupper.so' "$work/platform-adapters"; then exit 1; fi
+AILAC="$compiler" AILABUILD="$builder" native/aila plan --manifest-path "$app" --target "$windows" > "$work/platform-plan"
+grep -Fq 'native/upper-win.c' "$work/platform-plan"
+if grep -Eq 'native/inactive\.c|libupper\.so' "$work/platform-plan"; then exit 1; fi
+if "$compiler" --package-info --manifest-path "$app" --diagnostics=json > "$work/platform.out" 2> "$work/platform.err"; then
+    exit 1
+fi
+grep -Fq '"code":"PKG022"' "$work/platform.err"
+cp "$work/provider/platforms.toml" "$provider"
+printf '%s\n' 'upper = "native/libduplicate.dll"' >> "$provider"
+if "$compiler" --package-info --manifest-path "$app" --diagnostics=json > "$work/platform.out" 2> "$work/platform.err"; then
+    exit 1
+fi
+grep -Fq '"code":"PKG003"' "$work/platform.err"
+
+# A declared but inactive adapter contributes no bridge or trust requirement.
+sed -e 's/^\[ffi.adapters\]$/[ffi.adapters.windows]/' -e 's/libupper\.so/libupper.dll/' \
+    "$work/provider/default.toml" > "$provider"
+cp "$app" "$work/first/trusted.toml"
+sed -i '/trusted-adapters = /d' "$app"
+"$compiler" --package-info --manifest-path "$app" > "$work/platform.out"
+if tr '\000' '\n' < "$work/platform.out" | grep -Fxq 'libupper.dll'; then exit 1; fi
+if "$compiler" --package-info --manifest-path "$app" --target "$windows" --diagnostics=json \
+    > "$work/platform.out" 2> "$work/platform.err"; then
+    exit 1
+fi
+grep -Fq '"code":"SAFE003"' "$work/platform.err"
+cp "$work/first/trusted.toml" "$app"
+cp "$work/provider/default.toml" "$provider"
+
 artifact=$work/first/target/debug/first
 original=$(readlink -- "$artifact")
 AILAC="$compiler" AILABUILD="$builder" native/aila build --manifest-path "$work/first/aila.toml"

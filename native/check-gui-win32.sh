@@ -10,13 +10,12 @@ export AILA_MINGW_SYSROOT="$sysroot"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 package="$work/package"
-mkdir -p "$package/src/gui"
+mkdir -p "$package/src/gui" "$package/native"
 cp -R packages/gui/src/. "$package/src/gui/"
 cp native/fixtures/gui-win32/window.aila "$package/src/main.aila"
-"${MINGW_CC:-x86_64-w64-mingw32-gcc}" -std=c11 -O2 -Wall -Wextra -Werror \
-    -shared -static -Wl,--no-insert-timestamp packages/gui/native/pixel-window-win32.c \
-    -o "$package/libpixel-window.dll" -lgdi32
-# The fixture exercises the actual Aila PixelWindow with only its Windows adapter.
+cp packages/gui/native/pixel-window.c packages/gui/native/pixel-window-win32.c \
+    packages/gui/native/window-wire.h packages/gui/native/window-timers.h "$package/native/"
+# Both targets use the same Aila PixelWindow and adapter name.
 cat > "$package/aila.toml" <<'TOML'
 [package]
 name = "win-window"
@@ -28,11 +27,16 @@ trusted-adapters = ["std/ffi-bytes", "std/bytes"]
 bridge = "toolchain"
 
 [ffi.adapters]
-pixel-window = "libpixel-window.dll"
+pixel-window = { source = "native/pixel-window.c", library = "libpixel-window.so" }
+
+[ffi.adapters.windows]
+pixel-window = { source = "native/pixel-window-win32.c", library = "libpixel-window.dll" }
 TOML
 target=x86_64-pc-windows-msvc
 native/aila build --manifest-path "$package/aila.toml" --target "$target" --release
 binary=$(realpath "$package/target/$target/release/win-window.exe")
+test -f "${binary%/*}/libpixel-window.dll"
+test ! -e "${binary%/*}/libpixel-window.so"
 if ! timeout 90s xvfb-run -a -s '-screen 0 1280x900x24' sh -c '
     set -eu
     export WINEPREFIX="$1/wine" WINEDEBUG=-all WINEDLLOVERRIDES=winemenubuilder.exe=d

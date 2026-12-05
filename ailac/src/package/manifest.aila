@@ -1,4 +1,4 @@
-import { byteAt, byteLength, findByte } from "std/bytes";
+import { appendByte, appendBytes, byteAt, byteLength, findByte, freeze } from "std/bytes";
 import { GeneratorDeclaration, GeneratorDeclarations, GeneratorFieldIssue } from "./generator_manifest.aila";
 import { ManifestCursor, packageIdentifier } from "./manifest_cursor.aila";
 export { packageIdentifier, packageNameByte } from "./manifest_cursor.aila";
@@ -15,7 +15,16 @@ function ffiSourcePath(path: Bytes) -> bool {
 }
 
 record ForeignEntry {
-    alias: Bytes, library: Bytes, source: Bytes, offset: i64
+    alias: Bytes, library: Bytes, source: Bytes, platform: Bytes, offset: i64
+}
+
+function foreignAliasKey(platform: Bytes, name: Bytes) -> Bytes {
+    if (platform === Bytes("")) { return name; }
+    const key = Buffer.bytes(byteLength(platform) + byteLength(name) + 1);
+    appendBytes(use key, platform);
+    appendByte(use key, 0);
+    appendBytes(use key, name);
+    return freeze(give key);
 }
 
 export class ForeignDeclaration {
@@ -37,6 +46,7 @@ class FfiSections {
     rawLibraries: i64;
     entries: List<ForeignEntry>;
     aliases: HashSet<Bytes>;
+    adapterSections: HashSet<Bytes>;
 
     init() {
         self.sectionOffset = -1;
@@ -48,6 +58,7 @@ class FfiSections {
         self.entries = give entries;
         const aliases = new HashSet<Bytes> (1073741824i64);
         self.aliases = give aliases;
+        self.adapterSections = new HashSet<Bytes> (4);
     }
 
     public method missingBridgeAt(view self) -> i64 {
@@ -62,10 +73,17 @@ class FfiSections {
     public method count(view self) -> i64 { return self.entries.length(); }
     public method entry(view self, index: i64) -> ForeignDeclaration { return new ForeignDeclaration(self.entries.at(index)); }
 
-    public method begin(use self, adapters: bool, offset: i64) -> bool {
+    public method applies(view self, index: i64, targetOs: Bytes) -> bool {
+        const declaration = self.entries.at(index);
+        if (declaration.platform !== Bytes("")) { return declaration.platform === targetOs; }
+        if (declaration.alias === Bytes("") || !self.adapterSections.contains(targetOs)) { return true; }
+        return !self.aliases.contains(foreignAliasKey(targetOs, declaration.alias));
+    }
+
+    public method begin(use self, adapters: bool, platform: Bytes, offset: i64) -> bool {
         if (adapters) {
-            if (self.adapterOffset >= 0) { return false; }
-            self.adapterOffset = offset;
+            if (!(use self.adapterSections).add(platform)) { return false; }
+            if (self.adapterOffset < 0) { self.adapterOffset = offset; }
         } else {
             if (self.sectionOffset >= 0) { return false; }
             self.sectionOffset = offset;
@@ -88,7 +106,8 @@ class FfiSections {
         while (!(use input).take(93)) {
             const library = (use input).stringValue();
             if (!input.validString() || self.rawLibraries === 16) { return ManifestIssue.InvalidValue; }
-            (use self.entries).append(ForeignEntry { alias: Bytes(""), library: library, source: Bytes(""), offset: offset });
+            (use self.entries).append(ForeignEntry { alias: Bytes(""), library: library,
+                source: Bytes(""), platform: Bytes(""), offset: offset });
             self.rawLibraries = self.rawLibraries + 1;
             if ((use input).take(93)) { break; }
             if (!(use input).take(44)) { return ManifestIssue.Syntax; }
@@ -96,13 +115,14 @@ class FfiSections {
         return ManifestIssue.None;
     }
 
-    public method adapter(use self, use input: ManifestCursor, name: Bytes, offset: i64) -> ManifestIssue {
+    public method adapter(use self, use input: ManifestCursor, name: Bytes, platform: Bytes, offset: i64) -> ManifestIssue {
         if (!packageIdentifier(name)) { return ManifestIssue.InvalidValue; }
-        if (!(use self.aliases).add(name)) { return ManifestIssue.Duplicate; }
+        if (!(use self.aliases).add(foreignAliasKey(platform, name))) { return ManifestIssue.Duplicate; }
         if (!(use input).take(123)) {
             const library = (use input).stringValue();
             if (!input.validString()) { return ManifestIssue.Syntax; }
-            (use self.entries).append(ForeignEntry { alias: name, library: library, source: Bytes(""), offset: offset });
+            (use self.entries).append(ForeignEntry { alias: name, library: library,
+                source: Bytes(""), platform: platform, offset: offset });
             return ManifestIssue.None;
         }
         let source = Bytes("");
@@ -125,7 +145,8 @@ class FfiSections {
         }
         if (!ffiSourcePath(source) || findByte(library, 47, 0) >= 0) { return ManifestIssue.InvalidValue; }
         if (!(use input).take(125)) { return ManifestIssue.Syntax; }
-        (use self.entries).append(ForeignEntry { alias: name, library: library, source: source, offset: offset });
+        (use self.entries).append(ForeignEntry { alias: name, library: library,
+            source: source, platform: platform, offset: offset });
         return ManifestIssue.None;
     }
 }
@@ -226,6 +247,16 @@ export class PackageManifest {
     public method foreignRawCount(view self) -> i64 { return self.foreign.rawCount(); }
     public method foreignCount(view self) -> i64 { return self.foreign.count(); }
     public method foreignDeclaration(view self, index: i64) -> ForeignDeclaration { return self.foreign.entry(index); }
+    public method foreignApplies(view self, index: i64, targetOs: Bytes) -> bool { return self.foreign.applies(index, targetOs); }
+    public method foreignCountFor(view self, targetOs: Bytes) -> i64 {
+        let index = 0;
+        let count = 0;
+        while (index < self.foreign.count()) {
+            if (self.foreign.applies(index, targetOs)) { count = count + 1; }
+            index = index + 1;
+        }
+        return count;
+    }
     public method trustsForeignAdapter(view self) -> bool {
         let index = 0;
         while (index < self.adapterCount()) {
@@ -338,6 +369,7 @@ export class PackageManifest {
     public method parse(use self, content: Bytes) {
         const input = new ManifestCursor(content);
         let section = Section.None;
+        let ffiPlatform = Bytes("");
         let packageSeen: bool = false;
         let dependenciesSeen: bool = false;
         while (input.peek() >= 0) {
@@ -367,8 +399,18 @@ export class PackageManifest {
                     section = Section.Dependencies;
                 } else if (key === Bytes("ffi")) {
                     const adapters = (use input).take(46);
-                    if (adapters && (use input).word() !== Bytes("adapters")) { issue = ManifestIssue.Unsupported; }
-                    else if (!(use self.foreign).begin(adapters, offset)) { issue = ManifestIssue.Duplicate; }
+                    ffiPlatform = Bytes("");
+                    if (adapters) {
+                        if ((use input).word() !== Bytes("adapters")) { issue = ManifestIssue.Unsupported; }
+                        else if ((use input).take(46)) {
+                            ffiPlatform = (use input).word();
+                            if (ffiPlatform !== Bytes("linux") && ffiPlatform !== Bytes("windows")
+                                && ffiPlatform !== Bytes("macos")) { issue = ManifestIssue.Unsupported; }
+                        }
+                    }
+                    if (issue === ManifestIssue.None && !(use self.foreign).begin(adapters, ffiPlatform, offset)) {
+                        issue = ManifestIssue.Duplicate;
+                    }
                     if (adapters) { section = Section.FfiAdapters; } else { section = Section.Ffi; }
                 } else { issue = ManifestIssue.Unsupported; }
                 if (issue === ManifestIssue.None && !(use input).take(93)) { issue = ManifestIssue.Syntax; }
@@ -378,7 +420,7 @@ export class PackageManifest {
                 else if (section === Section.Package) { issue = (use self).packageField(use input, key); }
                 else if (section === Section.Dependencies) { issue = (use self).dependencyField(use input, key, offset); }
                 else if (section === Section.Ffi) { issue = (use self.foreign).field(use input, key, offset); }
-                else if (section === Section.FfiAdapters) { issue = (use self.foreign).adapter(use input, key, offset); }
+                else if (section === Section.FfiAdapters) { issue = (use self.foreign).adapter(use input, key, ffiPlatform, offset); }
                 else if (section === Section.Generator) {
                     const status = (use self.generators).field(use input, key);
                     if (status === GeneratorFieldIssue.Duplicate) { issue = ManifestIssue.Duplicate; }
