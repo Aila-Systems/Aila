@@ -157,7 +157,21 @@ PY
         xdotool key Return
         changed selected edited
         xdotool key Left
-        changed edited final-card
+        # Wait for the product cell to regain focus. A redraw queued by
+        # Return can still show the quantity cell and already differ from edited.
+        focus_x=$left
+        focus_y=$((top + 205 * scale / 100))
+        for attempt in $(seq 1 50); do
+            capture
+            focus_color=$(magick "$run/live.png" -format "%[pixel:p{$focus_x,$focus_y}]" info:)
+            if [ "$focus_color" = "srgb(32,111,183)" ] && ! cmp -s "$run/selected.rgba" "$run/body.rgba"; then
+                break
+            fi
+            sleep .1
+        done
+        [ "$focus_color" = "srgb(32,111,183)" ]
+        ! cmp -s "$run/selected.rgba" "$run/body.rgba"
+        cp "$run/body.rgba" "$run/final-card.rgba"
         xdotool key F10
         changed final-card save-menu
         xdotool key Return
