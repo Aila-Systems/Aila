@@ -37,6 +37,21 @@ env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-
         done
     }
 
+    provide_clipboard() {
+        if [ -n "$supplier" ]; then
+            kill "$supplier" 2>/dev/null || :
+            wait "$supplier" 2>/dev/null || :
+        fi
+        python3 native/check-gui-clipboard.py --own "$1" > "$work/owner.out" 2> "$work/owner.err" &
+        supplier=$!
+        attempt=0
+        until grep -Fxq READY "$work/owner.out"; do
+            attempt=$((attempt + 1))
+            [ "$attempt" -lt 30 ] || exit 1
+            sleep 0.1
+        done
+    }
+
     window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila form$")
     xmodmap -e "keycode 200 = dead_acute"
     xdotool windowfocus --sync "$window" key --delay 100 Tab Tab Tab Tab ctrl+a ctrl+c
@@ -56,33 +71,65 @@ env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-
         sleep 0.1
     done
 
-    python3 native/check-gui-clipboard.py --own "е́🙂" > "$work/owner.out" 2> "$work/owner.err" &
-    supplier=$!
-    attempt=0
-    until grep -Fxq READY "$work/owner.out"; do
-        attempt=$((attempt + 1))
-        [ "$attempt" -lt 30 ] || exit 1
-        sleep 0.1
-    done
+    provide_clipboard "е́🙂"
     xdotool key --delay 150 ctrl+v BackSpace shift+Left ctrl+c
     expect_clipboard "е́"
     import -window "$window" "$work/selected.png"
     magick "$work/selected.png" -format %c histogram:info: > "$work/colors"
     grep -Eq "#C2DDF6([[:space:]]|FF[[:space:]])" "$work/colors"
 
+    xdotool mousemove --window "$window" 180 128 click 1
+    xdotool key --delay 150 x ctrl+a ctrl+c
+    expect_clipboard "xе́"
+    xdotool mousemove --window "$window" 180 128 click 1
+    xdotool key Delete
+    xdotool mousemove --window "$window" 180 128 mousedown 1
+    sleep 0.1
+    xdotool mousemove --window "$window" 400 80
+    sleep 0.1
+    xdotool mouseup 1 key ctrl+c
+    expect_clipboard "е́"
+    xdotool mousemove --window "$window" 400 128 click 1
+    xdotool keydown Shift mousemove --window "$window" 180 128 click 1 keyup Shift
+    xdotool key ctrl+c
+    expect_clipboard "е́"
+
     xdotool key --delay 150 dead_acute e ctrl+a ctrl+c
     expect_clipboard "é"
     xdotool key --delay 150 End dead_acute BackSpace ctrl+a ctrl+c
     expect_clipboard "é"
     xdotool key --delay 150 End dead_acute
-    xdotool mousemove --window "$window" 205 176 click 1
+    xdotool mousemove --window "$window" 400 176 click 1
     xdotool key --delay 150 e ctrl+a ctrl+c
     expect_clipboard "ПН-001e"
     xdotool key --delay 150 shift+Tab ctrl+a ctrl+c
     expect_clipboard "é"
+
+    long_text=$(python3 -c "print(chr(97) * 120)")
+    provide_clipboard "$long_text"
+    xdotool key --delay 150 ctrl+v End
+    sleep 0.2
+    xdotool mousemove --window "$window" 185 128 click 1
+    xdotool key --delay 150 x ctrl+a ctrl+c
+    attempt=0
+    while :; do
+        copied=$(python3 native/check-gui-clipboard.py --read 2> "$work/clipboard.err")
+        case "$copied" in
+            a*xa*) break ;;
+        esac
+        attempt=$((attempt + 1))
+        if [ "$attempt" -ge 15 ]; then
+            echo "Click in scrolled text did not insert inside the original value: $copied" >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
+    prefix=${copied%%x*}
+    suffix=${copied#*x}
+    [ "$prefix$suffix" = "$long_text" ]
     xdotool key Escape
     wait "$app"
     ' sh "$work"
 [ ! -s "$work/form.err" ]
 grep -Fxq 'FORM CLOSED' "$work/form.out"
-printf 'PASS text field: GTK clipboard, grapheme deletion, caret, selection, IME commit and focus switch\n'
+printf 'PASS text field: GTK clipboard, grapheme deletion, mouse selection, scrolled caret, IME commit and focus switch\n'

@@ -33,4 +33,7 @@ try:
     actual = ctypes.string_at(result).decode("utf-8")
 finally:
     glib.g_free(result)
-assert actual == sys.argv[1], (actual, sys.argv[1])
+if sys.argv[1] == "--read":
+    print(actual)
+else:
+    assert actual == sys.argv[1], (actual, sys.argv[1])
