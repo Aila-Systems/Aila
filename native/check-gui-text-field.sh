@@ -5,14 +5,20 @@ cd "$(dirname "$0")/.."
 require_example_commands GUI xvfb-run xdotool xmodmap import magick timeout python3
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-native/aila build --manifest-path packages/gui/aila.toml
+native/aila build --manifest-path examples/gui-form/aila.toml
 printf '<dead_acute> <e> : "é"\n' > "$work/compose"
 
-env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-simple \
-    LC_ALL=C.UTF-8 XCOMPOSEFILE="$work/compose" timeout 35s xvfb-run -a sh -c '
+for scale in 100 150; do
+    run="$work/$scale"
+    mkdir "$run"
+    mode=--form-window
+    if [ "$scale" = 150 ]; then mode=--form-window-150; fi
+    env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-simple \
+    LC_ALL=C.UTF-8 XCOMPOSEFILE="$work/compose" timeout 45s xvfb-run -a -s '-screen 0 1600x1000x24' sh -c '
     set -eu
     work=$1
-    packages/gui/target/debug/gui --form-window > "$work/form.out" 2> "$work/form.err" &
+    scale=$3
+    examples/gui-form/target/debug/gui-form "$2" > "$work/form.out" 2> "$work/form.err" &
     app=$!
     supplier=
     finish() {
@@ -52,15 +58,24 @@ env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-
         done
     }
 
+    move_pointer() {
+        x=$((($1 * scale + 99) / 100))
+        y=$((($2 * scale + 99) / 100))
+        shift 2
+        xdotool mousemove --window "$window" "$x" "$y" "$@"
+    }
+
     window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila form$")
     xmodmap -e "keycode 200 = dead_acute"
     xdotool windowfocus --sync "$window" key --delay 100 Tab Tab Tab Tab ctrl+a ctrl+c
     expect_clipboard "ООО Ромашка"
     xdotool key --delay 100 ctrl+a BackSpace
     attempt=0
+    caret_x=$((180 * scale / 100))
+    caret_y=$((128 * scale / 100))
     while :; do
         import -window "$window" "$work/caret.png"
-        caret=$(magick "$work/caret.png" -format "%[pixel:p{180,128}]" info:)
+        caret=$(magick "$work/caret.png" -format "%[pixel:p{$caret_x,$caret_y}]" info:)
         if [ "$caret" = "srgb(29,43,36)" ]; then break; fi
         attempt=$((attempt + 1))
         if [ "$attempt" -ge 15 ]; then
@@ -78,19 +93,20 @@ env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-
     magick "$work/selected.png" -format %c histogram:info: > "$work/colors"
     grep -Eq "#C2DDF6([[:space:]]|FF[[:space:]])" "$work/colors"
 
-    xdotool mousemove --window "$window" 180 128 click 1
+    move_pointer 180 128 click 1
     xdotool key --delay 150 x ctrl+a ctrl+c
     expect_clipboard "xе́"
-    xdotool mousemove --window "$window" 180 128 click 1
+    move_pointer 180 128 click 1
     xdotool key Delete
-    xdotool mousemove --window "$window" 180 128 mousedown 1
+    move_pointer 180 128 mousedown 1
     sleep 0.1
-    xdotool mousemove --window "$window" 400 80
+    move_pointer 400 80
     sleep 0.1
     xdotool mouseup 1 key ctrl+c
     expect_clipboard "е́"
-    xdotool mousemove --window "$window" 400 128 click 1
-    xdotool keydown Shift mousemove --window "$window" 180 128 click 1 keyup Shift
+    move_pointer 400 128 click 1
+    xdotool keydown Shift
+    move_pointer 180 128 click 1 keyup Shift
     xdotool key ctrl+c
     expect_clipboard "е́"
 
@@ -99,7 +115,7 @@ env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-
     xdotool key --delay 150 End dead_acute BackSpace ctrl+a ctrl+c
     expect_clipboard "é"
     xdotool key --delay 150 End dead_acute
-    xdotool mousemove --window "$window" 400 176 click 1
+    move_pointer 400 176 click 1
     xdotool key --delay 150 e ctrl+a ctrl+c
     expect_clipboard "ПН-001e"
     xdotool key --delay 150 shift+Tab ctrl+a ctrl+c
@@ -109,7 +125,7 @@ env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-
     provide_clipboard "$long_text"
     xdotool key --delay 150 ctrl+v End
     sleep 0.2
-    xdotool mousemove --window "$window" 185 128 click 1
+    move_pointer 185 128 click 1
     xdotool key --delay 150 x ctrl+a ctrl+c
     attempt=0
     while :; do
@@ -129,7 +145,8 @@ env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-
     [ "$prefix$suffix" = "$long_text" ]
     xdotool key Escape
     wait "$app"
-    ' sh "$work"
-[ ! -s "$work/form.err" ]
-grep -Fxq 'FORM CLOSED' "$work/form.out"
-printf 'PASS text field: GTK clipboard, grapheme deletion, mouse selection, scrolled caret, IME commit and focus switch\n'
+    ' sh "$run" "$mode" "$scale"
+    [ ! -s "$run/form.err" ]
+    grep -Fxq 'FORM CLOSED' "$run/form.out"
+    printf 'PASS text field %s%%: GTK clipboard, grapheme deletion, mouse selection, scrolled caret, IME commit and focus switch\n' "$scale"
+done

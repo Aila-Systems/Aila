@@ -5,14 +5,14 @@ cd "$(dirname "$0")/.."
 require_example_commands GUI xvfb-run xdotool import identify magick timeout
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-native/aila build --manifest-path packages/gui/aila.toml
+native/aila build --manifest-path examples/gui-form/aila.toml
 
 for scale in 100 150; do
     directory="$work/$scale"
     mkdir "$directory"
     suffix=
     if [ "$scale" = 150 ]; then suffix=-150; fi
-    program=packages/gui/target/debug/gui
+    program=examples/gui-form/target/debug/gui-form
     "$program" "$directory/wide.png" "--form-wide$suffix"
     "$program" "$directory/narrow.png" "--form-narrow$suffix"
     for form in wide narrow; do

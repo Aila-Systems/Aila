@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 require_example_commands GUI xvfb-run xdotool import magick timeout cc
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-native/aila build --manifest-path packages/gui/aila.toml
-program=packages/gui/target/debug/gui
+native/aila build --manifest-path examples/gui-form/aila.toml
+program=examples/gui-form/target/debug/gui-form
 cat > "$work/close-window.c" <<'C'
 #include <X11/Xlib.h>
 #include <stdlib.h>

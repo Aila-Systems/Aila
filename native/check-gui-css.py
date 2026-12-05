@@ -8,7 +8,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-GUI = ROOT / "packages/gui/target/debug/gui"
+GUI = ROOT / "examples/gui-form/target/debug/gui-form"
 
 CAPTURE = r"""
 set -eu
@@ -71,7 +71,7 @@ def pixel(frame, width, x, y):
 
 
 def main():
-    run(ROOT / "native/aila", "build", "--manifest-path", "packages/gui/aila.toml")
+    run(ROOT / "native/aila", "build", "--manifest-path", "examples/gui-form/aila.toml")
     environment = os.environ.copy()
     environment.pop("DISPLAY", None)
     environment.pop("WAYLAND_DISPLAY", None)
