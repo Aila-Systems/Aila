@@ -79,7 +79,7 @@ def resident_kib(pid_file):
     return None
 
 
-def measure(binary, directory, count, scale, environment, frames=DEFAULT_FRAMES, forward=False):
+def measure(binary, directory, count, scale, environment, frames=DEFAULT_FRAMES, forward=False, framed=False):
     rss = directory / "rss.txt"
     pid_file = directory / "process.pid"
     option = "--measure" if scale == 100 else "--measure-150"
@@ -90,6 +90,8 @@ def measure(binary, directory, count, scale, environment, frames=DEFAULT_FRAMES,
                str(binary), option, str(count), str(frames)]
     if forward:
         command.append("--forward")
+    if framed:
+        command.append("--framed")
     lines = []
     resident_samples = []
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env=environment) as run:
@@ -123,6 +125,7 @@ def main():
     parser.add_argument("--frames", type=int, default=DEFAULT_FRAMES,
                         help="Number of measured frames per run, after warmup.")
     parser.add_argument("--forward", action="store_true", help="Page Down through the journal and restart at the top after the last row.")
+    parser.add_argument("--framed", action="store_true", help="Include the window title bar and its controls in the frames.")
     args = parser.parse_args()
     if not 1 <= args.frames <= MAX_MEASURED_FRAMES:
         parser.error(f"--frames must be between 1 and {MAX_MEASURED_FRAMES}")
@@ -142,8 +145,8 @@ def main():
         binary = target / "release" / "gui-purchases"
         cases = []
         for scale in (100, 150):
-            small = measure(binary, directory, 32, scale, environment, args.frames, args.forward)
-            large = measure(binary, directory, 10000, scale, environment, args.frames, args.forward)
+            small = measure(binary, directory, 32, scale, environment, args.frames, args.forward, args.framed)
+            large = measure(binary, directory, 10000, scale, environment, args.frames, args.forward, args.framed)
             if (not args.forward and (small["visible_rows"] != large["visible_rows"]
                                       or small["created_rows"] != large["created_rows"])):
                 raise ValueError(f"Grid materialized a different number of rows at {scale}%")
@@ -153,7 +156,8 @@ def main():
         "cpu": cpu_model(),
         "libraries": versioned_libraries(),
         "display": "Xvfb X11, 1600x1000x24, GDK_SCALE=1",
-        "window_logical_pixels": [900, 540],
+        "window_logical_pixels": [900, 572 if args.framed else 540],
+        "window_chrome": args.framed,
         "font": font,
         "theme": "Compact, Sans",
         "build": "release",
