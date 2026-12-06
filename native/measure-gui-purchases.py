@@ -79,7 +79,7 @@ def resident_kib(pid_file):
     return None
 
 
-def measure(binary, directory, count, scale, environment, frames=DEFAULT_FRAMES):
+def measure(binary, directory, count, scale, environment, frames=DEFAULT_FRAMES, forward=False):
     rss = directory / "rss.txt"
     pid_file = directory / "process.pid"
     option = "--measure" if scale == 100 else "--measure-150"
@@ -88,6 +88,8 @@ def measure(binary, directory, count, scale, environment, frames=DEFAULT_FRAMES)
                "/usr/bin/time", "-f", "%M", "-o", str(rss),
                "sh", "-c", 'printf "%s\\n" "$$" > "$1"; shift; exec "$@"', "sh", str(pid_file),
                str(binary), option, str(count), str(frames)]
+    if forward:
+        command.append("--forward")
     lines = []
     resident_samples = []
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env=environment) as run:
@@ -120,6 +122,7 @@ def main():
     parser.add_argument("--output", type=Path, help="Record the raw samples and summary in a JSON file.")
     parser.add_argument("--frames", type=int, default=DEFAULT_FRAMES,
                         help="Number of measured frames per run, after warmup.")
+    parser.add_argument("--forward", action="store_true", help="Page Down through the journal and restart at the top after the last row.")
     args = parser.parse_args()
     if not 1 <= args.frames <= MAX_MEASURED_FRAMES:
         parser.error(f"--frames must be between 1 and {MAX_MEASURED_FRAMES}")
@@ -139,10 +142,10 @@ def main():
         binary = target / "release" / "gui-purchases"
         cases = []
         for scale in (100, 150):
-            small = measure(binary, directory, 32, scale, environment, args.frames)
-            large = measure(binary, directory, 10000, scale, environment, args.frames)
-            if (small["visible_rows"] != large["visible_rows"]
-                    or small["created_rows"] != large["created_rows"]):
+            small = measure(binary, directory, 32, scale, environment, args.frames, args.forward)
+            large = measure(binary, directory, 10000, scale, environment, args.frames, args.forward)
+            if (not args.forward and (small["visible_rows"] != large["visible_rows"]
+                                      or small["created_rows"] != large["created_rows"])):
                 raise ValueError(f"Grid materialized a different number of rows at {scale}%")
             cases.extend((small, large))
     data = {
@@ -155,7 +158,8 @@ def main():
         "theme": "Compact, Sans",
         "build": "release",
         "compiler_sha256": compiler_sha,
-        "scenario": "Alternating Page Down and Page Up, relayout and draw; GDK pump included in present",
+        "scenario": ("Page Down through the journal; Home after the last row" if args.forward
+                     else "Alternating Page Down and Page Up") + ", relayout and draw; GDK pump included in present",
         "warmup_frames": WARMUP_FRAMES,
         "measured_frames": args.frames,
         "quantiles": "p50 median; p95 nearest rank",
