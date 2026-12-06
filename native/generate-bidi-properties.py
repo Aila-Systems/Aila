@@ -13,6 +13,7 @@ CLASSES = (
     "L", "R", "AL", "EN", "ES", "ET", "AN", "CS", "NSM", "BN", "B", "S", "WS", "ON",
     "LRE", "LRO", "RLE", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI",
 )
+ORDERING_CLASSES = {"R", "AL", "AN", "LRE", "LRO", "RLE", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"}
 DEFAULT_NAMES = {"Left_To_Right": "L", "Right_To_Left": "R", "Arabic_Letter": "AL", "European_Terminator": "ET"}
 PAGE_SIZE = 4096
 SCALARS = 0x110000
@@ -64,6 +65,41 @@ def render_pages(name: str, values: list[int], digits: int) -> list[str]:
     return lines
 
 
+def render_ordering_search(spans: list[tuple[int, int]], indent: str) -> list[str]:
+    middle = len(spans) // 2
+    first, last = spans[middle]
+    if len(spans) == 1:
+        return [f"{indent}return scalar >= 0x{first:x} && scalar <= 0x{last:x};"]
+    lines = [f"{indent}if (scalar < 0x{first:x}) {{"]
+    lines.extend(render_ordering_search(spans[:middle], indent + "    "))
+    lines.append(f"{indent}}}")
+    if middle + 1 == len(spans):
+        lines.append(f"{indent}return scalar <= 0x{last:x};")
+    else:
+        lines.append(f"{indent}if (scalar <= 0x{last:x}) {{ return true; }}")
+        lines.extend(render_ordering_search(spans[middle + 1:], indent))
+    return lines
+
+
+def render_ordering(values: list[int]) -> list[str]:
+    ordered = {CLASSES.index(name) for name in ORDERING_CLASSES}
+    spans = []
+    start = 0
+    for affected, run in groupby(value in ordered for value in values):
+        end = start + sum(1 for _ in run)
+        if affected:
+            spans.append((start, end - 1))
+        start = end
+    first, last = spans[0][0], spans[-1][1]
+    return [
+        "export function scalarNeedsBidiOrdering(scalar: i64) -> bool {",
+        f"    if (scalar < 0x{first:x} || scalar > 0x{last:x}) {{ return false; }}",
+        *render_ordering_search(spans, "    "),
+        "}",
+        "",
+    ]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ucd", type=Path, help="directory containing the Unicode Character Database")
@@ -84,8 +120,10 @@ def main() -> None:
     for value, name in enumerate(CLASSES[1:], 1):
         lines.append(f"    if (value === {value}) {{ return BidiClass.{name}; }}")
     lines.extend(("    return BidiClass.L;", "}", ""))
-    lines.extend(render_pages("bidiClassPropertyPage", read_classes(classes), 2))
+    class_values = read_classes(classes)
+    lines.extend(render_pages("bidiClassPropertyPage", class_values, 2))
     lines.extend(render_pages("bidiBracketPropertyPage", read_brackets(brackets), 5))
+    lines.extend(render_ordering(class_values))
     DESTINATION.write_text("\n".join(lines), encoding="utf-8")
 
 
