@@ -907,6 +907,27 @@ static int64_t outline_batch_face(const uint8_t *input, size_t input_size,
     return result;
 }
 
+// A renderer can retain coverage between frames only while the font file
+// has the same identity as the file used by the outline cache.
+static int64_t face_revision(const uint8_t *input, size_t input_size,
+    uint8_t *output, size_t output_capacity)
+{
+    if (input_size < 2 || input_size > FONT_PATH_LIMIT || memchr(input + 1, '\0', input_size - 1)) return -22;
+    char path[FONT_PATH_LIMIT];
+    memcpy(path, input + 1, input_size - 1);
+    path[input_size - 1] = '\0';
+    struct stat identity;
+    if (stat(path, &identity) != 0) return -2;
+    const uint64_t revision[] = { identity.st_dev, identity.st_ino, identity.st_size,
+        identity.st_mtime, modified_nanoseconds(&identity), identity.st_ctime, changed_nanoseconds(&identity) };
+    if (output_capacity < sizeof revision) return -105;
+    for (size_t field = 0; field < sizeof revision / sizeof revision[0]; ++field) {
+        put_u32(output + field * 8, (uint32_t)revision[field]);
+        put_u32(output + field * 8 + 4, (uint32_t)(revision[field] >> 32));
+    }
+    return sizeof revision;
+}
+
 int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
     uint8_t *output, size_t output_capacity)
 {
@@ -918,5 +939,6 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
     if (input[0] == 4) return outline_batch_face(input, input_size, output, output_capacity);
     if (input[0] == 5) return shape(input, input_size, output, output_capacity);
     if (input[0] == 6) return select_primary_face(input, input_size, output, output_capacity);
+    if (input[0] == 7) return face_revision(input, input_size, output, output_capacity);
     return -22;
 }
