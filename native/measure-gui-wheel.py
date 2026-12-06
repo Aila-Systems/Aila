@@ -103,7 +103,8 @@ def quantiles(samples):
 
 def live(program, directory, scale, maximized, samples):
     scale_option = "--window" if scale == 100 else "--window-150"
-    environment = os.environ | {"GDK_BACKEND": "wayland", "GDK_SCALE": "1", "WAYLAND_DEBUG": "client"}
+    environment = os.environ | {"GDK_BACKEND": "wayland", "GDK_SCALE": "1", "GTK_USE_PORTAL": "0",
+                                "WAYLAND_DEBUG": "client"}
     directory.mkdir(exist_ok=True)
     with (directory / "app.log").open("w") as output, (directory / "protocol.log").open("w") as log:
         process = subprocess.Popen([program, scale_option], env=environment, stdout=output,
@@ -160,10 +161,17 @@ def isolated(program, directory, scale, maximized, samples):
     directory.mkdir()
     runtime = directory / "runtime"
     runtime.mkdir(mode=0o700)
+    config = directory / "config"
+    portals = config / "xdg-desktop-portal"
+    portals.mkdir(parents=True)
+    # No desktop integration is needed for wheel input. Skip host portal
+    # backends even if a component probes the private session bus.
+    for name in ("portals.conf", "kde-portals.conf"):
+        (portals / name).write_text("[preferred]\ndefault=none\n")
     environment = os.environ.copy()
     for key in ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
         environment.pop(key, None)
-    environment.update(XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(directory / "config"),
+    environment.update(XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(config),
                        XDG_CACHE_HOME=str(directory / "cache"), XDG_DATA_HOME=str(directory / "data"),
                        XDG_STATE_HOME=str(directory / "state"), LIBGL_ALWAYS_SOFTWARE="1", QT_QPA_PLATFORM="xcb")
     action = directory / "session"
@@ -178,7 +186,9 @@ def isolated(program, directory, scale, maximized, samples):
                                  'export AILA_OUTER_DISPLAY="$DISPLAY"; exec "$@"', "sh",
                                  "dbus-run-session", "--", "kwin_wayland", "--socket", "aila-wheel",
                                  "--width", str(OUTPUT_SIZE[0]), "--height", str(OUTPUT_SIZE[1]),
-                                 "--no-lockscreen", "--no-kactivities", "--exit-with-session", action],
+                                 "--no-lockscreen", "--no-kactivities",
+                                 # Override the desktop's default virtual keyboard.
+                                 "--inputmethod", "/usr/bin/true", "--exit-with-session", action],
                                 env=environment, stdout=log, stderr=subprocess.STDOUT,
                                 timeout=max(30, samples * 2))
     metrics = directory / "wheel.json"
