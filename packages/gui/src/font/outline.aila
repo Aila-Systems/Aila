@@ -1,5 +1,5 @@
 import { BinaryWriter } from "std/binary";
-import { appendBytes, byteLength } from "std/bytes";
+import { appendBytes, byteLength, clearBuffer } from "std/bytes";
 import { FontPacketReader } from "./packet.aila";
 import { FontSpec } from "./spec.aila";
 
@@ -95,9 +95,27 @@ export class GlyphOutlineBatch {
 
     init(take reader: FontPacketReader, count: i64) {
         self.reader = give reader;
-        if (i64((use self.reader).readU32()) !== count) { throw -5; }
+        if (count < 0 || count > 0 && i64((use self.reader).readU32()) !== count) { throw -5; }
         self.expected = count;
         self.consumed = 0;
+    }
+
+    public method fetch(use self, use request: Buffer<Byte>, count: i64) io {
+        if (count < 1 || count > maximumBatchGlyphs()) { throw -22; }
+        self.expected = 0;
+        self.consumed = 0;
+        let capacity = batchCapacity(count, 32);
+        const maximum = batchCapacity(count, 8192);
+        while (capacity < maximum) {
+            try {
+                (use self.reader).receiveWithin(use request, capacity);
+                break;
+            } catch (reason) { if (reason !== -28) { throw reason; } }
+            capacity = capacity * 2;
+        }
+        if (capacity >= maximum) { (use self.reader).receiveWithin(use request, maximum); }
+        if (self.reader.remaining() < 8 || i64((use self.reader).readU32()) !== count) { throw -5; }
+        self.expected = count;
     }
 
     method advance(use self) {
@@ -181,9 +199,15 @@ function writeGlyphIds(view writer: BinaryWriter, use request: Buffer<Byte>,
     }
 }
 
+export function maximumBatchGlyphs() -> i64 { return 8; }
+
+function batchCapacity(glyphs: i64, commands: i64) -> i64 {
+    return 4 + glyphs * (4 + commands * 25);
+}
+
 function callBatch(use request: Buffer<Byte>, glyphCount: i64) -> GlyphOutlineBatch {
-    const ordinary = 4 + glyphCount * (4 + 32 * 25);
-    const maximum = 4 + glyphCount * (4 + 8192 * 25);
+    const ordinary = batchCapacity(glyphCount, 32);
+    const maximum = batchCapacity(glyphCount, 8192);
     const reader = requestOutline(use request, ordinary, maximum);
     if (reader.remaining() < 8) { throw -5; }
     return new GlyphOutlineBatch(give reader, glyphCount);
@@ -191,31 +215,77 @@ function callBatch(use request: Buffer<Byte>, glyphCount: i64) -> GlyphOutlineBa
 
 export function outlineGlyphBatch(view font: FontSpec, view glyphs: List<i64>) -> GlyphOutlineBatch {
     const glyphCount = glyphs.length();
-    if (glyphCount < 1 || glyphCount > 8) { throw -22; }
-    const writer = new BinaryWriter(true);
+    if (glyphCount < 1 || glyphCount > maximumBatchGlyphs()) { throw -22; }
     const request = Buffer.bytes(14 + byteLength(font.family()) + glyphCount * 4);
-    writeFontRequest(view writer, use request, view font, 3u8, glyphCount * 4);
-    writeGlyphIds(view writer, use request, view glyphs);
+    writeNamedBatch(use request, view font, view glyphs);
     return callBatch(use request, glyphCount);
+}
+
+function writeNamedBatch(use request: Buffer<Byte>, view font: FontSpec, view glyphs: List<i64>) {
+    const writer = new BinaryWriter(true);
+    writeFontRequest(view writer, use request, view font, 3u8, glyphs.length() * 4);
+    writeGlyphIds(view writer, use request, view glyphs);
+}
+
+function checkBatchFace(path: Bytes, faceIndex: i64, size: i64, glyphCount: i64) {
+    const pathLength = byteLength(path);
+    if (pathLength < 1 || pathLength > 4095 || faceIndex < 0 || faceIndex > 2147483647
+        || size < 65536 || size > 268435456 || glyphCount < 1 || glyphCount > maximumBatchGlyphs()) { throw -22; }
+}
+
+function writeFaceBatch(use request: Buffer<Byte>, path: Bytes, faceIndex: i64, size: i64,
+    view glyphs: List<i64>) {
+    const writer = new BinaryWriter(true);
+    (view writer).writeU8(use request, 4u8);
+    (view writer).writeU16(use request, u16(byteLength(path)));
+    (view writer).writeU32(use request, u32(faceIndex));
+    (view writer).writeU32(use request, u32(size));
+    (view writer).writeU16(use request, u16(glyphs.length()));
+    (view writer).writeU8(use request, 0u8);
+    appendBytes(use request, path);
+    writeGlyphIds(view writer, use request, view glyphs);
 }
 
 export function outlineGlyphBatchFace(path: Bytes, faceIndex: i64, size: i64,
     view glyphs: List<i64>) -> GlyphOutlineBatch {
-    const pathLength = byteLength(path);
     const glyphCount = glyphs.length();
-    if (pathLength < 1 || pathLength > 4095
-        || faceIndex < 0 || faceIndex > 2147483647
-        || size < 65536 || size > 268435456
-        || glyphCount < 1 || glyphCount > 8) { throw -22; }
-    const writer = new BinaryWriter(true);
-    const request = Buffer.bytes(14 + pathLength + glyphCount * 4);
-    (view writer).writeU8(use request, 4u8);
-    (view writer).writeU16(use request, u16(pathLength));
-    (view writer).writeU32(use request, u32(faceIndex));
-    (view writer).writeU32(use request, u32(size));
-    (view writer).writeU16(use request, u16(glyphCount));
-    (view writer).writeU8(use request, 0u8);
-    appendBytes(use request, path);
-    writeGlyphIds(view writer, use request, view glyphs);
+    checkBatchFace(path, faceIndex, size, glyphCount);
+    const request = Buffer.bytes(14 + byteLength(path) + glyphCount * 4);
+    writeFaceBatch(use request, path, faceIndex, size, view glyphs);
     return callBatch(use request, glyphCount);
+}
+
+// A renderer processes one batch at a time. Reuse its buffers and offer
+// the adapter the ordinary response size before retrying complex outlines.
+export class GlyphBatchReader {
+    request: Buffer<Byte>;
+    batch: GlyphOutlineBatch;
+
+    init() {
+        self.request = Buffer.bytes(14 + 4095 + maximumBatchGlyphs() * 4);
+        const reader = new FontPacketReader(batchCapacity(maximumBatchGlyphs(), 8192));
+        self.batch = new GlyphOutlineBatch(give reader, 0);
+    }
+
+    public method selectFont(use self, view font: FontSpec, view glyphs: List<i64>) io {
+        const count = glyphs.length();
+        if (count < 1 || count > maximumBatchGlyphs()) { throw -22; }
+        clearBuffer(use self.request);
+        writeNamedBatch(use self.request, view font, view glyphs);
+        (use self.batch).fetch(use self.request, count);
+    }
+
+    public method selectFace(use self, path: Bytes, faceIndex: i64, size: i64, view glyphs: List<i64>) io {
+        const count = glyphs.length();
+        checkBatchFace(path, faceIndex, size, count);
+        clearBuffer(use self.request);
+        writeFaceBatch(use self.request, path, faceIndex, size, view glyphs);
+        (use self.batch).fetch(use self.request, count);
+    }
+
+    public method nextInto(use self, use outline: GlyphOutline) -> bool {
+        return (use self.batch).nextInto(use outline);
+    }
+
+    public method next(use self) -> GlyphOutline { return (use self.batch).next(); }
 }
