@@ -211,6 +211,8 @@ if (word.byteLength() !== 4 || word.scalarLength() !== 2) { fail(); }
 
 `std/script` возвращает значение Script для скаляра в виде четырёхбайтового тега ISO 15924. `scriptTag(scalar)` помещает первый ASCII-символ в старший байт. `specificScript(tag)` отличает конкретную письменность от `Common`, `Inherited` и `Unknown`. `scriptExtensionOverride(scalar)` возвращает сцепленные теги явно заданного множества Script_Extensions. Пустая последовательность означает, что действует значение Script. `packedScriptTag(bytes, offset)` читает тег по байтовому смещению, `includesScript(bytes, tag)` проверяет его наличие. Недопустимый скаляр даёт `-22`. [UAX #24](https://www.unicode.org/reports/tr24/tr24-39.html)
 
+`ScriptProperties` переиспользует по две страницы Script и Script_Extensions и по два набора тегов. Методы `tag` и `overrides` возвращают те же значения, что и отдельные функции. Для последовательных запросов сохраняйте одного владельца и вызывайте методы через `use`.
+
 Таблицы Unicode 17.0.0 обновляются командой `python3 native/generate-script-properties.py ПУТЬ_К_UCD` из файлов `Scripts.txt`, `ScriptExtensions.txt` и `PropertyValueAliases.txt`. В нативной сверке проверены все 1 112 064 скаляра. [Тест stdlib](tests/script.aila) · [Лицензия данных Unicode](third-party/Unicode-LICENSE.txt)
 
 ### Двунаправленный текст
