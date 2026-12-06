@@ -1,9 +1,11 @@
+import { byteLength } from "std/bytes";
 import { monotonicMillis } from "std/time";
 import { Paint, PaintKind } from "./paint.aila";
 import { Stroke, StrokeCap, StrokeJoin, Transform } from "./geometry.aila";
-import { FontResolution, GlyphPositions, TextLayout } from "../font/layout.aila";
+import { GlyphCells } from "../font/glyph-cells.aila";
+import { FontResolution, TextLayout } from "../font/layout.aila";
 import { FontPacketReader } from "../font/packet.aila";
-import { ShapingFont, newShapeReply, shapeLineWithFont } from "../font/shaping.aila";
+import { ShapedLine, ShapingFont, newShapeReply, shapeLineWithFont, shortShapeLimit } from "../font/shaping.aila";
 import { FontSpec } from "../font/spec.aila";
 import { SceneCommands, SceneKind, maximumSceneCommands } from "./commands.aila";
 
@@ -44,6 +46,11 @@ function checkSceneCapacity(commandCapacity: i64, paintCapacity: i64, stopCapaci
         || lineCapacity < 0 || lineCapacity > 65535) { throw -22; }
 }
 
+function checkSceneRect(x: i64, y: i64, width: i64, height: i64) {
+    if (x < -1073741824 || x > 1073741824 || y < -1073741824 || y > 1073741824
+        || width < 0 || width > 1073741824 || height < 0 || height > 1073741824) { throw -22; }
+}
+
 // All scene positions and lengths use signed 16.16 logical pixels. An index
 // returned by addPaint remains stable until the scene is reset.
 export class Scene {
@@ -54,10 +61,11 @@ export class Scene {
     transforms: List<SceneTransform>;
     texts: SceneTexts;
     runs: SceneRuns;
-    glyphs: GlyphPositions;
+    glyphs: GlyphCells;
     lines: SceneLines;
     scopes: List<SceneKind>;
     shapeReply: FontPacketReader;
+    label: ShapedLine;
     commandLimit: i64;
     paintLimit: i64;
     stopLimit: i64;
@@ -78,10 +86,11 @@ export class Scene {
         self.transforms = new List<SceneTransform> (maximumSceneCommands());
         self.texts = new SceneTexts();
         self.runs = new SceneRuns();
-        self.glyphs = new GlyphPositions(1048576);
+        self.glyphs = new GlyphCells(1048576);
         self.lines = new SceneLines();
         self.scopes = new List<SceneKind> (maximumSceneCommands());
-        self.shapeReply = newShapeReply(128);
+        self.shapeReply = newShapeReply(shortShapeLimit());
+        self.label = new ShapedLine();
         self.commandLimit = commandCapacity;
         self.paintLimit = paintCapacity;
         self.stopLimit = stopCapacity;
@@ -119,8 +128,7 @@ export class Scene {
 
     method add(use self, kind: SceneKind, x: i64, y: i64,
         width: i64, height: i64, paint: i64, detail: i64) {
-        if (x < -1073741824 || x > 1073741824 || y < -1073741824 || y > 1073741824
-            || width < 0 || width > 1073741824 || height < 0 || height > 1073741824) { throw -22; }
+        checkSceneRect(x, y, width, height);
         if (self.commands.length() >= self.commandLimit) { throw -28; }
         (use self.commands).append(kind, x, y, width, height, paint, detail);
     }
@@ -199,9 +207,14 @@ export class Scene {
         (use self.scopes).pop();
     }
 
-    // A shaped layout is copied: the producer can release or reuse it after
-    // this call. The text command references scene-owned runs and glyphs.
-    public method drawText(use self, x: i64, y: i64, view layout: TextLayout) {
+    method checkTextCapacity(view self, runs: i64, glyphs: i64, lines: i64) {
+        if (self.commands.length() >= self.commandLimit
+            || runs > self.runLimit - self.runs.length()
+            || glyphs > self.glyphLimit - self.glyphs.length()
+            || lines > self.lineLimit - self.lines.length()) { throw -28; }
+    }
+
+    method checkTextLayout(view self, view layout: TextLayout) {
         if (!layout.ready()) { throw -22; }
         let glyph = 0;
         while (glyph < layout.glyphCount()) {
@@ -213,16 +226,16 @@ export class Scene {
             if (layout.runPaint(run) < 0 || layout.runPaint(run) >= self.paints.length()) { throw -22; }
             run = run + 1;
         }
-        if (self.commands.length() >= self.commandLimit
-            || layout.runCount() > self.runLimit - self.runs.length()
-            || layout.glyphCount() > self.glyphLimit - self.glyphs.length()
-            || layout.lineCount() > self.lineLimit - self.lines.length()) { throw -28; }
+        (view self).checkTextCapacity(layout.runCount(), layout.glyphCount(), layout.lineCount());
+    }
+
+    method addTextLayout(use self, x: i64, y: i64, view layout: TextLayout) {
         const textIndex = self.texts.length();
         const firstRun = self.runs.length();
         const firstGlyph = self.glyphs.length();
         const firstLine = self.lines.length();
         (use self).add(SceneKind.DrawText, x, y, layout.width(), layout.height(), -1, textIndex);
-        run = 0;
+        let run = 0;
         while (run < layout.runCount()) {
             (use self.runs).begin(layout.runByteStart(run), layout.runByteEnd(run),
                 firstGlyph + layout.runFirstGlyph(run), layout.runGlyphCount(run));
@@ -232,7 +245,12 @@ export class Scene {
                 layout.runSize(run), layout.runLineHeight(run), layout.runPaint(run));
             run = run + 1;
         }
-        layout.copyGlyphs(use self.glyphs);
+        let glyph = 0;
+        while (glyph < layout.glyphCount()) {
+            (use self.glyphs).append(layout.glyphId(glyph), layout.glyphCluster(glyph),
+                layout.glyphX(glyph), layout.glyphY(glyph), layout.glyphAdvanceX(glyph), layout.glyphAdvanceY(glyph));
+            glyph = glyph + 1;
+        }
         let line = 0;
         while (line < layout.lineCount()) {
             (use self.lines).append(layout.lineFirstByte(line), layout.lineLastByte(line),
@@ -244,6 +262,13 @@ export class Scene {
         (use self.texts).finish(firstGlyph, layout.glyphCount(), firstLine, layout.lineCount());
     }
 
+    // A shaped layout is copied: the producer can release or reuse it after
+    // this call. The text command references scene-owned runs and glyphs.
+    public method drawText(use self, x: i64, y: i64, view layout: TextLayout) {
+        (view self).checkTextLayout(view layout);
+        (use self).addTextLayout(x, y, view layout);
+    }
+
     public method ready(view self) -> bool {
         return self.scopes.length() === 0;
     }
@@ -252,19 +277,26 @@ export class Scene {
     public method timesText(view self) -> bool { return self.timeText; }
     public method textShapingMillis(view self) -> i64 { return self.shapeMillis; }
 
-    method shapeMeasuredLine(use self, use font: ShapingFont, text: Bytes, paint: i64, selectPrimary: bool) -> TextLayout io {
-        let start = 0;
-        if (self.timeText) {
-            start = monotonicMillis();
-            if (start < 0) { throw start; }
-        }
-        if (selectPrimary) { (use font).resolvePrimaryWithReply(use self.shapeReply); }
-        const layout = shapeLineWithFont(view font, use self.shapeReply, text, paint);
+    method startTextTiming(view self) -> i64 io {
+        if (!self.timeText) { return 0; }
+        const start = monotonicMillis();
+        if (start < 0) { throw start; }
+        return start;
+    }
+
+    method endTextTiming(use self, start: i64) io {
         if (self.timeText) {
             const end = monotonicMillis();
             if (end < 0) { throw end; }
             self.shapeMillis = self.shapeMillis + end - start;
         }
+    }
+
+    method shapeMeasuredLine(use self, use font: ShapingFont, text: Bytes, paint: i64, selectPrimary: bool) -> TextLayout io {
+        const start = self.startTextTiming();
+        if (selectPrimary) { (use font).resolvePrimaryWithReply(use self.shapeReply); }
+        const layout = shapeLineWithFont(view font, use self.shapeReply, text, paint);
+        (use self).endTextTiming(start);
         return give layout;
     }
 
@@ -275,6 +307,51 @@ export class Scene {
 
     public method shapePreparedLine(use self, use font: ShapingFont, text: Bytes, paint: i64) -> TextLayout io {
         return (use self).shapeMeasuredLine(use font, text, paint, true);
+    }
+
+    method drawPreparedLabel(use self, view font: ShapingFont, text: Bytes, paint: i64, x: i64, y: i64) {
+        const glyphCount = self.label.glyphCount();
+        const firstRun = self.runs.length();
+        const firstGlyph = self.glyphs.length();
+        const firstLine = self.lines.length();
+        const width = self.label.width();
+        const height = font.lineHeight();
+        const end = byteLength(text);
+        (use self).add(SceneKind.DrawText, x, y, width, height, -1, self.texts.length());
+        (use self.runs).begin(0, end, firstGlyph, glyphCount);
+        (use self.runs).describe(self.label.family(), font.family(), self.label.resolution(), self.label.facePath());
+        (use self.runs).finish(self.label.faceIndex(), font.weight(), font.italic(), font.size(), height, paint);
+        self.label.copyGlyphs(use self.glyphs);
+        (use self.lines).append(0, end, firstGlyph, glyphCount, self.label.baseline(), width);
+        (use self.texts).begin(text, width, height, firstRun, 1);
+        (use self.texts).finish(firstGlyph, glyphCount, firstLine, 1);
+    }
+
+    public method drawClippedLabel(use self, use font: ShapingFont, text: Bytes, paint: i64,
+        x: i64, y: i64, width: i64, height: i64) io {
+        checkSceneRect(x, y, width, height);
+        if (paint < 0 || paint >= self.paints.length()) { throw -22; }
+        if (self.commands.length() > self.commandLimit - 3) { throw -28; }
+        const start = self.startTextTiming();
+        (use font).resolvePrimaryWithReply(use self.shapeReply);
+        if ((use self.label).prepare(view font, use self.shapeReply, text, paint)) {
+            (use self).endTextTiming(start);
+            if (self.label.hasMissingGlyph()) { throw -2; }
+            (view self).checkTextCapacity(1, self.label.glyphCount(), 1);
+            const top = y + (height - font.lineHeight()) / 2;
+            checkSceneRect(x, top, self.label.width(), font.lineHeight());
+            (use self).pushClip(x, y, width, height);
+            (use self).drawPreparedLabel(view font, text, paint, x, top);
+        } else {
+            const layout = shapeLineWithFont(view font, use self.shapeReply, text, paint);
+            (use self).endTextTiming(start);
+            (view self).checkTextLayout(view layout);
+            const top = y + (height - layout.height()) / 2;
+            checkSceneRect(x, top, layout.width(), layout.height());
+            (use self).pushClip(x, y, width, height);
+            (use self).addTextLayout(x, top, view layout);
+        }
+        (use self).popClip();
     }
 
     method appendDrawData(use self, view child: Scene, offsets: SceneOffsets) {
@@ -453,12 +530,12 @@ export class Scene {
     public method runItalic(view self, index: i64) -> bool { return self.runs.italic(index); }
     public method runSize(view self, index: i64) -> i64 { return self.runs.size(index); }
     public method runLineHeight(view self, index: i64) -> i64 { return self.runs.lineHeight(index); }
-    public method glyphId(view self, index: i64) -> i64 { return self.glyphs.at(index).id; }
-    public method glyphCluster(view self, index: i64) -> i64 { return self.glyphs.at(index).cluster; }
-    public method glyphX(view self, index: i64) -> i64 { return self.glyphs.at(index).x; }
-    public method glyphY(view self, index: i64) -> i64 { return self.glyphs.at(index).y; }
-    public method glyphAdvanceX(view self, index: i64) -> i64 { return self.glyphs.at(index).advanceX; }
-    public method glyphAdvanceY(view self, index: i64) -> i64 { return self.glyphs.at(index).advanceY; }
+    public method glyphId(view self, index: i64) -> i64 { return self.glyphs.id(index); }
+    public method glyphCluster(view self, index: i64) -> i64 { return self.glyphs.cluster(index); }
+    public method glyphX(view self, index: i64) -> i64 { return self.glyphs.x(index); }
+    public method glyphY(view self, index: i64) -> i64 { return self.glyphs.y(index); }
+    public method glyphAdvanceX(view self, index: i64) -> i64 { return self.glyphs.advanceX(index); }
+    public method glyphAdvanceY(view self, index: i64) -> i64 { return self.glyphs.advanceY(index); }
     public method lineFirstByte(view self, index: i64) -> i64 { return self.lines.firstByte(index); }
     public method lineLastByte(view self, index: i64) -> i64 { return self.lines.lastByte(index); }
     public method lineFirstGlyph(view self, index: i64) -> i64 { return self.lines.firstGlyph(index); }

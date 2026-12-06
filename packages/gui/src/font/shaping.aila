@@ -1,10 +1,11 @@
 import { BinaryWriter } from "std/binary";
-import { appendBytes, appendBytesRange, byteAt, byteLength, freeze } from "std/bytes";
+import { appendBytes, appendBytesRange, byteAt, byteLength, clearBuffer, freeze } from "std/bytes";
 import { BidiDirection, BidiParagraph, needsBidiOrdering } from "std/bidi";
 import { decodeUtf8, utf8ScalarAt, utf8ScalarWidth } from "std/string";
 import { FontSpec } from "./spec.aila";
 import { FontPacketReader } from "./packet.aila";
-import { FontResolution, GlyphRun, TextLayout } from "./layout.aila";
+import { FontResolution, GlyphRun, GlyphWriter, TextLayout, checkGlyphCoordinates, maximumSceneTextExtent } from "./layout.aila";
+import { GlyphCells } from "./glyph-cells.aila";
 import { LineFragments } from "./line-fragments.aila";
 import { ScriptRuns, fitsScript, uniformScript } from "./script-runs.aila";
 
@@ -94,26 +95,31 @@ function discretionaryHyphen(source: Bytes, first: i64, last: i64) -> Bytes {
     return freeze(give output);
 }
 
-// Mode 1 resolves coverage; mode 5 exposes the initial face's HarfBuzz
-// clusters, including glyph zero, only to the fallback planner below.
-function shapePacket(view font: ShapingFont, use reply: FontPacketReader, source: Bytes, range: ShapeRange,
-    paint: i64, mode: i64, direction: BidiDirection, script: i64) -> TextLayout {
+function checkShapeRequest(view font: ShapingFont, source: Bytes, range: ShapeRange, paint: i64) {
+    if (paint < 0 || range.contextLast - range.contextFirst > 65535 || range.contextFirst < 0
+        || range.first < range.contextFirst || range.last < range.first || range.last > range.contextLast
+        || range.contextLast > byteLength(source)) { throw -22; }
+    if (byteLength(font.primaryFace()) === 0) {
+        const family = font.family();
+        const checkedFamily = decodeUtf8(family);
+        if (checkedFamily.byteLength() !== byteLength(family)) { throw -22; }
+    }
+}
+
+function shapeRequestCapacity(view font: ShapingFont, contextLength: i64) -> i64 {
+    return 26 + byteLength(font.family()) + contextLength + byteLength(font.primaryFace());
+}
+
+function writeShapeRequest(view font: ShapingFont, source: Bytes, range: ShapeRange,
+    mode: i64, direction: BidiDirection, script: i64, use request: Buffer<Byte>) {
     const family = font.family();
     const familyLength = byteLength(family);
     const contextLength = range.contextLast - range.contextFirst;
     const offset = range.first - range.contextFirst;
     const textLength = range.last - range.first;
-    if (paint < 0 || contextLength > 65535 || range.contextFirst < 0
-        || offset < 0 || textLength < 0 || range.last > range.contextLast
-        || range.contextLast > byteLength(source)) { throw -22; }
     const primaryFace = font.primaryFace();
     const primaryLength = byteLength(primaryFace);
-    if (primaryLength === 0) {
-        const checkedFamily = decodeUtf8(family);
-        if (checkedFamily.byteLength() !== familyLength) { throw -22; }
-    }
     const writer = new BinaryWriter(true);
-    const request = Buffer.bytes(26 + familyLength + contextLength + primaryLength);
     (view writer).writeU8(use request, u8(mode));
     (view writer).writeU16(use request, u16(familyLength));
     (view writer).writeU16(use request, u16(font.weight()));
@@ -132,6 +138,16 @@ function shapePacket(view font: ShapingFont, use reply: FontPacketReader, source
     if (contextLength === byteLength(source)) { appendBytes(use request, source); }
     else { appendBytesRange(use request, source, range.contextFirst, contextLength); }
     if (primaryLength > 0) { appendBytes(use request, primaryFace); }
+}
+
+// Mode 1 resolves coverage; mode 5 exposes the initial face's HarfBuzz
+// clusters, including glyph zero, only to the fallback planner below.
+function shapePacket(view font: ShapingFont, use reply: FontPacketReader, source: Bytes, range: ShapeRange,
+    paint: i64, mode: i64, direction: BidiDirection, script: i64) -> TextLayout {
+    checkShapeRequest(view font, source, range, paint);
+    const request = Buffer.bytes(shapeRequestCapacity(view font, range.contextLast - range.contextFirst));
+    writeShapeRequest(view font, source, range, mode, direction, script, use request);
+    const textLength = range.last - range.first;
     const outputCapacity = shapeReplyCapacity(textLength);
     if (outputCapacity <= reply.capacity()) {
         (use reply).receiveWithin(use request, outputCapacity);
@@ -146,55 +162,86 @@ function shapeReplyCapacity(textLength: i64) -> i64 { return 25 + 255 + 4095 + t
 
 export function newShapeReply(textLength: i64) -> FontPacketReader {
     let capacity = textLength;
-    if (capacity > 128) { capacity = 128; }
+    if (capacity > shortShapeLimit()) { capacity = shortShapeLimit(); }
     return new FontPacketReader(shapeReplyCapacity(capacity));
 }
 
-function readShapePacket(view font: ShapingFont, use reader: FontPacketReader, source: Bytes,
-    range: ShapeRange, paint: i64, mode: i64, direction: BidiDirection) -> TextLayout {
-    if (reader.remaining() < 17) { throw -5; }
-    const family = font.family();
-    const offset = range.first - range.contextFirst;
-    const textLength = range.last - range.first;
-    // Bits 0 through 2 record family substitution, unsafe cluster breaks and
-    // coverage fallback. A family alias resolves to the same primary face
-    // for every slice, while a coverage fallback can change with the text.
-    // Bit 3 identifies the compact reply that uses the requested face metadata.
-    const response = (use reader).readU8();
-    if (response > 15u8) { throw -5; }
-    const flags = response % 8u8;
-    let actualFamily = font.primaryFamily();
-    let facePath = font.primaryPath();
-    let faceIndex = font.primaryIndex();
-    if (response >= 8u8) {
-        if (byteLength(font.primaryFace()) === 0 || flags >= 4u8) { throw -5; }
-    } else {
-        const resolvedLength = i64((use reader).readU16());
-        if (resolvedLength < 1 || resolvedLength > 255
-            || reader.remaining() < resolvedLength + 2 + 1 + 4 + 16) { throw -5; }
-        actualFamily = (use reader).readBytes(resolvedLength);
-        const pathLength = i64((use reader).readU16());
-        if (pathLength < 1 || pathLength > 4095
-            || reader.remaining() < pathLength + 4 + 16) { throw -5; }
-        facePath = (use reader).readBytes(pathLength);
-        faceIndex = i64((use reader).readU32());
-        if (faceIndex > 2147483647) { throw -5; }
+class ShapeMetrics {
+    flags: u8;
+    family: Bytes;
+    path: Bytes;
+    index: i64;
+    glyphs: i64;
+    baseline: i64;
+
+    init() {
+        self.flags = 0u8;
+        self.family = Bytes("");
+        self.path = Bytes("");
+        self.index = 0;
+        self.glyphs = 0;
+        self.baseline = 0;
     }
-    const ascent = i64((use reader).readI32());
-    const descent = i64((use reader).readI32());
-    const gap = i64((use reader).readI32());
-    const glyphCount = i64((use reader).readU32());
-    if (glyphCount > 65535 || reader.remaining() !== glyphCount * 24) { throw -5; }
-    const actualFont = new FontSpec(actualFamily, font.weight(), font.italic(),
-        font.size(), font.lineHeight());
-    const run = new GlyphRun(give actualFont, 0, textLength, paint, glyphCount);
-    (use run).measureUnwrappedWidth();
-    let resolution = FontResolution.RequestedFamily;
-    if (flags >= 4u8) { resolution = FontResolution.CoverageFallback; }
-    else if (flags % 2u8 === 1u8) { resolution = FontResolution.SubstituteFamily; }
-    (use run).setFontResolution(family, resolution);
-    (use run).setFace(facePath, faceIndex);
-    (use run).setRightToLeft(direction === BidiDirection.RightToLeft);
+
+    public method read(use self, view font: ShapingFont, use reader: FontPacketReader) {
+        if (reader.remaining() < 17) { throw -5; }
+        // Bits 0 through 2 record family substitution, unsafe cluster breaks and
+        // coverage fallback. A family alias resolves to the same primary face
+        // for every slice, while a coverage fallback can change with the text.
+        // Bit 3 identifies the compact reply that uses the requested face metadata.
+        const response = (use reader).readU8();
+        if (response > 15u8) { throw -5; }
+        const flags = response % 8u8;
+        let actualFamily = font.primaryFamily();
+        let facePath = font.primaryPath();
+        let faceIndex = font.primaryIndex();
+        if (response >= 8u8) {
+            if (byteLength(font.primaryFace()) === 0 || flags >= 4u8) { throw -5; }
+        } else {
+            const resolvedLength = i64((use reader).readU16());
+            if (resolvedLength < 1 || resolvedLength > 255
+                || reader.remaining() < resolvedLength + 2 + 1 + 4 + 16) { throw -5; }
+            actualFamily = (use reader).readBytes(resolvedLength);
+            const pathLength = i64((use reader).readU16());
+            if (pathLength < 1 || pathLength > 4095
+                || reader.remaining() < pathLength + 4 + 16) { throw -5; }
+            facePath = (use reader).readBytes(pathLength);
+            faceIndex = i64((use reader).readU32());
+            if (faceIndex > 2147483647) { throw -5; }
+        }
+        const ascent = i64((use reader).readI32());
+        const descent = i64((use reader).readI32());
+        const gap = i64((use reader).readI32());
+        const glyphCount = i64((use reader).readU32());
+        if (glyphCount > 65535 || reader.remaining() !== glyphCount * 24) { throw -5; }
+        let baseline = ascent;
+        const fontHeight = ascent - descent + gap;
+        if (font.lineHeight() > fontHeight) {
+            baseline = baseline + (font.lineHeight() - fontHeight) / 2;
+        }
+        self.flags = flags;
+        self.family = actualFamily;
+        self.path = facePath;
+        self.index = faceIndex;
+        self.glyphs = glyphCount;
+        self.baseline = baseline;
+    }
+
+    public method familyName(view self) -> Bytes { return self.family; }
+    public method facePath(view self) -> Bytes { return self.path; }
+    public method faceIndex(view self) -> i64 { return self.index; }
+    public method glyphCount(view self) -> i64 { return self.glyphs; }
+    public method lineBaseline(view self) -> i64 { return self.baseline; }
+    public method canReuseBreaks(view self) -> bool { return self.flags < 2u8; }
+
+    public method resolution(view self) -> FontResolution {
+        if (self.flags >= 4u8) { return FontResolution.CoverageFallback; }
+        if (self.flags % 2u8 === 1u8) { return FontResolution.SubstituteFamily; }
+        return FontResolution.RequestedFamily;
+    }
+}
+
+function readGlyphPositions(use reader: FontPacketReader, use glyphs: GlyphWriter, glyphCount: i64, offset: i64) -> i64 {
     let penX = 0;
     let penY = 0;
     let minimumX = 0;
@@ -208,7 +255,7 @@ function readShapePacket(view font: ShapingFont, use reader: FontPacketReader, s
         const offsetX = i64((use reader).readI32());
         const offsetY = i64((use reader).readI32());
         const glyphX = penX + offsetX;
-        (use run).addGlyph(id, cluster, glyphX, 0 - penY - offsetY,
+        (use glyphs).addGlyph(id, cluster, glyphX, 0 - penY - offsetY,
             advanceX, 0 - advanceY);
         if (glyphX < minimumX) { minimumX = glyphX; }
         if (glyphX + advanceX > maximumX) { maximumX = glyphX + advanceX; }
@@ -218,18 +265,114 @@ function readShapePacket(view font: ShapingFont, use reader: FontPacketReader, s
     }
     let measuredWidth = maximumX - minimumX;
     if (measuredWidth < 0) { measuredWidth = 0; }
-    let baseline = ascent;
-    const fontHeight = ascent - descent + gap;
-    if (font.lineHeight() > fontHeight) {
-        baseline = baseline + (font.lineHeight() - fontHeight) / 2;
-    }
+    return measuredWidth;
+}
+
+function readShapePacket(view font: ShapingFont, use reader: FontPacketReader, source: Bytes,
+    range: ShapeRange, paint: i64, mode: i64, direction: BidiDirection) -> TextLayout {
+    const metrics = new ShapeMetrics();
+    (use metrics).read(view font, use reader);
+    const textLength = range.last - range.first;
+    const glyphCount = metrics.glyphCount();
+    const actualFont = new FontSpec(metrics.familyName(), font.weight(), font.italic(),
+        font.size(), font.lineHeight());
+    const run = new GlyphRun(give actualFont, 0, textLength, paint, glyphCount);
+    (use run).measureUnwrappedWidth();
+    (use run).setFontResolution(font.family(), metrics.resolution());
+    (use run).setFace(metrics.facePath(), metrics.faceIndex());
+    (use run).setRightToLeft(direction === BidiDirection.RightToLeft);
+    const measuredWidth = readGlyphPositions(use reader, use run, glyphCount, range.first - range.contextFirst);
     const layout = new TextLayout(fontTextSlice(source, range.first, range.last), 1, glyphCount, 1);
     (use layout).measureUnwrappedWidth();
-    if (mode === 1 && flags < 2u8) { (use layout).markReusableBreaks(); }
+    if (mode === 1 && metrics.canReuseBreaks()) { (use layout).markReusableBreaks(); }
     (use layout).addRun(view run);
-    (use layout).addLine(0, textLength, 0, glyphCount, baseline, measuredWidth);
+    (use layout).addLine(0, textLength, 0, glyphCount, metrics.lineBaseline(), measuredWidth);
     (use layout).finish(measuredWidth, font.lineHeight());
     return give layout;
+}
+
+export function shortShapeLimit() -> i64 { return 128; }
+
+class ShapedLineGlyphs {
+    values: GlyphCells;
+    textLength: i64;
+    missingGlyph: bool;
+
+    init() {
+        self.values = new GlyphCells(shapeReplyCapacity(shortShapeLimit()) / 24);
+        self.textLength = 0;
+        self.missingGlyph = false;
+    }
+
+    public method reset(use self, textLength: i64) {
+        (use self.values).clear();
+        self.textLength = textLength;
+        self.missingGlyph = false;
+    }
+
+    public method addGlyph(use self, id: i64, cluster: i64, x: i64, y: i64, advanceX: i64, advanceY: i64) {
+        if (id < 0 || cluster < 0 || cluster >= self.textLength) { throw -22; }
+        checkGlyphCoordinates(x, y, advanceX, advanceY, maximumSceneTextExtent());
+        (use self.values).append(id, cluster, x, y, advanceX, advanceY);
+        if (id === 0) { self.missingGlyph = true; }
+    }
+
+    public method length(view self) -> i64 { return self.values.length(); }
+    public method incomplete(view self) -> bool { return self.missingGlyph; }
+    public method copyTo(view self, use target: GlyphCells) { self.values.copyTo(use target); }
+}
+impl GlyphWriter for ShapedLineGlyphs;
+
+// A scene needs one short single-script run at a time. This owner keeps the
+// request and decoded positions between labels; Scene copies the visible rows.
+// Complex text goes through the same general shaping and fallback pipeline.
+export class ShapedLine {
+    request: Buffer<Byte>;
+    metrics: ShapeMetrics;
+    positions: ShapedLineGlyphs;
+    widthFixed: i64;
+
+    init() {
+        self.request = Buffer.bytes(26 + 255 + shortShapeLimit() + 6 + 255 + 4095);
+        self.metrics = new ShapeMetrics();
+        self.positions = new ShapedLineGlyphs();
+        self.widthFixed = 0;
+    }
+
+    public method prepare(use self, view font: ShapingFont, use reply: FontPacketReader,
+        source: Bytes, paint: i64) -> bool io {
+        const length = byteLength(source);
+        if (length > shortShapeLimit() || shapeReplyCapacity(length) > reply.capacity()) { return false; }
+        if (paint < 0) { throw -22; }
+        const text = decodeUtf8(source);
+        if (needsBidiOrdering(view text)) { return false; }
+        const script = uniformScript(source, 0, length);
+        if (script < 0) { return false; }
+        const range = ShapeRange { contextFirst: 0, first: 0, last: length, contextLast: length };
+        checkShapeRequest(view font, source, range, paint);
+        clearBuffer(use self.request);
+        writeShapeRequest(view font, source, range, 1, BidiDirection.Auto, script, use self.request);
+        try { (use reply).receiveWithin(use self.request, shapeReplyCapacity(length)); }
+        catch (reason) { if (reason === -2) { return false; } throw reason; }
+        (use self.metrics).read(view font, use reply);
+        (use self.positions).reset(length);
+        const glyphCount = self.metrics.glyphCount();
+        self.widthFixed = readGlyphPositions(use reply, use self.positions, glyphCount, 0);
+        const limit = maximumSceneTextExtent();
+        if (self.widthFixed > limit || font.lineHeight() > limit
+            || self.metrics.lineBaseline() < 0 || self.metrics.lineBaseline() > limit) { throw -22; }
+        return true;
+    }
+
+    public method width(view self) -> i64 { return self.widthFixed; }
+    public method baseline(view self) -> i64 { return self.metrics.lineBaseline(); }
+    public method family(view self) -> Bytes { return self.metrics.familyName(); }
+    public method resolution(view self) -> FontResolution { return self.metrics.resolution(); }
+    public method facePath(view self) -> Bytes { return self.metrics.facePath(); }
+    public method faceIndex(view self) -> i64 { return self.metrics.faceIndex(); }
+    public method glyphCount(view self) -> i64 { return self.positions.length(); }
+    public method hasMissingGlyph(view self) -> bool { return self.positions.incomplete(); }
+    public method copyGlyphs(view self, use target: GlyphCells) { self.positions.copyTo(use target); }
 }
 
 export function resolveWrappingFont(view font: FontSpec) -> ShapingFont {
