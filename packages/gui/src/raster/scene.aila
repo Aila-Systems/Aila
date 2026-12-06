@@ -17,8 +17,7 @@ record ClipRegion { bounds: ClipBounds; transform: Affine; determinant: i64; }
 record RasterScale { top: i64; bottom: i64; }
 record RasterViewport { width: i64; height: i64; scale: RasterScale; }
 record RasterArea { scale: RasterScale; damage: PixelBounds; clip: ClipBounds; transform: Affine; }
-record ClipState { direct: ClipBounds; world: ClipBounds; transformed: bool; smooth: bool; }
-record SavedClip { state: ClipState; complex: bool; }
+record ClipState { direct: ClipBounds; world: ClipBounds; transformed: bool; smooth: bool; topIsComplex: bool; }
 record StrokeShape {
     left: i64; top: i64; right: i64; bottom: i64;
     halfWidth: i64; joinStyle: StrokeJoin;
@@ -130,19 +129,13 @@ function contains(bounds: ClipBounds, x: i64, y: i64) -> bool {
 }
 
 function intersection(first: ClipBounds, second: ClipBounds) -> ClipBounds {
-    return ClipBounds {
-        left: maximum(first.left, second.left), top: maximum(first.top, second.top),
-        right: minimum(first.right, second.right), bottom: minimum(first.bottom, second.bottom)
-    };
+    return intersectRect(first, second.left, second.top, second.right, second.bottom);
 }
 
-function translatedClip(bounds: ClipBounds, transform: Affine) -> ClipBounds {
-    const limit = coordinateLimit();
+function intersectRect(clip: ClipBounds, left: i64, top: i64, right: i64, bottom: i64) -> ClipBounds {
     return ClipBounds {
-        left: maximum(bounds.left, -limit) + transform.x,
-        top: maximum(bounds.top, -limit) + transform.y,
-        right: minimum(bounds.right, limit + 1) + transform.x,
-        bottom: minimum(bounds.bottom, limit + 1) + transform.y
+        left: maximum(clip.left, left), top: maximum(clip.top, top),
+        right: minimum(clip.right, right), bottom: minimum(clip.bottom, bottom)
     };
 }
 
@@ -254,11 +247,12 @@ function blendCoverage(view scene: Scene, paint: i64, x: i64, y: i64,
 }
 
 function drawRect(view scene: Scene, command: i64, use frame: PixelFrame,
-    scaleTop: i64, scaleBottom: i64, clip: ClipBounds, damage: PixelBounds) {
+    scale: RasterScale, clip: ClipBounds, damage: PixelBounds, emptyStroke: StrokeShape) {
+    const scaleTop = scale.top;
+    const scaleBottom = scale.bottom;
     const stroke = scene.kind(command) === SceneKind.StrokeRect;
     let halfStroke = 0;
-    let shape = StrokeShape { left: 0, top: 0, right: 0, bottom: 0,
-        halfWidth: 0, joinStyle: StrokeJoin.Miter };
+    let shape = emptyStroke;
     if (stroke) {
         shape = strokeShape(view scene, command);
         halfStroke = shape.halfWidth;
@@ -731,11 +725,24 @@ class GlyphRasterScratch {
         const top = originY - path.maxY();
         const right = originX + path.maxX();
         const bottom = originY - path.minY();
-        const mapped = mappedBounds(transform, left, top, right, bottom);
-        const minimumX = maximum(world.left, mapped.left);
-        const maximumX = minimum(world.right, mapped.right);
-        const minimumY = maximum(world.top, mapped.top);
-        const maximumY = minimum(world.bottom, mapped.bottom);
+        // A translation preserves both extrema. Only a general affine
+        // transform needs a temporary record with the mapped bounds.
+        const translation = isTranslation(transform);
+        let mappedLeft = left + transform.x;
+        let mappedTop = top + transform.y;
+        let mappedRight = right + transform.x;
+        let mappedBottom = bottom + transform.y;
+        if (!translation) {
+            const mapped = mappedBounds(transform, left, top, right, bottom);
+            mappedLeft = mapped.left;
+            mappedTop = mapped.top;
+            mappedRight = mapped.right;
+            mappedBottom = mapped.bottom;
+        }
+        const minimumX = maximum(world.left, mappedLeft);
+        const maximumX = minimum(world.right, mappedRight);
+        const minimumY = maximum(world.top, mappedTop);
+        const maximumY = minimum(world.bottom, mappedBottom);
         if (maximumX <= maximum(0, minimumX) || maximumY <= maximum(0, minimumY)) { return; }
         const denominator = scale.bottom * 65536;
         const pixelLeft = maximum(damage.left, minimum(frame.width(), maximum(0, minimumX) * scale.top / denominator));
@@ -748,7 +755,7 @@ class GlyphRasterScratch {
         // An axial transform maps each column independently of its row.
         const axisAligned = transform.b === 0 && transform.c === 0;
         const sweep = axisAligned && transform.a > 0 && clips.length() === 0;
-        const spans = sweep && isTranslation(transform);
+        const spans = sweep && translation;
         const determinant = inverseDeterminant(transform);
         const limit = coordinateLimit();
         const width = pixelRight - pixelLeft;
@@ -771,11 +778,11 @@ class GlyphRasterScratch {
             const face = origin.face();
             if (face >= 0 && scene.paintKind(paint) === PaintKind.Solid
                 && width * (pixelBottom - pixelTop) <= glyphMaskCapacity()
-                && mapped.left >= 0 && mapped.top >= 0
-                && pixelLeft === mapped.left * scale.top / denominator
-                && pixelTop === mapped.top * scale.top / denominator
-                && pixelRight === (mapped.right * scale.top + denominator - 1) / denominator
-                && pixelBottom === (mapped.bottom * scale.top + denominator - 1) / denominator
+                && mappedLeft >= 0 && mappedTop >= 0
+                && pixelLeft === mappedLeft * scale.top / denominator
+                && pixelTop === mappedTop * scale.top / denominator
+                && pixelRight === (mappedRight * scale.top + denominator - 1) / denominator
+                && pixelBottom === (mappedBottom * scale.top + denominator - 1) / denominator
                 && unclippedMask(pixelLeft, pixelTop, pixelRight, pixelBottom, area)) {
                 const worldX = originX + transform.x;
                 const worldY = originY + transform.y;
@@ -932,9 +939,10 @@ export class SceneRasterizer {
     scratch: GlyphRasterScratch;
     transforms: List<Affine>;
     transformStack: List<Affine>;
-    clipStack: List<SavedClip>;
+    clipStack: List<ClipState>;
     clips: List<ClipRegion>;
     glyphIds: List<i64>;
+    emptyStroke: StrokeShape;
 
     init() {
         self.outline = new GlyphOutline(64);
@@ -943,9 +951,11 @@ export class SceneRasterizer {
         self.scratch = new GlyphRasterScratch(64, 1024);
         self.transforms = new List<Affine> (maximumSceneCommands());
         self.transformStack = new List<Affine> (maximumSceneCommands());
-        self.clipStack = new List<SavedClip> (maximumSceneCommands());
+        self.clipStack = new List<ClipState> (maximumSceneCommands());
         self.clips = new List<ClipRegion> (maximumSceneCommands());
         self.glyphIds = new List<i64> (8);
+        self.emptyStroke = StrokeShape { left: 0, top: 0, right: 0, bottom: 0,
+            halfWidth: 0, joinStyle: StrokeJoin.Miter };
     }
 
     method drawText(use self, view scene: Scene, command: i64, use frame: PixelFrame, area: RasterArea) io {
@@ -1051,7 +1061,7 @@ export class SceneRasterizer {
         let mask = ClipState {
             direct: ClipBounds { left: 0, top: 0, right: viewport.width * 65536, bottom: viewport.height * 65536 },
             world: ClipBounds { left: -limit, top: -limit, right: limit + 1, bottom: limit + 1 },
-            transformed: false, smooth: false
+            transformed: false, smooth: false, topIsComplex: false
         };
         let index = 0;
         const caret = scene.textCaretCommand();
@@ -1059,29 +1069,35 @@ export class SceneRasterizer {
             const kind = scene.kind(index);
             const transform = self.transforms.at(index);
             if (kind === SceneKind.PushClip) {
-                const bounds = ClipBounds {
-                    left: scene.x(index), top: scene.y(index),
-                    right: scene.x(index) + scene.width(index), bottom: scene.y(index) + scene.height(index)
-                };
+                const left = scene.x(index);
+                const top = scene.y(index);
+                const right = left + scene.width(index);
+                const bottom = top + scene.height(index);
                 const untransformed = isIdentity(transform);
                 const complex = !isTranslation(transform);
-                (use self.clipStack).append(SavedClip { state: mask, complex: complex });
+                (use self.clipStack).append(mask);
                 let direct = mask.direct;
                 let world = mask.world;
-                if (untransformed) { direct = intersection(direct, bounds); }
+                if (untransformed) { direct = intersectRect(direct, left, top, right, bottom); }
                 if (complex) {
                     (use self.clips).append(ClipRegion {
-                        bounds: bounds, transform: transform, determinant: inverseDeterminant(transform)
+                        bounds: ClipBounds { left: left, top: top, right: right, bottom: bottom },
+                        transform: transform, determinant: inverseDeterminant(transform)
                     });
-                } else { world = intersection(world, translatedClip(bounds, transform)); }
+                } else {
+                    world = intersectRect(world, maximum(left, -limit) + transform.x,
+                        maximum(top, -limit) + transform.y,
+                        minimum(right, limit + 1) + transform.x,
+                        minimum(bottom, limit + 1) + transform.y);
+                }
                 mask = ClipState {
                     direct: direct, world: world, transformed: mask.transformed || !untransformed,
-                    smooth: mask.smooth || !pixelAlignedTranslation(transform, scaleTop, scaleBottom)
+                    smooth: mask.smooth || !pixelAlignedTranslation(transform, scaleTop, scaleBottom),
+                    topIsComplex: complex
                 };
             } else if (kind === SceneKind.PopClip) {
-                const saved = self.clipStack.at(self.clipStack.length() - 1);
-                if (saved.complex) { (use self.clips).pop(); }
-                mask = saved.state;
+                if (mask.topIsComplex) { (use self.clips).pop(); }
+                mask = self.clipStack.at(self.clipStack.length() - 1);
                 (use self.clipStack).pop();
             } else if (kind === SceneKind.PushTransform || kind === SceneKind.PopTransform) {
                 // The preflight pass already selected the active matrix.
@@ -1093,7 +1109,7 @@ export class SceneRasterizer {
                     trackTextCaret(view scene, index, use frame, scale, transform, mask.world, view self.clips);
                 }
                 if (isIdentity(transform) && !mask.transformed) {
-                    drawRect(view scene, index, use frame, scaleTop, scaleBottom, mask.direct, damage);
+                    drawRect(view scene, index, use frame, scale, mask.direct, damage, self.emptyStroke);
                 } else {
                     drawMappedRect(view scene, index, use frame, scale,
                         transform, view self.clips, mask, damage);
