@@ -1,6 +1,6 @@
 import { byteLength } from "std/bytes";
 import { monotonicMillis } from "std/time";
-import { Paint, PaintKind } from "./paint.aila";
+import { Paint, PaintKind, validPaintColor } from "./paint.aila";
 import { Stroke, StrokeCap, StrokeJoin, Transform } from "./geometry.aila";
 import { GlyphCells } from "../font/glyph-cells.aila";
 import { FontResolution, TextLayout } from "../font/layout.aila";
@@ -18,6 +18,8 @@ record ScenePaint {
     x0: i64; y0: i64; x1: i64; y1: i64; radius: i64;
     firstStop: i64; stopCount: i64;
 }
+
+function solidPaletteLimit() -> i64 { return 32; }
 
 record SceneStop { offset: i64; color: i64; }
 record SceneStroke {
@@ -56,6 +58,7 @@ function checkSceneRect(x: i64, y: i64, width: i64, height: i64) {
 export class Scene {
     commands: SceneCommands;
     paints: List<ScenePaint>;
+    solidPalette: List<ScenePaint>;
     stops: List<SceneStop>;
     strokes: List<SceneStroke>;
     transforms: List<SceneTransform>;
@@ -81,6 +84,7 @@ export class Scene {
         checkSceneCapacity(commandCapacity, paintCapacity, stopCapacity, runCapacity, glyphCapacity, lineCapacity);
         self.commands = new SceneCommands();
         self.paints = new List<ScenePaint> (65535);
+        self.solidPalette = new List<ScenePaint> (solidPaletteLimit());
         self.stops = new List<SceneStop> (1048576);
         self.strokes = new List<SceneStroke> (maximumSceneCommands());
         self.transforms = new List<SceneTransform> (maximumSceneCommands());
@@ -133,8 +137,34 @@ export class Scene {
         (use self.commands).append(kind, x, y, width, height, paint, detail);
     }
 
+    method solidDescription(use self, color: i64) -> ScenePaint {
+        let index = 0;
+        while (index < self.solidPalette.length()) {
+            const item = self.solidPalette.at(index);
+            if (item.color === color) { return item; }
+            index = index + 1;
+        }
+        const item = ScenePaint { kind: PaintKind.Solid, color: color,
+            x0: 0, y0: 0, x1: 0, y1: 0, radius: 0, firstStop: 0, stopCount: 0 };
+        if (index < solidPaletteLimit()) { (use self.solidPalette).append(item); }
+        return item;
+    }
+
+    public method addSolidPaint(use self, color: i64) -> i64 {
+        if (!validPaintColor(color)) { throw -22; }
+        const index = self.paints.length();
+        if (index >= self.paintLimit) { throw -28; }
+        const paint = (use self).solidDescription(color);
+        (use self.paints).append(paint);
+        return index;
+    }
+
     public method addPaint(use self, view paint: Paint) -> i64 {
         if (!paint.ready()) { throw -22; }
+        if (paint.kind() === PaintKind.Solid && paint.x0() === 0 && paint.y0() === 0
+            && paint.x1() === 0 && paint.y1() === 0 && paint.radius() === 0) {
+            return (use self).addSolidPaint(paint.color());
+        }
         if (self.paints.length() >= self.paintLimit
             || paint.stopCount() > self.stopLimit - self.stops.length()) { throw -28; }
         const index = self.paints.length();
@@ -327,13 +357,15 @@ export class Scene {
         (use self.texts).finish(firstGlyph, glyphCount, firstLine, 1);
     }
 
-    public method drawClippedLabel(use self, use font: ShapingFont, text: Bytes, paint: i64,
-        x: i64, y: i64, width: i64, height: i64) io {
+    method checkClippedText(view self, paint: i64, x: i64, y: i64, width: i64, height: i64) {
         checkSceneRect(x, y, width, height);
         if (paint < 0 || paint >= self.paints.length()) { throw -22; }
         if (self.commands.length() > self.commandLimit - 3) { throw -28; }
+    }
+
+    method addClippedText(use self, view font: ShapingFont, text: Bytes, paint: i64,
+        x: i64, y: i64, width: i64, height: i64) io {
         const start = self.startTextTiming();
-        (use font).resolvePrimaryWithReply(use self.shapeReply);
         if ((use self.label).prepare(view font, use self.shapeReply, text, paint)) {
             (use self).endTextTiming(start);
             if (self.label.hasMissingGlyph()) { throw -2; }
@@ -354,6 +386,24 @@ export class Scene {
         (use self).popClip();
     }
 
+    public method drawClippedLabel(use self, use font: ShapingFont, text: Bytes, paint: i64,
+        x: i64, y: i64, width: i64, height: i64) io {
+        (view self).checkClippedText(paint, x, y, width, height);
+        if (byteLength(font.primaryFace()) === 0) {
+            const start = self.startTextTiming();
+            (use font).resolvePrimaryWithReply(use self.shapeReply);
+            (use self).endTextTiming(start);
+        }
+        (use self).addClippedText(view font, text, paint, x, y, width, height);
+    }
+
+    public method drawClippedText(use self, view font: FontSpec, text: Bytes, paint: i64,
+        x: i64, y: i64, width: i64, height: i64) io {
+        (view self).checkClippedText(paint, x, y, width, height);
+        const shaping = new ShapingFont(view font);
+        (use self).addClippedText(view shaping, text, paint, x, y, width, height);
+    }
+
     method appendDrawData(use self, view child: Scene, offsets: SceneOffsets) {
         let index = 0;
         while (index < child.stops.length()) {
@@ -363,11 +413,14 @@ export class Scene {
         index = 0;
         while (index < child.paints.length()) {
             const paint = child.paints.at(index);
-            (use self.paints).append(ScenePaint {
-                kind: paint.kind, color: paint.color, x0: paint.x0, y0: paint.y0,
-                x1: paint.x1, y1: paint.y1, radius: paint.radius,
-                firstStop: paint.firstStop + offsets.stops, stopCount: paint.stopCount
-            });
+            if (paint.stopCount === 0) { (use self.paints).append(paint); }
+            else {
+                (use self.paints).append(ScenePaint {
+                    kind: paint.kind, color: paint.color, x0: paint.x0, y0: paint.y0,
+                    x1: paint.x1, y1: paint.y1, radius: paint.radius,
+                    firstStop: paint.firstStop + offsets.stops, stopCount: paint.stopCount
+                });
+            }
             index = index + 1;
         }
         index = 0;
