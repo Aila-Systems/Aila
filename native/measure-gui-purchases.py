@@ -14,6 +14,9 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+WARMUP_FRAMES = 8
+DEFAULT_FRAMES = 32
+MAX_MEASURED_FRAMES = 4096
 SAMPLE_COLUMNS = (
     "frame", "total_ms", "layout_ms", "input_ms", "scene_ms", "shaping_ms",
     "raster_ms", "present_ms", "visible", "created",
@@ -48,13 +51,13 @@ def quantiles(values):
     return {"p50": statistics.median(ordered), "p95": ordered[math.ceil(len(ordered) * 0.95) - 1]}
 
 
-def read_samples(output):
-    reader = csv.DictReader(output.splitlines(), delimiter="\t")
+def read_samples(lines, frames):
+    reader = csv.DictReader(lines, delimiter="\t")
     if reader.fieldnames != list(SAMPLE_COLUMNS):
         raise ValueError(f"Unexpected frame columns {reader.fieldnames}")
     samples = [{key: int(row[key]) for key in SAMPLE_COLUMNS} for row in reader]
-    if [row["frame"] for row in samples] != list(range(1, 33)):
-        raise ValueError("Expected 32 measured frames")
+    if [row["frame"] for row in samples] != list(range(1, frames + 1)):
+        raise ValueError(f"Expected {frames} measured frames")
     for row in samples:
         phases = ("layout_ms", "input_ms", "scene_ms", "raster_ms", "present_ms")
         if (min(row.values()) < 0 or row["total_ms"] != sum(row[part] for part in phases)
@@ -64,19 +67,46 @@ def read_samples(output):
     return samples
 
 
-def measure(binary, directory, count, scale, environment):
+def resident_kib(pid_file):
+    pid = int(pid_file.read_text())
+    try:
+        mappings = Path(f"/proc/{pid}/smaps_rollup").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    for row in mappings.splitlines():
+        if row.startswith("Rss:"):
+            return int(row.split()[1])
+    return None
+
+
+def measure(binary, directory, count, scale, environment, frames=DEFAULT_FRAMES):
     rss = directory / "rss.txt"
+    pid_file = directory / "process.pid"
     option = "--measure" if scale == 100 else "--measure-150"
-    run = subprocess.run(
-        ["timeout", "120s", "xvfb-run", "-a", "-s", "-screen 0 1600x1000x24",
-         "/usr/bin/time", "-f", "%M", "-o", str(rss), str(binary), option, str(count)],
-        check=True, stdout=subprocess.PIPE, text=True, env=environment,
-    )
-    samples = read_samples(run.stdout)
+    timeout = max(120, (frames + WARMUP_FRAMES) // 2)
+    command = ["timeout", f"{timeout}s", "xvfb-run", "-a", "-s", "-screen 0 1600x1000x24",
+               "/usr/bin/time", "-f", "%M", "-o", str(rss),
+               "sh", "-c", 'printf "%s\\n" "$$" > "$1"; shift; exec "$@"', "sh", str(pid_file),
+               str(binary), option, str(count), str(frames)]
+    lines = []
+    resident_samples = []
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env=environment) as run:
+        for line in run.stdout:
+            frame = len(lines)
+            lines.append(line)
+            if frame == 1 or (frame > 0 and frame % 32 == 0 and frame < frames):
+                resident = resident_kib(pid_file)
+                if resident is not None:
+                    resident_samples.append({"measured_frame": frame, "rss_kib": resident})
+        if status := run.wait():
+            raise subprocess.CalledProcessError(status, command)
+    samples = read_samples(lines, frames)
     return {
         "records": count,
         "scale_percent": scale,
         "peak_rss_kib": int(rss.read_text()),
+        "resident_samples_source": "/proc/<pid>/smaps_rollup",
+        "resident_samples": resident_samples,
         "milliseconds": {phase: quantiles([row[phase] for row in samples])
                          for phase in SAMPLE_COLUMNS[1:8]},
         "visible_rows": sorted({row["visible"] for row in samples}),
@@ -88,7 +118,11 @@ def measure(binary, directory, count, scale, environment):
 def main():
     parser = argparse.ArgumentParser(description="Measure frame phases in the live Aila purchases journal.")
     parser.add_argument("--output", type=Path, help="Record the raw samples and summary in a JSON file.")
+    parser.add_argument("--frames", type=int, default=DEFAULT_FRAMES,
+                        help="Number of measured frames per run, after warmup.")
     args = parser.parse_args()
+    if not 1 <= args.frames <= MAX_MEASURED_FRAMES:
+        parser.error(f"--frames must be between 1 and {MAX_MEASURED_FRAMES}")
     environment = os.environ.copy()
     environment.pop("WAYLAND_DISPLAY", None)
     environment.update(GDK_BACKEND="x11", GDK_SCALE="1")
@@ -105,8 +139,8 @@ def main():
         binary = target / "release" / "gui-purchases"
         cases = []
         for scale in (100, 150):
-            small = measure(binary, directory, 32, scale, environment)
-            large = measure(binary, directory, 10000, scale, environment)
+            small = measure(binary, directory, 32, scale, environment, args.frames)
+            large = measure(binary, directory, 10000, scale, environment, args.frames)
             if (small["visible_rows"] != large["visible_rows"]
                     or small["created_rows"] != large["created_rows"]):
                 raise ValueError(f"Grid materialized a different number of rows at {scale}%")
@@ -122,7 +156,8 @@ def main():
         "build": "release",
         "compiler_sha256": compiler_sha,
         "scenario": "Alternating Page Down and Page Up, relayout and draw; GDK pump included in present",
-        "warmup_frames": 8,
+        "warmup_frames": WARMUP_FRAMES,
+        "measured_frames": args.frames,
         "quantiles": "p50 median; p95 nearest rank",
         "sample_columns": SAMPLE_COLUMNS,
         "cases": cases,
