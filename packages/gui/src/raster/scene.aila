@@ -1,6 +1,6 @@
 import { byteLength } from "std/bytes";
 import { PixelFrame } from "./frame.aila";
-import { GlyphMasks, glyphMaskCapacity } from "./glyph-masks.aila";
+import { GlyphMasks, glyphMaskCapacity, glyphMaskPhaseKey } from "./glyph-masks.aila";
 import { samplePaint } from "./paint.aila";
 import { Scene, SceneKind, maximumSceneCommands } from "../scene/tree.aila";
 import { PaintKind } from "../scene/paint.aila";
@@ -994,12 +994,22 @@ function unclippedMask(left: i64, top: i64, right: i64, bottom: i64, view area: 
     const unit = scale.bottom * 65536;
     const numerator = scale.top;
     const limit = coordinateLimit();
+    let validLeft = transform.x - limit;
+    let validTop = transform.y - limit;
+    let validRight = transform.x + limit + 1;
+    let validBottom = transform.y + limit + 1;
+    if (!isTranslation(transform)) {
+        validLeft = firstMappedSample(-limit, transform.a, transform.x);
+        validTop = firstMappedSample(-limit, transform.d, transform.y);
+        validRight = firstMappedSample(limit + 1, transform.a, transform.x);
+        validBottom = firstMappedSample(limit + 1, transform.d, transform.y);
+    }
     return left >= damage.left && top >= damage.top
         && right <= damage.right && bottom <= damage.bottom
-        && left * unit >= maximum(area.clipLeft(), transform.x - limit) * numerator
-        && top * unit >= maximum(area.clipTop(), transform.y - limit) * numerator
-        && right * unit <= minimum(area.clipRight(), transform.x + limit + 1) * numerator
-        && bottom * unit <= minimum(area.clipBottom(), transform.y + limit + 1) * numerator;
+        && left * unit >= maximum(area.clipLeft(), validLeft) * numerator
+        && top * unit >= maximum(area.clipTop(), validTop) * numerator
+        && right * unit <= minimum(area.clipRight(), validRight) * numerator
+        && bottom * unit <= minimum(area.clipBottom(), validBottom) * numerator;
 }
 
 class GlyphOrigin {
@@ -1008,6 +1018,12 @@ class GlyphOrigin {
     paintIndex: i64;
     maskFace: i64;
     glyphId: i64;
+    maskPhaseX: i64;
+    maskPhaseY: i64;
+    maskOriginX: i64;
+    maskOriginY: i64;
+    maskShiftX: i64;
+    maskShiftY: i64;
 
     init() {
         self.originX = 0;
@@ -1015,6 +1031,12 @@ class GlyphOrigin {
         self.paintIndex = 0;
         self.maskFace = -1;
         self.glyphId = 0;
+        self.maskPhaseX = 0;
+        self.maskPhaseY = 0;
+        self.maskOriginX = 0;
+        self.maskOriginY = 0;
+        self.maskShiftX = 0;
+        self.maskShiftY = 0;
     }
 
     public method place(use self, x: i64, y: i64, paint: i64, face: i64, glyph: i64) {
@@ -1024,11 +1046,45 @@ class GlyphOrigin {
         self.maskFace = face;
         self.glyphId = glyph;
     }
+
+    public method prepareMask(use self, transform: Affine, scale: RasterScale, translation: bool) {
+        const period = scale.bottom * 65536;
+        let anchorX = transform.x;
+        let anchorY = transform.y;
+        if (translation) {
+            anchorX = anchorX + self.originX;
+            anchorY = anchorY + self.originY;
+        }
+        const phaseX = maskPhase(anchorX, period);
+        const phaseY = maskPhase(anchorY, period);
+        self.maskShiftX = (anchorX - phaseX) / period * scale.top;
+        self.maskShiftY = (anchorY - phaseY) / period * scale.top;
+        if (translation) {
+            self.maskPhaseX = phaseX;
+            self.maskPhaseY = phaseY;
+            self.maskOriginX = 0;
+            self.maskOriginY = 0;
+        } else {
+            // Keep the glyph's local origin exact. Moving the transform by
+            // a whole period leaves each inverse-mapped sample unchanged.
+            self.maskPhaseX = glyphMaskPhaseKey(phaseX, transform.a);
+            self.maskPhaseY = glyphMaskPhaseKey(phaseY, transform.d);
+            self.maskOriginX = self.originX;
+            self.maskOriginY = self.originY;
+        }
+    }
+
     public method x(view self) -> i64 { return self.originX; }
     public method y(view self) -> i64 { return self.originY; }
     public method paint(view self) -> i64 { return self.paintIndex; }
     public method face(view self) -> i64 { return self.maskFace; }
     public method glyph(view self) -> i64 { return self.glyphId; }
+    public method phaseX(view self) -> i64 { return self.maskPhaseX; }
+    public method phaseY(view self) -> i64 { return self.maskPhaseY; }
+    public method keyX(view self) -> i64 { return self.maskOriginX; }
+    public method keyY(view self) -> i64 { return self.maskOriginY; }
+    public method shiftX(view self) -> i64 { return self.maskShiftX; }
+    public method shiftY(view self) -> i64 { return self.maskShiftY; }
 }
 
 class GlyphRasterScratch {
@@ -1065,27 +1121,18 @@ class GlyphRasterScratch {
     }
 
     public method paintCached(use self, view scene: Scene, view origin: GlyphOrigin, use frame: PixelFrame,
-        view area: RasterArea, view clips: List<ClipRegion>) -> bool {
-        const transform = area.transform();
-        const scale = area.scale();
+        view area: RasterArea) -> bool {
         const face = origin.face();
-        const paint = origin.paint();
-        if (face < 0 || !isTranslation(transform) || clips.length() !== 0
-            || scene.paintKind(paint) !== PaintKind.Solid) { return false; }
-        const period = scale.bottom * 65536;
-        const worldX = origin.x() + transform.x;
-        const worldY = origin.y() + transform.y;
-        const phaseX = maskPhase(worldX, period);
-        const phaseY = maskPhase(worldY, period);
-        const slot = self.masks.find(face, origin.glyph(), phaseX, phaseY);
+        if (face < 0) { return false; }
+        const slot = self.masks.find(face, origin.glyph(), origin.phaseX(), origin.phaseY(), origin.keyX(), origin.keyY());
         if (slot < 0) { return false; }
-        const left = self.masks.left(slot) + (worldX - phaseX) / period * scale.top;
-        const top = self.masks.top(slot) + (worldY - phaseY) / period * scale.top;
+        const left = self.masks.left(slot) + origin.shiftX();
+        const top = self.masks.top(slot) + origin.shiftY();
         const right = left + self.masks.width(slot);
         const bottom = top + self.masks.height(slot);
         if (!unclippedMask(left, top, right, bottom, view area)) { return false; }
 
-        const color = scene.paintColor(paint);
+        const color = scene.paintColor(origin.paint());
         const alpha = color % 256;
         let offset = self.masks.sampleOffset(slot);
         let y = top;
@@ -1186,25 +1233,20 @@ class GlyphRasterScratch {
             startSample = maximum(pixelLeft * 4, firstSampleAt(maximum(area.clipLeft(), transform.x - limit), scale));
             endSample = minimum(pixelRight * 4, firstSampleAt(minimum(area.clipRight(), transform.x + limit + 1), scale));
             scannedRows = (use self).prepareScanlines(view path, pixelTop, pixelBottom, originY + transform.y, scale);
-            const face = origin.face();
-            if (face >= 0 && scene.paintKind(paint) === PaintKind.Solid
-                && width * (pixelBottom - pixelTop) <= glyphMaskCapacity()
-                && mappedLeft >= 0 && mappedTop >= 0
-                && pixelLeft === mappedLeft * scale.top / denominator
-                && pixelTop === mappedTop * scale.top / denominator
-                && pixelRight === (mappedRight * scale.top + denominator - 1) / denominator
-                && pixelBottom === (mappedBottom * scale.top + denominator - 1) / denominator
-                && unclippedMask(pixelLeft, pixelTop, pixelRight, pixelBottom, view area)) {
-                const worldX = originX + transform.x;
-                const worldY = originY + transform.y;
-                const phaseX = maskPhase(worldX, denominator);
-                const phaseY = maskPhase(worldY, denominator);
-                const shiftX = (worldX - phaseX) / denominator * scale.top;
-                const shiftY = (worldY - phaseY) / denominator * scale.top;
-                const slot = (use self.masks).begin(face, origin.glyph(), phaseX, phaseY);
-                (use self.masks).place(slot, pixelLeft - shiftX, pixelTop - shiftY, width, pixelBottom - pixelTop);
-                maskOffset = self.masks.sampleOffset(slot);
-            }
+        }
+        const face = origin.face();
+        if (face >= 0 && width * (pixelBottom - pixelTop) <= glyphMaskCapacity()
+            && mappedLeft >= 0 && mappedTop >= 0
+            && pixelLeft === mappedLeft * scale.top / denominator
+            && pixelTop === mappedTop * scale.top / denominator
+            && pixelRight === (mappedRight * scale.top + denominator - 1) / denominator
+            && pixelBottom === (mappedBottom * scale.top + denominator - 1) / denominator
+            && unclippedMask(pixelLeft, pixelTop, pixelRight, pixelBottom, view area)) {
+            const slot = (use self.masks).begin(face, origin.glyph(), origin.phaseX(), origin.phaseY(),
+                origin.keyX(), origin.keyY());
+            (use self.masks).place(slot, pixelLeft - origin.shiftX(), pixelTop - origin.shiftY(),
+                width, pixelBottom - pixelTop);
+            maskOffset = self.masks.sampleOffset(slot);
         }
         let px = pixelLeft;
         while (px < pixelRight) {
@@ -1325,7 +1367,7 @@ function readRunOutlines(use batch: GlyphBatchReader, view scene: Scene, run: i6
 function drawOutline(view scene: Scene, view outline: GlyphOutline, view origin: GlyphOrigin,
     use frame: PixelFrame, view area: RasterArea, view clips: List<ClipRegion>,
     use path: GlyphPath, use scratch: GlyphRasterScratch) {
-    if ((use scratch).paintCached(view scene, view origin, use frame, view area, view clips)) { return; }
+    if ((use scratch).paintCached(view scene, view origin, use frame, view area)) { return; }
     if (outline.length() * 16 <= path.capacity()) {
         flattenGlyphInto(view outline, use path);
         (use scratch).draw(view scene, view path, view origin, use frame, view area, view clips);
@@ -1392,9 +1434,15 @@ export class SceneRasterizer {
         const runEnd = run + scene.textRunCount(text);
         let line = scene.textFirstLine(text);
         const lineEnd = line + scene.textLineCount(text);
+        const transform = self.area.transform();
+        const translation = isTranslation(transform);
+        const scale = self.area.scale();
+        const maskSupported = transform.b === 0 && transform.c === 0 && transform.a > 0 && transform.d > 0
+            && (self.clips.length() === 0 || self.area.hasProjectedTextClips());
         while (run < runEnd) {
             const paint = scene.runPaint(run);
-            const face = (use self.scratch).maskFace(scene.runFacePath(run), scene.runFaceIndex(run), scene.runSize(run));
+            let face = (use self.scratch).maskFace(scene.runFacePath(run), scene.runFaceIndex(run), scene.runSize(run));
+            if (!maskSupported || scene.paintKind(paint) !== PaintKind.Solid) { face = -1; }
             let glyph = scene.runFirstGlyph(run);
             const glyphEnd = glyph + scene.runGlyphCount(run);
             let batchEnd = glyph;
@@ -1405,9 +1453,10 @@ export class SceneRasterizer {
                 (use self.origin).place(commandX + scene.glyphX(glyph),
                     commandY + scene.lineBaseline(line) + scene.glyphY(glyph),
                     paint, face, scene.glyphId(glyph));
+                if (face >= 0) { (use self.origin).prepareMask(transform, scale, translation); }
                 if (glyph === batchEnd) {
                     if ((use self.scratch).paintCached(view scene, view self.origin,
-                        use frame, view self.area, view self.clips)) {
+                        use frame, view self.area)) {
                         glyph = glyph + 1;
                         batchEnd = glyph;
                         continue;
