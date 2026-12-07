@@ -22,6 +22,18 @@ import time
 OUTPUT_SIZE = (3840, 2160)
 MESSAGE_TIMEOUT_SECONDS = 8
 WARMUP = 4
+# The benchmark needs a session bus but has no reason to activate desktop services.
+PRIVATE_BUS = """<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
 APPLICATIONS = {
     "purchases": ((900, 572), "JOURNAL CLOSED"),
     "editor": ((754, 462), "FORM EDITOR CLOSED"),
@@ -325,12 +337,9 @@ def isolated(program, directory, scale, maximized, args):
     runtime = directory / "runtime"
     runtime.mkdir(mode=0o700)
     config = directory / "config"
-    portals = config / "xdg-desktop-portal"
-    portals.mkdir(parents=True)
-    # No desktop integration is needed for the scenarios. Skip host portal
-    # backends even if a component probes the private session bus.
-    for name in ("portals.conf", "kde-portals.conf"):
-        (portals / name).write_text("[preferred]\ndefault=none\n")
+    config.mkdir()
+    bus_config = directory / "dbus.conf"
+    bus_config.write_text(PRIVATE_BUS)
     environment = os.environ.copy()
     for key in ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
         environment.pop(key, None)
@@ -350,7 +359,8 @@ def isolated(program, directory, scale, maximized, args):
     with (directory / "kwin.log").open("w") as log:
         result = subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 3920x2240x24", "sh", "-c",
                                  'export AILA_OUTER_DISPLAY="$DISPLAY"; exec "$@"', "sh",
-                                 "dbus-run-session", "--", "kwin_wayland", "--socket", "aila-wheel",
+                                 "dbus-run-session", f"--config-file={bus_config}", "--",
+                                 "kwin_wayland", "--socket", "aila-wheel",
                                  "--width", str(OUTPUT_SIZE[0]), "--height", str(OUTPUT_SIZE[1]),
                                  "--no-lockscreen", "--no-kactivities",
                                  # Override the desktop's default virtual keyboard.
