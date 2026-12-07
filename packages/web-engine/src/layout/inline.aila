@@ -1,0 +1,239 @@
+import { appendByte, appendBytes, appendBytesRange, byteAt, byteLength, freeze } from "std/bytes";
+import { LineBreaks } from "std/line-break";
+import { decodeUtf8 } from "std/string";
+import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
+import { htmlAsciiEqual, htmlSpace } from "../html/input.aila";
+import { CssComputedStyles, CssLineHeightKind } from "../style/computed.aila";
+import { cssSlice } from "../style/input.aila";
+import { finiteLayoutValue, maximumLayoutValue, minimumLayoutValue } from "./lengths.aila";
+import { layoutPixelsOr } from "./position.aila";
+
+record TextMeasurement { width: f64; height: f64; baseline: f64; }
+
+export class WebTextMeasurement {
+    value: TextMeasurement;
+
+    init() { self.value = TextMeasurement { width: 0.0, height: 0.0, baseline: 0.0 }; }
+
+    // The font's natural line height and baseline use CSS pixels.
+    public method set(use self, width: f64, height: f64, baseline: f64) {
+        if (!finiteLayoutValue(width) || !finiteLayoutValue(height) || !finiteLayoutValue(baseline)
+            || width < 0.0 || height < 0.0 || baseline < 0.0 || baseline > height) { throw -22; }
+        self.value = TextMeasurement { width: width, height: height, baseline: baseline };
+    }
+
+    public method values(view self) -> TextMeasurement { return self.value; }
+}
+
+export protocol WebTextMeasurer {
+    method measure(use self, use result: WebTextMeasurement, view styles: CssComputedStyles, node: i64, text: Bytes) -> bool io;
+}
+
+export class UnavailableWebText {
+    public method measure(use self, use result: WebTextMeasurement, view styles: CssComputedStyles, node: i64, text: Bytes) -> bool {
+        return false;
+    }
+}
+impl WebTextMeasurer for UnavailableWebText;
+
+record WebLineFragment {
+    owner: i64; text: Bytes; x: f64; y: f64; width: f64; height: f64; baseline: f64;
+}
+record InlineInput { next: i64; text: Bytes; wrap: bool; collapse: bool; valid: bool; }
+record InlineSpace { owner: i64; x: f64; y: f64; width: f64; }
+record InlineResult { valid: bool; height: f64; start: f64; end: f64; }
+enum InlineAlignment { Left, Center, Right, Deferred }
+
+function isBreak(view document: HtmlDocument, view styles: CssComputedStyles, node: i64) -> bool {
+    return document.namespace(node) === DomNamespace.Html && document.name(node) === Bytes("br")
+        && htmlAsciiEqual(styles.propertyValue(node, Bytes("display")), Bytes("inline"))
+        && htmlAsciiEqual(styles.propertyValue(node, Bytes("position")), Bytes("static"))
+        && !hasNonDefaultValue(view styles, node, Bytes("float"), Bytes("none"));
+}
+
+export function inlineSibling(view document: HtmlDocument, view styles: CssComputedStyles, node: i64) -> bool {
+    const kind = document.kind(node);
+    if (kind === DomKind.Text || kind === DomKind.Comment) { return true; }
+    return kind === DomKind.Element
+        && (htmlAsciiEqual(styles.propertyValue(node, Bytes("display")), Bytes("none")) || isBreak(view document, view styles, node));
+}
+
+export function collectInline(view document: HtmlDocument, view styles: CssComputedStyles, owner: i64, first: i64) -> InlineInput {
+    const whiteSpace = styles.propertyValue(owner, Bytes("white-space"));
+    const pre = htmlAsciiEqual(whiteSpace, Bytes("pre"));
+    const preLine = htmlAsciiEqual(whiteSpace, Bytes("pre-line"));
+    const normal = htmlAsciiEqual(whiteSpace, Bytes("normal"));
+    const nowrap = htmlAsciiEqual(whiteSpace, Bytes("nowrap"));
+    const supported = pre || preLine || normal || nowrap;
+    let node = first;
+    let size = 0;
+    while (node >= 0 && inlineSibling(view document, view styles, node)) {
+        if (document.kind(node) === DomKind.Text) { size = size + byteLength(document.text(node)); }
+        else if (document.kind(node) === DomKind.Element && isBreak(view document, view styles, node)) { size = size + 1; }
+        node = document.next(node);
+    }
+    const next = node;
+    if (size === 0 || !supported) {
+        return InlineInput { next: next, text: Bytes(""), wrap: false, collapse: false, valid: size === 0 };
+    }
+
+    const buffer = Buffer.bytes(size);
+    let hasText: bool = false;
+    let pendingSpace: bool = false;
+    node = first;
+    while (node !== next) {
+        if (document.kind(node) === DomKind.Text) {
+            const text = document.text(node);
+            let cursor = 0;
+            while (cursor < byteLength(text)) {
+                const byte = byteAt(text, cursor);
+                if ((pre || preLine) && byte === 10) {
+                    appendByte(use buffer, 10);
+                    hasText = false;
+                    pendingSpace = false;
+                } else if (pre && byte === 9) {
+                    return InlineInput { next: next, text: Bytes(""), wrap: false, collapse: false, valid: false };
+                } else if (!pre && htmlSpace(byte)) {
+                    pendingSpace = hasText;
+                } else {
+                    if (pendingSpace) { appendByte(use buffer, 32); }
+                    appendByte(use buffer, byte);
+                    hasText = true;
+                    pendingSpace = false;
+                }
+                cursor = cursor + 1;
+            }
+        } else if (document.kind(node) === DomKind.Element && isBreak(view document, view styles, node)) {
+            appendByte(use buffer, 10);
+            hasText = false;
+            pendingSpace = false;
+        }
+        node = document.next(node);
+    }
+    return InlineInput { next: next, text: freeze(give buffer), wrap: normal || preLine, collapse: !pre, valid: true };
+}
+
+function alignment(view styles: CssComputedStyles, owner: i64) -> InlineAlignment {
+    const value = styles.propertyValue(owner, Bytes("text-align"));
+    const rtl = htmlAsciiEqual(styles.propertyValue(owner, Bytes("direction")), Bytes("rtl"));
+    if (htmlAsciiEqual(value, Bytes("center"))) { return InlineAlignment.Center; }
+    if (htmlAsciiEqual(value, Bytes("left")) || (htmlAsciiEqual(value, Bytes("start")) && !rtl)
+        || (htmlAsciiEqual(value, Bytes("end")) && rtl)) { return InlineAlignment.Left; }
+    if (htmlAsciiEqual(value, Bytes("right")) || htmlAsciiEqual(value, Bytes("start"))
+        || htmlAsciiEqual(value, Bytes("end"))) { return InlineAlignment.Right; }
+    return InlineAlignment.Deferred;
+}
+
+function hasNonDefaultValue(view styles: CssComputedStyles, owner: i64, name: Bytes, initial: Bytes) -> bool {
+    const value = styles.propertyValue(owner, name);
+    return value !== Bytes("") && !htmlAsciiEqual(value, initial);
+}
+
+function lineText(input: InlineInput, start: i64, end: i64, forced: bool) -> Bytes {
+    let first = start;
+    let last = end;
+    if (input.collapse) {
+        while (first < last && byteAt(input.text, first) === 32) { first = first + 1; }
+        while (first < last && byteAt(input.text, last - 1) === 32) { last = last - 1; }
+    }
+    if (!forced && last === end && last - first >= 2
+        && byteAt(input.text, last - 2) === 0xc2 && byteAt(input.text, last - 1) === 0xad) {
+        const output = Buffer.bytes(last - first + 1);
+        appendBytesRange(use output, input.text, first, last - first - 2);
+        appendBytes(use output, Bytes("‐"));
+        return freeze(give output);
+    }
+    return cssSlice(input.text, first, last);
+}
+
+export class WebInlineLines {
+    fragments: List<WebLineFragment>;
+    capacity: i64;
+
+    init(capacity: i64) {
+        self.capacity = capacity;
+        self.fragments = new List<WebLineFragment>(capacity);
+    }
+
+    public method count(view self) -> i64 { return self.fragments.length(); }
+    public method fragment(view self, index: i64) -> WebLineFragment { return self.fragments.at(index); }
+    public method clear(use self) { (use self.fragments).clear(); }
+
+    // The block strut supplies the line height. Inline boxes with their own
+    // alignment and font metrics will contribute separately.
+    public method appendParagraph(use self, use measurer: WebTextMeasurer, view styles: CssComputedStyles,
+        input: InlineInput, area: InlineSpace) -> InlineResult io {
+        const owner = area.owner;
+        const failed = InlineResult { valid: false, height: 0.0, start: area.x, end: area.x };
+        const align = alignment(view styles, owner);
+        const lineHeight = styles.lineHeightPixels(owner);
+        const indent = styles.propertyValue(owner, Bytes("text-indent"));
+        if (align === InlineAlignment.Deferred
+            || (lineHeight === Option<f64>.None && styles.fontMetrics(owner).lineHeight.kind !== CssLineHeightKind.Normal)
+            || (indent !== Bytes("0") && !htmlAsciiEqual(indent, Bytes("0px")))
+            || hasNonDefaultValue(view styles, owner, Bytes("text-transform"), Bytes("none"))
+            || hasNonDefaultValue(view styles, owner, Bytes("text-align-last"), Bytes("auto"))
+            || hasNonDefaultValue(view styles, owner, Bytes("line-break"), Bytes("auto"))
+            || hasNonDefaultValue(view styles, owner, Bytes("word-break"), Bytes("normal"))
+            || hasNonDefaultValue(view styles, owner, Bytes("overflow-wrap"), Bytes("normal"))
+            || hasNonDefaultValue(view styles, owner, Bytes("hyphens"), Bytes("manual"))) { return failed; }
+        const result = new WebTextMeasurement();
+        if (!(use measurer).measure(use result, view styles, owner, Bytes(""))) { return failed; }
+        const strut = result.values();
+        const height = layoutPixelsOr(lineHeight, strut.height);
+        const baseline = strut.baseline + (height - strut.height) / 2.0;
+        const rtl = htmlAsciiEqual(styles.propertyValue(owner, Bytes("direction")), Bytes("rtl"));
+        let minX = area.x;
+        let maxX = area.x;
+        let y = area.y;
+        const decoded = decodeUtf8(input.text);
+        const breaks = new LineBreaks(view decoded);
+        let next = 0;
+        let start = 0;
+        const size = byteLength(input.text);
+        while (start < size) {
+            if (self.fragments.length() === self.capacity) { throw -28; }
+            let selected = -1;
+            let width = 0.0;
+            let content = Bytes("");
+            let candidate = next;
+            while (candidate < breaks.count()) {
+                const forced = breaks.mandatory(candidate);
+                if (forced || input.wrap) {
+                    const text = lineText(input, start, breaks.contentEnd(candidate), forced);
+                    let measured = 0.0;
+                    if (byteLength(text) !== 0) {
+                        if (!(use measurer).measure(use result, view styles, owner, text)) { return failed; }
+                        measured = result.values().width;
+                    }
+                    if (selected >= 0 && measured > area.width) { break; }
+                    selected = candidate;
+                    width = measured;
+                    content = text;
+                    if (forced || measured > area.width) { break; }
+                }
+                candidate = candidate + 1;
+            }
+            // On overlong lines, align at the logical start of the container.
+            let offset = 0.0;
+            const free = area.width - width;
+            if (free < 0.0) {
+                if (rtl) { offset = free; }
+            } else if (align === InlineAlignment.Center) { offset = free / 2.0; }
+            else if (align === InlineAlignment.Right) { offset = free; }
+            const x = area.x + offset;
+            (use self.fragments).append(WebLineFragment { owner: owner, text: content, x: x, y: y, width: width,
+                height: height, baseline: baseline });
+            minX = minimumLayoutValue(minX, x);
+            maxX = maximumLayoutValue(maxX, x + width);
+            y = y + height;
+            start = breaks.at(selected);
+            next = selected + 1;
+        }
+        return InlineResult { valid: true, height: y - area.y, start: minX, end: maxX };
+    }
+}
+
+export function inlineSpace(owner: i64, x: f64, y: f64, width: f64) -> InlineSpace {
+    return InlineSpace { owner: owner, x: x, y: y, width: width };
+}
