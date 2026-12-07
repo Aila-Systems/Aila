@@ -2,10 +2,12 @@ import { byteAt, byteLength } from "std/bytes";
 import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
 import { htmlAsciiEqual, htmlSpace } from "../html/input.aila";
 import { CssCascadedStyle } from "./cascade.aila";
+import { cssFontModifier, cssFontSizePixels, cssFontWeightNumber, referenceFontPixels } from "./font-values.aila";
 import { cssHtmlDefault } from "./html-defaults.aila";
 import { cssSlice, isCssCustomProperty, skipCssTrivia } from "./input.aila";
 import { CssWideKeyword, cssWideKeyword } from "./keywords.aila";
 import { canonicalCssPropertyValue, cssPropertyDefinition, validCssPropertyValue } from "./properties.aila";
+import { CssUnit, parseCssScalar } from "./scalar.aila";
 import { CssShorthand, cssShorthand, emptyCssExpansion, expandCssShorthand } from "./shorthands.aila";
 import { cssPropertyName } from "./sheet.aila";
 import { CssInheritedVariables, CssLocalVariables } from "./variables.aila";
@@ -17,12 +19,31 @@ record ComputedDeclaration {
     shorthand: CssShorthand; first: Bytes; second: Bytes; third: Bytes; fourth: Bytes;
 }
 record DeclarationLink { declaration: ComputedDeclaration; next: i64; }
-record StyleNode { parent: i64; declarations: i64; computed: bool; tag: Bytes; hidden: bool; }
+export enum CssLineHeightKind { Normal, Multiplier, Pixels, Deferred }
+record LineHeight { kind: CssLineHeightKind; amount: f64; }
+record CssFontMetrics { sizePx: Option<f64>; rootSizePx: Option<f64>; weight: Option<f64>; lineHeight: LineHeight; }
+record StyleNode { parent: i64; declarations: i64; computed: bool; tag: Bytes; hidden: bool; font: CssFontMetrics; }
 record OverflowAxis { value: Bytes; inherited: bool; }
 record OverflowPair { x: Bytes; y: Bytes; }
 
 function emptyStyleNode() -> StyleNode {
-    return StyleNode { parent: -1, declarations: -1, computed: false, tag: Bytes(""), hidden: false };
+    return StyleNode { parent: -1, declarations: -1, computed: false, tag: Bytes(""), hidden: false, font: initialFontMetrics() };
+}
+
+function initialFontMetrics() -> CssFontMetrics {
+    return CssFontMetrics { sizePx: Option<f64>.Some(16.0), rootSizePx: Option<f64>.Some(16.0),
+        weight: Option<f64>.Some(400.0), lineHeight: LineHeight { kind: CssLineHeightKind.Normal, amount: 0.0 } };
+}
+
+function computedLineHeight(value: Bytes, inherited: LineHeight, textSize: Option<f64>, rootSize: Option<f64>) -> LineHeight {
+    if (value === Bytes("")) { return inherited; }
+    if (htmlAsciiEqual(value, Bytes("normal"))) { return LineHeight { kind: CssLineHeightKind.Normal, amount: 0.0 }; }
+    const scalar = parseCssScalar(value);
+    if (scalar.unit === CssUnit.Number) { return LineHeight { kind: CssLineHeightKind.Multiplier, amount: scalar.amount }; }
+    match referenceFontPixels(value, textSize, rootSize) {
+        Some(amount) { return LineHeight { kind: CssLineHeightKind.Pixels, amount: amount }; }
+        None { return LineHeight { kind: CssLineHeightKind.Deferred, amount: 0.0 }; }
+    }
 }
 
 function customDeclaration(name: Bytes, value: Option<Bytes>) -> ComputedDeclaration {
@@ -83,6 +104,40 @@ function part(entry: ComputedDeclaration, index: i64) -> Bytes {
     return entry.fourth;
 }
 
+function declarationValue(entry: ComputedDeclaration, name: Bytes, component: i64, initial: Bytes) -> Bytes {
+    if (entry.name !== name) {
+        if (entry.shorthand === CssShorthand.Font && component >= 3) {
+            if (component >= 7) { return initial; }
+            return cssFontModifier(entry.fourth, component - 3);
+        }
+        return part(entry, component);
+    }
+    match entry.value {
+        Some(value) { return value; }
+        None { return Bytes(""); }
+    }
+}
+
+function winningFontDeclaration(entry: ComputedDeclaration, previous: Option<ComputedDeclaration>) -> Option<ComputedDeclaration> {
+    match previous {
+        Some(winner) { if (!winsDeclaration(entry.rank, winner.rank)) { return previous; } }
+        None {}
+    }
+    return Option<ComputedDeclaration>.Some(entry);
+}
+
+function fontSource(selected: Option<ComputedDeclaration>, tag: Bytes, name: Bytes, component: i64, initial: Bytes) -> Bytes {
+    match selected {
+        Some(entry) {
+            if (entry.kind === ValueKind.Value) { return declarationValue(entry, name, component, initial); }
+            if (entry.kind === ValueKind.Initial) { return initial; }
+            if (entry.kind !== ValueKind.Revert) { return Bytes(""); }
+        }
+        None {}
+    }
+    return cssHtmlDefault(tag, false, name);
+}
+
 function normalizedOverflow(value: Bytes, other: Bytes) -> Bytes {
     if (htmlAsciiEqual(value, Bytes("overlay"))) { return Bytes("auto"); }
     if (!htmlAsciiEqual(other, Bytes("visible")) && !htmlAsciiEqual(other, Bytes("clip"))) {
@@ -138,6 +193,45 @@ export class CssComputedStyles {
         return Option<ComputedDeclaration>.Some(self.entries.at(winner).declaration);
     }
 
+    method computeFontMetrics(view self, view declarations: List<ComputedDeclaration>, parent: i64, tag: Bytes) -> CssFontMetrics {
+        let declaredSize = Option<ComputedDeclaration>.None;
+        let declaredWeight = Option<ComputedDeclaration>.None;
+        let declaredHeight = Option<ComputedDeclaration>.None;
+        let index = 0;
+        while (index < declarations.length()) {
+            const entry = declarations.at(index);
+            const shorthand = entry.shorthand === CssShorthand.Font;
+            if (shorthand || entry.name === Bytes("font-size")) { declaredSize = winningFontDeclaration(entry, declaredSize); }
+            if (shorthand || entry.name === Bytes("font-weight")) { declaredWeight = winningFontDeclaration(entry, declaredWeight); }
+            if (shorthand || entry.name === Bytes("line-height")) { declaredHeight = winningFontDeclaration(entry, declaredHeight); }
+            index = index + 1;
+        }
+        let inherited = initialFontMetrics();
+        if (parent >= 0) { inherited = self.nodes.at(parent).font; }
+        const sizeSource = fontSource(declaredSize, tag, Bytes("font-size"), 1, Bytes("medium"));
+        const size = cssFontSizePixels(sizeSource, inherited.sizePx, inherited.rootSizePx);
+        let rootSize = inherited.rootSizePx;
+        if (parent < 0) { rootSize = size; }
+        const weightSource = fontSource(declaredWeight, tag, Bytes("font-weight"), 3, Bytes("400"));
+        const heightSource = fontSource(declaredHeight, tag, Bytes("line-height"), 2, Bytes("normal"));
+        return CssFontMetrics { sizePx: size, rootSizePx: rootSize, weight: cssFontWeightNumber(weightSource, inherited.weight),
+            lineHeight: computedLineHeight(heightSource, inherited.lineHeight, size, rootSize) };
+    }
+
+    public method fontMetrics(view self, node: i64) -> CssFontMetrics { return self.nodes.at(node).font; }
+
+    public method lineHeightPixels(view self, node: i64) -> Option<f64> {
+        const metrics = self.fontMetrics(node);
+        if (metrics.lineHeight.kind === CssLineHeightKind.Pixels) { return Option<f64>.Some(metrics.lineHeight.amount); }
+        if (metrics.lineHeight.kind === CssLineHeightKind.Multiplier) {
+            match metrics.sizePx {
+                Some(size) { return Option<f64>.Some(size * metrics.lineHeight.amount); }
+                None {}
+            }
+        }
+        return Option<f64>.None;
+    }
+
     public method customValue(view self, node: i64, name: Bytes) -> Option<Bytes> {
         let current = node;
         while (current >= 0) {
@@ -180,11 +274,7 @@ export class CssComputedStyles {
             match self.localLonghand(style.declarations, name, definition.shorthand) {
                 Some(entry) {
                     if (entry.kind === ValueKind.Value) {
-                        if (entry.name !== name) { return part(entry, definition.component); }
-                        match entry.value {
-                            Some(value) { return value; }
-                            None {}
-                        }
+                        return declarationValue(entry, name, definition.component, definition.initial);
                     }
                     if (entry.kind === ValueKind.Initial) { return definition.initial; }
                     if (entry.kind === ValueKind.Inherit) { inherit = true; }
@@ -282,6 +372,7 @@ export class CssComputedStyles {
         let current = old;
         while (current >= 0) { available = available + 1; current = self.entries.at(current).next; }
         if (declarations.length() > available) { throw -28; }
+        const font = self.computeFontMetrics(view declarations, parent, tag);
         while (self.nodes.length() <= node) {
             (use self.nodes).append(emptyStyleNode());
         }
@@ -292,7 +383,7 @@ export class CssComputedStyles {
             head = (use self).put(declarations.at(index), head);
             index = index + 1;
         }
-        (use self.nodes).set(node, StyleNode { parent: parent, declarations: head, computed: true, tag: tag, hidden: hidden });
+        (use self.nodes).set(node, StyleNode { parent: parent, declarations: head, computed: true, tag: tag, hidden: hidden, font: font });
     }
 
     public method computeElement(use self, view document: HtmlDocument, node: i64, view cascade: CssCascadedStyle) {
