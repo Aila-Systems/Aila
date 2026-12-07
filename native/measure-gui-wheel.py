@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Measure wheel dispatch and frame submission in an isolated Wayland session."""
+"""Measure input and frame submission in an isolated Wayland session."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -19,18 +20,36 @@ import time
 
 
 OUTPUT_SIZE = (3840, 2160)
-START_SIZE = (900, 572)
 MESSAGE_TIMEOUT_SECONDS = 8
+WARMUP = 4
+APPLICATIONS = {
+    "purchases": ((900, 572), "JOURNAL CLOSED"),
+    "editor": ((754, 462), "FORM EDITOR CLOSED"),
+}
+KEY_ACTIONS = {
+    ("purchases", "tab"): (("journal", "ctrl+Tab", 15), ("report", "ctrl+Tab", 15)),
+    ("purchases", "focus"): (("tab-bar", "F6", 64), ("content", "F6", 64)),
+    ("purchases", "text"): (("insert", "1", 2), ("erase", "BackSpace", 14)),
+    ("purchases", "selection"): (("highlight", "ctrl+a", 30), ("caret", "End", 107)),
+    ("purchases", "report-zoom"): (("zoom-in", "equal", 13), ("zoom-out", "minus", 12)),
+    ("editor", "focus"): (("required-button", "Tab", 15), ("caption", "shift+Tab", 15)),
+    ("editor", "text"): (("insert", "x", 45), ("erase", "BackSpace", 14)),
+    ("editor", "selection"): (("highlight", "ctrl+a", 30), ("caret", "End", 107)),
+}
 SURFACE = r"wl_surface[#@](\d+)"
 BUFFER = r"wl_buffer[#@](\d+)"
 CALLBACK = r"wl_callback[#@](\d+)"
-TOPLEVEL = re.compile(r"\.get_xdg_surface\(new id xdg_surface[#@]\d+, " + SURFACE)
+XDG_SURFACE = r"xdg_surface[#@](\d+)"
+XDG_TOPLEVEL = r"xdg_toplevel[#@](\d+)"
+SHELL_SURFACE = re.compile(r"\.get_xdg_surface\(new id " + XDG_SURFACE + r", " + SURFACE)
+TOPLEVEL = re.compile(XDG_SURFACE + r"\.get_toplevel\(new id " + XDG_TOPLEVEL)
 SHM_BUFFER = re.compile(r"wl_shm_pool[#@]\d+\.create_buffer\(new id " + BUFFER + r", \d+, (\d+), (\d+),")
 DMABUF = re.compile(r"\.create_immed\(new id " + BUFFER + r", (\d+), (\d+),")
 ATTACH = re.compile(SURFACE + r"\.attach\(" + BUFFER + r",")
 FRAME = re.compile(SURFACE + r"\.frame\(new id " + CALLBACK)
 COMMIT = re.compile(SURFACE + r"\.commit\(\)")
 WHEEL = re.compile(r"wl_pointer[#@]\d+\.axis\(\d+, 0, (-?[\d.]+)\)")
+BUTTON_RELEASE = re.compile(r"wl_pointer[#@]\d+\.button\(\d+, \d+, 272, 0\)")
 
 
 class Protocol:
@@ -39,6 +58,8 @@ class Protocol:
         self.reader = Thread(target=self.read, args=(source, logfile), daemon=True)
         self.reader.start()
         self.surface = None
+        self.shell_surface = None
+        self.toplevel = None
         self.sizes = {}
         self.attached = None
         self.callback = None
@@ -57,10 +78,12 @@ class Protocol:
             except Empty:
                 break
             if event is None:
-                raise RuntimeError("Purchases closed before the expected Wayland message")
+                raise RuntimeError("Application closed before the expected Wayland message")
             arrived, line = event
-            if match := TOPLEVEL.search(line):
-                self.surface = match[1]
+            if match := SHELL_SURFACE.search(line):
+                self.shell_surface, self.surface = match.groups()
+            if (match := TOPLEVEL.search(line)) and match[1] == self.shell_surface:
+                self.toplevel = match[2]
             if match := SHM_BUFFER.search(line) or DMABUF.search(line):
                 self.sizes[match[1]] = (int(match[2]), int(match[3]))
             if (match := ATTACH.search(line)) and match[1] == self.surface:
@@ -86,6 +109,20 @@ class Protocol:
         pattern = re.compile(rf"wl_callback[#@]{re.escape(callback)}\.done\(")
         return self.wait(pattern, since=since)[0]
 
+    def frame(self, size, since=0, require_presentation=False):
+        painted = since
+        if require_presentation:
+            marker = re.compile(rf"^AILA_GUI_PRESENT {size[0]} {size[1]}$")
+            painted, _ = self.wait(marker, since=since)
+        committed, callback = self.wait(frame_size=size, since=painted)
+        return committed, self.acknowledged(callback, committed)
+
+    def configured(self, size, since):
+        if self.toplevel is None:
+            raise RuntimeError("The application toplevel has not been created")
+        pattern = re.compile(rf"xdg_toplevel[#@]{re.escape(self.toplevel)}\.configure\({size[0]}, {size[1]},")
+        return self.wait(pattern, since=since)[0]
+
 
 def pointer(*args):
     environment = os.environ | {"DISPLAY": os.environ["AILA_OUTER_DISPLAY"]}
@@ -101,47 +138,160 @@ def quantiles(samples):
             "p95": round(ordered[math.ceil(0.95 * len(ordered)) - 1], 2)}
 
 
-def live(program, directory, scale, maximized, samples):
+def origin(size):
+    return tuple((available - current) // 2 for available, current in zip(OUTPUT_SIZE, size))
+
+
+def key_pressed(code):
+    return re.compile(rf"wl_keyboard[#@]\d+\.key\(\d+, \d+, {code}, 1\)")
+
+
+def place_pointer(size, x, y):
+    left, top = origin(size)
+    pointer("mousemove", left + x, top + y)
+
+
+def click_frame(protocol, size, x, y):
+    place_pointer(size, x, y)
+    time.sleep(0.15)
+    sent = time.monotonic_ns()
+    pointer("click", "--delay", 0, 1)
+    released, _ = protocol.wait(BUTTON_RELEASE, since=sent)
+    protocol.frame(size, released)
+
+
+def key_frame(protocol, size, key, code):
+    sent = time.monotonic_ns()
+    pointer("key", "--delay", 0, key)
+    pressed, _ = protocol.wait(key_pressed(code), since=sent)
+    committed, acknowledged = protocol.frame(size, pressed)
+    return pressed, committed, acknowledged
+
+
+def resize_frame(protocol, previous, size, scale, require_presentation=False):
+    place_pointer(previous, previous[0] - 54 * scale // 100, 16 * scale // 100)
+    sent = time.monotonic_ns()
+    pointer("click", "--delay", 0, 1)
+    configured = protocol.configured(size, sent)
+    committed, acknowledged = protocol.frame(size, configured, require_presentation=require_presentation)
+    return configured, committed, acknowledged
+
+
+def prepare_action(protocol, size, scale, app, action):
+    if action in ("tab", "report-zoom", "report-resize"):
+        click_frame(protocol, size, 40 * scale // 100, 82 * scale // 100)
+    if app == "editor" and action in ("focus", "text", "selection"):
+        click_frame(protocol, size, size[0] * 69 // 100, 162 * scale // 100)
+    if app == "purchases" and action in ("focus", "text", "selection"):
+        key_frame(protocol, size, "ctrl+f", 33)
+        if action == "selection":
+            key_frame(protocol, size, "1", 2)
+    if action == "wheel":
+        place_pointer(size, 400 * scale // 100, 200 * scale // 100)
+
+
+def frame_pixels(size):
+    # Allow composition before reading the outer X11 image. Reads never
+    # contribute to the measured intervals.
+    time.sleep(0.13)
+    left, top = origin(size)
+    environment = os.environ | {"DISPLAY": os.environ["AILA_OUTER_DISPLAY"]}
+    image = subprocess.check_output(["import", "-window", "root", "-crop",
+                                     f"{size[0]}x{size[1]}+{left}+{top}", "-depth", "8", "rgba:-"],
+                                    env=environment, timeout=6)
+    if len(image) != size[0] * size[1] * 4:
+        raise RuntimeError("Compositor readback has the wrong dimensions")
+    return hashlib.sha256(image).hexdigest()
+
+
+def interaction_cases(protocol, normal_size, size, scale, app, action, samples, verify_pixels):
+    measurements = {}
+    reference_pixels = {}
+    axis_units = []
+    # For actions with two states, collect the same number in each state.
+    count = samples if action == "wheel" else samples * 2
+    for index in range(count + WARMUP):
+        axis = None
+        if action in ("resize", "report-resize"):
+            label, next_size = ("maximize", OUTPUT_SIZE) if size == normal_size else ("restore", normal_size)
+            dispatched, committed, acknowledged = resize_frame(protocol, size, next_size, scale, require_presentation=True)
+            size = next_size
+        elif action == "wheel":
+            sent = time.monotonic_ns()
+            label = "scroll"
+            pointer("click", "--delay", 0, 5)
+            dispatched, axis = protocol.wait(WHEEL, since=sent)
+            committed, acknowledged = protocol.frame(size, dispatched)
+        else:
+            label, key, code = KEY_ACTIONS[app, action][index % 2]
+            dispatched, committed, acknowledged = key_frame(protocol, size, key, code)
+        if verify_pixels and (index in (WARMUP - 2, WARMUP - 1) or index >= count + WARMUP - 2):
+            pixels = frame_pixels(size)
+            if action == "wheel":
+                reference_pixels[index] = pixels
+            elif index < WARMUP:
+                reference_pixels[label] = pixels
+            elif reference_pixels[label] != pixels:
+                raise RuntimeError(f"Pixels in state {label!r} changed after repeating {action!r}")
+        if index >= WARMUP:
+            commits, callbacks, measured_size = measurements.setdefault(label, ([], [], size))
+            if measured_size != size:
+                raise RuntimeError(f"Window size changed unexpectedly during {label!r}")
+            commits.append((committed - dispatched) / 1e6)
+            if acknowledged is not None:
+                callbacks.append((acknowledged - dispatched) / 1e6)
+            if axis is not None:
+                axis_units.append(float(axis[1]))
+    if verify_pixels and len(set(reference_pixels.values())) < 2:
+        raise RuntimeError(f"The frame did not visibly change during {action!r}")
+    cases = []
+    for label, (commits, callbacks, measured_size) in measurements.items():
+        case = {"application": app, "action": action, "state": label,
+                "scale_percent": scale, "width": measured_size[0], "height": measured_size[1],
+                "samples": len(commits), "dispatch_to_commit_ms": quantiles(commits),
+                "dispatch_to_callback_ms": quantiles(callbacks),
+                "commit_samples_ms": commits, "callback_samples_ms": callbacks}
+        if action in ("resize", "report-resize"):
+            case["dispatch_event"] = "xdg_toplevel.configure"
+            case["verified_application_present"] = True
+        if verify_pixels:
+            case["pixels"] = "changed" if action == "wheel" else "repeated states match"
+            if action != "wheel":
+                case["pixels_sha256"] = reference_pixels[label]
+        if action == "wheel":
+            case["wayland_axis_units"] = axis_units
+        cases.append(case)
+    return cases
+
+
+def live(program, directory, scale, maximized, samples, app, action, verify_pixels):
     scale_option = "--window" if scale == 100 else "--window-150"
+    initial_size, closed_marker = APPLICATIONS[app]
     environment = os.environ | {"GDK_BACKEND": "wayland", "GDK_SCALE": "1", "GTK_USE_PORTAL": "0",
                                 "WAYLAND_DEBUG": "client"}
-    directory.mkdir(exist_ok=True)
+    if action in ("resize", "report-resize"):
+        environment["AILA_GUI_TRACE_PRESENT"] = "1"
+    command = [program, scale_option]
+    if app == "editor":
+        layout = directory / "layout"
+        layout.mkdir()
+        command.append(layout)
     with (directory / "app.log").open("w") as output, (directory / "protocol.log").open("w") as log:
-        process = subprocess.Popen([program, scale_option], env=environment, stdout=output,
+        process = subprocess.Popen(command, env=environment, stdout=output,
                                    stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
         protocol = Protocol(process.stderr, log)
         try:
-            size = tuple(dimension * scale // 100 for dimension in START_SIZE)
-            committed, callback = protocol.wait(frame_size=size)
-            protocol.acknowledged(callback, committed)
-            left = (OUTPUT_SIZE[0] - size[0]) // 2
-            top = (OUTPUT_SIZE[1] - size[1]) // 2
+            normal_size = tuple(dimension * scale // 100 for dimension in initial_size)
+            size = normal_size
+            protocol.frame(size)
             if maximized:
-                pointer("mousemove", left + size[0] - 54 * scale // 100,
-                        top + 16 * scale // 100, "click", 1)
+                resize_frame(protocol, size, OUTPUT_SIZE, scale)
                 size = OUTPUT_SIZE
-                committed, callback = protocol.wait(frame_size=size)
-                protocol.acknowledged(callback, committed)
-                left = 0
-                top = 0
-            pointer("mousemove", left + 400 * scale // 100, top + 200 * scale // 100)
-            submit_ms = []
-            callback_ms = []
-            axis_units = []
-            for index in range(samples + 4):
-                sent = time.monotonic_ns()
-                pointer("click", "--delay", 0, 5)
-                dispatched, axis = protocol.wait(WHEEL, since=sent)
-                committed, callback = protocol.wait(frame_size=size, since=dispatched)
-                acknowledged = protocol.acknowledged(callback, committed)
-                if index >= 4:
-                    axis_units.append(float(axis[1]))
-                    submit_ms.append((committed - dispatched) / 1e6)
-                    if acknowledged is not None:
-                        callback_ms.append((acknowledged - dispatched) / 1e6)
+            prepare_action(protocol, size, scale, app, action)
+            cases = interaction_cases(protocol, normal_size, size, scale, app, action, samples, verify_pixels)
             pointer("key", "alt+F4")
             if process.wait(timeout=MESSAGE_TIMEOUT_SECONDS) != 0:
-                raise RuntimeError("Purchases returned an error while closing")
+                raise RuntimeError("Application returned an error while closing")
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -151,23 +301,19 @@ def live(program, directory, scale, maximized, samples):
                     process.kill()
                     process.wait()
             protocol.reader.join(timeout=3)
-    if "JOURNAL CLOSED" not in (directory / "app.log").read_text():
-        raise RuntimeError("Purchases did not acknowledge closing")
-    return {"scale_percent": scale, "width": size[0], "height": size[1], "samples": samples,
-            "wayland_axis_units": axis_units,
-            "dispatch_to_commit_ms": quantiles(submit_ms),
-            "dispatch_to_callback_ms": quantiles(callback_ms),
-            "commit_samples_ms": submit_ms, "callback_samples_ms": callback_ms}
+    if closed_marker not in (directory / "app.log").read_text():
+        raise RuntimeError("Application did not acknowledge closing")
+    return cases
 
 
-def isolated(program, directory, scale, maximized, samples):
+def isolated(program, directory, scale, maximized, args):
     directory.mkdir()
     runtime = directory / "runtime"
     runtime.mkdir(mode=0o700)
     config = directory / "config"
     portals = config / "xdg-desktop-portal"
     portals.mkdir(parents=True)
-    # No desktop integration is needed for wheel input. Skip host portal
+    # No desktop integration is needed for the scenarios. Skip host portal
     # backends even if a component probes the private session bus.
     for name in ("portals.conf", "kde-portals.conf"):
         (portals / name).write_text("[preferred]\ndefault=none\n")
@@ -179,9 +325,11 @@ def isolated(program, directory, scale, maximized, samples):
                        XDG_STATE_HOME=str(directory / "state"), LIBGL_ALWAYS_SOFTWARE="1", QT_QPA_PLATFORM="xcb")
     action = directory / "session"
     command = [sys.executable, Path(__file__).resolve(), program, "--session", str(directory),
-               "--scale", str(scale), "--samples", str(samples)]
+               "--scale", str(scale), "--samples", str(args.samples), "--app", args.app, "--action", args.action]
     if maximized:
         command.append("--maximized")
+    if args.verify_pixels:
+        command.append("--verify-pixels")
     action.write_text("#!/bin/sh\nexec " + shlex.join(map(str, command)) + "\n")
     action.chmod(0o700)
     with (directory / "kwin.log").open("w") as log:
@@ -193,39 +341,60 @@ def isolated(program, directory, scale, maximized, samples):
                                  # Override the desktop's default virtual keyboard.
                                  "--inputmethod", "/usr/bin/true", "--exit-with-session", action],
                                 env=environment, stdout=log, stderr=subprocess.STDOUT,
-                                timeout=max(30, samples * 2))
-    metrics = directory / "wheel.json"
+                                timeout=max(45, args.samples * 3))
+    metrics = directory / "metrics.json"
     if result.returncode or not metrics.is_file():
         last_lines = "\n".join((directory / "kwin.log").read_text().splitlines()[-24:])
-        raise RuntimeError(f"Wayland wheel measurement failed\n{last_lines}")
+        protocol_tail = ""
+        if (directory / "protocol.log").is_file():
+            protocol_tail = "\n".join((directory / "protocol.log").read_text().splitlines()[-12:])
+        raise RuntimeError(f"Wayland {args.action} measurement failed\n{last_lines}\n{protocol_tail}")
     return json.loads(metrics.read_text())
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("program", type=Path, help="Built gui-purchases executable")
-    parser.add_argument("--samples", type=int, default=16)
+    parser.add_argument("program", type=Path, help="Built gui-purchases or gui-form-editor executable")
+    parser.add_argument("--app", choices=APPLICATIONS, default="purchases")
+    parser.add_argument("--action", choices=("wheel", "tab", "focus", "text", "selection", "resize",
+                                             "report-zoom", "report-resize"),
+                        default="wheel")
+    parser.add_argument("--samples", type=int, default=16, help="Measured events per result state")
     parser.add_argument("--scale", type=int, choices=(100, 150))
     parser.add_argument("--maximized", action="store_true", help="Measure only the 4K case")
+    parser.add_argument("--verify-pixels", action="store_true", help="Verify compositor readback after repeated actions")
     parser.add_argument("--session", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     program = args.program.resolve(strict=True)
     if not 1 <= args.samples <= 64:
         parser.error("--samples must be between 1 and 64")
+    resizing = args.action in ("resize", "report-resize")
+    if (args.app, args.action) not in KEY_ACTIONS and (args.app, args.action) not in (
+            ("purchases", "wheel"), ("purchases", "resize"), ("purchases", "report-resize"), ("editor", "resize")):
+        parser.error(f"{args.action} is unavailable for {args.app}")
+    if resizing and args.maximized:
+        parser.error("resize measures both window sizes in one session")
     if args.session is not None:
-        result = live(program, args.session, args.scale, args.maximized, args.samples)
-        (args.session / "wheel.json").write_text(json.dumps(result) + "\n")
+        result = live(program, args.session, args.scale, args.maximized, args.samples, args.app, args.action,
+                      args.verify_pixels)
+        (args.session / "metrics.json").write_text(json.dumps(result) + "\n")
         return
-    for command in ("xvfb-run", "kwin_wayland", "xdotool", "dbus-run-session"):
+    commands = ["xvfb-run", "kwin_wayland", "xdotool", "dbus-run-session"]
+    if args.verify_pixels:
+        commands.append("import")
+    for command in commands:
         if shutil.which(command) is None:
             parser.error(f"{command} is required")
-    with tempfile.TemporaryDirectory(prefix="aila-wheel-") as temporary:
+    window_modes = (False,) if resizing else (False, True)
+    if args.maximized:
+        window_modes = (True,)
+    with tempfile.TemporaryDirectory(prefix="aila-gui-") as temporary:
         cases = []
         for scale in (args.scale,) if args.scale else (100, 150):
-            for maximized in (True,) if args.maximized else (False, True):
+            for maximized in window_modes:
                 directory = Path(temporary) / f"{scale}-{int(maximized)}"
-                cases.append(isolated(program, directory, scale, maximized, args.samples))
-    print(json.dumps({"backend": "KWin Wayland in Xvfb", "warmup_actions": 4, "cases": cases}, indent=2))
+                cases.extend(isolated(program, directory, scale, maximized, args))
+    print(json.dumps({"backend": "KWin Wayland in Xvfb", "warmup_actions": WARMUP, "cases": cases}, indent=2))
 
 
 if __name__ == "__main__":

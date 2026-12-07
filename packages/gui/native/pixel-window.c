@@ -122,6 +122,7 @@ static struct {
     uint16_t scale_top, scale_bottom;
     uint32_t device_scale;
     int presented;
+    int trace_presentation;
     int32_t press_root_x, press_root_y;
     uint32_t press_button, press_time;
     int press_ready;
@@ -596,6 +597,8 @@ static int64_t open_window(const uint8_t *input, size_t count,
     session.scale_top = scale_top;
     session.scale_bottom = scale_bottom;
     session.device_scale = 1;
+    const char *trace_presentation = getenv("AILA_GUI_TRACE_PRESENT");
+    session.trace_presentation = trace_presentation && strcmp(trace_presentation, "1") == 0;
     session.id = ++next_window_id;
 #define CONNECT(instance, signal, callback, user) \
     api.signal_connect_data(instance, signal, (void (*)(void))callback, user, NULL, 0)
@@ -670,6 +673,9 @@ static int64_t present_window(const uint8_t *input, size_t count)
     api.object_unref(frame);
     api.widget_queue_draw(session.image);
     session.presented = 1;
+    if (session.trace_presentation) {
+        fprintf(stderr, "AILA_GUI_PRESENT %u %u\n", width, height);
+    }
     return 0;
 }
 
