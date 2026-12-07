@@ -217,10 +217,12 @@ def frame_pixels(size):
     return hashlib.sha256(image).hexdigest()
 
 
-def interaction_cases(protocol, normal_size, size, scale, app, action, samples, verify_pixels):
+def interaction_cases(protocol, normal_size, size, scale, app, action, samples, verify_pixels, memory_pid):
     measurements = {}
     reference_pixels = {}
     axis_units = []
+    memory_before = process_memory(memory_pid) if memory_pid is not None else None
+    memory = {}
     # For actions with two states, collect the same number in each state.
     count = samples if action == "wheel" else samples * 2
     for index in range(count + WARMUP):
@@ -238,6 +240,8 @@ def interaction_cases(protocol, normal_size, size, scale, app, action, samples, 
         else:
             label, key, code = KEY_ACTIONS[app, action][index % 2]
             dispatched, committed, acknowledged = key_frame(protocol, size, key, code)
+        if memory_pid is not None:
+            memory.setdefault(label, []).append(process_memory(memory_pid))
         if verify_pixels and (index in (WARMUP - 2, WARMUP - 1) or index >= count + WARMUP - 2):
             pixels = frame_pixels(size)
             if action == "wheel":
@@ -273,6 +277,9 @@ def interaction_cases(protocol, normal_size, size, scale, app, action, samples, 
                 case["pixels_sha256"] = reference_pixels[label]
         if action == "wheel":
             case["wayland_axis_units"] = axis_units
+        if memory_before is not None:
+            case["memory_before_actions"] = memory_before
+            case["process_memory"] = memory[label]
         cases.append(case)
     return cases
 
@@ -329,7 +336,7 @@ def report_frame_memory(trace):
     return frames
 
 
-def live(program, directory, scale, maximized, samples, app, action, verify_pixels, renderer):
+def live(program, directory, scale, maximized, samples, app, action, verify_pixels, renderer, profile_memory):
     scale_option = "--window" if renderer == "software" else "--window-gpu"
     if scale == 150:
         scale_option += "-150"
@@ -362,7 +369,8 @@ def live(program, directory, scale, maximized, samples, app, action, verify_pixe
                 cases = run_soak(protocol, process.pid, normal_size, scale, samples, verify_pixels)
             else:
                 prepare_action(protocol, size, scale, app, action)
-                cases = interaction_cases(protocol, normal_size, size, scale, app, action, samples, verify_pixels)
+                cases = interaction_cases(protocol, normal_size, size, scale, app, action, samples, verify_pixels,
+                                          process.pid if profile_memory else None)
             pointer("key", "alt+F4")
             if process.wait(timeout=MESSAGE_TIMEOUT_SECONDS) != 0:
                 raise RuntimeError("Application returned an error while closing")
@@ -416,6 +424,8 @@ def isolated(program, directory, scale, maximized, args):
         command.append("--maximized")
     if args.verify_pixels:
         command.append("--verify-pixels")
+    if args.profile_memory:
+        command.append("--profile-memory")
     action.write_text("#!/bin/sh\nexec " + shlex.join(map(str, command)) + "\n")
     action.chmod(0o700)
     with (directory / "kwin.log").open("w") as log:
@@ -450,6 +460,7 @@ def main():
     parser.add_argument("--scale", type=int, choices=(100, 150))
     parser.add_argument("--maximized", action="store_true", help="Measure only the 4K case")
     parser.add_argument("--verify-pixels", action="store_true", help="Verify compositor readback after repeated actions")
+    parser.add_argument("--profile-memory", action="store_true", help="Sample process memory after each action")
     parser.add_argument("--renderer", choices=("software", "gpu", "gpu-unavailable"), default="software",
                         help="Require direct GPU frames or exercise software fallback in Purchases")
     parser.add_argument("--session", type=Path, help=argparse.SUPPRESS)
@@ -468,7 +479,7 @@ def main():
         parser.error(f"{args.action} measures both window sizes in one session")
     if args.session is not None:
         result = live(program, args.session, args.scale, args.maximized, args.samples, args.app, args.action,
-                      args.verify_pixels, args.renderer)
+                      args.verify_pixels, args.renderer, args.profile_memory)
         (args.session / "metrics.json").write_text(json.dumps(result) + "\n")
         return
     commands = ["xvfb-run", "kwin_wayland", "xdotool", "dbus-run-session"]
