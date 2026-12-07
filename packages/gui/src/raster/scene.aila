@@ -12,6 +12,7 @@ import { GlyphPath, GlyphScanline, GlyphScanlines, flattenGlyph, flattenGlyphInt
 
 record ClipBounds { left: i64; top: i64; right: i64; bottom: i64; }
 record PixelBounds { left: i64; top: i64; right: i64; bottom: i64; }
+record SampleBounds { left: i64; top: i64; right: i64; bottom: i64; }
 record Affine { a: i64; b: i64; c: i64; d: i64; x: i64; y: i64; }
 record RasterScale { top: i64; bottom: i64; }
 record ClipRegion { bounds: ClipBounds; transform: Affine; determinant: i64; }
@@ -286,18 +287,12 @@ class RasterArea {
         if (clips.length() === 0 || transform.b !== 0 || transform.c !== 0 || transform.a <= 0) { return; }
         let bounds = ClipBounds { left: clip.worldLeft(), top: clip.worldTop(),
             right: clip.worldRight(), bottom: clip.worldBottom() };
-        const limit = coordinateLimit();
         let index = 0;
         while (index < clips.length()) {
             const region = clips.at(index);
             const matrix = region.transform;
             if (matrix.b !== 0 || matrix.c !== 0 || matrix.a <= 0 || matrix.d <= 0) { return; }
-            const rect = region.bounds;
-            bounds = intersectRect(bounds,
-                firstMappedSample(maximum(rect.left, -limit), matrix.a, matrix.x),
-                firstMappedSample(maximum(rect.top, -limit), matrix.d, matrix.y),
-                firstMappedSample(minimum(rect.right, limit + 1), matrix.a, matrix.x),
-                firstMappedSample(minimum(rect.bottom, limit + 1), matrix.d, matrix.y));
+            bounds = intersection(bounds, projectAxialRect(region.bounds, matrix));
             index = index + 1;
         }
         (use self.currentClip).set(bounds.left, bounds.top, bounds.right, bounds.bottom);
@@ -426,6 +421,16 @@ function intersection(first: ClipBounds, second: ClipBounds) -> ClipBounds {
 function firstMappedSample(edge: i64, scale: i64, offset: i64) -> i64 {
     if (edge > 0) { return offset + (edge * scale + 65535) / 65536; }
     return offset + ((edge - 1) * scale - 65535) / 65536 + 1;
+}
+
+function projectAxialRect(rect: ClipBounds, transform: Affine) -> ClipBounds {
+    const limit = coordinateLimit();
+    return ClipBounds {
+        left: firstMappedSample(maximum(rect.left, -limit), transform.a, transform.x),
+        top: firstMappedSample(maximum(rect.top, -limit), transform.d, transform.y),
+        right: firstMappedSample(minimum(rect.right, limit + 1), transform.a, transform.x),
+        bottom: firstMappedSample(minimum(rect.bottom, limit + 1), transform.d, transform.y)
+    };
 }
 
 function insideComplexClips(view clips: List<ClipRegion>, x: i64, y: i64) -> bool {
@@ -727,6 +732,67 @@ function translatedCenterIsValid(view scene: Scene, command: i64, scale: RasterS
     return x >= -limit && y >= -limit && x + scene.width(command) <= limit && y + scene.height(command) <= limit;
 }
 
+function sampleBounds(rect: ClipBounds, scale: RasterScale) -> SampleBounds {
+    return SampleBounds {
+        left: firstSampleAt(rect.left, scale), top: firstSampleAt(rect.top, scale),
+        right: firstSampleAt(rect.right, scale), bottom: firstSampleAt(rect.bottom, scale)
+    };
+}
+
+function samplesInPixel(pixel: i64, first: i64, end: i64) -> i64 {
+    const sample = pixel * 4;
+    return maximum(0, minimum(sample + 4, end) - maximum(sample, first));
+}
+
+// For an axis-aligned miter, coverage is the outer rectangle minus the
+// open interior. Each rectangle's four-by-four grid separates by axis.
+function drawAxialMiter(use frame: PixelFrame, view area: RasterArea, view shape: StrokeShape,
+    transform: Affine, clip: ClipBounds, localBounds: ClipBounds, bounds: PixelBounds, color: i64) {
+    const scale = area.scale();
+    const limit = coordinateLimit();
+    const valid = projectAxialRect(
+        ClipBounds { left: -limit, top: -limit, right: limit + 1, bottom: limit + 1 }, transform);
+    const outside = projectAxialRect(localBounds, transform);
+    const inside = projectAxialRect(ClipBounds {
+        left: shape.innerLeft() + 1, top: shape.innerTop() + 1,
+        right: shape.innerRight(), bottom: shape.innerBottom()
+    }, transform);
+    const clipped = intersection(clip, outside);
+    const outer = sampleBounds(clipped, scale);
+    const inner = sampleBounds(intersection(clipped, inside), scale);
+    const skipLeft = area.skippedLeft();
+    const skipRight = area.skippedRight();
+    const skipTop = area.skippedTop();
+    const skipBottom = area.skippedBottom();
+    const alpha = color % 256;
+    let py = bounds.top;
+    while (py < bounds.bottom) {
+        const cy = pixelCenter(py, scale.top, scale.bottom);
+        const outerY = samplesInPixel(py, outer.top, outer.bottom);
+        if (outerY > 0 && cy >= valid.top && cy < valid.bottom) {
+            const innerY = samplesInPixel(py, inner.top, inner.bottom);
+            let px = bounds.left;
+            while (px < bounds.right) {
+                if (py >= skipTop && py < skipBottom && px >= skipLeft && px < skipRight) {
+                    px = skipRight;
+                    continue;
+                }
+                const outerX = samplesInPixel(px, outer.left, outer.right);
+                const innerX = samplesInPixel(px, inner.left, inner.right);
+                const coverage = outerX * outerY - innerX * innerY;
+                if (coverage > 0) {
+                    const cx = pixelCenter(px, scale.top, scale.bottom);
+                    if (cx >= valid.left && cx < valid.right) {
+                        (use frame).blend(px, py, color - alpha + (alpha * coverage + 8) / 16);
+                    }
+                }
+                px = px + 1;
+            }
+        }
+        py = py + 1;
+    }
+}
+
 // General affine path. Pixel centers are mapped back through the active
 // transform and each clip's saved transform before sampling the paint.
 function drawMappedRect(view scene: Scene, command: i64, use frame: PixelFrame,
@@ -779,12 +845,22 @@ function drawMappedRect(view scene: Scene, command: i64, use frame: PixelFrame,
     (use area).setSkipped(0, 0, 0, 0);
     if (stroke) { skipMappedStrokeInterior(view shape, transform, use area); }
     else { fillMappedInterior(view scene, command, use frame, use area, transform, view mask, clips.length() !== 0); }
+    const smoothEdges = mask.isSmooth() || (stroke && shape.joinStyle() !== StrokeJoin.Miter)
+        || !pixelAlignedTranslation(transform, scaleTop, scaleBottom);
+    if (stroke && smoothEdges && shape.joinStyle() === StrokeJoin.Miter && clips.length() === 0
+        && transform.b === 0 && transform.c === 0 && transform.a > 0 && transform.d > 0
+        && scene.paintKind(paint) === PaintKind.Solid) {
+        const clip = ClipBounds { left: mask.worldLeft(), top: mask.worldTop(),
+            right: mask.worldRight(), bottom: mask.worldBottom() };
+        const localBounds = ClipBounds { left: left, top: top, right: right, bottom: bottom };
+        const bounds = PixelBounds { left: pixelLeft, top: pixelTop, right: pixelRight, bottom: pixelBottom };
+        drawAxialMiter(use frame, view area, view shape, transform, clip, localBounds, bounds, scene.paintColor(paint));
+        return;
+    }
     const skipLeft = area.skippedLeft();
     const skipTop = area.skippedTop();
     const skipRight = area.skippedRight();
     const skipBottom = area.skippedBottom();
-    const smoothEdges = mask.isSmooth() || (stroke && shape.joinStyle() !== StrokeJoin.Miter)
-        || !pixelAlignedTranslation(transform, scaleTop, scaleBottom);
     const determinant = inverseDeterminant(transform);
     let py = pixelTop;
     while (py < pixelBottom) {
