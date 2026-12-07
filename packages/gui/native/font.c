@@ -1,11 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
-#include <dlfcn.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 #include <limits.h>
 #include <stdatomic.h>
-#include <sys/stat.h>
+#include "font-platform.h"
 #include <harfbuzz/hb.h>
 #include <harfbuzz/hb-ot.h>
 #include <fontconfig/fontconfig.h>
@@ -79,46 +78,16 @@ static void unlock_flag(atomic_flag *flag)
 // Reopening the same font file for every eight glyph outlines dominates
 // repeated frames. Keep a few immutable faces; each caller gets its own font
 // object and scale. The file identity check invalidates a replaced font.
-enum { FACE_CACHE_LIMIT = 4, FONT_PATH_LIMIT = 4096 };
+enum { FACE_CACHE_LIMIT = 4 };
 static struct {
     char path[FONT_PATH_LIMIT];
     uint32_t index;
-    uint64_t device;
-    uint64_t inode;
-    uint64_t size;
-    time_t modified;
-    time_t changed;
-    long modified_nanoseconds;
-    long changed_nanoseconds;
+    FontFileIdentity identity;
     hb_face_t *face;
     uint64_t used;
 } face_cache[FACE_CACHE_LIMIT];
 static atomic_flag face_cache_lock = ATOMIC_FLAG_INIT;
 static uint64_t face_cache_clock;
-
-static long modified_nanoseconds(const struct stat *identity)
-{
-#if defined(__APPLE__)
-    return identity->st_mtimespec.tv_nsec;
-#elif defined(__linux__) || defined(__FreeBSD__)
-    return identity->st_mtim.tv_nsec;
-#else
-    (void)identity;
-    return 0;
-#endif
-}
-
-static long changed_nanoseconds(const struct stat *identity)
-{
-#if defined(__APPLE__)
-    return identity->st_ctimespec.tv_nsec;
-#elif defined(__linux__) || defined(__FreeBSD__)
-    return identity->st_ctim.tv_nsec;
-#else
-    (void)identity;
-    return 0;
-#endif
-}
 
 static void lock_faces(void)
 {
@@ -131,21 +100,20 @@ static void unlock_faces(void)
 }
 
 static int same_file(unsigned slot, const char *path, uint32_t index,
-    const struct stat *identity)
+    const FontFileIdentity *identity)
 {
+    const FontFileIdentity *stored = &face_cache[slot].identity;
     return face_cache[slot].face && face_cache[slot].index == index
-        && face_cache[slot].device == identity->st_dev
-        && face_cache[slot].inode == identity->st_ino
-        && face_cache[slot].size == (uint64_t)identity->st_size
-        && face_cache[slot].modified == identity->st_mtime
-        && face_cache[slot].changed == identity->st_ctime
-        && face_cache[slot].modified_nanoseconds == modified_nanoseconds(identity)
-        && face_cache[slot].changed_nanoseconds == changed_nanoseconds(identity)
+        && stored->device == identity->device && stored->file == identity->file
+        && stored->size == identity->size && stored->modified == identity->modified
+        && stored->changed == identity->changed
+        && stored->modified_nanoseconds == identity->modified_nanoseconds
+        && stored->changed_nanoseconds == identity->changed_nanoseconds
         && strcmp(face_cache[slot].path, path) == 0;
 }
 
 static hb_face_t *find_face(const char *path, uint32_t index,
-    const struct stat *identity)
+    const FontFileIdentity *identity)
 {
     hb_face_t *face = NULL;
     lock_faces();
@@ -161,7 +129,7 @@ static hb_face_t *find_face(const char *path, uint32_t index,
 }
 
 static hb_face_t *remember_face(const char *path, uint32_t index,
-    const struct stat *identity, hb_face_t *opened)
+    const FontFileIdentity *identity, hb_face_t *opened)
 {
     lock_faces();
     unsigned oldest = 0;
@@ -180,13 +148,7 @@ static hb_face_t *remember_face(const char *path, uint32_t index,
     if (face_cache[oldest].face) api.hb_face_destroy(face_cache[oldest].face);
     strcpy(face_cache[oldest].path, path);
     face_cache[oldest].index = index;
-    face_cache[oldest].device = identity->st_dev;
-    face_cache[oldest].inode = identity->st_ino;
-    face_cache[oldest].size = identity->st_size;
-    face_cache[oldest].modified = identity->st_mtime;
-    face_cache[oldest].changed = identity->st_ctime;
-    face_cache[oldest].modified_nanoseconds = modified_nanoseconds(identity);
-    face_cache[oldest].changed_nanoseconds = changed_nanoseconds(identity);
+    face_cache[oldest].identity = *identity;
     face_cache[oldest].face = api.hb_face_reference(opened);
     face_cache[oldest].used = ++face_cache_clock;
     unlock_faces();
@@ -201,8 +163,8 @@ static int load_api(void)
         unlock_flag(&api_init_lock);
         return ready;
     }
-    void *fontconfig = dlopen("libfontconfig.so.1", RTLD_NOW | RTLD_LOCAL);
-    void *harfbuzz = dlopen("libharfbuzz.so.0", RTLD_NOW | RTLD_LOCAL);
+    void *fontconfig = open_fontconfig();
+    void *harfbuzz = open_harfbuzz();
     if (!fontconfig || !harfbuzz) {
         loaded = -1;
         unlock_flag(&api_init_lock);
@@ -210,7 +172,7 @@ static int load_api(void)
     }
     harfbuzz_handle = harfbuzz;
 #define LOAD(field, library, symbol) do { \
-    api.field = dlsym(library, symbol); \
+    api.field = font_library_symbol(library, symbol); \
     if (!api.field) { loaded = -1; unlock_flag(&api_init_lock); return 0; } \
 } while (0)
     LOAD(fc_init, fontconfig, "FcInit");
@@ -270,7 +232,7 @@ static int load_draw_api(void)
         return 0;
     }
 #define LOAD_DRAW(field, symbol) do { \
-    api.field = dlsym(harfbuzz_handle, symbol); \
+    api.field = font_library_symbol(harfbuzz_handle, symbol); \
     if (!api.field) { draw_loaded = -1; unlock_flag(&draw_init_lock); return 0; } \
 } while (0)
     LOAD_DRAW(hb_draw_funcs_create, "hb_draw_funcs_create");
@@ -312,8 +274,8 @@ static int open_font_file(const char *path, uint32_t face_index,
     uint32_t size, hb_font_t **opened)
 {
     if (strlen(path) >= sizeof face_cache[0].path) return -22;
-    struct stat identity;
-    if (stat(path, &identity) != 0) return -2;
+    FontFileIdentity identity;
+    if (!read_font_identity(path, &identity)) return -2;
     hb_face_t *face = find_face(path, face_index, &identity);
     if (!face) {
         hb_blob_t *blob = api.hb_blob_create_from_file_or_fail(path);
@@ -916,10 +878,10 @@ static int64_t face_revision(const uint8_t *input, size_t input_size,
     char path[FONT_PATH_LIMIT];
     memcpy(path, input + 1, input_size - 1);
     path[input_size - 1] = '\0';
-    struct stat identity;
-    if (stat(path, &identity) != 0) return -2;
-    const uint64_t revision[] = { identity.st_dev, identity.st_ino, identity.st_size,
-        identity.st_mtime, modified_nanoseconds(&identity), identity.st_ctime, changed_nanoseconds(&identity) };
+    FontFileIdentity identity;
+    if (!read_font_identity(path, &identity)) return -2;
+    const uint64_t revision[] = { identity.device, identity.file, identity.size,
+        identity.modified, identity.modified_nanoseconds, identity.changed, identity.changed_nanoseconds };
     if (output_capacity < sizeof revision) return -105;
     for (size_t field = 0; field < sizeof revision / sizeof revision[0]; ++field) {
         put_u32(output + field * 8, (uint32_t)revision[field]);
@@ -928,6 +890,9 @@ static int64_t face_revision(const uint8_t *input, size_t input_size,
     return sizeof revision;
 }
 
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
 int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
     uint8_t *output, size_t output_capacity)
 {
