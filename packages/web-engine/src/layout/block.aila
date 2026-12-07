@@ -8,20 +8,27 @@ import { PositionedAxis, layoutPixelsOr, pairedInsets, positionedOffset } from "
 
 export enum WebBoxKind { None, Block, Deferred }
 export enum WebOverflowMode { Visible, Clip, Scrollable }
+export enum WebViewportOverflowMode { Auto, Hidden, Scroll }
 
 record LayoutRect { x: f64; y: f64; width: f64; height: f64; }
 record ScrollOffset { x: f64; y: f64; }
+record ViewportOverflow { x: WebViewportOverflowMode; y: WebViewportOverflowMode; rtl: bool; }
+record OverflowEdges { left: f64; right: f64; bottom: f64; }
 record BoxOverflow {
     x: WebOverflowMode; y: WebOverflowMode; width: f64; height: f64;
     clientWidth: f64; clientHeight: f64; rtl: bool; startX: f64; endX: f64; endY: f64;
 }
 record WebLayoutBox {
-    kind: WebBoxKind; relativeTo: i64; border: LayoutRect; padding: LayoutRect; content: LayoutRect; overflow: BoxOverflow;
+    kind: WebBoxKind; relativeTo: i64; viewportFixed: bool;
+    border: LayoutRect; padding: LayoutRect; content: LayoutRect; overflow: BoxOverflow;
 }
 record PositionAnchor { area: LayoutRect; staticX: f64; staticY: f64; staticRtl: bool; }
 record PositionedInsets { left: Option<f64>; right: Option<f64>; top: Option<f64>; bottom: Option<f64>; valid: bool; }
 record PendingPosition { node: i64; parent: i64; depth: i64; x: f64; y: f64; rtl: bool; fixed: bool; }
-record BlockSpace { width: f64; height: Option<f64>; relativeTo: i64; root: bool; rtl: bool; anchor: Option<PositionAnchor>; }
+record BlockSpace {
+    width: f64; height: Option<f64>; relativeTo: i64; root: bool; rtl: bool;
+    viewportFixed: bool; quirksFill: Option<f64>; anchor: Option<PositionAnchor>;
+}
 record BlockEdges {
     left: f64; right: f64; top: f64; bottom: f64;
     autoLeft: bool; autoRight: bool; autoTop: bool; autoBottom: bool; valid: bool;
@@ -44,7 +51,7 @@ function rect(x: f64, y: f64, width: f64, height: f64) -> LayoutRect {
 
 function emptyBox(kind: WebBoxKind) -> WebLayoutBox {
     const zero = rect(0.0, 0.0, 0.0, 0.0);
-    return WebLayoutBox { kind: kind, relativeTo: -1, border: zero, padding: zero, content: zero, overflow: BoxOverflow {
+    return WebLayoutBox { kind: kind, relativeTo: -1, viewportFixed: false, border: zero, padding: zero, content: zero, overflow: BoxOverflow {
         x: WebOverflowMode.Visible, y: WebOverflowMode.Visible, width: 0.0, height: 0.0, clientWidth: 0.0,
         clientHeight: 0.0, rtl: false, startX: 0.0, endX: 0.0, endY: 0.0
     }};
@@ -83,6 +90,50 @@ function cssOverflow(value: Bytes) -> WebOverflowMode {
     if (htmlAsciiEqual(value, Bytes("visible"))) { return WebOverflowMode.Visible; }
     if (htmlAsciiEqual(value, Bytes("clip"))) { return WebOverflowMode.Clip; }
     return WebOverflowMode.Scrollable;
+}
+
+function viewportOverflowMode(value: Bytes) -> WebViewportOverflowMode {
+    if (htmlAsciiEqual(value, Bytes("hidden")) || htmlAsciiEqual(value, Bytes("clip"))) { return WebViewportOverflowMode.Hidden; }
+    if (htmlAsciiEqual(value, Bytes("scroll"))) { return WebViewportOverflowMode.Scroll; }
+    return WebViewportOverflowMode.Auto;
+}
+
+function documentBody(view document: HtmlDocument, root: i64) -> i64 {
+    if (document.namespace(root) !== DomNamespace.Html || document.name(root) !== Bytes("html")) { return -1; }
+    let node = document.firstChild(root);
+    while (node >= 0) {
+        if (document.namespace(node) === DomNamespace.Html && document.name(node) === Bytes("body")) { return node; }
+        node = document.next(node);
+    }
+    return -1;
+}
+
+function viewportOverflowSource(view styles: CssComputedStyles, root: i64, body: i64) -> i64 {
+    if (body >= 0 && !htmlAsciiEqual(styles.propertyValue(body, Bytes("display")), Bytes("none"))
+        && htmlAsciiEqual(styles.propertyValue(root, Bytes("overflow-x")), Bytes("visible"))
+        && htmlAsciiEqual(styles.propertyValue(root, Bytes("overflow-y")), Bytes("visible"))) { return body; }
+    return root;
+}
+
+function clampScrollOffset(reversed: bool, extent: f64, requested: f64) -> f64 {
+    if (reversed) { return maximumLayoutValue(0.0 - extent, minimumLayoutValue(0.0, requested)); }
+    return maximumLayoutValue(0.0, minimumLayoutValue(extent, requested));
+}
+
+function borderOverflow(box: WebLayoutBox) -> OverflowEdges {
+    let left = box.border.x;
+    let right = box.border.x + box.border.width;
+    let bottom = box.border.y + box.border.height;
+    if (box.overflow.x === WebOverflowMode.Visible) {
+        left = minimumLayoutValue(left, box.border.x + box.overflow.startX);
+        right = maximumLayoutValue(right, box.border.x + box.overflow.endX);
+    }
+    if (box.overflow.y === WebOverflowMode.Visible) { bottom = maximumLayoutValue(bottom, box.border.y + box.overflow.endY); }
+    return OverflowEdges { left: left, right: right, bottom: bottom };
+}
+
+function quirksMinimumHeight(containing: Option<f64>, extras: f64, startMargin: f64, endMargin: f64) -> f64 {
+    return maximumLayoutValue(0.0, layoutPixelsOr(containing, 0.0) - extras - startMargin - endMargin);
 }
 
 function relativeInset(view units: CssLayoutLengths, leading: Bytes, trailing: Bytes, basis: Option<f64>) -> Option<f64> {
@@ -138,7 +189,7 @@ function absoluteInsets(view styles: CssComputedStyles, view units: CssLayoutLen
 }
 
 function makeMetrics(view styles: CssComputedStyles, view units: CssLayoutLengths, node: i64, space: BlockSpace,
-    insets: PositionedInsets, intrinsic: Option<f64>) -> BlockMetrics {
+    insets: PositionedInsets, intrinsic: Option<f64>, viewportOverflowNode: i64) -> BlockMetrics {
     const padding = resolvedEdges(view units, space.width, styles.propertyValue(node, Bytes("padding-left")),
         styles.propertyValue(node, Bytes("padding-right")), styles.propertyValue(node, Bytes("padding-top")),
         styles.propertyValue(node, Bytes("padding-bottom")));
@@ -192,8 +243,14 @@ function makeMetrics(view styles: CssComputedStyles, view units: CssLayoutLength
         dy = relativeInset(view units, styles.propertyValue(node, Bytes("top")),
             styles.propertyValue(node, Bytes("bottom")), space.height);
     }
-    const xOverflow = cssOverflow(styles.propertyValue(node, Bytes("overflow-x")));
-    const yOverflow = cssOverflow(styles.propertyValue(node, Bytes("overflow-y")));
+    let xOverflow = WebOverflowMode.Visible;
+    let yOverflow = WebOverflowMode.Visible;
+    if (node !== viewportOverflowNode) {
+        xOverflow = cssOverflow(styles.propertyValue(node, Bytes("overflow-x")));
+        yOverflow = cssOverflow(styles.propertyValue(node, Bytes("overflow-y")));
+    }
+    let rtl: bool = space.rtl;
+    if (!space.root) { rtl = htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("rtl")); }
     const minimumHeight = maximumLayoutValue(0.0, minHeight.value - sizeInsetY);
     const maximumHeight = contentLimit(maxHeight.kind, maxHeight.value, sizeInsetY);
     let definiteHeight = Option<f64>.None;
@@ -214,7 +271,7 @@ function makeMetrics(view styles: CssComputedStyles, view units: CssLayoutLength
         margins: margins,
         height: definiteHeight, minHeight: minimumHeight, maxHeight: maximumHeight,
         dx: layoutPixelsOr(dx, 0.0), dy: layoutPixelsOr(dy, 0.0),
-        overflowX: xOverflow, overflowY: yOverflow, rtl: htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("rtl")),
+        overflowX: xOverflow, overflowY: yOverflow, rtl: rtl,
         establishesContext: space.root || space.anchor !== Option<PositionAnchor>.None
             || xOverflow === WebOverflowMode.Scrollable || yOverflow === WebOverflowMode.Scrollable
             || htmlAsciiEqual(styles.propertyValue(node, Bytes("display")), Bytes("flow-root"))
@@ -338,6 +395,10 @@ export class WebBlockLayout {
     capacity: i64;
     viewportWidth: f64;
     viewportHeight: f64;
+    viewportOverflowNode: i64;
+    pageScroll: ScrollOffset;
+    pageArea: LayoutRect;
+    pageOverflow: ViewportOverflow;
     revision: i64;
 
     init(nodeCapacity: i64) {
@@ -348,11 +409,18 @@ export class WebBlockLayout {
         self.capacity = nodeCapacity;
         self.viewportWidth = 0.0;
         self.viewportHeight = 0.0;
+        self.viewportOverflowNode = -1;
+        self.pageScroll = ScrollOffset { x: 0.0, y: 0.0 };
+        self.pageArea = rect(0.0, 0.0, 0.0, 0.0);
+        self.pageOverflow = ViewportOverflow { x: WebViewportOverflowMode.Auto, y: WebViewportOverflowMode.Auto, rtl: false };
         self.revision = -1;
     }
 
     public method box(view self, node: i64) -> WebLayoutBox { return self.boxes.at(node); }
     public method viewport(view self) -> LayoutRect { return rect(0.0, 0.0, self.viewportWidth, self.viewportHeight); }
+    public method viewportScrollArea(view self) -> LayoutRect { return self.pageArea; }
+    public method viewportScrollOffset(view self) -> ScrollOffset { return self.pageScroll; }
+    public method viewportOverflow(view self) -> ViewportOverflow { return self.pageOverflow; }
     public method scrollOffset(view self, node: i64) -> ScrollOffset { return self.offsets.at(node); }
     public method documentRevision(view self) -> i64 { return self.revision; }
 
@@ -363,6 +431,7 @@ export class WebBlockLayout {
         if (item.kind !== WebBoxKind.Block) { throw -95; }
         let x = item.border.x;
         let y = item.border.y;
+        let viewportFixed: bool = item.viewportFixed;
         let ancestor = item.relativeTo;
         while (ancestor >= 0) {
             const parent = self.boxes.at(ancestor);
@@ -370,9 +439,22 @@ export class WebBlockLayout {
             const scroll = self.offsets.at(ancestor);
             x = x + parent.border.x - scroll.x;
             y = y + parent.border.y - scroll.y;
+            viewportFixed = parent.viewportFixed;
             ancestor = parent.relativeTo;
         }
+        if (!viewportFixed) {
+            x = x - self.pageScroll.x;
+            y = y - self.pageScroll.y;
+        }
         return rect(x, y, item.border.width, item.border.height);
+    }
+
+    public method setViewportScrollOffset(use self, x: f64, y: f64) {
+        if (!finiteLayoutValue(x) || !finiteLayoutValue(y)) { throw -22; }
+        self.pageScroll = ScrollOffset {
+            x: clampScrollOffset(self.pageOverflow.rtl, self.pageArea.width - self.viewportWidth, x),
+            y: clampScrollOffset(false, self.pageArea.height - self.viewportHeight, y)
+        };
     }
 
     public method setScrollOffset(use self, node: i64, x: f64, y: f64) {
@@ -381,9 +463,7 @@ export class WebBlockLayout {
         let horizontal = 0.0;
         let vertical = 0.0;
         if (item.kind === WebBoxKind.Block && item.overflow.x === WebOverflowMode.Scrollable) {
-            const extent = item.overflow.width - item.overflow.clientWidth;
-            if (item.overflow.rtl) { horizontal = maximumLayoutValue(0.0 - extent, minimumLayoutValue(0.0, x)); }
-            else { horizontal = maximumLayoutValue(0.0, minimumLayoutValue(extent, x)); }
+            horizontal = clampScrollOffset(item.overflow.rtl, item.overflow.width - item.overflow.clientWidth, x);
         }
         if (item.kind === WebBoxKind.Block && item.overflow.y === WebOverflowMode.Scrollable) {
             vertical = maximumLayoutValue(0.0, minimumLayoutValue(item.overflow.height - item.overflow.clientHeight, y));
@@ -393,7 +473,7 @@ export class WebBlockLayout {
 
     method moveBorder(use self, node: i64, x: f64, y: f64) {
         const item = self.boxes.at(node);
-        (use self.boxes).set(node, WebLayoutBox { kind: item.kind, relativeTo: item.relativeTo,
+        (use self.boxes).set(node, WebLayoutBox { kind: item.kind, relativeTo: item.relativeTo, viewportFixed: item.viewportFixed,
             padding: item.padding, content: item.content, overflow: item.overflow,
             border: rect(item.border.x + x, item.border.y + y, item.border.width, item.border.height) });
     }
@@ -422,17 +502,25 @@ export class WebBlockLayout {
                 if (intrinsic === Option<f64>.None) { return (use self).deferBox(node); }
             }
         }
-        const values = makeMetrics(view styles, view units, node, space, insets, intrinsic);
+        const values = makeMetrics(view styles, view units, node, space, insets, intrinsic, self.viewportOverflowNode);
         if (!values.valid) { return (use self).deferBox(node); }
         const contentX = values.border.left + values.padding.left;
         const contentY = values.border.top + values.padding.top;
         const extraX = contentX + values.border.right + values.padding.right;
         const extraY = contentY + values.border.bottom + values.padding.bottom;
+        const tag = document.name(node);
+        let quirksContainingHeight = Option<f64>.None;
+        if (space.root || tag === Bytes("body")) { quirksContainingHeight = space.quirksFill; }
+        let bodyFill = Option<f64>.None;
+        if (space.root && tag === Bytes("html") && document.quirksMode()) {
+            const rootMinimum = quirksMinimumHeight(quirksContainingHeight, extraY, values.topMargin, values.bottomMargin);
+            bodyFill = Option<f64>.Some(layoutPixelsOr(values.height, maximumLayoutValue(rootMinimum, values.minHeight)));
+        }
         const topCollapses = !values.establishesContext && contentY === 0.0;
         const bottomCollapses = !values.establishesContext && values.border.bottom + values.padding.bottom === 0.0
             && values.height === Option<f64>.None && values.minHeight === 0.0;
         const childSpace = BlockSpace { width: values.contentWidth, height: values.height, relativeTo: node,
-            root: false, rtl: values.rtl, anchor: Option<PositionAnchor>.None };
+            root: false, rtl: values.rtl, viewportFixed: false, quirksFill: bodyFill, anchor: Option<PositionAnchor>.None };
 
         let y = contentY;
         let pending = margin(0.0);
@@ -499,9 +587,13 @@ export class WebBlockLayout {
                         pending = childResult.after;
                         noSolidChild = false;
                     }
-                    let right = placed.border.width + maximumLayoutValue(0.0, childResult.inlineMarginRight);
+                    let right = placed.border.width;
                     let bottom = placed.border.height;
-                    let left = minimumLayoutValue(0.0, 0.0 - childResult.inlineMarginLeft);
+                    let left = 0.0;
+                    if (values.overflowX === WebOverflowMode.Scrollable) {
+                        right = right + maximumLayoutValue(0.0, childResult.inlineMarginRight);
+                        left = minimumLayoutValue(left, 0.0 - childResult.inlineMarginLeft);
+                    }
                     if (placed.overflow.x === WebOverflowMode.Visible) {
                         right = maximumLayoutValue(right, placed.overflow.endX);
                         left = minimumLayoutValue(left, placed.overflow.startX);
@@ -519,7 +611,16 @@ export class WebBlockLayout {
 
         let naturalHeight = y - contentY;
         if (!bottomCollapses && !(noSolidChild && topCollapses)) { naturalHeight = naturalHeight + marginPixels(pending); }
-        const height = layoutPixelsOr(values.height, boundedSize(naturalHeight, values.minHeight, values.maxHeight));
+        let before = margin(values.topMargin);
+        let after = margin(values.bottomMargin);
+        if (topCollapses) { before = mergeMargins(before, first); }
+        if (bottomCollapses) { after = mergeMargins(after, pending); }
+        let quirksMinimum = 0.0;
+        if (quirksContainingHeight !== Option<f64>.None) {
+            quirksMinimum = quirksMinimumHeight(quirksContainingHeight, extraY, marginPixels(before), marginPixels(after));
+        }
+        const height = layoutPixelsOr(values.height, maximumLayoutValue(quirksMinimum,
+            boundedSize(naturalHeight, values.minHeight, values.maxHeight)));
         const borderWidth = values.contentWidth + extraX;
         const borderHeight = height + extraY;
         if (!finiteLayoutValue(borderWidth) || !finiteLayoutValue(borderHeight)
@@ -534,9 +635,11 @@ export class WebBlockLayout {
         let scrollWidth = overflowRight - values.border.left;
         if (values.rtl) { scrollWidth = clientWidth + maximumLayoutValue(0.0, values.border.left - minX); }
         const scrollHeight = maximumLayoutValue(clientHeight, overflowBottom - values.border.top);
+        let propagatedBottom = overflowBottom;
+        if (values.overflowY === WebOverflowMode.Visible) { propagatedBottom = maximumLayoutValue(maxY, contentY + naturalHeight); }
         const overflow = BoxOverflow { x: values.overflowX, y: values.overflowY, width: scrollWidth, height: scrollHeight,
             clientWidth: clientWidth, clientHeight: clientHeight, rtl: values.rtl,
-            startX: minX, endX: overflowRight, endY: overflowBottom };
+            startX: minX, endX: overflowRight, endY: propagatedBottom };
         let borderBox = rect(values.leftMargin + values.dx, values.dy, borderWidth, borderHeight);
         match space.anchor {
             Some(anchor) {
@@ -556,13 +659,9 @@ export class WebBlockLayout {
         }
         if (!finiteLayoutValue(borderBox.x) || !finiteLayoutValue(borderBox.y)) { return (use self).deferBox(node); }
         (use self.boxes).set(node, WebLayoutBox { kind: WebBoxKind.Block, overflow: overflow, relativeTo: space.relativeTo,
-            border: borderBox, padding: rect(values.border.left, values.border.top, clientWidth, clientHeight),
+            viewportFixed: space.viewportFixed, border: borderBox, padding: rect(values.border.left, values.border.top, clientWidth, clientHeight),
             content: rect(contentX, contentY, values.contentWidth, height) });
 
-        let before = margin(values.topMargin);
-        let after = margin(values.bottomMargin);
-        if (topCollapses) { before = mergeMargins(before, first); }
-        if (bottomCollapses) { after = mergeMargins(after, pending); }
         const through = !values.establishesContext && extraY === 0.0 && height === 0.0 && noSolidChild;
         return BlockResult { kind: WebBoxKind.Block, before: before, after: after, through: through,
             inlineMarginLeft: values.margins.left, inlineMarginRight: values.margins.right };
@@ -584,14 +683,10 @@ export class WebBlockLayout {
     method addPositionedOverflow(use self, node: i64) {
         const child = self.boxes.at(node);
         let ancestor = child.relativeTo;
-        let start = child.border.x;
-        let end = child.border.x + child.border.width;
-        let bottom = child.border.y + child.border.height;
-        if (child.overflow.x === WebOverflowMode.Visible) {
-            start = minimumLayoutValue(start, child.border.x + child.overflow.startX);
-            end = maximumLayoutValue(end, child.border.x + child.overflow.endX);
-        }
-        if (child.overflow.y === WebOverflowMode.Visible) { bottom = maximumLayoutValue(bottom, child.border.y + child.overflow.endY); }
+        const extent = borderOverflow(child);
+        let start = extent.left;
+        let end = extent.right;
+        let bottom = extent.bottom;
         let horizontal: bool = true;
         let vertical: bool = true;
         while (ancestor >= 0 && (horizontal || vertical)) {
@@ -607,12 +702,13 @@ export class WebBlockLayout {
             if (vertical) { endY = maximumLayoutValue(endY, bottom); }
             let width = endX - parent.padding.x;
             if (prior.rtl) { width = prior.clientWidth + maximumLayoutValue(0.0, parent.padding.x - startX); }
-            const height = maximumLayoutValue(prior.clientHeight, endY - parent.padding.y);
+            const height = maximumLayoutValue(prior.height, endY - parent.padding.y);
             const overflow = BoxOverflow { x: prior.x, y: prior.y, width: width, height: height,
                 clientWidth: prior.clientWidth, clientHeight: prior.clientHeight, rtl: prior.rtl,
                 startX: startX, endX: endX, endY: endY };
             (use self.boxes).set(ancestor, WebLayoutBox { kind: parent.kind, relativeTo: parent.relativeTo,
-                border: parent.border, padding: parent.padding, content: parent.content, overflow: overflow });
+                viewportFixed: parent.viewportFixed, border: parent.border, padding: parent.padding,
+                content: parent.content, overflow: overflow });
 
             horizontal = horizontal && prior.x === WebOverflowMode.Visible;
             vertical = vertical && prior.y === WebOverflowMode.Visible;
@@ -621,6 +717,36 @@ export class WebBlockLayout {
             bottom = bottom + parent.border.y;
             ancestor = parent.relativeTo;
         }
+    }
+
+    method collectViewportArea(use self, root: i64) -> bool {
+        let left = 0.0;
+        let right = self.viewportWidth;
+        let bottom = self.viewportHeight;
+        const rootBox = self.boxes.at(root);
+        if (!rootBox.viewportFixed) {
+            const bounds = borderOverflow(rootBox);
+            left = minimumLayoutValue(left, bounds.left);
+            right = maximumLayoutValue(right, bounds.right);
+            bottom = maximumLayoutValue(bottom, bounds.bottom);
+        }
+        let index = 0;
+        while (index < self.positioned.length()) {
+            const placed = self.boxes.at(self.positioned.at(index).node);
+            if (placed.kind === WebBoxKind.Block && placed.relativeTo < 0 && !placed.viewportFixed) {
+                const bounds = borderOverflow(placed);
+                left = minimumLayoutValue(left, bounds.left);
+                right = maximumLayoutValue(right, bounds.right);
+                bottom = maximumLayoutValue(bottom, bounds.bottom);
+            }
+            index = index + 1;
+        }
+        if (self.pageOverflow.rtl) { right = self.viewportWidth; }
+        else { left = 0.0; }
+        const width = right - left;
+        if (!finiteLayoutValue(left) || !finiteLayoutValue(width) || !finiteLayoutValue(bottom)) { return false; }
+        self.pageArea = rect(left, 0.0, width, bottom);
+        return true;
     }
 
     method arrangePositions(use self, view document: HtmlDocument, view styles: CssComputedStyles,
@@ -643,7 +769,8 @@ export class WebBlockLayout {
             const anchor = PositionAnchor { area: area, staticX: normalOrigin.x + item.x - containingOrigin.x - area.x,
                 staticY: normalOrigin.y + item.y - containingOrigin.y - area.y, staticRtl: item.rtl };
             const space = BlockSpace { width: area.width, height: Option<f64>.Some(area.height), relativeTo: containing,
-                root: false, rtl: rtl, anchor: Option<PositionAnchor>.Some(anchor) };
+                root: false, rtl: rtl, viewportFixed: item.fixed && containing < 0, quirksFill: Option<f64>.None,
+                anchor: Option<PositionAnchor>.Some(anchor) };
             const result = (use self).computeBox(view document, view styles, use text, item.node, space, item.depth, use lines);
             if (result.kind === WebBoxKind.Block) { (use self).addPositionedOverflow(item.node); }
             else if (result.kind === WebBoxKind.Deferred) { return false; }
@@ -659,8 +786,13 @@ export class WebBlockLayout {
             || viewportWidth < 0.0 || viewportHeight < 0.0) { throw -22; }
         const count = document.count();
         if (count > self.capacity) { throw -28; }
+        const pageScroll = self.pageScroll;
         self.viewportWidth = viewportWidth;
         self.viewportHeight = viewportHeight;
+        self.viewportOverflowNode = -1;
+        self.pageArea = self.viewport();
+        self.pageScroll = ScrollOffset { x: 0.0, y: 0.0 };
+        self.pageOverflow = ViewportOverflow { x: WebViewportOverflowMode.Auto, y: WebViewportOverflowMode.Auto, rtl: false };
         self.revision = -1;
         (use self.boxes).clear();
         (use self.positioned).clear();
@@ -674,23 +806,34 @@ export class WebBlockLayout {
         let root = document.firstChild(document.root());
         while (root >= 0 && document.kind(root) !== DomKind.Element) { root = document.next(root); }
         let status = WebBoxKind.None;
-        if (root >= 0) {
-            const rootRtl = htmlAsciiEqual(styles.propertyValue(root, Bytes("direction")), Bytes("rtl"));
+        if (root >= 0 && !htmlAsciiEqual(styles.propertyValue(root, Bytes("display")), Bytes("none"))) {
+            const body = documentBody(view document, root);
+            let directionNode = root;
+            if (body >= 0) { directionNode = body; }
+            const rootRtl = htmlAsciiEqual(styles.propertyValue(directionNode, Bytes("direction")), Bytes("rtl"));
+            const overflowNode = viewportOverflowSource(view styles, root, body);
+            self.viewportOverflowNode = overflowNode;
+            self.pageOverflow = ViewportOverflow { x: viewportOverflowMode(styles.propertyValue(overflowNode, Bytes("overflow-x"))),
+                y: viewportOverflowMode(styles.propertyValue(overflowNode, Bytes("overflow-y"))), rtl: rootRtl };
             const position = styles.propertyValue(root, Bytes("position"));
+            const fixed = htmlAsciiEqual(position, Bytes("fixed"));
             let anchor = Option<PositionAnchor>.None;
-            if (htmlAsciiEqual(position, Bytes("absolute")) || htmlAsciiEqual(position, Bytes("fixed"))) {
+            let quirksFill = Option<f64>.None;
+            if (document.quirksMode() && document.name(root) === Bytes("html")) { quirksFill = Option<f64>.Some(viewportHeight); }
+            if (htmlAsciiEqual(position, Bytes("absolute")) || fixed) {
                 let startX = 0.0;
                 if (rootRtl) { startX = viewportWidth; }
                 anchor = Option<PositionAnchor>.Some(PositionAnchor { area: self.viewport(), staticX: startX, staticY: 0.0, staticRtl: rootRtl });
             }
             const space = BlockSpace { width: viewportWidth, height: Option<f64>.Some(viewportHeight), relativeTo: -1,
-                root: true, rtl: rootRtl, anchor: anchor };
+                root: true, rtl: rootRtl, viewportFixed: fixed, quirksFill: quirksFill, anchor: anchor };
             try {
                 const result = (use self).computeBox(view document, view styles, use text, root, space, 0, use lines);
                 status = result.kind;
                 if (status === WebBoxKind.Block) {
                     if (anchor === Option<PositionAnchor>.None) { (use self).moveBorder(root, 0.0, marginPixels(result.before)); }
-                    if (!(use self).arrangePositions(view document, view styles, use text, use lines, rootRtl)) { status = WebBoxKind.Deferred; }
+                    if (!(use self).arrangePositions(view document, view styles, use text, use lines, rootRtl)
+                        || !(use self).collectViewportArea(root)) { status = WebBoxKind.Deferred; }
                 }
             } catch (reason) {
                 (use lines).clear();
@@ -704,6 +847,7 @@ export class WebBlockLayout {
             node = node + 1;
         }
         if (status === WebBoxKind.Deferred) { (use lines).clear(); }
+        (use self).setViewportScrollOffset(pageScroll.x, pageScroll.y);
         self.revision = document.styleRevision();
         return status;
     }
