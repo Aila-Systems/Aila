@@ -1,0 +1,165 @@
+import { appendByte, appendBufferRange, bufferBytes, bufferLength, clearBuffer } from "std/bytes";
+import { GuiRect } from "../geometry.aila";
+import { FramePacketConsumer, RasterSurface, validFrameSize } from "./frame.aila";
+
+function commandLimit() -> i64 { return 65536; }
+function packetLimit() -> i64 { return 16 * 1024 * 1024; }
+function solidCommand() -> i64 { return 1; }
+function coverageCommand() -> i64 { return 2; }
+
+function appendWord(use packet: Buffer<Byte>, value: i64) {
+    appendByte(use packet, value % 256);
+    appendByte(use packet, value / 256 % 256);
+    appendByte(use packet, value / 65536 % 256);
+    appendByte(use packet, value / 16777216);
+}
+
+// Owns a complete framebuffer packet. Rendering uses the same sampling code
+// as PixelFrame, and the receiving device applies the recorded coverage.
+export class GpuFrameCommands {
+    pixelWidth: i64;
+    pixelHeight: i64;
+    packet: Buffer<Byte>;
+    count: i64;
+    complete: bool;
+    runLeft: i64;
+    runRight: i64;
+    runY: i64;
+    runColor: i64;
+    caretLeft: i64;
+    caretTop: i64;
+    caretRight: i64;
+    caretBottom: i64;
+
+    init(width: i64, height: i64) {
+        if (!validFrameSize(width, height)) { throw -22; }
+        self.pixelWidth = width;
+        self.pixelHeight = height;
+        self.packet = Buffer.bytes(packetLimit());
+        self.count = 0;
+        self.complete = false;
+        self.runLeft = 0;
+        self.runRight = 0;
+        self.runY = 0;
+        self.runColor = 0;
+        self.caretLeft = 0;
+        self.caretTop = 0;
+        self.caretRight = 0;
+        self.caretBottom = 0;
+    }
+
+    public method width(view self) -> i64 { return self.pixelWidth; }
+    public method height(view self) -> i64 { return self.pixelHeight; }
+    public method recordsMasks(view self) -> bool { return true; }
+
+    public method begin(use self) {
+        self.complete = false;
+        self.count = 0;
+        self.runLeft = 0;
+        self.runRight = 0;
+        clearBuffer(use self.packet);
+        appendWord(use self.packet, self.pixelWidth);
+        appendWord(use self.packet, self.pixelHeight);
+    }
+
+    public method discard(use self) {
+        self.complete = false;
+        self.count = 0;
+        self.runLeft = 0;
+        self.runRight = 0;
+        clearBuffer(use self.packet);
+    }
+
+    public method setTextCaret(use self, left: i64, top: i64, right: i64, bottom: i64) {
+        if (left < 0 || top < 0 || right > self.pixelWidth || bottom > self.pixelHeight
+            || left > right || top > bottom) { throw -22; }
+        self.caretLeft = left;
+        self.caretTop = top;
+        self.caretRight = right;
+        self.caretBottom = bottom;
+    }
+
+    public method hasTextCaret(view self) -> bool {
+        return self.complete && self.caretLeft < self.caretRight && self.caretTop < self.caretBottom;
+    }
+
+    public method textCaret(view self) -> GuiRect {
+        if (!self.complete) { throw -22; }
+        return new GuiRect(self.caretLeft, self.caretTop,
+            self.caretRight - self.caretLeft, self.caretBottom - self.caretTop);
+    }
+
+    method command(use self, kind: i64, x: i64, y: i64, width: i64, height: i64, color: i64, samples: i64) {
+        if (x < 0 || y < 0 || width < 1 || height < 1 || x > self.pixelWidth || y > self.pixelHeight
+            || width > self.pixelWidth - x || height > self.pixelHeight - y
+            || color < 0 || color > 4294967295) { throw -22; }
+        if (self.count === 0 && (kind !== solidCommand() || x !== 0 || y !== 0 || width !== self.pixelWidth
+            || height !== self.pixelHeight || color % 256 !== 255)) { throw -38; }
+        if (self.count >= commandLimit() || 24 + samples > packetLimit() - bufferLength(use self.packet)) { throw -28; }
+        appendWord(use self.packet, kind);
+        appendWord(use self.packet, x);
+        appendWord(use self.packet, y);
+        appendWord(use self.packet, width);
+        appendWord(use self.packet, height);
+        appendWord(use self.packet, color);
+        self.count = self.count + 1;
+    }
+
+    method flushRun(use self) {
+        if (self.runRight > self.runLeft) {
+            (use self).command(solidCommand(), self.runLeft, self.runY, self.runRight - self.runLeft, 1, self.runColor, 0);
+            self.runLeft = 0;
+            self.runRight = 0;
+        }
+    }
+
+    public method finish(use self) {
+        (use self).flushRun();
+        if (self.count === 0) { throw -22; }
+        self.complete = true;
+    }
+
+    public method fillOpaqueRect(use self, left: i64, top: i64, right: i64, bottom: i64, color: i64) {
+        if (color % 256 !== 255 || right < left || bottom < top) { throw -22; }
+        if (left === right || top === bottom) { return; }
+        (use self).flushRun();
+        (use self).command(solidCommand(), left, top, right - left, bottom - top, color, 0);
+    }
+
+    public method clearRect(use self, left: i64, top: i64, right: i64, bottom: i64) { throw -38; }
+
+    public method blend(use self, x: i64, y: i64, color: i64) {
+        if (x < 0 || x >= self.pixelWidth || y < 0 || y >= self.pixelHeight
+            || color < 0 || color > 4294967295) { throw -22; }
+        if (color % 256 === 0) { return; }
+        if (x === self.runRight && self.runRight > self.runLeft && y === self.runY && color === self.runColor) {
+            self.runRight = x + 1;
+            return;
+        }
+        (use self).flushRun();
+        self.runLeft = x;
+        self.runRight = x + 1;
+        self.runY = y;
+        self.runColor = color;
+    }
+
+    public method paintMask(use self, left: i64, top: i64, width: i64, height: i64, color: i64,
+        use coverage: Buffer<Byte>, offset: i64) {
+        (use self).flushRun();
+        const size = width * height;
+        (use self).command(coverageCommand(), left, top, width, height, color, size);
+        appendBufferRange(use self.packet, use coverage, offset, size);
+    }
+
+    public method snapshot(use self) -> Bytes {
+        if (!self.complete) { throw -22; }
+        return bufferBytes(use self.packet, 0, bufferLength(use self.packet));
+    }
+
+    public method deliver(use self, use target: FramePacketConsumer) io {
+        if (!self.complete) { throw -22; }
+        const length = bufferLength(use self.packet);
+        (use target).present(use self.packet, 0, length);
+    }
+}
+impl RasterSurface for GpuFrameCommands;
