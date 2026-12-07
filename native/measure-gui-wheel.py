@@ -36,6 +36,7 @@ KEY_ACTIONS = {
     ("editor", "focus"): (("required-button", "Tab", 15), ("caption", "shift+Tab", 15)),
     ("editor", "text"): (("insert", "x", 45), ("erase", "BackSpace", 14)),
     ("editor", "selection"): (("highlight", "ctrl+a", 30), ("caret", "End", 107)),
+    ("report", "report-scroll-key"): (("down", "Down", 108), ("up", "Up", 103)),
 }
 SURFACE = r"wl_surface[#@](\d+)"
 BUFFER = r"wl_buffer[#@](\d+)"
@@ -162,11 +163,11 @@ def click_frame(protocol, size, x, y):
     protocol.frame(size, released)
 
 
-def key_frame(protocol, size, key, code):
+def key_frame(protocol, size, key, code, *, require_presentation=False):
     sent = time.monotonic_ns()
     pointer("key", "--delay", 0, key)
     pressed, _ = protocol.wait(key_pressed(code), since=sent)
-    committed, acknowledged = protocol.frame(size, pressed)
+    committed, acknowledged = protocol.frame(size, pressed, require_presentation=require_presentation)
     return pressed, committed, acknowledged
 
 
@@ -235,7 +236,8 @@ def interaction_cases(protocol, normal_size, size, scale, app, action, samples, 
             committed, acknowledged = protocol.frame(size, dispatched, require_presentation=action == "report-scroll")
         else:
             label, key, code = KEY_ACTIONS[app, action][index % 2]
-            dispatched, committed, acknowledged = key_frame(protocol, size, key, code)
+            dispatched, committed, acknowledged = key_frame(
+                protocol, size, key, code, require_presentation=action == "report-scroll-key")
         if memory_pid is not None:
             memory.setdefault(label, []).append(process_memory(memory_pid))
         if verify_pixels and (index in (WARMUP - 2, WARMUP - 1) or index >= count + WARMUP - 2):
@@ -339,7 +341,7 @@ def live(program, directory, scale, maximized, samples, app, action, verify_pixe
     initial_size, closed_marker = APPLICATIONS[app]
     environment = os.environ | {"GDK_BACKEND": "wayland", "GDK_SCALE": "1", "GTK_USE_PORTAL": "0",
                                 "WAYLAND_DEBUG": "client"}
-    if action in ("resize", "report-resize", "report-scroll", "soak") or renderer != "software":
+    if action in ("resize", "report-resize", "report-scroll", "report-scroll-key", "soak") or renderer != "software":
         environment["AILA_GUI_TRACE_PRESENT"] = "1"
     if action == "soak":
         environment["AILA_GUI_TRACE_MEMORY"] = "1"
@@ -447,7 +449,7 @@ def main():
     parser.add_argument("program", type=Path, help="Built gui-purchases, gui-form-editor or gui-report executable")
     parser.add_argument("--app", choices=APPLICATIONS, default="purchases")
     parser.add_argument("--action", choices=("wheel", "tab", "focus", "text", "selection", "resize",
-                                             "report-zoom", "report-resize", "report-scroll", "soak"),
+                                             "report-zoom", "report-resize", "report-scroll", "report-scroll-key", "soak"),
                         default="wheel")
     parser.add_argument("--samples", type=int, default=16, help="Measured events per state, or cycles for soak")
     parser.add_argument("--scale", type=int, choices=(100, 150))
