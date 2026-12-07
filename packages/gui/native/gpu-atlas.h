@@ -13,6 +13,7 @@ typedef struct {
     size_t texture_bytes;
     size_t texture_upload_bytes;
     size_t vertex_bytes;
+    size_t vertex_capacity_bytes;
     size_t commands;
     size_t masks;
 } GuiGpuAtlasStats;

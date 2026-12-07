@@ -419,6 +419,7 @@ int gui_gpu_atlas_draw(GuiGpuAtlas *atlas, const uint8_t *packet, size_t length,
     upload_texture(atlas, &measured);
     const size_t vertices = measured.commands * VERTICES_PER_RECT;
     measured.vertex_bytes = vertices * sizeof(Vertex);
+    measured.vertex_capacity_bytes = atlas->vertex_capacity * VERTICES_PER_RECT * sizeof(Vertex);
     gl.BindBuffer(GL_ARRAY_BUFFER, atlas->vertex_buffer);
     gl.BufferData(GL_ARRAY_BUFFER, measured.vertex_bytes, atlas->vertices, GL_STREAM_DRAW);
     if (gl.GetError() != GL_NO_ERROR) {

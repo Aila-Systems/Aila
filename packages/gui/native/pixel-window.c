@@ -150,6 +150,7 @@ static struct {
     uint32_t device_scale;
     int presented;
     int trace_presentation;
+    int trace_memory;
     int32_t press_root_x, press_root_y;
     uint32_t press_button, press_time;
     int press_ready;
@@ -336,11 +337,17 @@ static int render_gpu(GtkWidget *area, void *context, void *data)
     const uint32_t width = (uint32_t)api.widget_get_allocated_width(area) * device_scale;
     const uint32_t height = (uint32_t)api.widget_get_allocated_height(area) * device_scale;
     if (gpu->width != width || gpu->height != height) return 1;
-    const int result = gui_gpu_atlas_draw(gpu->atlas, gpu->packet, gpu->length, width, height, NULL);
+    GuiGpuAtlasStats stats;
+    const int result = gui_gpu_atlas_draw(gpu->atlas, gpu->packet, gpu->length, width, height,
+        session.trace_memory ? &stats : NULL);
     if (result != 0) { lose_gpu(); return 1; }
     if (gpu->fresh && session.trace_presentation) {
         fprintf(stderr, "AILA_GUI_GPU_PRESENT %u %u\n", width, height);
         fprintf(stderr, "AILA_GUI_PRESENT %u %u\n", width, height);
+    }
+    if (gpu->fresh && session.trace_memory) {
+        fprintf(stderr, "AILA_GUI_MEMORY GPU %u %u %zu %zu %zu %zu %zu\n", width, height, gpu->capacity,
+            stats.texture_bytes, stats.texture_upload_bytes, stats.vertex_bytes, stats.vertex_capacity_bytes);
     }
     gpu->fresh = 0;
     return 1;
@@ -779,6 +786,8 @@ static int64_t open_window(const uint8_t *input, size_t count,
     session.device_scale = 1;
     const char *trace_presentation = getenv("AILA_GUI_TRACE_PRESENT");
     session.trace_presentation = trace_presentation && strcmp(trace_presentation, "1") == 0;
+    const char *trace_memory = getenv("AILA_GUI_TRACE_MEMORY");
+    session.trace_memory = trace_memory && strcmp(trace_memory, "1") == 0;
     session.id = ++next_window_id;
 #define CONNECT(instance, signal, callback, user) \
     api.signal_connect_data(instance, signal, (void (*)(void))callback, user, NULL, 0)
@@ -857,6 +866,9 @@ static int64_t present_window(const uint8_t *input, size_t count)
     if (session.trace_presentation) {
         fprintf(stderr, "AILA_GUI_CPU_PRESENT %u %u\n", width, height);
         fprintf(stderr, "AILA_GUI_PRESENT %u %u\n", width, height);
+    }
+    if (session.trace_memory) {
+        fprintf(stderr, "AILA_GUI_MEMORY CPU %u %u %zu 0 0 0 0\n", width, height, (size_t)pixels * 4);
     }
     return 0;
 }

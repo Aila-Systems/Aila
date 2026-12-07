@@ -62,6 +62,7 @@ FRAME = re.compile(SURFACE + r"\.frame\(new id " + CALLBACK)
 COMMIT = re.compile(SURFACE + r"\.commit\(\)")
 WHEEL = re.compile(r"wl_pointer[#@]\d+\.axis\(\d+, 0, (-?[\d.]+)\)")
 BUTTON_RELEASE = re.compile(r"wl_pointer[#@]\d+\.button\(\d+, \d+, 272, 0\)")
+FRAME_MEMORY = re.compile(r"^AILA_GUI_MEMORY (CPU|GPU) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)$", re.M)
 
 
 class Protocol:
@@ -276,6 +277,58 @@ def interaction_cases(protocol, normal_size, size, scale, app, action, samples, 
     return cases
 
 
+def process_memory(pid):
+    fields = {"Rss": "rss_kib", "Pss": "pss_kib", "Anonymous": "anonymous_kib",
+              "Private_Dirty": "private_dirty_kib", "VmHWM": "vm_hwm_kib"}
+    memory = {}
+    for path in ("smaps_rollup", "status"):
+        for line in Path(f"/proc/{pid}/{path}").read_text().splitlines():
+            name, _, value = line.partition(":")
+            if name in fields:
+                memory[fields[name]] = int(value.split()[0])
+    if set(memory) != set(fields.values()):
+        raise RuntimeError("Could not read all process memory counters")
+    return memory
+
+
+def run_soak(protocol, pid, normal_size, scale, cycles, verify_pixels):
+    prepare_action(protocol, normal_size, scale, "purchases", "tab")
+    key_frame(protocol, normal_size, "ctrl+Tab", 15)
+    expected = frame_pixels(normal_size) if verify_pixels else None
+    rss = [{"cycle": 0, "restored": process_memory(pid)}]
+    for cycle in range(1, cycles + 1):
+        resize_frame(protocol, normal_size, OUTPUT_SIZE, scale, require_presentation=True)
+        place_pointer(OUTPUT_SIZE, 400 * scale // 100, 200 * scale // 100)
+        for button in (5, 4):
+            sent = time.monotonic_ns()
+            pointer("click", "--delay", 0, button)
+            dispatched, _ = protocol.wait(WHEEL, since=sent)
+            protocol.frame(OUTPUT_SIZE, dispatched, require_presentation=True)
+        key_frame(protocol, OUTPUT_SIZE, "ctrl+Tab", 15)
+        key_frame(protocol, OUTPUT_SIZE, "equal", 13)
+        key_frame(protocol, OUTPUT_SIZE, "minus", 12)
+        key_frame(protocol, OUTPUT_SIZE, "ctrl+Tab", 15)
+        expanded = process_memory(pid)
+        resize_frame(protocol, OUTPUT_SIZE, normal_size, scale, require_presentation=True)
+        rss.append({"cycle": cycle, "maximized": expanded, "restored": process_memory(pid)})
+    if expected is not None and frame_pixels(normal_size) != expected:
+        raise RuntimeError("The journal did not return to its initial pixels after the memory run")
+    return [{"application": "purchases", "action": "soak", "scale_percent": scale, "cycles": cycles,
+             "initial_and_final_pixels_match": verify_pixels, "process_memory": rss}]
+
+
+def report_frame_memory(trace):
+    frames = []
+    for renderer, width, height, packet, texture, upload, vertices, vertex_capacity in FRAME_MEMORY.findall(trace):
+        frames.append({"renderer": renderer.lower(), "width": int(width), "height": int(height),
+                       "staged_frame_capacity_bytes": int(packet), "texture_bytes": int(texture),
+                       "texture_upload_bytes": int(upload), "vertex_bytes": int(vertices),
+                       "host_vertex_capacity_bytes": int(vertex_capacity)})
+    if not frames:
+        raise RuntimeError("The memory run did not observe a frame allocation")
+    return frames
+
+
 def live(program, directory, scale, maximized, samples, app, action, verify_pixels, renderer):
     scale_option = "--window" if renderer == "software" else "--window-gpu"
     if scale == 150:
@@ -283,8 +336,10 @@ def live(program, directory, scale, maximized, samples, app, action, verify_pixe
     initial_size, closed_marker = APPLICATIONS[app]
     environment = os.environ | {"GDK_BACKEND": "wayland", "GDK_SCALE": "1", "GTK_USE_PORTAL": "0",
                                 "WAYLAND_DEBUG": "client"}
-    if action in ("resize", "report-resize") or renderer != "software":
+    if action in ("resize", "report-resize", "soak") or renderer != "software":
         environment["AILA_GUI_TRACE_PRESENT"] = "1"
+    if action == "soak":
+        environment["AILA_GUI_TRACE_MEMORY"] = "1"
     if renderer == "gpu-unavailable":
         environment["GDK_GL"] = "disable"
     command = [program, scale_option]
@@ -303,8 +358,11 @@ def live(program, directory, scale, maximized, samples, app, action, verify_pixe
             if maximized:
                 resize_frame(protocol, size, OUTPUT_SIZE, scale)
                 size = OUTPUT_SIZE
-            prepare_action(protocol, size, scale, app, action)
-            cases = interaction_cases(protocol, normal_size, size, scale, app, action, samples, verify_pixels)
+            if action == "soak":
+                cases = run_soak(protocol, process.pid, normal_size, scale, samples, verify_pixels)
+            else:
+                prepare_action(protocol, size, scale, app, action)
+                cases = interaction_cases(protocol, normal_size, size, scale, app, action, samples, verify_pixels)
             pointer("key", "alt+F4")
             if process.wait(timeout=MESSAGE_TIMEOUT_SECONDS) != 0:
                 raise RuntimeError("Application returned an error while closing")
@@ -319,7 +377,7 @@ def live(program, directory, scale, maximized, samples, app, action, verify_pixe
             protocol.reader.join(timeout=3)
     if closed_marker not in (directory / "app.log").read_text():
         raise RuntimeError("Application did not acknowledge closing")
-    if renderer != "software":
+    if renderer != "software" or action == "soak":
         trace = (directory / "protocol.log").read_text()
         gpu_frames = trace.count("AILA_GUI_GPU_PRESENT ")
         cpu_frames = trace.count("AILA_GUI_CPU_PRESENT ")
@@ -327,8 +385,12 @@ def live(program, directory, scale, maximized, samples, app, action, verify_pixe
             raise RuntimeError(f"Expected direct GPU frames, got {gpu_frames} GPU and {cpu_frames} CPU frames")
         if renderer == "gpu-unavailable" and (gpu_frames != 0 or cpu_frames == 0):
             raise RuntimeError(f"Expected software fallback, got {gpu_frames} GPU and {cpu_frames} CPU frames")
+        if renderer == "software" and (gpu_frames != 0 or cpu_frames == 0):
+            raise RuntimeError(f"Expected software frames, got {gpu_frames} GPU and {cpu_frames} CPU frames")
         for case in cases:
-            case["presentation_renderer"] = "gpu" if gpu_frames else "software-fallback"
+            case["presentation_renderer"] = "software-fallback" if renderer == "gpu-unavailable" else renderer
+            if action == "soak":
+                case["frame_memory"] = report_frame_memory(trace)
     return cases
 
 
@@ -382,9 +444,9 @@ def main():
     parser.add_argument("program", type=Path, help="Built gui-purchases or gui-form-editor executable")
     parser.add_argument("--app", choices=APPLICATIONS, default="purchases")
     parser.add_argument("--action", choices=("wheel", "tab", "focus", "text", "selection", "resize",
-                                             "report-zoom", "report-resize"),
+                                             "report-zoom", "report-resize", "soak"),
                         default="wheel")
-    parser.add_argument("--samples", type=int, default=16, help="Measured events per result state")
+    parser.add_argument("--samples", type=int, default=16, help="Measured events per state, or cycles for soak")
     parser.add_argument("--scale", type=int, choices=(100, 150))
     parser.add_argument("--maximized", action="store_true", help="Measure only the 4K case")
     parser.add_argument("--verify-pixels", action="store_true", help="Verify compositor readback after repeated actions")
@@ -397,12 +459,13 @@ def main():
         parser.error("--samples must be between 1 and 64")
     if args.renderer != "software" and args.app != "purchases":
         parser.error("--renderer requires Purchases")
-    resizing = args.action in ("resize", "report-resize")
+    resizing = args.action in ("resize", "report-resize", "soak")
     if (args.app, args.action) not in KEY_ACTIONS and (args.app, args.action) not in (
-            ("purchases", "wheel"), ("purchases", "resize"), ("purchases", "report-resize"), ("editor", "resize")):
+            ("purchases", "wheel"), ("purchases", "resize"), ("purchases", "report-resize"), ("editor", "resize"),
+            ("purchases", "soak")):
         parser.error(f"{args.action} is unavailable for {args.app}")
     if resizing and args.maximized:
-        parser.error("resize measures both window sizes in one session")
+        parser.error(f"{args.action} measures both window sizes in one session")
     if args.session is not None:
         result = live(program, args.session, args.scale, args.maximized, args.samples, args.app, args.action,
                       args.verify_pixels, args.renderer)
