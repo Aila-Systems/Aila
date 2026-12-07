@@ -13,7 +13,6 @@ import { GlyphPath, GlyphScanline, GlyphScanlines, flattenGlyph, flattenGlyphInt
 
 record ClipBounds { left: i64; top: i64; right: i64; bottom: i64; }
 record PixelBounds { left: i64; top: i64; right: i64; bottom: i64; }
-record SampleBounds { left: i64; top: i64; right: i64; bottom: i64; }
 record Affine { a: i64; b: i64; c: i64; d: i64; x: i64; y: i64; }
 record RasterScale { top: i64; bottom: i64; }
 record ClipRegion { bounds: ClipBounds; transform: Affine; determinant: i64; }
@@ -44,13 +43,6 @@ function maximum(first: i64, second: i64) -> i64 {
 function minimum(first: i64, second: i64) -> i64 {
     if (first < second) { return first; }
     return second;
-}
-
-function intersectRect(clip: ClipBounds, left: i64, top: i64, right: i64, bottom: i64) -> ClipBounds {
-    return ClipBounds {
-        left: maximum(clip.left, left), top: maximum(clip.top, top),
-        right: minimum(clip.right, right), bottom: minimum(clip.bottom, bottom)
-    };
 }
 
 // Direct and transformed clips retain their bounds in owners shared by the
@@ -99,6 +91,23 @@ class ClipBox {
             (minimum(leftY, rightY) + minimum(topY, bottomY)) / 65536 + transform.y,
             (maximum(leftX, rightX) + maximum(topX, bottomX)) / 65536 + transform.x,
             (maximum(leftY, rightY) + maximum(topY, bottomY)) / 65536 + transform.y);
+    }
+
+    // A positive axial transform maps each edge independently. Project the
+    // half-open interval using the same rounding as inverse sample tests.
+    public method projectAxial(use self, transform: Affine) {
+        const limit = coordinateLimit();
+        self.leftValue = firstMappedSample(maximum(self.leftValue, -limit), transform.a, transform.x);
+        self.topValue = firstMappedSample(maximum(self.topValue, -limit), transform.d, transform.y);
+        self.rightValue = firstMappedSample(minimum(self.rightValue, limit + 1), transform.a, transform.x);
+        self.bottomValue = firstMappedSample(minimum(self.bottomValue, limit + 1), transform.d, transform.y);
+    }
+
+    public method toSampleIndices(use self, scale: RasterScale) {
+        self.leftValue = firstSampleAt(self.leftValue, scale);
+        self.topValue = firstSampleAt(self.topValue, scale);
+        self.rightValue = firstSampleAt(self.rightValue, scale);
+        self.bottomValue = firstSampleAt(self.bottomValue, scale);
     }
 
     public method intersect(use self, left: i64, top: i64, right: i64, bottom: i64) {
@@ -159,6 +168,11 @@ class StrokeShape {
         self.half = scene.strokeWidth(index) / 2;
         self.joinKind = joinStyle;
     }
+
+    public method outerLeft(view self) -> i64 { return self.left - self.half; }
+    public method outerTop(view self) -> i64 { return self.top - self.half; }
+    public method outerRight(view self) -> i64 { return self.right + self.half; }
+    public method outerBottom(view self) -> i64 { return self.bottom + self.half; }
 
     public method innerLeft(view self) -> i64 { return self.left + self.half; }
     public method innerTop(view self) -> i64 { return self.top + self.half; }
@@ -267,6 +281,85 @@ class ClipStack {
     }
 }
 
+// An axis-aligned miter covers an outer rectangle minus the open interior.
+// Keep the two four-by-four sample spans in the rasterizer's scratch space.
+class AxialMiter {
+    valid: ClipBox;
+    outside: ClipBox;
+    inside: ClipBox;
+    scale: RasterScale;
+
+    init() {
+        self.valid = new ClipBox();
+        self.outside = new ClipBox();
+        self.inside = new ClipBox();
+        self.scale = RasterScale { top: 1, bottom: 1 };
+    }
+
+    public method prepare(use self, view shape: StrokeShape, view clip: ClipStack, transform: Affine, scale: RasterScale) {
+        self.scale = scale;
+        const limit = coordinateLimit();
+        (use self.valid).set(-limit, -limit, limit + 1, limit + 1);
+        (use self.valid).projectAxial(transform);
+        (use self.outside).set(shape.outerLeft(), shape.outerTop(), shape.outerRight(), shape.outerBottom());
+        (use self.outside).projectAxial(transform);
+        (use self.outside).intersect(clip.worldLeft(), clip.worldTop(), clip.worldRight(), clip.worldBottom());
+        (use self.inside).set(shape.innerLeft() + 1, shape.innerTop() + 1, shape.innerRight(), shape.innerBottom());
+        (use self.inside).projectAxial(transform);
+        (use self.inside).intersect(self.outside.left(), self.outside.top(), self.outside.right(), self.outside.bottom());
+        (use self.outside).toSampleIndices(scale);
+        (use self.inside).toSampleIndices(scale);
+    }
+
+    public method draw(view self, use frame: RasterSurface, view skipped: ClipBox,
+        left: i64, top: i64, right: i64, bottom: i64, color: i64) {
+        const scale = self.scale;
+        const validLeft = self.valid.left();
+        const validTop = self.valid.top();
+        const validRight = self.valid.right();
+        const validBottom = self.valid.bottom();
+        const outerLeft = self.outside.left();
+        const outerTop = self.outside.top();
+        const outerRight = self.outside.right();
+        const outerBottom = self.outside.bottom();
+        const innerLeft = self.inside.left();
+        const innerTop = self.inside.top();
+        const innerRight = self.inside.right();
+        const innerBottom = self.inside.bottom();
+        const skipLeft = skipped.left();
+        const skipRight = skipped.right();
+        const skipTop = skipped.top();
+        const skipBottom = skipped.bottom();
+        const alpha = color % 256;
+        let py = top;
+        while (py < bottom) {
+            const cy = pixelCenter(py, scale.top, scale.bottom);
+            const outerY = samplesInPixel(py, outerTop, outerBottom);
+            if (outerY > 0 && cy >= validTop && cy < validBottom) {
+                const innerY = samplesInPixel(py, innerTop, innerBottom);
+                let px = left;
+                while (px < right) {
+                    if (py >= skipTop && py < skipBottom && px >= skipLeft && px < skipRight) {
+                        px = skipRight;
+                        continue;
+                    }
+                    const outerX = samplesInPixel(px, outerLeft, outerRight);
+                    const innerX = samplesInPixel(px, innerLeft, innerRight);
+                    const coverage = outerX * outerY - innerX * innerY;
+                    if (coverage > 0) {
+                        const cx = pixelCenter(px, scale.top, scale.bottom);
+                        if (cx >= validLeft && cx < validRight) {
+                            (use frame).blend(px, py, color - alpha + (alpha * coverage + 8) / 16);
+                        }
+                    }
+                    px = px + 1;
+                }
+            }
+            py = py + 1;
+        }
+    }
+}
+
 // The frame shares its scale and damage. Every glyph of a text command also
 // shares the command's transform and clip.
 class RasterArea {
@@ -278,6 +371,7 @@ class RasterArea {
     outerLeft: i64; outerTop: i64; outerRight: i64; outerBottom: i64;
     skippedPixels: ClipBox;
     projection: ClipBox;
+    miter: AxialMiter;
 
     init() {
         self.currentScale = RasterScale { top: 1, bottom: 1 };
@@ -291,6 +385,7 @@ class RasterArea {
         self.outerBottom = 0;
         self.skippedPixels = new ClipBox();
         self.projection = new ClipBox();
+        self.miter = new AxialMiter();
     }
 
     public method begin(use self, scaleTop: i64, scaleBottom: i64, left: i64, top: i64, right: i64, bottom: i64) {
@@ -309,17 +404,21 @@ class RasterArea {
         self.currentTransform = transform;
         self.projectedTextClips = false;
         if (clips.length() === 0 || transform.b !== 0 || transform.c !== 0 || transform.a <= 0) { return; }
-        let bounds = ClipBounds { left: clip.worldLeft(), top: clip.worldTop(),
-            right: clip.worldRight(), bottom: clip.worldBottom() };
         let index = 0;
         while (index < clips.length()) {
             const region = clips.at(index);
             const matrix = region.transform;
-            if (matrix.b !== 0 || matrix.c !== 0 || matrix.a <= 0 || matrix.d <= 0) { return; }
-            bounds = intersection(bounds, projectAxialRect(region.bounds, matrix));
+            if (matrix.b !== 0 || matrix.c !== 0 || matrix.a <= 0 || matrix.d <= 0) {
+                (use self.currentClip).set(clip.worldLeft(), clip.worldTop(), clip.worldRight(), clip.worldBottom());
+                return;
+            }
+            const bounds = region.bounds;
+            (use self.projection).set(bounds.left, bounds.top, bounds.right, bounds.bottom);
+            (use self.projection).projectAxial(matrix);
+            (use self.currentClip).intersect(self.projection.left(), self.projection.top(),
+                self.projection.right(), self.projection.bottom());
             index = index + 1;
         }
-        (use self.currentClip).set(bounds.left, bounds.top, bounds.right, bounds.bottom);
         self.projectedTextClips = true;
     }
 
@@ -356,6 +455,14 @@ class RasterArea {
 
     public method setSkipped(use self, left: i64, top: i64, right: i64, bottom: i64) {
         (use self.skippedPixels).set(left, top, right, bottom);
+    }
+
+    public method prepareMiter(use self, view shape: StrokeShape, view clip: ClipStack, transform: Affine) {
+        (use self.miter).prepare(view shape, view clip, transform, self.currentScale);
+    }
+
+    public method drawMiter(view self, use frame: RasterSurface, left: i64, top: i64, right: i64, bottom: i64, color: i64) {
+        self.miter.draw(use frame, view self.skippedPixels, left, top, right, bottom, color);
     }
 
     public method skippedLeft(view self) -> i64 { return self.skippedPixels.left(); }
@@ -444,26 +551,12 @@ function contains(bounds: ClipBounds, x: i64, y: i64) -> bool {
         && y >= bounds.top && y < bounds.bottom;
 }
 
-function intersection(first: ClipBounds, second: ClipBounds) -> ClipBounds {
-    return intersectRect(first, second.left, second.top, second.right, second.bottom);
-}
-
 // First integer world coordinate whose inverse is at least the local edge.
 // The inverse uses signed truncation, so a nonpositive edge also includes
 // values between the previous integer and the edge itself.
 function firstMappedSample(edge: i64, scale: i64, offset: i64) -> i64 {
     if (edge > 0) { return offset + (edge * scale + 65535) / 65536; }
     return offset + ((edge - 1) * scale - 65535) / 65536 + 1;
-}
-
-function projectAxialRect(rect: ClipBounds, transform: Affine) -> ClipBounds {
-    const limit = coordinateLimit();
-    return ClipBounds {
-        left: firstMappedSample(maximum(rect.left, -limit), transform.a, transform.x),
-        top: firstMappedSample(maximum(rect.top, -limit), transform.d, transform.y),
-        right: firstMappedSample(minimum(rect.right, limit + 1), transform.a, transform.x),
-        bottom: firstMappedSample(minimum(rect.bottom, limit + 1), transform.d, transform.y)
-    };
 }
 
 function insideComplexClips(view clips: List<ClipRegion>, x: i64, y: i64) -> bool {
@@ -721,65 +814,9 @@ function translatedCenterIsValid(view scene: Scene, command: i64, scale: RasterS
     return x >= -limit && y >= -limit && x + scene.width(command) <= limit && y + scene.height(command) <= limit;
 }
 
-function sampleBounds(rect: ClipBounds, scale: RasterScale) -> SampleBounds {
-    return SampleBounds {
-        left: firstSampleAt(rect.left, scale), top: firstSampleAt(rect.top, scale),
-        right: firstSampleAt(rect.right, scale), bottom: firstSampleAt(rect.bottom, scale)
-    };
-}
-
 function samplesInPixel(pixel: i64, first: i64, end: i64) -> i64 {
     const sample = pixel * 4;
     return maximum(0, minimum(sample + 4, end) - maximum(sample, first));
-}
-
-// For an axis-aligned miter, coverage is the outer rectangle minus the
-// open interior. Each rectangle's four-by-four grid separates by axis.
-function drawAxialMiter(use frame: RasterSurface, view area: RasterArea, view shape: StrokeShape,
-    transform: Affine, clip: ClipBounds, localBounds: ClipBounds, bounds: PixelBounds, color: i64) {
-    const scale = area.scale();
-    const limit = coordinateLimit();
-    const valid = projectAxialRect(
-        ClipBounds { left: -limit, top: -limit, right: limit + 1, bottom: limit + 1 }, transform);
-    const outside = projectAxialRect(localBounds, transform);
-    const inside = projectAxialRect(ClipBounds {
-        left: shape.innerLeft() + 1, top: shape.innerTop() + 1,
-        right: shape.innerRight(), bottom: shape.innerBottom()
-    }, transform);
-    const clipped = intersection(clip, outside);
-    const outer = sampleBounds(clipped, scale);
-    const inner = sampleBounds(intersection(clipped, inside), scale);
-    const skipLeft = area.skippedLeft();
-    const skipRight = area.skippedRight();
-    const skipTop = area.skippedTop();
-    const skipBottom = area.skippedBottom();
-    const alpha = color % 256;
-    let py = bounds.top;
-    while (py < bounds.bottom) {
-        const cy = pixelCenter(py, scale.top, scale.bottom);
-        const outerY = samplesInPixel(py, outer.top, outer.bottom);
-        if (outerY > 0 && cy >= valid.top && cy < valid.bottom) {
-            const innerY = samplesInPixel(py, inner.top, inner.bottom);
-            let px = bounds.left;
-            while (px < bounds.right) {
-                if (py >= skipTop && py < skipBottom && px >= skipLeft && px < skipRight) {
-                    px = skipRight;
-                    continue;
-                }
-                const outerX = samplesInPixel(px, outer.left, outer.right);
-                const innerX = samplesInPixel(px, inner.left, inner.right);
-                const coverage = outerX * outerY - innerX * innerY;
-                if (coverage > 0) {
-                    const cx = pixelCenter(px, scale.top, scale.bottom);
-                    if (cx >= valid.left && cx < valid.right) {
-                        (use frame).blend(px, py, color - alpha + (alpha * coverage + 8) / 16);
-                    }
-                }
-                px = px + 1;
-            }
-        }
-        py = py + 1;
-    }
 }
 
 // General affine path. Pixel centers are mapped back through the active
@@ -829,11 +866,8 @@ function drawMappedRect(view scene: Scene, command: i64, use frame: RasterSurfac
     if (stroke && smoothEdges && shape.joinStyle() === StrokeJoin.Miter && clips.length() === 0
         && transform.b === 0 && transform.c === 0 && transform.a > 0 && transform.d > 0
         && scene.paintKind(paint) === PaintKind.Solid) {
-        const clip = ClipBounds { left: mask.worldLeft(), top: mask.worldTop(),
-            right: mask.worldRight(), bottom: mask.worldBottom() };
-        const localBounds = ClipBounds { left: left, top: top, right: right, bottom: bottom };
-        const bounds = PixelBounds { left: pixelLeft, top: pixelTop, right: pixelRight, bottom: pixelBottom };
-        drawAxialMiter(use frame, view area, view shape, transform, clip, localBounds, bounds, scene.paintColor(paint));
+        (use area).prepareMiter(view shape, view mask, transform);
+        area.drawMiter(use frame, pixelLeft, pixelTop, pixelRight, pixelBottom, scene.paintColor(paint));
         return;
     }
     const skipLeft = area.skippedLeft();
