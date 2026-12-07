@@ -1,19 +1,20 @@
 import { appendBytesRange, byteLength, freeze } from "std/bytes";
+import { FontFileRevisions } from "../font/file-revisions.aila";
 import { FontSpec } from "../font/spec.aila";
 import { shapeTextLine } from "../font/shaping.aila";
 import { shapeTextWrapped } from "../font/wrapping.aila";
-import { Stroke, StrokeCap, StrokeJoin, Transform } from "../scene/geometry.aila";
+import { Stroke, StrokeCap, StrokeJoin } from "../scene/geometry.aila";
 import { solidPaint } from "../scene/paint.aila";
 import { Scene } from "../scene/tree.aila";
 import { PixelFrame } from "../raster/frame.aila";
 import { rasterScene } from "../raster/scene.aila";
 import { colorRgba } from "../graphics.aila";
+import { WidgetSceneBudget } from "../widgets/scene-budget.aila";
 import { ReportDocument, ReportTextAlign } from "./model.aila";
+import { ReportViewport, beginReportPreview, endReportPreview, reportPreviewTransform } from "./preview.aila";
 
 record ReportRenderConfig {
     family: Bytes; fontSize: i64; lineHeight: i64; padding: i64;
-    preview: bool; viewportWidth: i64; viewportHeight: i64;
-    zoomTop: i64; zoomBottom: i64; scrollX: i64; scrollY: i64;
 }
 
 record RichPiece { span: i64; first: i64; last: i64; width: i64; baseline: i64; }
@@ -142,63 +143,13 @@ function drawRichCell(use scene: Scene, view document: ReportDocument,
     (use scene).popClip();
 }
 
-function previewScrollLimit(scaled: i64, viewport: i64) -> i64 {
-    const remaining = (scaled + 32 * 65536 - viewport * 65536 + 65535) / 65536;
-    if (remaining < 0) { return 0; }
-    return remaining;
-}
-
-// Page and viewport lengths are logical pixels. The result uses the same
-// preview margin and fixed-point zoom as the page renderer.
-export function reportPreviewScrollLimit(page: i64, viewport: i64, zoomTop: i64, zoomBottom: i64) -> i64 {
-    if (page < 1 || page > 10000 || viewport < 1 || viewport > 10000
-        || zoomTop < 1 || zoomTop > 1024 || zoomBottom < 1 || zoomBottom > 1024) { throw -22; }
-    const scaled = page * (zoomTop * 65536 / zoomBottom);
-    if (scaled > 1073741824 - 32 * 65536) { throw -22; }
-    return previewScrollLimit(scaled, viewport);
-}
-
-// Render one page through the same scene for full-page export and a clipped
-// preview. The preview transforms the page; its viewport stays at a fixed size.
-function buildReportScene(use scene: Scene, view document: ReportDocument, page: i64,
-    settings: ReportRenderConfig) {
-    const family = settings.family;
-    const fontSize = settings.fontSize;
-    const lineHeight = settings.lineHeight;
-    const padding = settings.padding;
-    const preview = settings.preview;
-    const viewportWidth = settings.viewportWidth;
-    const viewportHeight = settings.viewportHeight;
-    const zoomTop = settings.zoomTop;
-    const zoomBottom = settings.zoomBottom;
-    let scrollX = settings.scrollX;
-    let scrollY = settings.scrollY;
+function prepareReportScene(use scene: Scene, view document: ReportDocument, page: i64,
+    settings: ReportRenderConfig, extraCommands: i64, extraPaints: i64) {
     if (page < 0 || page >= document.pageCount()
-        || byteLength(family) < 1 || byteLength(family) > 255
-        || fontSize < 65536 || fontSize > 268435456
-        || lineHeight < fontSize || lineHeight > 268435456
-        || padding < 0 || padding > 6553600) { throw -22; }
-    let pageScale = 65536;
-    let pageShiftX = 0;
-    let pageShiftY = 0;
-    if (preview) {
-        if (viewportWidth < 1 || viewportWidth > 10000
-            || viewportHeight < 1 || viewportHeight > 10000
-            || zoomTop < 1 || zoomTop > 1024
-            || zoomBottom < 1 || zoomBottom > 1024
-            || scrollX < 0 || scrollY < 0) { throw -22; }
-        pageScale = zoomTop * 65536 / zoomBottom;
-        const scaledWidth = document.pageWidth() * pageScale / 65536;
-        const scaledHeight = document.pageHeight() * pageScale / 65536;
-        if (pageScale < 1 || scaledWidth > 1073741824 - 32 * 65536
-            || scaledHeight > 1073741824 - 32 * 65536) { throw -22; }
-        const maximumX = previewScrollLimit(scaledWidth, viewportWidth);
-        const maximumY = previewScrollLimit(scaledHeight, viewportHeight);
-        if (scrollX > maximumX) { scrollX = maximumX; }
-        if (scrollY > maximumY) { scrollY = maximumY; }
-        pageShiftX = (16 - scrollX) * 65536;
-        pageShiftY = (16 - scrollY) * 65536;
-    }
+        || byteLength(settings.family) < 1 || byteLength(settings.family) > 255
+        || settings.fontSize < 65536 || settings.fontSize > 268435456
+        || settings.lineHeight < settings.fontSize || settings.lineHeight > 268435456
+        || settings.padding < 0 || settings.padding > 6553600) { throw -22; }
     let visible = 0;
     let textBytes = 0;
     let textSpans = 0;
@@ -211,9 +162,6 @@ function buildReportScene(use scene: Scene, view document: ReportDocument, page:
         }
         index = index + 1;
     }
-    let extraCommands = 0;
-    let extraPaints = 0;
-    if (preview) { extraCommands = 5; extraPaints = 1; }
     if (visible > 10000 || textBytes + textSpans + visible > 65535
         || visible * 4 + textBytes + textSpans + 1 + extraCommands > 1048576
         || visible * 2 + textSpans + 1 + extraPaints > 65535) { throw -22; }
@@ -221,20 +169,14 @@ function buildReportScene(use scene: Scene, view document: ReportDocument, page:
         visible * 2 + textSpans + 1 + extraPaints, 0,
         textBytes + textSpans + visible, textBytes,
         textBytes + textSpans + visible);
-    if (preview) {
-        const backdrop = solidPaint(colorRgba(235, 239, 244, 255));
-        const backdropPaint = (use scene).addPaint(view backdrop);
-        (use scene).fillRect(0, 0, viewportWidth * 65536,
-            viewportHeight * 65536, backdropPaint);
-        (use scene).pushClip(0, 0, viewportWidth * 65536, viewportHeight * 65536);
-        const pageTransform = new Transform(pageScale, 0, 0, pageScale,
-            pageShiftX, pageShiftY);
-        (use scene).pushTransform(view pageTransform);
-    }
+}
+
+function paintReportPage(use scene: Scene, view document: ReportDocument, page: i64, settings: ReportRenderConfig) {
+    const padding = settings.padding;
     const paper = solidPaint(colorRgba(255, 255, 255, 255));
     const paperPaint = (use scene).addPaint(view paper);
     (use scene).fillRect(0, 0, document.pageWidth(), document.pageHeight(), paperPaint);
-    index = 0;
+    let index = 0;
     while (index < document.cellCount()) {
         if (document.cellPage(index) === page) {
             const x = document.cellX(index);
@@ -281,8 +223,8 @@ function buildReportScene(use scene: Scene, view document: ReportDocument, page:
             const contentHeight = height - padding * 2;
             if (spanCount > 0 && contentWidth > 0 && contentHeight > 0) {
                 if (spanCount === 1) {
-                    const font = new FontSpec(family, document.cellSpanWeight(index, 0),
-                        document.cellSpanItalic(index, 0), fontSize, lineHeight);
+                    const font = new FontSpec(settings.family, document.cellSpanWeight(index, 0),
+                        document.cellSpanItalic(index, 0), settings.fontSize, settings.lineHeight);
                     const layout = shapeTextWrapped(view font,
                         document.cellSpanText(index, 0), order + 2, contentWidth);
                     const textX = alignedTextX(x, padding, contentWidth,
@@ -299,20 +241,14 @@ function buildReportScene(use scene: Scene, view document: ReportDocument, page:
         }
         index = index + 1;
     }
-    if (preview) {
-        (use scene).popTransform();
-        (use scene).popClip();
-    }
 }
 
 export function reportPageScene(view document: ReportDocument, page: i64,
     family: Bytes, fontSize: i64, lineHeight: i64, padding: i64) -> Scene {
     const scene = new Scene(0, 0, 0, 0, 0, 0);
-    buildReportScene(use scene, view document, page, ReportRenderConfig {
-        family: family, fontSize: fontSize, lineHeight: lineHeight, padding: padding,
-        preview: false, viewportWidth: 0, viewportHeight: 0,
-        zoomTop: 1, zoomBottom: 1, scrollX: 0, scrollY: 0
-    });
+    const settings = ReportRenderConfig { family: family, fontSize: fontSize, lineHeight: lineHeight, padding: padding };
+    prepareReportScene(use scene, view document, page, settings, 0, 0);
+    paintReportPage(use scene, view document, page, settings);
     return give scene;
 }
 
@@ -323,6 +259,95 @@ export function renderReportPage(view document: ReportDocument, page: i64,
         family, fontSize, lineHeight, padding);
     return rasterScene(view scene, document.pageWidth() / 65536,
         document.pageHeight() / 65536, zoomTop, zoomBottom);
+}
+
+function trackedFontLimit() -> i64 { return 64; }
+
+// Store one shaped page in its original coordinates so changing the viewport
+// can compose it with a new transform without rebuilding the text layout.
+export class ReportPage {
+    content: Scene;
+    fontPaths: List<Bytes>;
+    revisions: FontFileRevisions;
+    width: i64;
+    height: i64;
+    ready: bool;
+    fontsTracked: bool;
+
+    init() {
+        self.content = new Scene(0, 0, 0, 0, 0, 0);
+        self.fontPaths = new List<Bytes> (trackedFontLimit());
+        self.revisions = new FontFileRevisions(trackedFontLimit());
+        self.width = 0;
+        self.height = 0;
+        self.ready = false;
+        self.fontsTracked = false;
+    }
+
+    method trackFonts(use self) io {
+        (use self.fontPaths).clear();
+        let run = 0;
+        while (run < self.content.runCount()) {
+            const path = self.content.runFacePath(run);
+            if (byteLength(path) === 0 || byteLength(path) > 4095) { return; }
+            let slot = 0;
+            while (slot < self.fontPaths.length() && path !== self.fontPaths.at(slot)) { slot = slot + 1; }
+            if (slot === self.fontPaths.length()) {
+                if (slot === trackedFontLimit() || (use self.revisions).refresh(slot, path) < 0) { return; }
+                (use self.fontPaths).append(path);
+            }
+            run = run + 1;
+        }
+        self.fontsTracked = true;
+    }
+
+    public method load(use self, view document: ReportDocument, page: i64, family: Bytes,
+        fontSize: i64, lineHeight: i64, padding: i64) io {
+        self.ready = false;
+        self.fontsTracked = false;
+        const settings = ReportRenderConfig { family: family, fontSize: fontSize, lineHeight: lineHeight, padding: padding };
+        prepareReportScene(use self.content, view document, page, settings, 0, 0);
+        paintReportPage(use self.content, view document, page, settings);
+        self.width = document.pageWidth();
+        self.height = document.pageHeight();
+        (use self).trackFonts();
+        self.ready = true;
+    }
+
+    public method fontsAreCurrent(use self) -> bool io {
+        if (!self.ready || !self.fontsTracked) { return false; }
+        let slot = 0;
+        while (slot < self.fontPaths.length()) {
+            const path = self.fontPaths.at(slot);
+            if ((use self.revisions).refresh(slot, path) !== 0) {
+                self.fontsTracked = false;
+                return false;
+            }
+            slot = slot + 1;
+        }
+        return true;
+    }
+
+    public method reservePreview(view self, use budget: WidgetSceneBudget) {
+        if (!self.ready) { throw -22; }
+        (use budget).include(view self.content);
+        (use budget).add(5, 1);
+    }
+
+    public method paintPreview(view self, use scene: Scene, view viewport: ReportViewport) {
+        if (!self.ready) { throw -22; }
+        const transform = reportPreviewTransform(self.width, self.height, view viewport);
+        beginReportPreview(use scene, view viewport, view transform);
+        (use scene).append(view self.content);
+        endReportPreview(use scene);
+    }
+
+    public method buildPreviewScene(view self, use scene: Scene, view viewport: ReportViewport) {
+        const budget = new WidgetSceneBudget();
+        (view self).reservePreview(use budget);
+        budget.resetScene(use scene);
+        (view self).paintPreview(use scene, view viewport);
+    }
 }
 
 export class ReportView {
@@ -378,15 +403,24 @@ export class ReportView {
             self.zoomTop, self.zoomBottom);
     }
 
+    public method preparePage(view self, use page: ReportPage) io {
+        (use page).load(view self.document, self.currentPage, self.family, self.fontSize, self.lineHeight, self.padding);
+    }
+
+    public method viewport(view self, viewportWidth: i64, viewportHeight: i64, scrollX: i64, scrollY: i64) -> ReportViewport {
+        return new ReportViewport(viewportWidth, viewportHeight, self.zoomTop, self.zoomBottom, scrollX, scrollY);
+    }
+
     public method buildPreviewScene(view self, use scene: Scene, viewportWidth: i64, viewportHeight: i64,
         scrollX: i64, scrollY: i64) io {
-        buildReportScene(use scene, view self.document, self.currentPage, ReportRenderConfig {
-            family: self.family, fontSize: self.fontSize,
-            lineHeight: self.lineHeight, padding: self.padding,
-            preview: true, viewportWidth: viewportWidth, viewportHeight: viewportHeight,
-            zoomTop: self.zoomTop, zoomBottom: self.zoomBottom,
-            scrollX: scrollX, scrollY: scrollY
-        });
+        const viewport = (view self).viewport(viewportWidth, viewportHeight, scrollX, scrollY);
+        const transform = reportPreviewTransform(self.document.pageWidth(), self.document.pageHeight(), view viewport);
+        const settings = ReportRenderConfig { family: self.family, fontSize: self.fontSize,
+            lineHeight: self.lineHeight, padding: self.padding };
+        prepareReportScene(use scene, view self.document, self.currentPage, settings, 5, 1);
+        beginReportPreview(use scene, view viewport, view transform);
+        paintReportPage(use scene, view self.document, self.currentPage, settings);
+        endReportPreview(use scene);
     }
 
     public method previewScene(view self, viewportWidth: i64, viewportHeight: i64,
