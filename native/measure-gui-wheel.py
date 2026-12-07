@@ -25,6 +25,7 @@ WARMUP = 4
 APPLICATIONS = {
     "purchases": ((900, 572), "JOURNAL CLOSED"),
     "editor": ((754, 462), "FORM EDITOR CLOSED"),
+    "report": ((400, 300), "REPORT WINDOW CLOSED"),
 }
 KEY_ACTIONS = {
     ("purchases", "tab"): (("journal", "ctrl+Tab", 15), ("report", "ctrl+Tab", 15)),
@@ -169,17 +170,21 @@ def key_frame(protocol, size, key, code):
     return pressed, committed, acknowledged
 
 
-def resize_frame(protocol, previous, size, scale, require_presentation=False):
-    place_pointer(previous, previous[0] - 54 * scale // 100, 16 * scale // 100)
+def resize_frame(protocol, previous, size, scale, require_presentation=False, *, app="purchases"):
+    if app != "report":
+        place_pointer(previous, previous[0] - 54 * scale // 100, 16 * scale // 100)
     sent = time.monotonic_ns()
-    pointer("click", "--delay", 0, 1)
+    if app == "report":
+        pointer("key", "--delay", 0, "F11")
+    else:
+        pointer("click", "--delay", 0, 1)
     configured = protocol.configured(size, sent)
     committed, acknowledged = protocol.frame(size, configured, require_presentation=require_presentation)
     return configured, committed, acknowledged
 
 
 def prepare_action(protocol, size, scale, app, action):
-    if action in ("tab", "report-zoom", "report-resize"):
+    if app == "purchases" and action in ("tab", "report-zoom", "report-resize"):
         click_frame(protocol, size, 40 * scale // 100, 82 * scale // 100)
     if app == "editor" and action in ("focus", "text", "selection"):
         click_frame(protocol, size, size[0] * 69 // 100, 162 * scale // 100)
@@ -189,6 +194,8 @@ def prepare_action(protocol, size, scale, app, action):
             key_frame(protocol, size, "1", 2)
     if action == "wheel":
         place_pointer(size, 400 * scale // 100, 200 * scale // 100)
+    if action == "report-scroll":
+        place_pointer(size, size[0] // 2, size[1] // 2)
 
 
 def frame_pixels(size):
@@ -208,7 +215,7 @@ def frame_pixels(size):
 def interaction_cases(protocol, normal_size, size, scale, app, action, samples, verify_pixels, memory_pid):
     measurements = {}
     reference_pixels = {}
-    axis_units = []
+    axis_units = {}
     memory_before = process_memory(memory_pid) if memory_pid is not None else None
     memory = {}
     # For actions with two states, collect the same number in each state.
@@ -217,14 +224,15 @@ def interaction_cases(protocol, normal_size, size, scale, app, action, samples, 
         axis = None
         if action in ("resize", "report-resize"):
             label, next_size = ("maximize", OUTPUT_SIZE) if size == normal_size else ("restore", normal_size)
-            dispatched, committed, acknowledged = resize_frame(protocol, size, next_size, scale, require_presentation=True)
+            dispatched, committed, acknowledged = resize_frame(
+                protocol, size, next_size, scale, require_presentation=True, app=app)
             size = next_size
-        elif action == "wheel":
+        elif action in ("wheel", "report-scroll"):
+            label, button = ("scroll", 5) if action == "wheel" else (("down", 5), ("up", 4))[index % 2]
             sent = time.monotonic_ns()
-            label = "scroll"
-            pointer("click", "--delay", 0, 5)
+            pointer("click", "--delay", 0, button)
             dispatched, axis = protocol.wait(WHEEL, since=sent)
-            committed, acknowledged = protocol.frame(size, dispatched)
+            committed, acknowledged = protocol.frame(size, dispatched, require_presentation=action == "report-scroll")
         else:
             label, key, code = KEY_ACTIONS[app, action][index % 2]
             dispatched, committed, acknowledged = key_frame(protocol, size, key, code)
@@ -246,7 +254,7 @@ def interaction_cases(protocol, normal_size, size, scale, app, action, samples, 
             if acknowledged is not None:
                 callbacks.append((acknowledged - dispatched) / 1e6)
             if axis is not None:
-                axis_units.append(float(axis[1]))
+                axis_units.setdefault(label, []).append(float(axis[1]))
     if verify_pixels and len(set(reference_pixels.values())) < 2:
         raise RuntimeError(f"The frame did not visibly change during {action!r}")
     cases = []
@@ -263,8 +271,8 @@ def interaction_cases(protocol, normal_size, size, scale, app, action, samples, 
             case["pixels"] = "changed" if action == "wheel" else "repeated states match"
             if action != "wheel":
                 case["pixels_sha256"] = reference_pixels[label]
-        if action == "wheel":
-            case["wayland_axis_units"] = axis_units
+        if label in axis_units:
+            case["wayland_axis_units"] = axis_units[label]
         if memory_before is not None:
             case["memory_before_actions"] = memory_before
             case["process_memory"] = memory[label]
@@ -331,13 +339,15 @@ def live(program, directory, scale, maximized, samples, app, action, verify_pixe
     initial_size, closed_marker = APPLICATIONS[app]
     environment = os.environ | {"GDK_BACKEND": "wayland", "GDK_SCALE": "1", "GTK_USE_PORTAL": "0",
                                 "WAYLAND_DEBUG": "client"}
-    if action in ("resize", "report-resize", "soak") or renderer != "software":
+    if action in ("resize", "report-resize", "report-scroll", "soak") or renderer != "software":
         environment["AILA_GUI_TRACE_PRESENT"] = "1"
     if action == "soak":
         environment["AILA_GUI_TRACE_MEMORY"] = "1"
     if renderer == "gpu-unavailable":
         environment["GDK_GL"] = "disable"
     command = [program, scale_option]
+    if app == "report":
+        command.append("--long-report")
     if app == "editor":
         layout = directory / "layout"
         layout.mkdir()
@@ -351,7 +361,7 @@ def live(program, directory, scale, maximized, samples, app, action, verify_pixe
             size = normal_size
             protocol.frame(size)
             if maximized:
-                resize_frame(protocol, size, OUTPUT_SIZE, scale)
+                resize_frame(protocol, size, OUTPUT_SIZE, scale, app=app)
                 size = OUTPUT_SIZE
             if action == "soak":
                 cases = run_soak(protocol, process.pid, normal_size, scale, samples, verify_pixels)
@@ -434,10 +444,10 @@ def isolated(program, directory, scale, maximized, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("program", type=Path, help="Built gui-purchases or gui-form-editor executable")
+    parser.add_argument("program", type=Path, help="Built gui-purchases, gui-form-editor or gui-report executable")
     parser.add_argument("--app", choices=APPLICATIONS, default="purchases")
     parser.add_argument("--action", choices=("wheel", "tab", "focus", "text", "selection", "resize",
-                                             "report-zoom", "report-resize", "soak"),
+                                             "report-zoom", "report-resize", "report-scroll", "soak"),
                         default="wheel")
     parser.add_argument("--samples", type=int, default=16, help="Measured events per state, or cycles for soak")
     parser.add_argument("--scale", type=int, choices=(100, 150))
@@ -457,7 +467,7 @@ def main():
     resizing = args.action in ("resize", "report-resize", "soak")
     if (args.app, args.action) not in KEY_ACTIONS and (args.app, args.action) not in (
             ("purchases", "wheel"), ("purchases", "resize"), ("purchases", "report-resize"), ("editor", "resize"),
-            ("purchases", "soak")):
+            ("purchases", "soak"), ("report", "report-scroll"), ("report", "resize")):
         parser.error(f"{args.action} is unavailable for {args.app}")
     if resizing and args.maximized:
         parser.error(f"{args.action} measures both window sizes in one session")
