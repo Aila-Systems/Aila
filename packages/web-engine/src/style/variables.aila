@@ -1,0 +1,194 @@
+import { appendBytes, byteAt, byteLength, freeze } from "std/bytes";
+import { I64List } from "std/collections";
+import { CssCascadedStyle } from "./cascade.aila";
+import { cssSlice, isCssCustomProperty } from "./input.aila";
+import { CssWideKeyword, cssWideKeyword } from "./keywords.aila";
+import { CssVariableReferences, cssNameByte, mayContainCssVariable } from "./variable-references.aila";
+
+export protocol CssInheritedVariables {
+    method customValue(view self, node: i64, name: Bytes) -> Option<Bytes>;
+}
+
+enum VariableState { Pending, Visiting, Cyclic, Computed }
+record CustomProperty { name: Bytes; source: Bytes; value: Option<Bytes>; state: VariableState; }
+record Replacement { start: i64; end: i64; value: Bytes; }
+
+function expandedValueLimit() -> i64 { return 1048576; }
+
+function cssTokensCouldMerge(left: i64, right: i64) -> bool {
+    if (cssNameByte(right) || right === 92) {
+        return cssNameByte(left) || left === 35 || left === 64 || left === 46 || left === 43 || left === 92;
+    }
+    if (right === 40 || right === 37 || right === 46) { return cssNameByte(left); }
+    return left === 47 && right === 42;
+}
+
+function appendValuePart(use result: Buffer<Byte>, value: Bytes, previous: i64) -> i64 {
+    const length = byteLength(value);
+    if (length === 0) { return previous; }
+    if (cssTokensCouldMerge(previous, byteAt(value, 0))) { appendBytes(use result, Bytes("/**/")); }
+    appendBytes(use result, value);
+    return byteAt(value, length - 1);
+}
+
+function defaultCustomProperty(view inherited: CssInheritedVariables, ancestor: i64, name: Bytes, value: Bytes) -> Option<Bytes> {
+    const keyword = cssWideKeyword(value);
+    if (keyword === CssWideKeyword.None) { return Option<Bytes>.Some(value); }
+    if (keyword === CssWideKeyword.Initial) { return Option<Bytes>.None; }
+    return inherited.customValue(ancestor, name);
+}
+
+export class CssLocalVariables {
+    properties: List<CustomProperty>;
+    names: HashMap<Bytes, i64>;
+    path: I64List;
+
+    init(view declarations: CssCascadedStyle) {
+        let count = 0;
+        let index = 0;
+        while (index < declarations.count()) {
+            if (isCssCustomProperty(declarations.declaration(index).name)) { count = count + 1; }
+            index = index + 1;
+        }
+        self.properties = new List<CustomProperty>(count);
+        self.names = new HashMap<Bytes, i64>(count);
+        self.path = new I64List(0, count);
+        index = 0;
+        while (index < declarations.count()) {
+            const entry = declarations.declaration(index);
+            if (isCssCustomProperty(entry.name)) {
+                (use self.names).put(entry.name, self.properties.length());
+                (use self.properties).append(CustomProperty { name: entry.name, source: entry.value,
+                    state: VariableState.Pending, value: Option<Bytes>.None });
+            }
+            index = index + 1;
+        }
+    }
+
+    public method count(view self) -> i64 { return self.properties.length(); }
+    public method property(view self, index: i64) -> CustomProperty { return self.properties.at(index); }
+
+    method lookup(view self, view inherited: CssInheritedVariables, ancestor: i64, name: Bytes) -> Option<Bytes> {
+        match self.names.get(name) {
+            Some(index) { return self.properties.at(index).value; }
+            None { return inherited.customValue(ancestor, name); }
+        }
+    }
+
+    method substituteRange(view self, view inherited: CssInheritedVariables, ancestor: i64,
+        use input: CssVariableReferences, start: i64, end: i64, depth: i64) -> Option<Bytes> {
+        if (depth > 256 || end - start > expandedValueLimit()) { return Option<Bytes>.None; }
+        const first = (use input).nextReference(start, end);
+        const source = input.value();
+        if (first.start < 0) {
+            if (start === 0 && end === byteLength(source)) { return Option<Bytes>.Some(source); }
+            return Option<Bytes>.Some(cssSlice(source, start, end));
+        }
+        const replacements = new List<Replacement>((end - start) / 4 + 1);
+        let capacity = end - start;
+        let reference = first;
+        while (reference.start >= 0) {
+            if (!reference.valid) { return Option<Bytes>.None; }
+            let value = self.lookup(view inherited, ancestor, reference.name);
+            if (value === Option<Bytes>.None && reference.fallbackStart >= 0) {
+                value = self.substituteRange(view inherited, ancestor, use input, reference.fallbackStart, reference.fallbackEnd, depth + 1);
+            }
+            match value {
+                Some(replacement) {
+                    capacity = capacity - (reference.end - reference.start) + byteLength(replacement) + 8;
+                    if (capacity > expandedValueLimit()) { return Option<Bytes>.None; }
+                    (use replacements).append(Replacement { start: reference.start, end: reference.end, value: replacement });
+                }
+                None { return Option<Bytes>.None; }
+            }
+            reference = (use input).nextReference(reference.end, end);
+        }
+        const result = Buffer.bytes(capacity);
+        let copied = start;
+        let previous = -1;
+        let index = 0;
+        while (index < replacements.length()) {
+            const replacement = replacements.at(index);
+            previous = appendValuePart(use result, cssSlice(source, copied, replacement.start), previous);
+            previous = appendValuePart(use result, replacement.value, previous);
+            copied = replacement.end;
+            index = index + 1;
+        }
+        appendValuePart(use result, cssSlice(source, copied, end), previous);
+        const value = freeze(give result);
+        return Option<Bytes>.Some(value);
+    }
+
+    public method substitute(view self, view inherited: CssInheritedVariables, ancestor: i64, source: Bytes) -> Option<Bytes> {
+        if (!mayContainCssVariable(source)) { return Option<Bytes>.Some(source); }
+        const input = new CssVariableReferences(source);
+        return self.substituteRange(view inherited, ancestor, use input, 0, byteLength(source), 0);
+    }
+
+    method finish(use self, index: i64, value: Option<Bytes>) {
+        const entry = self.properties.at(index);
+        (use self.properties).set(index, CustomProperty { name: entry.name, source: entry.source,
+            state: VariableState.Computed, value: value });
+    }
+
+    method markCycle(use self, repeated: i64) {
+        let position = self.path.length() - 1;
+        while (position >= 0) {
+            const index = self.path.at(position);
+            const entry = self.properties.at(index);
+            (use self.properties).set(index, CustomProperty { name: entry.name, source: entry.source,
+                state: VariableState.Cyclic, value: Option<Bytes>.None });
+            if (index === repeated) { return; }
+            position = position - 1;
+        }
+    }
+
+    method computeVariable(use self, view inherited: CssInheritedVariables, ancestor: i64, index: i64) {
+        const entry = self.properties.at(index);
+        if (entry.state === VariableState.Computed || entry.state === VariableState.Cyclic) { return; }
+        if (entry.state === VariableState.Visiting) { (use self).markCycle(index); return; }
+        if (!mayContainCssVariable(entry.source)) {
+            const value = defaultCustomProperty(view inherited, ancestor, entry.name, entry.source);
+            (use self).finish(index, value);
+            return;
+        }
+        if (self.path.length() >= 256) { (use self).finish(index, Option<Bytes>.None); return; }
+        (use self.properties).set(index, CustomProperty { name: entry.name, source: entry.source,
+            state: VariableState.Visiting, value: Option<Bytes>.None });
+        (use self.path).append(index);
+        const input = new CssVariableReferences(entry.source);
+        const end = byteLength(entry.source);
+        let start = 0;
+        while (start < end) {
+            const reference = (use input).nextReference(start, end);
+            if (reference.start < 0) { break; }
+            if (reference.valid) {
+                match self.names.get(reference.name) {
+                    Some(dependency) { (use self).computeVariable(view inherited, ancestor, dependency); }
+                    None {}
+                }
+            }
+            // Fallback references are dependencies even when the fallback will not be substituted.
+            start = reference.argumentsStart;
+        }
+        (use self.path).pop();
+        if (self.properties.at(index).state !== VariableState.Cyclic) {
+            let result = Option<Bytes>.None;
+            match self.substituteRange(view inherited, ancestor, use input, 0, end, 0) {
+                Some(value) {
+                    result = defaultCustomProperty(view inherited, ancestor, entry.name, value);
+                }
+                None {}
+            }
+            (use self).finish(index, result);
+        }
+    }
+
+    public method compute(use self, view inherited: CssInheritedVariables, ancestor: i64) {
+        let index = 0;
+        while (index < self.properties.length()) {
+            (use self).computeVariable(view inherited, ancestor, index);
+            index = index + 1;
+        }
+    }
+}

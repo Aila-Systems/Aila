@@ -1,0 +1,185 @@
+import { byteAt, byteLength } from "std/bytes";
+import { DomKind, HtmlDocument } from "../dom/document.aila";
+import { htmlSpace } from "../html/input.aila";
+import { CssCascadedStyle } from "./cascade.aila";
+import { cssSlice, isCssCustomProperty, skipCssTrivia } from "./input.aila";
+import { CssWideKeyword, cssWideKeyword } from "./keywords.aila";
+import { CssInheritedVariables, CssLocalVariables } from "./variables.aila";
+
+enum ValueKind { Value, Custom, Inherit, Initial, Unset }
+record ComputedDeclaration { name: Bytes; value: Option<Bytes>; kind: ValueKind; }
+record DeclarationLink { declaration: ComputedDeclaration; next: i64; }
+record StyleNode { parent: i64; declarations: i64; computed: bool; }
+
+function emptyDeclaration() -> ComputedDeclaration {
+    return ComputedDeclaration { name: Bytes(""), kind: ValueKind.Unset, value: Option<Bytes>.None };
+}
+
+function trimmedValue(value: Bytes) -> Bytes {
+    const start = skipCssTrivia(value, 0);
+    let end = byteLength(value);
+    while (end > start && htmlSpace(byteAt(value, end - 1))) { end = end - 1; }
+    if (start === 0 && end === byteLength(value)) { return value; }
+    return cssSlice(value, start, end);
+}
+
+function ordinaryDeclaration(name: Bytes, value: Option<Bytes>) -> ComputedDeclaration {
+    let kind = ValueKind.Unset;
+    let result = Option<Bytes>.None;
+    match value {
+        Some(source) {
+            const keyword = cssWideKeyword(source);
+            if (keyword === CssWideKeyword.Inherit) { kind = ValueKind.Inherit; }
+            else if (keyword === CssWideKeyword.Initial) { kind = ValueKind.Initial; }
+            else if (keyword === CssWideKeyword.None) {
+                const text = trimmedValue(source);
+                if (byteLength(text) > 0) { kind = ValueKind.Value; result = Option<Bytes>.Some(text); }
+            }
+        }
+        None {}
+    }
+    return ComputedDeclaration { name: name, value: result, kind: kind };
+}
+
+// Store only the declarations made on an element. Inherited values are shared
+// through parent IDs, including already substituted custom-property values.
+export class CssComputedStyles {
+    nodes: List<StyleNode>;
+    entries: List<DeclarationLink>;
+    nodeCapacity: i64;
+    declarationCapacity: i64;
+    free: i64;
+    freeCount: i64;
+
+    init(nodeCapacity: i64, declarationCapacity: i64) {
+        self.nodes = new List<StyleNode>(nodeCapacity);
+        self.entries = new List<DeclarationLink>(declarationCapacity);
+        self.nodeCapacity = nodeCapacity;
+        self.declarationCapacity = declarationCapacity;
+        self.free = -1;
+        self.freeCount = 0;
+    }
+
+    method local(view self, first: i64, name: Bytes) -> Option<ComputedDeclaration> {
+        let current = first;
+        while (current >= 0) {
+            const entry = self.entries.at(current);
+            if (entry.declaration.name === name) { return Option<ComputedDeclaration>.Some(entry.declaration); }
+            current = entry.next;
+        }
+        return Option<ComputedDeclaration>.None;
+    }
+
+    public method customValue(view self, node: i64, name: Bytes) -> Option<Bytes> {
+        let current = node;
+        while (current >= 0) {
+            const style = self.nodes.at(current);
+            match self.local(style.declarations, name) {
+                Some(entry) { return entry.value; }
+                None { current = style.parent; }
+            }
+        }
+        return Option<Bytes>.None;
+    }
+
+    public method value(view self, node: i64, name: Bytes, inherited: bool, initial: Bytes) -> Bytes {
+        let current = node;
+        while (current >= 0) {
+            const style = self.nodes.at(current);
+            match self.local(style.declarations, name) {
+                Some(entry) {
+                    if (entry.kind === ValueKind.Initial || (entry.kind === ValueKind.Unset && !inherited)) { return initial; }
+                    match entry.value {
+                        Some(value) { return value; }
+                        None {}
+                    }
+                }
+                None { if (!inherited) { return initial; } }
+            }
+            current = style.parent;
+        }
+        return initial;
+    }
+
+    method put(use self, entry: ComputedDeclaration, next: i64) -> i64 {
+        const link = DeclarationLink { declaration: entry, next: next };
+        if (self.free >= 0) {
+            const index = self.free;
+            self.free = self.entries.at(index).next;
+            self.freeCount = self.freeCount - 1;
+            (use self.entries).set(index, link);
+            return index;
+        }
+        const index = self.entries.length();
+        (use self.entries).append(link);
+        return index;
+    }
+
+    method remove(use self, first: i64) {
+        let current = first;
+        while (current >= 0) {
+            const next = self.entries.at(current).next;
+            (use self.entries).set(current, DeclarationLink { declaration: emptyDeclaration(), next: self.free });
+            self.free = current;
+            self.freeCount = self.freeCount + 1;
+            current = next;
+        }
+    }
+
+    method replace(use self, node: i64, parent: i64, view declarations: List<ComputedDeclaration>) {
+        let old = -1;
+        if (node < self.nodes.length()) { old = self.nodes.at(node).declarations; }
+        let available = self.declarationCapacity - self.entries.length() + self.freeCount;
+        let current = old;
+        while (current >= 0) { available = available + 1; current = self.entries.at(current).next; }
+        if (declarations.length() > available) { throw -28; }
+        while (self.nodes.length() <= node) {
+            (use self.nodes).append(StyleNode { parent: -1, declarations: -1, computed: false });
+        }
+        (use self).remove(old);
+        let head = -1;
+        let index = 0;
+        while (index < declarations.length()) {
+            head = (use self).put(declarations.at(index), head);
+            index = index + 1;
+        }
+        (use self.nodes).set(node, StyleNode { parent: parent, declarations: head, computed: true });
+    }
+
+    public method computeElement(use self, view document: HtmlDocument, node: i64, view cascade: CssCascadedStyle) {
+        if (node < 0 || node >= self.nodeCapacity || document.kind(node) !== DomKind.Element) { throw -22; }
+        let parent = document.parent(node);
+        while (parent >= 0 && document.kind(parent) !== DomKind.Element) { parent = document.parent(parent); }
+        if (parent >= 0 && (parent >= self.nodes.length() || !self.nodes.at(parent).computed)) { throw -22; }
+        const variables = new CssLocalVariables(view cascade);
+        computeVariables(use variables, view self, parent);
+        const declarations = new List<ComputedDeclaration>(cascade.count());
+        let index = 0;
+        while (index < variables.count()) {
+            const entry = variables.property(index);
+            (use declarations).append(ComputedDeclaration { name: entry.name, kind: ValueKind.Custom, value: entry.value });
+            index = index + 1;
+        }
+        index = 0;
+        while (index < cascade.count()) {
+            const entry = cascade.declaration(index);
+            if (!isCssCustomProperty(entry.name)) {
+                const resolved = substituteVariables(view variables, view self, parent, entry.value);
+                (use declarations).append(ordinaryDeclaration(entry.name, resolved));
+            }
+            index = index + 1;
+        }
+        (use self).replace(node, parent, view declarations);
+    }
+}
+
+impl CssInheritedVariables for CssComputedStyles;
+
+function computeVariables(use variables: CssLocalVariables, view styles: CssComputedStyles, parent: i64) {
+    (use variables).compute(view styles, parent);
+}
+
+function substituteVariables(view variables: CssLocalVariables, view styles: CssComputedStyles, parent: i64,
+    value: Bytes) -> Option<Bytes> {
+    return variables.substitute(view styles, parent, value);
+}
