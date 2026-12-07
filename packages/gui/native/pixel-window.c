@@ -474,7 +474,9 @@ static void on_resize(GtkWidget *window, void *allocation, void *data)
     const uint32_t width = (uint32_t)api.widget_get_allocated_width(window);
     const uint32_t height = (uint32_t)api.widget_get_allocated_height(window);
     const int device_scale = api.widget_get_scale_factor(window);
+    const WindowScale scale = window_scale(session.scale_top * (uint32_t)device_scale, session.scale_bottom);
     if (device_scale < 1 || device_scale > 8 || !width || !height
+        || !scale.top
         || (uint64_t)width * device_scale > 10000
         || (uint64_t)height * device_scale > 10000
         || (uint64_t)width * height * device_scale * device_scale > 16777216) {
@@ -490,7 +492,8 @@ static void on_resize(GtkWidget *window, void *allocation, void *data)
         .width = (uint32_t)(((uint64_t)width * session.scale_bottom + session.scale_top - 1) / session.scale_top),
         .height = (uint32_t)(((uint64_t)height * session.scale_bottom + session.scale_top - 1) / session.scale_top),
         .surface_width = width * session.device_scale,
-        .surface_height = height * session.device_scale });
+        .surface_height = height * session.device_scale,
+        .scale = scale });
 }
 
 static void on_scale_changed(GtkWidget *window, void *property, void *data)
@@ -685,8 +688,9 @@ static int64_t next_event(uint8_t *output, size_t capacity)
             api.main_iteration_do(1);
         if (!queue->length || queue->overflow) break;
         const WindowEvent *front = &queue->entries[queue->head];
+        const WindowScale scale = window_scale(session.scale_top * session.device_scale, session.scale_bottom);
         if (front->kind != EVENT_RESIZED || (front->surface_width == session.width
-            && front->surface_height == session.height)) break;
+            && front->surface_height == session.height && same_window_scale(front->scale, scale))) break;
         queue->head = (queue->head + 1) % 64;
         --queue->length;
     }
@@ -694,7 +698,7 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     if (!queue->length) return -EBADF;
     const WindowEvent *event = &queue->entries[queue->head];
     const int64_t length = encode_window_event(event, session.id,
-        (uint16_t)(session.scale_top * session.device_scale), session.scale_bottom, output, capacity);
+        window_scale(session.scale_top * session.device_scale, session.scale_bottom), output, capacity);
     if (length < 0) return length;
     session.press_ready = event->kind == EVENT_POINTER_DOWN && event->detail != 0;
     if (session.press_ready) {
@@ -718,7 +722,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
     uint8_t *output, size_t capacity)
 {
     if (session.window) return -EBUSY;
-    if (count < 15 || capacity < 8) return -EINVAL;
+    if (count < 15 || capacity < WINDOW_OPEN_REPLY) return -EINVAL;
     const uint32_t logical_width = get_u32(input + 1);
     const uint32_t logical_height = get_u32(input + 5);
     const uint16_t scale_top = get_u16(input + 9);
@@ -813,7 +817,9 @@ static int64_t open_window(const uint8_t *input, size_t count,
     api.window_present(window);
     api.widget_grab_focus(window);
     const int device_scale = api.widget_get_scale_factor(window);
+    const WindowScale scale = window_scale(scale_top * (uint32_t)device_scale, scale_bottom);
     if (device_scale < 1 || device_scale > 8
+        || !scale.top
         || width * (uint64_t)device_scale > 10000
         || height * (uint64_t)device_scale > 10000
         || width * height * (uint64_t)device_scale * device_scale > 16777216) {
@@ -827,9 +833,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
     session.device_scale = (uint32_t)device_scale;
     session.width = (uint32_t)(width * session.device_scale);
     session.height = (uint32_t)(height * session.device_scale);
-    put_u32(output, session.id);
-    put_u32(output + 4, session.device_scale);
-    return 8;
+    return encode_window_open(output, capacity, session.id, session.device_scale, session.width, session.height, scale);
 }
 
 static int64_t present_window(const uint8_t *input, size_t count)

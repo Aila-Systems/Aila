@@ -61,7 +61,9 @@ static struct {
     EventQueue events;
     uint8_t *frame;
     uint32_t id, width, height, frame_width, frame_height;
-    uint16_t scale_top, scale_bottom;
+    uint32_t logical_width, logical_height;
+    WindowScale application_scale, surface_scale;
+    int track_dpi, setting_surface;
     uint32_t timers[TIMER_SLOTS];
     int destroyed, press_ready;
     POINT press_at;
@@ -81,16 +83,78 @@ static int valid_surface(uint32_t width, uint32_t height)
         && (uint64_t)width * height <= 16777216;
 }
 
-static void resize_surface(uint32_t width, uint32_t height)
+static WindowScale screen_scale(WindowScale application, UINT dpi)
 {
-    if (!valid_surface(width, height)) { session.events.overflow = 1; return; }
-    if (session.width == width && session.height == height) return;
+    const uint32_t factor = scale_gcd(dpi, USER_DEFAULT_SCREEN_DPI);
+    return window_scale(application.top * (dpi / factor), application.bottom * (USER_DEFAULT_SCREEN_DPI / factor));
+}
+
+static uint32_t physical_length(uint32_t logical, WindowScale scale)
+{
+    return (logical * scale.top + scale.bottom - 1) / scale.bottom;
+}
+
+static uint32_t logical_length(uint32_t physical, WindowScale scale)
+{
+    return (physical * scale.bottom + scale.top - 1) / scale.top;
+}
+
+static void publish_resize(uint32_t width, uint32_t height, uint32_t logical_width, uint32_t logical_height)
+{
     session.width = width;
     session.height = height;
+    session.logical_width = logical_width;
+    session.logical_height = logical_height;
     enqueue((WindowEvent){ .kind = EVENT_RESIZED,
-        .width = (width * session.scale_bottom + session.scale_top - 1) / session.scale_top,
-        .height = (height * session.scale_bottom + session.scale_top - 1) / session.scale_top,
-        .surface_width = width, .surface_height = height });
+        .width = logical_width, .height = logical_height,
+        .surface_width = width, .surface_height = height, .scale = session.surface_scale });
+}
+
+static void resize_surface(uint32_t width, uint32_t height)
+{
+    if (session.setting_surface || (session.width == width && session.height == height)) return;
+    if (!valid_surface(width, height)) { session.events.overflow = 1; return; }
+    publish_resize(width, height, logical_length(width, session.surface_scale), logical_length(height, session.surface_scale));
+}
+
+static uint32_t logical_length_after_dpi(uint32_t physical, uint32_t previous, WindowScale scale)
+{
+    const uint32_t expected = physical_length(previous, scale);
+    /* A suggested rectangle can round a logical edge by one device pixel. */
+    if (physical + 1 >= expected && physical <= expected + 1) return previous;
+    return logical_length(physical, scale);
+}
+
+static int client_surface(HWND window, uint32_t *width, uint32_t *height)
+{
+    RECT rect;
+    if (!GetClientRect(window, &rect) || rect.right <= 0 || rect.bottom <= 0) return 0;
+    *width = (uint32_t)rect.right;
+    *height = (uint32_t)rect.bottom;
+    return valid_surface(*width, *height);
+}
+
+static void change_dpi(HWND window, UINT dpi, const RECT *suggested)
+{
+    if (!session.track_dpi || session.setting_surface || !dpi || !suggested) return;
+    const WindowScale scale = screen_scale(session.application_scale, dpi);
+    if (!scale.top) { session.events.overflow = 1; return; }
+    if (same_window_scale(session.surface_scale, scale)) return;
+    const int64_t outer_width = (int64_t)suggested->right - suggested->left;
+    const int64_t outer_height = (int64_t)suggested->bottom - suggested->top;
+    if (outer_width <= 0 || outer_width > INT_MAX || outer_height <= 0 || outer_height > INT_MAX) {
+        session.events.overflow = 1;
+        return;
+    }
+    session.setting_surface = 1;
+    const BOOL positioned = SetWindowPos(window, NULL, suggested->left, suggested->top,
+        (int)outer_width, (int)outer_height, SWP_NOZORDER | SWP_NOACTIVATE);
+    session.setting_surface = 0;
+    uint32_t width, height;
+    if (!positioned || !client_surface(window, &width, &height)) { session.events.overflow = 1; return; }
+    session.surface_scale = scale;
+    publish_resize(width, height, logical_length_after_dpi(width, session.logical_width, scale),
+        logical_length_after_dpi(height, session.logical_height, scale));
 }
 
 static BITMAPINFO bitmap_info(uint32_t width, uint32_t height)
@@ -207,8 +271,8 @@ static void pointer_event(HWND window, UINT message, WPARAM flags, LPARAM packed
         else if (message == WM_RBUTTONDOWN || message == WM_RBUTTONUP) event.detail = 3;
         else event.detail = GET_XBUTTON_WPARAM(flags) == XBUTTON1 ? 4 : 5;
     }
-    event.x = point.x * session.scale_bottom / session.scale_top;
-    event.y = point.y * session.scale_bottom / session.scale_top;
+    event.x = (int32_t)((int64_t)point.x * session.surface_scale.bottom / session.surface_scale.top);
+    event.y = (int32_t)((int64_t)point.y * session.surface_scale.bottom / session.surface_scale.top);
     ClientToScreen(window, &point);
     event.root_x = point.x;
     event.root_y = point.y;
@@ -231,6 +295,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM first, LPA
     case WM_PAINT: paint_frame(window); return 0;
     case WM_SIZE:
         if (first != SIZE_MINIMIZED) resize_surface(LOWORD(second), HIWORD(second));
+        return 0;
+    case WM_DPICHANGED:
+        change_dpi(window, LOWORD(first), (const RECT *)second);
         return 0;
     case WM_CLOSE: enqueue((WindowEvent){ .kind = EVENT_CLOSE_REQUESTED }); return 0;
     case WM_DESTROY: session.destroyed = 1; enqueue((WindowEvent){ .kind = EVENT_CLOSED }); return 0;
@@ -291,14 +358,15 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM first, LPA
 static int64_t open_window(const uint8_t *input, size_t count, uint8_t *output, size_t capacity)
 {
     if (session.window) return -BUSY;
-    if (count < 15 || capacity < 8) return -INVALID;
+    if (count < 15 || capacity < WINDOW_OPEN_REPLY) return -INVALID;
     const uint32_t width = get_u32(input + 1), height = get_u32(input + 5);
     const uint16_t top = get_u16(input + 9), bottom = get_u16(input + 11), title_size = get_u16(input + 13);
     if (!width || !height || width > 10000 || height > 10000 || !top || top > 1024
         || !bottom || bottom > 1024 || !title_size || title_size > 256 || count != 15u + title_size
         || memchr(input + 15, 0, title_size)) return -INVALID;
-    const uint32_t pixel_width = (width * top + bottom - 1) / bottom;
-    const uint32_t pixel_height = (height * top + bottom - 1) / bottom;
+    const WindowScale requested = { top, bottom };
+    const uint32_t pixel_width = physical_length(width, requested);
+    const uint32_t pixel_height = physical_length(height, requested);
     if (!valid_surface(pixel_width, pixel_height)) return -INVALID;
     wchar_t title[257];
     const int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)input + 15,
@@ -316,20 +384,42 @@ static int64_t open_window(const uint8_t *input, size_t count, uint8_t *output, 
     }
     session.width = pixel_width;
     session.height = pixel_height;
-    session.scale_top = top;
-    session.scale_bottom = bottom;
+    session.logical_width = width;
+    session.logical_height = height;
+    session.application_scale = requested;
+    session.surface_scale = requested;
+    session.track_dpi = capacity >= WINDOW_OPEN_SURFACE_REPLY;
+    session.setting_surface = 1;
     session.id = ++last_window_id;
     enqueue((WindowEvent){ .kind = EVENT_OPENED });
-    DPI_AWARENESS_CONTEXT dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    DPI_AWARENESS_CONTEXT previous_awareness = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     session.window = CreateWindowExW(0, window_class, title,
         WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, pixel_width, pixel_height, NULL, NULL, instance, NULL);
-    if (dpi) SetThreadDpiAwarenessContext(dpi);
-    if (!session.window) { memset(&session, 0, sizeof(session)); return -NO_DISPLAY; }
-    ShowWindow(session.window, SW_SHOW);
-    put_u32(output, session.id);
-    put_u32(output + 4, 1);
-    return 8;
+    int64_t result = -NO_DISPLAY;
+    if (session.window) {
+        const UINT native_dpi = session.track_dpi ? GetDpiForWindow(session.window) : USER_DEFAULT_SCREEN_DPI;
+        const WindowScale scale = screen_scale(requested, native_dpi ? native_dpi : USER_DEFAULT_SCREEN_DPI);
+        result = -INVALID;
+        if (scale.top) {
+            const uint32_t native_width = physical_length(width, scale);
+            const uint32_t native_height = physical_length(height, scale);
+            if (valid_surface(native_width, native_height)
+                && ((native_width == pixel_width && native_height == pixel_height)
+                    || SetWindowPos(session.window, NULL, 0, 0, (int)native_width, (int)native_height,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
+                && client_surface(session.window, &session.width, &session.height)) {
+                session.surface_scale = scale;
+                session.setting_surface = 0;
+                ShowWindow(session.window, SW_SHOW);
+                result = encode_window_open(output, capacity, session.id, 1, session.width, session.height, session.surface_scale);
+            }
+        }
+        if (result < 0) DestroyWindow(session.window);
+    }
+    if (previous_awareness) SetThreadDpiAwarenessContext(previous_awareness);
+    if (result < 0) memset(&session, 0, sizeof(session));
+    return result;
 }
 
 static int64_t present_window(const uint8_t *input, size_t count)
@@ -417,9 +507,9 @@ static int64_t next_event(uint8_t *output, size_t capacity)
         }
         const WindowEvent *event = &queue->entries[queue->head];
         if (event->kind != EVENT_RESIZED || (event->surface_width == session.width
-            && event->surface_height == session.height)) {
+            && event->surface_height == session.height && same_window_scale(event->scale, session.surface_scale))) {
             const int64_t length = encode_window_event(event, session.id,
-                session.scale_top, session.scale_bottom, output, capacity);
+                session.surface_scale, output, capacity);
             if (length < 0) return length;
             session.press_ready = event->kind == EVENT_POINTER_DOWN && event->detail == 1;
             session.press_at = (POINT){ event->root_x, event->root_y };

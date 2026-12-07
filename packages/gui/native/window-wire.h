@@ -24,12 +24,16 @@ enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3,
 
 /* Error codes on the byte protocol are independent of the host CRT. */
 enum { WINDOW_NO_BUFFER = 105, WINDOW_GPU_UNAVAILABLE = 38 };
+enum { WINDOW_OPEN_REPLY = 8, WINDOW_OPEN_SURFACE_REPLY = 16, WINDOW_SCALE_LIMIT = 1024 };
+
+typedef struct { uint16_t top, bottom; } WindowScale;
 
 typedef struct {
     uint8_t kind;
     uint64_t at_millis;
     int32_t x, y, wheel_x, wheel_y;
     uint32_t width, height, surface_width, surface_height, detail, modifiers;
+    WindowScale scale;
     int32_t root_x, root_y;
     uint32_t native_time;
     char key[64];
@@ -79,6 +83,48 @@ static inline void put_u64(uint8_t **output, uint64_t value)
     put_u32_at(output, (uint32_t)(value >> 32));
 }
 
+static inline uint32_t scale_gcd(uint32_t top, uint32_t bottom)
+{
+    while (bottom) {
+        const uint32_t remainder = top % bottom;
+        top = bottom;
+        bottom = remainder;
+    }
+    return top;
+}
+
+static inline WindowScale window_scale(uint32_t top, uint32_t bottom)
+{
+    if (!top || !bottom) return (WindowScale){ 0, 0 };
+    if (top > WINDOW_SCALE_LIMIT || bottom > WINDOW_SCALE_LIMIT) {
+        const uint32_t factor = scale_gcd(top, bottom);
+        top /= factor;
+        bottom /= factor;
+    }
+    if (top > UINT16_MAX || bottom > UINT16_MAX) return (WindowScale){ 0, 0 };
+    return (WindowScale){ (uint16_t)top, (uint16_t)bottom };
+}
+
+static inline int same_window_scale(WindowScale first, WindowScale second)
+{
+    return first.top == second.top && first.bottom == second.bottom;
+}
+
+static inline int64_t encode_window_open(uint8_t *output, size_t capacity,
+    uint32_t id, uint32_t device_scale, uint32_t width, uint32_t height, WindowScale scale)
+{
+    put_u32_at(&output, id);
+    if (capacity < WINDOW_OPEN_SURFACE_REPLY) {
+        put_u32_at(&output, device_scale);
+        return WINDOW_OPEN_REPLY;
+    }
+    put_u32_at(&output, width);
+    put_u32_at(&output, height);
+    put_u16(&output, scale.top);
+    put_u16(&output, scale.bottom);
+    return WINDOW_OPEN_SURFACE_REPLY;
+}
+
 static inline WindowEvent *queue_window_event(EventQueue *queue, WindowEvent event)
 {
     if (event.kind == EVENT_POINTER_MOVE && queue->length) {
@@ -100,7 +146,7 @@ static inline WindowEvent *queue_window_event(EventQueue *queue, WindowEvent eve
 }
 
 static inline int64_t encode_window_event(const WindowEvent *event, uint32_t id,
-    uint16_t scale_top, uint16_t scale_bottom, uint8_t *output, size_t capacity)
+    WindowScale scale, uint8_t *output, size_t capacity)
 {
     const size_t key_length = strlen(event->key);
     const size_t text_length = strlen(event->text);
@@ -114,8 +160,9 @@ static inline int64_t encode_window_event(const WindowEvent *event, uint32_t id,
     put_u32_at(&cursor, (uint32_t)event->y);
     put_u32_at(&cursor, event->kind == EVENT_WHEEL ? (uint32_t)event->wheel_x : event->width);
     put_u32_at(&cursor, event->kind == EVENT_WHEEL ? (uint32_t)event->wheel_y : event->height);
-    put_u16(&cursor, scale_top);
-    put_u16(&cursor, scale_bottom);
+    if (event->kind == EVENT_RESIZED) scale = event->scale;
+    put_u16(&cursor, scale.top);
+    put_u16(&cursor, scale.bottom);
     put_u32_at(&cursor, event->kind == EVENT_RESIZED ? event->surface_width : event->detail);
     put_u32_at(&cursor, event->kind == EVENT_RESIZED ? event->surface_height : event->modifiers);
     put_u16(&cursor, (uint16_t)key_length);
