@@ -1,18 +1,38 @@
 import { byteAt, byteLength } from "std/bytes";
-import { DomKind, HtmlDocument } from "../dom/document.aila";
-import { htmlSpace } from "../html/input.aila";
+import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
+import { htmlAsciiEqual, htmlSpace } from "../html/input.aila";
 import { CssCascadedStyle } from "./cascade.aila";
+import { cssHtmlDefault } from "./html-defaults.aila";
 import { cssSlice, isCssCustomProperty, skipCssTrivia } from "./input.aila";
 import { CssWideKeyword, cssWideKeyword } from "./keywords.aila";
+import { canonicalCssPropertyValue, cssPropertyDefinition, validCssPropertyValue } from "./properties.aila";
+import { CssShorthand, cssShorthand, emptyCssExpansion, expandCssShorthand } from "./shorthands.aila";
+import { cssPropertyName } from "./sheet.aila";
 import { CssInheritedVariables, CssLocalVariables } from "./variables.aila";
 
-enum ValueKind { Value, Custom, Inherit, Initial, Unset }
-record ComputedDeclaration { name: Bytes; value: Option<Bytes>; kind: ValueKind; }
+enum ValueKind { Value, Custom, Inherit, Initial, Unset, Revert }
+record DeclarationRank { important: bool; specificity: i64; order: i64; }
+record ComputedDeclaration {
+    name: Bytes; value: Option<Bytes>; kind: ValueKind; rank: DeclarationRank;
+    shorthand: CssShorthand; first: Bytes; second: Bytes; third: Bytes; fourth: Bytes;
+}
 record DeclarationLink { declaration: ComputedDeclaration; next: i64; }
-record StyleNode { parent: i64; declarations: i64; computed: bool; }
+record StyleNode { parent: i64; declarations: i64; computed: bool; tag: Bytes; hidden: bool; }
+record OverflowAxis { value: Bytes; inherited: bool; }
+record OverflowPair { x: Bytes; y: Bytes; }
+
+function emptyStyleNode() -> StyleNode {
+    return StyleNode { parent: -1, declarations: -1, computed: false, tag: Bytes(""), hidden: false };
+}
+
+function customDeclaration(name: Bytes, value: Option<Bytes>) -> ComputedDeclaration {
+    return ComputedDeclaration { name: name, kind: ValueKind.Custom, value: value,
+        rank: DeclarationRank { important: false, specificity: 0, order: 0 }, shorthand: CssShorthand.None,
+        first: Bytes(""), second: Bytes(""), third: Bytes(""), fourth: Bytes("") };
+}
 
 function emptyDeclaration() -> ComputedDeclaration {
-    return ComputedDeclaration { name: Bytes(""), kind: ValueKind.Unset, value: Option<Bytes>.None };
+    return customDeclaration(Bytes(""), Option<Bytes>.None);
 }
 
 function trimmedValue(value: Bytes) -> Bytes {
@@ -23,22 +43,53 @@ function trimmedValue(value: Bytes) -> Bytes {
     return cssSlice(value, start, end);
 }
 
-function ordinaryDeclaration(name: Bytes, value: Option<Bytes>) -> ComputedDeclaration {
+function ordinaryDeclaration(name: Bytes, value: Option<Bytes>, rank: DeclarationRank) -> ComputedDeclaration {
     let kind = ValueKind.Unset;
     let result = Option<Bytes>.None;
+    const shorthand = cssShorthand(name);
+    let parts = emptyCssExpansion();
     match value {
         Some(source) {
             const keyword = cssWideKeyword(source);
             if (keyword === CssWideKeyword.Inherit) { kind = ValueKind.Inherit; }
             else if (keyword === CssWideKeyword.Initial) { kind = ValueKind.Initial; }
+            else if (keyword === CssWideKeyword.Revert) { kind = ValueKind.Revert; }
             else if (keyword === CssWideKeyword.None) {
                 const text = trimmedValue(source);
-                if (byteLength(text) > 0) { kind = ValueKind.Value; result = Option<Bytes>.Some(text); }
+                let accepted: bool = false;
+                if (shorthand !== CssShorthand.None) {
+                    parts = expandCssShorthand(shorthand, text);
+                    accepted = parts.valid;
+                } else { accepted = validCssPropertyValue(name, text); }
+                if (accepted) { kind = ValueKind.Value; result = Option<Bytes>.Some(text); }
             }
         }
         None {}
     }
-    return ComputedDeclaration { name: name, value: result, kind: kind };
+    return ComputedDeclaration { name: name, value: result, kind: kind, rank: rank, shorthand: shorthand,
+        first: parts.first, second: parts.second, third: parts.third, fourth: parts.fourth };
+}
+
+function winsDeclaration(next: DeclarationRank, current: DeclarationRank) -> bool {
+    if (next.important !== current.important) { return next.important; }
+    if (next.specificity !== current.specificity) { return next.specificity > current.specificity; }
+    return next.order > current.order;
+}
+
+function part(entry: ComputedDeclaration, index: i64) -> Bytes {
+    if (index === 0) { return entry.first; }
+    if (index === 1) { return entry.second; }
+    if (index === 2) { return entry.third; }
+    return entry.fourth;
+}
+
+function normalizedOverflow(value: Bytes, other: Bytes) -> Bytes {
+    if (htmlAsciiEqual(value, Bytes("overlay"))) { return Bytes("auto"); }
+    if (!htmlAsciiEqual(other, Bytes("visible")) && !htmlAsciiEqual(other, Bytes("clip"))) {
+        if (htmlAsciiEqual(value, Bytes("visible"))) { return Bytes("auto"); }
+        if (htmlAsciiEqual(value, Bytes("clip"))) { return Bytes("hidden"); }
+    }
+    return value;
 }
 
 // Store only the declarations made on an element. Inherited values are shared
@@ -70,6 +121,23 @@ export class CssComputedStyles {
         return Option<ComputedDeclaration>.None;
     }
 
+    method localLonghand(view self, first: i64, name: Bytes, shorthand: CssShorthand) -> Option<ComputedDeclaration> {
+        if (shorthand === CssShorthand.None) { return self.local(first, name); }
+        let current = first;
+        let winner = -1;
+        while (current >= 0) {
+            const entry = self.entries.at(current);
+            const item = entry.declaration;
+            if ((item.name === name || item.shorthand === shorthand)
+                && (winner < 0 || winsDeclaration(item.rank, self.entries.at(winner).declaration.rank))) {
+                winner = current;
+            }
+            current = entry.next;
+        }
+        if (winner < 0) { return Option<ComputedDeclaration>.None; }
+        return Option<ComputedDeclaration>.Some(self.entries.at(winner).declaration);
+    }
+
     public method customValue(view self, node: i64, name: Bytes) -> Option<Bytes> {
         let current = node;
         while (current >= 0) {
@@ -88,7 +156,8 @@ export class CssComputedStyles {
             const style = self.nodes.at(current);
             match self.local(style.declarations, name) {
                 Some(entry) {
-                    if (entry.kind === ValueKind.Initial || (entry.kind === ValueKind.Unset && !inherited)) { return initial; }
+                    if (entry.kind === ValueKind.Initial || ((entry.kind === ValueKind.Unset || entry.kind === ValueKind.Revert)
+                        && !inherited)) { return initial; }
                     match entry.value {
                         Some(value) { return value; }
                         None {}
@@ -99,6 +168,80 @@ export class CssComputedStyles {
             current = style.parent;
         }
         return initial;
+    }
+
+    method longhand(view self, node: i64, name: Bytes) -> Bytes {
+        const definition = cssPropertyDefinition(name);
+        let current = node;
+        while (current >= 0) {
+            const style = self.nodes.at(current);
+            let useHtmlDefault: bool = false;
+            let inherit: bool = definition.inherited;
+            match self.localLonghand(style.declarations, name, definition.shorthand) {
+                Some(entry) {
+                    if (entry.kind === ValueKind.Value) {
+                        if (entry.name !== name) { return part(entry, definition.component); }
+                        match entry.value {
+                            Some(value) { return value; }
+                            None {}
+                        }
+                    }
+                    if (entry.kind === ValueKind.Initial) { return definition.initial; }
+                    if (entry.kind === ValueKind.Inherit) { inherit = true; }
+                    if (entry.kind === ValueKind.Revert) { useHtmlDefault = true; }
+                }
+                None { useHtmlDefault = true; }
+            }
+            if (useHtmlDefault) {
+                const value = cssHtmlDefault(style.tag, style.hidden, name);
+                if (byteLength(value) > 0) { return value; }
+            }
+            if (!inherit) { return definition.initial; }
+            current = style.parent;
+        }
+        return definition.initial;
+    }
+
+    method overflowAxis(view self, first: i64, name: Bytes, component: i64) -> OverflowAxis {
+        match self.localLonghand(first, name, CssShorthand.Overflow) {
+            Some(entry) {
+                if (entry.kind === ValueKind.Inherit) { return OverflowAxis { value: Bytes("visible"), inherited: true }; }
+                if (entry.kind === ValueKind.Value) {
+                    if (entry.shorthand !== CssShorthand.None) {
+                        return OverflowAxis { value: part(entry, component), inherited: false };
+                    }
+                    match entry.value {
+                        Some(value) { return OverflowAxis { value: value, inherited: false }; }
+                        None {}
+                    }
+                }
+            }
+            None {}
+        }
+        return OverflowAxis { value: Bytes("visible"), inherited: false };
+    }
+
+    method overflow(view self, node: i64) -> OverflowPair {
+        if (node < 0) { return OverflowPair { x: Bytes("visible"), y: Bytes("visible") }; }
+        const style = self.nodes.at(node);
+        const horizontal = self.overflowAxis(style.declarations, Bytes("overflow-x"), 0);
+        const vertical = self.overflowAxis(style.declarations, Bytes("overflow-y"), 1);
+        let x = horizontal.value;
+        let y = vertical.value;
+        if (horizontal.inherited || vertical.inherited) {
+            const inherited = self.overflow(style.parent);
+            if (horizontal.inherited) { x = inherited.x; }
+            if (vertical.inherited) { y = inherited.y; }
+        }
+        return OverflowPair { x: normalizedOverflow(x, y), y: normalizedOverflow(y, x) };
+    }
+
+    public method propertyValue(view self, node: i64, name: Bytes) -> Bytes {
+        const canonical = cssPropertyName(name);
+        if (canonical === Bytes("overflow-x")) { return self.overflow(node).x; }
+        if (canonical === Bytes("overflow-y")) { return self.overflow(node).y; }
+        const value = self.longhand(node, canonical);
+        return canonicalCssPropertyValue(canonical, value);
     }
 
     method put(use self, entry: ComputedDeclaration, next: i64) -> i64 {
@@ -129,10 +272,10 @@ export class CssComputedStyles {
     public method forgetElement(use self, node: i64) {
         if (node < 0 || node >= self.nodes.length() || !self.nodes.at(node).computed) { return; }
         (use self).remove(self.nodes.at(node).declarations);
-        (use self.nodes).set(node, StyleNode { parent: -1, declarations: -1, computed: false });
+        (use self.nodes).set(node, emptyStyleNode());
     }
 
-    method replace(use self, node: i64, parent: i64, view declarations: List<ComputedDeclaration>) {
+    method replace(use self, node: i64, parent: i64, tag: Bytes, hidden: bool, view declarations: List<ComputedDeclaration>) {
         let old = -1;
         if (node < self.nodes.length()) { old = self.nodes.at(node).declarations; }
         let available = self.declarationCapacity - self.entries.length() + self.freeCount;
@@ -140,7 +283,7 @@ export class CssComputedStyles {
         while (current >= 0) { available = available + 1; current = self.entries.at(current).next; }
         if (declarations.length() > available) { throw -28; }
         while (self.nodes.length() <= node) {
-            (use self.nodes).append(StyleNode { parent: -1, declarations: -1, computed: false });
+            (use self.nodes).append(emptyStyleNode());
         }
         (use self).remove(old);
         let head = -1;
@@ -149,7 +292,7 @@ export class CssComputedStyles {
             head = (use self).put(declarations.at(index), head);
             index = index + 1;
         }
-        (use self.nodes).set(node, StyleNode { parent: parent, declarations: head, computed: true });
+        (use self.nodes).set(node, StyleNode { parent: parent, declarations: head, computed: true, tag: tag, hidden: hidden });
     }
 
     public method computeElement(use self, view document: HtmlDocument, node: i64, view cascade: CssCascadedStyle) {
@@ -163,7 +306,7 @@ export class CssComputedStyles {
         let index = 0;
         while (index < variables.count()) {
             const entry = variables.property(index);
-            (use declarations).append(ComputedDeclaration { name: entry.name, kind: ValueKind.Custom, value: entry.value });
+            (use declarations).append(customDeclaration(entry.name, entry.value));
             index = index + 1;
         }
         index = 0;
@@ -171,11 +314,19 @@ export class CssComputedStyles {
             const entry = cascade.declaration(index);
             if (!isCssCustomProperty(entry.name)) {
                 const resolved = substituteVariables(view variables, view self, parent, entry.value);
-                (use declarations).append(ordinaryDeclaration(entry.name, resolved));
+                const rank = DeclarationRank { important: entry.important, specificity: entry.priority, order: entry.order };
+                (use declarations).append(ordinaryDeclaration(entry.name, resolved, rank));
             }
             index = index + 1;
         }
-        (use self).replace(node, parent, view declarations);
+        let tag = Bytes("");
+        let hidden: bool = false;
+        if (document.namespace(node) === DomNamespace.Html) {
+            tag = document.name(node);
+            const attribute = document.findAttribute(node, Bytes("hidden"));
+            hidden = attribute >= 0 && !htmlAsciiEqual(document.attributeValue(attribute), Bytes("until-found"));
+        }
+        (use self).replace(node, parent, tag, hidden, view declarations);
     }
 }
 

@@ -1,0 +1,341 @@
+import { byteAt, byteLength } from "std/bytes";
+import { I64List } from "std/collections";
+import { htmlAsciiEqual, htmlSpace } from "../html/input.aila";
+import { cssByte, cssDigit, cssLineBreak, cssSlice, skipCssEscape, skipCssString, skipCssTrivia } from "./input.aila";
+import { CssWideKeyword, cssWideKeyword } from "./keywords.aila";
+import { CssUnit, isCssLengthOrPercent, parseCssScalar } from "./scalar.aila";
+import { SelectorProgram } from "../selectors/program.aila";
+
+export enum CssShorthand { None, Margin, Padding, Inset, Gap, Overflow, Flex, FlexFlow, GridTemplate, GridColumn, GridRow }
+record Expansion { valid: bool; first: Bytes; second: Bytes; third: Bytes; fourth: Bytes; }
+record ValuePart { start: i64; end: i64; }
+
+export function cssShorthand(name: Bytes) -> CssShorthand {
+    if (name === Bytes("margin")) { return CssShorthand.Margin; }
+    if (name === Bytes("padding")) { return CssShorthand.Padding; }
+    if (name === Bytes("inset")) { return CssShorthand.Inset; }
+    if (name === Bytes("gap") || name === Bytes("grid-gap")) { return CssShorthand.Gap; }
+    if (name === Bytes("overflow")) { return CssShorthand.Overflow; }
+    if (name === Bytes("flex")) { return CssShorthand.Flex; }
+    if (name === Bytes("flex-flow")) { return CssShorthand.FlexFlow; }
+    if (name === Bytes("grid-template")) { return CssShorthand.GridTemplate; }
+    if (name === Bytes("grid-column")) { return CssShorthand.GridColumn; }
+    if (name === Bytes("grid-row")) { return CssShorthand.GridRow; }
+    return CssShorthand.None;
+}
+
+function expanded(first: Bytes, second: Bytes, third: Bytes, fourth: Bytes) -> Expansion {
+    return Expansion { valid: true, first: first, second: second, third: third, fourth: fourth };
+}
+
+export function emptyCssExpansion() -> Expansion {
+    return Expansion { valid: false, first: Bytes(""), second: Bytes(""), third: Bytes(""), fourth: Bytes("") };
+}
+
+function opener(byte: i64) -> i64 {
+    if (byte === 40) { return 41; }
+    if (byte === 91) { return 93; }
+    if (byte === 123) { return 125; }
+    return -1;
+}
+
+class ValueParts {
+    source: Bytes;
+    parts: List<ValuePart>;
+    closers: I64List;
+
+    init(source: Bytes) {
+        self.source = source;
+        self.parts = new List<ValuePart>(byteLength(source));
+        self.closers = new I64List(0, byteLength(source));
+    }
+
+    public method count(view self) -> i64 { return self.parts.length(); }
+    public method part(view self, index: i64) -> Bytes {
+        const span = self.parts.at(index);
+        return cssSlice(self.source, span.start, span.end);
+    }
+
+    public method range(view self, first: i64, end: i64) -> Bytes {
+        if (first === end) { return Bytes(""); }
+        return cssSlice(self.source, self.parts.at(first).start, self.parts.at(end - 1).end);
+    }
+
+    public method parse(use self) -> bool {
+        const end = byteLength(self.source);
+        let cursor = 0;
+        while (cursor < end) {
+            cursor = skipCssTrivia(self.source, cursor);
+            if (cursor === end) { break; }
+            const start = cursor;
+            if (byteAt(self.source, cursor) === 47) { cursor = cursor + 1; }
+            else {
+                while (cursor < end) {
+                    const byte = byteAt(self.source, cursor);
+                    const depth = self.closers.length();
+                    if (depth === 0 && (htmlSpace(byte) || byte === 47)) { break; }
+                    if (byte === 47 && cssByte(self.source, cursor + 1, end) === 42) {
+                        cursor = skipCssTrivia(self.source, cursor);
+                        continue;
+                    }
+                    if (byte === 34 || byte === 39) {
+                        const string = skipCssString(self.source, cursor, end);
+                        if (!string.valid) { return false; }
+                        cursor = string.end;
+                    } else if (byte === 92 && !cssLineBreak(cssByte(self.source, cursor + 1, end))) {
+                        cursor = skipCssEscape(self.source, cursor, end);
+                    } else {
+                        const closing = opener(byte);
+                        if (closing >= 0) { (use self.closers).append(closing); }
+                        else if (byte === 41 || byte === 93 || byte === 125) {
+                            if (depth === 0 || self.closers.at(depth - 1) !== byte) { return false; }
+                            (use self.closers).pop();
+                        }
+                        cursor = cursor + 1;
+                    }
+                }
+            }
+            (use self.parts).append(ValuePart { start: start, end: cursor });
+        }
+        return self.closers.length() === 0 && self.parts.length() > 0;
+    }
+}
+
+function functionName(value: Bytes) -> Bytes {
+    let position = 0;
+    const length = byteLength(value);
+    while (position < length && byteAt(value, position) !== 40) { position = position + 1; }
+    if (position === length || byteAt(value, length - 1) !== 41) { return Bytes(""); }
+    return cssSlice(value, 0, position);
+}
+
+export function isCssMathFunction(value: Bytes) -> bool {
+    const name = functionName(value);
+    return htmlAsciiEqual(name, Bytes("calc")) || htmlAsciiEqual(name, Bytes("min"))
+        || htmlAsciiEqual(name, Bytes("max")) || htmlAsciiEqual(name, Bytes("clamp"));
+}
+
+export function validCssSide(group: CssShorthand, value: Bytes) -> bool {
+    const negative = group === CssShorthand.Margin || group === CssShorthand.Inset;
+    if (negative && htmlAsciiEqual(value, Bytes("auto"))) { return true; }
+    return isCssLengthOrPercent(value, negative) || isCssMathFunction(value);
+}
+
+function fourSides(group: CssShorthand, view parts: ValueParts) -> Expansion {
+    const count = parts.count();
+    if (count > 4) { return emptyCssExpansion(); }
+    let index = 0;
+    while (index < count) {
+        if (!validCssSide(group, parts.part(index))) { return emptyCssExpansion(); }
+        index = index + 1;
+    }
+    const top = parts.part(0);
+    let right = top;
+    if (count > 1) { right = parts.part(1); }
+    let bottom = top;
+    if (count > 2) { bottom = parts.part(2); }
+    let left = right;
+    if (count > 3) { left = parts.part(3); }
+    return expanded(top, right, bottom, left);
+}
+
+export function isCssOverflow(value: Bytes) -> bool {
+    return htmlAsciiEqual(value, Bytes("visible")) || htmlAsciiEqual(value, Bytes("hidden"))
+        || htmlAsciiEqual(value, Bytes("clip")) || htmlAsciiEqual(value, Bytes("scroll"))
+        || htmlAsciiEqual(value, Bytes("auto")) || htmlAsciiEqual(value, Bytes("overlay"));
+}
+
+export function validCssPairPart(group: CssShorthand, value: Bytes) -> bool {
+    if (group === CssShorthand.Overflow) { return isCssOverflow(value); }
+    return htmlAsciiEqual(value, Bytes("normal")) || isCssLengthOrPercent(value, false) || isCssMathFunction(value);
+}
+
+function pair(group: CssShorthand, view parts: ValueParts) -> Expansion {
+    if (parts.count() > 2) { return emptyCssExpansion(); }
+    const first = parts.part(0);
+    let second = first;
+    if (parts.count() === 2) { second = parts.part(1); }
+    if (!validCssPairPart(group, first) || !validCssPairPart(group, second)) { return emptyCssExpansion(); }
+    return expanded(first, second, Bytes(""), Bytes(""));
+}
+
+export function isCssFlexDirection(value: Bytes) -> bool {
+    return htmlAsciiEqual(value, Bytes("row")) || htmlAsciiEqual(value, Bytes("row-reverse"))
+        || htmlAsciiEqual(value, Bytes("column")) || htmlAsciiEqual(value, Bytes("column-reverse"));
+}
+
+export function isCssFlexWrap(value: Bytes) -> bool {
+    return htmlAsciiEqual(value, Bytes("nowrap")) || htmlAsciiEqual(value, Bytes("wrap")) || htmlAsciiEqual(value, Bytes("wrap-reverse"));
+}
+
+function flexFlow(view parts: ValueParts) -> Expansion {
+    if (parts.count() > 2) { return emptyCssExpansion(); }
+    let direction = Bytes("");
+    let wrap = Bytes("");
+    let index = 0;
+    while (index < parts.count()) {
+        const part = parts.part(index);
+        if (direction === Bytes("") && isCssFlexDirection(part)) { direction = part; }
+        else if (wrap === Bytes("") && isCssFlexWrap(part)) { wrap = part; }
+        else { return emptyCssExpansion(); }
+        index = index + 1;
+    }
+    if (direction === Bytes("")) { direction = Bytes("row"); }
+    if (wrap === Bytes("")) { wrap = Bytes("nowrap"); }
+    return expanded(direction, wrap, Bytes(""), Bytes(""));
+}
+
+export function isCssFlexBasis(value: Bytes) -> bool {
+    return htmlAsciiEqual(value, Bytes("auto")) || htmlAsciiEqual(value, Bytes("content"))
+        || htmlAsciiEqual(value, Bytes("max-content")) || htmlAsciiEqual(value, Bytes("min-content"))
+        || htmlAsciiEqual(value, Bytes("fit-content")) || htmlAsciiEqual(functionName(value), Bytes("fit-content"))
+        || isCssLengthOrPercent(value, false) || isCssMathFunction(value);
+}
+
+function flex(view parts: ValueParts) -> Expansion {
+    const count = parts.count();
+    if (count > 3) { return emptyCssExpansion(); }
+    const first = parts.part(0);
+    if (count === 1 && htmlAsciiEqual(first, Bytes("none"))) { return expanded(Bytes("0"), Bytes("0"), Bytes("auto"), Bytes("")); }
+    if (count === 1 && htmlAsciiEqual(first, Bytes("auto"))) { return expanded(Bytes("1"), Bytes("1"), Bytes("auto"), Bytes("")); }
+    let grow = Bytes("");
+    let shrink = Bytes("");
+    let basis = Bytes("");
+    let basisIndex = -1;
+    let index = 0;
+    while (index < count) {
+        const value = parts.part(index);
+        const scalar = parseCssScalar(value);
+        if (scalar.unit === CssUnit.Number && scalar.amount >= 0.0 && grow === Bytes("")) { grow = value; }
+        else if (scalar.unit === CssUnit.Number && scalar.amount >= 0.0 && shrink === Bytes("")
+            && (basisIndex < 0 || basisIndex === 0)) { shrink = value; }
+        else if (basis === Bytes("") && isCssFlexBasis(value)) { basis = value; basisIndex = index; }
+        else { return emptyCssExpansion(); }
+        index = index + 1;
+    }
+    if (grow === Bytes("")) { grow = Bytes("1"); }
+    if (shrink === Bytes("")) { shrink = Bytes("1"); }
+    if (basis === Bytes("")) { basis = Bytes("0%"); }
+    return expanded(grow, shrink, basis, Bytes(""));
+}
+
+function validGridTracks(view parts: ValueParts, start: i64, end: i64) -> bool {
+    let index = start;
+    while (index < end) {
+        const track = parts.part(index);
+        const first = byteAt(track, 0);
+        const trackFunction = functionName(track);
+        const scalar = parseCssScalar(track);
+        if (!(first === 91 || isCssLengthOrPercent(track, false) || (scalar.unit === CssUnit.Fr && scalar.amount >= 0.0)
+            || htmlAsciiEqual(track, Bytes("auto")) || htmlAsciiEqual(track, Bytes("max-content"))
+            || htmlAsciiEqual(track, Bytes("min-content")) || htmlAsciiEqual(track, Bytes("subgrid"))
+            || (htmlAsciiEqual(track, Bytes("none")) && end === start + 1)
+            || htmlAsciiEqual(trackFunction, Bytes("repeat")) || htmlAsciiEqual(trackFunction, Bytes("minmax"))
+            || htmlAsciiEqual(trackFunction, Bytes("fit-content")) || isCssMathFunction(track))) { return false; }
+        index = index + 1;
+    }
+    return start < end;
+}
+
+export function validCssTrackList(value: Bytes) -> bool {
+    const parts = new ValueParts(value);
+    return (use parts).parse() && validGridTracks(view parts, 0, parts.count());
+}
+
+enum GridLinePart { Invalid, Auto, Name, Negative, Positive, Span }
+
+function gridLinePart(value: Bytes) -> GridLinePart {
+    if (htmlAsciiEqual(value, Bytes("auto"))) { return GridLinePart.Auto; }
+    if (htmlAsciiEqual(value, Bytes("span"))) { return GridLinePart.Span; }
+    if (htmlAsciiEqual(value, Bytes("default")) || cssWideKeyword(value) !== CssWideKeyword.None) { return GridLinePart.Invalid; }
+    const length = byteLength(value);
+    let offset = 0;
+    const first = byteAt(value, 0);
+    if (first === 45 || first === 43) { offset = 1; }
+    if (cssDigit(cssByte(value, offset, length))) {
+        let nonzero: bool = false;
+        while (cssDigit(cssByte(value, offset, length))) {
+            if (byteAt(value, offset) !== 48) { nonzero = true; }
+            offset = offset + 1;
+        }
+        if (offset !== length || !nonzero) { return GridLinePart.Invalid; }
+        if (first === 45) { return GridLinePart.Negative; }
+        return GridLinePart.Positive;
+    }
+    const reader = new SelectorProgram(value);
+    try {
+        const identifier = (use reader).readIdentifier(0, length);
+        if (identifier.end === length && !htmlAsciiEqual(identifier.value, Bytes("auto"))
+            && !htmlAsciiEqual(identifier.value, Bytes("span")) && !htmlAsciiEqual(identifier.value, Bytes("default"))) {
+            return GridLinePart.Name;
+        }
+    } catch (reason) { if (reason !== -22) { throw reason; } }
+    return GridLinePart.Invalid;
+}
+
+function validGridLine(view parts: ValueParts, start: i64, end: i64) -> bool {
+    if (end <= start || end - start > 3) { return false; }
+    let name: bool = false;
+    let span: bool = false;
+    let number = GridLinePart.Invalid;
+    let index = start;
+    while (index < end) {
+        const kind = gridLinePart(parts.part(index));
+        if (kind === GridLinePart.Auto) { return end === start + 1; }
+        if (kind === GridLinePart.Name && !name) { name = true; }
+        else if (kind === GridLinePart.Span && !span) { span = true; }
+        else if ((kind === GridLinePart.Positive || kind === GridLinePart.Negative) && number === GridLinePart.Invalid) {
+            number = kind;
+        } else { return false; }
+        index = index + 1;
+    }
+    if (span) { return number === GridLinePart.Positive || (name && number === GridLinePart.Invalid); }
+    return name || number !== GridLinePart.Invalid;
+}
+
+export function validCssGridLine(value: Bytes) -> bool {
+    const parts = new ValueParts(value);
+    return (use parts).parse() && validGridLine(view parts, 0, parts.count());
+}
+
+function divided(group: CssShorthand, view parts: ValueParts) -> Expansion {
+    let split = -1;
+    let index = 0;
+    while (index < parts.count()) {
+        if (parts.part(index) === Bytes("/")) {
+            if (split >= 0) { return emptyCssExpansion(); }
+            split = index;
+        }
+        index = index + 1;
+    }
+    const count = parts.count();
+    if (group === CssShorthand.GridTemplate) {
+        if (count === 1 && htmlAsciiEqual(parts.part(0), Bytes("none"))) {
+            return expanded(Bytes("none"), Bytes("none"), Bytes("none"), Bytes(""));
+        }
+        if (split < 0 || !validGridTracks(view parts, 0, split) || !validGridTracks(view parts, split + 1, count)) {
+            return emptyCssExpansion();
+        }
+        return expanded(parts.range(0, split), parts.range(split + 1, count), Bytes("none"), Bytes(""));
+    }
+    if (split < 0) {
+        if (!validGridLine(view parts, 0, count)) { return emptyCssExpansion(); }
+        const start = parts.range(0, count);
+        let end = Bytes("auto");
+        if (count === 1 && gridLinePart(start) === GridLinePart.Name) { end = start; }
+        return expanded(start, end, Bytes(""), Bytes(""));
+    }
+    if (!validGridLine(view parts, 0, split) || !validGridLine(view parts, split + 1, count)) { return emptyCssExpansion(); }
+    return expanded(parts.range(0, split), parts.range(split + 1, count), Bytes(""), Bytes(""));
+}
+
+export function expandCssShorthand(group: CssShorthand, source: Bytes) -> Expansion {
+    if (group === CssShorthand.None) { return emptyCssExpansion(); }
+    const parts = new ValueParts(source);
+    if (!(use parts).parse()) { return emptyCssExpansion(); }
+    if (group === CssShorthand.Margin || group === CssShorthand.Padding || group === CssShorthand.Inset) { return fourSides(group, view parts); }
+    if (group === CssShorthand.Gap || group === CssShorthand.Overflow) { return pair(group, view parts); }
+    if (group === CssShorthand.Flex) { return flex(view parts); }
+    if (group === CssShorthand.FlexFlow) { return flexFlow(view parts); }
+    return divided(group, view parts);
+}
