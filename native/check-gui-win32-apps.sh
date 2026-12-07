@@ -71,13 +71,16 @@ if ! env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
     XDG_RUNTIME_DIR="$work/runtime" XDG_CONFIG_HOME="$work/config" GTK_USE_PORTAL=0 \
     WINEPREFIX="$work/wine" WINEDEBUG=-all WINEDLLOVERRIDES='winemenubuilder.exe=d;mscoree,mshtml=' \
     dbus-run-session --config-file="$work/dbus.conf" -- timeout 105s xvfb-run -a -s '-screen 0 1600x1000x24' \
-    sh -s -- "$work" "$report" "$editor" <<'SH'
+    sh -s -- "$work" "$report" "$editor" "$PWD/native/check-gui-clipboard.py" <<'SH'
 set -eu
 work=$1
 report=$2
 editor=$3
+clipboard_tool=$4
 process=
+clipboard_owner=
 cleanup() {
+    if [ -n "$clipboard_owner" ]; then kill "$clipboard_owner" 2>/dev/null || :; wait "$clipboard_owner" 2>/dev/null || :; fi
     if [ -n "$process" ]; then kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :; fi
     wineserver -k || :
 }
@@ -124,22 +127,44 @@ for scale in 100 150; do
     grep -Fxq 'REPORT WINDOW CLOSED' "$work/report-$scale.log"
 
     cd "${editor%/*}"
-    mkdir -p layout
+    layout="layout-$scale"
+    mkdir "$layout"
     rm -f preview.png
-    run_bundle "${editor##*/}" "--png$suffix" layout preview.png > "$work/editor-png-$scale.log" 2>&1
+    run_bundle "${editor##*/}" "--png$suffix" "$layout" preview.png > "$work/editor-png-$scale.log" 2>&1
     magick preview.png -depth 8 rgba:- > "$work/headless.rgba"
-    run_bundle "${editor##*/}" "--window$suffix" layout > "$work/editor-$scale.log" 2>&1 &
+    run_bundle "${editor##*/}" "--window$suffix" "$layout" > "$work/editor-$scale.log" 2>&1 &
     process=$!
     window=$(timeout 15s xdotool search --sync --onlyvisible --name '^Aila · Редактор формы$')
     await_pixels
-    xdotool windowfocus "$window" key alt+F4
+    xdotool windowfocus "$window" mousemove --window "$window" "$((520 * scale / 100))" "$((162 * scale / 100))" click 1
+    xdotool key ctrl+a
+    xdotool type --clearmodifiers --delay 40 'Win32 form edit'
+    GDK_BACKEND=x11 python3 "$clipboard_tool" --own ' · Кириллица е́ 😀' > "$work/editor-clipboard-$scale.log" 2>&1 &
+    clipboard_owner=$!
+    for attempt in $(seq 1 50); do
+        if grep -Fxq READY "$work/editor-clipboard-$scale.log"; then break; fi
+        sleep .1
+    done
+    grep -Fxq READY "$work/editor-clipboard-$scale.log"
+    xdotool key --delay 180 End ctrl+v Tab ctrl+s alt+F4
     wait "$process"
     process=
     grep -Fxq 'FORM EDITOR CLOSED' "$work/editor-$scale.log"
+    python3 - "$layout/purchase-form.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+saved = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+assert saved['caption'] == 'Win32 form edit · Кириллица е́ 😀', saved
+PY
+    kill "$clipboard_owner"
+    wait "$clipboard_owner" 2>/dev/null || :
+    clipboard_owner=
     if grep -Fq 'Fontconfig error:' "$work/report-$scale.log" "$work/report-png-$scale.log" \
         "$work/editor-$scale.log" "$work/editor-png-$scale.log"; then exit 1; fi
 
-    printf 'PASS Win32 GUI under Wine %s%%: headless and window pixel parity for ReportView and form editor\n' "$scale"
+    printf 'PASS Win32 GUI under Wine %s%%: pixel parity, keyboard input, Unicode clipboard and saved form layout\n' "$scale"
 done
 SH
 then

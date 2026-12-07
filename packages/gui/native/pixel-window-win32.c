@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 #include "window-wire.h"
+#include "window-ime-win32.h"
 
 /* The protocol uses Unix-style error numbers, independently of the Win32 CRT. */
 enum { DENIED = 1, MISSING = 2, IO_ERROR = 5, CLOSED = 9, RETRY = 11,
@@ -65,6 +66,7 @@ static struct {
     int destroyed, press_ready;
     POINT press_at;
     wchar_t high_surrogate;
+    Win32Ime ime;
 } session;
 
 static void enqueue(WindowEvent event)
@@ -154,7 +156,7 @@ static void keyboard_event(UINT message, WPARAM key, LPARAM details)
 {
     WindowEvent event = { .kind = (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
         ? EVENT_KEY_DOWN : EVENT_KEY_UP, .detail = (uint32_t)((details >> 16) & 0x1ff),
-        .modifiers = modifiers() };
+        .modifiers = modifiers(), .x = key == VK_PROCESSKEY };
     const char *name = key_name(key);
     if (name) strcpy(event.key, name);
     else if (key >= 'A' && key <= 'Z')
@@ -232,9 +234,15 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM first, LPA
         return 0;
     case WM_CLOSE: enqueue((WindowEvent){ .kind = EVENT_CLOSE_REQUESTED }); return 0;
     case WM_DESTROY: session.destroyed = 1; enqueue((WindowEvent){ .kind = EVENT_CLOSED }); return 0;
-    case WM_SETFOCUS: enqueue((WindowEvent){ .kind = EVENT_FOCUS_ENTERED }); return 0;
+    case WM_SETFOCUS:
+        session.ime.focused = 1;
+        if (session.ime.caret_visible && load_ime()) place_ime(&session.ime, window, 1);
+        enqueue((WindowEvent){ .kind = EVENT_FOCUS_ENTERED });
+        return 0;
     case WM_KILLFOCUS:
         session.high_surrogate = 0;
+        session.ime.focused = 0;
+        if (load_ime()) reset_ime(&session.ime, window);
         enqueue((WindowEvent){ .kind = EVENT_FOCUS_LEFT });
         return 0;
     case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP:
@@ -244,7 +252,29 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM first, LPA
         return message == WM_XBUTTONDOWN || message == WM_XBUTTONUP;
     case WM_KEYDOWN: case WM_KEYUP: keyboard_event(message, first, second); return 0;
     case WM_SYSKEYDOWN: case WM_SYSKEYUP: keyboard_event(message, first, second); break;
-    case WM_CHAR: character_event((wchar_t)first); return 0;
+    case WM_CHAR:
+        if (!session.ime.resetting) character_event((wchar_t)first);
+        return 0;
+    case WM_IME_SETCONTEXT:
+        if (load_ime()) second &= ~(LPARAM)ISC_SHOWUICOMPOSITIONWINDOW;
+        break;
+    case WM_IME_STARTCOMPOSITION:
+        if (!load_ime()) break;
+        begin_ime(&session.ime, window);
+        return 0;
+    case WM_IME_COMPOSITION:
+        if (!load_ime()) break;
+        update_ime(&session.ime, window, second, enqueue, &session.events.overflow);
+        return 0;
+    case WM_IME_ENDCOMPOSITION:
+        end_ime(&session.ime, enqueue);
+        break;
+    case WM_IME_NOTIFY:
+        if (first == IMN_OPENCANDIDATE && load_ime()) place_ime(&session.ime, window, (DWORD)second);
+        break;
+    case WM_IME_CHAR:
+        if (load_ime()) return 0; /* The result string is delivered in WM_IME_COMPOSITION. */
+        break;
     case WM_TIMER: {
         const int index = timer_index((uint32_t)first);
         if (index >= 0) {
@@ -493,6 +523,17 @@ static int64_t get_clipboard(uint8_t *output, size_t capacity)
     return result;
 }
 
+static int64_t publish_ime_caret(const uint8_t *input, size_t count)
+{
+    if (count != 9) return -INVALID;
+    const uint32_t left = get_u16(input + 1), top = get_u16(input + 3);
+    const uint32_t right = left + get_u16(input + 5), bottom = top + get_u16(input + 7);
+    if (right > session.width || bottom > session.height) return -INVALID;
+    if (!load_ime()) return -UNSUPPORTED;
+    set_ime_caret(&session.ime, session.window, (RECT){ left, top, right, bottom });
+    return 0;
+}
+
 __declspec(dllexport) int64_t aila_bytes_v1(const uint8_t *input, size_t count,
     uint8_t *output, size_t capacity)
 {
@@ -534,7 +575,12 @@ __declspec(dllexport) int64_t aila_bytes_v1(const uint8_t *input, size_t count,
     if (input[0] == WINDOW_CANCEL_TIMER && count == 5) return cancel_timer(get_u32(input + 1));
     if (input[0] == WINDOW_CLIPBOARD_SET) return set_clipboard(input, count);
     if (input[0] == WINDOW_CLIPBOARD_GET && count == 1) return get_clipboard(output, capacity);
-    if ((input[0] == WINDOW_RESET_IME && count == 1)
-        || (input[0] == WINDOW_IME_CURSOR && count == 9)) return -UNSUPPORTED;
+    if (input[0] == WINDOW_RESET_IME && count == 1) {
+        if (!load_ime()) return -UNSUPPORTED;
+        session.high_surrogate = 0;
+        reset_ime(&session.ime, session.window);
+        return 0;
+    }
+    if (input[0] == WINDOW_IME_CURSOR) return publish_ime_caret(input, count);
     return -INVALID;
 }

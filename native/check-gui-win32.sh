@@ -14,7 +14,9 @@ mkdir -p "$package/src/gui" "$package/native"
 cp -R packages/gui/src/. "$package/src/gui/"
 cp native/fixtures/gui-win32/window.aila "$package/src/main.aila"
 cp packages/gui/native/pixel-window.c packages/gui/native/pixel-window-win32.c \
-    packages/gui/native/window-wire.h packages/gui/native/window-timers.h "$package/native/"
+    packages/gui/native/window-wire.h packages/gui/native/window-timers.h packages/gui/native/window-ime-win32.h "$package/native/"
+"${MINGW_CC:-x86_64-w64-mingw32-gcc}" -std=c11 -O2 -Wall -Wextra -Werror \
+    native/fixtures/gui-win32/ime.c -o "$work/ime.exe"
 # Both targets use the same Aila PixelWindow and adapter name.
 cat > "$package/aila.toml" <<'TOML'
 [package]
@@ -51,6 +53,8 @@ if ! timeout 90s xvfb-run -a -s '-screen 0 1280x900x24' sh -c '
     cd "${binary%/*}"
     wine64 "./${binary##*/}" > "$run/frame.out" 2> "$run/frame.err"
     grep -Fxq "WIN32 PIXEL WINDOW PASS" "$run/frame.out"
+    wine64 "$run/ime.exe" > "$run/ime.out" 2> "$run/ime.err"
+    grep -Fq "PASS Win32 IME messages" "$run/ime.out"
     wine64 "./${binary##*/}" input > "$run/input.out" 2> "$run/input.err" &
     process=$!
     window=$(timeout 12s xdotool search --sync --onlyvisible --name "^Aila Win32 input$")
@@ -62,10 +66,11 @@ if ! timeout 90s xvfb-run -a -s '-screen 0 1280x900x24' sh -c '
     process=
     grep -Fxq "WIN32 PIXEL INPUT PASS" "$run/input.out"
 ' sh "$work" "$binary" > "$work/session.out" 2> "$work/session.err"; then
-    for log in frame.out frame.err input.out input.err session.out session.err; do
+    for log in frame.out frame.err input.out input.err ime.out ime.err session.out session.err; do
         if [ -f "$work/$log" ]; then cat "$work/$log"; fi
     done >&2
     exit 1
 fi
 printf '%s\n' 'PASS Win32 PixelWindow under Wine: capture at 100% and 150%, resize, timers, window actions and reopen'
 printf '%s\n' 'PASS Win32 PixelWindow under Wine: scaled pointer, wheel, keyboard, text commit and Unicode clipboard'
+printf '%s\n' 'PASS Win32 IME messages under Wine: Unicode preedit and commit, cancel, caret and candidate placement through a test provider'
