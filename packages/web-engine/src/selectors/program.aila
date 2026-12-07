@@ -1,0 +1,394 @@
+import { byteAt, byteLength } from "std/bytes";
+import { StringBuilder, utf8ErrorOffset, utf8ScalarAt, utf8ScalarWidth } from "std/string";
+import { htmlAsciiEqual, htmlAsciiLetter, htmlSpace } from "../html/input.aila";
+
+export enum SelectorTestKind {
+    Any, Type, Id, Class, Attribute, AttributeEqual, AttributeWord, AttributeHyphen,
+    AttributePrefix, AttributeSuffix, AttributeSubstring,
+    Scope, Root, Empty, FirstChild, LastChild, OnlyChild, FirstOfType, LastOfType, OnlyOfType,
+    NthChild, NthLastChild, NthOfType, NthLastOfType, Checked, Enabled, Disabled,
+    Not, Is, Where, PseudoElement
+}
+export enum SelectorRelation { None, Descendant, Child, Adjacent, Sibling }
+export enum AttributeCase { Default, Sensitive, Insensitive }
+
+record SelectorTest {
+    kind: SelectorTestKind;
+    name: Bytes;
+    value: Bytes;
+    casing: AttributeCase;
+    factor: i64;
+    offset: i64;
+    branches: i64;
+    previous: i64;
+}
+
+record SelectorCompound { tests: i64; previous: i64; relation: SelectorRelation; }
+record SelectorBranch { compound: i64; previous: i64; }
+record NthPattern { factor: i64; offset: i64; }
+
+function digit(byte: i64) -> bool { return byte >= 48 && byte <= 57; }
+
+function hexDigit(byte: i64) -> i64 {
+    if (digit(byte)) { return byte - 48; }
+    if (byte >= 65 && byte <= 70) { return byte - 55; }
+    if (byte >= 97 && byte <= 102) { return byte - 87; }
+    return -1;
+}
+
+function cssSpace(byte: i64) -> bool { return htmlSpace(byte); }
+function cssLineBreak(byte: i64) -> bool { return byte === 10 || byte === 12 || byte === 13; }
+function identifierStart(byte: i64) -> bool { return htmlAsciiLetter(byte) || byte === 95 || byte === 0 || byte >= 128; }
+function identifierContinue(byte: i64) -> bool { return identifierStart(byte) || byte === 45 || digit(byte); }
+
+function simplePseudo(name: Bytes) -> SelectorTestKind {
+    if (htmlAsciiEqual(name, Bytes("scope"))) { return SelectorTestKind.Scope; }
+    if (htmlAsciiEqual(name, Bytes("root"))) { return SelectorTestKind.Root; }
+    if (htmlAsciiEqual(name, Bytes("empty"))) { return SelectorTestKind.Empty; }
+    if (htmlAsciiEqual(name, Bytes("first-child"))) { return SelectorTestKind.FirstChild; }
+    if (htmlAsciiEqual(name, Bytes("last-child"))) { return SelectorTestKind.LastChild; }
+    if (htmlAsciiEqual(name, Bytes("only-child"))) { return SelectorTestKind.OnlyChild; }
+    if (htmlAsciiEqual(name, Bytes("first-of-type"))) { return SelectorTestKind.FirstOfType; }
+    if (htmlAsciiEqual(name, Bytes("last-of-type"))) { return SelectorTestKind.LastOfType; }
+    if (htmlAsciiEqual(name, Bytes("only-of-type"))) { return SelectorTestKind.OnlyOfType; }
+    if (htmlAsciiEqual(name, Bytes("checked"))) { return SelectorTestKind.Checked; }
+    if (htmlAsciiEqual(name, Bytes("enabled"))) { return SelectorTestKind.Enabled; }
+    if (htmlAsciiEqual(name, Bytes("disabled"))) { return SelectorTestKind.Disabled; }
+    if (htmlAsciiEqual(name, Bytes("before")) || htmlAsciiEqual(name, Bytes("after"))
+        || htmlAsciiEqual(name, Bytes("first-line")) || htmlAsciiEqual(name, Bytes("first-letter"))) {
+        return SelectorTestKind.PseudoElement;
+    }
+    throw -95;
+}
+
+function nthPseudo(name: Bytes) -> SelectorTestKind {
+    if (htmlAsciiEqual(name, Bytes("nth-child"))) { return SelectorTestKind.NthChild; }
+    if (htmlAsciiEqual(name, Bytes("nth-last-child"))) { return SelectorTestKind.NthLastChild; }
+    if (htmlAsciiEqual(name, Bytes("nth-of-type"))) { return SelectorTestKind.NthOfType; }
+    if (htmlAsciiEqual(name, Bytes("nth-last-of-type"))) { return SelectorTestKind.NthLastOfType; }
+    throw -95;
+}
+
+export class SelectorProgram {
+    source: Bytes;
+    cursor: i64;
+    limit: i64;
+    tests: List<SelectorTest>;
+    compounds: List<SelectorCompound>;
+    branches: List<SelectorBranch>;
+    root: i64;
+
+    init(source: Bytes) {
+        if (utf8ErrorOffset(source) >= 0) { throw -84; }
+        const length = byteLength(source);
+        self.source = source;
+        self.cursor = 0;
+        self.limit = length;
+        self.tests = new List<SelectorTest>(length + 1);
+        self.compounds = new List<SelectorCompound>(length + 1);
+        self.branches = new List<SelectorBranch>(length + 1);
+        self.root = -1;
+    }
+
+    public method rootBranch(view self) -> i64 { return self.root; }
+    public method test(view self, index: i64) -> SelectorTest { return self.tests.at(index); }
+    public method compound(view self, index: i64) -> SelectorCompound { return self.compounds.at(index); }
+    public method branch(view self, index: i64) -> SelectorBranch { return self.branches.at(index); }
+
+    method look(view self, offset: i64) -> i64 {
+        const index = self.cursor + offset;
+        if (index >= self.limit) { return -1; }
+        return byteAt(self.source, index);
+    }
+
+    method whitespace(use self) -> bool {
+        let space: bool = false;
+        while (true) {
+            if (cssSpace(self.look(0))) { self.cursor = self.cursor + 1; space = true; }
+            else if (self.look(0) === 47 && self.look(1) === 42) {
+                self.cursor = self.cursor + 2;
+                while (self.cursor < self.limit && (self.look(0) !== 42 || self.look(1) !== 47)) {
+                    self.cursor = self.cursor + 1;
+                }
+                if (self.cursor < self.limit) { self.cursor = self.cursor + 2; }
+            } else { return space; }
+        }
+        return space;
+    }
+
+    method startIdent(view self) -> bool {
+        const first = self.look(0);
+        if (identifierStart(first) || (first === 92 && !cssLineBreak(self.look(1)))) { return true; }
+        return first === 45 && (identifierStart(self.look(1)) || self.look(1) === 45
+            || (self.look(1) === 92 && !cssLineBreak(self.look(2))));
+    }
+
+    method scalar(use self) -> i64 {
+        const scalar = utf8ScalarAt(self.source, self.cursor);
+        self.cursor = self.cursor + utf8ScalarWidth(scalar);
+        if (scalar === 0) { return 65533; }
+        return scalar;
+    }
+
+    method escape(use self) -> i64 {
+        self.cursor = self.cursor + 1;
+        const first = self.look(0);
+        if (first < 0) { return 65533; }
+        if (cssLineBreak(first)) { throw -22; }
+        let digitValue = hexDigit(first);
+        if (digitValue < 0) { return (use self).scalar(); }
+        let scalar = 0;
+        let digits = 0;
+        while (digits < 6 && digitValue >= 0) {
+            scalar = scalar * 16 + digitValue;
+            digits = digits + 1;
+            self.cursor = self.cursor + 1;
+            digitValue = hexDigit(self.look(0));
+        }
+        if (cssSpace(self.look(0))) {
+            if (self.look(0) === 13 && self.look(1) === 10) { self.cursor = self.cursor + 1; }
+            self.cursor = self.cursor + 1;
+        }
+        if (scalar === 0 || scalar > 1114111 || (scalar >= 55296 && scalar <= 57343)) { return 65533; }
+        return scalar;
+    }
+
+    method identifier(use self) -> Bytes {
+        if (!self.startIdent()) { throw -22; }
+        const builder = new StringBuilder((self.limit - self.cursor) * 3);
+        while (true) {
+            if (identifierContinue(self.look(0))) {
+                const value = (use self).scalar();
+                (use builder).appendScalar(value);
+            } else if (self.look(0) === 92 && !cssLineBreak(self.look(1))) {
+                const value = (use self).escape();
+                (use builder).appendScalar(value);
+            } else { break; }
+        }
+        const value = (give builder).finish();
+        return value.toBytes();
+    }
+
+    method quoted(use self) -> Bytes {
+        const quote = self.look(0);
+        self.cursor = self.cursor + 1;
+        const builder = new StringBuilder((self.limit - self.cursor) * 3);
+        while (self.look(0) !== quote) {
+            const byte = self.look(0);
+            if (byte < 0 || cssLineBreak(byte)) { throw -22; }
+            if (byte === 92) {
+                if (cssLineBreak(self.look(1))) {
+                    self.cursor = self.cursor + 2;
+                    if (self.look(0) === 10 && byteAt(self.source, self.cursor - 1) === 13) {
+                        self.cursor = self.cursor + 1;
+                    }
+                } else {
+                    const value = (use self).escape();
+                    (use builder).appendScalar(value);
+                }
+            } else {
+                const value = (use self).scalar();
+                (use builder).appendScalar(value);
+            }
+        }
+        self.cursor = self.cursor + 1;
+        const value = (give builder).finish();
+        return value.toBytes();
+    }
+
+    method attribute(use self, previous: i64) -> SelectorTest {
+        self.cursor = self.cursor + 1;
+        (use self).whitespace();
+        const name = (use self).identifier();
+        (use self).whitespace();
+        let kind = SelectorTestKind.Attribute;
+        let value = Bytes("");
+        let casing = AttributeCase.Default;
+        const symbol = self.look(0);
+        if (symbol !== 93) {
+            self.cursor = self.cursor + 1;
+            if (symbol === 61) { kind = SelectorTestKind.AttributeEqual; }
+            else {
+                if (self.look(0) !== 61) { throw -22; }
+                self.cursor = self.cursor + 1;
+                if (symbol === 126) { kind = SelectorTestKind.AttributeWord; }
+                else if (symbol === 124) { kind = SelectorTestKind.AttributeHyphen; }
+                else if (symbol === 94) { kind = SelectorTestKind.AttributePrefix; }
+                else if (symbol === 36) { kind = SelectorTestKind.AttributeSuffix; }
+                else if (symbol === 42) { kind = SelectorTestKind.AttributeSubstring; }
+                else { throw -22; }
+            }
+            (use self).whitespace();
+            if (self.look(0) === 34 || self.look(0) === 39) { value = (use self).quoted(); }
+            else { value = (use self).identifier(); }
+            (use self).whitespace();
+            if (self.look(0) !== 93) {
+                const modifier = (use self).identifier();
+                if (htmlAsciiEqual(modifier, Bytes("i"))) { casing = AttributeCase.Insensitive; }
+                else if (htmlAsciiEqual(modifier, Bytes("s"))) { casing = AttributeCase.Sensitive; }
+                else { throw -22; }
+                (use self).whitespace();
+            }
+        }
+        if (self.look(0) !== 93) { throw -22; }
+        self.cursor = self.cursor + 1;
+        return SelectorTest { kind: kind, name: name, value: value, casing: casing, factor: 0, offset: 0,
+            branches: -1, previous: previous };
+    }
+
+    method unsignedNumber(use self) -> i64 {
+        if (!digit(self.look(0))) { throw -22; }
+        let value = 0;
+        while (digit(self.look(0))) {
+            if (value <= 100000000000000000i64) { value = value * 10 + self.look(0) - 48; }
+            self.cursor = self.cursor + 1;
+        }
+        return value;
+    }
+
+    method nth(use self) -> NthPattern {
+        (use self).whitespace();
+        if (self.look(0) === 111 || self.look(0) === 79 || self.look(0) === 101 || self.look(0) === 69) {
+            const keyword = (use self).identifier();
+            if (htmlAsciiEqual(keyword, Bytes("odd"))) { return NthPattern { factor: 2, offset: 1 }; }
+            if (htmlAsciiEqual(keyword, Bytes("even"))) { return NthPattern { factor: 2, offset: 0 }; }
+            throw -22;
+        }
+        let sign = 1;
+        if (self.look(0) === 43 || self.look(0) === 45) {
+            if (self.look(0) === 45) { sign = -1; }
+            self.cursor = self.cursor + 1;
+        }
+        const explicit = digit(self.look(0));
+        let coefficient = 1;
+        if (explicit) { coefficient = (use self).unsignedNumber(); }
+        if (self.look(0) !== 110 && self.look(0) !== 78) {
+            if (!explicit) { throw -22; }
+            return NthPattern { factor: 0, offset: sign * coefficient };
+        }
+        self.cursor = self.cursor + 1;
+        const factor = sign * coefficient;
+        (use self).whitespace();
+        let offset = 0;
+        if (self.look(0) === 43 || self.look(0) === 45) {
+            let offsetSign = 1;
+            if (self.look(0) === 45) { offsetSign = -1; }
+            self.cursor = self.cursor + 1;
+            (use self).whitespace();
+            offset = offsetSign * (use self).unsignedNumber();
+        }
+        return NthPattern { factor: factor, offset: offset };
+    }
+
+    method recordSimple(use self, kind: SelectorTestKind, name: Bytes, previous: i64) -> i64 {
+        const index = self.tests.length();
+        (use self.tests).append(SelectorTest { kind: kind, name: name, value: Bytes(""),
+            casing: AttributeCase.Default, factor: 0, offset: 0, branches: -1, previous: previous });
+        return index;
+    }
+
+    method parseGroup(use self, end: i64, depth: i64) -> i64 {
+        if (depth > 256) { throw -34; }
+        let branches = -1;
+        (use self).whitespace();
+        while (true) {
+            let compound = -1;
+            let relation = SelectorRelation.None;
+            while (true) {
+                let tests = -1;
+                let pseudoElement: bool = false;
+                if (self.look(0) === 42) {
+                    self.cursor = self.cursor + 1;
+                    tests = (use self).recordSimple(SelectorTestKind.Any, Bytes(""), tests);
+                } else if (self.startIdent()) {
+                    const name = (use self).identifier();
+                    tests = (use self).recordSimple(SelectorTestKind.Type, name, tests);
+                }
+                let separated = (use self).whitespace();
+                while (!separated) {
+                    const byte = self.look(0);
+                    if (byte !== 35 && byte !== 46 && byte !== 91 && byte !== 58) { break; }
+                    if (pseudoElement) { throw -22; }
+                    if (byte === 35 || byte === 46) {
+                        self.cursor = self.cursor + 1;
+                        const name = (use self).identifier();
+                        let kind = SelectorTestKind.Class;
+                        if (byte === 35) { kind = SelectorTestKind.Id; }
+                        tests = (use self).recordSimple(kind, name, tests);
+                    } else if (byte === 91) {
+                        const test = (use self).attribute(tests);
+                        tests = self.tests.length();
+                        (use self.tests).append(test);
+                    } else {
+                        self.cursor = self.cursor + 1;
+                        const doubleColon = self.look(0) === 58;
+                        if (doubleColon) { self.cursor = self.cursor + 1; }
+                        const name = (use self).identifier();
+                        if (self.look(0) !== 40) {
+                            const kind = simplePseudo(name);
+                            pseudoElement = kind === SelectorTestKind.PseudoElement;
+                            if ((doubleColon && !pseudoElement) || (pseudoElement && depth > 0)) { throw -22; }
+                            tests = (use self).recordSimple(kind, name, tests);
+                        } else {
+                            if (doubleColon) { throw -95; }
+                            self.cursor = self.cursor + 1;
+                            let kind = SelectorTestKind.Is;
+                            let nested = -1;
+                            let pattern = NthPattern { factor: 0, offset: 0 };
+                            if (htmlAsciiEqual(name, Bytes("not")) || htmlAsciiEqual(name, Bytes("is"))
+                                || htmlAsciiEqual(name, Bytes("where"))) {
+                                if (htmlAsciiEqual(name, Bytes("not"))) { kind = SelectorTestKind.Not; }
+                                if (htmlAsciiEqual(name, Bytes("where"))) { kind = SelectorTestKind.Where; }
+                                nested = (use self).parseGroup(41, depth + 1);
+                            } else {
+                                kind = nthPseudo(name);
+                                pattern = (use self).nth();
+                                (use self).whitespace();
+                            }
+                            if (self.look(0) !== 41) { throw -22; }
+                            self.cursor = self.cursor + 1;
+                            const index = self.tests.length();
+                            (use self.tests).append(SelectorTest { kind: kind, name: name, value: Bytes(""),
+                                casing: AttributeCase.Default, factor: pattern.factor, offset: pattern.offset,
+                                branches: nested, previous: tests });
+                            tests = index;
+                        }
+                    }
+                    separated = (use self).whitespace();
+                }
+                if (tests < 0) { throw -22; }
+                const index = self.compounds.length();
+                (use self.compounds).append(SelectorCompound { tests: tests, previous: compound, relation: relation });
+                compound = index;
+                const next = self.look(0);
+                if (next === end || next === 44) { break; }
+                if (pseudoElement) { throw -22; }
+                if (next === 62 || next === 43 || next === 126) {
+                    relation = SelectorRelation.Child;
+                    if (next === 43) { relation = SelectorRelation.Adjacent; }
+                    if (next === 126) { relation = SelectorRelation.Sibling; }
+                    self.cursor = self.cursor + 1;
+                    (use self).whitespace();
+                } else if (separated) { relation = SelectorRelation.Descendant; }
+                else { throw -22; }
+            }
+            const index = self.branches.length();
+            (use self.branches).append(SelectorBranch { compound: compound, previous: branches });
+            branches = index;
+            if (self.look(0) === end) { return branches; }
+            self.cursor = self.cursor + 1;
+            (use self).whitespace();
+        }
+        return branches;
+    }
+
+    public method compile(use self) {
+        self.root = (use self).parseGroup(-1, 0);
+    }
+}
+
+export function compileSelector(source: Bytes) -> SelectorProgram {
+    const program = new SelectorProgram(source);
+    (use program).compile();
+    return give program;
+}
