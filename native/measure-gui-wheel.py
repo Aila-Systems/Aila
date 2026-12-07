@@ -30,7 +30,7 @@ DMABUF = re.compile(r"\.create_immed\(new id " + BUFFER + r", (\d+), (\d+),")
 ATTACH = re.compile(SURFACE + r"\.attach\(" + BUFFER + r",")
 FRAME = re.compile(SURFACE + r"\.frame\(new id " + CALLBACK)
 COMMIT = re.compile(SURFACE + r"\.commit\(\)")
-WHEEL = re.compile(r"wl_pointer[#@]\d+\.axis\(\d+, 0, -?[\d.]+\)")
+WHEEL = re.compile(r"wl_pointer[#@]\d+\.axis\(\d+, 0, (-?[\d.]+)\)")
 
 
 class Protocol:
@@ -127,13 +127,15 @@ def live(program, directory, scale, maximized, samples):
             pointer("mousemove", left + 400 * scale // 100, top + 200 * scale // 100)
             submit_ms = []
             callback_ms = []
+            axis_units = []
             for index in range(samples + 4):
                 sent = time.monotonic_ns()
                 pointer("click", "--delay", 0, 5)
-                dispatched, _ = protocol.wait(WHEEL, since=sent)
+                dispatched, axis = protocol.wait(WHEEL, since=sent)
                 committed, callback = protocol.wait(frame_size=size, since=dispatched)
                 acknowledged = protocol.acknowledged(callback, committed)
                 if index >= 4:
+                    axis_units.append(float(axis[1]))
                     submit_ms.append((committed - dispatched) / 1e6)
                     if acknowledged is not None:
                         callback_ms.append((acknowledged - dispatched) / 1e6)
@@ -152,6 +154,7 @@ def live(program, directory, scale, maximized, samples):
     if "JOURNAL CLOSED" not in (directory / "app.log").read_text():
         raise RuntimeError("Purchases did not acknowledge closing")
     return {"scale_percent": scale, "width": size[0], "height": size[1], "samples": samples,
+            "wayland_axis_units": axis_units,
             "dispatch_to_commit_ms": quantiles(submit_ms),
             "dispatch_to_callback_ms": quantiles(callback_ms),
             "commit_samples_ms": submit_ms, "callback_samples_ms": callback_ms}
