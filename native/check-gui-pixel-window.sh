@@ -126,22 +126,22 @@ function checkTimers() {
 function checkComposition() {
     const window = new PixelWindow();
     (use window).open(120, 60, Bytes("Aila composition probe"));
-    let composing = false;
+    let preedit = Bytes("");
     let ended = false;
     let done = false;
     while (!done) {
         const event = (use window).next();
         if (event.kind() === GuiEventKind.CompositionChanged) {
             if (event.text() === Bytes("´") && event.compositionCursor() === 1) {
-                composing = true;
+                preedit = event.text();
             } else if (event.text() !== Bytes("") || event.compositionCursor() !== 0) {
                 fail();
             }
         } else if (event.kind() === GuiEventKind.CompositionEnded) {
-            if (!composing) { fail(); }
+            if (preedit !== Bytes("´")) { fail(); }
             ended = true;
         } else if (event.kind() === GuiEventKind.TextCommitted) {
-            if (!ended || event.text() !== Bytes("é")) { fail(); }
+            if (!ended || event.text() !== Bytes("é") || preedit !== Bytes("´")) { fail(); }
             done = true;
         }
     }
@@ -213,7 +213,7 @@ env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-
 ' sh "$work" "$probe"
 [ ! -s "$work/ime.err" ]
 grep -Fxq 'PIXEL COMPOSITION PASS' "$work/ime.out"
-printf 'PASS GUI pixel window composition: dead key, preedit cursor, end, UTF-8 commit\n'
+printf 'PASS GUI pixel window composition: dead key, retained preedit, end, UTF-8 commit\n'
 
 for scale in 100 150; do
     mode=wheel
