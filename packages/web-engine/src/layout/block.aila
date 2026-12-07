@@ -2,7 +2,8 @@ import { byteAt, byteLength } from "std/bytes";
 import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
 import { htmlAsciiEqual, htmlSpace } from "../html/input.aila";
 import { CssComputedStyles } from "../style/computed.aila";
-import { UnavailableWebText, WebInlineLines, WebTextMeasurer, collectInline, inlineSibling, inlineSpace } from "./inline.aila";
+import { FlexAlignment, FlexPlan, flexBoundedSize, flexConstraints, flexItem, flexItemAlignment, flexLimits, flexMargins, flexStyle } from "./flex.aila";
+import { UnavailableWebText, WebInlineLines, WebTextMeasurer, collectInline, inlineSibling, inlineSpace, intrinsicInlineWidths } from "./inline.aila";
 import { CssLayoutLengths, LayoutLengthKind, finiteLayoutValue, maximumLayoutValue, minimumLayoutValue } from "./lengths.aila";
 import { PositionedAxis, layoutPixelsOr, pairedInsets, positionedOffset, stickyAxisShift } from "./position.aila";
 
@@ -25,9 +26,11 @@ record WebLayoutBox {
 record PositionAnchor { area: LayoutRect; staticX: f64; staticY: f64; staticRtl: bool; }
 record PositionedInsets { left: Option<f64>; right: Option<f64>; top: Option<f64>; bottom: Option<f64>; valid: bool; }
 record PendingPosition { node: i64; parent: i64; depth: i64; x: f64; y: f64; rtl: bool; fixed: bool; }
+record AssignedSize { width: Option<f64>; height: Option<f64>; naturalHeight: bool; definiteHeight: bool; x: f64; y: f64; }
 record BlockSpace {
     width: f64; height: Option<f64>; relativeTo: i64; root: bool; rtl: bool;
     viewportFixed: bool; quirksFill: Option<f64>; anchor: Option<PositionAnchor>;
+    assigned: Option<AssignedSize>; measure: bool;
 }
 record BlockEdges {
     left: f64; right: f64; top: f64; bottom: f64;
@@ -39,8 +42,15 @@ record BlockMetrics {
     valid: bool; contentWidth: f64; leftMargin: f64; topMargin: f64; bottomMargin: f64;
     margins: BlockEdges;
     padding: BlockEdges; border: BlockEdges; height: Option<f64>; minHeight: f64; maxHeight: Option<f64>;
+    minWidth: f64; maxWidth: Option<f64>; preferredWidth: Option<f64>; preferredHeight: Option<f64>;
+    autoMinWidth: bool; autoMinHeight: bool;
     dx: f64; dy: f64; overflowX: WebOverflowMode; overflowY: WebOverflowMode; establishesContext: bool; rtl: bool;
 }
+record FlexReflow {
+    node: i64; depth: i64; space: BlockSpace; values: BlockMetrics; x: f64; y: f64; overflowNode: i64;
+}
+record FlexContents { valid: bool; end: f64; minX: f64; maxX: f64; maxY: f64; }
+record IntrinsicWidths { valid: bool; minimum: f64; maximum: f64; }
 record MarginSet { positive: f64; negative: f64; }
 record BlockResult {
     kind: WebBoxKind; before: MarginSet; after: MarginSet; through: bool;
@@ -49,6 +59,16 @@ record BlockResult {
 
 function rect(x: f64, y: f64, width: f64, height: f64) -> LayoutRect {
     return LayoutRect { x: x, y: y, width: width, height: height };
+}
+
+function flexContainer(display: Bytes) -> bool {
+    return htmlAsciiEqual(display, Bytes("flex")) || htmlAsciiEqual(display, Bytes("inline-flex"));
+}
+
+function flexItemSpace(parent: BlockSpace, assigned: AssignedSize, measure: bool) -> BlockSpace {
+    return BlockSpace { width: parent.width, height: parent.height, relativeTo: parent.relativeTo, root: false,
+        rtl: parent.rtl, viewportFixed: false, quirksFill: Option<f64>.None, anchor: Option<PositionAnchor>.None,
+        assigned: Option<AssignedSize>.Some(assigned), measure: measure };
 }
 
 function emptyBox(kind: WebBoxKind) -> WebLayoutBox {
@@ -162,6 +182,11 @@ function contentLimit(kind: LayoutLengthKind, amount: f64, inset: f64) -> Option
     return Option<f64>.None;
 }
 
+function outerLimit(content: Option<f64>, extras: f64) -> Option<f64> {
+    if (content === Option<f64>.None) { return content; }
+    return Option<f64>.Some(layoutPixelsOr(content, 0.0) + extras);
+}
+
 function optionalMargin(automatic: bool, value: f64) -> Option<f64> {
     if (automatic) { return Option<f64>.None; }
     return Option<f64>.Some(value);
@@ -191,8 +216,27 @@ function positionedInsets(view styles: CssComputedStyles, view units: CssLayoutL
             && t.kind !== LayoutLengthKind.Deferred && b.kind !== LayoutLengthKind.Deferred };
 }
 
+function positionedFitWidth(space: BlockSpace, insets: PositionedInsets, available: f64, intrinsic: Option<IntrinsicWidths>) -> f64 {
+    match intrinsic {
+        Some(widths) {
+            let remaining = available - layoutPixelsOr(insets.left, 0.0) - layoutPixelsOr(insets.right, 0.0);
+            if (insets.left === Option<f64>.None && insets.right === Option<f64>.None) {
+                match space.anchor {
+                    Some(anchor) {
+                        if (anchor.staticRtl) { remaining = remaining - (space.width - anchor.staticX); }
+                        else { remaining = remaining - anchor.staticX; }
+                    }
+                    None {}
+                }
+            }
+            return maximumLayoutValue(widths.minimum, minimumLayoutValue(widths.maximum, remaining));
+        }
+        None { return 0.0; }
+    }
+}
+
 function makeMetrics(view styles: CssComputedStyles, view units: CssLayoutLengths, node: i64, space: BlockSpace,
-    insets: PositionedInsets, intrinsic: Option<f64>, viewportOverflowNode: i64) -> BlockMetrics {
+    insets: PositionedInsets, intrinsic: Option<IntrinsicWidths>, viewportOverflowNode: i64) -> BlockMetrics {
     const padding = resolvedEdges(view units, space.width, styles.propertyValue(node, Bytes("padding-left")),
         styles.propertyValue(node, Bytes("padding-right")), styles.propertyValue(node, Bytes("padding-top")),
         styles.propertyValue(node, Bytes("padding-bottom")));
@@ -222,13 +266,25 @@ function makeMetrics(view styles: CssComputedStyles, view units: CssLayoutLength
     else if (space.anchor !== Option<PositionAnchor>.None) {
         if (pairedInsets(insets.left, insets.right)) {
             desiredWidth = desiredWidth - layoutPixelsOr(insets.left, 0.0) - layoutPixelsOr(insets.right, 0.0);
-        } else { desiredWidth = layoutPixelsOr(intrinsic, 0.0); }
+        } else { desiredWidth = positionedFitWidth(space, insets, desiredWidth, intrinsic); }
     }
-    const contentWidth = boundedSize(desiredWidth, maximumLayoutValue(0.0, minWidth.value - sizeInsetX),
-        contentLimit(maxWidth.kind, maxWidth.value, sizeInsetX));
+    let assignedHeight = Option<f64>.None;
+    let naturalHeight: bool = false;
+    match space.assigned {
+        Some(assigned) {
+            if (assigned.width !== Option<f64>.None) { desiredWidth = layoutPixelsOr(assigned.width, 0.0) - extraX; }
+            assignedHeight = assigned.height;
+            naturalHeight = assigned.naturalHeight;
+        }
+        None {}
+    }
+    const minimumWidth = maximumLayoutValue(0.0, minWidth.value - sizeInsetX);
+    const maximumWidth = contentLimit(maxWidth.kind, maxWidth.value, sizeInsetX);
+    const contentWidth = boundedSize(desiredWidth, minimumWidth, maximumWidth);
     const remaining = space.width - extraX - contentWidth - margins.left - margins.right;
     let leftMargin = margins.left;
-    if (margins.autoLeft && margins.autoRight && remaining > 0.0) { leftMargin = remaining * 0.5; }
+    if (space.assigned !== Option<AssignedSize>.None) { leftMargin = 0.0; }
+    else if (margins.autoLeft && margins.autoRight && remaining > 0.0) { leftMargin = remaining * 0.5; }
     else if (margins.autoLeft && remaining > 0.0) { leftMargin = remaining; }
     else if (space.rtl && (!margins.autoRight || remaining <= 0.0)) { leftMargin = margins.left + remaining; }
 
@@ -257,13 +313,19 @@ function makeMetrics(view styles: CssComputedStyles, view units: CssLayoutLength
     const minimumHeight = maximumLayoutValue(0.0, minHeight.value - sizeInsetY);
     const maximumHeight = contentLimit(maxHeight.kind, maxHeight.value, sizeInsetY);
     let definiteHeight = Option<f64>.None;
-    if (height.kind === LayoutLengthKind.Pixels) {
+    if (assignedHeight !== Option<f64>.None) {
+        definiteHeight = Option<f64>.Some(boundedSize(layoutPixelsOr(assignedHeight, 0.0) - extraY, minimumHeight, maximumHeight));
+    } else if (height.kind === LayoutLengthKind.Pixels && !naturalHeight) {
         definiteHeight = Option<f64>.Some(boundedSize(height.value - sizeInsetY, minimumHeight, maximumHeight));
     } else if (space.anchor !== Option<PositionAnchor>.None && pairedInsets(insets.top, insets.bottom)) {
         const stretched = layoutPixelsOr(space.height, 0.0) - extraY - margins.top - margins.bottom
             - layoutPixelsOr(insets.top, 0.0) - layoutPixelsOr(insets.bottom, 0.0);
         definiteHeight = Option<f64>.Some(boundedSize(stretched, minimumHeight, maximumHeight));
     }
+    let preferredWidth = Option<f64>.None;
+    let preferredHeight = Option<f64>.None;
+    if (width.kind === LayoutLengthKind.Pixels) { preferredWidth = Option<f64>.Some(width.value + extraX - sizeInsetX); }
+    if (height.kind === LayoutLengthKind.Pixels) { preferredHeight = Option<f64>.Some(height.value + extraY - sizeInsetY); }
     const valid = padding.valid && border.valid && margins.valid && dx !== Option<f64>.None && dy !== Option<f64>.None
         && finiteLayoutValue(extraX) && finiteLayoutValue(extraY) && finiteLayoutValue(contentWidth) && finiteLayoutValue(leftMargin)
         && width.kind !== LayoutLengthKind.Deferred && minWidth.kind !== LayoutLengthKind.Deferred && maxWidth.kind !== LayoutLengthKind.Deferred
@@ -273,12 +335,41 @@ function makeMetrics(view styles: CssComputedStyles, view units: CssLayoutLength
         topMargin: margins.top, bottomMargin: margins.bottom, padding: padding, border: border,
         margins: margins,
         height: definiteHeight, minHeight: minimumHeight, maxHeight: maximumHeight,
+        minWidth: minimumWidth, maxWidth: maximumWidth, preferredWidth: preferredWidth, preferredHeight: preferredHeight,
+        autoMinWidth: minWidth.kind === LayoutLengthKind.Auto, autoMinHeight: minHeight.kind === LayoutLengthKind.Auto,
         dx: layoutPixelsOr(dx, 0.0), dy: layoutPixelsOr(dy, 0.0),
         overflowX: xOverflow, overflowY: yOverflow, rtl: rtl,
         establishesContext: space.root || space.anchor !== Option<PositionAnchor>.None
+            || space.assigned !== Option<AssignedSize>.None || flexContainer(styles.propertyValue(node, Bytes("display")))
             || xOverflow === WebOverflowMode.Scrollable || yOverflow === WebOverflowMode.Scrollable
             || htmlAsciiEqual(styles.propertyValue(node, Bytes("display")), Bytes("flow-root"))
     };
+}
+
+function blockBorderBox(values: BlockMetrics, space: BlockSpace, insets: PositionedInsets,
+    borderWidth: f64, borderHeight: f64) -> LayoutRect {
+    let borderBox = rect(values.leftMargin + values.dx, values.dy, borderWidth, borderHeight);
+    match space.assigned {
+        Some(assigned) { borderBox = rect(borderBox.x + assigned.x, borderBox.y + assigned.y, borderWidth, borderHeight); }
+        None {}
+    }
+    match space.anchor {
+        Some(anchor) {
+            const margins = values.margins;
+            let fallbackX = anchor.staticX + margins.left;
+            if (anchor.staticRtl) { fallbackX = anchor.staticX - borderWidth - margins.right; }
+            let axis = PositionedAxis.InlineLtr;
+            if (space.rtl) { axis = PositionedAxis.InlineRtl; }
+            const x = positionedOffset(insets.left, insets.right, space.width, borderWidth,
+                optionalMargin(margins.autoLeft, margins.left), optionalMargin(margins.autoRight, margins.right), fallbackX, axis);
+            const y = positionedOffset(insets.top, insets.bottom, layoutPixelsOr(space.height, 0.0), borderHeight,
+                optionalMargin(margins.autoTop, margins.top), optionalMargin(margins.autoBottom, margins.bottom),
+                anchor.staticY + margins.top, PositionedAxis.Block);
+            borderBox = rect(anchor.area.x + x, anchor.area.y + y, borderWidth, borderHeight);
+        }
+        None {}
+    }
+    return borderBox;
 }
 
 function collapsibleText(view styles: CssComputedStyles, node: i64, text: Bytes) -> bool {
@@ -293,16 +384,17 @@ function collapsibleText(view styles: CssComputedStyles, node: i64, text: Bytes)
     return true;
 }
 
-function supportedBlock(view document: HtmlDocument, view styles: CssComputedStyles, node: i64, display: Bytes) -> bool {
+function supportedBlock(view document: HtmlDocument, view styles: CssComputedStyles, node: i64, display: Bytes, flexItem: bool) -> bool {
     if (document.namespace(node) !== DomNamespace.Html) { return false; }
     const position = styles.propertyValue(node, Bytes("position"));
     const positioned = htmlAsciiEqual(position, Bytes("absolute")) || htmlAsciiEqual(position, Bytes("fixed"));
-    if (!htmlAsciiEqual(display, Bytes("block")) && !htmlAsciiEqual(display, Bytes("flow-root"))
-        && !(positioned && (htmlAsciiEqual(display, Bytes("inline")) || htmlAsciiEqual(display, Bytes("inline-block"))))) { return false; }
+    if (!htmlAsciiEqual(display, Bytes("block")) && !htmlAsciiEqual(display, Bytes("flow-root")) && !htmlAsciiEqual(display, Bytes("flex"))
+        && !((positioned || flexItem) && (htmlAsciiEqual(display, Bytes("inline")) || htmlAsciiEqual(display, Bytes("inline-block"))
+            || htmlAsciiEqual(display, Bytes("inline-flex"))))) { return false; }
     if (!positioned && !htmlAsciiEqual(position, Bytes("static")) && !htmlAsciiEqual(position, Bytes("relative"))
         && !htmlAsciiEqual(position, Bytes("sticky"))) { return false; }
     const floated = styles.propertyValue(node, Bytes("float"));
-    if (floated !== Bytes("") && !htmlAsciiEqual(floated, Bytes("none"))) { return false; }
+    if (!flexItem && floated !== Bytes("") && !htmlAsciiEqual(floated, Bytes("none"))) { return false; }
     const gutter = styles.propertyValue(node, Bytes("scrollbar-gutter"));
     if (gutter !== Bytes("") && !htmlAsciiEqual(gutter, Bytes("auto"))) { return false; }
     const name = document.name(node);
@@ -312,35 +404,71 @@ function supportedBlock(view document: HtmlDocument, view styles: CssComputedSty
     return htmlAsciiEqual(styles.propertyValue(node, Bytes("writing-mode")), Bytes("horizontal-tb"));
 }
 
-function preferredContentWidth(view document: HtmlDocument, view styles: CssComputedStyles, node: i64,
-    viewportWidth: f64, viewportHeight: f64, depth: i64) -> Option<f64> {
-    if (depth >= 256) { return Option<f64>.None; }
-    let width = 0.0;
+function intrinsicWidths(valid: bool, minimum: f64, maximum: f64) -> IntrinsicWidths {
+    return IntrinsicWidths { valid: valid, minimum: minimum, maximum: maximum };
+}
+
+function preferredContentWidths(view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
+    node: i64, viewport: LayoutRect, depth: i64) -> IntrinsicWidths {
+    const failed = intrinsicWidths(false, 0.0, 0.0);
+    if (depth >= 256) { return failed; }
+    const flex = flexContainer(styles.propertyValue(node, Bytes("display")));
+    const direction = styles.propertyValue(node, Bytes("flex-direction"));
+    const row = flex && (htmlAsciiEqual(direction, Bytes("row")) || htmlAsciiEqual(direction, Bytes("row-reverse")));
+    const sumMinimum = row && htmlAsciiEqual(styles.propertyValue(node, Bytes("flex-wrap")), Bytes("nowrap"));
+    let gap = 0.0;
+    if (row) {
+        const font = styles.fontMetrics(node);
+        const units = new CssLayoutLengths(viewport.width, viewport.height, font.sizePx, font.rootSizePx, styles.lineHeightPixels(node));
+        const value = styles.propertyValue(node, Bytes("column-gap"));
+        if (!htmlAsciiEqual(value, Bytes("normal"))) {
+            const size = units.resolve(value, Option<f64>.None);
+            if (size.kind === LayoutLengthKind.Deferred) { return failed; }
+            gap = size.value;
+        }
+    }
+    let minimum = 0.0;
+    let maximum = 0.0;
+    let count = 0;
     let child = document.firstChild(node);
     while (child >= 0) {
-        if (document.kind(child) === DomKind.Text && !collapsibleText(view styles, node, document.text(child))) {
-            return Option<f64>.None;
+        if (inlineSibling(view document, view styles, child)) {
+            const input = collectInline(view document, view styles, node, child);
+            const measured = intrinsicInlineWidths(use text, view styles, node, input);
+            if (!measured.valid) { return failed; }
+            minimum = maximumLayoutValue(minimum, measured.minimum);
+            maximum = maximumLayoutValue(maximum, measured.maximum);
+            child = input.next;
+            continue;
         }
         if (document.kind(child) === DomKind.Element) {
-            match preferredChildWidth(view document, view styles, child, viewportWidth, viewportHeight, depth + 1) {
-                Some(amount) { width = maximumLayoutValue(width, amount); }
-                None { return Option<f64>.None; }
+            const position = styles.propertyValue(child, Bytes("position"));
+            if (!htmlAsciiEqual(position, Bytes("absolute")) && !htmlAsciiEqual(position, Bytes("fixed"))) {
+                const measured = preferredChildWidths(view document, view styles, use text, child, viewport, depth + 1, flex);
+                if (!measured.valid) { return failed; }
+                if (sumMinimum) { minimum = minimum + measured.minimum; }
+                else { minimum = maximumLayoutValue(minimum, measured.minimum); }
+                if (row) { maximum = maximum + measured.maximum; }
+                else { maximum = maximumLayoutValue(maximum, measured.maximum); }
+                count = count + 1;
             }
         }
         child = document.next(child);
     }
-    return Option<f64>.Some(width);
+    if (count > 1) {
+        const gaps = f64(count - 1) * gap;
+        if (row) { maximum = maximum + gaps; }
+        if (sumMinimum) { minimum = minimum + gaps; }
+    }
+    return intrinsicWidths(finiteLayoutValue(minimum) && finiteLayoutValue(maximum), minimum, maximum);
 }
 
-function preferredChildWidth(view document: HtmlDocument, view styles: CssComputedStyles, node: i64,
-    viewportWidth: f64, viewportHeight: f64, depth: i64) -> Option<f64> {
+function preferredChildWidths(view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
+    node: i64, viewport: LayoutRect, depth: i64, flexItem: bool) -> IntrinsicWidths {
     const display = styles.propertyValue(node, Bytes("display"));
-    const position = styles.propertyValue(node, Bytes("position"));
-    if (htmlAsciiEqual(display, Bytes("none")) || htmlAsciiEqual(position, Bytes("absolute"))
-        || htmlAsciiEqual(position, Bytes("fixed"))) { return Option<f64>.Some(0.0); }
-    if (!supportedBlock(view document, view styles, node, display)) { return Option<f64>.None; }
+    if (!supportedBlock(view document, view styles, node, display, flexItem)) { return intrinsicWidths(false, 0.0, 0.0); }
     const font = styles.fontMetrics(node);
-    const units = new CssLayoutLengths(viewportWidth, viewportHeight, font.sizePx, font.rootSizePx, styles.lineHeightPixels(node));
+    const units = new CssLayoutLengths(viewport.width, viewport.height, font.sizePx, font.rootSizePx, styles.lineHeightPixels(node));
     const indefinite = Option<f64>.None;
     const horizontalPadding = resolvedEdges(view units, 0.0, styles.propertyValue(node, Bytes("padding-left")),
         styles.propertyValue(node, Bytes("padding-right")), Bytes("0px"), Bytes("0px"));
@@ -353,21 +481,21 @@ function preferredChildWidth(view document: HtmlDocument, view styles: CssComput
     const maxWidth = units.resolve(styles.propertyValue(node, Bytes("max-width")), indefinite);
     if (!horizontalPadding.valid || !horizontalBorder.valid || !horizontalMargin.valid
         || width.kind === LayoutLengthKind.Deferred || minWidth.kind === LayoutLengthKind.Deferred
-        || maxWidth.kind === LayoutLengthKind.Deferred) { return Option<f64>.None; }
+        || maxWidth.kind === LayoutLengthKind.Deferred) { return intrinsicWidths(false, 0.0, 0.0); }
     const extra = horizontalPadding.left + horizontalPadding.right + horizontalBorder.left + horizontalBorder.right;
     let inset = 0.0;
     if (htmlAsciiEqual(styles.propertyValue(node, Bytes("box-sizing")), Bytes("border-box"))) { inset = extra; }
-    let inner = width.value - inset;
+    let inner = intrinsicWidths(true, width.value - inset, width.value - inset);
     if (width.kind === LayoutLengthKind.Auto) {
-        match preferredContentWidth(view document, view styles, node, viewportWidth, viewportHeight, depth) {
-            Some(amount) { inner = amount; }
-            None { return Option<f64>.None; }
-        }
+        inner = preferredContentWidths(view document, view styles, use text, node, viewport, depth);
+        if (!inner.valid) { return inner; }
     }
-    const size = boundedSize(inner, maximumLayoutValue(0.0, minWidth.value - inset),
-        contentLimit(maxWidth.kind, maxWidth.value, inset)) + extra + horizontalMargin.left + horizontalMargin.right;
-    if (!finiteLayoutValue(size)) { return Option<f64>.None; }
-    return Option<f64>.Some(size);
+    const lower = maximumLayoutValue(0.0, minWidth.value - inset);
+    const upper = contentLimit(maxWidth.kind, maxWidth.value, inset);
+    const extras = extra + horizontalMargin.left + horizontalMargin.right;
+    const minimum = boundedSize(inner.minimum, lower, upper) + extras;
+    const maximum = boundedSize(inner.maximum, lower, upper) + extras;
+    return intrinsicWidths(finiteLayoutValue(minimum) && finiteLayoutValue(maximum), minimum, maximum);
 }
 
 function createsPositioningArea(value: Bytes) -> bool {
@@ -540,6 +668,8 @@ export class WebBlockLayout {
         (use self.offsets).set(node, ScrollOffset { x: horizontal, y: vertical });
     }
 
+    public method schedulePosition(use self, item: PendingPosition) { (use self.positioned).append(item); }
+
     method moveBorder(use self, node: i64, x: f64, y: f64) {
         const item = self.boxes.at(node);
         (use self.boxes).set(node, WebLayoutBox { kind: item.kind, relativeTo: item.relativeTo,
@@ -553,23 +683,27 @@ export class WebBlockLayout {
         return unavailable(WebBoxKind.Deferred);
     }
 
-    method computeBox(use self, view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer, node: i64,
+    // Its private input type keeps the recursive layout entry point inside this unit.
+    public method computeBox(use self, view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer, node: i64,
         space: BlockSpace, depth: i64, use lines: WebInlineLines) -> BlockResult io {
         const display = styles.propertyValue(node, Bytes("display"));
         if (htmlAsciiEqual(display, Bytes("none"))) { return unavailable(WebBoxKind.None); }
-        if (depth >= 256 || !supportedBlock(view document, view styles, node, display)) { return (use self).deferBox(node); }
+        if (depth >= 256 || !supportedBlock(view document, view styles, node, display, space.assigned !== Option<AssignedSize>.None)) {
+            return (use self).deferBox(node);
+        }
 
         const font = styles.fontMetrics(node);
         const units = new CssLayoutLengths(self.viewportWidth, self.viewportHeight, font.sizePx, font.rootSizePx, styles.lineHeightPixels(node));
         let insets = emptyInsets(true);
-        let intrinsic = Option<f64>.None;
+        let intrinsic = Option<IntrinsicWidths>.None;
         if (space.anchor !== Option<PositionAnchor>.None) {
             insets = positionedInsets(view styles, view units, node, Option<f64>.Some(space.width), space.height);
             if (!insets.valid) { return (use self).deferBox(node); }
             if (!pairedInsets(insets.left, insets.right)
                 && units.resolve(styles.propertyValue(node, Bytes("width")), Option<f64>.Some(space.width)).kind === LayoutLengthKind.Auto) {
-                intrinsic = preferredContentWidth(view document, view styles, node, self.viewportWidth, self.viewportHeight, depth);
-                if (intrinsic === Option<f64>.None) { return (use self).deferBox(node); }
+                const widths = preferredContentWidths(view document, view styles, use text, node, self.viewport(), depth);
+                if (!widths.valid) { return (use self).deferBox(node); }
+                intrinsic = Option<IntrinsicWidths>.Some(widths);
             }
         }
         const values = makeMetrics(view styles, view units, node, space, insets, intrinsic, self.viewportOverflowNode);
@@ -589,8 +723,16 @@ export class WebBlockLayout {
         const topCollapses = !values.establishesContext && contentY === 0.0;
         const bottomCollapses = !values.establishesContext && values.border.bottom + values.padding.bottom === 0.0
             && values.height === Option<f64>.None && values.minHeight === 0.0;
-        const childSpace = BlockSpace { width: values.contentWidth, height: values.height, relativeTo: node,
-            root: false, rtl: values.rtl, viewportFixed: false, quirksFill: bodyFill, anchor: Option<PositionAnchor>.None };
+        let percentageHeight = values.height;
+        match space.assigned {
+            Some(assigned) {
+                if (assigned.height !== Option<f64>.None && !assigned.definiteHeight) { percentageHeight = Option<f64>.None; }
+            }
+            None {}
+        }
+        const childSpace = BlockSpace { width: values.contentWidth, height: percentageHeight, relativeTo: node,
+            root: false, rtl: values.rtl, viewportFixed: false, quirksFill: bodyFill, anchor: Option<PositionAnchor>.None,
+            assigned: Option<AssignedSize>.None, measure: space.measure };
 
         let y = contentY;
         let pending = margin(0.0);
@@ -602,6 +744,18 @@ export class WebBlockLayout {
         let previousInline: bool = false;
         let pendingPosition: bool = false;
         let child = document.firstChild(node);
+        if (flexContainer(display)) {
+            const input = FlexReflow { node: node, depth: depth, space: childSpace, values: values,
+                x: contentX, y: contentY, overflowNode: self.viewportOverflowNode };
+            const contents = layoutFlexContents(use self, view document, view styles, use text, use lines, input);
+            if (!contents.valid) { return (use self).deferBox(node); }
+            y = contents.end;
+            minX = contents.minX;
+            maxX = contents.maxX;
+            maxY = contents.maxY;
+            noSolidChild = false;
+            child = -1;
+        }
         while (child >= 0) {
             if (inlineSibling(view document, view styles, child)) {
                 const input = collectInline(view document, view styles, node, child);
@@ -610,7 +764,7 @@ export class WebBlockLayout {
                     if (pendingPosition) { return (use self).deferBox(node); }
                     let gap = marginPixels(pending);
                     if (noSolidChild && topCollapses) { gap = 0.0; }
-                    const area = inlineSpace(node, contentX, y + gap, values.contentWidth);
+                    const area = inlineSpace(node, contentX, y + gap, values.contentWidth, !space.measure);
                     const result = (use lines).appendParagraph(use text, view styles, input, area);
                     if (!result.valid) { return (use self).deferBox(node); }
                     y = y + gap + result.height;
@@ -631,8 +785,10 @@ export class WebBlockLayout {
                     if (previousInline) { return (use self).deferBox(node); }
                     let startX = contentX;
                     if (values.rtl) { startX = contentX + values.contentWidth; }
-                    (use self.positioned).append(PendingPosition { node: child, parent: node, depth: depth + 1,
-                        x: startX, y: y + marginPixels(pending), rtl: values.rtl, fixed: fixed });
+                    if (!space.measure) {
+                        (use self.positioned).append(PendingPosition { node: child, parent: node, depth: depth + 1,
+                            x: startX, y: y + marginPixels(pending), rtl: values.rtl, fixed: fixed });
+                    }
                     pendingPosition = true;
                     child = document.next(child);
                     continue;
@@ -710,26 +866,10 @@ export class WebBlockLayout {
         const overflow = BoxOverflow { x: values.overflowX, y: values.overflowY, width: scrollWidth, height: scrollHeight,
             clientWidth: clientWidth, clientHeight: clientHeight, rtl: values.rtl,
             startX: minX, endX: overflowRight, endY: propagatedBottom };
-        let borderBox = rect(values.leftMargin + values.dx, values.dy, borderWidth, borderHeight);
-        match space.anchor {
-            Some(anchor) {
-                const margins = values.margins;
-                let fallbackX = anchor.staticX + margins.left;
-                if (anchor.staticRtl) { fallbackX = anchor.staticX - borderWidth - margins.right; }
-                let axis = PositionedAxis.InlineLtr;
-                if (space.rtl) { axis = PositionedAxis.InlineRtl; }
-                const x = positionedOffset(insets.left, insets.right, space.width, borderWidth,
-                    optionalMargin(margins.autoLeft, margins.left), optionalMargin(margins.autoRight, margins.right), fallbackX, axis);
-                const y = positionedOffset(insets.top, insets.bottom, layoutPixelsOr(space.height, 0.0), borderHeight,
-                    optionalMargin(margins.autoTop, margins.top), optionalMargin(margins.autoBottom, margins.bottom),
-                    anchor.staticY + margins.top, PositionedAxis.Block);
-                borderBox = rect(anchor.area.x + x, anchor.area.y + y, borderWidth, borderHeight);
-            }
-            None {}
-        }
+        const borderBox = blockBorderBox(values, space, insets, borderWidth, borderHeight);
         if (!finiteLayoutValue(borderBox.x) || !finiteLayoutValue(borderBox.y)) { return (use self).deferBox(node); }
         let stickyIndex = -1;
-        if (htmlAsciiEqual(styles.propertyValue(node, Bytes("position")), Bytes("sticky"))) {
+        if (!space.measure && htmlAsciiEqual(styles.propertyValue(node, Bytes("position")), Bytes("sticky"))) {
             stickyIndex = self.stickyBoxes.length();
             (use self.stickyBoxes).append(StickyBox { node: node, margins: values.margins, insets: emptyInsets(false),
                 limit: rect(0.0, 0.0, 0.0, 0.0), rtl: space.rtl });
@@ -847,7 +987,7 @@ export class WebBlockLayout {
                 staticY: normalOrigin.y + item.y - containingOrigin.y - area.y, staticRtl: item.rtl };
             const space = BlockSpace { width: area.width, height: Option<f64>.Some(area.height), relativeTo: containing,
                 root: false, rtl: rtl, viewportFixed: item.fixed && containing < 0, quirksFill: Option<f64>.None,
-                anchor: Option<PositionAnchor>.Some(anchor) };
+                anchor: Option<PositionAnchor>.Some(anchor), assigned: Option<AssignedSize>.None, measure: false };
             const result = (use self).computeBox(view document, view styles, use text, item.node, space, item.depth, use lines);
             if (result.kind === WebBoxKind.Block) { (use self).addPositionedOverflow(item.node); }
             else if (result.kind === WebBoxKind.Deferred) { return false; }
@@ -932,7 +1072,8 @@ export class WebBlockLayout {
                 anchor = Option<PositionAnchor>.Some(PositionAnchor { area: self.viewport(), staticX: startX, staticY: 0.0, staticRtl: rootRtl });
             }
             const space = BlockSpace { width: viewportWidth, height: Option<f64>.Some(viewportHeight), relativeTo: -1,
-                root: true, rtl: rootRtl, viewportFixed: fixed, quirksFill: quirksFill, anchor: anchor };
+                root: true, rtl: rootRtl, viewportFixed: fixed, quirksFill: quirksFill, anchor: anchor,
+                assigned: Option<AssignedSize>.None, measure: false };
             try {
                 const result = (use self).computeBox(view document, view styles, use text, root, space, 0, use lines);
                 status = result.kind;
@@ -965,4 +1106,223 @@ export class WebBlockLayout {
         const lines = new WebInlineLines(0);
         return (use self).reflowWithText(view document, view styles, use text, use lines, viewportWidth, viewportHeight);
     }
+}
+
+function flexSize(width: Option<f64>, height: Option<f64>, naturalHeight: bool, definiteHeight: bool, x: f64, y: f64) -> AssignedSize {
+    return AssignedSize { width: width, height: height, naturalHeight: naturalHeight, definiteHeight: definiteHeight, x: x, y: y };
+}
+
+function collectFlexItem(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
+    use text: WebTextMeasurer, use lines: WebInlineLines, use plan: FlexPlan, current: i64, input: FlexReflow) -> bool {
+    const autoSize = Option<f64>.None;
+    const viewport = layout.viewport();
+    const childSpace = input.space;
+    const values = input.values;
+    const style = plan.configuration();
+    if (!supportedBlock(view document, view styles, current, styles.propertyValue(current, Bytes("display")), true)) {
+        return false;
+    }
+    const childFont = styles.fontMetrics(current);
+    const childUnits = new CssLayoutLengths(viewport.width, viewport.height,
+        childFont.sizePx, childFont.rootSizePx, styles.lineHeightPixels(current));
+    const itemSpace = flexItemSpace(childSpace, flexSize(autoSize, autoSize, false, false, 0.0, 0.0), true);
+    const item = makeMetrics(view styles, view childUnits, current, itemSpace, emptyInsets(true),
+        Option<IntrinsicWidths>.None, input.overflowNode);
+    if (!item.valid) { return false; }
+    const extrasX = item.padding.left + item.padding.right + item.border.left + item.border.right;
+    const extrasY = item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
+    const maxWidth = outerLimit(item.maxWidth, extrasX);
+    const maxHeight = outerLimit(item.maxHeight, extrasY);
+    let widthMin = item.minWidth + extrasX;
+    let heightMin = item.minHeight + extrasY;
+    const marginX = flexMargins(optionalMargin(item.margins.autoLeft, item.margins.left),
+        optionalMargin(item.margins.autoRight, item.margins.right), (style.row && style.mainReversed) || (!style.row && style.crossReversed));
+    const marginY = flexMargins(optionalMargin(item.margins.autoTop, item.margins.top),
+        optionalMargin(item.margins.autoBottom, item.margins.bottom), (style.row && style.crossReversed) || (!style.row && style.mainReversed));
+    const alignment = flexItemAlignment(view styles, current, style);
+    const basisValue = styles.propertyValue(current, Bytes("flex-basis"));
+    let containingMain = childSpace.height;
+    if (style.row) { containingMain = Option<f64>.Some(values.contentWidth); }
+    let basis = autoSize;
+    if (!htmlAsciiEqual(basisValue, Bytes("content"))) {
+        const length = childUnits.resolve(basisValue, containingMain);
+        if (length.kind === LayoutLengthKind.Deferred) { return false; }
+        if (length.kind === LayoutLengthKind.Pixels) {
+            let outerSize = length.value;
+            if (!htmlAsciiEqual(styles.propertyValue(current, Bytes("box-sizing")), Bytes("border-box"))) {
+                if (style.row) { outerSize = outerSize + extrasX; }
+                else { outerSize = outerSize + extrasY; }
+            }
+            basis = Option<f64>.Some(outerSize);
+        } else if (htmlAsciiEqual(basisValue, Bytes("auto"))) {
+            basis = item.preferredHeight;
+            if (style.row) { basis = item.preferredWidth; }
+        }
+    }
+    const definiteBasis = basis !== autoSize;
+    let cross = 0.0;
+    if (style.row) {
+        if (basis === autoSize || (item.autoMinWidth && item.overflowX !== WebOverflowMode.Scrollable)) {
+            const widths = preferredContentWidths(view document, view styles, use text, current, viewport, input.depth + 1);
+            if (!widths.valid) { return false; }
+            if (basis === autoSize) { basis = Option<f64>.Some(widths.maximum + extrasX); }
+            if (item.autoMinWidth && item.overflowX !== WebOverflowMode.Scrollable) {
+                const minimum = widths.minimum + extrasX;
+                widthMin = minimumLayoutValue(minimum, layoutPixelsOr(item.preferredWidth, minimum));
+                widthMin = flexBoundedSize(widthMin, extrasX, maxWidth);
+            }
+        }
+    } else {
+        const availableCross = values.contentWidth - item.margins.left - item.margins.right;
+        cross = layoutPixelsOr(item.preferredWidth, availableCross);
+        if (item.preferredWidth === autoSize && (style.wrap || alignment !== FlexAlignment.Stretch
+            || item.margins.autoLeft || item.margins.autoRight)) {
+            const widths = preferredContentWidths(view document, view styles, use text, current, viewport, input.depth + 1);
+            if (!widths.valid) { return false; }
+            cross = maximumLayoutValue(widths.minimum + extrasX, minimumLayoutValue(availableCross, widths.maximum + extrasX));
+        }
+        cross = flexBoundedSize(cross, widthMin, maxWidth);
+        if (basis === autoSize || (item.autoMinHeight && item.overflowY !== WebOverflowMode.Scrollable)) {
+            const probe = flexItemSpace(childSpace, flexSize(Option<f64>.Some(cross), autoSize, true, false, 0.0, 0.0), true);
+            const measured = (use layout).computeBox(view document, view styles, use text, current, probe, input.depth + 1, use lines);
+            if (measured.kind !== WebBoxKind.Block) { return false; }
+            const contentMain = layout.box(current).border.height;
+            if (basis === autoSize) { basis = Option<f64>.Some(contentMain); }
+            if (item.autoMinHeight && item.overflowY !== WebOverflowMode.Scrollable) {
+                heightMin = minimumLayoutValue(contentMain, layoutPixelsOr(item.preferredHeight, contentMain));
+                heightMin = flexBoundedSize(heightMin, extrasY, maxHeight);
+            }
+        }
+    }
+    const widthLimits = flexLimits(widthMin, maxWidth);
+    const heightLimits = flexLimits(heightMin, maxHeight);
+    let limits = flexConstraints(heightLimits, widthLimits, marginY, marginX, item.preferredWidth === autoSize, definiteBasis);
+    let edges = extrasY;
+    if (style.row) {
+        limits = flexConstraints(widthLimits, heightLimits, marginX, marginY, item.preferredHeight === autoSize, definiteBasis);
+        edges = extrasX;
+    }
+    return (use plan).add(flexItem(view styles, current, style, layoutPixelsOr(basis, edges), edges, limits), cross);
+}
+
+function layoutFlexContents(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
+    use text: WebTextMeasurer, use lines: WebInlineLines, input: FlexReflow) -> FlexContents {
+    const failed = FlexContents { valid: false, end: 0.0, minX: 0.0, maxX: 0.0, maxY: 0.0 };
+    const values = input.values;
+    const childSpace = input.space;
+    const viewport = layout.viewport();
+    const font = styles.fontMetrics(input.node);
+    const units = new CssLayoutLengths(viewport.width, viewport.height, font.sizePx, font.rootSizePx, styles.lineHeightPixels(input.node));
+    const style = flexStyle(view styles, view units, input.node, values.contentWidth, childSpace.height, values.rtl);
+    if (!style.valid) { return failed; }
+    const contentX = input.x;
+    const contentY = input.y;
+    let minX = contentX;
+    let maxX = contentX;
+    let maxY = contentY;
+    let child = document.firstChild(input.node);
+    let count = 0;
+    let sibling = child;
+    while (sibling >= 0) { count = count + 1; sibling = document.next(sibling); }
+    const plan = new FlexPlan(style, count);
+    const autoSize = Option<f64>.None;
+    while (child >= 0) {
+        const current = child;
+        child = document.next(child);
+        const kind = document.kind(current);
+        if (kind === DomKind.Text && !collapsibleText(view styles, input.node, document.text(current))) {
+            return failed;
+        }
+        if (kind !== DomKind.Element || htmlAsciiEqual(styles.propertyValue(current, Bytes("display")), Bytes("none"))) { continue; }
+        const position = styles.propertyValue(current, Bytes("position"));
+        const fixed = htmlAsciiEqual(position, Bytes("fixed"));
+        if (fixed || htmlAsciiEqual(position, Bytes("absolute"))) {
+            if (!childSpace.measure) {
+                const left = styles.propertyValue(current, Bytes("left"));
+                const right = styles.propertyValue(current, Bytes("right"));
+                const top = styles.propertyValue(current, Bytes("top"));
+                const bottom = styles.propertyValue(current, Bytes("bottom"));
+                if ((left === Bytes("auto") && right === Bytes("auto")) || (top === Bytes("auto") && bottom === Bytes("auto"))) {
+                    return failed;
+                }
+                (use layout).schedulePosition(PendingPosition { node: current, parent: input.node, depth: input.depth + 1,
+                    x: contentX, y: contentY, rtl: values.rtl, fixed: fixed });
+            }
+            continue;
+        }
+        if (!collectFlexItem(use layout, view document, view styles, use text, use lines, use plan, current, input)) { return failed; }
+    }
+    let main = values.height;
+    let cross = Option<f64>.Some(values.contentWidth);
+    let mainLimits = flexLimits(values.minHeight, values.maxHeight);
+    let crossLimits = flexLimits(values.minWidth, values.maxWidth);
+    if (style.row) {
+        main = cross;
+        cross = values.height;
+        mainLimits = flexLimits(values.minWidth, values.maxWidth);
+        crossLimits = flexLimits(values.minHeight, values.maxHeight);
+    }
+    if (!(use plan).resolveMain(main, mainLimits)) { return failed; }
+    let itemIndex = 0;
+    while (itemIndex < plan.count()) {
+        const item = plan.item(itemIndex);
+        let measuredCross = plan.crossSize(itemIndex);
+        if (style.row) {
+            let assignedHeight = autoSize;
+            if (!style.wrap && cross !== autoSize && item.autoCross && item.alignment === FlexAlignment.Stretch
+                && item.crossMargins.start !== autoSize && item.crossMargins.end !== autoSize) {
+                const availableCross = layoutPixelsOr(cross, 0.0) - layoutPixelsOr(item.crossMargins.start, 0.0)
+                    - layoutPixelsOr(item.crossMargins.end, 0.0);
+                assignedHeight = Option<f64>.Some(flexBoundedSize(availableCross, item.crossLimit.minimum, item.crossLimit.maximum));
+            }
+            if (assignedHeight === autoSize) {
+                const probe = flexItemSpace(childSpace, flexSize(Option<f64>.Some(plan.mainSize(itemIndex)),
+                    autoSize, false, false, 0.0, 0.0), true);
+                const result = (use layout).computeBox(view document, view styles, use text, item.node, probe, input.depth + 1, use lines);
+                if (result.kind !== WebBoxKind.Block) { return failed; }
+                measuredCross = layout.box(item.node).border.height;
+            } else { measuredCross = layoutPixelsOr(assignedHeight, 0.0); }
+        }
+        (use plan).setCrossSize(itemIndex, measuredCross);
+        itemIndex = itemIndex + 1;
+    }
+    if (!(use plan).resolveCross(cross, crossLimits)) { return failed; }
+    let end = contentY + plan.innerMain();
+    if (style.row) { end = contentY + plan.innerCross(); }
+    itemIndex = 0;
+    while (!childSpace.measure && itemIndex < plan.count()) {
+        const item = plan.item(itemIndex);
+        const placed = plan.placement(itemIndex);
+        let x = placed.cross;
+        let top = placed.main;
+        let width = placed.crossSize;
+        let height = placed.mainSize;
+        let leftMargin = placed.crossBefore;
+        let rightMargin = placed.crossAfter;
+        let bottomMargin = placed.mainAfter;
+        if (style.row) {
+            x = placed.main;
+            top = placed.cross;
+            width = placed.mainSize;
+            height = placed.crossSize;
+            leftMargin = placed.mainBefore;
+            rightMargin = placed.mainAfter;
+            bottomMargin = placed.crossAfter;
+        }
+        let assignedHeight = Option<f64>.Some(height);
+        if (style.row && (!item.autoCross || item.alignment !== FlexAlignment.Stretch
+            || item.crossMargins.start === autoSize || item.crossMargins.end === autoSize)) { assignedHeight = autoSize; }
+        const definiteHeight = style.row || childSpace.height !== autoSize || item.definiteBasis;
+        const assigned = flexItemSpace(childSpace, flexSize(Option<f64>.Some(width), assignedHeight,
+            false, definiteHeight, contentX + x, contentY + top), false);
+        const result = (use layout).computeBox(view document, view styles, use text, item.node, assigned, input.depth + 1, use lines);
+        if (result.kind !== WebBoxKind.Block) { return failed; }
+        const box = layout.box(item.node);
+        const bounds = borderOverflow(box);
+        minX = minimumLayoutValue(minX, minimumLayoutValue(bounds.left, box.border.x - leftMargin));
+        maxX = maximumLayoutValue(maxX, maximumLayoutValue(bounds.right, box.border.x + box.border.width + rightMargin));
+        maxY = maximumLayoutValue(maxY, maximumLayoutValue(bounds.bottom, box.border.y + box.border.height + bottomMargin));
+        itemIndex = itemIndex + 1;
+    }
+    return FlexContents { valid: true, end: end, minX: minX, maxX: maxX, maxY: maxY };
 }
