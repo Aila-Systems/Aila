@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run xdotool import identify magick timeout
+require_example_commands GUI xvfb-run dbus-run-session xdotool import identify magick timeout
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native/aila build --manifest-path examples/gui-form/aila.toml
@@ -23,7 +23,7 @@ for scale in 100 150; do
     [ "$(identify -format '%wx%h' "$directory/wide.png")" = "$((width * 2))x$height" ]
     [ "$(identify -format '%wx%h' "$directory/narrow.png")" = "${width}x$height" ]
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-        timeout 35s xvfb-run -a -s '-screen 0 1600x1000x24' sh -c '
+        timeout 35s native/xvfb-gui.sh -a -s '-screen 0 1600x1000x24' sh -c '
         set -eu
         directory=$1
         "$2" "$3" > "$directory/output" 2> "$directory/error" &

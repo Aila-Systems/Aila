@@ -110,7 +110,7 @@ text-field { background: radial-gradient(circle closest-side, #ffffff 0%, #006b7
             assert sample(200, 130) != sample(485, 130), "radial gradient missing"
             assert sample(200, 130) == (0, 107, 112, 255), "wrong radial gradient boundary"
 
-            run("xvfb-run", "-a", "-s", "-screen 0 1600x1000x24", "sh", "-c",
+            run(ROOT / "native/xvfb-gui.sh", "-a", "-s", "-screen 0 1600x1000x24", "sh", "-c",
                 CAPTURE, "sh", GUI, f"--form-window{suffix}", theme, capture,
                 str(width), str(height), environment=environment)
             assert (capture / "err").read_bytes() == b""

@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run xdotool xmodmap import magick timeout python3
+require_example_commands GUI xvfb-run dbus-run-session xdotool xmodmap import magick timeout python3
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native/aila build --manifest-path examples/gui-form/aila.toml
@@ -14,7 +14,7 @@ for scale in 100 150; do
     mode=--form-window
     if [ "$scale" = 150 ]; then mode=--form-window-150; fi
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-simple \
-    LC_ALL=C.UTF-8 XCOMPOSEFILE="$work/compose" timeout 45s xvfb-run -a -s '-screen 0 1600x1000x24' sh -c '
+    LC_ALL=C.UTF-8 XCOMPOSEFILE="$work/compose" timeout 45s native/xvfb-gui.sh -a -s '-screen 0 1600x1000x24' sh -c '
     set -eu
     work=$1
     scale=$3

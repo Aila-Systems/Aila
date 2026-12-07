@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run xdotool xmodmap import magick timeout python3 cmp
+require_example_commands GUI xvfb-run dbus-run-session xdotool xmodmap import magick timeout python3 cmp
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -22,7 +22,7 @@ for scale in 100 150; do
     env -u DISPLAY -u WAYLAND_DISPLAY "$editor" "--png$suffix" "$run/layout" "$run/start.png"
     magick "$run/start.png" -depth 8 rgba:- > "$run/start.rgba"
     if ! env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 LC_ALL=C.UTF-8 XCOMPOSEFILE="$work/compose" \
-        timeout 100s xvfb-run -a -s '-screen 0 1600x1000x24' sh -s -- \
+        timeout 100s native/xvfb-gui.sh -a -s '-screen 0 1600x1000x24' sh -s -- \
         "$editor" "$purchases" "$suffix" "$run" "$scale" "$fixtures" <<'SH'
 set -eu
 editor=$1

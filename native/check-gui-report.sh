@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run xdotool import identify magick timeout
+require_example_commands GUI xvfb-run dbus-run-session xdotool import identify magick timeout
 work=$(mktemp -d)
 if [ "${GUI_REPORT_KEEP_WORK:-0}" = 1 ]; then
     printf 'GUI report work: %s\n' "$work"
@@ -61,7 +61,7 @@ for scale in 100 150; do
     [ "$(magick "$work/page.png" -format "%[pixel:p{${total_x},${total_y}}]" info:)" = 'srgba(255,239,190,1)' ]
 
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-        timeout 45s xvfb-run -a -s '-screen 0 1920x1080x24' sh -c '
+        timeout 45s native/xvfb-gui.sh -a -s '-screen 0 1920x1080x24' sh -c '
         set -eu
         examples/gui-report/target/debug/gui-report "$2" > "$1/window.out" 2> "$1/window.err" &
         process=$!
@@ -134,7 +134,7 @@ for hidpi in 200 300; do
     grep -Fxq 'REPORT PNG PASS' "$work/hidpi-headless.out"
     magick "$work/hidpi-headless.png" -depth 8 rgba:- > "$work/hidpi-headless.rgba"
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=2 \
-        timeout 30s xvfb-run -a -s '-screen 0 1920x1080x24' sh -c '
+        timeout 30s native/xvfb-gui.sh -a -s '-screen 0 1920x1080x24' sh -c '
         set -eu
         examples/gui-report/target/debug/gui-report "$2" > "$1/hidpi-window.out" 2> "$1/hidpi-window.err" &
         process=$!

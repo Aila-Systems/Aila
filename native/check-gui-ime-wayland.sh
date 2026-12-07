@@ -113,17 +113,16 @@ printf 'PASS Wayland IBus %s%%: caret, Hangul composition and external clipboard
 SH
 chmod +x "$work/actions"
 export AILA_IME_PROGRAM="$work/build/debug/gui-form-editor" LIBGL_ALWAYS_SOFTWARE=1 LC_ALL=C.UTF-8
-unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
 for scale in 100 150; do
     export AILA_IME_SCALE=$scale AILA_IME_RUN="$work/$scale"
     mkdir -m 700 "$AILA_IME_RUN"
-    export XDG_RUNTIME_DIR="$AILA_IME_RUN/runtime" XDG_CONFIG_HOME="$AILA_IME_RUN/config"
+    export XDG_CONFIG_HOME="$AILA_IME_RUN/config"
     export XDG_CACHE_HOME="$AILA_IME_RUN/cache" XDG_DATA_HOME="$AILA_IME_RUN/data" XDG_STATE_HOME="$AILA_IME_RUN/state"
-    mkdir -m 700 "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$AILA_IME_RUN/layout"
-    if ! timeout 45s xvfb-run -a -s '-screen 0 1700x1100x24' sh -c '
+    mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$AILA_IME_RUN/layout"
+    if ! timeout 45s native/xvfb-gui.sh -a -s '-screen 0 1700x1100x24' sh -c '
         export QT_QPA_PLATFORM=xcb AILA_WM_OUTER_DISPLAY="$DISPLAY"
-        exec dbus-run-session -- kwin_wayland --x11-display "$DISPLAY" --socket aila-ime \
-            --width 1500 --height 1000 --no-lockscreen --no-kactivities --exit-with-session "$1"
+        exec kwin_wayland --x11-display "$DISPLAY" --socket aila-ime \
+            --width 1500 --height 1000 --no-lockscreen --no-kactivities --inputmethod /usr/bin/true --exit-with-session "$1"
     ' sh "$work/actions" > "$AILA_IME_RUN/kwin.log" 2>&1 ||
         ! grep -Fq "PASS Wayland IBus $scale%" "$AILA_IME_RUN/kwin.log"; then
         tail -40 "$AILA_IME_RUN/kwin.log" >&2

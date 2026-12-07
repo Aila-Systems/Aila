@@ -22,18 +22,6 @@ import time
 OUTPUT_SIZE = (3840, 2160)
 MESSAGE_TIMEOUT_SECONDS = 8
 WARMUP = 4
-# The benchmark needs a session bus but has no reason to activate desktop services.
-PRIVATE_BUS = """<busconfig>
-  <type>session</type>
-  <listen>unix:tmpdir=/tmp</listen>
-  <auth>EXTERNAL</auth>
-  <policy context="default">
-    <allow send_destination="*"/>
-    <allow receive_sender="*"/>
-    <allow own="*"/>
-  </policy>
-</busconfig>
-"""
 APPLICATIONS = {
     "purchases": ((900, 572), "JOURNAL CLOSED"),
     "editor": ((754, 462), "FORM EDITOR CLOSED"),
@@ -404,18 +392,13 @@ def live(program, directory, scale, maximized, samples, app, action, verify_pixe
 
 def isolated(program, directory, scale, maximized, args):
     directory.mkdir()
-    runtime = directory / "runtime"
-    runtime.mkdir(mode=0o700)
     config = directory / "config"
     config.mkdir()
-    bus_config = directory / "dbus.conf"
-    bus_config.write_text(PRIVATE_BUS)
-    environment = os.environ.copy()
-    for key in ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
-        environment.pop(key, None)
-    environment.update(XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(config),
-                       XDG_CACHE_HOME=str(directory / "cache"), XDG_DATA_HOME=str(directory / "data"),
-                       XDG_STATE_HOME=str(directory / "state"), LIBGL_ALWAYS_SOFTWARE="1", QT_QPA_PLATFORM="xcb")
+    environment = os.environ | {
+        "XDG_CONFIG_HOME": str(config), "XDG_CACHE_HOME": str(directory / "cache"),
+        "XDG_DATA_HOME": str(directory / "data"), "XDG_STATE_HOME": str(directory / "state"),
+        "LIBGL_ALWAYS_SOFTWARE": "1", "QT_QPA_PLATFORM": "xcb",
+    }
     action = directory / "session"
     command = [sys.executable, Path(__file__).resolve(), program, "--session", str(directory),
                "--scale", str(scale), "--samples", str(args.samples), "--app", args.app, "--action", args.action,
@@ -428,10 +411,10 @@ def isolated(program, directory, scale, maximized, args):
         command.append("--profile-memory")
     action.write_text("#!/bin/sh\nexec " + shlex.join(map(str, command)) + "\n")
     action.chmod(0o700)
+    launcher = Path(__file__).with_name("xvfb-gui.sh").resolve()
     with (directory / "kwin.log").open("w") as log:
-        result = subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 3920x2240x24", "sh", "-c",
+        result = subprocess.run([launcher, "-a", "-s", "-screen 0 3920x2240x24", "sh", "-c",
                                  'export AILA_OUTER_DISPLAY="$DISPLAY"; exec "$@"', "sh",
-                                 "dbus-run-session", f"--config-file={bus_config}", "--",
                                  "kwin_wayland", "--socket", "aila-wheel",
                                  "--width", str(OUTPUT_SIZE[0]), "--height", str(OUTPUT_SIZE[1]),
                                  "--no-lockscreen", "--no-kactivities",

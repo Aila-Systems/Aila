@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run xdotool xmodmap timeout python3
+require_example_commands GUI xvfb-run dbus-run-session xdotool xmodmap timeout python3
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native/aila build --manifest-path packages/gui/aila.toml
@@ -17,7 +17,7 @@ grep -Fxq 'uncaught exception: -19' "$work/no-display.err"
 
 for mode in --pixel-window-probe --pixel-window-probe-150; do
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-        timeout 30s xvfb-run -a packages/gui/target/debug/gui "$mode" \
+        timeout 30s native/xvfb-gui.sh -a packages/gui/target/debug/gui "$mode" \
         > "$work/window.out" 2> "$work/window.err"
     [ ! -s "$work/window.err" ]
     grep -Fxq 'PIXEL WINDOW PASS' "$work/window.out"
@@ -25,7 +25,7 @@ for mode in --pixel-window-probe --pixel-window-probe-150; do
 done
 
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-    timeout 20s xvfb-run -a sh -c '
+    timeout 20s native/xvfb-gui.sh -a sh -c '
     set -eu
     packages/gui/target/debug/gui --pixel-window-input > "$1/input.out" 2> "$1/input.err" &
     process=$!
@@ -44,7 +44,7 @@ grep -Fxq 'PIXEL INPUT PASS' "$work/input.out"
 printf 'PASS GUI pixel window events: scaled pointer, Cyrillic commit, external clipboard, Escape\n'
 
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-    timeout 20s xvfb-run -a sh -c '
+    timeout 20s native/xvfb-gui.sh -a sh -c '
     set -eu
     packages/gui/target/debug/gui --pixel-window-drag-probe > "$1/drag.out" 2> "$1/drag.err" &
     process=$!
@@ -62,7 +62,7 @@ cmp -s "$work/drag.expected" "$work/drag.out"
 printf 'PASS GUI pixel window drag requests: one native action per click\n'
 
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-    timeout 20s xvfb-run -a packages/gui/target/debug/gui --pixel-window-close \
+    timeout 20s native/xvfb-gui.sh -a packages/gui/target/debug/gui --pixel-window-close \
     > "$work/close.out" 2> "$work/close.err"
 [ ! -s "$work/close.err" ]
 grep -Fxq 'PIXEL INPUT PASS' "$work/close.out"
@@ -193,14 +193,14 @@ AILA
 native/aila build --manifest-path "$work/probe/aila.toml"
 probe="$work/probe/target/debug/pixel-window-check"
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-    timeout 20s xvfb-run -a "$probe" > "$work/timer.out" 2> "$work/timer.err"
+    timeout 20s native/xvfb-gui.sh -a "$probe" > "$work/timer.out" 2> "$work/timer.err"
 [ ! -s "$work/timer.err" ]
 grep -Fxq 'PIXEL TIMER PASS' "$work/timer.out"
 printf 'PASS GUI pixel window timers: one shot, cancel, close and reopen\n'
 
 printf '<dead_acute> <e> : "é"\n' > "$work/compose"
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-simple \
-    LC_ALL=C.UTF-8 XCOMPOSEFILE="$work/compose" timeout 20s xvfb-run -a sh -c '
+    LC_ALL=C.UTF-8 XCOMPOSEFILE="$work/compose" timeout 20s native/xvfb-gui.sh -a sh -c '
     set -eu
     "$2" compose > "$1/ime.out" 2> "$1/ime.err" &
     process=$!
@@ -220,7 +220,7 @@ for scale in 100 150; do
     if [ "$scale" = 150 ]; then mode=wheel-150; fi
     position=$((40 * scale / 100))
     if ! env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-        timeout 20s xvfb-run -a sh -c '
+        timeout 20s native/xvfb-gui.sh -a sh -c '
         set -eu
         "$1" "$2" > "$3/wheel.out" 2> "$3/wheel.err" &
         process=$!

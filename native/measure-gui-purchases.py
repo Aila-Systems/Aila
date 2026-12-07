@@ -84,7 +84,7 @@ def measure(binary, directory, count, scale, environment, frames=DEFAULT_FRAMES,
     pid_file = directory / "process.pid"
     option = "--measure" if scale == 100 else "--measure-150"
     timeout = max(120, (frames + WARMUP_FRAMES) // 2)
-    command = ["timeout", f"{timeout}s", "xvfb-run", "-a", "-s", "-screen 0 1600x1000x24",
+    command = ["timeout", f"{timeout}s", ROOT / "native/xvfb-gui.sh", "-a", "-s", "-screen 0 1600x1000x24",
                "/usr/bin/time", "-f", "%M", "-o", str(rss),
                "sh", "-c", 'printf "%s\\n" "$$" > "$1"; shift; exec "$@"', "sh", str(pid_file),
                str(binary), option, str(count), str(frames)]

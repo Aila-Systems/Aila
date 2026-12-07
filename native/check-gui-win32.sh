@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands 'GUI Win32' "${MINGW_CC:-x86_64-w64-mingw32-gcc}" wine64 wineserver xvfb-run xdotool timeout realpath
+require_example_commands 'GUI Win32' "${MINGW_CC:-x86_64-w64-mingw32-gcc}" wine64 wineserver xvfb-run dbus-run-session xdotool timeout realpath
 sysroot=${AILA_MINGW_SYSROOT:-/usr/x86_64-w64-mingw32/sys-root/mingw}
 [ -r "$sysroot/include/ffi.h" ] && [ -r "$sysroot/lib/libffi.a" ] ||
     skip_example_check 'GUI Win32' 'set AILA_MINGW_SYSROOT to the MinGW-w64 libffi installation'
@@ -39,7 +39,7 @@ native/aila build --manifest-path "$package/aila.toml" --target "$target" --rele
 binary=$(realpath "$package/target/$target/release/win-window.exe")
 test -f "${binary%/*}/libpixel-window.dll"
 test ! -e "${binary%/*}/libpixel-window.so"
-if ! timeout 90s xvfb-run -a -s '-screen 0 1280x900x24' sh -c '
+if ! timeout 90s native/xvfb-gui.sh -a -s '-screen 0 1280x900x24' sh -c '
     set -eu
     export WINEPREFIX="$1/wine" WINEDEBUG=-all WINEDLLOVERRIDES=winemenubuilder.exe=d
     run=$1

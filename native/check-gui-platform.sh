@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI "${CC:-cc}" pkg-config Xvfb xvfb-run xdotool timeout
+require_example_commands GUI "${CC:-cc}" pkg-config Xvfb xvfb-run dbus-run-session xdotool timeout
 pkg-config --exists gtk+-3.0 || skip_example_check GUI 'GTK development files are missing'
 
 work=$(mktemp -d)
@@ -33,7 +33,7 @@ int main(int argc, char **argv)
 }
 C
 ${CC:-cc} "$work/input.c" -o "$work/input" $(pkg-config --cflags --libs gtk+-3.0)
-timeout 20s xvfb-run -a sh -c '
+timeout 20s native/xvfb-gui.sh -a sh -c '
     set -eu
     GDK_BACKEND=x11 "$1/input" > "$1/actual" 2> "$1/error" &
     process=$!

@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run xdotool import magick timeout cmp python3 stat
+require_example_commands GUI xvfb-run dbus-run-session xdotool import magick timeout cmp python3 stat
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native/aila build --manifest-path examples/gui-purchases/aila.toml --target-dir "$work/build"
@@ -25,7 +25,7 @@ PY
     env -u DISPLAY -u WAYLAND_DISPLAY "$program" "--png$suffix" "$run/start.png"
     magick "$run/start.png" -depth 8 rgba:- > "$run/start.rgba"
     if ! env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-        timeout 120s xvfb-run -a -s '-screen 0 1600x1000x24' sh -c '
+        timeout 120s native/xvfb-gui.sh -a -s '-screen 0 1600x1000x24' sh -c '
         set -eu
         run=$3
         scale=$4

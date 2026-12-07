@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run xdotool import magick timeout cmp
+require_example_commands GUI xvfb-run dbus-run-session xdotool import magick timeout cmp
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -15,7 +15,7 @@ for scale in 100 150; do
     mode=--window
     if [ "$scale" = 150 ]; then mode=--window-150; fi
     if ! env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-        timeout 65s xvfb-run -a -s '-screen 0 1600x1000x24' sh -s -- \
+        timeout 65s native/xvfb-gui.sh -a -s '-screen 0 1600x1000x24' sh -s -- \
         "$program" "$mode" "$run" "$scale" <<'SH'
 set -eu
 run=$3

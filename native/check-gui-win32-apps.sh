@@ -17,7 +17,6 @@ export AILA_MINGW_SYSROOT="$sysroot" CPATH="$fonts/include${CPATH:+:$CPATH}"
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-mkdir -m 700 "$work/runtime"
 mkdir "$work/config" "$work/fonts" "$work/cache"
 for style in 'DejaVu Sans:style=Book' 'DejaVu Sans:style=Bold'; do
     cp "$(fc-match -f '%{file}' "$style")" "$work/fonts/"
@@ -33,14 +32,12 @@ editor=$(realpath "$work/gui-form-editor/$target/release/gui-form-editor.exe")
 python3 - "$work" "$fonts/bin" "${report%/*}" "${editor%/*}" <<'PY'
 from pathlib import Path
 import re
-import runpy
 import shutil
 import subprocess
 import sys
 from xml.sax.saxutils import escape
 
 work, runtime, *bundles = map(Path, sys.argv[1:])
-work.joinpath('dbus.conf').write_text(runpy.run_path('native/measure-gui-wheel.py')['PRIVATE_BUS'])
 work.joinpath('fonts.conf').write_text(
     '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd"><fontconfig>'
     f'<dir>Z:{escape(str(work / "fonts"))}</dir><cachedir>Z:{escape(str(work / "cache"))}</cachedir>'
@@ -67,10 +64,9 @@ for bundle in bundles:
         assert not (bundle / f'{name}.so').exists(), bundle
 PY
 
-if ! env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
-    XDG_RUNTIME_DIR="$work/runtime" XDG_CONFIG_HOME="$work/config" GTK_USE_PORTAL=0 \
+if ! env XDG_CONFIG_HOME="$work/config" \
     WINEPREFIX="$work/wine" WINEDEBUG=-all WINEDLLOVERRIDES='winemenubuilder.exe=d;mscoree,mshtml=' \
-    dbus-run-session --config-file="$work/dbus.conf" -- timeout 105s xvfb-run -a -s '-screen 0 1600x1000x24' \
+    timeout 105s native/xvfb-gui.sh -a -s '-screen 0 1600x1000x24' \
     sh -s -- "$work" "$report" "$editor" "$PWD/native/check-gui-clipboard.py" <<'SH'
 set -eu
 work=$1

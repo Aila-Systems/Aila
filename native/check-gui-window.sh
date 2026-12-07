@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI Xvfb xvfb-run xdotool import magick python3 timeout cmp
+require_example_commands GUI Xvfb xvfb-run dbus-run-session xdotool import magick python3 timeout cmp
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native/aila build --manifest-path packages/gui/aila.toml --target-dir "$work/build"
@@ -27,7 +27,7 @@ for scale in 100 150; do
     fi
     magick "$run/headless.png" -depth 8 rgba:- > "$run/headless.rgba"
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-        timeout 30s xvfb-run -a -s '-screen 0 1280x800x24' sh -c '
+        timeout 30s native/xvfb-gui.sh -a -s '-screen 0 1280x800x24' sh -c '
         set -eu
         program=$1
         mode=$2
@@ -67,7 +67,7 @@ for scale in 100 150; do
     printf 'PASS GUI window %s%%: exact RGBA, Cyrillic input, clipboard, timer, pointer and reopen\n' "$scale"
 done
 
-env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 timeout 20s xvfb-run -a sh -c '
+env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 timeout 20s native/xvfb-gui.sh -a sh -c '
     set -eu
     "$1" --window > "$2/forced.out" 2> "$2/forced.err" &
     process=$!

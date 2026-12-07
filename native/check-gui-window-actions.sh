@@ -6,12 +6,11 @@ require_example_commands GUI xvfb-run xdotool xprop kwin_wayland Xwayland dbus-r
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-mkdir -m 700 "$work/runtime" "$work/config" "$work/cache" "$work/data" "$work/state" "$work/forms"
+mkdir -m 700 "$work/config" "$work/cache" "$work/data" "$work/state" "$work/forms"
 native/aila build --manifest-path examples/gui-form-editor/aila.toml --target-dir "$work/build"
-export XDG_RUNTIME_DIR="$work/runtime" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache"
+export XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache"
 export XDG_DATA_HOME="$work/data" XDG_STATE_HOME="$work/state"
 export LIBGL_ALWAYS_SOFTWARE=1 AILA_WM_PROBE_DIR="$work"
-unset WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
 
 cat > "$work/actions" <<'SH'
 #!/bin/sh
@@ -113,10 +112,10 @@ printf 'PASS XWayland keyboard close through KWin\n'
 SH
 chmod +x "$work/actions"
 
-if ! timeout 45s xvfb-run -a -s '-screen 0 1700x1100x24' sh -c '
+if ! timeout 45s native/xvfb-gui.sh -a -s '-screen 0 1700x1100x24' sh -c '
     export QT_QPA_PLATFORM=xcb AILA_WM_OUTER_DISPLAY="$DISPLAY"
-    exec dbus-run-session -- kwin_wayland --x11-display "$DISPLAY" --socket aila-wm-chrome \
-        --width 1500 --height 1000 --xwayland --no-lockscreen --no-kactivities --exit-with-session "$1"
+    exec kwin_wayland --x11-display "$DISPLAY" --socket aila-wm-chrome \
+        --width 1500 --height 1000 --xwayland --no-lockscreen --no-kactivities --inputmethod /usr/bin/true --exit-with-session "$1"
 ' sh "$work/actions" > "$work/kwin.log" 2>&1 ||
     ! grep -Fxq 'PASS XWayland keyboard close through KWin' "$work/kwin.log"; then
     cat "$work/kwin.log" "$work/app-x11.err" >&2

@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run xdotool import magick timeout cmp
+require_example_commands GUI xvfb-run dbus-run-session xdotool import magick timeout cmp
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native/aila build --manifest-path examples/gui-grid/aila.toml --target-dir "$work/build"
@@ -27,7 +27,7 @@ for scale in 100 150; do
         exit 1
     fi
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-        timeout 40s xvfb-run -a -s '-screen 0 1600x1000x24' sh -c '
+        timeout 40s native/xvfb-gui.sh -a -s '-screen 0 1600x1000x24' sh -c '
         set -eu
         run=$3
         "$1" "$2" > "$run/output" 2> "$run/error" &

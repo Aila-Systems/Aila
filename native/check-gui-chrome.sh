@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run xdotool import identify magick timeout
+require_example_commands GUI xvfb-run dbus-run-session xdotool import identify magick timeout
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 native/aila build --manifest-path packages/gui/aila.toml
@@ -26,7 +26,7 @@ for scale in 100 150; do
     packages/gui/target/debug/gui "$work/headless.png" "$png"
     [ "$(identify -format '%wx%h' "$work/headless.png")" = "${width}x${height}" ]
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-        timeout 20s xvfb-run -a -s '-screen 0 1920x1080x24' sh -c '
+        timeout 20s native/xvfb-gui.sh -a -s '-screen 0 1920x1080x24' sh -c '
         set -eu
         packages/gui/target/debug/gui "$2" > "$1/window.out" 2> "$1/window.err" &
         process=$!
@@ -58,7 +58,7 @@ for scale in 100 150; do
         resized_close_y=24
     fi
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-        timeout 20s xvfb-run -a -s '-screen 0 1920x1080x24' sh -c '
+        timeout 20s native/xvfb-gui.sh -a -s '-screen 0 1920x1080x24' sh -c '
         set -eu
         packages/gui/target/debug/gui "$2" > "$1/resize.out" 2> "$1/resize.err" &
         process=$!
