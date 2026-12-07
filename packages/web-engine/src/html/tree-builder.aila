@@ -1,7 +1,7 @@
 import { appendByte, appendBytes, appendBytesRange, byteAt, byteLength, freeze } from "std/bytes";
 import { I64List } from "std/collections";
-import { DomAttributeNamespace, DomNamespace, HtmlDocument } from "../dom/document.aila";
-import { closesHtmlParagraph, htmlHeading, htmlHeadVoid, htmlVoid } from "./element-rules.aila";
+import { DomAttributeNamespace, DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
+import { closesHtmlParagraph, disablesHtmlFrameset, htmlHeading, htmlHeadVoid, htmlVoid } from "./element-rules.aila";
 import { foreignAttributeNamespace, foreignHtmlStart, svgAttributeName, svgElementName } from "./foreign-rules.aila";
 import { htmlAsciiEqual, htmlSpace } from "./input.aila";
 import { tableCell, tableContainer, tableGroupStart, tableIgnoredEnd, tableSection, tableStructure } from "./table-rules.aila";
@@ -9,7 +9,8 @@ import { HtmlTextMode, HtmlTokenKind, HtmlTokenizer } from "./tokenizer.aila";
 
 enum InsertionMode {
     Initial, BeforeHtml, BeforeHead, InHead, AfterHead, InBody, Text, AfterBody, AfterHtml,
-    InTable, InCaption, InColumnGroup, InTableBody, InRow, InCell, InTemplate
+    InTable, InCaption, InColumnGroup, InTableBody, InRow, InCell, InTemplate,
+    InFrameset, AfterFrameset, AfterFramesetDocument
 }
 
 record InsertionLocation { parent: i64; before: i64; }
@@ -58,6 +59,18 @@ function allHtmlSpace(text: Bytes) -> bool {
     return true;
 }
 
+function htmlWhitespace(text: Bytes) -> Bytes {
+    if (allHtmlSpace(text)) { return text; }
+    const result = Buffer.bytes(byteLength(text));
+    let index = 0;
+    while (index < byteLength(text)) {
+        const byte = byteAt(text, index);
+        if (htmlSpace(byte)) { appendByte(use result, byte); }
+        index = index + 1;
+    }
+    return freeze(give result);
+}
+
 function htmlScopeBoundary(name: Bytes) -> bool {
     return name === Bytes("table") || name === Bytes("template") || name === Bytes("caption")
         || name === Bytes("object") || name === Bytes("applet") || name === Bytes("marquee") || tableCell(name);
@@ -78,6 +91,10 @@ class HtmlTreeBuilder {
     skipLeadingLineFeed: bool;
     foster: bool;
     tableText: Bytes;
+    fragmentContext: i64;
+    fragmentTarget: i64;
+    scripting: bool;
+    framesetOk: bool;
 
     init(source: Bytes, capacity: i64) {
         const tokenizer = new HtmlTokenizer(source);
@@ -96,10 +113,19 @@ class HtmlTreeBuilder {
         self.skipLeadingLineFeed = false;
         self.foster = false;
         self.tableText = Bytes("");
+        self.fragmentContext = -1;
+        self.fragmentTarget = -1;
+        self.scripting = true;
+        self.framesetOk = true;
     }
 
     method current(view self) -> i64 {
         return self.openElements.at(self.openElements.length() - 1);
+    }
+
+    method adjustedCurrent(view self) -> i64 {
+        if (self.fragmentContext >= 0 && self.openElements.length() === 1) { return self.fragmentContext; }
+        return self.current();
     }
 
     method whitespacePrefix(use self, use doc: HtmlDocument, parent: i64) -> bool {
@@ -109,13 +135,16 @@ class HtmlTreeBuilder {
             boundary = boundary + 1;
         }
         if (parent >= 0 && boundary > 0) {
-            (use doc).appendText(parent, span(self.pendingText, 0, boundary));
+            let target = parent;
+            if (self.fragmentTarget >= 0 && parent === self.html) { target = self.fragmentTarget; }
+            (use doc).appendText(target, span(self.pendingText, 0, boundary));
         }
         self.pendingText = span(self.pendingText, boundary, length);
         return boundary === length;
     }
 
     method attributes(view self, use doc: HtmlDocument, node: i64) {
+        if (node < 0 || doc.kind(node) !== DomKind.Element) { return; }
         const namespace = doc.namespace(node);
         let index = 0;
         while (index < self.tokenizer.attributeCount()) {
@@ -140,6 +169,16 @@ class HtmlTreeBuilder {
         return -1;
     }
 
+    method hiddenInput(view self) -> bool {
+        const type = self.tokenAttribute(Bytes("type"));
+        return type >= 0 && htmlAsciiEqual(self.tokenizer.attributeValue(type), Bytes("hidden"));
+    }
+
+    method rootInsertionParent(view self) -> i64 {
+        if (self.fragmentTarget >= 0) { return self.fragmentTarget; }
+        return self.html;
+    }
+
     method insertionLocation(view self, view doc: HtmlDocument, parent: i64) -> InsertionLocation {
         if (self.foster && doc.namespace(parent) === DomNamespace.Html && tableContainer(doc.name(parent))) {
             let index = self.openElements.length() - 1;
@@ -150,13 +189,19 @@ class HtmlTreeBuilder {
                 if (doc.namespace(node) === DomNamespace.Html && doc.name(node) === Bytes("table")) {
                     const tableParent = doc.parent(node);
                     if (tableParent >= 0) { return InsertionLocation { parent: tableParent, before: node }; }
-                    return InsertionLocation { parent: self.openElements.at(index - 1), before: -1 };
+                    let previous = self.openElements.at(index - 1);
+                    if (self.fragmentTarget >= 0 && previous === self.html) { previous = self.fragmentTarget; }
+                    return InsertionLocation { parent: previous, before: -1 };
                 }
                 index = index - 1;
             }
+            return InsertionLocation { parent: self.rootInsertionParent(), before: -1 };
         }
         const content = doc.templateContent(parent);
         if (content >= 0) { return InsertionLocation { parent: content, before: -1 }; }
+        if (self.fragmentTarget >= 0 && parent === self.html) {
+            return InsertionLocation { parent: self.fragmentTarget, before: -1 };
+        }
         return InsertionLocation { parent: parent, before: -1 };
     }
 
@@ -183,7 +228,7 @@ class HtmlTreeBuilder {
 
     method close(use self, view doc: HtmlDocument, name: Bytes) -> bool {
         let index = self.openElements.length() - 1;
-        while (index >= 2) {
+        while (index >= 1) {
             const node = self.openElements.at(index);
             if (doc.namespace(node) === DomNamespace.Html) {
                 const open = doc.name(node);
@@ -192,7 +237,7 @@ class HtmlTreeBuilder {
             }
             index = index - 1;
         }
-        if (index < 2) { return false; }
+        if (index < 1) { return false; }
         while (self.openElements.length() > index) { (use self.openElements).pop(); }
         return true;
     }
@@ -206,7 +251,7 @@ class HtmlTreeBuilder {
         self.form = -1;
         if (form < 0) { return; }
         let index = self.openElements.length() - 1;
-        while (index >= 2) {
+        while (index >= 1) {
             const node = self.openElements.at(index);
             if (node === form) {
                 (use self.openElements).remove(index);
@@ -219,7 +264,7 @@ class HtmlTreeBuilder {
 
     method closeListItem(use self, view doc: HtmlDocument, name: Bytes) {
         let index = self.openElements.length() - 1;
-        while (index >= 2) {
+        while (index >= 1) {
             const open = doc.name(self.openElements.at(index));
             if (open === name || (name !== Bytes("li") && (open === Bytes("dt") || open === Bytes("dd")))) {
                 while (self.openElements.length() > index) { (use self.openElements).pop(); }
@@ -288,6 +333,7 @@ class HtmlTreeBuilder {
             const node = self.element(use doc, parent, DomNamespace.Html, name, true);
             (use self.openElements).append(node);
             (use self.templateModes).append(InsertionMode.InTemplate);
+            self.framesetOk = false;
             self.mode = InsertionMode.InTemplate;
             return true;
         }
@@ -303,7 +349,7 @@ class HtmlTreeBuilder {
             (use self).rawElement(use doc, parent, name, HtmlTextMode.ScriptData);
             return true;
         }
-        if (name === Bytes("style") || name === Bytes("noscript") || name === Bytes("noframes")) {
+        if (name === Bytes("style") || (name === Bytes("noscript") && self.scripting) || name === Bytes("noframes")) {
             (use self).rawElement(use doc, parent, name, HtmlTextMode.RawText);
             return true;
         }
@@ -330,6 +376,12 @@ class HtmlTreeBuilder {
         return closingHead;
     }
 
+    method openFrameset(use self, use doc: HtmlDocument) {
+        const node = self.element(use doc, self.current(), DomNamespace.Html, Bytes("frameset"), true);
+        (use self.openElements).append(node);
+        self.mode = InsertionMode.InFrameset;
+    }
+
     method afterHead(use self, use doc: HtmlDocument, kind: HtmlTokenKind) -> bool {
         if (kind === HtmlTokenKind.Doctype) { return true; }
         if (kind === HtmlTokenKind.Text && (use self).whitespacePrefix(use doc, self.html)) { return true; }
@@ -340,6 +392,10 @@ class HtmlTreeBuilder {
         const name = self.tokenizer.name();
         if (kind === HtmlTokenKind.StartTag) {
             if (name === Bytes("html")) { self.attributes(use doc, self.html); return true; }
+            if (name === Bytes("frameset")) {
+                (use self).openFrameset(use doc);
+                return true;
+            }
             if (name === Bytes("head") || (use self).headStart(use doc, self.head, name)) { return true; }
         }
         if (kind === HtmlTokenKind.EndTag && name !== Bytes("body")
@@ -347,6 +403,7 @@ class HtmlTreeBuilder {
         const observed = kind === HtmlTokenKind.StartTag && name === Bytes("body");
         self.body = self.element(use doc, self.html, DomNamespace.Html, Bytes("body"), observed);
         (use self.openElements).append(self.body);
+        self.framesetOk = !observed;
         self.mode = InsertionMode.InBody;
         return observed;
     }
@@ -354,13 +411,36 @@ class HtmlTreeBuilder {
     method bodyStart(use self, use doc: HtmlDocument, name: Bytes) {
         if (name === Bytes("body") || name === Bytes("html")) {
             if (self.templateModes.length() === 0) {
-                if (name === Bytes("body")) { self.attributes(use doc, self.body); }
+                if (name === Bytes("body")) {
+                    if (self.body >= 0) { self.framesetOk = false; }
+                    self.attributes(use doc, self.body);
+                }
                 else { self.attributes(use doc, self.html); }
             }
             return;
         }
+        if (name === Bytes("frameset")) {
+            if (self.framesetOk && self.body >= 0 && self.openElements.length() >= 2
+                && self.openElements.at(1) === self.body && self.templateModes.length() === 0) {
+                (use doc).detach(self.body);
+                self.body = -1;
+                while (self.openElements.length() > 1) { (use self.openElements).pop(); }
+                (use self).openFrameset(use doc);
+            }
+            return;
+        }
         if (name === Bytes("head") || (use self).headStart(use doc, self.current(), name)) { return; }
-        if (tableStructure(name) || name === Bytes("frame") || name === Bytes("frameset")) { return; }
+        if (tableStructure(name) || name === Bytes("frame")) { return; }
+        if (name === Bytes("select") || name === Bytes("input")) {
+            if (self.fragmentContext >= 0 && doc.namespace(self.fragmentContext) === DomNamespace.Html
+                && doc.name(self.fragmentContext) === Bytes("select")) { return; }
+            if ((use self).close(view doc, Bytes("select")) && name === Bytes("select")) { return; }
+        }
+        if ((name === Bytes("option") || name === Bytes("optgroup"))
+            && doc.namespace(self.current()) === DomNamespace.Html && doc.name(self.current()) === Bytes("option")) {
+            (use self.openElements).pop();
+        }
+        if (disablesHtmlFrameset(name) || (name === Bytes("input") && !self.hiddenInput())) { self.framesetOk = false; }
         const trackForm = name === Bytes("form") && self.templateModes.length() === 0;
         if (trackForm && self.form >= 0) { return; }
         if (closesHtmlParagraph(name) && (name !== Bytes("table") || !doc.quirksMode())) {
@@ -396,7 +476,9 @@ class HtmlTreeBuilder {
     method bodyToken(use self, use doc: HtmlDocument, kind: HtmlTokenKind) -> bool {
         if (kind === HtmlTokenKind.Text) {
             const location = self.insertionLocation(view doc, self.current());
-            (use doc).insertTextBefore(location.parent, location.before, normalizedNulls(self.pendingText, false));
+            const text = normalizedNulls(self.pendingText, false);
+            if (!allHtmlSpace(text)) { self.framesetOk = false; }
+            (use doc).insertTextBefore(location.parent, location.before, text);
         } else if (kind === HtmlTokenKind.Comment) {
             self.comment(use doc, self.current());
         } else if (kind === HtmlTokenKind.StartTag) {
@@ -404,11 +486,12 @@ class HtmlTreeBuilder {
         } else if (kind === HtmlTokenKind.EndTag) {
             const name = self.tokenizer.name();
             if (name === Bytes("body") || name === Bytes("html")) {
-                if (self.templateModes.length() > 0) { return true; }
+                if (self.templateModes.length() > 0 || self.body < 0) { return true; }
                 self.mode = InsertionMode.AfterBody;
                 return name === Bytes("body");
             }
             if (name === Bytes("br")) {
+                self.framesetOk = false;
                 self.element(use doc, self.current(), DomNamespace.Html, name, false);
             } else if (name === Bytes("form")) {
                 (use self).closeForm(view doc);
@@ -455,6 +538,7 @@ class HtmlTreeBuilder {
             }
             index = index - 1;
         }
+        if (opening && self.fragmentContext >= 0) { return 0; }
         return -1;
     }
 
@@ -464,11 +548,12 @@ class HtmlTreeBuilder {
 
     method resetInsertionMode(use self, view doc: HtmlDocument) {
         let index = self.openElements.length() - 1;
-        while (index >= 1) {
-            const node = self.openElements.at(index);
+        while (index >= 0) {
+            let node = self.openElements.at(index);
+            if (index === 0 && self.fragmentContext >= 0) { node = self.fragmentContext; }
             if (doc.namespace(node) === DomNamespace.Html) {
                 const name = doc.name(node);
-                if (tableCell(name)) { self.mode = InsertionMode.InCell; return; }
+                if (index > 0 && tableCell(name)) { self.mode = InsertionMode.InCell; return; }
                 if (name === Bytes("tr")) { self.mode = InsertionMode.InRow; return; }
                 if (tableSection(name)) { self.mode = InsertionMode.InTableBody; return; }
                 if (name === Bytes("caption")) { self.mode = InsertionMode.InCaption; return; }
@@ -478,13 +563,18 @@ class HtmlTreeBuilder {
                     self.mode = self.templateModes.at(self.templateModes.length() - 1);
                     return;
                 }
-                if (name === Bytes("head")) { self.mode = InsertionMode.InHead; return; }
-                if (name === Bytes("body")) { break; }
+                if (name === Bytes("head") && index > 0) { self.mode = InsertionMode.InHead; return; }
+                if (name === Bytes("body")) { self.mode = InsertionMode.InBody; return; }
+                if (name === Bytes("frameset")) { self.mode = InsertionMode.InFrameset; return; }
+                if (name === Bytes("html")) {
+                    self.mode = InsertionMode.BeforeHead;
+                    if (self.head >= 0) { self.mode = InsertionMode.AfterHead; }
+                    return;
+                }
             }
             index = index - 1;
         }
         self.mode = InsertionMode.InBody;
-        if (self.body < 0) { self.mode = InsertionMode.AfterHead; }
     }
 
     method openTableChild(use self, use doc: HtmlDocument, context: i64, name: Bytes, observed: bool, mode: InsertionMode) {
@@ -513,6 +603,7 @@ class HtmlTreeBuilder {
         self.tableText = Bytes("");
         if (allHtmlSpace(text)) { (use doc).appendText(self.current(), text); }
         else {
+            self.framesetOk = false;
             self.foster = true;
             const location = self.insertionLocation(view doc, self.current());
             (use doc).insertTextBefore(location.parent, location.before, text);
@@ -551,12 +642,9 @@ class HtmlTreeBuilder {
                 if (!inTemplate) { self.form = form; }
                 return true;
             }
-            if (name === Bytes("input")) {
-                const type = self.tokenAttribute(Bytes("type"));
-                if (type >= 0 && htmlAsciiEqual(self.tokenizer.attributeValue(type), Bytes("hidden"))) {
-                    self.element(use doc, self.current(), DomNamespace.Html, name, true);
-                    return true;
-                }
+            if (name === Bytes("input") && self.hiddenInput()) {
+                self.element(use doc, self.current(), DomNamespace.Html, name, true);
+                return true;
             }
             if (name === Bytes("caption") || name === Bytes("colgroup") || name === Bytes("col")
                 || tableSection(name) || name === Bytes("tr") || tableCell(name)) {
@@ -693,13 +781,14 @@ class HtmlTreeBuilder {
         return kind === HtmlTokenKind.EndTag && name === Bytes("colgroup");
     }
 
-    method closeTemplate(use self, view doc: HtmlDocument) {
+    method closeTemplate(use self, view doc: HtmlDocument) -> bool {
         let index = self.openElements.length() - 1;
         while (index >= 1 && doc.templateContent(self.openElements.at(index)) < 0) { index = index - 1; }
-        if (index < 1) { return; }
+        if (index < 1) { return false; }
         (use self).trimStack(index);
         (use self.templateModes).pop();
         (use self).resetInsertionMode(view doc);
+        return true;
     }
 
     method inTemplate(use self, use doc: HtmlDocument, kind: HtmlTokenKind) -> bool {
@@ -727,11 +816,41 @@ class HtmlTreeBuilder {
         }
         if (kind === HtmlTokenKind.Text && (use self).whitespacePrefix(use doc, self.current())) { return true; }
         if (kind === HtmlTokenKind.EndTag && self.tokenizer.name() === Bytes("html")) {
-            self.mode = InsertionMode.AfterHtml;
+            if (self.fragmentContext < 0) { self.mode = InsertionMode.AfterHtml; }
             return true;
         }
         self.mode = InsertionMode.InBody;
         return false;
+    }
+
+    method framesetToken(use self, use doc: HtmlDocument, kind: HtmlTokenKind) -> bool {
+        if (kind === HtmlTokenKind.Text) {
+            const location = self.insertionLocation(view doc, self.current());
+            (use doc).appendText(location.parent, htmlWhitespace(self.pendingText));
+        } else if (kind === HtmlTokenKind.Comment) {
+            let parent = self.current();
+            if (self.mode === InsertionMode.AfterFramesetDocument) { parent = doc.root(); }
+            self.comment(use doc, parent);
+        } else if (kind === HtmlTokenKind.StartTag) {
+            const name = self.tokenizer.name();
+            if (name === Bytes("html")) { self.attributes(use doc, self.html); }
+            else if (name === Bytes("noframes")) { (use self).headStart(use doc, self.current(), name); }
+            else if (self.mode === InsertionMode.InFrameset) {
+                if (name === Bytes("frameset")) { (use self).openFrameset(use doc); }
+                else if (name === Bytes("frame")) { self.element(use doc, self.current(), DomNamespace.Html, name, true); }
+            }
+        } else if (kind === HtmlTokenKind.EndTag) {
+            const name = self.tokenizer.name();
+            if (self.mode === InsertionMode.InFrameset && name === Bytes("frameset") && self.openElements.length() > 1) {
+                (use self.openElements).pop();
+                if (self.fragmentContext < 0 && doc.name(self.current()) !== Bytes("frameset")) {
+                    self.mode = InsertionMode.AfterFrameset;
+                }
+            } else if (self.mode === InsertionMode.AfterFrameset && name === Bytes("html")) {
+                self.mode = InsertionMode.AfterFramesetDocument;
+            }
+        }
+        return true;
     }
 
     method consumeHtml(use self, use doc: HtmlDocument, kind: HtmlTokenKind) -> bool {
@@ -741,8 +860,7 @@ class HtmlTreeBuilder {
                 return true;
             }
             if (kind === HtmlTokenKind.Eof) {
-                (use self).closeTemplate(view doc);
-                return false;
+                return !(use self).closeTemplate(view doc);
             }
         }
         if (self.mode === InsertionMode.Initial) { return (use self).initial(use doc, kind); }
@@ -766,6 +884,8 @@ class HtmlTreeBuilder {
         if (self.mode === InsertionMode.InCaption) { return (use self).inCaption(use doc, kind); }
         if (self.mode === InsertionMode.InColumnGroup) { return (use self).inColumnGroup(use doc, kind); }
         if (self.mode === InsertionMode.InTemplate) { return (use self).inTemplate(use doc, kind); }
+        if (self.mode === InsertionMode.InFrameset || self.mode === InsertionMode.AfterFrameset
+            || self.mode === InsertionMode.AfterFramesetDocument) { return (use self).framesetToken(use doc, kind); }
         return (use self).afterBody(use doc, kind);
     }
 
@@ -793,7 +913,7 @@ class HtmlTreeBuilder {
         if (self.openElements.length() === 0 || self.mode === InsertionMode.Text || kind === HtmlTokenKind.Eof) {
             return false;
         }
-        const current = self.current();
+        const current = self.adjustedCurrent();
         const namespace = doc.namespace(current);
         if (namespace === DomNamespace.Html) { return false; }
         if (kind === HtmlTokenKind.StartTag || kind === HtmlTokenKind.Text) {
@@ -810,7 +930,10 @@ class HtmlTreeBuilder {
     method foreignToken(use self, use doc: HtmlDocument, kind: HtmlTokenKind) -> bool {
         const current = self.current();
         if (kind === HtmlTokenKind.Text) {
-            (use doc).appendText(current, normalizedNulls(self.pendingText, true));
+            const location = self.insertionLocation(view doc, current);
+            const text = normalizedNulls(self.pendingText, true);
+            if (!allHtmlSpace(text)) { self.framesetOk = false; }
+            (use doc).insertTextBefore(location.parent, location.before, text);
             return true;
         }
         if (kind === HtmlTokenKind.Comment) {
@@ -823,14 +946,14 @@ class HtmlTreeBuilder {
             || self.tokenAttribute(Bytes("face")) >= 0 || self.tokenAttribute(Bytes("size")) >= 0);
         if ((kind === HtmlTokenKind.StartTag && (foreignHtmlStart(name) || fontBreakout))
             || (kind === HtmlTokenKind.EndTag && (name === Bytes("br") || name === Bytes("p")))) {
-            while (doc.namespace(self.current()) !== DomNamespace.Html
+            while (self.openElements.length() > 1 && doc.namespace(self.current()) !== DomNamespace.Html
                 && !self.htmlPoint(view doc, self.current()) && !self.mathTextPoint(view doc, self.current())) {
                 (use self.openElements).pop();
             }
             return false;
         }
         if (kind === HtmlTokenKind.StartTag) {
-            const namespace = doc.namespace(current);
+            const namespace = doc.namespace(self.adjustedCurrent());
             let localName = name;
             if (namespace === DomNamespace.Svg) { localName = svgElementName(name); }
             const node = self.element(use doc, current, namespace, localName, true);
@@ -855,9 +978,43 @@ class HtmlTreeBuilder {
         return (use self).consumeHtml(use doc, kind);
     }
 
+    public method startFragment(use self, use doc: HtmlDocument, context: i64, scripting: bool) -> i64 {
+        if (doc.kind(context) !== DomKind.Element) { throw -22; }
+        self.html = doc.root();
+        self.fragmentContext = context;
+        self.fragmentTarget = (use doc).createFragment();
+        self.scripting = scripting;
+        (use self.openElements).append(self.html);
+
+        if (doc.namespace(context) === DomNamespace.Html) {
+            const name = doc.name(context);
+            if (name === Bytes("template")) { (use self.templateModes).append(InsertionMode.InTemplate); }
+            if (name === Bytes("title") || name === Bytes("textarea")) {
+                (use self.tokenizer).enterText(HtmlTextMode.RcData, Bytes(""));
+            } else if (name === Bytes("script")) {
+                (use self.tokenizer).enterText(HtmlTextMode.ScriptData, Bytes(""));
+            } else if (name === Bytes("plaintext")) {
+                (use self.tokenizer).enterText(HtmlTextMode.PlainText, Bytes(""));
+            } else if (name === Bytes("style") || name === Bytes("xmp") || name === Bytes("iframe")
+                || name === Bytes("noembed") || name === Bytes("noframes") || (name === Bytes("noscript") && scripting)) {
+                (use self.tokenizer).enterText(HtmlTextMode.RawText, Bytes(""));
+            }
+        }
+        let ancestor = context;
+        while (ancestor >= 0) {
+            if (doc.namespace(ancestor) === DomNamespace.Html && doc.name(ancestor) === Bytes("form")) {
+                self.form = ancestor;
+                break;
+            }
+            ancestor = doc.parent(ancestor);
+        }
+        (use self).resetInsertionMode(view doc);
+        return self.fragmentTarget;
+    }
+
     public method build(use self, use doc: HtmlDocument) {
         while (true) {
-            const foreign = self.openElements.length() > 0 && doc.namespace(self.current()) !== DomNamespace.Html;
+            const foreign = self.openElements.length() > 0 && doc.namespace(self.adjustedCurrent()) !== DomNamespace.Html;
             (use self.tokenizer).allowCdata(foreign);
             const kind = (use self.tokenizer).next();
             self.pendingText = self.tokenizer.text();
@@ -885,4 +1042,12 @@ export function parseHtml(source: Bytes) -> HtmlDocument {
     const builder = new HtmlTreeBuilder(source, length + 4);
     (use builder).build(use document);
     return give document;
+}
+
+// Parses into a detached fragment in the context element's document.
+export function parseHtmlFragment(source: Bytes, use document: HtmlDocument, context: i64, scripting: bool) -> i64 {
+    const builder = new HtmlTreeBuilder(source, byteLength(source) + 4);
+    const result = (use builder).startFragment(use document, context, scripting);
+    (use builder).build(use document);
+    return result;
 }
