@@ -449,8 +449,9 @@ def main():
     parser.add_argument("--session", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     program = args.program.resolve(strict=True)
-    if not 1 <= args.samples <= 64:
-        parser.error("--samples must be between 1 and 64")
+    sample_limit = 256 if args.action == "soak" else 64
+    if not 1 <= args.samples <= sample_limit:
+        parser.error(f"--samples must be between 1 and {sample_limit} for {args.action}")
     if args.renderer != "software" and args.app != "purchases":
         parser.error("--renderer requires Purchases")
     resizing = args.action in ("resize", "report-resize", "soak")
