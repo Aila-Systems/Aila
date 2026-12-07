@@ -4,7 +4,7 @@ import { htmlAsciiEqual, htmlSpace } from "../html/input.aila";
 import { CssComputedStyles } from "../style/computed.aila";
 import { UnavailableWebText, WebInlineLines, WebTextMeasurer, collectInline, inlineSibling, inlineSpace } from "./inline.aila";
 import { CssLayoutLengths, LayoutLengthKind, finiteLayoutValue, maximumLayoutValue, minimumLayoutValue } from "./lengths.aila";
-import { PositionedAxis, layoutPixelsOr, pairedInsets, positionedOffset } from "./position.aila";
+import { PositionedAxis, layoutPixelsOr, pairedInsets, positionedOffset, stickyAxisShift } from "./position.aila";
 
 export enum WebBoxKind { None, Block, Deferred }
 export enum WebOverflowMode { Visible, Clip, Scrollable }
@@ -19,7 +19,7 @@ record BoxOverflow {
     clientWidth: f64; clientHeight: f64; rtl: bool; startX: f64; endX: f64; endY: f64;
 }
 record WebLayoutBox {
-    kind: WebBoxKind; relativeTo: i64; viewportFixed: bool;
+    kind: WebBoxKind; relativeTo: i64; viewportFixed: bool; stickyIndex: i64;
     border: LayoutRect; padding: LayoutRect; content: LayoutRect; overflow: BoxOverflow;
 }
 record PositionAnchor { area: LayoutRect; staticX: f64; staticY: f64; staticRtl: bool; }
@@ -33,6 +33,8 @@ record BlockEdges {
     left: f64; right: f64; top: f64; bottom: f64;
     autoLeft: bool; autoRight: bool; autoTop: bool; autoBottom: bool; valid: bool;
 }
+record StickyBox { node: i64; margins: BlockEdges; insets: PositionedInsets; limit: LayoutRect; rtl: bool; }
+record ViewportFrame { x: f64; y: f64; scrollport: LayoutRect; }
 record BlockMetrics {
     valid: bool; contentWidth: f64; leftMargin: f64; topMargin: f64; bottomMargin: f64;
     margins: BlockEdges;
@@ -51,7 +53,8 @@ function rect(x: f64, y: f64, width: f64, height: f64) -> LayoutRect {
 
 function emptyBox(kind: WebBoxKind) -> WebLayoutBox {
     const zero = rect(0.0, 0.0, 0.0, 0.0);
-    return WebLayoutBox { kind: kind, relativeTo: -1, viewportFixed: false, border: zero, padding: zero, content: zero, overflow: BoxOverflow {
+    return WebLayoutBox { kind: kind, relativeTo: -1, viewportFixed: false, stickyIndex: -1,
+        border: zero, padding: zero, content: zero, overflow: BoxOverflow {
         x: WebOverflowMode.Visible, y: WebOverflowMode.Visible, width: 0.0, height: 0.0, clientWidth: 0.0,
         clientHeight: 0.0, rtl: false, startX: 0.0, endX: 0.0, endY: 0.0
     }};
@@ -164,17 +167,17 @@ function optionalMargin(automatic: bool, value: f64) -> Option<f64> {
     return Option<f64>.Some(value);
 }
 
-function emptyInsets() -> PositionedInsets {
+function emptyInsets(valid: bool) -> PositionedInsets {
     const auto = Option<f64>.None;
-    return PositionedInsets { left: auto, right: auto, top: auto, bottom: auto, valid: true };
+    return PositionedInsets { left: auto, right: auto, top: auto, bottom: auto, valid: valid };
 }
 
-function absoluteInsets(view styles: CssComputedStyles, view units: CssLayoutLengths, node: i64, space: BlockSpace) -> PositionedInsets {
-    const availableWidth = Option<f64>.Some(space.width);
+function positionedInsets(view styles: CssComputedStyles, view units: CssLayoutLengths, node: i64,
+    availableWidth: Option<f64>, availableHeight: Option<f64>) -> PositionedInsets {
     const l = units.resolve(styles.propertyValue(node, Bytes("left")), availableWidth);
     const r = units.resolve(styles.propertyValue(node, Bytes("right")), availableWidth);
-    const t = units.resolve(styles.propertyValue(node, Bytes("top")), space.height);
-    const b = units.resolve(styles.propertyValue(node, Bytes("bottom")), space.height);
+    const t = units.resolve(styles.propertyValue(node, Bytes("top")), availableHeight);
+    const b = units.resolve(styles.propertyValue(node, Bytes("bottom")), availableHeight);
     let left = Option<f64>.None;
     let right = left;
     let top = left;
@@ -296,7 +299,8 @@ function supportedBlock(view document: HtmlDocument, view styles: CssComputedSty
     const positioned = htmlAsciiEqual(position, Bytes("absolute")) || htmlAsciiEqual(position, Bytes("fixed"));
     if (!htmlAsciiEqual(display, Bytes("block")) && !htmlAsciiEqual(display, Bytes("flow-root"))
         && !(positioned && (htmlAsciiEqual(display, Bytes("inline")) || htmlAsciiEqual(display, Bytes("inline-block"))))) { return false; }
-    if (!positioned && !htmlAsciiEqual(position, Bytes("static")) && !htmlAsciiEqual(position, Bytes("relative"))) { return false; }
+    if (!positioned && !htmlAsciiEqual(position, Bytes("static")) && !htmlAsciiEqual(position, Bytes("relative"))
+        && !htmlAsciiEqual(position, Bytes("sticky"))) { return false; }
     const floated = styles.propertyValue(node, Bytes("float"));
     if (floated !== Bytes("") && !htmlAsciiEqual(floated, Bytes("none"))) { return false; }
     const gutter = styles.propertyValue(node, Bytes("scrollbar-gutter"));
@@ -387,11 +391,27 @@ function positionedContainingBlock(view document: HtmlDocument, view styles: Css
     return -1;
 }
 
+function isScrollContainer(box: WebLayoutBox) -> bool {
+    return box.overflow.x === WebOverflowMode.Scrollable || box.overflow.y === WebOverflowMode.Scrollable;
+}
+
+function stickyContainingArea(parent: WebLayoutBox) -> LayoutRect {
+    const content = parent.content;
+    if (!isScrollContainer(parent)) { return content; }
+    // When the containing block is itself the scroll container, the limits
+    // come from its scrolling area inside the start and end padding.
+    const extraWidth = parent.overflow.width - parent.overflow.clientWidth;
+    let x = content.x;
+    if (parent.overflow.rtl) { x = x - extraWidth; }
+    return rect(x, content.y, content.width + extraWidth, content.height + parent.overflow.height - parent.overflow.clientHeight);
+}
+
 // One instance owns the unrounded geometry and scroll offsets of one document.
 export class WebBlockLayout {
     boxes: List<WebLayoutBox>;
     offsets: List<ScrollOffset>;
     positioned: List<PendingPosition>;
+    stickyBoxes: List<StickyBox>;
     capacity: i64;
     viewportWidth: f64;
     viewportHeight: f64;
@@ -406,6 +426,7 @@ export class WebBlockLayout {
         self.boxes = new List<WebLayoutBox>(nodeCapacity);
         self.offsets = new List<ScrollOffset>(nodeCapacity);
         self.positioned = new List<PendingPosition>(nodeCapacity);
+        self.stickyBoxes = new List<StickyBox>(nodeCapacity);
         self.capacity = nodeCapacity;
         self.viewportWidth = 0.0;
         self.viewportHeight = 0.0;
@@ -424,11 +445,55 @@ export class WebBlockLayout {
     public method scrollOffset(view self, node: i64) -> ScrollOffset { return self.offsets.at(node); }
     public method documentRevision(view self) -> i64 { return self.revision; }
 
+    method viewportFrame(view self, node: i64) -> ViewportFrame {
+        const item = self.boxes.at(node);
+        if (item.kind !== WebBoxKind.Block) { throw -95; }
+        let parentX = 0.0;
+        let parentY = 0.0;
+        let scrollport = self.viewport();
+        if (item.relativeTo >= 0) {
+            const parent = self.viewportFrame(item.relativeTo);
+            const offset = self.offsets.at(item.relativeTo);
+            parentX = parent.x - offset.x;
+            parentY = parent.y - offset.y;
+            scrollport = parent.scrollport;
+        } else if (!item.viewportFixed) {
+            parentX = 0.0 - self.pageScroll.x;
+            parentY = 0.0 - self.pageScroll.y;
+        }
+        let localX = item.border.x;
+        let localY = item.border.y;
+        if (item.stickyIndex >= 0) {
+            const sticky = self.stickyBoxes.at(item.stickyIndex);
+            if (!sticky.insets.valid) { throw -95; }
+            const width = item.border.width;
+            const height = item.border.height;
+            const portX = scrollport.x - parentX;
+            const portY = scrollport.y - parentY;
+            let axis = PositionedAxis.InlineLtr;
+            if (sticky.rtl) { axis = PositionedAxis.InlineRtl; }
+            localX = localX + stickyAxisShift(sticky.insets.left, sticky.insets.right, portX - localX,
+                portX + scrollport.width - localX - width, sticky.limit.x - localX,
+                sticky.limit.x + sticky.limit.width - localX - width, axis);
+            localY = localY + stickyAxisShift(sticky.insets.top, sticky.insets.bottom, portY - localY,
+                portY + scrollport.height - localY - height, sticky.limit.y - localY,
+                sticky.limit.y + sticky.limit.height - localY - height, PositionedAxis.Block);
+        }
+        const x = parentX + localX;
+        const y = parentY + localY;
+        if (isScrollContainer(item)) { scrollport = rect(x + item.content.x, y + item.content.y, item.content.width, item.content.height); }
+        return ViewportFrame { x: x, y: y, scrollport: scrollport };
+    }
+
     public method viewportBox(view self, view document: HtmlDocument, node: i64) -> LayoutRect {
         if (self.revision !== document.styleRevision()) { throw -22; }
         const item = self.boxes.at(node);
         if (item.kind === WebBoxKind.None) { return item.border; }
         if (item.kind !== WebBoxKind.Block) { throw -95; }
+        if (item.stickyIndex >= 0) {
+            const frame = self.viewportFrame(node);
+            return rect(frame.x, frame.y, item.border.width, item.border.height);
+        }
         let x = item.border.x;
         let y = item.border.y;
         let viewportFixed: bool = item.viewportFixed;
@@ -437,6 +502,10 @@ export class WebBlockLayout {
             const parent = self.boxes.at(ancestor);
             if (parent.kind !== WebBoxKind.Block) { throw -95; }
             const scroll = self.offsets.at(ancestor);
+            if (parent.stickyIndex >= 0) {
+                const frame = self.viewportFrame(ancestor);
+                return rect(x + frame.x - scroll.x, y + frame.y - scroll.y, item.border.width, item.border.height);
+            }
             x = x + parent.border.x - scroll.x;
             y = y + parent.border.y - scroll.y;
             viewportFixed = parent.viewportFixed;
@@ -473,7 +542,8 @@ export class WebBlockLayout {
 
     method moveBorder(use self, node: i64, x: f64, y: f64) {
         const item = self.boxes.at(node);
-        (use self.boxes).set(node, WebLayoutBox { kind: item.kind, relativeTo: item.relativeTo, viewportFixed: item.viewportFixed,
+        (use self.boxes).set(node, WebLayoutBox { kind: item.kind, relativeTo: item.relativeTo,
+            viewportFixed: item.viewportFixed, stickyIndex: item.stickyIndex,
             padding: item.padding, content: item.content, overflow: item.overflow,
             border: rect(item.border.x + x, item.border.y + y, item.border.width, item.border.height) });
     }
@@ -491,10 +561,10 @@ export class WebBlockLayout {
 
         const font = styles.fontMetrics(node);
         const units = new CssLayoutLengths(self.viewportWidth, self.viewportHeight, font.sizePx, font.rootSizePx, styles.lineHeightPixels(node));
-        let insets = emptyInsets();
+        let insets = emptyInsets(true);
         let intrinsic = Option<f64>.None;
         if (space.anchor !== Option<PositionAnchor>.None) {
-            insets = absoluteInsets(view styles, view units, node, space);
+            insets = positionedInsets(view styles, view units, node, Option<f64>.Some(space.width), space.height);
             if (!insets.valid) { return (use self).deferBox(node); }
             if (!pairedInsets(insets.left, insets.right)
                 && units.resolve(styles.propertyValue(node, Bytes("width")), Option<f64>.Some(space.width)).kind === LayoutLengthKind.Auto) {
@@ -658,8 +728,15 @@ export class WebBlockLayout {
             None {}
         }
         if (!finiteLayoutValue(borderBox.x) || !finiteLayoutValue(borderBox.y)) { return (use self).deferBox(node); }
+        let stickyIndex = -1;
+        if (htmlAsciiEqual(styles.propertyValue(node, Bytes("position")), Bytes("sticky"))) {
+            stickyIndex = self.stickyBoxes.length();
+            (use self.stickyBoxes).append(StickyBox { node: node, margins: values.margins, insets: emptyInsets(false),
+                limit: rect(0.0, 0.0, 0.0, 0.0), rtl: space.rtl });
+        }
         (use self.boxes).set(node, WebLayoutBox { kind: WebBoxKind.Block, overflow: overflow, relativeTo: space.relativeTo,
-            viewportFixed: space.viewportFixed, border: borderBox, padding: rect(values.border.left, values.border.top, clientWidth, clientHeight),
+            viewportFixed: space.viewportFixed, stickyIndex: stickyIndex, border: borderBox,
+            padding: rect(values.border.left, values.border.top, clientWidth, clientHeight),
             content: rect(contentX, contentY, values.contentWidth, height) });
 
         const through = !values.establishesContext && extraY === 0.0 && height === 0.0 && noSolidChild;
@@ -707,7 +784,7 @@ export class WebBlockLayout {
                 clientWidth: prior.clientWidth, clientHeight: prior.clientHeight, rtl: prior.rtl,
                 startX: startX, endX: endX, endY: endY };
             (use self.boxes).set(ancestor, WebLayoutBox { kind: parent.kind, relativeTo: parent.relativeTo,
-                viewportFixed: parent.viewportFixed, border: parent.border, padding: parent.padding,
+                viewportFixed: parent.viewportFixed, stickyIndex: parent.stickyIndex, border: parent.border, padding: parent.padding,
                 content: parent.content, overflow: overflow });
 
             horizontal = horizontal && prior.x === WebOverflowMode.Visible;
@@ -779,6 +856,34 @@ export class WebBlockLayout {
         return true;
     }
 
+    method resolveStickyPositions(use self, view styles: CssComputedStyles) -> bool {
+        let index = 0;
+        while (index < self.stickyBoxes.length()) {
+            const sticky = self.stickyBoxes.at(index);
+            const node = sticky.node;
+            const area = self.viewport();
+            let limit = area;
+            let port = area;
+            let ancestor = self.boxes.at(node).relativeTo;
+            if (ancestor >= 0) { limit = stickyContainingArea(self.boxes.at(ancestor)); }
+            while (ancestor >= 0) {
+                const parent = self.boxes.at(ancestor);
+                if (isScrollContainer(parent)) { port = parent.content; break; }
+                ancestor = parent.relativeTo;
+            }
+            const font = styles.fontMetrics(node);
+            const units = new CssLayoutLengths(self.viewportWidth, self.viewportHeight, font.sizePx, font.rootSizePx, styles.lineHeightPixels(node));
+            const insets = positionedInsets(view styles, view units, node, Option<f64>.Some(port.width), Option<f64>.Some(port.height));
+            if (!insets.valid) { (use self).deferBox(node); return false; }
+            const margins = sticky.margins;
+            const bounds = rect(limit.x + margins.left, limit.y + margins.top,
+                limit.width - margins.left - margins.right, limit.height - margins.top - margins.bottom);
+            (use self.stickyBoxes).set(index, StickyBox { node: node, margins: margins, insets: insets, limit: bounds, rtl: sticky.rtl });
+            index = index + 1;
+        }
+        return true;
+    }
+
     public method reflowWithText(use self, view document: HtmlDocument, view styles: CssComputedStyles,
         use text: WebTextMeasurer, use lines: WebInlineLines,
         viewportWidth: f64, viewportHeight: f64) -> WebBoxKind io {
@@ -796,6 +901,7 @@ export class WebBlockLayout {
         self.revision = -1;
         (use self.boxes).clear();
         (use self.positioned).clear();
+        (use self.stickyBoxes).clear();
         (use lines).clear();
         let node = 0;
         while (node < count) {
@@ -833,7 +939,8 @@ export class WebBlockLayout {
                 if (status === WebBoxKind.Block) {
                     if (anchor === Option<PositionAnchor>.None) { (use self).moveBorder(root, 0.0, marginPixels(result.before)); }
                     if (!(use self).arrangePositions(view document, view styles, use text, use lines, rootRtl)
-                        || !(use self).collectViewportArea(root)) { status = WebBoxKind.Deferred; }
+                        || !(use self).collectViewportArea(root)
+                        || !(use self).resolveStickyPositions(view styles)) { status = WebBoxKind.Deferred; }
                 }
             } catch (reason) {
                 (use lines).clear();
