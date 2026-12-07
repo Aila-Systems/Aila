@@ -3,6 +3,7 @@ import { I64List } from "std/collections";
 import { DomAttributeNamespace, DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
 import { closesHtmlParagraph, disablesHtmlFrameset, htmlHeading, htmlHeadVoid, htmlVoid } from "./element-rules.aila";
 import { foreignAttributeNamespace, foreignHtmlStart, svgAttributeName, svgElementName } from "./foreign-rules.aila";
+import { copyFormattingElement, equalFormattingElements, formattingBoundary, formattingTag, specialElement, specialForeignElement, stackIndex } from "./formatting.aila";
 import { htmlAsciiEqual, htmlSpace } from "./input.aila";
 import { tableCell, tableContainer, tableGroupStart, tableIgnoredEnd, tableSection, tableStructure } from "./table-rules.aila";
 import { HtmlTextMode, HtmlTokenKind, HtmlTokenizer } from "./tokenizer.aila";
@@ -79,6 +80,7 @@ function htmlScopeBoundary(name: Bytes) -> bool {
 class HtmlTreeBuilder {
     tokenizer: HtmlTokenizer;
     openElements: I64List;
+    activeFormatting: I64List;
     templateModes: List<InsertionMode>;
     mode: InsertionMode;
     resume: InsertionMode;
@@ -101,6 +103,7 @@ class HtmlTreeBuilder {
         const open = new I64List(0, capacity);
         self.tokenizer = give tokenizer;
         self.openElements = give open;
+        self.activeFormatting = new I64List(0, capacity / 3 + 1);
         self.templateModes = new List<InsertionMode>(capacity / 10 + 1);
         self.mode = InsertionMode.Initial;
         self.resume = InsertionMode.Initial;
@@ -126,6 +129,10 @@ class HtmlTreeBuilder {
     method adjustedCurrent(view self) -> i64 {
         if (self.fragmentContext >= 0 && self.openElements.length() === 1) { return self.fragmentContext; }
         return self.current();
+    }
+
+    method trimStack(use self, length: i64) {
+        while (self.openElements.length() > length) { (use self.openElements).pop(); }
     }
 
     method whitespacePrefix(use self, use doc: HtmlDocument, parent: i64) -> bool {
@@ -277,6 +284,208 @@ class HtmlTreeBuilder {
         }
     }
 
+    method clearFormatting(use self) {
+        while (self.activeFormatting.length() > 0) {
+            if ((use self.activeFormatting).pop() < 0) { return; }
+        }
+    }
+
+    method formattingIndex(view self, view doc: HtmlDocument, name: Bytes) -> i64 {
+        let index = self.activeFormatting.length() - 1;
+        while (index >= 0) {
+            const node = self.activeFormatting.at(index);
+            if (node < 0) { return -1; }
+            if (doc.name(node) === name) { return index; }
+            index = index - 1;
+        }
+        return -1;
+    }
+
+    method nodeInScope(view self, view doc: HtmlDocument, wanted: i64) -> bool {
+        let index = self.openElements.length() - 1;
+        while (index >= 1) {
+            const node = self.openElements.at(index);
+            if (node === wanted) { return true; }
+            const namespace = doc.namespace(node);
+            const name = doc.name(node);
+            if ((namespace === DomNamespace.Html && htmlScopeBoundary(name)) || specialForeignElement(namespace, name)) {
+                return false;
+            }
+            index = index - 1;
+        }
+        return false;
+    }
+
+    method htmlTagInScope(view self, view doc: HtmlDocument, wanted: Bytes) -> bool {
+        let index = self.openElements.length() - 1;
+        while (index >= 1) {
+            const node = self.openElements.at(index);
+            const namespace = doc.namespace(node);
+            const name = doc.name(node);
+            if (namespace === DomNamespace.Html && name === wanted) { return true; }
+            if ((namespace === DomNamespace.Html && htmlScopeBoundary(name)) || specialForeignElement(namespace, name)) {
+                return false;
+            }
+            index = index - 1;
+        }
+        return false;
+    }
+
+    method addFormatting(use self, view doc: HtmlDocument, node: i64) {
+        let index = self.activeFormatting.length() - 1;
+        let equal = 0;
+        while (index >= 0) {
+            const previous = self.activeFormatting.at(index);
+            if (previous < 0) { break; }
+            if (equalFormattingElements(view doc, node, previous)) {
+                equal = equal + 1;
+                if (equal === 3) {
+                    (use self.activeFormatting).remove(index);
+                    break;
+                }
+            }
+            index = index - 1;
+        }
+        (use self.activeFormatting).append(node);
+    }
+
+    method reconstructFormatting(use self, use doc: HtmlDocument) {
+        let index = self.activeFormatting.length() - 1;
+        while (index >= 0) {
+            const node = self.activeFormatting.at(index);
+            if (node < 0 || stackIndex(view self.openElements, node) >= 0) { break; }
+            index = index - 1;
+        }
+        index = index + 1;
+        while (index < self.activeFormatting.length()) {
+            const clone = copyFormattingElement(use doc, self.activeFormatting.at(index));
+            const location = self.insertionLocation(view doc, self.current());
+            (use doc).insertBefore(location.parent, clone, location.before);
+            (use self.openElements).append(clone);
+            (use self.activeFormatting).set(index, clone);
+            index = index + 1;
+        }
+    }
+
+    method closeOtherTag(use self, view doc: HtmlDocument, name: Bytes) {
+        let index = self.openElements.length() - 1;
+        while (index >= 1) {
+            const node = self.openElements.at(index);
+            if (doc.namespace(node) === DomNamespace.Html && doc.name(node) === name) {
+                (use self).trimStack(index);
+                return;
+            }
+            if (specialElement(view doc, node)) { return; }
+            index = index - 1;
+        }
+    }
+
+    method reparentFormatting(use self, use doc: HtmlDocument, formattingIndex: i64, openIndex: i64, blockIndex: i64) {
+        const formatting = self.openElements.at(openIndex);
+        const block = self.openElements.at(blockIndex);
+        const ancestor = self.openElements.at(openIndex - 1);
+        let bookmark = formattingIndex;
+        let movedBookmark = false;
+        let last = block;
+        let index = blockIndex - 1;
+        let count = 0;
+        while (index > openIndex) {
+            count = count + 1;
+            const node = self.openElements.at(index);
+            let activeIndex = stackIndex(view self.activeFormatting, node);
+            if (count > 3 && activeIndex >= 0) {
+                (use self.activeFormatting).remove(activeIndex);
+                if (activeIndex < bookmark) { bookmark = bookmark - 1; }
+                activeIndex = -1;
+            }
+            if (activeIndex < 0) { (use self.openElements).remove(index); }
+            else {
+                const clone = copyFormattingElement(use doc, node);
+                (use self.activeFormatting).set(activeIndex, clone);
+                (use self.openElements).set(index, clone);
+                if (!movedBookmark) {
+                    bookmark = activeIndex + 1;
+                    movedBookmark = true;
+                }
+                (use doc).append(clone, last);
+                last = clone;
+            }
+            index = index - 1;
+        }
+
+        const location = self.insertionLocation(view doc, ancestor);
+        (use doc).insertBefore(location.parent, last, location.before);
+        const replacement = copyFormattingElement(use doc, formatting);
+        while (doc.firstChild(block) >= 0) {
+            const child = doc.firstChild(block);
+            (use doc).append(replacement, child);
+        }
+        (use doc).append(block, replacement);
+
+        const oldActive = stackIndex(view self.activeFormatting, formatting);
+        (use self.activeFormatting).remove(oldActive);
+        if (oldActive < bookmark) { bookmark = bookmark - 1; }
+        (use self.activeFormatting).insert(bookmark, replacement);
+        (use self.openElements).remove(openIndex);
+        (use self.openElements).insert(stackIndex(view self.openElements, block) + 1, replacement);
+    }
+
+    method adoptFormatting(use self, use doc: HtmlDocument, name: Bytes) {
+        const current = self.current();
+        if (doc.namespace(current) === DomNamespace.Html && doc.name(current) === name
+            && stackIndex(view self.activeFormatting, current) < 0) {
+            (use self.openElements).pop();
+            return;
+        }
+        let iteration = 0;
+        while (iteration < 8) {
+            iteration = iteration + 1;
+            const activeIndex = self.formattingIndex(view doc, name);
+            if (activeIndex < 0) {
+                (use self).closeOtherTag(view doc, name);
+                return;
+            }
+            const formatting = self.activeFormatting.at(activeIndex);
+            const openIndex = stackIndex(view self.openElements, formatting);
+            if (openIndex < 0) {
+                (use self.activeFormatting).remove(activeIndex);
+                return;
+            }
+            if (!self.nodeInScope(view doc, formatting)) { return; }
+            let blockIndex = openIndex + 1;
+            while (blockIndex < self.openElements.length()
+                && !specialElement(view doc, self.openElements.at(blockIndex))) { blockIndex = blockIndex + 1; }
+            if (blockIndex === self.openElements.length()) {
+                (use self).trimStack(openIndex);
+                (use self.activeFormatting).remove(activeIndex);
+                return;
+            }
+            (use self).reparentFormatting(use doc, activeIndex, openIndex, blockIndex);
+        }
+    }
+
+    method startFormatting(use self, use doc: HtmlDocument, name: Bytes) {
+        if (name === Bytes("a")) {
+            const previous = self.formattingIndex(view doc, name);
+            if (previous >= 0) {
+                const anchor = self.activeFormatting.at(previous);
+                (use self).adoptFormatting(use doc, name);
+                const activeIndex = stackIndex(view self.activeFormatting, anchor);
+                if (activeIndex >= 0) { (use self.activeFormatting).remove(activeIndex); }
+                const openIndex = stackIndex(view self.openElements, anchor);
+                if (openIndex >= 0) { (use self.openElements).remove(openIndex); }
+            }
+        }
+        (use self).reconstructFormatting(use doc);
+        if (name === Bytes("nobr") && self.htmlTagInScope(view doc, name)) {
+            (use self).adoptFormatting(use doc, name);
+            (use self).reconstructFormatting(use doc);
+        }
+        const node = self.element(use doc, self.current(), DomNamespace.Html, name, true);
+        (use self.openElements).append(node);
+        (use self).addFormatting(view doc, node);
+    }
+
     method initial(use self, use doc: HtmlDocument, kind: HtmlTokenKind) -> bool {
         if (kind === HtmlTokenKind.Text && (use self).whitespacePrefix(use doc, -1)) { return true; }
         if (kind === HtmlTokenKind.Comment) {
@@ -333,6 +542,7 @@ class HtmlTreeBuilder {
             const node = self.element(use doc, parent, DomNamespace.Html, name, true);
             (use self.openElements).append(node);
             (use self.templateModes).append(InsertionMode.InTemplate);
+            (use self.activeFormatting).append(-1);
             self.framesetOk = false;
             self.mode = InsertionMode.InTemplate;
             return true;
@@ -431,6 +641,10 @@ class HtmlTreeBuilder {
         }
         if (name === Bytes("head") || (use self).headStart(use doc, self.current(), name)) { return; }
         if (tableStructure(name) || name === Bytes("frame")) { return; }
+        if (formattingTag(name)) {
+            (use self).startFormatting(use doc, name);
+            return;
+        }
         if (name === Bytes("select") || name === Bytes("input")) {
             if (self.fragmentContext >= 0 && doc.namespace(self.fragmentContext) === DomNamespace.Html
                 && doc.name(self.fragmentContext) === Bytes("select")) { return; }
@@ -457,9 +671,13 @@ class HtmlTreeBuilder {
             return;
         }
         if (name === Bytes("iframe") || name === Bytes("xmp") || name === Bytes("noembed")) {
+            if (name === Bytes("xmp")) { (use self).reconstructFormatting(use doc); }
             (use self).rawElement(use doc, self.current(), name, HtmlTextMode.RawText);
             return;
         }
+        if (name === Bytes("button")) { (use self).close(view doc, name); }
+        if (!closesHtmlParagraph(name) && name !== Bytes("li") && name !== Bytes("dd")
+            && name !== Bytes("dt") && name !== Bytes("plaintext")) { (use self).reconstructFormatting(use doc); }
         let namespace = DomNamespace.Html;
         if (name === Bytes("svg")) { namespace = DomNamespace.Svg; }
         if (name === Bytes("math")) { namespace = DomNamespace.MathMl; }
@@ -468,17 +686,23 @@ class HtmlTreeBuilder {
         if ((namespace === DomNamespace.Html && htmlVoid(name))
             || (namespace !== DomNamespace.Html && self.tokenizer.selfClosing())) { return; }
         (use self.openElements).append(node);
+        if (formattingBoundary(name)) { (use self.activeFormatting).append(-1); }
         if (namespace === DomNamespace.Html && name === Bytes("table")) { self.mode = InsertionMode.InTable; }
         if (name === Bytes("plaintext")) { (use self.tokenizer).enterText(HtmlTextMode.PlainText, Bytes("")); }
         if (name === Bytes("pre") || name === Bytes("listing")) { self.skipLeadingLineFeed = true; }
     }
 
+    method insertBodyText(use self, use doc: HtmlDocument, text: Bytes) {
+        if (byteLength(text) === 0) { return; }
+        (use self).reconstructFormatting(use doc);
+        if (!allHtmlSpace(text)) { self.framesetOk = false; }
+        const location = self.insertionLocation(view doc, self.current());
+        (use doc).insertTextBefore(location.parent, location.before, text);
+    }
+
     method bodyToken(use self, use doc: HtmlDocument, kind: HtmlTokenKind) -> bool {
         if (kind === HtmlTokenKind.Text) {
-            const location = self.insertionLocation(view doc, self.current());
-            const text = normalizedNulls(self.pendingText, false);
-            if (!allHtmlSpace(text)) { self.framesetOk = false; }
-            (use doc).insertTextBefore(location.parent, location.before, text);
+            (use self).insertBodyText(use doc, normalizedNulls(self.pendingText, false));
         } else if (kind === HtmlTokenKind.Comment) {
             self.comment(use doc, self.current());
         } else if (kind === HtmlTokenKind.StartTag) {
@@ -491,10 +715,15 @@ class HtmlTreeBuilder {
                 return name === Bytes("body");
             }
             if (name === Bytes("br")) {
+                (use self).reconstructFormatting(use doc);
                 self.framesetOk = false;
                 self.element(use doc, self.current(), DomNamespace.Html, name, false);
             } else if (name === Bytes("form")) {
                 (use self).closeForm(view doc);
+            } else if (formattingTag(name)) {
+                (use self).adoptFormatting(use doc, name);
+            } else if (formattingBoundary(name)) {
+                if ((use self).close(view doc, name)) { (use self).clearFormatting(); }
             } else if (!(use self).close(view doc, name) && name === Bytes("p")) {
                 self.element(use doc, self.current(), DomNamespace.Html, name, false);
             }
@@ -542,10 +771,6 @@ class HtmlTreeBuilder {
         return -1;
     }
 
-    method trimStack(use self, length: i64) {
-        while (self.openElements.length() > length) { (use self.openElements).pop(); }
-    }
-
     method resetInsertionMode(use self, view doc: HtmlDocument) {
         let index = self.openElements.length() - 1;
         while (index >= 0) {
@@ -581,6 +806,7 @@ class HtmlTreeBuilder {
         (use self).trimStack(context + 1);
         const node = self.element(use doc, self.current(), DomNamespace.Html, name, observed);
         (use self.openElements).append(node);
+        if (mode === InsertionMode.InCaption || mode === InsertionMode.InCell) { (use self.activeFormatting).append(-1); }
         self.mode = mode;
     }
 
@@ -588,7 +814,8 @@ class HtmlTreeBuilder {
         if (self.mode !== InsertionMode.InTable && self.mode !== InsertionMode.InTableBody
             && self.mode !== InsertionMode.InRow) { return false; }
         const node = self.current();
-        return doc.namespace(node) === DomNamespace.Html && tableContainer(doc.name(node));
+        return doc.namespace(node) === DomNamespace.Html
+            && (tableContainer(doc.name(node)) || doc.name(node) === Bytes("template"));
     }
 
     method fosterToken(use self, use doc: HtmlDocument, kind: HtmlTokenKind) -> bool {
@@ -601,12 +828,13 @@ class HtmlTreeBuilder {
     method flushTableText(use self, use doc: HtmlDocument) {
         const text = normalizedNulls(self.tableText, false);
         self.tableText = Bytes("");
-        if (allHtmlSpace(text)) { (use doc).appendText(self.current(), text); }
-        else {
-            self.framesetOk = false;
-            self.foster = true;
+        if (allHtmlSpace(text)) {
             const location = self.insertionLocation(view doc, self.current());
             (use doc).insertTextBefore(location.parent, location.before, text);
+        }
+        else {
+            self.foster = true;
+            (use self).insertBodyText(use doc, text);
             self.foster = false;
         }
     }
@@ -724,6 +952,7 @@ class HtmlTreeBuilder {
         if (kind === HtmlTokenKind.EndTag && tableCell(name)) {
             if (self.tableScope(view doc, name) < 0 || cell < 0) { return true; }
             (use self).trimStack(cell);
+            (use self).clearFormatting();
             self.mode = InsertionMode.InRow;
             return true;
         }
@@ -731,6 +960,7 @@ class HtmlTreeBuilder {
             || (kind === HtmlTokenKind.EndTag && (name === Bytes("table") || name === Bytes("tr") || tableSection(name)))) {
             if (cell < 0 || (kind === HtmlTokenKind.EndTag && self.tableScope(view doc, name) < 0)) { return true; }
             (use self).trimStack(cell);
+            (use self).clearFormatting();
             self.mode = InsertionMode.InRow;
             return false;
         }
@@ -745,6 +975,7 @@ class HtmlTreeBuilder {
             const caption = self.tableContext(view doc, false);
             if (caption < 0) { return true; }
             (use self).trimStack(caption);
+            (use self).clearFormatting();
             self.mode = InsertionMode.InTable;
             return kind === HtmlTokenKind.EndTag && name === Bytes("caption");
         }
@@ -787,6 +1018,7 @@ class HtmlTreeBuilder {
         if (index < 1) { return false; }
         (use self).trimStack(index);
         (use self.templateModes).pop();
+        (use self).clearFormatting();
         (use self).resetInsertionMode(view doc);
         return true;
     }

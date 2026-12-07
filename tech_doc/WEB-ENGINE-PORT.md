@@ -72,7 +72,7 @@ dbus-run-session -- env GTK_USE_PORTAL=0 NO_AT_BRIDGE=1 WEBKIT_DISABLE_DMABUF_RE
 
 В `target/web-engine-reference/erp/accepted` сохранены три JSON-отчёта и снимки формы страны, исходного реестра, прокрученного и отфильтрованного реестра, вкладки документов и сохранённой карточки. Для закреплённой ревизии RadixWebUI фикстура передаёт пустую конфигурацию панели инструментов, если генератор передал `undefined`. Компоненты RadixWebUI загружаются из Git-архива.
 
-## Первый слой разбора HTML
+## Приёмка HTML-парсера
 
 В `packages/web-engine` реализованы ссылки на символы. Именованные ссылки проверены по всем 2 231 строкам входных данных WHATWG. Числовые ссылки покрывают десятичную и шестнадцатеричную формы, диапазон Unicode, суррогаты и таблицу замен C1. Тесты пакета проверяют правило самого длинного имени, разницу между текстом и атрибутом, ошибки и границы входного фрагмента.
 
@@ -94,11 +94,21 @@ dbus-run-session -- env GTK_USE_PORTAL=0 NO_AT_BRIDGE=1 WEBKIT_DISABLE_DMABUF_RE
 
 ```sh
 python3 native/check-web-html-parser.py \
-  /путь/к/wpt/html/syntax/parsing/resources/{tables01,template,tests_innerHTML_1,foreign-fragment,math,svg}.dat
+  /путь/к/wpt/html/syntax/parsing/resources/{adoption01,adoption02,entities01,entities02,tables01,template,tests_innerHTML_1,foreign-fragment,math,svg}.dat
 ```
 
-Текущий результат составляет 308 из 309 деревьев. Прошли `tables01` (19 из 19), `tests_innerHTML_1` (81 из 81), `foreign-fragment` (66 из 66), `math` и `svg` (по 8 из 8). В `template` прошли 126 из 127. Открыто восстановление вложенности форматирующего тега `<i>` вокруг `<menu>`.
+Список активных форматирующих элементов восстанавливает теги после неявного закрытия и перестраивает вложенность при ошибочном закрывающем теге. При восстановлении сохраняются атрибуты, порядок детей и исходные ID перемещаемых узлов. Границы ячеек, подписей таблиц и шаблонов ограничивают действие активного форматирования.
 
-С WebKitGTK 2.52.5 совпали все шесть деревьев закреплённого RadixWebUI. Три дерева относятся к полным документам. Ещё три получены из разметки рабочей области в контейнере и шаблоне и кнопки панели инструментов. Результаты сохранены в `target/web-engine-reference`, включая `verify-radix/radix-parser.dat` и `wpt-input/fragment-results.txt`. [Набор `template.dat`](https://github.com/web-platform-tests/wpt/blob/77889c948cfaee768a59a901275acebc3f0ff3fe/html/syntax/parsing/resources/template.dat)
+| Наборы WPT | Совпало деревьев |
+| --- | ---: |
+| `adoption01`, `adoption02` | 22 из 22 |
+| `entities01`, `entities02` | 101 из 101 |
+| `tables01` | 19 из 19 |
+| `template` | 127 из 127 |
+| `tests_innerHTML_1` | 81 из 81 |
+| `foreign-fragment`, `math`, `svg` | 82 из 82 |
+| Всего | 432 из 432 |
+
+С WebKitGTK 2.52.5 совпали все шесть деревьев закреплённого RadixWebUI. Три дерева относятся к полным документам. Ещё три получены из разметки рабочей области в контейнере и шаблоне и кнопки панели инструментов. Сырые результаты сохранены в `target/web-engine-reference/verify-radix/radix-parser.dat` и `target/web-engine-reference/wpt-input/parser-acceptance.txt`. [Закреплённые наборы WPT](https://github.com/web-platform-tests/wpt/tree/77889c948cfaee768a59a901275acebc3f0ff3fe/html/syntax/parsing/resources)
 
 При разработке выявилась граница владения коллекциями. Последовательность `const expanded = new List<i64>(2); self.values = give expanded;` внутри метода `use self` у поля `values: List<i64>` отклоняется диагностикой `OWN001`. Токенизатор пока ограничивает ёмкость списка атрибутов размером входа. Для этапа WEB-14 нужно обеспечить рост по фактическому числу атрибутов с сохранением гарантий владения и проверить память на больших страницах.
