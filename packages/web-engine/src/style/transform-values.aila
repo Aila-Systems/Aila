@@ -1,0 +1,285 @@
+import { byteLength } from "std/bytes";
+import { htmlAsciiEqual } from "../html/input.aila";
+import { CssValueParts, cssFunctionName, isCssMathFunction } from "./components.aila";
+import { cssSlice } from "./input.aila";
+import { CssUnit, absoluteCssPixels, isCssLengthOrPercent, parseCssScalar } from "./scalar.aila";
+
+export enum CssTransformKind { Invalid, Affine, Deferred }
+record CssTransform { kind: CssTransformKind; a: f64; b: f64; c: f64; d: f64; x: f64; y: f64; }
+enum TransformUnit { Number, Scale, Length, Depth, Angle }
+record TransformOperand { kind: CssTransformKind; value: f64; }
+
+function affine(a: f64, b: f64, c: f64, d: f64, x: f64, y: f64) -> CssTransform {
+    return CssTransform { kind: CssTransformKind.Affine, a: a, b: b, c: c, d: d, x: x, y: y };
+}
+
+function marker(kind: CssTransformKind) -> CssTransform {
+    return CssTransform { kind: kind, a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 };
+}
+
+function compose(left: CssTransform, right: CssTransform) -> CssTransform {
+    return affine(left.a * right.a + left.c * right.b, left.b * right.a + left.d * right.b,
+        left.a * right.c + left.c * right.d, left.b * right.c + left.d * right.d,
+        left.a * right.x + left.c * right.y + left.x, left.b * right.x + left.d * right.y + left.y);
+}
+
+function operand(value: Bytes, unit: TransformUnit, basis: f64) -> TransformOperand {
+    const scalar = parseCssScalar(value);
+    const invalid = TransformOperand { kind: CssTransformKind.Invalid, value: 0.0 };
+    const deferred = TransformOperand { kind: CssTransformKind.Deferred, value: 0.0 };
+    if (isCssMathFunction(value)) { return deferred; }
+    if (unit === TransformUnit.Number || unit === TransformUnit.Scale) {
+        if (scalar.unit === CssUnit.Number) { return TransformOperand { kind: CssTransformKind.Affine, value: scalar.amount }; }
+        if (unit === TransformUnit.Scale && scalar.unit === CssUnit.Percent) {
+            return TransformOperand { kind: CssTransformKind.Affine, value: scalar.amount / 100.0 };
+        }
+        return invalid;
+    }
+    if (unit === TransformUnit.Angle) {
+        let factor = 1.0;
+        if (scalar.unit === CssUnit.Deg) { factor = 0.017453292519943295; }
+        else if (scalar.unit === CssUnit.Grad) { factor = 0.015707963267948967; }
+        else if (scalar.unit === CssUnit.Turn) { factor = 6.283185307179586; }
+        else if (scalar.unit !== CssUnit.Rad && (scalar.unit !== CssUnit.Number || scalar.amount !== 0.0)) { return invalid; }
+        const angle = scalar.amount * factor;
+        if ((angle - angle) !== 0.0) { return deferred; }
+        return TransformOperand { kind: CssTransformKind.Affine, value: angle };
+    }
+    if (scalar.unit === CssUnit.Percent) {
+        if (unit === TransformUnit.Depth) { return invalid; }
+        return TransformOperand { kind: CssTransformKind.Affine, value: scalar.amount / 100.0 * basis };
+    }
+    match absoluteCssPixels(scalar.unit, scalar.amount) {
+        Some(amount) { return TransformOperand { kind: CssTransformKind.Affine, value: amount }; }
+        None { if (isCssLengthOrPercent(value, true)) { return deferred; } }
+    }
+    return invalid;
+}
+
+function matrixOperation(view parts: CssValueParts, spatial: bool) -> CssTransform {
+    let count = 6;
+    if (spatial) { count = 16; }
+    if (parts.count() !== count * 2 - 1) { return marker(CssTransformKind.Invalid); }
+    const cells = new List<f64>(count);
+    let unknown: bool = false;
+    let index = 0;
+    while (index < count) {
+        const cell = operand(parts.part(index * 2), TransformUnit.Number, 0.0);
+        if (cell.kind === CssTransformKind.Invalid) { return marker(cell.kind); }
+        if (cell.kind === CssTransformKind.Deferred) { unknown = true; }
+        (use cells).append(cell.value);
+        index = index + 1;
+    }
+    if (unknown) { return marker(CssTransformKind.Deferred); }
+    if (!spatial) { return affine(cells.at(0), cells.at(1), cells.at(2), cells.at(3), cells.at(4), cells.at(5)); }
+    if (cells.at(2) !== 0.0 || cells.at(3) !== 0.0 || cells.at(6) !== 0.0 || cells.at(7) !== 0.0
+        || cells.at(8) !== 0.0 || cells.at(9) !== 0.0 || cells.at(10) !== 1.0 || cells.at(11) !== 0.0
+        || cells.at(14) !== 0.0 || cells.at(15) !== 1.0) { return marker(CssTransformKind.Deferred); }
+    return affine(cells.at(0), cells.at(1), cells.at(4), cells.at(5), cells.at(12), cells.at(13));
+}
+
+function axialOperation(name: Bytes, view parts: CssValueParts, width: f64, height: f64, scaling: bool) -> CssTransform {
+    let unit = TransformUnit.Length;
+    let depthUnit = TransformUnit.Depth;
+    let neutral = 0.0;
+    if (scaling) { unit = TransformUnit.Scale; depthUnit = TransformUnit.Scale; neutral = 1.0; }
+    const count = (parts.count() + 1) / 2;
+    const spatial = htmlAsciiEqual(name, Bytes("translate3d")) || htmlAsciiEqual(name, Bytes("scale3d"));
+    const horizontal = htmlAsciiEqual(name, Bytes("translatex")) || htmlAsciiEqual(name, Bytes("scalex"));
+    const vertical = htmlAsciiEqual(name, Bytes("translatey")) || htmlAsciiEqual(name, Bytes("scaley"));
+    const depth = htmlAsciiEqual(name, Bytes("translatez")) || htmlAsciiEqual(name, Bytes("scalez"));
+    if ((spatial && count !== 3) || (!spatial && count > 2) || ((horizontal || vertical || depth) && count !== 1)) {
+        return marker(CssTransformKind.Invalid);
+    }
+
+    let x = TransformOperand { kind: CssTransformKind.Affine, value: neutral };
+    let y = x;
+    let z = x;
+    if (depth) { z = operand(parts.part(0), depthUnit, 0.0); }
+    else if (vertical) { y = operand(parts.part(0), unit, height); }
+    else {
+        x = operand(parts.part(0), unit, width);
+        if (count > 1) { y = operand(parts.part(2), unit, height); }
+        else if (scaling && !horizontal) { y = x; }
+        if (spatial) { z = operand(parts.part(4), depthUnit, 0.0); }
+    }
+    if (x.kind === CssTransformKind.Invalid || y.kind === CssTransformKind.Invalid || z.kind === CssTransformKind.Invalid) {
+        return marker(CssTransformKind.Invalid);
+    }
+    if (x.kind === CssTransformKind.Deferred || y.kind === CssTransformKind.Deferred || z.kind === CssTransformKind.Deferred
+        || z.value !== neutral) { return marker(CssTransformKind.Deferred); }
+    if (scaling) { return affine(x.value, 0.0, 0.0, y.value, 0.0, 0.0); }
+    return affine(1.0, 0.0, 0.0, 1.0, x.value, y.value);
+}
+
+function reducedRadians(angle: f64) -> f64 {
+    let value = angle;
+    if (value < 0.0) { value = 0.0 - value; }
+    let period = 6.283185307179586;
+    while (period <= value / 2.0) { period = period * 2.0; }
+    while (period >= 6.283185307179586) {
+        if (value >= period) { value = value - period; }
+        period = period / 2.0;
+    }
+    if (value > 3.141592653589793) { value = value - 6.283185307179586; }
+    if (angle < 0.0) { return 0.0 - value; }
+    return value;
+}
+
+function sine(radians: f64) -> f64 {
+    let x = reducedRadians(radians);
+    if (x > 1.5707963267948966) { x = 3.141592653589793 - x; }
+    if (x < -1.5707963267948966) { x = -3.141592653589793 - x; }
+    // Range reduction bounds the Taylor series to a half turn centered on zero.
+    const negativeSquare = 0.0 - x * x;
+    let term = x;
+    let sum = term;
+    let n = 2.0;
+    while (n <= 24.0) {
+        term = term * negativeSquare / (n * (n + 1.0));
+        sum = sum + term;
+        n = n + 2.0;
+    }
+    return sum;
+}
+
+function angularOperation(name: Bytes, view parts: CssValueParts) -> CssTransform {
+    const count = (parts.count() + 1) / 2;
+    const rotate = htmlAsciiEqual(name, Bytes("rotate")) || htmlAsciiEqual(name, Bytes("rotatez"));
+    const skew = htmlAsciiEqual(name, Bytes("skew"));
+    if ((!skew && count !== 1) || count > 2) { return marker(CssTransformKind.Invalid); }
+    const first = operand(parts.part(0), TransformUnit.Angle, 0.0);
+    if (first.kind !== CssTransformKind.Affine) { return marker(first.kind); }
+    const angle = reducedRadians(first.value);
+    const sin = sine(angle);
+    const cos = sine(angle + 1.5707963267948966);
+    if (rotate) { return affine(cos, sin, 0.0 - sin, cos, 0.0, 0.0); }
+    if (cos === 0.0) { return marker(CssTransformKind.Deferred); }
+    const tangent = sin / cos;
+    if (htmlAsciiEqual(name, Bytes("skewy"))) { return affine(1.0, tangent, 0.0, 1.0, 0.0, 0.0); }
+    let cross = 0.0;
+    if (count === 2) {
+        const second = operand(parts.part(2), TransformUnit.Angle, 0.0);
+        if (second.kind !== CssTransformKind.Affine) { return marker(second.kind); }
+        const reduced = reducedRadians(second.value);
+        const divisor = sine(reduced + 1.5707963267948966);
+        if (divisor === 0.0) { return marker(CssTransformKind.Deferred); }
+        cross = sine(reduced) / divisor;
+    }
+    return affine(1.0, cross, tangent, 1.0, 0.0, 0.0);
+}
+
+function spatialOperation(name: Bytes, view parts: CssValueParts) -> CssTransform {
+    if (htmlAsciiEqual(name, Bytes("perspective")) && parts.count() === 1) {
+        if (htmlAsciiEqual(parts.part(0), Bytes("none"))) { return marker(CssTransformKind.Affine); }
+        const depth = operand(parts.part(0), TransformUnit.Depth, 0.0);
+        if (depth.kind !== CssTransformKind.Invalid && depth.value >= 0.0) { return marker(CssTransformKind.Deferred); }
+    }
+    if ((htmlAsciiEqual(name, Bytes("rotatex")) || htmlAsciiEqual(name, Bytes("rotatey"))) && parts.count() === 1) {
+        if (operand(parts.part(0), TransformUnit.Angle, 0.0).kind !== CssTransformKind.Invalid) {
+            return marker(CssTransformKind.Deferred);
+        }
+    }
+    if (htmlAsciiEqual(name, Bytes("rotate3d")) && parts.count() === 7) {
+        if (operand(parts.part(0), TransformUnit.Number, 0.0).kind !== CssTransformKind.Invalid
+            && operand(parts.part(2), TransformUnit.Number, 0.0).kind !== CssTransformKind.Invalid
+            && operand(parts.part(4), TransformUnit.Number, 0.0).kind !== CssTransformKind.Invalid
+            && operand(parts.part(6), TransformUnit.Angle, 0.0).kind !== CssTransformKind.Invalid) {
+            return marker(CssTransformKind.Deferred);
+        }
+    }
+    return marker(CssTransformKind.Invalid);
+}
+
+function transformOperation(value: Bytes, width: f64, height: f64) -> CssTransform {
+    const name = cssFunctionName(value);
+    if (byteLength(name) === 0) { return marker(CssTransformKind.Invalid); }
+    const args = new CssValueParts(cssSlice(value, byteLength(name) + 1, byteLength(value) - 1));
+    if (!(use args).parse() || args.count() % 2 !== 1) { return marker(CssTransformKind.Invalid); }
+    let index = 1;
+    while (index < args.count()) {
+        if (args.part(index) !== Bytes(",")) { return marker(CssTransformKind.Invalid); }
+        index = index + 2;
+    }
+    if (htmlAsciiEqual(name, Bytes("matrix")) || htmlAsciiEqual(name, Bytes("matrix3d"))) {
+        return matrixOperation(view args, htmlAsciiEqual(name, Bytes("matrix3d")));
+    }
+    if (htmlAsciiEqual(name, Bytes("translate")) || htmlAsciiEqual(name, Bytes("translate3d"))
+        || htmlAsciiEqual(name, Bytes("translatex")) || htmlAsciiEqual(name, Bytes("translatey"))
+        || htmlAsciiEqual(name, Bytes("translatez"))) { return axialOperation(name, view args, width, height, false); }
+    if (htmlAsciiEqual(name, Bytes("scale")) || htmlAsciiEqual(name, Bytes("scale3d"))
+        || htmlAsciiEqual(name, Bytes("scalex")) || htmlAsciiEqual(name, Bytes("scaley"))
+        || htmlAsciiEqual(name, Bytes("scalez"))) { return axialOperation(name, view args, width, height, true); }
+    if (htmlAsciiEqual(name, Bytes("rotate")) || htmlAsciiEqual(name, Bytes("rotatez"))
+        || htmlAsciiEqual(name, Bytes("skew")) || htmlAsciiEqual(name, Bytes("skewx"))
+        || htmlAsciiEqual(name, Bytes("skewy"))) { return angularOperation(name, view args); }
+    return spatialOperation(name, view args);
+}
+
+export function parseCssTransform(value: Bytes, referenceWidth: f64, referenceHeight: f64) -> CssTransform {
+    let result = marker(CssTransformKind.Affine);
+    if (htmlAsciiEqual(value, Bytes("none"))) { return result; }
+    const parts = new CssValueParts(value);
+    if (!(use parts).parseFunctionSequence()) { return marker(CssTransformKind.Invalid); }
+    let index = 0;
+    while (index < parts.count()) {
+        const operation = transformOperation(parts.part(index), referenceWidth, referenceHeight);
+        if (operation.kind === CssTransformKind.Invalid) { return operation; }
+        if (operation.kind === CssTransformKind.Deferred) { result = operation; }
+        else if (result.kind === CssTransformKind.Affine) { result = compose(result, operation); }
+        index = index + 1;
+    }
+    return result;
+}
+
+enum OriginKeyword { None, StartX, EndX, StartY, EndY, Center }
+record CssTransformOrigin { kind: CssTransformKind; x: f64; y: f64; z: f64; }
+
+function originKeyword(value: Bytes) -> OriginKeyword {
+    if (htmlAsciiEqual(value, Bytes("left"))) { return OriginKeyword.StartX; }
+    if (htmlAsciiEqual(value, Bytes("right"))) { return OriginKeyword.EndX; }
+    if (htmlAsciiEqual(value, Bytes("top"))) { return OriginKeyword.StartY; }
+    if (htmlAsciiEqual(value, Bytes("bottom"))) { return OriginKeyword.EndY; }
+    if (htmlAsciiEqual(value, Bytes("center"))) { return OriginKeyword.Center; }
+    return OriginKeyword.None;
+}
+
+function originOperand(value: Bytes, basis: f64, horizontal: bool) -> TransformOperand {
+    const side = originKeyword(value);
+    if (side === OriginKeyword.None) { return operand(value, TransformUnit.Length, basis); }
+    if (side === OriginKeyword.Center) { return TransformOperand { kind: CssTransformKind.Affine, value: basis * 0.5 }; }
+    if ((horizontal && side === OriginKeyword.StartX) || (!horizontal && side === OriginKeyword.StartY)) {
+        return TransformOperand { kind: CssTransformKind.Affine, value: 0.0 };
+    }
+    if ((horizontal && side === OriginKeyword.EndX) || (!horizontal && side === OriginKeyword.EndY)) {
+        return TransformOperand { kind: CssTransformKind.Affine, value: basis };
+    }
+    return TransformOperand { kind: CssTransformKind.Invalid, value: 0.0 };
+}
+
+export function parseCssTransformOrigin(value: Bytes, referenceWidth: f64, referenceHeight: f64) -> CssTransformOrigin {
+    const invalid = CssTransformOrigin { kind: CssTransformKind.Invalid, x: 0.0, y: 0.0, z: 0.0 };
+    const parts = new CssValueParts(value);
+    if (!(use parts).parse() || parts.count() > 3) { return invalid; }
+    let horizontal = parts.part(0);
+    let vertical = Bytes("center");
+    if (parts.count() >= 2) { vertical = parts.part(1); }
+    const first = originKeyword(horizontal);
+    const second = originKeyword(vertical);
+    if (first === OriginKeyword.StartY || first === OriginKeyword.EndY || second === OriginKeyword.StartX || second === OriginKeyword.EndX) {
+        if (first === OriginKeyword.None || second === OriginKeyword.None) { return invalid; }
+        const previous = horizontal;
+        horizontal = vertical;
+        vertical = previous;
+    }
+    const x = originOperand(horizontal, referenceWidth, true);
+    const y = originOperand(vertical, referenceHeight, false);
+    let z = TransformOperand { kind: CssTransformKind.Affine, value: 0.0 };
+    if (parts.count() === 3) { z = operand(parts.part(2), TransformUnit.Depth, 0.0); }
+    if (x.kind === CssTransformKind.Invalid || y.kind === CssTransformKind.Invalid || z.kind === CssTransformKind.Invalid) { return invalid; }
+    let kind = CssTransformKind.Affine;
+    if (x.kind === CssTransformKind.Deferred || y.kind === CssTransformKind.Deferred || z.kind === CssTransformKind.Deferred) {
+        kind = CssTransformKind.Deferred;
+    }
+    return CssTransformOrigin { kind: kind, x: x.value, y: y.value, z: z.value };
+}
