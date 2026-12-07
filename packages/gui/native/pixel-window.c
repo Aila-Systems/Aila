@@ -9,6 +9,8 @@
 #include <time.h>
 #include "window-timers.h"
 #include "window-wire.h"
+// The native adapter toolchain compiles one translation unit per library.
+#include "gpu-atlas.c"
 
 typedef struct GtkWidget GtkWidget;
 typedef struct GdkWindow GdkWindow;
@@ -110,13 +112,38 @@ static struct {
     int (*pixbuf_get_height)(GdkPixbuf *);
 } api;
 
+static struct {
+    GtkWidget *(*new_area)(void);
+    void (*set_use_es)(GtkWidget *, int);
+    void (*set_required_version)(GtkWidget *, int, int);
+    void (*set_auto_render)(GtkWidget *, int);
+    void (*make_current)(GtkWidget *);
+    void *(*get_error)(GtkWidget *);
+    void (*queue_render)(GtkWidget *);
+    void (*show)(GtkWidget *);
+    void (*hide)(GtkWidget *);
+    void (*realize)(GtkWidget *);
+    void (*clear_current)(void);
+} gpu_api;
+
+typedef struct {
+    GtkWidget *area;
+    GuiGpuAtlas *atlas;
+    uint8_t *packet;
+    size_t capacity, length;
+    uint32_t width, height;
+    int enabled, fresh;
+} WindowGpu;
+
 static int loaded;
 static int initialized;
 static pthread_t owner_thread;
 static struct {
     GtkWidget *window;
     GtkWidget *image;
+    GtkWidget *overlay;
     GtkIMContext *im;
+    WindowGpu gpu;
     EventQueue events;
     uint32_t width, height, id;
     uint16_t scale_top, scale_bottom;
@@ -253,6 +280,158 @@ static WindowEvent *queue_event(WindowEvent event)
 {
     event.at_millis = now_millis();
     return queue_window_event(&session.events, event);
+}
+
+static int load_gpu_api(void)
+{
+    if (gpu_api.clear_current) return 1;
+    void *gtk = dlopen("libgtk-3.so.0", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    void *gdk = dlopen("libgdk-3.so.0", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    if (!gtk || !gdk) {
+        if (gtk) dlclose(gtk);
+        if (gdk) dlclose(gdk);
+        return 0;
+    }
+#define LOAD_GPU(field, library, symbol) gpu_api.field = dlsym(library, symbol)
+    LOAD_GPU(new_area, gtk, "gtk_gl_area_new");
+    LOAD_GPU(set_use_es, gtk, "gtk_gl_area_set_use_es");
+    LOAD_GPU(set_required_version, gtk, "gtk_gl_area_set_required_version");
+    LOAD_GPU(set_auto_render, gtk, "gtk_gl_area_set_auto_render");
+    LOAD_GPU(make_current, gtk, "gtk_gl_area_make_current");
+    LOAD_GPU(get_error, gtk, "gtk_gl_area_get_error");
+    LOAD_GPU(queue_render, gtk, "gtk_gl_area_queue_render");
+    LOAD_GPU(show, gtk, "gtk_widget_show");
+    LOAD_GPU(hide, gtk, "gtk_widget_hide");
+    LOAD_GPU(realize, gtk, "gtk_widget_realize");
+    LOAD_GPU(clear_current, gdk, "gdk_gl_context_clear_current");
+#undef LOAD_GPU
+    dlclose(gdk);
+    dlclose(gtk);
+    if (gpu_api.new_area && gpu_api.set_use_es && gpu_api.set_required_version
+        && gpu_api.set_auto_render && gpu_api.make_current && gpu_api.get_error
+        && gpu_api.queue_render && gpu_api.show && gpu_api.hide && gpu_api.realize
+        && gpu_api.clear_current) return 1;
+    memset(&gpu_api, 0, sizeof(gpu_api));
+    return 0;
+}
+
+static void lose_gpu(void)
+{
+    if (!session.gpu.enabled) return;
+    session.gpu.enabled = 0;
+    if (!session.destroyed) {
+        if (session.trace_presentation) fprintf(stderr, "AILA_GUI_GPU_LOST\n");
+        queue_event((WindowEvent){ .kind = EVENT_GPU_LOST });
+    }
+}
+
+static int render_gpu(GtkWidget *area, void *context, void *data)
+{
+    (void)context;
+    (void)data;
+    WindowGpu *gpu = &session.gpu;
+    if (!gpu->enabled || !gpu->length) return 1;
+    if (gpu_api.get_error(area)) { lose_gpu(); return 1; }
+    const uint32_t device_scale = (uint32_t)api.widget_get_scale_factor(area);
+    const uint32_t width = (uint32_t)api.widget_get_allocated_width(area) * device_scale;
+    const uint32_t height = (uint32_t)api.widget_get_allocated_height(area) * device_scale;
+    if (gpu->width != width || gpu->height != height) return 1;
+    const int result = gui_gpu_atlas_draw(gpu->atlas, gpu->packet, gpu->length, width, height, NULL);
+    if (result != 0) { lose_gpu(); return 1; }
+    if (gpu->fresh && session.trace_presentation) {
+        fprintf(stderr, "AILA_GUI_GPU_PRESENT %u %u\n", width, height);
+        fprintf(stderr, "AILA_GUI_PRESENT %u %u\n", width, height);
+    }
+    gpu->fresh = 0;
+    return 1;
+}
+
+static void unrealize_gpu(GtkWidget *area, void *data)
+{
+    (void)data;
+    WindowGpu *gpu = &session.gpu;
+    if (gpu->atlas) {
+        gpu_api.make_current(area);
+        gui_gpu_atlas_destroy(gpu->atlas, gpu_api.get_error(area) == NULL);
+        gpu->atlas = NULL;
+        gpu_api.clear_current();
+    }
+    lose_gpu();
+}
+
+static int64_t enable_gpu(void)
+{
+    if (!session.window || session.destroyed) return -EBADF;
+    WindowGpu *gpu = &session.gpu;
+    if (gpu->enabled) return 0;
+    if (gpu->area || !load_gpu_api()) return -WINDOW_GPU_UNAVAILABLE;
+    GtkWidget *area = gpu_api.new_area();
+    if (!area) return -WINDOW_GPU_UNAVAILABLE;
+    api.object_ref_sink(area);
+    gpu_api.set_use_es(area, 1);
+    gpu_api.set_required_version(area, 2, 0);
+    gpu_api.set_auto_render(area, 0);
+    api.overlay_add_overlay(session.overlay, area);
+    api.overlay_set_overlay_pass_through(session.overlay, area, 1);
+    api.signal_connect_data(area, "render", (void (*)(void))render_gpu, NULL, NULL, 0);
+    api.signal_connect_data(area, "unrealize", (void (*)(void))unrealize_gpu, NULL, NULL, 0);
+    gpu_api.show(area);
+    gpu_api.realize(area);
+    gpu_api.make_current(area);
+    const int result = gpu_api.get_error(area) ? -WINDOW_GPU_UNAVAILABLE : gui_gpu_atlas_create(&gpu->atlas);
+    gpu_api.clear_current();
+    if (result != 0) {
+        if (session.trace_presentation) {
+            fprintf(stderr, "AILA_GUI_GPU_UNAVAILABLE %d\n", result);
+        }
+        api.widget_destroy(area);
+        api.object_unref(area);
+        return -WINDOW_GPU_UNAVAILABLE;
+    }
+    gpu->area = area;
+    gpu->enabled = 1;
+    gpu_api.hide(area);
+    return 0;
+}
+
+static int64_t present_gpu(const uint8_t *packet, size_t length)
+{
+    if (!session.window || session.destroyed) return -EBADF;
+    WindowGpu *gpu = &session.gpu;
+    if (!gpu->enabled || !gpu->area) return -WINDOW_GPU_UNAVAILABLE;
+    if (length < 8 || length > 16u * 1024u * 1024u) return -EINVAL;
+    const uint32_t width = get_u32(packet), height = get_u32(packet + 4);
+    if (width != session.width || height != session.height) return -EINVAL;
+    if (length > gpu->capacity) {
+        size_t capacity = gpu->capacity ? gpu->capacity : 4096;
+        while (capacity < length) capacity *= 2;
+        uint8_t *next = realloc(gpu->packet, capacity);
+        if (!next) return -ENOMEM;
+        gpu->packet = next;
+        gpu->capacity = capacity;
+    }
+    memcpy(gpu->packet, packet, length);
+    gpu->length = length;
+    gpu->width = width;
+    gpu->height = height;
+    gpu->fresh = 1;
+    session.presented = 1;
+    gpu_api.show(gpu->area);
+    gpu_api.queue_render(gpu->area);
+    return 0;
+}
+
+static void release_gpu(void)
+{
+    WindowGpu *gpu = &session.gpu;
+    gpu->enabled = 0;
+    if (gpu->area) {
+        api.widget_destroy(gpu->area);
+        api.object_unref(gpu->area);
+    }
+    gui_gpu_atlas_destroy(gpu->atlas, 0);
+    free(gpu->packet);
+    memset(gpu, 0, sizeof(*gpu));
 }
 
 // GTK can route one GdkEvent through the same toplevel signal twice when a
@@ -591,6 +770,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
     api.overlay_set_overlay_pass_through(overlay, image, 1);
     session.window = window;
     session.image = image;
+    session.overlay = overlay;
     session.im = im;
     session.width = (uint32_t)width;
     session.height = (uint32_t)height;
@@ -671,9 +851,11 @@ static int64_t present_window(const uint8_t *input, size_t count)
         api.surface_destroy(surface);
     }
     api.object_unref(frame);
+    if (session.gpu.area) release_gpu();
     api.widget_queue_draw(session.image);
     session.presented = 1;
     if (session.trace_presentation) {
+        fprintf(stderr, "AILA_GUI_CPU_PRESENT %u %u\n", width, height);
         fprintf(stderr, "AILA_GUI_PRESENT %u %u\n", width, height);
     }
     return 0;
@@ -802,6 +984,7 @@ static int64_t close_window(void)
     if (!session.window) return 0;
     GtkWidget *window = session.window;
     GtkIMContext *im = session.im;
+    release_gpu();
     api.widget_destroy(window);
     api.object_unref(window);
     api.object_unref(im);
@@ -848,6 +1031,8 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
     if (initialized && !pthread_equal(owner_thread, pthread_self())) return -EPERM;
     if (input[0] == WINDOW_OPEN) return open_window(input, count, output, capacity);
     if (input[0] == WINDOW_PRESENT) return present_window(input, count);
+    if (input[0] == WINDOW_GPU_ENABLE && count == 1) return enable_gpu();
+    if (input[0] == WINDOW_PRESENT_GPU) return present_gpu(input + 1, count - 1);
     if (input[0] == WINDOW_PUMP && count == 1) return pump_window();
     if (input[0] == WINDOW_CAPTURE && count == 1) return capture_window(output, capacity);
     if (input[0] == WINDOW_CLOSE && count == 1) return close_window();

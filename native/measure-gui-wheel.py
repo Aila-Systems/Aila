@@ -264,13 +264,17 @@ def interaction_cases(protocol, normal_size, size, scale, app, action, samples, 
     return cases
 
 
-def live(program, directory, scale, maximized, samples, app, action, verify_pixels):
-    scale_option = "--window" if scale == 100 else "--window-150"
+def live(program, directory, scale, maximized, samples, app, action, verify_pixels, renderer):
+    scale_option = "--window" if renderer == "software" else "--window-gpu"
+    if scale == 150:
+        scale_option += "-150"
     initial_size, closed_marker = APPLICATIONS[app]
     environment = os.environ | {"GDK_BACKEND": "wayland", "GDK_SCALE": "1", "GTK_USE_PORTAL": "0",
                                 "WAYLAND_DEBUG": "client"}
-    if action in ("resize", "report-resize"):
+    if action in ("resize", "report-resize") or renderer != "software":
         environment["AILA_GUI_TRACE_PRESENT"] = "1"
+    if renderer == "gpu-unavailable":
+        environment["GDK_GL"] = "disable"
     command = [program, scale_option]
     if app == "editor":
         layout = directory / "layout"
@@ -303,6 +307,16 @@ def live(program, directory, scale, maximized, samples, app, action, verify_pixe
             protocol.reader.join(timeout=3)
     if closed_marker not in (directory / "app.log").read_text():
         raise RuntimeError("Application did not acknowledge closing")
+    if renderer != "software":
+        trace = (directory / "protocol.log").read_text()
+        gpu_frames = trace.count("AILA_GUI_GPU_PRESENT ")
+        cpu_frames = trace.count("AILA_GUI_CPU_PRESENT ")
+        if renderer == "gpu" and (gpu_frames == 0 or cpu_frames != 0):
+            raise RuntimeError(f"Expected direct GPU frames, got {gpu_frames} GPU and {cpu_frames} CPU frames")
+        if renderer == "gpu-unavailable" and (gpu_frames != 0 or cpu_frames == 0):
+            raise RuntimeError(f"Expected software fallback, got {gpu_frames} GPU and {cpu_frames} CPU frames")
+        for case in cases:
+            case["presentation_renderer"] = "gpu" if gpu_frames else "software-fallback"
     return cases
 
 
@@ -325,7 +339,8 @@ def isolated(program, directory, scale, maximized, args):
                        XDG_STATE_HOME=str(directory / "state"), LIBGL_ALWAYS_SOFTWARE="1", QT_QPA_PLATFORM="xcb")
     action = directory / "session"
     command = [sys.executable, Path(__file__).resolve(), program, "--session", str(directory),
-               "--scale", str(scale), "--samples", str(args.samples), "--app", args.app, "--action", args.action]
+               "--scale", str(scale), "--samples", str(args.samples), "--app", args.app, "--action", args.action,
+               "--renderer", args.renderer]
     if maximized:
         command.append("--maximized")
     if args.verify_pixels:
@@ -363,11 +378,15 @@ def main():
     parser.add_argument("--scale", type=int, choices=(100, 150))
     parser.add_argument("--maximized", action="store_true", help="Measure only the 4K case")
     parser.add_argument("--verify-pixels", action="store_true", help="Verify compositor readback after repeated actions")
+    parser.add_argument("--renderer", choices=("software", "gpu", "gpu-unavailable"), default="software",
+                        help="Require direct GPU frames or exercise software fallback in Purchases")
     parser.add_argument("--session", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     program = args.program.resolve(strict=True)
     if not 1 <= args.samples <= 64:
         parser.error("--samples must be between 1 and 64")
+    if args.renderer != "software" and args.app != "purchases":
+        parser.error("--renderer requires Purchases")
     resizing = args.action in ("resize", "report-resize")
     if (args.app, args.action) not in KEY_ACTIONS and (args.app, args.action) not in (
             ("purchases", "wheel"), ("purchases", "resize"), ("purchases", "report-resize"), ("editor", "resize")):
@@ -376,7 +395,7 @@ def main():
         parser.error("resize measures both window sizes in one session")
     if args.session is not None:
         result = live(program, args.session, args.scale, args.maximized, args.samples, args.app, args.action,
-                      args.verify_pixels)
+                      args.verify_pixels, args.renderer)
         (args.session / "metrics.json").write_text(json.dumps(result) + "\n")
         return
     commands = ["xvfb-run", "kwin_wayland", "xdotool", "dbus-run-session"]
