@@ -1,0 +1,340 @@
+import { byteAt, byteLength } from "std/bytes";
+import { utf8ErrorOffset } from "std/string";
+import { HtmlTextKind, htmlAsciiLetter, htmlLower, htmlSpace, htmlText } from "./input.aila";
+
+export enum HtmlTokenKind { Eof, Text, StartTag, EndTag, Comment, Doctype }
+export enum HtmlTextMode { Data, RcData, RawText, PlainText }
+record HtmlAttribute { name: Bytes; value: Bytes; }
+
+export class HtmlTokenizer {
+    source: Bytes;
+    length: i64;
+    cursor: i64;
+    start: i64;
+    textMode: HtmlTextMode;
+    endTag: Bytes;
+    attributes: List<HtmlAttribute>;
+    tokenName: Bytes;
+    tokenText: Bytes;
+    tokenPublicId: Bytes;
+    tokenSystemId: Bytes;
+    tokenHasPublicId: bool;
+    tokenHasSystemId: bool;
+    tokenQuirks: bool;
+    tokenSelfClosing: bool;
+
+    init(source: Bytes) {
+        if (utf8ErrorOffset(source) >= 0) { throw -84; }
+        const length = byteLength(source);
+        let start = 0;
+        if (length >= 3 && byteAt(source, 0) === 239
+            && byteAt(source, 1) === 187 && byteAt(source, 2) === 191) { start = 3; }
+        self.source = source;
+        self.length = length;
+        self.cursor = start;
+        self.start = start;
+        self.textMode = HtmlTextMode.Data;
+        self.endTag = Bytes("");
+        // A tag uses at least one byte per attribute and one between attributes.
+        self.attributes = new List<HtmlAttribute>(length / 2 + 1);
+        self.tokenName = Bytes("");
+        self.tokenText = Bytes("");
+        self.tokenPublicId = Bytes("");
+        self.tokenSystemId = Bytes("");
+        self.tokenHasPublicId = false;
+        self.tokenHasSystemId = false;
+        self.tokenQuirks = false;
+        self.tokenSelfClosing = false;
+    }
+
+    public method offset(view self) -> i64 { return self.start; }
+    public method name(view self) -> Bytes { return self.tokenName; }
+    public method text(view self) -> Bytes { return self.tokenText; }
+    public method publicId(view self) -> Bytes { return self.tokenPublicId; }
+    public method systemId(view self) -> Bytes { return self.tokenSystemId; }
+    public method hasPublicId(view self) -> bool { return self.tokenHasPublicId; }
+    public method hasSystemId(view self) -> bool { return self.tokenHasSystemId; }
+    public method forceQuirks(view self) -> bool { return self.tokenQuirks; }
+    public method selfClosing(view self) -> bool { return self.tokenSelfClosing; }
+    public method attributeCount(view self) -> i64 { return self.attributes.length(); }
+    public method attributeName(view self, index: i64) -> Bytes { return self.attributes.at(index).name; }
+    public method attributeValue(view self, index: i64) -> Bytes { return self.attributes.at(index).value; }
+
+    // The tree builder sets the mode when it inserts a raw-text or RCDATA element.
+    public method enterText(use self, mode: HtmlTextMode, endTag: Bytes) {
+        self.textMode = mode;
+        self.endTag = endTag;
+    }
+
+    method look(view self, position: i64) -> i64 {
+        if (position >= self.length) { return -1; }
+        return byteAt(self.source, position);
+    }
+
+    method matches(view self, start: i64, word: Bytes, fold: bool) -> bool {
+        const length = byteLength(word);
+        if (length > self.length - start) { return false; }
+        let index = 0;
+        while (index < length) {
+            let byte = self.look(start + index);
+            if (fold) { byte = htmlLower(byte); }
+            if (byte !== byteAt(word, index)) { return false; }
+            index = index + 1;
+        }
+        return true;
+    }
+
+    method space(use self) {
+        while (htmlSpace(self.look(self.cursor))) { self.cursor = self.cursor + 1; }
+    }
+
+    method reset(use self) {
+        self.start = self.cursor;
+        self.tokenName = Bytes("");
+        self.tokenText = Bytes("");
+        self.tokenPublicId = Bytes("");
+        self.tokenSystemId = Bytes("");
+        self.tokenHasPublicId = false;
+        self.tokenHasSystemId = false;
+        self.tokenQuirks = false;
+        self.tokenSelfClosing = false;
+        while (self.attributes.length() !== 0) { (use self.attributes).pop(); }
+    }
+
+    method attribute(use self) {
+        const nameStart = self.cursor;
+        self.cursor = self.cursor + 1;
+        let byte = self.look(self.cursor);
+        while (byte >= 0 && !htmlSpace(byte) && byte !== 47 && byte !== 62 && byte !== 61) {
+            self.cursor = self.cursor + 1;
+            byte = self.look(self.cursor);
+        }
+        const name = htmlText(self.source, nameStart, self.cursor, HtmlTextKind.Name);
+        (use self).space();
+        let value = Bytes("");
+        if (self.look(self.cursor) === 61) {
+            self.cursor = self.cursor + 1;
+            (use self).space();
+            const quote = self.look(self.cursor);
+            if (quote === 34 || quote === 39) {
+                self.cursor = self.cursor + 1;
+                const start = self.cursor;
+                while (self.cursor < self.length && self.look(self.cursor) !== quote) {
+                    self.cursor = self.cursor + 1;
+                }
+                value = htmlText(self.source, start, self.cursor, HtmlTextKind.Attribute);
+                if (self.cursor < self.length) { self.cursor = self.cursor + 1; }
+            } else {
+                const start = self.cursor;
+                byte = self.look(self.cursor);
+                while (byte >= 0 && byte !== 62 && !htmlSpace(byte)) {
+                    self.cursor = self.cursor + 1;
+                    byte = self.look(self.cursor);
+                }
+                value = htmlText(self.source, start, self.cursor, HtmlTextKind.Attribute);
+            }
+        }
+        let index = 0;
+        while (index < self.attributes.length()) {
+            if (self.attributes.at(index).name === name) { return; }
+            index = index + 1;
+        }
+        (use self.attributes).append(HtmlAttribute { name: name, value: value });
+    }
+
+    method tag(use self, nameStart: i64, kind: HtmlTokenKind) -> HtmlTokenKind {
+        self.cursor = nameStart;
+        let byte = self.look(self.cursor);
+        while (byte >= 0 && !htmlSpace(byte) && byte !== 47 && byte !== 62) {
+            self.cursor = self.cursor + 1;
+            byte = self.look(self.cursor);
+        }
+        self.tokenName = htmlText(self.source, nameStart, self.cursor, HtmlTextKind.Name);
+        (use self).space();
+        while (self.cursor < self.length) {
+            byte = self.look(self.cursor);
+            if (byte === 62) {
+                self.cursor = self.cursor + 1;
+                return kind;
+            }
+            if (byte === 47) {
+                self.cursor = self.cursor + 1;
+                if (self.look(self.cursor) === 62) {
+                    self.cursor = self.cursor + 1;
+                    self.tokenSelfClosing = true;
+                    return kind;
+                }
+            } else { (use self).attribute(); }
+            (use self).space();
+        }
+        (use self).reset();
+        return HtmlTokenKind.Eof;
+    }
+
+    method comment(use self, contentStart: i64, bogus: bool) -> HtmlTokenKind {
+        self.cursor = contentStart;
+        let contentEnd = contentStart;
+        if (bogus) {
+            while (self.cursor < self.length && self.look(self.cursor) !== 62) {
+                self.cursor = self.cursor + 1;
+            }
+            contentEnd = self.cursor;
+            if (self.cursor < self.length) { self.cursor = self.cursor + 1; }
+        } else if (self.look(contentStart) === 62) {
+            self.cursor = contentStart + 1;
+        } else if (self.matches(contentStart, Bytes("->"), false)) {
+            self.cursor = contentStart + 2;
+        } else {
+            while (self.cursor < self.length
+                && !self.matches(self.cursor, Bytes("-->"), false)
+                && !self.matches(self.cursor, Bytes("--!>"), false)) {
+                self.cursor = self.cursor + 1;
+            }
+            contentEnd = self.cursor;
+            if (self.cursor < self.length) {
+                if (self.look(self.cursor + 2) === 33) { self.cursor = self.cursor + 4; }
+                else { self.cursor = self.cursor + 3; }
+            } else if (contentEnd - contentStart >= 3 && self.matches(contentEnd - 3, Bytes("--!"), false)) {
+                contentEnd = contentEnd - 3;
+            } else if (contentEnd - contentStart >= 2 && self.matches(contentEnd - 2, Bytes("--"), false)) {
+                contentEnd = contentEnd - 2;
+            } else if (contentEnd > contentStart && self.look(contentEnd - 1) === 45) {
+                contentEnd = contentEnd - 1;
+            }
+        }
+        self.tokenText = htmlText(self.source, contentStart, contentEnd, HtmlTextKind.Literal);
+        return HtmlTokenKind.Comment;
+    }
+
+    method doctypeIdentifier(use self, publicId: bool) {
+        const quote = self.look(self.cursor);
+        self.cursor = self.cursor + 1;
+        const start = self.cursor;
+        let byte = self.look(self.cursor);
+        while (byte >= 0 && byte !== quote && byte !== 62) {
+            self.cursor = self.cursor + 1;
+            byte = self.look(self.cursor);
+        }
+        const identifier = htmlText(self.source, start, self.cursor, HtmlTextKind.Literal);
+        if (publicId) {
+            self.tokenPublicId = identifier;
+            self.tokenHasPublicId = true;
+        } else {
+            self.tokenSystemId = identifier;
+            self.tokenHasSystemId = true;
+        }
+        if (byte === quote) { self.cursor = self.cursor + 1; }
+        else { self.tokenQuirks = true; }
+    }
+
+    method skipDeclaration(use self) {
+        while (self.cursor < self.length && self.look(self.cursor) !== 62) {
+            self.cursor = self.cursor + 1;
+        }
+        if (self.cursor < self.length) { self.cursor = self.cursor + 1; }
+    }
+
+    method doctype(use self, nameStart: i64) -> HtmlTokenKind {
+        self.cursor = nameStart;
+        (use self).space();
+        const start = self.cursor;
+        let byte = self.look(self.cursor);
+        while (byte >= 0 && byte !== 62 && !htmlSpace(byte)) {
+            self.cursor = self.cursor + 1;
+            byte = self.look(self.cursor);
+        }
+        self.tokenName = htmlText(self.source, start, self.cursor, HtmlTextKind.Name);
+        self.tokenQuirks = self.cursor === start;
+        (use self).space();
+        byte = self.look(self.cursor);
+        if (byte === 62 || byte < 0 || self.tokenQuirks) {
+            if (byte < 0) { self.tokenQuirks = true; }
+            (use self).skipDeclaration();
+            return HtmlTokenKind.Doctype;
+        }
+        const isPublic = self.matches(self.cursor, Bytes("public"), true);
+        if (!isPublic && !self.matches(self.cursor, Bytes("system"), true)) {
+            self.tokenQuirks = true;
+            (use self).skipDeclaration();
+            return HtmlTokenKind.Doctype;
+        }
+        self.cursor = self.cursor + 6;
+        (use self).space();
+        byte = self.look(self.cursor);
+        if (byte === 34 || byte === 39) {
+            (use self).doctypeIdentifier(isPublic);
+            (use self).space();
+            byte = self.look(self.cursor);
+            if (isPublic && (byte === 34 || byte === 39)) {
+                (use self).doctypeIdentifier(false);
+                (use self).space();
+                byte = self.look(self.cursor);
+            }
+            if (byte < 0 || (!self.tokenHasSystemId && byte !== 62)) { self.tokenQuirks = true; }
+        } else { self.tokenQuirks = true; }
+        (use self).skipDeclaration();
+        return HtmlTokenKind.Doctype;
+    }
+
+    method appropriateEndTag(view self, start: i64) -> bool {
+        if (!self.matches(start, Bytes("</"), false) || !self.matches(start + 2, self.endTag, true)) {
+            return false;
+        }
+        const byte = self.look(start + 2 + byteLength(self.endTag));
+        return byte === 62 || byte === 47 || htmlSpace(byte);
+    }
+
+    method textRun(use self, kind: HtmlTextKind) -> HtmlTokenKind {
+        if (self.textMode === HtmlTextMode.PlainText) { self.cursor = self.length; }
+        else {
+            self.cursor = self.cursor + 1;
+            while (self.cursor < self.length) {
+                if (self.textMode === HtmlTextMode.Data) {
+                    if (self.look(self.cursor) === 60) { break; }
+                } else if (self.appropriateEndTag(self.cursor)) { break; }
+                self.cursor = self.cursor + 1;
+            }
+        }
+        self.tokenText = htmlText(self.source, self.start, self.cursor, kind);
+        return HtmlTokenKind.Text;
+    }
+
+    public method next(use self) -> HtmlTokenKind {
+        (use self).reset();
+        while (self.cursor < self.length) {
+            if (self.textMode !== HtmlTextMode.Data) {
+                if (self.textMode !== HtmlTextMode.PlainText && self.appropriateEndTag(self.cursor)) {
+                    self.textMode = HtmlTextMode.Data;
+                    return (use self).tag(self.cursor + 2, HtmlTokenKind.EndTag);
+                }
+                if (self.textMode === HtmlTextMode.RcData) { return (use self).textRun(HtmlTextKind.RcData); }
+                return (use self).textRun(HtmlTextKind.Literal);
+            }
+            if (self.look(self.cursor) !== 60) { return (use self).textRun(HtmlTextKind.Data); }
+            const after = self.look(self.cursor + 1);
+            if (htmlAsciiLetter(after)) { return (use self).tag(self.cursor + 1, HtmlTokenKind.StartTag); }
+            if (after === 47) {
+                const firstName = self.look(self.cursor + 2);
+                if (htmlAsciiLetter(firstName)) {
+                    return (use self).tag(self.cursor + 2, HtmlTokenKind.EndTag);
+                }
+                if (firstName === 62) {
+                    self.cursor = self.cursor + 3;
+                    self.start = self.cursor;
+                    continue;
+                }
+                if (firstName >= 0) { return (use self).comment(self.cursor + 2, true); }
+            } else if (after === 33) {
+                if (self.matches(self.cursor + 2, Bytes("--"), false)) {
+                    return (use self).comment(self.cursor + 4, false);
+                }
+                if (self.matches(self.cursor + 2, Bytes("doctype"), true)) {
+                    return (use self).doctype(self.cursor + 9);
+                }
+                return (use self).comment(self.cursor + 2, true);
+            } else if (after === 63) { return (use self).comment(self.cursor + 1, true); }
+            return (use self).textRun(HtmlTextKind.Data);
+        }
+        return HtmlTokenKind.Eof;
+    }
+}

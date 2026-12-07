@@ -113,6 +113,7 @@ def check_contract(window, base, name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("radix", type=pathlib.Path, help="Local RadixWebUI Git checkout")
+    parser.add_argument("--output", type=pathlib.Path, help="Write the JSON report to this file")
     options = parser.parse_args()
     Gtk.init([])
     window = Gtk.Window()
@@ -131,7 +132,11 @@ def main():
                 thread.join()
     window.destroy()
     version = (WebKit2.get_major_version(), WebKit2.get_minor_version(), WebKit2.get_micro_version())
-    print(json.dumps({"radix": RADIX_COMMIT, "webkit": version, "results": results}, ensure_ascii=False))
+    report = json.dumps({"radix": RADIX_COMMIT, "webkit": version, "results": results}, ensure_ascii=False)
+    if options.output is None:
+        print(report)
+    else:
+        options.output.write_text(report + "\n", encoding="utf-8")
     return 0 if all(item["status"] == "pass" for item in results) else 1
 
 
