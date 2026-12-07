@@ -112,3 +112,7 @@ python3 native/check-web-html-parser.py \
 С WebKitGTK 2.52.5 совпали все шесть деревьев закреплённого RadixWebUI. Три дерева относятся к полным документам. Ещё три получены из разметки рабочей области в контейнере и шаблоне и кнопки панели инструментов. Сырые результаты сохранены в `target/web-engine-reference/verify-radix/radix-parser.dat` и `target/web-engine-reference/wpt-input/parser-acceptance.txt`. [Закреплённые наборы WPT](https://github.com/web-platform-tests/wpt/tree/77889c948cfaee768a59a901275acebc3f0ff3fe/html/syntax/parsing/resources)
 
 При разработке выявилась граница владения коллекциями. Последовательность `const expanded = new List<i64>(2); self.values = give expanded;` внутри метода `use self` у поля `values: List<i64>` отклоняется диагностикой `OWN001`. Токенизатор пока ограничивает ёмкость списка атрибутов размером входа. Для этапа WEB-14 нужно обеспечить рост по фактическому числу атрибутов с сохранением гарантий владения и проверить память на больших страницах.
+
+## DOM и события
+
+`insertBefore` и `append` перемещают детей `DocumentFragment` по порядку, сохраняют их ID и опустошают фрагмент после успешной вставки. Документ проверяет весь список до перестановки ссылок. Сравнение с WebKitGTK подтвердило порядок и идентичность перемещённых узлов, отказ при цикле через шаблон и отказ при недопустимом наборе детей документа без частичной вставки. В проверку пакета входит перенос результата `parseHtmlFragment` в существующую таблицу. [Правила вставки DOM](https://dom.spec.whatwg.org/#concept-node-ensure-pre-insertion-validity)
