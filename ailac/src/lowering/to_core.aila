@@ -91,6 +91,7 @@ class ScalarLowering {
     collectionReuseSources: CollectionReuseSources;
     escapedCollections: HashSet<i64>;
     loopDispatch: bool;
+    optimizeByteComparisons: bool;
 
     init(nodes: i64, base: i64, resources: bool, tracksReads: bool, view request: LoweringRequest, debugPath: Bytes) {
         const branches = new CoreBranches();
@@ -136,10 +137,12 @@ class ScalarLowering {
         self.ownerScopes = give ownerScopes;
         self.debug = new DebugLocations(debugPath);
         self.loopDispatch = request.usesLoopDispatch();
+        self.optimizeByteComparisons = request.optimizesByteComparisons();
     }
 
     public method debugEnabled(view self) -> bool { return self.debug.enabled(); }
     public method usesLoopDispatch(view self) -> bool { return self.loopDispatch; }
+    public method optimizesByteComparisons(view self) -> bool { return self.optimizeByteComparisons; }
     public method debugScope(view self) -> i64 { return self.debug.scope(); }
     public method debugLeaveScope(use self, previous: i64) { (use self.debug).leaveScope(previous); }
     public method debugEnterCallable(use self, callable: i64) { (use self.debug).enterCallable(callable); }
@@ -724,8 +727,60 @@ function readSumTag(use core: CoreProgram, kind: SumKind, handle: i64, destinati
     }
 }
 
+function byteLiteralArgument(view tree: SyntaxTree, view facts: ScalarFacts, expression: i64) -> i64 {
+    let node = expression;
+    while (tree.kind(node) === SyntaxKind.Group) { node = tree.first(node); }
+    if (tree.kind(node) === SyntaxKind.Call && facts.callKind(node) === ScalarCall.BytesLiteral) {
+        return tree.second(node);
+    }
+    return -1;
+}
+
+function lowerShortByteComparison(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
+    use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64, operator: SyntaxOperator) -> bool {
+    if ((operator !== SyntaxOperator.Equal && operator !== SyntaxOperator.NotEqual) || !isCoreSlot(target + 2)) { return false; }
+    const left = tree.second(node);
+    if (facts.representation(left) !== ScalarType.ByteString || facts.typeIdentity(left) >= 0) { return false; }
+    let value = left;
+    let literal = byteLiteralArgument(view tree, view facts, tree.third(node));
+    if (literal < 0) {
+        literal = byteLiteralArgument(view tree, view facts, left);
+        if (literal < 0) { return false; }
+        value = tree.third(node);
+    }
+    const bytes = literalBytes(view file, view tree, literal);
+    const length = byteLength(bytes);
+    // Keep comparisons against longer literals on the packed runtime path.
+    if (length > 24) { return false; }
+    lowerValue(view file, view tree, view facts, use lowering, use core, value, target);
+    const actual = target + 1;
+    const expected = target + 2;
+    (use lowering).requireSlot(expected, node);
+    const different = (use lowering).label();
+    const done = (use lowering).label();
+    emit(use core, CoreOperation.BytesLength, actual, target, 0);
+    branchIfDifferent(use lowering, use core, actual, expected, length, different);
+    let index = 0;
+    while (index < length) {
+        emit(use core, CoreOperation.Lit, actual, index, 0);
+        emit(use core, CoreOperation.BytesAt, actual, target, actual);
+        branchIfDifferent(use lowering, use core, actual, expected, byteAt(bytes, index), different);
+        index = index + 1;
+    }
+    let equal = 1;
+    if (operator === SyntaxOperator.NotEqual) { equal = 0; }
+    emit(use core, CoreOperation.Lit, target, equal, 0);
+    (use lowering).jump(use core, done);
+    (use lowering).bind(view core, different);
+    emit(use core, CoreOperation.Lit, target, 1 - equal, 0);
+    (use lowering).bind(view core, done);
+    return true;
+}
+
 function lowerBinary(view file: SourceFile, view tree: SyntaxTree, view facts: ScalarFacts,
     use lowering: ScalarLowering, use core: CoreProgram, node: i64, target: i64, operator: SyntaxOperator) {
+    if (lowering.optimizesByteComparisons()
+        && lowerShortByteComparison(view file, view tree, view facts, use lowering, use core, node, target, operator)) { return; }
     lowerValue(view file, view tree, view facts, use lowering, use core, tree.second(node), target);
     if (operator === SyntaxOperator.And || operator === SyntaxOperator.Or) {
         lowerLogical(view file, view tree, view facts, use lowering, use core, node, target, operator === SyntaxOperator.And);

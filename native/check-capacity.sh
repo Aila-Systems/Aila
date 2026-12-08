@@ -34,6 +34,17 @@ awk 'BEGIN {
 }' > "$work/syntax.aila"
 run_case "$work/syntax.aila"
 
+# The left literal comparison fits in the final two Core slots.
+awk 'BEGIN {
+    print "function matches(value: Bytes) -> bool {";
+    for (i = 0; i < 60; i++) printf "    const word%d = %d;\n", i, i;
+    print "    return Bytes(\"key\") === value;";
+    print "}";
+    print "if (!matches(Bytes(\"key\")) || matches(Bytes(\"kid\"))) { fail(); }";
+    print "write(65);";
+}' > "$work/byte-comparison.aila"
+run_case "$work/byte-comparison.aila" --release
+
 # The native stack guard still bounds actual compiler recursion.
 awk 'BEGIN {
     printf "write(";
