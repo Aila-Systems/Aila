@@ -6,12 +6,14 @@ import { htmlAsciiEqual } from "../html/input.aila";
 import { SelectorProgram } from "../selectors/program.aila";
 import { CssValueParts } from "../style/components.aila";
 import { CssComputedStyles } from "../style/computed.aila";
+import { cssSlice } from "../style/input.aila";
 import { WebInlineLines, WebTextMeasurement, WebTextMeasurer } from "./inline.aila";
-import { finiteLayoutValue } from "./lengths.aila";
+import { finiteLayoutValue, maximumLayoutValue } from "./lengths.aila";
 
 record WebFontKey { families: Bytes; weight: i64; italic: bool; size: i64; }
 record WebFontMetrics { ascent: f64; descent: f64; gap: f64; }
 record SystemFamily { name: Bytes; generic: bool; }
+record ControlColumns { advance: f64; inputExtra: f64; }
 
 function genericFamily(value: Bytes) -> Bytes {
     if (htmlAsciiEqual(value, Bytes("serif")) || htmlAsciiEqual(value, Bytes("ui-serif"))) { return Bytes("serif"); }
@@ -53,22 +55,41 @@ function selectSystemFont(use shaper: FontLineShaper, key: WebFontKey) -> Bytes 
     const families = new CssValueParts(key.families);
     if (!(use families).parse()) { throw -95; }
     let first = 0;
+    let firstFamily = Bytes("");
     while (first < families.count()) {
         let past = first;
         while (past < families.count() && families.part(past) !== Bytes(",")) { past = past + 1; }
         if (past === first) { throw -95; }
         const family = readFamily(view families, first, past);
+        if (first === 0) { firstFamily = family.name; }
         const length = byteLength(family.name);
         if (length > 0 && length <= 255) {
             const spec = new FontSpec(family.name, key.weight, key.italic, key.size, key.size);
-            if (family.generic) { return (use shaper).select(view spec); }
+            if (family.generic) { (use shaper).select(view spec); return firstFamily; }
             const found = (use shaper).selectNamed(view spec);
-            if (found !== Bytes("")) { return found; }
+            if (found !== Bytes("")) { return firstFamily; }
         }
         first = past + 1;
     }
     const fallback = new FontSpec(Bytes("serif"), key.weight, key.italic, key.size, key.size);
-    return (use shaper).select(view fallback);
+    (use shaper).select(view fallback);
+    return firstFamily;
+}
+
+// Some legacy font requests use the actual digit advance with tracking for
+// control columns. Browser compatibility depends on the first requested name.
+function controlColumnsUseDigit(family: Bytes) -> bool {
+    const names = Bytes("#GungSeo|#HeadLineA|#PCMyungjo|#PilGi|American Typewriter|Apple Braille|Apple LiGothic|Apple LiSung|Apple Symbols|AppleGothic|AppleMyungjo|Arial Hebrew|Chalkboard|Cochin|Corsiva Hebrew|Courier|Euphemia UCAS|Geneva|Gill Sans|Hei|Helvetica|Hoefler Text|InaiMathi|Kai|Marker Felt|Monaco|Mshtakan|New Peninim MT|Osaka|Raanana|STHeiti|Symbol|Times|");
+    let start = 0;
+    let end = 0;
+    while (end < byteLength(names)) {
+        if (byteAt(names, end) === 124) {
+            if (end - start === byteLength(family) && htmlAsciiEqual(cssSlice(names, start, end), family)) { return true; }
+            start = end + 1;
+        }
+        end = end + 1;
+    }
+    return false;
 }
 
 function textDirection(view styles: CssComputedStyles, node: i64) -> BidiDirection {
@@ -92,6 +113,7 @@ export class WebFontMeasurer {
     shaper: FontLineShaper;
     active: WebFontKey;
     metrics: WebFontMetrics;
+    legacyControlAdvance: bool;
     ready: bool;
     paragraph: BidiParagraph;
     paragraphSource: Bytes;
@@ -101,6 +123,7 @@ export class WebFontMeasurer {
         self.shaper = new FontLineShaper();
         self.active = WebFontKey { families: Bytes(""), weight: 0, italic: false, size: 0 };
         self.metrics = WebFontMetrics { ascent: 0.0, descent: 0.0, gap: 0.0 };
+        self.legacyControlAdvance = false;
         self.ready = false;
         const empty = decodeUtf8(Bytes(""));
         self.paragraph = new BidiParagraph(view empty, BidiDirection.LeftToRight);
@@ -137,13 +160,14 @@ export class WebFontMeasurer {
         self.ready = false;
         if (size === 0) { self.metrics = WebFontMetrics { ascent: 0.0, descent: 0.0, gap: 0.0 }; }
         else {
-            selectSystemFont(use self.shaper, key);
+            self.legacyControlAdvance = controlColumnsUseDigit(selectSystemFont(use self.shaper, key));
             const measured = (use self.shaper).metrics();
             if (measured.ascent < 0 || measured.descent < 0) { throw -5; }
             let gap = measured.lineGap;
             if (gap < 0) { gap = 0; }
-            self.metrics = WebFontMetrics { ascent: f64(measured.ascent) / 65536.0,
-                descent: f64(measured.descent) / 65536.0, gap: f64(gap) / 65536.0 };
+            self.metrics = WebFontMetrics { ascent: f64(roundedFontUnits(f64(measured.ascent) / 65536.0)),
+                descent: f64(roundedFontUnits(f64(measured.descent) / 65536.0)),
+                gap: f64(roundedFontUnits(f64(gap) / 65536.0)) };
         }
         self.active = key;
         self.ready = true;
@@ -161,10 +185,31 @@ export class WebFontMeasurer {
         return (use self.shaper).shapeParagraphLine(source, view self.paragraph, first, last, hyphen, paint);
     }
 
+    method measureControlColumns(use self, spacing: Option<f64>) -> ControlColumns io {
+        if (self.active.size === 0) { return ControlColumns { advance: 0.0, inputExtra: 1.0 }; }
+        (use self.shaper).setLetterSpacing(0);
+        const fixed = (use self.shaper).width(Bytes("0"), BidiDirection.LeftToRight);
+        let advance = f64(roundedFontUnits(f64(fixed) / 65536.0));
+        if (fixed > 0 && advance === 0.0) { advance = 0.5; }
+        if (self.legacyControlAdvance) {
+            match spacing { Some(value) { advance = maximumLayoutValue(0.0, advance + value); } None {} }
+            let extra = 1.0;
+            if (advance === 0.0) { extra = 0.0; }
+            return ControlColumns { advance: advance, inputExtra: extra };
+        }
+        advance = f64(roundedFontUnits(advance));
+        return ControlColumns { advance: advance, inputExtra: 1.0 + maximumLayoutValue(0.0, self.metrics.ascent - advance) };
+    }
+
     public method measure(use self, use result: WebTextMeasurement, view styles: CssComputedStyles, node: i64, text: Bytes) -> bool io {
         if (byteLength(text) > 65535 || !(use self).prepare(view styles, node)) { return false; }
         let width = 0.0;
-        if (self.active.size > 0 && byteLength(text) > 0) {
+        let inputExtra = 0.0;
+        if (result.measuresControlColumns()) {
+            const columns = (use self).measureControlColumns(styles.fontMetrics(node).letterSpacing);
+            width = columns.advance;
+            inputExtra = columns.inputExtra;
+        } else if (self.active.size > 0 && byteLength(text) > 0) {
             const range = result.shapingRange();
             if (range.resolved) {
                 const bounds = fontShapeRange(range.contextFirst, range.first, range.last, range.contextLast);
@@ -181,6 +226,7 @@ export class WebFontMeasurer {
         const metrics = self.metrics;
         (use result).set(width, metrics.ascent + metrics.descent + metrics.gap, metrics.ascent + metrics.gap / 2.0);
         (use result).setFontBox(metrics.ascent, metrics.descent);
+        if (inputExtra !== 0.0) { (use result).setInputWidthExtra(inputExtra); }
         return true;
     }
 
