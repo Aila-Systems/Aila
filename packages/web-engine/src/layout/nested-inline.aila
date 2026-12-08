@@ -1,0 +1,576 @@
+import { appendByte, byteAt, byteLength, freeze } from "std/bytes";
+import { LineBreaks } from "std/line-break";
+import { decodeUtf8 } from "std/string";
+import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
+import { htmlAsciiEqual, htmlSpace } from "../html/input.aila";
+import { CssComputedStyles } from "../style/computed.aila";
+import { InlineAlignment, WebInlineLines, WebTextMeasurement, WebTextMeasurer, inlineAlignment,
+    inlineBoxFragment, inlineRun, inlineSibling, inlineSpace, inlineTextSlice, supportsInlineText } from "./inline.aila";
+import { CssLayoutLengths, LayoutLengthKind, maximumLayoutValue, minimumLayoutValue } from "./lengths.aila";
+import { layoutPixelsOr } from "./position.aila";
+
+enum InlinePieceKind { Text, Opening, Closing }
+
+record InlineGroup { next: i64; nested: bool; }
+record InlineExtent { bytes: i64; pieces: i64; scopes: i64; }
+record InlineContext { owner: i64; width: Option<f64>; viewportWidth: f64; viewportHeight: f64; }
+record InlineLineArea { x: f64; y: f64; width: f64; emit: bool; }
+record InlineScope {
+    node: i64; parent: i64; empty: bool;
+    ascent: f64; descent: f64; fontAscent: f64; fontDescent: f64;
+    left: f64; right: f64; marginLeft: f64; marginRight: f64; top: f64; bottom: f64;
+}
+record InlinePiece { kind: InlinePieceKind; scope: i64; start: i64; end: i64; }
+record InlineWhitespace { valid: bool; wrap: bool; collapse: bool; newlines: bool; }
+record InlineRange {
+    start: i64; next: i64; first: i64; last: i64; forced: bool; firstPiece: i64;
+}
+record LineMetrics {
+    valid: bool; solid: bool; width: f64; ascent: f64; descent: f64; firstPiece: i64; endPiece: i64;
+}
+record LineBounds { left: f64; right: f64; bottom: f64; }
+record InlineScopeBounds { stamp: i64; left: f64; right: f64; starts: bool; ends: bool; }
+record StyledWidths { valid: bool; minimum: f64; maximum: f64; }
+record StyledLines {
+    valid: bool; solid: bool; height: f64; start: f64; end: f64; bottom: f64;
+    firstBaseline: Option<f64>; lastBaseline: Option<f64>;
+}
+record InlineCursor { offset: i64; space: bool; }
+
+function skipInlineBox(view styles: CssComputedStyles, node: i64) -> bool {
+    return htmlAsciiEqual(styles.propertyValue(node, Bytes("display")), Bytes("none"));
+}
+
+function nestedInline(view document: HtmlDocument, view styles: CssComputedStyles, node: i64) -> bool {
+    return document.kind(node) === DomKind.Element
+        && htmlAsciiEqual(styles.propertyValue(node, Bytes("display")), Bytes("inline"));
+}
+
+function nonReplacedInline(view document: HtmlDocument, node: i64) -> bool {
+    const tag = document.name(node);
+    return tag !== Bytes("img") && tag !== Bytes("canvas") && tag !== Bytes("video") && tag !== Bytes("audio")
+        && tag !== Bytes("iframe") && tag !== Bytes("object") && tag !== Bytes("embed") && tag !== Bytes("input")
+        && tag !== Bytes("textarea") && tag !== Bytes("select") && tag !== Bytes("button") && tag !== Bytes("meter")
+        && tag !== Bytes("progress");
+}
+
+export function inlineGroup(view document: HtmlDocument, view styles: CssComputedStyles, start: i64) -> InlineGroup {
+    let node = start;
+    let nested: bool = false;
+    while (node >= 0) {
+        if (!inlineSibling(view document, view styles, node)) {
+            if (!nestedInline(view document, view styles, node)) { break; }
+            nested = true;
+        }
+        node = document.next(node);
+    }
+    return InlineGroup { next: node, nested: nested };
+}
+
+function intrinsicExtent(view document: HtmlDocument, view styles: CssComputedStyles, owner: i64, first: i64, next: i64) -> InlineExtent {
+    let bytes = 0;
+    let pieces = 0;
+    let scopes = 1;
+    let node = first;
+    while (node >= 0 && node !== next) {
+        let descend: bool = false;
+        const kind = document.kind(node);
+        if (kind === DomKind.Text) {
+            bytes = bytes + byteLength(document.text(node));
+            pieces = pieces + 1;
+        } else if (kind === DomKind.Element && !skipInlineBox(view styles, node)) {
+            if (document.name(node) === Bytes("br")) {
+                bytes = bytes + 1;
+                pieces = pieces + 1;
+            } else {
+                scopes = scopes + 1;
+                pieces = pieces + 2;
+                descend = true;
+            }
+        }
+        node = document.nextWithin(owner, node, descend);
+    }
+    return InlineExtent { bytes: bytes, pieces: pieces, scopes: scopes };
+}
+
+function whitespace(view styles: CssComputedStyles, node: i64) -> InlineWhitespace {
+    const value = styles.propertyValue(node, Bytes("white-space"));
+    const normal = htmlAsciiEqual(value, Bytes("normal"));
+    const nowrap = htmlAsciiEqual(value, Bytes("nowrap"));
+    const pre = htmlAsciiEqual(value, Bytes("pre"));
+    const preLine = htmlAsciiEqual(value, Bytes("pre-line"));
+    return InlineWhitespace { valid: normal || nowrap || pre || preLine, wrap: normal || preLine,
+        collapse: !pre, newlines: pre || preLine };
+}
+
+function inlineLength(view styles: CssComputedStyles, view units: CssLayoutLengths, node: i64, name: Bytes, basis: Option<f64>) -> f64 {
+    const value = units.resolve(styles.propertyValue(node, name), basis);
+    if (value.kind === LayoutLengthKind.Deferred) { throw -95; }
+    return value.value;
+}
+
+function inlineBorder(view styles: CssComputedStyles, view units: CssLayoutLengths, node: i64, styleName: Bytes, widthName: Bytes) -> f64 {
+    const style = styles.propertyValue(node, styleName);
+    if (htmlAsciiEqual(style, Bytes("none")) || htmlAsciiEqual(style, Bytes("hidden"))) { return 0.0; }
+    const value = styles.propertyValue(node, widthName);
+    if (htmlAsciiEqual(value, Bytes("thin"))) { return 1.0; }
+    if (htmlAsciiEqual(value, Bytes("medium"))) { return 3.0; }
+    if (htmlAsciiEqual(value, Bytes("thick"))) { return 5.0; }
+    return inlineLength(view styles, view units, node, widthName, Option<f64>.None);
+}
+
+function normalizedText(use target: Buffer<Byte>, source: Bytes, mode: InlineWhitespace, initial: InlineCursor) -> InlineCursor {
+    let at = initial.offset;
+    let space: bool = initial.space;
+    let i = 0;
+    while (i < byteLength(source)) {
+        const c = byteAt(source, i);
+        if (mode.newlines && c === 10) {
+            appendByte(use target, 10);
+            at = at + 1;
+            space = false;
+        } else if (mode.collapse && htmlSpace(c)) {
+            if (!space) {
+                appendByte(use target, 32);
+                at = at + 1;
+                space = true;
+            }
+        } else {
+            if (c === 9) { throw -95; }
+            appendByte(use target, c);
+            at = at + 1;
+            space = false;
+        }
+        i = i + 1;
+    }
+    return InlineCursor { offset: at, space: space };
+}
+
+export class StyledInlineParagraph {
+    context: InlineContext;
+    scopes: List<InlineScope>;
+    pieces: List<InlinePiece>;
+    text: Bytes;
+    mode: InlineWhitespace;
+    alignment: InlineAlignment;
+    bounds: List<InlineScopeBounds>;
+    seen: List<i64>;
+    stamp: i64;
+    byteCapacity: i64;
+
+    init(context: InlineContext, extent: InlineExtent, mode: InlineWhitespace, alignment: InlineAlignment) {
+        self.context = context;
+        self.scopes = new List<InlineScope>(extent.scopes);
+        self.pieces = new List<InlinePiece>(extent.pieces);
+        self.text = Bytes("");
+        self.mode = mode;
+        self.alignment = alignment;
+        self.bounds = new List<InlineScopeBounds>(extent.scopes);
+        self.seen = new List<i64>(extent.scopes);
+        self.stamp = 0;
+        self.byteCapacity = extent.bytes;
+    }
+
+    method addScope(use self, use measurer: WebTextMeasurer, view styles: CssComputedStyles, node: i64, parent: i64) -> i64 io {
+        const metrics = new WebTextMeasurement();
+        if (!supportsInlineText(view styles, node) || !(use measurer).measure(use metrics, view styles, node, Bytes(""))) { throw -95; }
+        const font = metrics.values();
+        const css = styles.fontMetrics(node);
+        const specified = styles.lineHeightPixels(node);
+        const height = layoutPixelsOr(specified, font.height);
+        const ascent = font.baseline + (height - font.height) / 2.0;
+        let left = 0.0;
+        let right = 0.0;
+        let top = 0.0;
+        let bottom = 0.0;
+        let marginLeft = 0.0;
+        let marginRight = 0.0;
+        if (parent >= 0) {
+            const position = styles.propertyValue(node, Bytes("position"));
+            const align = styles.propertyValue(node, Bytes("vertical-align"));
+            const floated = styles.propertyValue(node, Bytes("float"));
+            const decoration = styles.propertyValue(node, Bytes("box-decoration-break"));
+            if (!htmlAsciiEqual(position, Bytes("static")) || (align !== Bytes("") && !htmlAsciiEqual(align, Bytes("baseline")))
+                || (floated !== Bytes("") && !htmlAsciiEqual(floated, Bytes("none")))
+                || (decoration !== Bytes("") && !htmlAsciiEqual(decoration, Bytes("slice")))
+                || !htmlAsciiEqual(styles.propertyValue(node, Bytes("writing-mode")), Bytes("horizontal-tb"))
+                || !htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("ltr"))) { throw -95; }
+            const mode = whitespace(view styles, node);
+            if (mode !== self.mode) { throw -95; }
+            const container = self.context;
+            const units = new CssLayoutLengths(container.viewportWidth, container.viewportHeight, css.sizePx, css.rootSizePx, specified);
+            left = inlineLength(view styles, view units, node, Bytes("padding-left"), container.width)
+                + inlineBorder(view styles, view units, node, Bytes("border-left-style"), Bytes("border-left-width"));
+            right = inlineLength(view styles, view units, node, Bytes("padding-right"), container.width)
+                + inlineBorder(view styles, view units, node, Bytes("border-right-style"), Bytes("border-right-width"));
+            top = inlineLength(view styles, view units, node, Bytes("padding-top"), container.width)
+                + inlineBorder(view styles, view units, node, Bytes("border-top-style"), Bytes("border-top-width"));
+            bottom = inlineLength(view styles, view units, node, Bytes("padding-bottom"), container.width)
+                + inlineBorder(view styles, view units, node, Bytes("border-bottom-style"), Bytes("border-bottom-width"));
+            marginLeft = inlineLength(view styles, view units, node, Bytes("margin-left"), container.width);
+            marginRight = inlineLength(view styles, view units, node, Bytes("margin-right"), container.width);
+        }
+        const index = self.scopes.length();
+        (use self.scopes).append(InlineScope { node: node, parent: parent, empty: false, ascent: ascent, descent: height - ascent,
+            fontAscent: font.fontAscent, fontDescent: font.fontDescent,
+            left: left, right: right, top: top, bottom: bottom, marginLeft: marginLeft, marginRight: marginRight });
+        (use self.bounds).append(InlineScopeBounds { stamp: -1, left: 0.0, right: 0.0, starts: false, ends: false });
+        return index;
+    }
+
+    method closeScope(use self, scope: i64, offset: i64) {
+        const last = self.pieces.at(self.pieces.length() - 1);
+        if (last.scope === scope && last.kind === InlinePieceKind.Opening) {
+            const item = self.scopes.at(scope);
+            (use self.scopes).set(scope, InlineScope { node: item.node, parent: item.parent, empty: true,
+                ascent: item.ascent, descent: item.descent, fontAscent: item.fontAscent, fontDescent: item.fontDescent,
+                left: item.left, right: item.right, marginLeft: item.marginLeft, marginRight: item.marginRight, top: item.top, bottom: item.bottom });
+        }
+        (use self.pieces).append(InlinePiece { kind: InlinePieceKind.Closing, scope: scope, start: offset, end: offset });
+    }
+
+    method appendText(use self, scope: i64, start: i64, end: i64) {
+        const index = self.pieces.length() - 1;
+        if (index >= 0) {
+            const last = self.pieces.at(index);
+            if (last.kind === InlinePieceKind.Text && last.scope === scope && last.end === start) {
+                (use self.pieces).set(index, InlinePiece { kind: InlinePieceKind.Text, scope: scope, start: last.start, end: end });
+                return;
+            }
+        }
+        (use self.pieces).append(InlinePiece { kind: InlinePieceKind.Text, scope: scope, start: start, end: end });
+    }
+
+    public method build(use self, view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
+        first: i64, next: i64) -> bool io {
+        if (!self.mode.valid || self.alignment === InlineAlignment.Deferred
+            || !htmlAsciiEqual(styles.propertyValue(self.context.owner, Bytes("direction")), Bytes("ltr"))) { return false; }
+        const bytes = Buffer.bytes(self.byteCapacity);
+        try {
+            // Text offsets are shared across scopes so a style boundary does not create a line break.
+            const root = (use self).addScope(use text, view styles, self.context.owner, -1);
+            let scope = root;
+            let node = first;
+            let depth = 0;
+            let cursor = InlineCursor { offset: 0, space: false };
+            while (node >= 0 && node !== next) {
+                const kind = document.kind(node);
+                if (kind === DomKind.Text) {
+                    const start = cursor.offset;
+                    cursor = normalizedText(use bytes, document.text(node), self.mode, cursor);
+                    if (cursor.offset > start) {
+                        (use self).appendText(scope, start, cursor.offset);
+                    }
+                } else if (kind === DomKind.Element && !skipInlineBox(view styles, node)) {
+                    if (document.namespace(node) !== DomNamespace.Html) { return false; }
+                    if (document.name(node) === Bytes("br")) {
+                        if (!inlineSibling(view document, view styles, node)) { return false; }
+                        appendByte(use bytes, 10);
+                        (use self).appendText(scope, cursor.offset, cursor.offset + 1);
+                        cursor = InlineCursor { offset: cursor.offset + 1, space: false };
+                    } else {
+                        if (!nestedInline(view document, view styles, node) || !nonReplacedInline(view document, node) || depth >= 256) {
+                            return false;
+                        }
+                        const opened = (use self).addScope(use text, view styles, node, scope);
+                        (use self.pieces).append(InlinePiece { kind: InlinePieceKind.Opening, scope: opened,
+                            start: cursor.offset, end: cursor.offset });
+                        if (document.firstChild(node) >= 0) {
+                            scope = opened;
+                            depth = depth + 1;
+                            node = document.firstChild(node);
+                            continue;
+                        }
+                        (use self).closeScope(opened, cursor.offset);
+                    }
+                }
+                while (document.next(node) < 0 && scope !== root) {
+                    (use self).closeScope(scope, cursor.offset);
+                    scope = self.scopes.at(scope).parent;
+                    node = document.parent(node);
+                    depth = depth - 1;
+                }
+                node = document.next(node);
+            }
+        } catch (reason) {
+            if (reason === -95) { return false; }
+            throw reason;
+        }
+        self.text = freeze(give bytes);
+        return true;
+    }
+
+    method lineRange(view self, start: i64, firstPiece: i64, next: i64, end: i64, forced: bool) -> InlineRange {
+        let first = start;
+        let last = end;
+        if (self.mode.collapse) {
+            while (first < last && byteAt(self.text, first) === 32) { first = first + 1; }
+            while (first < last && byteAt(self.text, last - 1) === 32) { last = last - 1; }
+        }
+        return InlineRange { start: start, next: next, first: first, last: last, forced: forced, firstPiece: firstPiece };
+    }
+
+    method piecePresent(view self, piece: InlinePiece, range: InlineRange) -> bool {
+        if (piece.kind === InlinePieceKind.Text) { return piece.end > range.start && piece.start < range.next; }
+        // Opening and closing edges at a wrap boundary belong to opposite lines. Keep an empty box together.
+        if (self.scopes.at(piece.scope).empty || piece.kind === InlinePieceKind.Opening) {
+            return piece.start >= range.start && (piece.start < range.next || range.next === byteLength(self.text));
+        }
+        return (piece.start > range.start || range.start === 0) && piece.start <= range.next;
+    }
+
+    method pieceText(view self, piece: InlinePiece, range: InlineRange) -> Bytes {
+        let first = range.first;
+        let last = range.last;
+        if (piece.start > first) { first = piece.start; }
+        if (piece.end < last) { last = piece.end; }
+        if (last <= first) { return Bytes(""); }
+        return inlineTextSlice(self.text, first, last, !range.forced && last === range.last);
+    }
+
+    method edgeWidth(view self, piece: InlinePiece) -> f64 {
+        const box = self.scopes.at(piece.scope);
+        if (piece.kind === InlinePieceKind.Opening) { return box.left + box.marginLeft; }
+        return box.right + box.marginRight;
+    }
+
+    method measureRange(view self, use text: WebTextMeasurer, view styles: CssComputedStyles, range: InlineRange) -> LineMetrics io {
+        const root = self.scopes.at(0);
+        const measure = new WebTextMeasurement();
+        let width = 0.0;
+        let ascent = root.ascent;
+        let descent = root.descent;
+        let solid: bool = range.first < range.last || (range.forced && range.next > range.last && byteAt(self.text, range.next - 1) === 10);
+        let firstPiece = range.firstPiece;
+        let index = firstPiece;
+        while (index < self.pieces.length()) {
+            const piece = self.pieces.at(index);
+            if (piece.start > range.next) { break; }
+            if (self.piecePresent(piece, range)) {
+                if (piece.kind === InlinePieceKind.Text) {
+                    const content = self.pieceText(piece, range);
+                    if (byteLength(content) !== 0) {
+                        if (!(use text).measure(use measure, view styles, self.scopes.at(piece.scope).node, content)) {
+                            return LineMetrics { valid: false, solid: false, width: 0.0, ascent: 0.0, descent: 0.0, firstPiece: 0, endPiece: 0 };
+                        }
+                        width = width + measure.values().width;
+                    }
+                } else {
+                    const box = self.scopes.at(piece.scope);
+                    solid = solid || box.left !== 0.0 || box.right !== 0.0 || box.marginLeft !== 0.0 || box.marginRight !== 0.0;
+                    width = width + self.edgeWidth(piece);
+                }
+                let scope = piece.scope;
+                while (scope > 0) {
+                    const box = self.scopes.at(scope);
+                    ascent = maximumLayoutValue(ascent, box.ascent);
+                    descent = maximumLayoutValue(descent, box.descent);
+                    scope = box.parent;
+                }
+            }
+            if (index === firstPiece && piece.end < range.start) { firstPiece = firstPiece + 1; }
+            index = index + 1;
+        }
+        return LineMetrics { valid: true, solid: solid, width: width, ascent: ascent, descent: descent, firstPiece: firstPiece, endPiece: index };
+    }
+
+    public method intrinsicWidths(view self, use text: WebTextMeasurer, view styles: CssComputedStyles) -> StyledWidths io {
+        const decoded = decodeUtf8(self.text);
+        const breaks = new LineBreaks(view decoded);
+        let line = 0;
+        let segment = 0;
+        let firstLinePiece = 0;
+        let firstSegmentPiece = 0;
+        let index = 0;
+        let minimum = 0.0;
+        let maximum = 0.0;
+        while (index < breaks.count()) {
+            const next = breaks.at(index);
+            const end = breaks.contentEnd(index);
+            const forced = breaks.mandatory(index);
+            if (self.mode.wrap) {
+                const run = self.measureRange(use text, view styles, self.lineRange(segment, firstSegmentPiece, next, end, forced));
+                if (!run.valid) { return StyledWidths { valid: false, minimum: 0.0, maximum: 0.0 }; }
+                minimum = maximumLayoutValue(minimum, run.width);
+                firstSegmentPiece = run.firstPiece;
+                segment = next;
+            }
+            if (forced) {
+                const run = self.measureRange(use text, view styles, self.lineRange(line, firstLinePiece, next, end, true));
+                if (!run.valid) { return StyledWidths { valid: false, minimum: 0.0, maximum: 0.0 }; }
+                maximum = maximumLayoutValue(maximum, run.width);
+                firstLinePiece = run.firstPiece;
+                line = next;
+            }
+            index = index + 1;
+        }
+        if (byteLength(self.text) === 0) {
+            const run = self.measureRange(use text, view styles, self.lineRange(0, 0, 0, 0, true));
+            minimum = run.width;
+            maximum = run.width;
+        }
+        if (!self.mode.wrap) { minimum = maximum; }
+        return StyledWidths { valid: true, minimum: minimum, maximum: maximum };
+    }
+
+    method markScope(use self, scope: i64, left: f64, right: f64, starts: bool, ends: bool) {
+        if (scope === 0) { return; }
+        const saved = self.bounds.at(scope);
+        if (saved.stamp === self.stamp) {
+            (use self.bounds).set(scope, InlineScopeBounds { stamp: self.stamp,
+                left: minimumLayoutValue(left, saved.left), right: maximumLayoutValue(right, saved.right),
+                starts: starts || saved.starts, ends: ends || saved.ends });
+        } else {
+            (use self.seen).append(scope);
+            (use self.bounds).set(scope, InlineScopeBounds { stamp: self.stamp, left: left, right: right, starts: starts, ends: ends });
+        }
+    }
+
+    method emitLine(use self, use text: WebTextMeasurer, view styles: CssComputedStyles, use lines: WebInlineLines,
+        range: InlineRange, metrics: LineMetrics, area: InlineLineArea) -> LineBounds io {
+        const measure = new WebTextMeasurement();
+        const baseline = area.y + metrics.ascent;
+        let x = area.x;
+        (use self.seen).clear();
+        self.stamp = self.stamp + 1;
+        let index = metrics.firstPiece;
+        while (index < metrics.endPiece) {
+            const piece = self.pieces.at(index);
+            if (self.piecePresent(piece, range)) {
+                const box = self.scopes.at(piece.scope);
+                let width = 0.0;
+                let start = x;
+                let end = x;
+                if (piece.kind === InlinePieceKind.Text) {
+                    const content = self.pieceText(piece, range);
+                    if (byteLength(content) !== 0) {
+                        if (!(use text).measure(use measure, view styles, box.node, content)) { throw -95; }
+                        width = measure.values().width;
+                        const run = inlineSpace(self.context.owner, x, baseline - box.ascent, width, true);
+                        (use lines).appendRun(inlineRun(self.context.owner, box.node, content, run, box.ascent + box.descent, box.ascent));
+                    }
+                    end = x + width;
+                } else {
+                    width = self.edgeWidth(piece);
+                    if (piece.kind === InlinePieceKind.Opening) { start = x + box.marginLeft; end = start + box.left; }
+                    else { end = x + box.right; }
+                }
+                (use self).markScope(piece.scope, start, end, piece.kind === InlinePieceKind.Opening, piece.kind === InlinePieceKind.Closing);
+                let parent = box.parent;
+                while (parent > 0) {
+                    (use self).markScope(parent, x, x + width, false, false);
+                    parent = self.scopes.at(parent).parent;
+                }
+                x = x + width;
+            }
+            index = index + 1;
+        }
+        let bottom = area.y;
+        let left = area.x;
+        let right = area.x;
+        if (metrics.solid) { bottom = bottom + metrics.ascent + metrics.descent; }
+        index = 0;
+        while (index < self.seen.length()) {
+            const scope = self.seen.at(index);
+            const box = self.scopes.at(scope);
+            const bounds = self.bounds.at(scope);
+            let rect = inlineSpace(self.context.owner, bounds.left, area.y, 0.0, true);
+            let height = 0.0;
+            if (metrics.solid) {
+                rect = inlineSpace(self.context.owner, bounds.left, baseline - box.fontAscent - box.top,
+                    maximumLayoutValue(0.0, bounds.right - bounds.left), true);
+                height = box.fontAscent + box.fontDescent + box.top + box.bottom;
+            }
+            (use lines).appendInlineBox(inlineBoxFragment(self.context.owner, box.node, rect, height, bounds.starts, bounds.ends));
+            bottom = maximumLayoutValue(bottom, rect.y + height);
+            left = minimumLayoutValue(left, rect.x);
+            right = maximumLayoutValue(right, rect.x + rect.width);
+            index = index + 1;
+        }
+        return LineBounds { left: left, right: right, bottom: bottom };
+    }
+
+    public method lines(use self, use text: WebTextMeasurer, view styles: CssComputedStyles, use lines: WebInlineLines,
+        area: InlineLineArea) -> StyledLines io {
+        const failed = StyledLines { valid: false, solid: false, height: 0.0, start: area.x, end: area.x, bottom: area.y,
+            firstBaseline: Option<f64>.None, lastBaseline: Option<f64>.None };
+        const decoded = decodeUtf8(self.text);
+        const breaks = new LineBreaks(view decoded);
+        let first = Option<f64>.None;
+        let last = Option<f64>.None;
+        let xMin = area.x;
+        let xMax = area.x;
+        let y = area.y;
+        let bottom = y;
+        let index = 0;
+        let start = 0;
+        let piece = 0;
+        const size = byteLength(self.text);
+        let empty: bool = size === 0 && self.pieces.length() > 0;
+        while (start < size || empty) {
+            let selected = -1;
+            let range = self.lineRange(start, piece, size, size, true);
+            let measured = LineMetrics { valid: false, solid: false, width: 0.0, ascent: 0.0, descent: 0.0, firstPiece: 0, endPiece: 0 };
+            if (empty) { measured = self.measureRange(use text, view styles, range); }
+            else {
+                let candidate = index;
+                while (candidate < breaks.count()) {
+                    const forced = breaks.mandatory(candidate);
+                    if (forced || self.mode.wrap) {
+                        const proposal = self.lineRange(start, piece, breaks.at(candidate), breaks.contentEnd(candidate), forced);
+                        const metrics = self.measureRange(use text, view styles, proposal);
+                        if (!metrics.valid) { return failed; }
+                        if (selected >= 0 && metrics.width > area.width) { break; }
+                        selected = candidate;
+                        measured = metrics;
+                        range = proposal;
+                        if (forced || metrics.width > area.width) { break; }
+                    }
+                    candidate = candidate + 1;
+                }
+            }
+            if (!measured.valid) { return failed; }
+            let x = area.x;
+            const free = area.width - measured.width;
+            if (measured.solid && free > 0.0) {
+                if (self.alignment === InlineAlignment.Center) { x = x + free / 2.0; }
+                else if (self.alignment === InlineAlignment.Right) { x = x + free; }
+            }
+            xMax = maximumLayoutValue(xMax, x + measured.width);
+            if (area.emit) {
+                const placed = InlineLineArea { x: x, y: y, width: measured.width, emit: true };
+                const bounds = (use self).emitLine(use text, view styles, use lines, range, measured, placed);
+                xMin = minimumLayoutValue(xMin, bounds.left);
+                xMax = maximumLayoutValue(xMax, bounds.right);
+                bottom = maximumLayoutValue(bottom, bounds.bottom);
+            }
+            if (measured.solid) {
+                const baseline = y - area.y + measured.ascent;
+                if (first === Option<f64>.None) { first = Option<f64>.Some(baseline); }
+                last = Option<f64>.Some(baseline);
+                y = y + measured.ascent + measured.descent;
+            }
+            bottom = maximumLayoutValue(bottom, y);
+            piece = measured.firstPiece;
+            start = range.next;
+            index = selected + 1;
+            empty = false;
+        }
+        return StyledLines { valid: true, solid: first !== Option<f64>.None, height: y - area.y,
+            start: xMin, end: xMax, bottom: bottom, firstBaseline: first, lastBaseline: last };
+    }
+}
+
+export function styledInlineContext(owner: i64, width: Option<f64>, viewportWidth: f64, viewportHeight: f64) -> InlineContext {
+    return InlineContext { owner: owner, width: width, viewportWidth: viewportWidth, viewportHeight: viewportHeight };
+}
+
+export function styledInlineArea(x: f64, y: f64, width: f64, emit: bool) -> InlineLineArea {
+    return InlineLineArea { x: x, y: y, width: width, emit: emit };
+}
+
+export function styledInlineParagraph(view document: HtmlDocument, view styles: CssComputedStyles, context: InlineContext,
+    first: i64, next: i64) -> StyledInlineParagraph {
+    return new StyledInlineParagraph(context, intrinsicExtent(view document, view styles, context.owner, first, next),
+        whitespace(view styles, context.owner), inlineAlignment(view styles, context.owner));
+}

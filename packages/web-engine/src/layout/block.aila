@@ -7,9 +7,10 @@ import { FlexAlignment, FlexPlan, anonymousFlexItem, flexBoundedSize, flexConstr
 import { UnavailableWebText, WebInlineLines, WebTextMeasurer, appendInlineBaselines, boundInlineBaselines, collectInline,
     inlineBaselines, inlineSibling, inlineSpace, intrinsicInlineWidths, noInlineBaselines } from "./inline.aila";
 import { CssLayoutLengths, LayoutLengthKind, finiteLayoutValue, maximumLayoutValue, minimumLayoutValue } from "./lengths.aila";
+import { inlineGroup, styledInlineArea, styledInlineContext, styledInlineParagraph } from "./nested-inline.aila";
 import { PositionedAxis, layoutPixelsOr, pairedInsets, positionedOffset, stickyAxisShift } from "./position.aila";
 
-export enum WebBoxKind { None, Block, Deferred }
+export enum WebBoxKind { None, Block, Deferred, Inline }
 export enum WebOverflowMode { Visible, Clip, Scrollable }
 export enum WebViewportOverflowMode { Auto, Hidden, Scroll }
 
@@ -59,6 +60,13 @@ record FlexContents {
 record FlexChildBounds { valid: bool; left: f64; right: f64; bottom: f64; }
 record FlexRowProbe { index: i64; needsBaseline: bool; }
 record IntrinsicWidths { valid: bool; minimum: f64; maximum: f64; }
+record InlineGroupInput {
+    owner: i64; first: i64; next: i64; nested: bool; x: f64; y: f64; width: f64; emit: bool;
+}
+record BlockInlineFlow {
+    valid: bool; solid: bool; height: f64; start: f64; end: f64; bottom: f64;
+    firstBaseline: Option<f64>; lastBaseline: Option<f64>;
+}
 record MarginSet { positive: f64; negative: f64; }
 record BlockResult {
     kind: WebBoxKind; before: MarginSet; after: MarginSet; through: bool;
@@ -405,6 +413,34 @@ function intrinsicWidths(valid: bool, minimum: f64, maximum: f64) -> IntrinsicWi
     return IntrinsicWidths { valid: valid, minimum: minimum, maximum: maximum };
 }
 
+function inlineFlow(view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
+    use lines: WebInlineLines, input: InlineGroupInput, viewport: LayoutRect) -> BlockInlineFlow {
+    const none = Option<f64>.None;
+    const empty = BlockInlineFlow { valid: true, solid: false, height: 0.0, start: input.x, end: input.x,
+        bottom: input.y, firstBaseline: none, lastBaseline: none };
+    if (input.nested) {
+        const context = styledInlineContext(input.owner, Option<f64>.Some(input.width), viewport.width, viewport.height);
+        const paragraph = styledInlineParagraph(view document, view styles, context, input.first, input.next);
+        if (!(use paragraph).build(view document, view styles, use text, input.first, input.next)) {
+            return BlockInlineFlow { valid: false, solid: false, height: 0.0, start: input.x, end: input.x,
+                bottom: input.y, firstBaseline: none, lastBaseline: none };
+        }
+        const result = (use paragraph).lines(use text, view styles, use lines, styledInlineArea(input.x, input.y, input.width, input.emit));
+        return BlockInlineFlow { valid: result.valid, solid: result.solid, height: result.height, start: result.start,
+            end: result.end, bottom: result.bottom, firstBaseline: result.firstBaseline, lastBaseline: result.lastBaseline };
+    }
+    const paragraph = collectInline(view document, view styles, input.owner, input.first, false);
+    if (!paragraph.valid) {
+        return BlockInlineFlow { valid: false, solid: false, height: 0.0, start: input.x, end: input.x,
+            bottom: input.y, firstBaseline: none, lastBaseline: none };
+    }
+    if (byteLength(paragraph.text) === 0) { return empty; }
+    const area = inlineSpace(input.owner, input.x, input.y, input.width, input.emit);
+    const result = (use lines).appendParagraph(use text, view styles, paragraph, area);
+    return BlockInlineFlow { valid: result.valid, solid: true, height: result.height, start: result.start,
+        end: result.end, bottom: input.y + result.height, firstBaseline: result.baselines.first, lastBaseline: result.baselines.last };
+}
+
 function preferredContentWidths(view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
     node: i64, viewport: LayoutRect, depth: i64) -> IntrinsicWidths {
     const failed = intrinsicWidths(false, 0.0, 0.0);
@@ -429,6 +465,20 @@ function preferredContentWidths(view document: HtmlDocument, view styles: CssCom
     let count = 0;
     let child = document.firstChild(node);
     while (child >= 0) {
+        if (!flex) {
+            const group = inlineGroup(view document, view styles, child);
+            if (group.nested) {
+                const context = styledInlineContext(node, Option<f64>.None, viewport.width, viewport.height);
+                const paragraph = styledInlineParagraph(view document, view styles, context, child, group.next);
+                if (!(use paragraph).build(view document, view styles, use text, child, group.next)) { return failed; }
+                const measured = paragraph.intrinsicWidths(use text, view styles);
+                if (!measured.valid) { return failed; }
+                minimum = maximumLayoutValue(minimum, measured.minimum);
+                maximum = maximumLayoutValue(maximum, measured.maximum);
+                child = group.next;
+                continue;
+            }
+        }
         if (inlineSibling(view document, view styles, child)) {
             const input = collectInline(view document, view styles, node, child, flex);
             if (!input.valid) { return failed; }
@@ -620,7 +670,7 @@ export class WebBlockLayout {
         if (self.revision !== document.styleRevision()) { throw -22; }
         const item = self.boxes.at(node);
         if (item.kind === WebBoxKind.None) { return item.border; }
-        if (item.kind !== WebBoxKind.Block) { throw -95; }
+        if (item.kind !== WebBoxKind.Block && item.kind !== WebBoxKind.Inline) { throw -95; }
         if (item.stickyIndex >= 0) {
             const frame = self.viewportFrame(node);
             return rect(frame.x, frame.y, item.border.width, item.border.height);
@@ -680,6 +730,27 @@ export class WebBlockLayout {
             padding: item.padding, content: item.content, overflow: item.overflow,
             firstBaseline: item.firstBaseline, lastBaseline: item.lastBaseline,
             border: rect(item.border.x + x, item.border.y + y, item.border.width, item.border.height) });
+    }
+
+    method storeInlineGeometry(use self, view lines: WebInlineLines) {
+        let index = 0;
+        const empty = emptyBox(WebBoxKind.Inline);
+        while (index < lines.inlineCount()) {
+            const part = lines.inlineFragment(index);
+            const prior = self.boxes.at(part.node);
+            let bounds = rect(part.x, part.y, part.width, part.height);
+            if (prior.kind === WebBoxKind.Inline) {
+                const left = minimumLayoutValue(prior.border.x, part.x);
+                const top = minimumLayoutValue(prior.border.y, part.y);
+                const right = maximumLayoutValue(prior.border.x + prior.border.width, part.x + part.width);
+                const bottom = maximumLayoutValue(prior.border.y + prior.border.height, part.y + part.height);
+                bounds = rect(left, top, right - left, bottom - top);
+            }
+            (use self.boxes).set(part.node, WebLayoutBox { kind: WebBoxKind.Inline, relativeTo: part.owner,
+                viewportFixed: false, stickyIndex: -1, border: bounds, padding: empty.padding, content: empty.content,
+                overflow: empty.overflow, firstBaseline: empty.firstBaseline, lastBaseline: empty.lastBaseline });
+            index = index + 1;
+        }
     }
 
     method deferBox(use self, node: i64) -> BlockResult {
@@ -763,26 +834,26 @@ export class WebBlockLayout {
             child = -1;
         }
         while (child >= 0) {
-            if (inlineSibling(view document, view styles, child)) {
-                const input = collectInline(view document, view styles, node, child, false);
-                if (!input.valid) { return (use self).deferBox(node); }
-                if (byteLength(input.text) !== 0) {
+            const group = inlineGroup(view document, view styles, child);
+            if (group.next !== child) {
+                let gap = marginPixels(pending);
+                if (noSolidChild && topCollapses) { gap = 0.0; }
+                const area = InlineGroupInput { owner: node, first: child, next: group.next, nested: group.nested,
+                    x: contentX, y: y + gap, width: values.contentWidth, emit: !space.measure };
+                const result = inlineFlow(view document, view styles, use text, use lines, area, self.viewport());
+                if (!result.valid) { return (use self).deferBox(node); }
+                if (result.solid) {
                     if (pendingPosition) { return (use self).deferBox(node); }
-                    let gap = marginPixels(pending);
-                    if (noSolidChild && topCollapses) { gap = 0.0; }
-                    const area = inlineSpace(node, contentX, y + gap, values.contentWidth, !space.measure);
-                    const result = (use lines).appendParagraph(use text, view styles, input, area);
-                    if (!result.valid) { return (use self).deferBox(node); }
-                    baselines = appendInlineBaselines(baselines, result.baselines, area.y);
+                    baselines = appendInlineBaselines(baselines, inlineBaselines(result.firstBaseline, result.lastBaseline), area.y);
                     y = y + gap + result.height;
                     pending = margin(0.0);
                     noSolidChild = false;
                     previousInline = true;
                     minX = minimumLayoutValue(minX, result.start);
                     maxX = maximumLayoutValue(maxX, result.end);
-                    maxY = maximumLayoutValue(maxY, y);
+                    maxY = maximumLayoutValue(maxY, result.bottom);
                 }
-                child = input.next;
+                child = group.next;
                 continue;
             }
             if (document.kind(child) === DomKind.Element) {
@@ -1106,6 +1177,7 @@ export class WebBlockLayout {
             node = node + 1;
         }
         if (status === WebBoxKind.Deferred) { (use lines).clear(); }
+        else if (status === WebBoxKind.Block) { (use self).storeInlineGeometry(view lines); }
         (use self).setViewportScrollOffset(pageScroll.x, pageScroll.y);
         self.revision = document.styleRevision();
         return status;
