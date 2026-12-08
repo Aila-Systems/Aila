@@ -219,6 +219,12 @@ if (word.byteLength() !== 4 || word.scalarLength() !== 2) { fail(); }
 
 Таблицы Unicode 17.0.0 обновляются командой `python3 native/generate-script-properties.py ПУТЬ_К_UCD` из файлов `Scripts.txt`, `ScriptExtensions.txt` и `PropertyValueAliases.txt`. В нативной сверке проверены все 1 112 064 скаляра. [Тест stdlib](tests/script.aila) · [Лицензия данных Unicode](third-party/Unicode-LICENSE.txt)
 
+### Преобразование регистра и ширины текста
+
+`std/text-case` экспортирует `UnicodeTextTransformer` для валидного текста UTF-8. Метод `append` добавляет диапазон от текущей позиции до переданного байтового смещения в `StringBuilder`. Диапазоны идут по порядку, режим преобразования и язык могут меняться между вызовами. Исходный текст остаётся доступен для правил, которые зависят от соседних символов. Поддержаны полные отображения Unicode, контекст конечной греческой сигмы, условные правила SpecialCasing и прописные `IJ` в начале нидерландского слова. Параметры ширины и размера каны реализуют порядок CSS Text. [Регрессия](tests/text-case.aila) · [Unicode Default Case Algorithms](https://www.unicode.org/versions/Unicode17.0.0/core-spec/chapter-3/)
+
+Таблицы Unicode 17.0.0 обновляются командой `python3 native/generate-text-case-properties.py ПУТЬ_К_UCD` из файлов `UnicodeData.txt`, `SpecialCasing.txt`, `DerivedCoreProperties.txt`, `PropList.txt` и `auxiliary/WordBreakProperty.txt`. [Данные Unicode](https://www.unicode.org/Public/17.0.0/ucd/) · [Лицензия](third-party/Unicode-LICENSE.txt)
+
 ### Двунаправленный текст
 
 `std/bidi` определяет уровни и визуальный порядок скаляров по Unicode 17.0.0. `new BidiParagraph(view text, BidiDirection.Auto)` выбирает направление по первому сильному символу вне изолятов. `LeftToRight` и `RightToLeft` задают направление явно. `length()` возвращает число скаляров, `byteOffset(index)` переводит индекс скаляра в исходное байтовое смещение, включая конец строки. `scalarIndex(byteOffset)` выполняет обратное преобразование на границах скаляров и возвращает ошибку `-22` для других смещений. `resolvedLevel(index)` даёт уровень в абзаце до сброса концевых пробелов выбранной строки. Параграф может завершаться разделителем класса `B`. Разделитель внутри входа даёт `-22`.

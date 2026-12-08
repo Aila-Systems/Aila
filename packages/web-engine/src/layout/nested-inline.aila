@@ -1,7 +1,8 @@
 import { appendByte, byteAt, byteLength, freeze } from "std/bytes";
 import { BidiDirection, needsBidiOrdering } from "std/bidi";
 import { LineBreaks, allowsInlineObjectBreak } from "std/line-break";
-import { String, decodeUtf8 } from "std/string";
+import { String, StringBuilder, decodeUtf8 } from "std/string";
+import { UnicodeCaseLanguage, UnicodeTextCase, UnicodeTextTransformer, unicodeTextTransform } from "std/text-case";
 import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
 import { htmlAsciiEqual, htmlOnlySpace, htmlSpace } from "../html/input.aila";
 import { CssComputedStyles } from "../style/computed.aila";
@@ -9,6 +10,7 @@ import { InlineAlignment, WebInlineLines, WebTextMeasurement, WebTextMeasurer,
     inlineAlignment, inlineAlignmentForDirection, inlineBoxFragment, inlineParagraphBreak, inlineRun, inlineShapedRun,
     inlineSibling, inlineSpace, inlineTextSlice, paragraphBidiMode, supportsInlineText } from "./inline.aila";
 import { anonymousTableEnd } from "./table.aila";
+import { activeTextTransform, appendRenderedText } from "./text-transform.aila";
 import { InlineBidiContext, inlineBidiCodes } from "./inline-bidi.aila";
 import { CssLayoutLengths, LayoutLengthKind, maximumLayoutValue, minimumLayoutValue } from "./lengths.aila";
 import { layoutPixelsOr } from "./position.aila";
@@ -19,7 +21,7 @@ enum InlineWidthMode { Layout, Minimum, Maximum }
 export enum InlineAtomAlignment { Baseline, Top, Bottom }
 
 record InlineGroup { next: i64; nested: bool; }
-record InlineExtent { bytes: i64; pieces: i64; scopes: i64; atoms: i64; }
+record InlineExtent { bytes: i64; pieces: i64; scopes: i64; atoms: i64; transform: bool; }
 record InlineContext { owner: i64; width: Option<f64>; viewportWidth: f64; viewportHeight: f64; omitBlankText: bool; }
 record InlineLineArea { x: f64; y: f64; width: f64; emit: bool; }
 record InlineScope {
@@ -119,6 +121,7 @@ function intrinsicExtent(view document: HtmlDocument, view styles: CssComputedSt
     let pieces = 0;
     let scopes = 1;
     let atoms = 0;
+    let transform: bool = activeTextTransform(view styles, owner);
     let node = first;
     while (node >= 0 && node !== next) {
         const parent = document.parent(node);
@@ -147,6 +150,7 @@ function intrinsicExtent(view document: HtmlDocument, view styles: CssComputedSt
                 pieces = pieces + 1;
                 atoms = atoms + 1;
             } else {
+                transform = transform || activeTextTransform(view styles, node);
                 scopes = scopes + 1;
                 pieces = pieces + 2;
                 descend = true;
@@ -154,7 +158,7 @@ function intrinsicExtent(view document: HtmlDocument, view styles: CssComputedSt
         }
         node = document.nextWithin(owner, node, descend);
     }
-    return InlineExtent { bytes: bytes, pieces: pieces, scopes: scopes, atoms: atoms };
+    return InlineExtent { bytes: bytes, pieces: pieces, scopes: scopes, atoms: atoms, transform: transform };
 }
 
 function whitespace(view styles: CssComputedStyles, node: i64) -> InlineWhitespace {
@@ -266,6 +270,7 @@ export class StyledInlineParagraph {
     bidi: InlineBidiContext;
     direction: BidiDirection;
     contextual: bool;
+    transformsText: bool;
 
     init(context: InlineContext, extent: InlineExtent, mode: InlineWhitespace, alignment: InlineAlignment) {
         self.context = context;
@@ -280,9 +285,12 @@ export class StyledInlineParagraph {
         self.seen = new List<i64>(extent.scopes);
         self.stamp = 0;
         self.byteCapacity = extent.bytes;
-        self.bidi = new InlineBidiContext(extent.bytes + 5 * extent.scopes);
+        let bidiCapacity = extent.bytes;
+        if (extent.transform) { bidiCapacity = bidiCapacity * 3; }
+        self.bidi = new InlineBidiContext(bidiCapacity + 5 * extent.scopes);
         self.direction = BidiDirection.LeftToRight;
         self.contextual = false;
+        self.transformsText = extent.transform;
     }
 
     public method atomCount(view self) -> i64 { return self.atoms.length(); }
@@ -399,6 +407,39 @@ export class StyledInlineParagraph {
             box: box, position: InlineAtomPosition { x: 0.0, y: 0.0 }, direction: direction });
     }
 
+    method transformText(use self, view document: HtmlDocument, view styles: CssComputedStyles, input: Bytes) {
+        const target = new StringBuilder(byteLength(input) * 6);
+        const transformer = new UnicodeTextTransformer(input);
+        const unchanged = unicodeTextTransform(UnicodeTextCase.None, UnicodeCaseLanguage.Default, false, false, false);
+        let index = 0;
+        while (index < self.pieces.length()) {
+            const piece = self.pieces.at(index);
+            const start = target.byteLength();
+            if (piece.kind === InlinePieceKind.Text) {
+                appendRenderedText(view document, view styles, use transformer, use target, self.scopes.at(piece.scope).node,
+                    piece.end, !self.mode.collapse);
+            } else if (piece.kind === InlinePieceKind.Atomic) {
+                (use transformer).append(use target, piece.end, unchanged);
+                const atom = self.atoms.at(piece.atom);
+                (use self.atoms).set(piece.atom, InlineAtom { node: atom.node, tableEnd: atom.tableEnd, offset: start,
+                    minimum: atom.minimum, maximum: atom.maximum, box: atom.box, position: atom.position, direction: atom.direction });
+            } else {
+                const order = self.ordering.at(piece.scope);
+                let first = order.start;
+                let last = order.end;
+                if (piece.kind === InlinePieceKind.Opening) { first = start; }
+                else { last = start; }
+                (use self.ordering).set(piece.scope, InlineScopeOrder { start: first, end: last, opening: order.opening,
+                    openingExtra: order.openingExtra, closing: order.closing, closingExtra: order.closingExtra, rtl: order.rtl });
+            }
+            (use self.pieces).set(index, InlinePiece { kind: piece.kind, scope: piece.scope, start: start,
+                end: target.byteLength(), atom: piece.atom });
+            index = index + 1;
+        }
+        const text = (give target).finish();
+        self.text = text.toBytes();
+    }
+
     public method build(use self, view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
         first: i64, next: i64) -> bool io {
         if (!self.mode.valid || self.alignment === InlineAlignment.Deferred) { return false; }
@@ -469,7 +510,9 @@ export class StyledInlineParagraph {
             if (reason === -95) { return false; }
             throw reason;
         }
-        self.text = freeze(give bytes);
+        const input = freeze(give bytes);
+        if (self.transformsText) { (use self).transformText(view document, view styles, input); }
+        else { self.text = input; }
         if (!self.contextual) {
             const decoded = decodeUtf8(self.text);
             self.contextual = needsBidiOrdering(view decoded);
