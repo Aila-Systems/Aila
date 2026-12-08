@@ -20,7 +20,7 @@
     const clone = document.documentElement.cloneNode(true);
     const copies = [clone, ...clone.querySelectorAll("*")];
     const nodes = [];
-    [document.documentElement, ...document.querySelectorAll("*")].forEach((element, index) => {
+    [document.documentElement, ...document.documentElement.querySelectorAll("*")].forEach((element, index) => {
         if (!selected.has(element) && element.scrollLeft === 0 && element.scrollTop === 0) return;
         const id = "ref-" + nodes.length;
         copies[index].setAttribute("data-aila-layout-reference", id);

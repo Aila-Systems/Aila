@@ -120,12 +120,15 @@ def main():
     if not math.isfinite(args.tolerance) or args.tolerance < 0:
         parser.error("--tolerance must be finite and nonnegative")
     cases = [(p.stem, json.loads(p.read_text(encoding="utf-8"))) for p in args.snapshots]
-    with tempfile.TemporaryDirectory(prefix="aila-erp-layout-") as scratch:
+    artifacts = ROOT / "target/web-engine-reference"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="erp-layout-", dir=artifacts) as scratch:
         project = (args.project or Path(scratch)).resolve()
         project.mkdir(parents=True, exist_ok=True)
         write_probe(project, cases)
         output = subprocess.check_output(
-            [str(ROOT / "native/aila"), "run", "--release", "--manifest-path", str(project / "aila.toml")],
+            [str(ROOT / "native/aila"), "run", "--release", "--manifest-path", str(project / "aila.toml"),
+             "--target-dir", str(Path(scratch) / "build")],
             text=True,
         )
         results = list(comparisons(output, cases, args.tolerance))
