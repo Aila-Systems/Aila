@@ -49,3 +49,13 @@ sh native/aila compare examples/maybe/replay.aila candidate/replay.aila offers.a
 sh native/aila run examples/maybe/history.aila offers.ailtr >> history.ailtr
 sh native/aila run candidate/history.aila offers.ailtr --explain >> history.ailtr
 ```
+
+## Объяснение решения
+
+Запрос на объяснение читает приглашение, актуальный прогноз и фактический ответ в одной транзакции. `OfferDecision` различает `Missing`, прогноз `Maybe`, ошибку вычисления и отсутствие ответа. `ExpectedReply` содержит ключ приглашения и идентификатор участника, чей ответ ожидается.
+
+В объяснение входят чтения, отмеченные `state.captureReads()` и `Store.watches()`. Запись указывает хранилище, типизированный ключ и наличие значения. Для приглашения №42 прогноз `Yes` по предпочтению Лины оставляет ожидание ответа открытым. Ответ другого участника или ответ Лины на другое приглашение его не закрывает. Отзыв предпочтения убирает прогноз, сохраняя уже записанный ответ.
+
+```sh
+native/aila test --manifest-path examples/maybe/aila.toml
+```

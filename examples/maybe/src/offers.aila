@@ -15,6 +15,7 @@ enum OfferEventKind { Open, Observe, Beer, Hunger, PopLink, Reply, Close }
 enum ObservedKind { Forecast, Reply }
 enum Rule { SaladBeer, RiceBeerOrHunger, Chicken, PopPreference, AcceptReply }
 enum Outcome { Changed, Unchanged, Failed, Recorded, Duplicate, Forbidden, Closed, ConflictingEvent }
+enum DecisionStore { Offers, Beer, Hunger, PopLinks, Replies }
 
 record Offer { participant: PersonId, subject: Subject, closed: i64 }
 record Estimate { value: EstimateValue }
@@ -33,6 +34,15 @@ record ObservationHead { first: OfferId }
 record ReplyInput { offer: OfferId, event: EventId, answer: Answer }
 record Reply { offer: OfferId, author: PersonId, event: EventId, answer: Answer }
 record KeepPlate { offer: OfferId, event: EventId }
+record ExpectedReply { offer: OfferId, author: PersonId }
+record DecisionRead { store: DecisionStore, offer: OfferId, person: PersonId, present: bool }
+record OfferDecision {
+    offer: OfferId, person: PersonId, forecast: EstimateValue, actual: EstimateValue,
+    reason: Reason, error: EvaluationError, closed: bool
+}
+record DecisionSource {
+    decision: OfferDecision, reads: Bytes, beerPresent: bool, hungerPresent: bool, preferencePresent: bool
+}
 record OfferEvent schema "maybe.offer.event" version 1 {
     event @1: EventId, kind @2: OfferEventKind, offer @3: OfferId, person @4: PersonId,
     subject @5: Subject, amount @6: i64, affinity @7: Affinity, answer @8: Answer, recordedRules @9: i64
@@ -115,6 +125,64 @@ function evaluate(input: EvaluationKey, subject: Subject) -> Evaluation
         Subject.Chicken { return evaluateChicken(); }
         Subject.PopInvite { return evaluatePopInvite(input); }
     }
+}
+
+transition readDecision(input: EvaluationKey) -> DecisionSource
+    reads Offers[input.offer], Replies[input.offer], Beer[input.person], Hunger[input.person], PopLinks[input.person]
+{
+    state.captureReads();
+    const offer = Offers[input.offer];
+    if (offer.participant !== input.person) { fail(); }
+    const evaluation = evaluate(input, offer.subject);
+    let actual = EstimateValue.Missing;
+    if (Replies.has(input.offer)) { actual = estimateFromAnswer(Replies[input.offer].answer); }
+    const reads = state.finishReads();
+    return DecisionSource {
+        decision: OfferDecision { offer: input.offer, person: input.person, forecast: evaluation.value,
+            actual: actual, reason: evaluation.reason, error: evaluation.error, closed: offer.closed !== 0 },
+        reads: reads, beerPresent: Beer.watches(reads, input.person) && Beer.has(input.person),
+        hungerPresent: Hunger.watches(reads, input.person) && Hunger.has(input.person),
+        preferencePresent: PopLinks.watches(reads, input.person) && PopLinks.has(input.person)
+    };
+}
+
+class DecisionExplanation {
+    decision: OfferDecision;
+    dependencies: List<DecisionRead>;
+    expected: List<ExpectedReply>;
+
+    init(source: DecisionSource) {
+        const offer = source.decision.offer;
+        const person = source.decision.person;
+        const dependencies = new List<DecisionRead> (5);
+        (use dependencies).append(DecisionRead { store: DecisionStore.Offers, offer: offer, person: person, present: true });
+        if (Beer.watches(source.reads, person)) {
+            (use dependencies).append(DecisionRead { store: DecisionStore.Beer, offer: offer, person: person, present: source.beerPresent });
+        }
+        if (Hunger.watches(source.reads, person)) {
+            (use dependencies).append(DecisionRead { store: DecisionStore.Hunger, offer: offer, person: person, present: source.hungerPresent });
+        }
+        if (PopLinks.watches(source.reads, person)) {
+            (use dependencies).append(DecisionRead { store: DecisionStore.PopLinks, offer: offer, person: person, present: source.preferencePresent });
+        }
+        if (Replies.watches(source.reads, offer)) {
+            (use dependencies).append(DecisionRead { store: DecisionStore.Replies, offer: offer, person: person,
+                present: source.decision.actual !== EstimateValue.Missing });
+        }
+        const expected = new List<ExpectedReply> (1);
+        if (!source.decision.closed && source.decision.actual === EstimateValue.Missing) {
+            (use expected).append(ExpectedReply { offer: offer, author: person });
+        }
+        self.decision = source.decision;
+        self.dependencies = give dependencies;
+        self.expected = give expected;
+    }
+
+    public method value(view self) -> OfferDecision { return self.decision; }
+    public method readCount(view self) -> i64 { return self.dependencies.length(); }
+    public method readAt(view self, index: i64) -> DecisionRead { return self.dependencies.at(index); }
+    public method waitingCount(view self) -> i64 { return self.expected.length(); }
+    public method waitingAt(view self, index: i64) -> ExpectedReply { return self.expected.at(index); }
 }
 
 function updateEstimate(input: EvaluationKey, cause: Cause, observeReads: i64) -> ForecastUpdate
@@ -320,13 +388,22 @@ function policyRule(subject: Subject) -> Rule {
     }
 }
 
-function replyValue(offer: OfferId) -> EstimateValue {
-    if (!Replies.has(offer)) { return EstimateValue.Missing; }
-    match Replies[offer].answer {
+function estimateFromAnswer(answer: Answer) -> EstimateValue {
+    match answer {
         Answer.Yes { return EstimateValue.Yes; }
         Answer.No { return EstimateValue.No; }
         Answer.Maybe { return EstimateValue.Maybe; }
     }
+}
+
+function replyValue(offer: OfferId) -> EstimateValue {
+    if (!Replies.has(offer)) { return EstimateValue.Missing; }
+    return estimateFromAnswer(Replies[offer].answer);
+}
+
+function explainOffer(offer: OfferId, person: PersonId) -> DecisionExplanation {
+    const explanation = new DecisionExplanation(readDecision(EvaluationKey { offer: offer, person: person }));
+    return give explanation;
 }
 
 function deliveryOutcome(delivery: Delivery) -> Outcome {
@@ -460,6 +537,72 @@ export function runDemo() {
 
 function seedOffer(offer: OfferId, person: PersonId, subject: Subject) {
     Offers.seed(offer, Offer { participant: person, subject: subject, closed: false });
+}
+
+export function checkDecisionExplanations() {
+    const invite = OfferId(42);
+    const other = OfferId(43);
+    const salad = OfferId(44);
+    seedOffer(invite, lina(), Subject.PopInvite);
+    seedOffer(other, lina(), Subject.PopInvite);
+    seedOffer(salad, sasha(), Subject.Salad);
+
+    let recorded = OfferDecision { offer: invite, person: lina(), forecast: EstimateValue.Missing,
+        actual: EstimateValue.Missing, reason: Reason.None, error: EvaluationError.None, closed: false };
+    {
+        const missing = explainOffer(invite, lina());
+        if (missing.value().forecast !== EstimateValue.Missing || missing.value().error !== EvaluationError.None ||
+            missing.readCount() !== 3 || missing.readAt(1).store !== DecisionStore.PopLinks ||
+            missing.readAt(1).present || missing.readAt(2).store !== DecisionStore.Replies || missing.readAt(2).present) { fail(); }
+    }
+    changePopLink(lina(), Affinity.Possible);
+    {
+        const uncertain = explainOffer(invite, lina());
+        if (uncertain.value().forecast !== EstimateValue.Maybe || uncertain.waitingCount() !== 1) { fail(); }
+    }
+
+    changePopLink(lina(), Affinity.Likes);
+    {
+        const forecast = explainOffer(invite, lina());
+        if (forecast.value().forecast !== EstimateValue.Yes || forecast.value().reason !== Reason.PopAffinity ||
+            forecast.value().actual !== EstimateValue.Missing || forecast.waitingCount() !== 1 ||
+            forecast.waitingAt(0).offer !== invite || forecast.waitingAt(0).author !== lina() ||
+            !forecast.readAt(1).present) { fail(); }
+    }
+
+    const reply = event(invite, 101, Answer.No);
+    if (fromSasha(reply) !== Delivery.Forbidden || fromLina(event(other, 102, Answer.Yes)) !== Delivery.Recorded) { fail(); }
+    {
+        const pending = explainOffer(invite, lina());
+        if (pending.waitingCount() !== 1 || pending.value().actual !== EstimateValue.Missing) { fail(); }
+    }
+
+    if (fromLina(reply) !== Delivery.Recorded) { fail(); }
+    {
+        const answered = explainOffer(invite, lina());
+        if (answered.waitingCount() || answered.value().forecast !== EstimateValue.Yes ||
+            answered.value().actual !== EstimateValue.No || !answered.readAt(2).present) { fail(); }
+        recorded = answered.value();
+    }
+    if (fromLina(reply) !== Delivery.Duplicate) { fail(); }
+    {
+        const repeated = explainOffer(invite, lina());
+        if (repeated.value() !== recorded || repeated.waitingCount() !== 0) { fail(); }
+    }
+
+    changePopLink(lina(), Affinity.Withdrawn);
+    {
+        const withdrawn = explainOffer(invite, lina());
+        if (withdrawn.value().forecast !== EstimateValue.Missing || withdrawn.value().actual !== EstimateValue.No ||
+            withdrawn.waitingCount() || ReplyHistory[EventId(101)].author !== lina()) { fail(); }
+    }
+
+    changeBeer(sasha(), -1);
+    {
+        const invalid = explainOffer(salad, sasha());
+        if (invalid.value().forecast !== EstimateValue.Missing || invalid.value().error !== EvaluationError.InvalidBeer ||
+            invalid.value().reason !== Reason.InvalidBeer || invalid.waitingCount() !== 1) { fail(); }
+    }
 }
 
 function runReactiveDemo() {
