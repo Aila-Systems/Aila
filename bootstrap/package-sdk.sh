@@ -32,10 +32,11 @@ cp -p -- "$installed/aila-build" "$installed/aila-fmt" "$release/"
 cp -a -- "$(realpath -e -- "$installed/stdlib")" "$release/stdlib"
 
 comparison=$release/share/aila
-mkdir -p "$comparison/native"
+mkdir -p "$comparison/native/replay"
 : > "$comparison/.installed-sdk"
 install -m 0755 native/aila "$comparison/native/aila"
 install -m 0644 native/compare-report.awk "$comparison/native/compare-report.awk"
+install -m 0644 native/replay/*.py "$comparison/native/replay/"
 for package in examples/packet tools/packet tools/rule-text; do
     mkdir -p "$comparison/$package"
     cp -R "$package/aila.toml" "$package/src" "$comparison/$package/"

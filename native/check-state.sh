@@ -210,5 +210,6 @@ AILA
 "$work/insert-property" 2> "$work/error"
 grep -Fxq 'StateProperty: positive_insert' "$work/error"
 python3 -B native/check-replay-model.py "$compiler"
+python3 -B native/check-edit-intent.py "$compiler"
 python3 -B ailac/tests/check_core.py --contracts "$compiler" --group state
 printf '%s\n' 'Named state, transition rights, properties, version conflicts and replay comparison verified.'
