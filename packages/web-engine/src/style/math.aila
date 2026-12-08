@@ -1,0 +1,271 @@
+import { byteLength } from "std/bytes";
+import { htmlAsciiEqual, htmlLower, htmlSpace } from "../html/input.aila";
+import { cssByte, cssNumberEnd, cssSlice, skipCssComment } from "./input.aila";
+import { CssUnit, absoluteCssPixels, parseCssScalar } from "./scalar.aila";
+
+record CssMathBasis {
+    viewportWidth: Option<f64>; viewportHeight: Option<f64>;
+    em: Option<f64>; rem: Option<f64>; lineHeight: Option<f64>; percentage: Option<f64>;
+}
+record CssMathValue {
+    valid: bool; power: i64; amount: f64;
+    usesLength: bool; usesPercentage: bool; missingLength: bool; missingPercentage: bool;
+}
+record MathTrivia { end: i64; whitespace: bool; }
+enum MathFunction { Invalid, Calc, Min, Max, Clamp }
+
+export function cssMathBasis(width: Option<f64>, height: Option<f64>, em: Option<f64>, rem: Option<f64>,
+    lineHeight: Option<f64>, percentage: Option<f64>) -> CssMathBasis {
+    return CssMathBasis { viewportWidth: width, viewportHeight: height, em: em, rem: rem, lineHeight: lineHeight, percentage: percentage };
+}
+
+function invalidMath() -> CssMathValue {
+    return CssMathValue { valid: false, power: 0, amount: 0.0, usesLength: false, usesPercentage: false,
+        missingLength: false, missingPercentage: false };
+}
+
+function minValue(a: f64, b: f64) -> f64 {
+    if (a !== a || a < b) { return a; }
+    return b;
+}
+
+function maxValue(a: f64, b: f64) -> f64 {
+    if (a !== a || a > b) { return a; }
+    return b;
+}
+
+function scaled(base: Option<f64>, factor: f64) -> Option<f64> {
+    match base {
+        Some(value) { return Option<f64>.Some(value * factor); }
+        None { return base; }
+    }
+}
+
+export function cssUnitPixels(unit: CssUnit, amount: f64, basis: CssMathBasis) -> Option<f64> {
+    const absolute = absoluteCssPixels(unit, amount);
+    if (absolute !== Option<f64>.None) { return absolute; }
+    if (unit === CssUnit.Em) { return scaled(basis.em, amount); }
+    if (unit === CssUnit.Rem) { return scaled(basis.rem, amount); }
+    if (unit === CssUnit.Lh) { return scaled(basis.lineHeight, amount); }
+    if (unit === CssUnit.Percent) { return scaled(basis.percentage, amount / 100.0); }
+    if (unit === CssUnit.Vw || unit === CssUnit.Vi) { return scaled(basis.viewportWidth, amount / 100.0); }
+    if (unit === CssUnit.Vh || unit === CssUnit.Vb) { return scaled(basis.viewportHeight, amount / 100.0); }
+    if (unit === CssUnit.Vmin || unit === CssUnit.Vmax) {
+        match basis.viewportWidth {
+            Some(width) {
+                match basis.viewportHeight {
+                    Some(height) {
+                        let dimension = minValue(width, height);
+                        if (unit === CssUnit.Vmax) { dimension = maxValue(width, height); }
+                        return Option<f64>.Some(dimension * (amount / 100.0));
+                    }
+                    None {}
+                }
+            }
+            None {}
+        }
+    }
+    return Option<f64>.None;
+}
+
+function mathLiteral(unit: CssUnit, amount: f64, basis: CssMathBasis) -> CssMathValue {
+    if (unit === CssUnit.Invalid || unit === CssUnit.Fr || unit === CssUnit.Deg || unit === CssUnit.Grad
+        || unit === CssUnit.Rad || unit === CssUnit.Turn) { return invalidMath(); }
+    if (unit === CssUnit.Number) {
+        return CssMathValue { valid: true, power: 0, amount: amount, usesLength: false, usesPercentage: false,
+            missingLength: false, missingPercentage: false };
+    }
+    const resolved = cssUnitPixels(unit, amount, basis);
+    let value = 0.0;
+    match resolved { Some(found) { value = found; } None {} }
+    const percentage: bool = unit === CssUnit.Percent;
+    const missing: bool = resolved === Option<f64>.None;
+    return CssMathValue { valid: true, power: 1, amount: value, usesLength: !percentage, usesPercentage: percentage,
+        missingLength: missing && !percentage, missingPercentage: missing && percentage };
+}
+
+function combineMath(a: CssMathValue, b: CssMathValue, power: i64, amount: f64) -> CssMathValue {
+    return CssMathValue { valid: true, power: power, amount: amount,
+        usesLength: a.usesLength || b.usesLength, usesPercentage: a.usesPercentage || b.usesPercentage,
+        missingLength: a.missingLength || b.missingLength, missingPercentage: a.missingPercentage || b.missingPercentage };
+}
+
+function applyOperator(a: CssMathValue, b: CssMathValue, operator: i64) -> CssMathValue {
+    if (!a.valid || !b.valid) { return invalidMath(); }
+    if (operator === 42) { return combineMath(a, b, a.power + b.power, a.amount * b.amount); }
+    if (operator === 47) { return combineMath(a, b, a.power - b.power, a.amount / b.amount); }
+    if (a.power !== b.power) { return invalidMath(); }
+    if (operator === 43) { return combineMath(a, b, a.power, a.amount + b.amount); }
+    return combineMath(a, b, a.power, a.amount - b.amount);
+}
+
+function compareMath(a: CssMathValue, b: CssMathValue, minimum: bool) -> CssMathValue {
+    if (!a.valid || !b.valid || a.power !== b.power) { return invalidMath(); }
+    let value = maxValue(a.amount, b.amount);
+    if (minimum) { value = minValue(a.amount, b.amount); }
+    return combineMath(a, b, a.power, value);
+}
+
+function functionName(value: Bytes) -> MathFunction {
+    if (htmlAsciiEqual(value, Bytes("calc"))) { return MathFunction.Calc; }
+    if (htmlAsciiEqual(value, Bytes("min"))) { return MathFunction.Min; }
+    if (htmlAsciiEqual(value, Bytes("max"))) { return MathFunction.Max; }
+    if (htmlAsciiEqual(value, Bytes("clamp"))) { return MathFunction.Clamp; }
+    return MathFunction.Invalid;
+}
+
+function mathLetter(byte: i64) -> bool {
+    const lower = htmlLower(byte);
+    return lower >= 97 && lower <= 122;
+}
+
+class CssMathInput {
+    source: Bytes;
+    end: i64;
+    cursor: i64;
+    basis: CssMathBasis;
+
+    init(source: Bytes, basis: CssMathBasis) {
+        self.source = source;
+        self.end = byteLength(source);
+        self.cursor = 0;
+        self.basis = basis;
+    }
+
+    public method byte(view self, at: i64) -> i64 { return cssByte(self.source, at, self.end); }
+    public method position(view self) -> i64 { return self.cursor; }
+    public method advance(use self, at: i64) { self.cursor = at; }
+
+    public method trivia(view self, at: i64) -> MathTrivia {
+        let next = at;
+        let whitespace: bool = false;
+        while (next < self.end) {
+            if (htmlSpace(self.byte(next))) {
+                whitespace = true;
+                next = next + 1;
+            } else if (self.byte(next) === 47 && self.byte(next + 1) === 42) {
+                next = skipCssComment(self.source, next, self.end);
+            } else { break; }
+        }
+        return MathTrivia { end: next, whitespace: whitespace };
+    }
+
+    public method consume(use self, byte: i64) -> bool {
+        const next = self.trivia(self.cursor).end;
+        if (self.byte(next) !== byte) { return false; }
+        self.cursor = next + 1;
+        return true;
+    }
+
+    public method consumeNone(use self) -> bool {
+        const start = self.trivia(self.cursor).end;
+        const stop = start + 4;
+        if (stop > self.end || !htmlAsciiEqual(cssSlice(self.source, start, stop), Bytes("none"))) { return false; }
+        const following = self.byte(self.trivia(stop).end);
+        if (following !== 44 && following !== 41) { return false; }
+        self.cursor = stop;
+        return true;
+    }
+
+    public method functionStart(use self) -> MathFunction {
+        const start = self.trivia(self.cursor).end;
+        let stop = start;
+        while (stop - start < 5 && mathLetter(self.byte(stop))) { stop = stop + 1; }
+        if (stop === start || self.byte(stop) !== 40) { return MathFunction.Invalid; }
+        const operation = functionName(cssSlice(self.source, start, stop));
+        if (operation !== MathFunction.Invalid) { self.cursor = stop + 1; }
+        return operation;
+    }
+
+    public method literal(use self) -> CssMathValue {
+        const start = self.trivia(self.cursor).end;
+        let stop = cssNumberEnd(self.source, start, self.end);
+        if (stop === start) { return invalidMath(); }
+        if (self.byte(stop) === 37) { stop = stop + 1; }
+        else { while (mathLetter(self.byte(stop))) { stop = stop + 1; } }
+        const scalar = parseCssScalar(cssSlice(self.source, start, stop));
+        self.cursor = stop;
+        return mathLiteral(scalar.unit, scalar.amount, self.basis);
+    }
+}
+
+function precedence(operator: i64) -> i64 {
+    if (operator === 42 || operator === 47) { return 2; }
+    if (operator === 43 || operator === 45) { return 1; }
+    return 0;
+}
+
+function mathExpression(use input: CssMathInput, level: i64, depth: i64) -> CssMathValue {
+    if (depth > 64) { return invalidMath(); }
+    let value = mathOperand(use input, depth);
+    while (value.valid) {
+        const before = input.trivia(input.position());
+        const operator = input.byte(before.end);
+        const rank = precedence(operator);
+        if (rank < level) { break; }
+        const after = input.trivia(before.end + 1);
+        if (rank === 1 && (!before.whitespace || !after.whitespace)) { return invalidMath(); }
+        (use input).advance(after.end);
+        const next = mathExpression(use input, rank + 1, depth);
+        value = applyOperator(value, next, operator);
+    }
+    return value;
+}
+
+function mathFunction(use input: CssMathInput, operation: MathFunction, depth: i64) -> CssMathValue {
+    if (operation === MathFunction.Clamp) { return mathClamp(use input, depth); }
+    let value = mathExpression(use input, 1, depth + 1);
+    if (operation === MathFunction.Min || operation === MathFunction.Max) {
+        while (value.valid && (use input).consume(44)) {
+            const next = mathExpression(use input, 1, depth + 1);
+            value = compareMath(value, next, operation === MathFunction.Min);
+        }
+    }
+    if (!(use input).consume(41)) { return invalidMath(); }
+    return value;
+}
+
+function mathClamp(use input: CssMathInput, depth: i64) -> CssMathValue {
+    const unbounded: bool = (use input).consumeNone();
+    let minimum = invalidMath();
+    if (!unbounded) {
+        minimum = mathExpression(use input, 1, depth + 1);
+        if (!minimum.valid) { return minimum; }
+    }
+    if (!(use input).consume(44)) { return invalidMath(); }
+    let preferred = mathExpression(use input, 1, depth + 1);
+    if (!preferred.valid || !(use input).consume(44)) { return invalidMath(); }
+    if (!(use input).consumeNone()) {
+        const maximum = mathExpression(use input, 1, depth + 1);
+        preferred = compareMath(preferred, maximum, true);
+    }
+    if (!(use input).consume(41)) { return invalidMath(); }
+    if (unbounded) { return preferred; }
+    return compareMath(minimum, preferred, false);
+}
+
+function mathOperand(use input: CssMathInput, depth: i64) -> CssMathValue {
+    if ((use input).consume(40)) {
+        const value = mathExpression(use input, 1, depth + 1);
+        if (!(use input).consume(41)) { return invalidMath(); }
+        return value;
+    }
+    const operation = (use input).functionStart();
+    if (operation !== MathFunction.Invalid) { return mathFunction(use input, operation, depth); }
+    return (use input).literal();
+}
+
+export function cssCalculation(value: Bytes, basis: CssMathBasis) -> CssMathValue {
+    const input = new CssMathInput(value, basis);
+    const operation = (use input).functionStart();
+    if (operation === MathFunction.Invalid) { return invalidMath(); }
+    const result = mathFunction(use input, operation, 0);
+    if (input.trivia(input.position()).end !== byteLength(value)) { return invalidMath(); }
+    return result;
+}
+
+export function validCssLengthCalculation(value: Bytes, allowPercentage: bool) -> bool {
+    const none = Option<f64>.None;
+    const result = cssCalculation(value, cssMathBasis(none, none, none, none, none, none));
+    return result.valid && result.power === 1 && (allowPercentage || !result.usesPercentage);
+}
