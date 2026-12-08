@@ -1,0 +1,284 @@
+import { appendBytes, byteAt, byteLength, freeze } from "std/bytes";
+import { BinaryWriter, readI64LeAt } from "std/binary";
+import { AscendingI64, I64List, stableSorted } from "std/collections";
+import { htmlAsciiEqual } from "../html/input.aila";
+import { SelectorProgram } from "../selectors/program.aila";
+import { CssValueParts } from "../style/components.aila";
+import { cssGridCustomName } from "../style/grid-areas.aila";
+
+enum GridLineKind { Invalid, Auto, Line, Span }
+record GridLine { kind: GridLineKind; index: i64; name: Bytes; }
+record GridNamedLine { name: Bytes; coordinate: i64; }
+record NamedLineSearch { line: Option<i64>; remaining: i64; }
+record ResolvedGridLines { valid: bool; first: Option<i64>; last: Option<i64>; span: i64; }
+
+function gridLineLimit() -> i64 { return 10000; }
+
+// Each descriptor holds a line coordinate and the byte offset of its name.
+function descriptorOffset(index: i64) -> i64 { return 8 + index * 16; }
+
+export class GridLineNames {
+    entries: List<GridNamedLine>;
+    nameBytes: i64;
+    sorted: bool;
+
+    init(capacity: i64) {
+        self.entries = new List<GridNamedLine> (capacity);
+        self.nameBytes = 0;
+        self.sorted = true;
+    }
+
+    public method add(use self, name: Bytes, line: i64) {
+        const size = byteLength(name);
+        if (size === 0 || line < 0 || line > gridLineLimit()) { throw -95; }
+        const count = self.entries.length();
+        if (count > 0 && self.entries.at(count - 1).coordinate > line) { self.sorted = false; }
+        (use self.entries).append(GridNamedLine { name: name, coordinate: line });
+        self.nameBytes = self.nameBytes + size;
+    }
+
+    method encode(view self, view order: I64List) -> Bytes {
+        const count = order.length();
+        const data = Buffer.bytes(descriptorOffset(count) + self.nameBytes);
+        const writer = new BinaryWriter(true);
+        writer.writeI64(use data, count);
+        let nameOffset = descriptorOffset(count);
+        let index = 0;
+        while (index < count) {
+            const entry = self.entries.at(order.at(index) % count);
+            writer.writeI64(use data, entry.coordinate);
+            writer.writeI64(use data, nameOffset);
+            nameOffset = nameOffset + byteLength(entry.name);
+            index = index + 1;
+        }
+        index = 0;
+        while (index < count) {
+            appendBytes(use data, self.entries.at(order.at(index) % count).name);
+            index = index + 1;
+        }
+        return freeze(give data);
+    }
+
+    public method snapshot(view self) -> Bytes {
+        const count = self.entries.length();
+        if (count === 0) { return Bytes(""); }
+        const order = new I64List(count, count);
+        let index = 0;
+        while (index < count) {
+            (use order).append(self.entries.at(index).coordinate * count + index);
+            index = index + 1;
+        }
+        if (self.sorted) { return self.encode(view order); }
+        const comparator = new AscendingI64();
+        const ordered = stableSorted(view order, view comparator);
+        return self.encode(view ordered);
+    }
+}
+
+export function gridInteger(value: Bytes) -> i64 {
+    const length = byteLength(value);
+    if (length === 0) { return 0; }
+    let offset = 0;
+    const first = byteAt(value, offset);
+    if (first === 43 || first === 45) { offset = offset + 1; }
+    let number = 0;
+    while (offset < length) {
+        const digit = byteAt(value, offset) - 48;
+        if (digit < 0 || digit > 9) { return 0; }
+        if (number < 1000000000) { number = number * 10 + digit; }
+        if (number > 1000000000) { number = 1000000000; }
+        offset = offset + 1;
+    }
+    if (first === 45) { return 0 - number; }
+    return number;
+}
+
+function readName(token: Bytes) -> Bytes {
+    const limit = byteLength(token);
+    const reader = new SelectorProgram(token);
+    try {
+        const identifier = (use reader).readIdentifier(0, limit);
+        if (identifier.end === limit) { return identifier.value; }
+    } catch (reason) { if (reason !== -22) { throw reason; } }
+    return Bytes("");
+}
+
+function gridLine(kind: GridLineKind, index: i64, name: Bytes) -> GridLine {
+    return GridLine { kind: kind, index: index, name: name };
+}
+
+function parseLine(value: Bytes, positioned: bool) -> GridLine {
+    const empty = Bytes("");
+    const invalid = gridLine(GridLineKind.Invalid, 0, empty);
+    if (htmlAsciiEqual(value, Bytes("auto"))) { return gridLine(GridLineKind.Auto, 0, empty); }
+    const numeric = gridInteger(value);
+    if (numeric !== 0) {
+        if (!positioned && (numeric < 0 - gridLineLimit() || numeric > gridLineLimit())) { return invalid; }
+        return gridLine(GridLineKind.Line, numeric, empty);
+    }
+    const parts = new CssValueParts(value);
+    if (!(use parts).parse() || parts.count() > 3) { return invalid; }
+    let name = empty;
+    let number = 0;
+    let hasSpan: bool = false;
+    let index = 0;
+    while (index < parts.count()) {
+        const token = parts.part(index);
+        const integer = gridInteger(token);
+        if (integer !== 0) {
+            if (number !== 0 || (!positioned && (integer < 0 - gridLineLimit() || integer > gridLineLimit()))) { return invalid; }
+            number = integer;
+        } else {
+            const decoded = readName(token);
+            if (htmlAsciiEqual(decoded, Bytes("auto")) && parts.count() === 1) { return gridLine(GridLineKind.Auto, 0, empty); }
+            if (htmlAsciiEqual(decoded, Bytes("span")) && !hasSpan) { hasSpan = true; }
+            else {
+                if (decoded === empty || name !== empty || !cssGridCustomName(decoded)) { return invalid; }
+                name = decoded;
+            }
+        }
+        index = index + 1;
+    }
+    if (hasSpan) {
+        if (number < 0 || (number === 0 && name === empty)) { return invalid; }
+        if (number === 0) { number = 1; }
+        return gridLine(GridLineKind.Span, number, name);
+    }
+    return gridLine(GridLineKind.Line, number, name);
+}
+
+function nameMatches(names: Bytes, name: Bytes, first: i64, last: i64) -> bool {
+    const length = byteLength(name);
+    if (last - first !== length) { return false; }
+    let position = 0;
+    while (position < length) {
+        if (byteAt(names, first + position) !== byteAt(name, position)) { return false; }
+        position = position + 1;
+    }
+    return true;
+}
+
+function firstDescriptor(names: Bytes, entries: i64, line: i64) -> i64 {
+    let lo = 0;
+    let hi = entries;
+    while (lo < hi) {
+        const index = lo + (hi - lo) / 2;
+        if (readI64LeAt(names, descriptorOffset(index)) < line) { lo = index + 1; }
+        else { hi = index; }
+    }
+    return lo;
+}
+
+function seekNamedLine(names: Bytes, name: Bytes, count: i64, anchor: i64, distance: i64, step: i64) -> NamedLineSearch {
+    const none = Option<i64>.None;
+    if (names === Bytes("")) { return NamedLineSearch { line: none, remaining: distance }; }
+    const entries = readI64LeAt(names, 0);
+    let search = anchor;
+    if (step > 0) { search = search + 1; }
+    let index = firstDescriptor(names, entries, search);
+    if (step < 0) { index = index - 1; }
+    let remaining = distance;
+    let previousMatch = -1;
+    while (index >= 0 && index < entries) {
+        const descriptor = descriptorOffset(index);
+        const coordinate = readI64LeAt(names, descriptor);
+        if (coordinate < 0 || coordinate > count) { break; }
+        if (coordinate !== previousMatch) {
+            const first = readI64LeAt(names, descriptor + 8);
+            let last = byteLength(names);
+            if (index + 1 < entries) { last = readI64LeAt(names, descriptor + 24); }
+            if (nameMatches(names, name, first, last)) {
+                remaining = remaining - 1;
+                previousMatch = coordinate;
+                if (remaining === 0) { return NamedLineSearch { line: Option<i64>.Some(coordinate), remaining: 0 }; }
+            }
+        }
+        index = index + step;
+    }
+    return NamedLineSearch { line: none, remaining: remaining };
+}
+
+function namedLine(names: Bytes, name: Bytes, count: i64, anchor: i64, distance: i64, step: i64) -> i64 {
+    const search = seekNamedLine(names, name, count, anchor, distance, step);
+    match search.line {
+        Some(coordinate) { return coordinate; }
+        None {
+            // Only the implicit lines on the search side can supply a missing name.
+            let edge = anchor;
+            if (step > 0 && edge < count) { edge = count; }
+            if (step < 0 && edge > 0) { edge = 0; }
+            return edge + search.remaining * step;
+        }
+    }
+}
+
+export function gridAreaLineName(name: Bytes, start: bool) -> Bytes {
+    let suffix = Bytes("-end");
+    if (start) { suffix = Bytes("-start"); }
+    const joined = Buffer.bytes(byteLength(name) + byteLength(suffix));
+    appendBytes(use joined, name);
+    appendBytes(use joined, suffix);
+    return freeze(give joined);
+}
+
+function lineCoordinate(names: Bytes, count: i64, line: GridLine, start: bool) -> i64 {
+    if (line.name === Bytes("")) {
+        if (line.index < 0) { return count + line.index + 1; }
+        return line.index - 1;
+    }
+    if (line.index === 0 && names !== Bytes("")) {
+        const edge = seekNamedLine(names, gridAreaLineName(line.name, start), count, -1, 1, 1);
+        match edge.line { Some(coordinate) { return coordinate; } None {} }
+    }
+    if (line.index < 0) { return namedLine(names, line.name, count, count + 1, 0 - line.index, -1); }
+    let index = line.index;
+    if (index === 0) { index = 1; }
+    return namedLine(names, line.name, count, -1, index, 1);
+}
+
+function spanCoordinate(names: Bytes, count: i64, span: GridLine, from: i64, step: i64) -> i64 {
+    if (span.name === Bytes("")) { return from + span.index * step; }
+    return namedLine(names, span.name, count, from, span.index, step);
+}
+
+function resolved(valid: bool, first: Option<i64>, last: Option<i64>, span: i64) -> ResolvedGridLines {
+    return ResolvedGridLines { valid: valid, first: first, last: last, span: span };
+}
+
+// Resolve in logical grid order before positioned geometry clips the edges to
+// the existing track range. An out-of-range anchor can still determine a span.
+export function resolveGridLines(names: Bytes, count: i64, first: Bytes, last: Bytes, positioned: bool) -> ResolvedGridLines {
+    const start = parseLine(first, positioned);
+    const end = parseLine(last, positioned);
+    const none = Option<i64>.None;
+    if (start.kind === GridLineKind.Invalid || end.kind === GridLineKind.Invalid) {
+        return resolved(false, none, none, 1);
+    }
+    if (start.kind === GridLineKind.Line) {
+        const coordinate = lineCoordinate(names, count, start, true);
+        const from = Option<i64>.Some(coordinate);
+        if (end.kind === GridLineKind.Line) {
+            const destination = lineCoordinate(names, count, end, false);
+            if (destination < coordinate) { return resolved(true, Option<i64>.Some(destination), from, 1); }
+            if (destination === coordinate) { return resolved(true, from, Option<i64>.Some(coordinate + 1), 1); }
+            return resolved(true, from, Option<i64>.Some(destination), 1);
+        }
+        if (end.kind === GridLineKind.Span) {
+            return resolved(true, from, Option<i64>.Some(spanCoordinate(names, count, end, coordinate, 1)), 1);
+        }
+        return resolved(true, from, none, 1);
+    }
+    if (end.kind === GridLineKind.Line) {
+        const coordinate = lineCoordinate(names, count, end, false);
+        const to = Option<i64>.Some(coordinate);
+        if (start.kind === GridLineKind.Span) {
+            return resolved(true, Option<i64>.Some(spanCoordinate(names, count, start, coordinate, -1)), to, 1);
+        }
+        return resolved(true, none, to, 1);
+    }
+    if (positioned) { return resolved(true, none, none, 1); }
+    let span = start;
+    if (start.kind !== GridLineKind.Span) { span = end; }
+    if (span.kind === GridLineKind.Span && span.name === Bytes("")) { return resolved(true, none, none, span.index); }
+    return resolved(true, none, none, 1);
+}

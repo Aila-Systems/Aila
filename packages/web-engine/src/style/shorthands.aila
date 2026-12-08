@@ -1,10 +1,11 @@
-import { byteAt, byteLength } from "std/bytes";
+import { appendByte, appendBytes, appendBytesRange, byteAt, byteLength, freeze } from "std/bytes";
 import { htmlAsciiEqual } from "../html/input.aila";
 import { parseCssBackground } from "./background-values.aila";
-import { cssByte, cssDigit } from "./input.aila";
+import { cssByte, cssDigit, cssSlice } from "./input.aila";
 import { CssValueParts, cssFunctionName } from "./components.aila";
 import { validCssLengthCalculation } from "./math.aila";
 import { parseCssFont } from "./font-values.aila";
+import { CssGridAreas, CssGridLineNames, CssGridTrackParts, cssGridCustomName } from "./grid-areas.aila";
 import { CssWideKeyword, cssWideKeyword } from "./keywords.aila";
 import { cssCornerRadius, isCssPaintColorValue, isCssPaintStyle, isCssPaintWidth, isCssRadius } from "./paint-values.aila";
 import { CssUnit, isCssLengthOrPercent, parseCssScalar } from "./scalar.aila";
@@ -12,7 +13,7 @@ import { SelectorProgram } from "../selectors/program.aila";
 
 export enum CssShorthand {
     None, Margin, Padding, Inset, MarginBlock, MarginInline, PaddingBlock, PaddingInline, InsetBlock, InsetInline,
-    Gap, Overflow, Flex, FlexFlow, GridTemplate, GridColumn, GridRow, GridArea, PlaceItems, PlaceContent, PlaceSelf, Font,
+    Gap, Overflow, Flex, FlexFlow, Grid, GridTemplate, GridImplicit, GridColumn, GridRow, GridArea, PlaceItems, PlaceContent, PlaceSelf, Font,
     Border, BorderTop, BorderRight, BorderBottom, BorderLeft, BorderWidth, BorderStyle, BorderColor, BorderRadius, Outline, Background
 }
 record Expansion { valid: bool; first: Bytes; second: Bytes; third: Bytes; fourth: Bytes; }
@@ -31,6 +32,7 @@ export function cssShorthand(name: Bytes) -> CssShorthand {
     if (name === Bytes("overflow")) { return CssShorthand.Overflow; }
     if (name === Bytes("flex")) { return CssShorthand.Flex; }
     if (name === Bytes("flex-flow")) { return CssShorthand.FlexFlow; }
+    if (name === Bytes("grid")) { return CssShorthand.Grid; }
     if (name === Bytes("grid-template")) { return CssShorthand.GridTemplate; }
     if (name === Bytes("grid-column")) { return CssShorthand.GridColumn; }
     if (name === Bytes("grid-row")) { return CssShorthand.GridRow; }
@@ -63,6 +65,10 @@ export function emptyCssExpansion() -> Expansion {
 
 // Border longhands are indexed by side, then by width, style and color within that side.
 export function cssShorthandComponent(group: CssShorthand, index: i64, shorthand: CssShorthand) -> i64 {
+    if (shorthand === CssShorthand.Grid) {
+        if (group === CssShorthand.GridTemplate) { return index; }
+        if (group === CssShorthand.GridImplicit) { return 3; }
+    }
     if (shorthand === CssShorthand.GridArea) {
         if (group === CssShorthand.GridRow) { return index * 2; }
         if (group === CssShorthand.GridColumn) { return index * 2 + 1; }
@@ -319,26 +325,141 @@ function flex(view parts: CssValueParts) -> Expansion {
     return expanded(grow, shrink, basis, Bytes(""));
 }
 
-function validGridTracks(view parts: CssValueParts, start: i64, end: i64) -> bool {
-    let index = start;
-    while (index < end) {
-        const track = parts.part(index);
-        const first = byteAt(track, 0);
-        const trackFunction = cssFunctionName(track);
-        const scalar = parseCssScalar(track);
-        if (!(first === 91 || isCssLengthOrPercent(track, false) || (scalar.unit === CssUnit.Fr && scalar.amount >= 0.0)
-            || htmlAsciiEqual(track, Bytes("auto")) || htmlAsciiEqual(track, Bytes("max-content"))
-            || htmlAsciiEqual(track, Bytes("min-content")) || htmlAsciiEqual(track, Bytes("subgrid"))
-            || (htmlAsciiEqual(track, Bytes("none")) && end === start + 1)
-            || htmlAsciiEqual(trackFunction, Bytes("repeat")) || htmlAsciiEqual(trackFunction, Bytes("minmax"))
-            || htmlAsciiEqual(trackFunction, Bytes("fit-content")) || validCssLengthCalculation(track, true))) { return false; }
+record TrackListValidation { valid: bool; fixed: bool; autoRepeat: bool; }
+
+function gridFixedBreadth(value: Bytes) -> bool {
+    return isCssLengthOrPercent(value, false) || validCssLengthCalculation(value, true);
+}
+
+function gridIntrinsicBreadth(value: Bytes) -> bool {
+    return htmlAsciiEqual(value, Bytes("auto")) || htmlAsciiEqual(value, Bytes("max-content")) || htmlAsciiEqual(value, Bytes("min-content"));
+}
+
+function gridFlexibleBreadth(value: Bytes) -> bool {
+    const scalar = parseCssScalar(value);
+    return scalar.unit === CssUnit.Fr && scalar.amount >= 0.0;
+}
+
+function gridArguments(value: Bytes, functionName: Bytes) -> CssGridTrackParts {
+    return new CssGridTrackParts(cssSlice(value, byteLength(functionName) + 1, byteLength(value) - 1));
+}
+
+function invalidTracks() -> TrackListValidation {
+    return TrackListValidation { valid: false, fixed: false, autoRepeat: false };
+}
+
+function gridTrackSize(value: Bytes) -> TrackListValidation {
+    if (gridFixedBreadth(value)) { return TrackListValidation { valid: true, fixed: true, autoRepeat: false }; }
+    if (gridIntrinsicBreadth(value) || gridFlexibleBreadth(value)) {
+        return TrackListValidation { valid: true, fixed: false, autoRepeat: false };
+    }
+    const name = cssFunctionName(value);
+    if (!htmlAsciiEqual(name, Bytes("minmax")) && !htmlAsciiEqual(name, Bytes("fit-content"))) { return invalidTracks(); }
+    const arguments = gridArguments(value, name);
+    if (!(use arguments).parse()) { return invalidTracks(); }
+    if (htmlAsciiEqual(name, Bytes("fit-content"))) {
+        const valid = arguments.count() === 1 && gridFixedBreadth(arguments.part(0));
+        return TrackListValidation { valid: valid, fixed: false, autoRepeat: false };
+    }
+    if (arguments.count() !== 3 || arguments.part(1) !== Bytes(",")) { return invalidTracks(); }
+    const minimum = arguments.part(0);
+    const maximum = arguments.part(2);
+    const minimumFixed = gridFixedBreadth(minimum);
+    const maximumFixed = gridFixedBreadth(maximum);
+    const valid = (minimumFixed || gridIntrinsicBreadth(minimum))
+        && (maximumFixed || gridIntrinsicBreadth(maximum) || gridFlexibleBreadth(maximum));
+    return TrackListValidation { valid: valid, fixed: valid && (minimumFixed || maximumFixed), autoRepeat: false };
+}
+
+function namedGridLineBlock(value: Bytes) -> bool { return byteLength(value) > 0 && byteAt(value, 0) === 91; }
+
+function validLineNameBlock(value: Bytes) -> bool {
+    const names = new CssGridLineNames(value);
+    return (use names).parse();
+}
+
+function positiveGridInteger(value: Bytes) -> bool {
+    const end = byteLength(value);
+    let offset = 0;
+    if (cssByte(value, 0, end) === 43) { offset = 1; }
+    let nonzero: bool = false;
+    while (offset < end) {
+        const digit = byteAt(value, offset);
+        if (!cssDigit(digit)) { return false; }
+        nonzero = nonzero || digit !== 48;
+        offset = offset + 1;
+    }
+    return nonzero;
+}
+
+function validNamedRepeats(value: Bytes) -> bool {
+    const name = cssFunctionName(value);
+    if (!htmlAsciiEqual(name, Bytes("repeat"))) { return false; }
+    const arguments = gridArguments(value, name);
+    if (!(use arguments).parse() || arguments.count() < 3 || arguments.part(1) !== Bytes(",")) { return false; }
+    if (!positiveGridInteger(arguments.part(0)) && !htmlAsciiEqual(arguments.part(0), Bytes("auto-fill"))) { return false; }
+    let index = 2;
+    while (index < arguments.count()) {
+        if (!validLineNameBlock(arguments.part(index))) { return false; }
         index = index + 1;
     }
-    return start < end;
+    return true;
+}
+
+function gridTrackSequence(view parts: CssGridTrackParts, start: i64, end: i64, repeats: bool) -> TrackListValidation {
+    let index = start;
+    let tracks = 0;
+    let onlyFixed: bool = true;
+    let autoRepeat: bool = false;
+    let previousNames: bool = false;
+    while (index < end) {
+        const value = parts.part(index);
+        const name = cssFunctionName(value);
+        if (namedGridLineBlock(value)) {
+            if (previousNames || !validLineNameBlock(value)) { return invalidTracks(); }
+            previousNames = true;
+        } else {
+            let size = invalidTracks();
+            if (repeats && htmlAsciiEqual(name, Bytes("repeat"))) {
+                const arguments = gridArguments(value, name);
+                if (!(use arguments).parse() || arguments.count() < 3 || arguments.part(1) !== Bytes(",")) { return invalidTracks(); }
+                const repetitions = arguments.part(0);
+                const automatic = htmlAsciiEqual(repetitions, Bytes("auto-fill")) || htmlAsciiEqual(repetitions, Bytes("auto-fit"));
+                if (!automatic && !positiveGridInteger(repetitions)) { return invalidTracks(); }
+                const repeated = gridTrackSequence(view arguments, 2, arguments.count(), false);
+                if (automatic && (autoRepeat || !repeated.fixed)) { return invalidTracks(); }
+                size = TrackListValidation { valid: repeated.valid, fixed: repeated.fixed, autoRepeat: automatic };
+            } else { size = gridTrackSize(value); }
+            if (!size.valid) { return invalidTracks(); }
+            onlyFixed = onlyFixed && size.fixed;
+            autoRepeat = autoRepeat || size.autoRepeat;
+            tracks = tracks + 1;
+            previousNames = false;
+        }
+        index = index + 1;
+    }
+    if (tracks === 0 || (autoRepeat && !onlyFixed)) { return invalidTracks(); }
+    return TrackListValidation { valid: true, fixed: onlyFixed, autoRepeat: autoRepeat };
+}
+
+function validGridTracks(view parts: CssGridTrackParts, start: i64, end: i64) -> bool {
+    if (start >= end) { return false; }
+    const first = parts.part(start);
+    if (htmlAsciiEqual(first, Bytes("none"))) { return end === start + 1; }
+    if (htmlAsciiEqual(first, Bytes("subgrid"))) {
+        let index = start + 1;
+        while (index < end) {
+            const value = parts.part(index);
+            if (!validLineNameBlock(value) && !validNamedRepeats(value)) { return false; }
+            index = index + 1;
+        }
+        return true;
+    }
+    return gridTrackSequence(view parts, start, end, true).valid;
 }
 
 export function validCssTrackList(value: Bytes) -> bool {
-    const parts = new CssValueParts(value);
+    const parts = new CssGridTrackParts(value);
     return (use parts).parse() && validGridTracks(view parts, 0, parts.count());
 }
 
@@ -365,8 +486,7 @@ function gridLinePart(value: Bytes) -> GridLinePart {
     const reader = new SelectorProgram(value);
     try {
         const identifier = (use reader).readIdentifier(0, length);
-        if (identifier.end === length && !htmlAsciiEqual(identifier.value, Bytes("auto"))
-            && !htmlAsciiEqual(identifier.value, Bytes("span")) && !htmlAsciiEqual(identifier.value, Bytes("default"))) {
+        if (identifier.end === length && cssGridCustomName(identifier.value)) {
             return GridLinePart.Name;
         }
     } catch (reason) { if (reason !== -22) { throw reason; } }
@@ -431,6 +551,104 @@ function gridAreaParts(view parts: CssValueParts) -> Expansion {
     return expanded(rowStart, columnStart, rowEnd, columnEnd);
 }
 
+function quotedGridRow(value: Bytes) -> bool {
+    if (byteLength(value) === 0) { return false; }
+    const first = byteAt(value, 0);
+    return first === 34 || first === 39;
+}
+
+function appendGridLineNames(use output: Buffer<Byte>, first: Bytes, second: Bytes) {
+    if (second === Bytes("")) { appendBytes(use output, first); }
+    else {
+        const left = byteLength(first) - 2;
+        const right = byteLength(second) - 2;
+        appendByte(use output, 91);
+        appendBytesRange(use output, first, 1, left);
+        if (left > 0 && right > 0) { appendByte(use output, 32); }
+        appendBytesRange(use output, second, 1, right);
+        appendByte(use output, 93);
+    }
+}
+
+function namedGridTemplate(view parts: CssGridTrackParts, end: i64, capacity: i64, columns: Bytes) -> Expansion {
+    const rows = Buffer.bytes(capacity + parts.count() * 6);
+    const strings = Buffer.bytes(capacity + parts.count());
+    let rowsSeen = 0;
+    let index = 0;
+    while (index < end) {
+        let line = Bytes("");
+        let continuation = Bytes("");
+        if (namedGridLineBlock(parts.part(index))) {
+            line = parts.part(index);
+            if (!validLineNameBlock(line)) { return emptyCssExpansion(); }
+            index = index + 1;
+            if (rowsSeen > 0 && index < end && namedGridLineBlock(parts.part(index))) {
+                continuation = parts.part(index);
+                if (!validLineNameBlock(continuation)) { return emptyCssExpansion(); }
+                index = index + 1;
+            }
+        }
+        if (rowsSeen > 0) { appendByte(use rows, 32); }
+        appendGridLineNames(use rows, line, continuation);
+        if (index === end) {
+            if (continuation !== Bytes("")) { return emptyCssExpansion(); }
+            break;
+        }
+        const string = parts.part(index);
+        if (!quotedGridRow(string)) { return emptyCssExpansion(); }
+        if (rowsSeen > 0) { appendByte(use strings, 32); }
+        appendBytes(use strings, string);
+        rowsSeen = rowsSeen + 1;
+        index = index + 1;
+        let size = Bytes("auto");
+        if (index < end && !namedGridLineBlock(parts.part(index)) && !quotedGridRow(parts.part(index))) {
+            size = parts.part(index);
+            if (!gridTrackSize(size).valid) { return emptyCssExpansion(); }
+            index = index + 1;
+        }
+        if (line !== Bytes("")) { appendByte(use rows, 32); }
+        appendBytes(use rows, size);
+    }
+    const areas = freeze(give strings);
+    const grid = new CssGridAreas(areas);
+    if (!(use grid).parse()) { return emptyCssExpansion(); }
+    return expanded(freeze(give rows), columns, areas, Bytes(""));
+}
+
+function gridTemplate(source: Bytes) -> Expansion {
+    const parts = new CssGridTrackParts(source);
+    if (!(use parts).parse()) { return emptyCssExpansion(); }
+    const count = parts.count();
+    if (count === 1 && htmlAsciiEqual(parts.part(0), Bytes("none"))) {
+        return expanded(Bytes("none"), Bytes("none"), Bytes("none"), Bytes(""));
+    }
+    let split = -1;
+    let strings: bool = false;
+    let index = 0;
+    while (index < count) {
+        const value = parts.part(index);
+        if (value === Bytes("/")) {
+            if (split >= 0) { return emptyCssExpansion(); }
+            split = index;
+        } else if (split < 0 && quotedGridRow(value)) { strings = true; }
+        index = index + 1;
+    }
+    if (strings) {
+        let columns = Bytes("none");
+        let end = count;
+        if (split >= 0) {
+            if (!gridTrackSequence(view parts, split + 1, count, false).valid) { return emptyCssExpansion(); }
+            columns = parts.range(split + 1, count);
+            end = split;
+        }
+        return namedGridTemplate(view parts, end, byteLength(source), columns);
+    }
+    if (split < 0 || !validGridTracks(view parts, 0, split) || !validGridTracks(view parts, split + 1, count)) {
+        return emptyCssExpansion();
+    }
+    return expanded(parts.range(0, split), parts.range(split + 1, count), Bytes("none"), Bytes(""));
+}
+
 function divided(group: CssShorthand, view parts: CssValueParts) -> Expansion {
     let split = -1;
     let index = 0;
@@ -442,15 +660,6 @@ function divided(group: CssShorthand, view parts: CssValueParts) -> Expansion {
         index = index + 1;
     }
     const count = parts.count();
-    if (group === CssShorthand.GridTemplate) {
-        if (count === 1 && htmlAsciiEqual(parts.part(0), Bytes("none"))) {
-            return expanded(Bytes("none"), Bytes("none"), Bytes("none"), Bytes(""));
-        }
-        if (split < 0 || !validGridTracks(view parts, 0, split) || !validGridTracks(view parts, split + 1, count)) {
-            return emptyCssExpansion();
-        }
-        return expanded(parts.range(0, split), parts.range(split + 1, count), Bytes("none"), Bytes(""));
-    }
     if (split < 0) {
         if (!validGridLine(view parts, 0, count)) { return emptyCssExpansion(); }
         const start = parts.range(0, count);
@@ -464,6 +673,7 @@ function divided(group: CssShorthand, view parts: CssValueParts) -> Expansion {
 
 export function expandCssShorthand(group: CssShorthand, source: Bytes) -> Expansion {
     if (group === CssShorthand.None) { return emptyCssExpansion(); }
+    if (group === CssShorthand.GridTemplate || group === CssShorthand.Grid) { return gridTemplate(source); }
     if (group === CssShorthand.Font) {
         const font = parseCssFont(source);
         if (!font.valid) { return emptyCssExpansion(); }
