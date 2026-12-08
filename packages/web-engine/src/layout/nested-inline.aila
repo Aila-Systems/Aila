@@ -18,7 +18,7 @@ import { InlineAlignment, InlineBreakKind, InlineWhitespace, InlineWordBreaks, O
 import { anonymousTableEnd } from "./table.aila";
 import { activeTextTransform, appendRenderedText } from "./text-transform.aila";
 import { InlineBidiContext, inlineBidiCodes } from "./inline-bidi.aila";
-import { BlockFloats, floatBand } from "./float.aila";
+import { BlockFloats, FloatSide, floatBand, floatSide } from "./float.aila";
 import { CssLayoutLengths, LayoutLengthKind, maximumLayoutValue, minimumLayoutValue } from "./lengths.aila";
 import { layoutPixelsOr, relativeInset } from "./position.aila";
 import { replacedElement } from "./replaced.aila";
@@ -31,7 +31,7 @@ enum InlineWidthMode { Layout, Minimum, Maximum }
 export enum InlineAtomAlignment { Baseline, Top, Bottom }
 
 record InlineGroup { next: i64; nested: bool; positionsOnly: bool; }
-record InlineExtent { bytes: i64; pieces: i64; scopes: i64; atoms: i64; positioned: i64; transform: bool; tabs: i64; }
+record InlineExtent { bytes: i64; pieces: i64; scopes: i64; atoms: i64; positioned: i64; transform: bool; tabs: i64; floats: i64; }
 record InlineContext {
     owner: i64; width: Option<f64>; height: Option<f64>; viewportWidth: f64; viewportHeight: f64;
     omitBlankText: bool; writing: Bytes;
@@ -50,6 +50,7 @@ record InlinePiece { kind: InlinePieceKind; scope: i64; start: i64; end: i64; at
 record InlineScopeOrder {
     start: i64; end: i64; opening: i64; openingExtra: i64; closing: i64; closingExtra: i64; rtl: bool;
 }
+record InlineScopeDefinition { scope: InlineScope; order: InlineScopeOrder; }
 record InlineBoundary { next: i64; end: i64; forced: bool; kind: InlineBreakKind; }
 record InlineRange {
     start: i64; next: i64; first: i64; last: i64; forced: bool; firstPiece: i64;
@@ -75,6 +76,11 @@ record StyledLines {
     firstBaseline: Option<f64>; lastBaseline: Option<f64>;
 }
 record InlineCursor { offset: i64; space: bool; }
+record SoftFloatPoint { node: i64; offset: i64; }
+record SoftFloatResume { node: i64; blockStart: f64; }
+record InlineFloatMark { node: i64; offset: i64; }
+record InlineFloatLine { node: i64; width: f64; upperWidth: f64; height: f64; }
+record InlineWordWidths { full: f64; trimmed: f64; solid: bool; }
 record InlineAtomMargins { left: f64; right: f64; top: f64; bottom: f64; }
 record InlineAtomBox {
     width: f64; height: f64; margins: InlineAtomMargins; baseline: f64; alignment: InlineAtomAlignment;
@@ -232,6 +238,74 @@ export function inlineGroup(view document: HtmlDocument, view styles: CssCompute
     return InlineGroup { next: node, nested: nested, positionsOnly: positioned && !content };
 }
 
+function inLineFloat(view styles: CssComputedStyles, node: i64) -> bool {
+    return !skipInlineBox(view styles, node) && !inlineOutOfFlow(view styles, node)
+        && floatSide(styles.propertyValue(node, Bytes("float")), false) !== FloatSide.None;
+}
+
+export function nextInlineFloat(view document: HtmlDocument, view styles: CssComputedStyles, owner: i64,
+    first: i64, after: i64) -> i64 {
+    let node = first;
+    while (node >= 0 && node !== after) {
+        if (document.kind(node) === DomKind.Element && inLineFloat(view styles, node)) { return node; }
+        const descend = nestedInline(view document, view styles, node) && !atomicInline(view document, view styles, node);
+        node = document.nextWithin(owner, node, descend);
+    }
+    return -1;
+}
+
+function softFloatLineStyle(view styles: CssComputedStyles, node: i64, root: bool) -> bool {
+    return inlineWhitespace(view styles, node) === InlineWhitespace.Normal
+        && wordBreak(view styles, node) === WordBreak.Normal && overflowWrap(view styles, node, WordBreak.Normal) === OverflowWrap.Normal
+        && !activeTextTransform(view styles, node)
+        && paragraphBidiMode(view styles, node).direction === BidiDirection.LeftToRight
+        && inlineBidiCodes(view styles, node, root).first === 0
+        && styles.propertyValue(node, Bytes("text-orientation")) !== Bytes("upright");
+}
+
+function asciiFloatLineText(value: Bytes) -> bool {
+    let index = 0;
+    while (index < byteLength(value)) {
+        const byte = byteAt(value, index);
+        if (byte !== 32 && !(byte >= 48 && byte <= 57) && !(byte >= 65 && byte <= 90) && !(byte >= 97 && byte <= 122)) {
+            return false;
+        }
+        index = index + 1;
+    }
+    return true;
+}
+
+export function softFloatLineResume(view document: HtmlDocument, view styles: CssComputedStyles, owner: i64,
+    first: i64, after: i64) -> bool {
+    if (!softFloatLineStyle(view styles, owner, true)) { return false; }
+    let node = first;
+    while (node >= 0 && node !== after) {
+        const kind = document.kind(node);
+        let descend: bool = false;
+        if (kind === DomKind.Text) {
+            if (!asciiFloatLineText(document.text(node))) { return false; }
+        } else if (kind === DomKind.Element && !skipInlineBox(view styles, node) && !inLineFloat(view styles, node)) {
+            if (document.namespace(node) !== DomNamespace.Html || !softFloatLineStyle(view styles, node, false)) { return false; }
+            if (document.name(node) === Bytes("br")) {
+                if (!inlineSibling(view document, view styles, node)) { return false; }
+            } else {
+                if (!nestedInline(view document, view styles, node) || !nonReplacedInline(view document, node)) { return false; }
+                const firstChild = document.firstChild(node);
+                if (firstChild < 0) { return false; }
+                const firstKind = document.kind(firstChild);
+                if (firstKind === DomKind.Text) {
+                    const value = document.text(firstChild);
+                    if (byteLength(value) === 0 || byteAt(value, 0) === 32) { return false; }
+                } else if (firstKind !== DomKind.Element || skipInlineBox(view styles, firstChild)
+                    || inLineFloat(view styles, firstChild) || document.name(firstChild) === Bytes("br")) { return false; }
+                descend = true;
+            }
+        }
+        node = document.nextWithin(owner, node, descend);
+    }
+    return true;
+}
+
 export function verticalPlacementCapacity(view document: HtmlDocument, view styles: CssComputedStyles, first: i64, after: i64) -> i64 {
     if (first < 0 || first === after) { return 0; }
     const owner = document.parent(first);
@@ -247,16 +321,22 @@ export function verticalPlacementCapacity(view document: HtmlDocument, view styl
     return count;
 }
 
-function intrinsicExtent(view document: HtmlDocument, view styles: CssComputedStyles, owner: i64, first: i64, next: i64) -> InlineExtent {
+function intrinsicExtent(view document: HtmlDocument, view styles: CssComputedStyles, owner: i64, first: i64, next: i64, placedFloats: bool) -> InlineExtent {
     let bytes = 0;
     let pieces = 0;
     let scopes = 1;
     let atoms = 0;
     let positioned = 0;
     let tabs = 0;
+    let floats = 0;
     let transform: bool = activeTextTransform(view styles, owner);
     let node = first;
     while (node >= 0 && node !== next) {
+        if (placedFloats && document.kind(node) === DomKind.Element && inLineFloat(view styles, node)) {
+            floats = floats + 1;
+            node = document.nextWithin(owner, node, false);
+            continue;
+        }
         const parent = document.parent(node);
         if (parent !== owner) {
             const tableEnd = anonymousTableEnd(view document, view styles, node, -1);
@@ -300,7 +380,7 @@ function intrinsicExtent(view document: HtmlDocument, view styles: CssComputedSt
         }
         node = document.nextWithin(owner, node, descend);
     }
-    return InlineExtent { bytes: bytes, pieces: pieces, scopes: scopes, atoms: atoms, positioned: positioned, transform: transform, tabs: tabs };
+    return InlineExtent { bytes: bytes, pieces: pieces, scopes: scopes, atoms: atoms, positioned: positioned, transform: transform, tabs: tabs, floats: floats };
 }
 
 function inlineLength(view styles: CssComputedStyles, view units: CssLayoutLengths, node: i64, name: Bytes,
@@ -429,6 +509,45 @@ export function inlineAtomBox(width: f64, height: f64, margins: InlineAtomMargin
     return InlineAtomBox { width: width, height: height, margins: margins, baseline: baseline, alignment: alignment };
 }
 
+export class InlineFloatPrefixes {
+    positions: List<InlineFloatLine>;
+
+    init(capacity: i64) { self.positions = new List<InlineFloatLine>(capacity); }
+
+    public method length(view self) -> i64 { return self.positions.length(); }
+
+    public method at(view self, index: i64) -> InlineFloatLine { return self.positions.at(index); }
+
+    public method append(use self, node: i64, width: f64, upperWidth: f64, height: f64) {
+        (use self.positions).append(InlineFloatLine { node: node, width: width, upperWidth: upperWidth, height: height });
+    }
+}
+
+export class InlineScopeCache {
+    // Definitions are shared only by probes for the same inline group and containing block.
+    entries: List<InlineScopeDefinition>;
+    enabled: bool;
+
+    init(capacity: i64) {
+        self.entries = new List<InlineScopeDefinition>(capacity);
+        self.enabled = capacity > 0;
+    }
+
+    public method get(view self, node: i64, index: i64) -> Option<InlineScopeDefinition> {
+        if (self.enabled && index < self.entries.length()) {
+            const entry = self.entries.at(index);
+            if (entry.scope.node === node) { return Option<InlineScopeDefinition>.Some(entry); }
+        }
+        return Option<InlineScopeDefinition>.None;
+    }
+
+    public method store(use self, index: i64, entry: InlineScopeDefinition) {
+        if (!self.enabled) { return; }
+        if (index < self.entries.length()) { (use self.entries).set(index, entry); }
+        else { (use self.entries).append(entry); }
+    }
+}
+
 export class StyledInlineParagraph {
     context: InlineContext;
     scopes: List<InlineScope>;
@@ -459,11 +578,22 @@ export class StyledInlineParagraph {
     indent: f64;
     indentHanging: bool;
     indentEachLine: bool;
+    placedFloats: bool;
+    floatBreaks: List<i64>;
+    floatMarks: List<InlineFloatMark>;
+    lastStart: f64;
+    lastWidth: f64;
+    lastHeight: f64;
+    trailingScope: i64;
+    resumedAfterHardBreak: bool;
+    softFloatPoints: List<SoftFloatPoint>;
+    softFloatResume: SoftFloatResume;
+    recordSoftFloatPoints: bool;
     emergency: bool;
     breakAll: bool;
     keepAll: bool;
 
-    init(context: InlineContext, extent: InlineExtent, mode: InlineWhitespace, alignment: InlineAlignment) {
+    init(context: InlineContext, extent: InlineExtent, mode: InlineWhitespace, alignment: InlineAlignment, placedFloats: bool, recordSoftFloatPoints: bool) {
         self.context = context;
         self.scopes = new List<InlineScope>(extent.scopes);
         self.ordering = new List<InlineScopeOrder>(extent.scopes);
@@ -499,10 +629,30 @@ export class StyledInlineParagraph {
         self.indent = 0.0;
         self.indentHanging = false;
         self.indentEachLine = false;
+        self.placedFloats = placedFloats;
+        self.floatBreaks = new List<i64>(extent.floats);
+        self.floatMarks = new List<InlineFloatMark>(extent.floats);
+        self.lastStart = 0.0;
+        self.lastWidth = 0.0;
+        self.lastHeight = 0.0;
+        self.trailingScope = 0;
+        self.resumedAfterHardBreak = false;
+        let capacity = 0;
+        if (recordSoftFloatPoints) { capacity = extent.scopes - 1; }
+        self.softFloatPoints = new List<SoftFloatPoint>(capacity);
+        self.softFloatResume = SoftFloatResume { node: -1, blockStart: 0.0 };
+        self.recordSoftFloatPoints = recordSoftFloatPoints;
         self.emergency = false;
         self.breakAll = false;
         self.keepAll = false;
     }
+
+    public method lastLineStart(view self) -> f64 { return self.lastStart; }
+    public method lastLineWidth(view self) -> f64 { return self.lastWidth; }
+    public method lastLineHeight(view self) -> f64 { return self.lastHeight; }
+    public method trailingScopeShift(view self) -> InlineShift { return self.scopes.at(self.trailingScope).shift; }
+    public method resumeAfterHardBreak(use self) { self.resumedAfterHardBreak = true; }
+    public method softResume(view self) -> SoftFloatResume { return self.softFloatResume; }
 
     public method atomCount(view self) -> i64 { return self.atoms.length(); }
     public method atom(view self, index: i64) -> InlineAtom { return self.atoms.at(index); }
@@ -532,7 +682,8 @@ export class StyledInlineParagraph {
             maximum: atom.maximum, box: box, position: atom.position, direction: atom.direction });
     }
 
-    method addScope(use self, use measurer: WebTextMeasurer, view styles: CssComputedStyles, node: i64, parent: i64, offset: i64) -> i64 io {
+    method scopeDefinition(view self, use measurer: WebTextMeasurer, view styles: CssComputedStyles,
+        node: i64, parent: i64) -> InlineScopeDefinition io {
         const container = self.context;
         const vertical = container.writing !== Bytes("horizontal-tb");
         const orientation = inlineOrientation(view styles, node, container.writing);
@@ -540,15 +691,6 @@ export class StyledInlineParagraph {
         const mode = inlineWhitespace(view styles, node);
         const word = wordBreak(view styles, node);
         const overflow = overflowWrap(view styles, node, word);
-        self.breakAll = self.breakAll || word === WordBreak.BreakAll;
-        self.keepAll = self.keepAll || word === WordBreak.KeepAll;
-        self.canWrap = self.canWrap || wrapsInlineSpaces(mode);
-        self.mixedWrap = self.mixedWrap || wrapsInlineSpaces(mode) !== wrapsInlineSpaces(self.mode);
-        self.mixedCollapse = self.mixedCollapse || collapsesInlineSpaces(mode) !== collapsesInlineSpaces(self.mode);
-        self.hangingSpaces = self.hangingSpaces || mode === InlineWhitespace.PreWrap;
-        self.breakSpaces = self.breakSpaces || mode === InlineWhitespace.BreakSpaces;
-        self.emergency = self.emergency || (wrapsInlineSpaces(mode) && overflow !== OverflowWrap.Normal);
-        self.orientGlyphs = self.orientGlyphs || orientation !== InlineOrientation.Sideways;
         const metrics = new WebTextMeasurement();
         if (!supportsInlineText(view styles, node) || !(use measurer).measure(use metrics, view styles, node, Bytes(""))) { throw -95; }
         const font = metrics.values();
@@ -628,25 +770,67 @@ export class StyledInlineParagraph {
             marginLeft = near.margin;
             marginRight = far.margin;
         }
-        const index = self.scopes.length();
-        (use self.scopes).append(InlineScope { node: node, parent: parent, empty: false, ascent: ascent, descent: height - ascent,
+        const scope = InlineScope { node: node, parent: parent, empty: false, ascent: ascent, descent: height - ascent,
             fontAscent: fontAscent, fontDescent: fontDescent,
             left: left, right: right, top: top, bottom: bottom, marginLeft: marginLeft, marginRight: marginRight, shift: shift,
-            orientation: orientation, paintBaseline: paintBaseline, whitespace: mode, overflow: overflow, word: word });
+            orientation: orientation, paintBaseline: paintBaseline, whitespace: mode, overflow: overflow, word: word };
         const codes = inlineBidiCodes(view styles, node, parent < 0);
         const rtl = orientation !== InlineOrientation.Upright && htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("rtl"));
-        self.contextual = self.contextual || rtl || codes.first !== 0;
-        (use self.ordering).append(InlineScopeOrder { start: offset, end: offset, opening: codes.first,
-            openingExtra: codes.second, closing: codes.third, closingExtra: codes.fourth, rtl: rtl });
+        const order = InlineScopeOrder { start: 0, end: 0, opening: codes.first,
+            openingExtra: codes.second, closing: codes.third, closingExtra: codes.fourth, rtl: rtl };
+        return InlineScopeDefinition { scope: scope, order: order };
+    }
+
+    method scopeFor(view self, use measurer: WebTextMeasurer, view styles: CssComputedStyles,
+        node: i64, parent: i64, use cache: InlineScopeCache) -> InlineScopeDefinition io {
+        const index = self.scopes.length();
+        match cache.get(node, index) {
+            Some(entry) {
+                if (entry.scope.parent === parent) { return entry; }
+            }
+            None {}
+        }
+        const definition = self.scopeDefinition(use measurer, view styles, node, parent);
+        (use cache).store(index, definition);
+        return definition;
+    }
+
+    method addScope(use self, use measurer: WebTextMeasurer, view styles: CssComputedStyles,
+        node: i64, parent: i64, offset: i64, use cache: InlineScopeCache) -> i64 io {
+        const definition = self.scopeFor(use measurer, view styles, node, parent, use cache);
+        const scope = definition.scope;
+        const order = definition.order;
+        const mode = scope.whitespace;
+        const word = scope.word;
+        const overflow = scope.overflow;
+        const orientation = scope.orientation;
+        self.breakAll = self.breakAll || word === WordBreak.BreakAll;
+        self.keepAll = self.keepAll || word === WordBreak.KeepAll;
+        self.canWrap = self.canWrap || wrapsInlineSpaces(mode);
+        self.mixedWrap = self.mixedWrap || wrapsInlineSpaces(mode) !== wrapsInlineSpaces(self.mode);
+        self.mixedCollapse = self.mixedCollapse || collapsesInlineSpaces(mode) !== collapsesInlineSpaces(self.mode);
+        self.hangingSpaces = self.hangingSpaces || mode === InlineWhitespace.PreWrap;
+        self.breakSpaces = self.breakSpaces || mode === InlineWhitespace.BreakSpaces;
+        self.emergency = self.emergency || (wrapsInlineSpaces(mode) && overflow !== OverflowWrap.Normal);
+        self.orientGlyphs = self.orientGlyphs || orientation !== InlineOrientation.Sideways;
+        const index = self.scopes.length();
+        (use self.scopes).append(scope);
+        self.contextual = self.contextual || order.rtl || order.opening !== 0;
+        (use self.ordering).append(InlineScopeOrder { start: offset, end: offset, opening: order.opening,
+            openingExtra: order.openingExtra, closing: order.closing, closingExtra: order.closingExtra, rtl: order.rtl });
         (use self.bounds).append(InlineScopeBounds { stamp: -1, left: 0.0, right: 0.0, starts: false, ends: false });
         (use self.tabIntervals).append(-1.0);
         return index;
     }
 
-    method closeScope(use self, scope: i64, offset: i64) {
+    method endScope(use self, scope: i64, offset: i64) {
         const order = self.ordering.at(scope);
         (use self.ordering).set(scope, InlineScopeOrder { start: order.start, end: offset, opening: order.opening,
             openingExtra: order.openingExtra, closing: order.closing, closingExtra: order.closingExtra, rtl: order.rtl });
+    }
+
+    method closeScope(use self, scope: i64, offset: i64) {
+        (use self).endScope(scope, offset);
         const last = self.pieces.at(self.pieces.length() - 1);
         if (last.scope === scope && last.kind === InlinePieceKind.Opening) {
             const item = self.scopes.at(scope);
@@ -663,7 +847,9 @@ export class StyledInlineParagraph {
         const index = self.pieces.length() - 1;
         if (index >= 0) {
             const last = self.pieces.at(index);
-            if (last.kind === InlinePieceKind.Text && last.scope === scope && last.end === start) {
+            const floatCount = self.floatBreaks.length();
+            const previousFloat = floatCount > 0 && self.floatBreaks.at(floatCount - 1) === start;
+            if (!previousFloat && last.kind === InlinePieceKind.Text && last.scope === scope && last.end === start) {
                 (use self.pieces).set(index, InlinePiece { kind: InlinePieceKind.Text, scope: scope, start: last.start, end: end, atom: -1, upright: false });
                 return;
             }
@@ -775,15 +961,20 @@ export class StyledInlineParagraph {
             box: box, position: InlineAtomPosition { x: 0.0, y: 0.0 }, direction: direction });
     }
 
-    method transformText(use self, view document: HtmlDocument, view styles: CssComputedStyles, input: Bytes) {
+    method transformText(use self, view document: HtmlDocument, view styles: CssComputedStyles, input: Bytes, open: i64) {
         const target = new StringBuilder(byteLength(input) * 6);
         const transformer = new UnicodeTextTransformer(input);
         const unchanged = unicodeTextTransform(UnicodeTextCase.None, UnicodeCaseLanguage.Default, false, false, false);
         let index = 0;
         let positioned = 0;
+        let floating = 0;
         while (index < self.pieces.length()) {
             const piece = self.pieces.at(index);
             const start = target.byteLength();
+            while (floating < self.floatBreaks.length() && self.floatBreaks.at(floating) <= piece.start) {
+                (use self.floatBreaks).set(floating, start);
+                floating = floating + 1;
+            }
             while (positioned < self.positioned.length() && self.positioned.at(positioned).offset <= piece.start) {
                 const mark = self.positioned.at(positioned);
                 (use self.positioned).set(positioned, InlinePosition { node: mark.node, scope: mark.scope, offset: start,
@@ -831,6 +1022,15 @@ export class StyledInlineParagraph {
                 beforePiece: mark.beforePiece, block: mark.block, fixed: mark.fixed, placed: false, x: 0.0, y: 0.0,
                 visualRtl: Option<bool>.None });
             positioned = positioned + 1;
+        }
+        while (floating < self.floatBreaks.length()) {
+            (use self.floatBreaks).set(floating, target.byteLength());
+            floating = floating + 1;
+        }
+        let scope = open;
+        while (scope > 0) {
+            (use self).endScope(scope, target.byteLength());
+            scope = self.scopes.at(scope).parent;
         }
         const text = (give target).finish();
         self.text = text.toBytes();
@@ -895,8 +1095,8 @@ export class StyledInlineParagraph {
         }
     }
 
-    public method build(use self, view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
-        first: i64, next: i64) -> bool io {
+    public method buildWithScopeCache(use self, view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
+        first: i64, next: i64, use cache: InlineScopeCache) -> bool io {
         if (self.mode === InlineWhitespace.Invalid || self.alignment === InlineAlignment.Deferred) { return false; }
         if (!(use self).prepareTextIndent(use text, view styles)) { return false; }
         self.direction = paragraphBidiMode(view styles, self.context.owner).direction;
@@ -906,9 +1106,10 @@ export class StyledInlineParagraph {
         }
         self.contextual = self.direction !== BidiDirection.LeftToRight;
         const bytes = Buffer.bytes(self.byteCapacity);
+        let open = 0;
         try {
             // Text offsets are shared across scopes so a style boundary does not create a line break.
-            const root = (use self).addScope(use text, view styles, self.context.owner, -1, 0);
+            const root = (use self).addScope(use text, view styles, self.context.owner, -1, 0, use cache);
             let scope = root;
             let node = first;
             let depth = 0;
@@ -929,7 +1130,13 @@ export class StyledInlineParagraph {
                     }
                 } else if (kind === DomKind.Element && !skipInlineBox(view styles, node)) {
                     if (document.namespace(node) !== DomNamespace.Html && !outerSvgElement(view document, node)) { return false; }
-                    if (inlineOutOfFlow(view styles, node)) { (use self).appendPosition(view styles, node, scope, cursor.offset); }
+                    if (self.placedFloats && inLineFloat(view styles, node)) {
+                        (use self.floatMarks).append(InlineFloatMark { node: node, offset: cursor.offset });
+                        const count = self.floatBreaks.length();
+                        if (cursor.offset > 0 && (count === 0 || self.floatBreaks.at(count - 1) !== cursor.offset)) {
+                            (use self.floatBreaks).append(cursor.offset);
+                        }
+                    } else if (inlineOutOfFlow(view styles, node)) { (use self).appendPosition(view styles, node, scope, cursor.offset); }
                     else if (document.name(node) === Bytes("br")) {
                         if (!inlineSibling(view document, view styles, node)) { return false; }
                         appendByte(use bytes, 10);
@@ -947,7 +1154,13 @@ export class StyledInlineParagraph {
                         if (!nestedInline(view document, view styles, node) || !nonReplacedInline(view document, node) || depth >= 256) {
                             return false;
                         }
-                        const opened = (use self).addScope(use text, view styles, node, scope, cursor.offset);
+                        if (self.recordSoftFloatPoints && depth === 0 && cursor.space && cursor.offset > 0) {
+                            const count = self.softFloatPoints.length();
+                            if (count === 0 || self.softFloatPoints.at(count - 1).offset !== cursor.offset) {
+                                (use self.softFloatPoints).append(SoftFloatPoint { node: node, offset: cursor.offset });
+                            }
+                        }
+                        const opened = (use self).addScope(use text, view styles, node, scope, cursor.offset, use cache);
                         (use self.pieces).append(InlinePiece { kind: InlinePieceKind.Opening, scope: opened,
                             start: cursor.offset, end: cursor.offset, atom: -1, upright: false });
                         if (document.firstChild(node) >= 0) {
@@ -968,12 +1181,18 @@ export class StyledInlineParagraph {
                 }
                 node = following;
             }
+            open = scope;
+            self.trailingScope = scope;
+            while (scope !== root) {
+                (use self).endScope(scope, cursor.offset);
+                scope = self.scopes.at(scope).parent;
+            }
         } catch (reason) {
             if (reason === -95) { return false; }
             throw reason;
         }
         const input = freeze(give bytes);
-        if (self.transformsText) { (use self).transformText(view document, view styles, input); }
+        if (self.transformsText) { (use self).transformText(view document, view styles, input, open); }
         else { self.text = input; }
         if (self.orientGlyphs) { (use self).orientText(); }
         if (!self.contextual) {
@@ -981,6 +1200,96 @@ export class StyledInlineParagraph {
             self.contextual = needsBidiOrdering(view decoded);
         }
         return true;
+    }
+
+    public method build(use self, view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
+        first: i64, next: i64) -> bool io {
+        const cache = new InlineScopeCache(0);
+        return (use self).buildWithScopeCache(view document, view styles, use text, first, next, use cache);
+    }
+
+    method measureFloatWord(view self, use text: WebTextMeasurer, use measure: WebTextMeasurement,
+        view styles: CssComputedStyles, piece: InlinePiece, firstWord: bool) -> Option<InlineWordWidths> io {
+        let first = piece.start;
+        if (firstWord && byteAt(self.text, first) === 32) { first = first + 1; }
+        let last = piece.end;
+        if (last > first && byteAt(self.text, last - 1) === 32) { last = last - 1; }
+        let letter = first;
+        if (letter < last && byteAt(self.text, letter) === 32) { letter = letter + 1; }
+        const solid = letter < last;
+        while (letter < last) {
+            const value = byteAt(self.text, letter);
+            if (!((value >= 48 && value <= 57) || (value >= 65 && value <= 90) || (value >= 97 && value <= 122))) {
+                return Option<InlineWordWidths>.None;
+            }
+            letter = letter + 1;
+        }
+        let trimmed = 0.0;
+        if (last > first) {
+            const word = inlineTextSlice(self.text, first, last, false);
+            if (!(use text).measure(use measure, view styles, self.scopes.at(piece.scope).node, word)) {
+                return Option<InlineWordWidths>.None;
+            }
+            trimmed = measure.values().width;
+        }
+        let full = trimmed;
+        if (last < piece.end) {
+            const word = inlineTextSlice(self.text, first, piece.end, false);
+            if (!(use text).measure(use measure, view styles, self.scopes.at(piece.scope).node, word)) {
+                return Option<InlineWordWidths>.None;
+            }
+            full = measure.values().width;
+        }
+        return Option<InlineWordWidths>.Some(InlineWordWidths { full: full, trimmed: trimmed, solid: solid });
+    }
+
+    public method singleLineFloatPrefixes(view self, use text: WebTextMeasurer, view styles: CssComputedStyles) -> InlineFloatPrefixes io {
+        const empty = new InlineFloatPrefixes(0);
+        if (self.contextual || self.transformsText || self.orientGlyphs || self.mode !== InlineWhitespace.Normal
+            || self.mixedWrap || self.mixedCollapse || self.emergency || self.breakAll || self.keepAll || self.indent !== 0.0
+            || self.atoms.length() !== 0 || self.positioned.length() !== 0 || self.floatMarks.length() === 0) { return give empty; }
+        const root = self.scopes.at(0);
+        let index = 1;
+        while (index < self.scopes.length()) {
+            const scope = self.scopes.at(index);
+            if (scope.ascent !== root.ascent || scope.descent !== root.descent || scope.left !== 0.0 || scope.right !== 0.0
+                || scope.whitespace !== InlineWhitespace.Normal
+                || scope.marginLeft !== 0.0 || scope.marginRight !== 0.0 || scope.shift.x !== 0.0 || scope.shift.y !== 0.0) {
+                return give empty;
+            }
+            index = index + 1;
+        }
+        const positions = new InlineFloatPrefixes(self.floatMarks.length());
+        const measure = new WebTextMeasurement();
+        let full = 0.0;
+        let width = 0.0;
+        let upper = 0.0;
+        let textSeen: bool = false;
+        let float = 0;
+        index = 0;
+        while (float < self.floatMarks.length()) {
+            const mark = self.floatMarks.at(float);
+            while (index < self.pieces.length() && self.pieces.at(index).end <= mark.offset) {
+                const piece = self.pieces.at(index);
+                if (piece.kind === InlinePieceKind.Text) {
+                    match self.measureFloatWord(use text, use measure, view styles, piece, !textSeen) {
+                        Some(word) {
+                            width = full + word.trimmed;
+                            full = full + word.full;
+                            upper = upper + maximumLayoutValue(word.full, word.trimmed);
+                            textSeen = textSeen || word.solid;
+                        }
+                        None { return give empty; }
+                    }
+                }
+                index = index + 1;
+            }
+            let height = 0.0;
+            if (textSeen) { height = root.ascent + root.descent; }
+            (use positions).append(mark.node, width, upper, height);
+            float = float + 1;
+        }
+        return give positions;
     }
 
     method whitespaceAt(view self, offset: i64) -> InlineWhitespace {
@@ -1152,6 +1461,36 @@ export class StyledInlineParagraph {
         return self.wrappingBoundaries(view extended);
     }
 
+    method boundariesAroundFloats(view self, view base: List<InlineBoundary>, view decoded: String) -> List<InlineBoundary> {
+        const points = new GraphemeBoundaries(view decoded);
+        const result = new List<InlineBoundary>(base.length() + self.floatBreaks.length());
+        let index = 0;
+        let cluster = 1;
+        let float = 0;
+        let previous = 0;
+        while (float < self.floatBreaks.length()) {
+            const offset = self.floatBreaks.at(float);
+            float = float + 1;
+            if (offset <= previous) { continue; }
+            previous = offset;
+            while (cluster < points.count() && points.at(cluster) < offset) { cluster = cluster + 1; }
+            if (offset < decoded.byteLength() && cluster < points.count() && points.at(cluster) === offset) {
+                while (index < base.length() && base.at(index).next < offset) {
+                    (use result).append(base.at(index));
+                    index = index + 1;
+                }
+                if (index >= base.length() || base.at(index).next > offset) {
+                    (use result).append(InlineBoundary { next: offset, end: offset, forced: false, kind: InlineBreakKind.Regular });
+                }
+            }
+        }
+        while (index < base.length()) {
+            (use result).append(base.at(index));
+            index = index + 1;
+        }
+        return give result;
+    }
+
     method breaks(view self) -> List<InlineBoundary> {
         const decoded = decodeUtf8(self.text);
         const base = new InlineWordBreaks(view decoded, self.canWrap && self.breakAll);
@@ -1168,6 +1507,11 @@ export class StyledInlineParagraph {
             const point = base.at(index);
             (use result).append(InlineBoundary { next: point.next, end: point.end, forced: point.forced, kind: point.kind });
             index = index + 1;
+        }
+        if (self.canWrap && self.floatBreaks.length() > 0) {
+            const withFloats = self.boundariesAroundFloats(view result, view decoded);
+            if (self.breakSpaces) { return self.preservedBoundaries(view withFloats); }
+            return self.wrappingBoundaries(view withFloats);
         }
         if (self.breakSpaces) { return self.preservedBoundaries(view result); }
         if (!self.canWrap || (!self.mixedWrap && !self.breakAll && !self.keepAll)) { return give result; }
@@ -2039,6 +2383,12 @@ export class StyledInlineParagraph {
         return self.emergencyLine(use text, view styles, view floats, input, view points, span);
     }
 
+    method nowrapLineStartedBeforeFloat(view self, range: InlineRange) -> bool {
+        if (self.canWrap || self.floatBreaks.length() === 0) { return false; }
+        const index = inlinePointIndex(view self.floatBreaks, range.first + 1);
+        return index < self.floatBreaks.length() && self.floatBreaks.at(index) < range.last;
+    }
+
     public method lines(use self, use text: WebTextMeasurer, view styles: CssComputedStyles, use lines: WebInlineLines,
         space: StyledLineRoom, view floats: BlockFloats) -> StyledLines io {
         const area = space.area;
@@ -2052,14 +2402,20 @@ export class StyledInlineParagraph {
         let xMin = area.x;
         let xMax = area.x;
         let y = area.y;
+        self.lastStart = y;
+        self.lastWidth = 0.0;
+        self.lastHeight = 0.0;
         let bottom = y;
+        let softLineStart = y;
+        let softPoint = 0;
+        self.softFloatResume = SoftFloatResume { node: -1, blockStart: y };
         let index = 0;
         let start = 0;
         let piece = 0;
         const size = byteLength(self.text);
         let empty: bool = size === 0 && self.pieces.length() > 0;
         let continuation: bool = false;
-        let afterForced: bool = false;
+        let afterForced: bool = self.resumedAfterHardBreak;
         while (start < size || empty) {
             (use self).prepareBidi(view decoded, view breaks, start, index);
             const indent = self.lineIndent(space.firstLine && first === Option<f64>.None, afterForced);
@@ -2105,7 +2461,7 @@ export class StyledInlineParagraph {
             }
             if (!measured.valid) { return failed; }
             const free = roomRight - roomLeft - measured.width;
-            if (measured.solid && free < 0.0 && nextFloat !== Option<f64>.None) {
+            if (measured.solid && free < 0.0 && nextFloat !== Option<f64>.None && !self.nowrapLineStartedBeforeFloat(range)) {
                 y = layoutPixelsOr(nextFloat, y);
                 continue;
             }
@@ -2131,11 +2487,27 @@ export class StyledInlineParagraph {
                 bottom = maximumLayoutValue(bottom, bounds.bottom);
             }
             if (measured.solid) {
+                while (softPoint < self.softFloatPoints.length() && self.softFloatPoints.at(softPoint).offset < start) {
+                    softPoint = softPoint + 1;
+                }
+                if (!afterForced && start > 0 && softPoint < self.softFloatPoints.length()
+                    && self.softFloatPoints.at(softPoint).offset === start) {
+                    self.softFloatResume = SoftFloatResume { node: self.softFloatPoints.at(softPoint).node, blockStart: softLineStart };
+                }
                 const baseline = y - area.y + measured.ascent;
                 if (first === Option<f64>.None) { first = Option<f64>.Some(baseline); }
                 last = Option<f64>.Some(baseline);
-                y = y + measured.ascent + measured.descent;
+                self.lastStart = y;
+                self.lastWidth = maximumLayoutValue(0.0, measured.width + indent);
+                self.lastHeight = measured.ascent + measured.descent;
+                y = y + self.lastHeight;
+                softLineStart = y;
                 afterForced = range.forced;
+                if (range.forced && range.next === size && range.next > range.last && byteAt(self.text, size - 1) === 10) {
+                    self.lastStart = y;
+                    self.lastWidth = 0.0;
+                    self.lastHeight = 0.0;
+                }
             }
             bottom = maximumLayoutValue(bottom, y);
             piece = measured.firstPiece;
@@ -2172,6 +2544,11 @@ export function styledLineRoom(area: InlineLineArea, firstFloat: i64, originX: f
 
 export function styledInlineParagraph(view document: HtmlDocument, view styles: CssComputedStyles, context: InlineContext,
     first: i64, next: i64) -> StyledInlineParagraph {
-    return new StyledInlineParagraph(context, intrinsicExtent(view document, view styles, context.owner, first, next),
-        inlineWhitespace(view styles, context.owner), inlineAlignment(view styles, context.owner));
+    return inlineParagraph(view document, view styles, context, first, next, false, false);
+}
+
+export function inlineParagraph(view document: HtmlDocument, view styles: CssComputedStyles, context: InlineContext,
+    first: i64, next: i64, placedFloats: bool, recordSoftFloatPoints: bool) -> StyledInlineParagraph {
+    return new StyledInlineParagraph(context, intrinsicExtent(view document, view styles, context.owner, first, next, placedFloats),
+        inlineWhitespace(view styles, context.owner), inlineAlignment(view styles, context.owner), placedFloats, recordSoftFloatPoints);
 }
