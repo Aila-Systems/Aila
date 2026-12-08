@@ -72,7 +72,7 @@ record ViewportFrame { x: f64; y: f64; scrollport: LayoutRect; }
 record LayoutFrame { box: WebLayoutBox; margins: BlockEdges; sticky: bool; boundary: StickyBoundary; rtl: bool; }
 record TableRun {
     node: i64; space: BlockSpace; depth: i64; x: f64; y: f64; rtl: bool; collapse: bool; viewport: LayoutRect;
-    boundary: StickyBoundary;
+    boundary: StickyBoundary; flow: CssFlow; outerBlock: f64;
 }
 record TableCaptionSpace { x: f64; width: f64; start: f64; bottom: bool; }
 record TableSource { node: i64; owner: i64; first: i64; after: i64; }
@@ -84,9 +84,10 @@ record TableBoxGeometry { grid: LayoutRect; width: f64; height: f64; extent: Ove
 record TableCaptionExtent { end: f64; overflow: OverflowEdges; }
 record TableCellSpace {
     row: i64; width: f64; height: Option<f64>; border: Option<BlockEdges>; x: f64; y: f64; shift: f64;
-    first: i64; after: i64;
+    first: i64; after: i64; naturalHeight: bool;
 }
-record TableRowOrigin { parent: i64; x: f64; y: f64; parentX: f64; parentY: f64; }
+record TableCellMeasurement { minimum: f64; content: f64; baseline: f64; }
+record TableRowOrigin { parent: i64; x: f64; y: f64; parentX: f64; parentY: f64; blockExtent: f64; }
 record AnonymousCellLayout { height: f64; baseline: f64; overflow: OverflowEdges; }
 record BoxRatio { value: f64; insetX: f64; insetY: f64; }
 record BlockMetrics {
@@ -152,6 +153,11 @@ record VerticalBlockContents {
     values: BlockMetrics; children: VerticalChildren; formatting: FormattingContents; blockSize: f64;
     independent: bool; collapseStart: bool; collapseEnd: bool;
 }
+record TableRequest {
+    node: i64; depth: i64; space: BlockSpace; axes: BlockMetricFlow;
+    insets: PositionedInsets; vertical: Option<VerticalBlockRun>;
+}
+record VerticalBorder { valid: bool; bounds: LayoutRect; flowX: f64; }
 record BlockChildRun {
     first: i64; after: i64; depth: i64; x: f64; y: f64; space: BlockSpace;
     topCollapses: bool; scrollInline: bool; textBaseline: Option<f64>; omitBlankText: bool;
@@ -1073,7 +1079,7 @@ function preferredContentWidths(view document: HtmlDocument, view styles: CssCom
     if (depth >= 256) { return failed; }
     const vertical = cssFlowVertical(styles.flow(node));
     const display = styles.propertyValue(node, Bytes("display"));
-    if (vertical && (replacedElement(view document, node) || tableContainer(display))) { return failed; }
+    if (vertical && replacedElement(view document, node)) { return failed; }
     if (replacedElement(view document, node)) { return replacedIntrinsicWidths(view document, view styles, use text, node, viewport, false); }
     if (gridContainer(display)) { return gridIntrinsicWidths(view document, view styles, use text, node, viewport, depth); }
     if (tableContainer(display)) { return tableIntrinsicWidths(view document, view styles, use text,
@@ -1857,19 +1863,28 @@ export class WebBlockLayout {
         let left = captions.x;
         let right = captions.x + captions.width;
         let bottom = end;
+        const vertical = cssFlowVertical(input.flow);
         let index = 0;
         while (index < structure.captionCount()) {
             const node = structure.caption(index);
             const below = htmlAsciiEqual(styles.propertyValue(node, Bytes("caption-side")), Bytes("bottom"));
             if (below === captions.bottom) {
-                const result = (use self).computeBox(view document, view styles, use text, node,
-                    space, input.depth + 1, use lines);
+                let result = unavailable(WebBoxKind.Deferred);
+                if (vertical) {
+                    result = reflowFormattingItem(use self, view document, view styles, use text, use lines, node, space, input.depth + 1);
+                } else { result = (use self).computeBox(view document, view styles, use text, node, space, input.depth + 1, use lines); }
                 if (result.kind !== WebBoxKind.Block) { throw -95; }
                 const top = end + marginPixels(result.before);
-                (use self).moveBorder(node, captions.x, top);
+                let size = self.boxes.at(node).border.height;
+                if (vertical) {
+                    size = self.boxes.at(node).border.width;
+                    // For a reversed block axis, the wrapper's far edge is added after both caption groups are measured.
+                    const offset = verticalRect(rect(captions.x, top, 0.0, size), 0.0, cssFlowBlockReversed(input.flow));
+                    (use self).moveBorder(node, offset.x, offset.y);
+                } else { (use self).moveBorder(node, captions.x, top); }
                 const box = self.boxes.at(node);
-                end = top + box.border.height + marginPixels(result.after);
-                const extent = borderOverflow(box);
+                end = top + size + marginPixels(result.after);
+                const extent = tableItemOverflow(box, input.flow, 0.0);
                 left = minimumLayoutValue(left, extent.left);
                 right = maximumLayoutValue(right, extent.right);
                 bottom = maximumLayoutValue(bottom, extent.bottom);
@@ -2231,7 +2246,8 @@ function layoutVerticalChildren(use layout: WebBlockLayout, view document: HtmlD
                     if (!htmlAsciiEqual(styles.propertyValue(child, Bytes("float")), Bytes("none"))
                         || !htmlAsciiEqual(styles.propertyValue(child, Bytes("clear")), Bytes("none"))
                         || (!htmlAsciiEqual(display, Bytes("block")) && !htmlAsciiEqual(display, Bytes("flow-root"))
-                            && !htmlAsciiEqual(display, Bytes("flex")) && !htmlAsciiEqual(display, Bytes("grid")))) { return failed; }
+                            && !htmlAsciiEqual(display, Bytes("flex")) && !htmlAsciiEqual(display, Bytes("grid"))
+                            && !htmlAsciiEqual(display, Bytes("table")))) { return failed; }
                     let result = unavailable(WebBoxKind.Deferred);
                     if (cssFlowVertical(styles.flow(child))) {
                         result = layoutVerticalBlock(use layout, view document, view styles, use text, use lines,
@@ -2309,13 +2325,16 @@ function layoutVerticalBlock(use layout: WebBlockLayout, view document: HtmlDocu
     const containing = run.containing;
     const display = styles.propertyValue(node, Bytes("display"));
     const grid = gridContainer(display);
+    const table = tableContainer(display);
     const formatted = grid || flexContainer(display);
     const item = space.assigned !== Option<AssignedSize>.None;
-    const blockified = item && (htmlAsciiEqual(display, Bytes("inline")) || htmlAsciiEqual(display, Bytes("inline-block")));
+    const blockified = item && (htmlAsciiEqual(display, Bytes("inline")) || htmlAsciiEqual(display, Bytes("inline-block"))
+        || htmlAsciiEqual(display, Bytes("table-cell")));
     const failed = unavailable(WebBoxKind.Deferred);
     if (depth >= 256 || space.root || space.floated || replacedElement(view document, node)
         || document.name(node) === Bytes("button") || htmlAsciiEqual(styles.propertyValue(node, Bytes("position")), Bytes("sticky"))
-        || (!htmlAsciiEqual(display, Bytes("block")) && !htmlAsciiEqual(display, Bytes("flow-root")) && !formatted && !blockified)
+        || (!htmlAsciiEqual(display, Bytes("block")) && !htmlAsciiEqual(display, Bytes("flow-root")) && !formatted && !blockified
+            && !table && !htmlAsciiEqual(display, Bytes("table-caption")))
         || !supportedBlockStyle(view document, view styles, node, display, item)) { return failed; }
     const viewport = layout.viewport();
     const flow = styles.flow(node);
@@ -2329,16 +2348,30 @@ function layoutVerticalBlock(use layout: WebBlockLayout, view document: HtmlDocu
         && !stretchesBetweenInsets(insets.left, insets.right, insets.justify))) { return failed; }
     let assigned = Option<AssignedSize>.None;
     match space.assigned {
-        Some(size) { assigned = Option<AssignedSize>.Some(assignedBorderSize(size.height, size.width, size.naturalHeight, run.definiteBlock, 0.0, 0.0)); }
+        Some(size) { assigned = Option<AssignedSize>.Some(transposeAssignment(size, run.definiteBlock)); }
+        None {}
+    }
+    let border = Option<BlockEdges>.None;
+    match space.borderOverride {
+        Some(edges) { border = Option<BlockEdges>.Some(orientEdges(edges, flow)); }
         None {}
     }
     const logical = BlockSpace { width: layoutPixelsOr(space.height, viewport.height), height: containing.blockBasis,
         relativeTo: space.relativeTo, root: false, rtl: parentVertical && cssFlowInlineReversed(containing.flow),
         viewportFixed: false, quirksFill: none, anchor: space.anchor, assigned: assigned,
-        borderOverride: Option<BlockEdges>.None, measure: space.measure, floats: outsideFloatContext(), floated: false };
+        borderOverride: border, measure: space.measure, floats: outsideFloatContext(), floated: false };
+    const axes = BlockMetricFlow { flow: flow, inlineBasis: space.height, edgeBasis: containing.edgeBasis };
+    if (table) {
+        const request = TableRequest { node: node, depth: depth, space: logical, axes: axes,
+            insets: insets, vertical: Option<VerticalBlockRun>.Some(run) };
+        try { return computeTableLayout(use layout, view document, view styles, use text, use lines, request); }
+        catch (reason) {
+            if (reason === -95) { return failed; }
+            throw reason;
+        }
+    }
     const values = makeFlowMetrics(view document, view styles, use text, view units, node,
-        metricInput(logical, insets, Option<IntrinsicWidths>.None, -1),
-        BlockMetricFlow { flow: flow, inlineBasis: space.height, edgeBasis: containing.edgeBasis });
+        metricInput(logical, insets, Option<IntrinsicWidths>.None, -1), axes);
     if (!values.valid) { return failed; }
     const blockStart = values.border.top + values.padding.top;
     const blockEnd = values.padding.bottom + values.border.bottom;
@@ -2374,31 +2407,15 @@ function layoutVerticalBlock(use layout: WebBlockLayout, view document: HtmlDocu
     return finishVerticalBlock(use layout, view document, view styles, use text, view units, view placements, run, contents);
 }
 
-function finishVerticalBlock(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
-    use text: WebTextMeasurer, view units: CssLayoutLengths, view placements: List<VerticalPlacement>,
-    run: VerticalBlockRun, contents: VerticalBlockContents) -> BlockResult {
+function verticalBorderPosition(view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
+    view units: CssLayoutLengths, run: VerticalBlockRun, values: BlockMetrics, boxWidth: f64, boxHeight: f64) -> VerticalBorder {
     const node = run.node;
     const space = run.space;
     const flow = styles.flow(node);
     const reverse = cssFlowBlockReversed(flow);
     const parentVertical = cssFlowVertical(run.containing.flow);
-    const none = Option<f64>.None;
-    const failed = unavailable(WebBoxKind.Deferred);
-    const values = contents.values;
-    const children = contents.children;
-    const formatting = contents.formatting;
-    const blockSize = contents.blockSize;
-    const inlineStart = values.border.left + values.padding.left;
-    const blockStart = values.border.top + values.padding.top;
-    const inlineExtra = inlineStart + values.padding.right + values.border.right;
-    const blockEnd = values.padding.bottom + values.border.bottom;
-    const boxWidth = blockStart + blockSize + blockEnd;
-    const boxHeight = inlineExtra + values.contentWidth;
-    if (!finiteLayoutValue(boxWidth) || !finiteLayoutValue(boxHeight)) { return failed; }
     const edges = physicalVerticalEdges(values.margins, flow);
-    const borders = physicalVerticalEdges(values.border, flow);
-    const padding = rect(borders.left, borders.top, boxWidth - borders.left - borders.right, boxHeight - borders.top - borders.bottom);
-    const content = verticalRect(rect(inlineStart, blockStart, values.contentWidth, blockSize), boxWidth, reverse);
+    const failed = VerticalBorder { valid: false, bounds: rect(0.0, 0.0, 0.0, 0.0), flowX: 0.0 };
     let dx = values.dy;
     if (reverse) { dx = 0.0 - dx; }
     let dy = values.dx;
@@ -2421,6 +2438,44 @@ function finishVerticalBlock(use layout: WebBlockLayout, view document: HtmlDocu
         if (!outer.valid) { return failed; }
         border = blockBorderBox(view styles, outer, space, insets, boxWidth, boxHeight);
     }
+    return VerticalBorder { valid: true, bounds: border, flowX: flowX };
+}
+
+function finishVerticalBlock(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
+    use text: WebTextMeasurer, view units: CssLayoutLengths, view placements: List<VerticalPlacement>,
+    run: VerticalBlockRun, contents: VerticalBlockContents) -> BlockResult {
+    const node = run.node;
+    const space = run.space;
+    const flow = styles.flow(node);
+    const reverse = cssFlowBlockReversed(flow);
+    const parentVertical = cssFlowVertical(run.containing.flow);
+    const none = Option<f64>.None;
+    const failed = unavailable(WebBoxKind.Deferred);
+    const values = contents.values;
+    const children = contents.children;
+    const formatting = contents.formatting;
+    const blockSize = contents.blockSize;
+    const inlineStart = values.border.left + values.padding.left;
+    const blockStart = values.border.top + values.padding.top;
+    const inlineExtra = inlineStart + values.padding.right + values.border.right;
+    const blockEnd = values.padding.bottom + values.border.bottom;
+    const boxWidth = blockStart + blockSize + blockEnd;
+    let boxHeight = inlineExtra + values.contentWidth;
+    if (space.borderOverride !== Option<BlockEdges>.None && htmlAsciiEqual(styles.propertyValue(node, Bytes("display")), Bytes("table-cell"))) {
+        boxHeight = layoutPixelsOr(space.height, boxHeight);
+    }
+    if (!finiteLayoutValue(boxWidth) || !finiteLayoutValue(boxHeight)) { return failed; }
+    const edges = physicalVerticalEdges(values.margins, flow);
+    const borders = physicalVerticalEdges(values.border, flow);
+    const padding = rect(borders.left, borders.top, boxWidth - borders.left - borders.right, boxHeight - borders.top - borders.bottom);
+    const content = verticalRect(rect(inlineStart, blockStart, values.contentWidth, blockSize), boxWidth, reverse);
+    const origin = verticalBorderPosition(view document, view styles, use text, view units, run, values, boxWidth, boxHeight);
+    if (!origin.valid) { return failed; }
+    let childBlockStart = blockStart;
+    match space.assigned {
+        Some(size) { childBlockStart = childBlockStart + size.contentShift; }
+        None {}
+    }
 
     let minX = padding.x;
     let maxX = padding.x + padding.width;
@@ -2439,14 +2494,14 @@ function finishVerticalBlock(use layout: WebBlockLayout, view document: HtmlDocu
         if (part.positioned) {
             if (!space.measure) {
                 const fixed = htmlAsciiEqual(styles.propertyValue(part.node, Bytes("position")), Bytes("fixed"));
-                const x = verticalRect(rect(inlineStart, blockStart + part.blockOffset, 0.0, 0.0), boxWidth, reverse).x;
+                const x = verticalRect(rect(inlineStart, childBlockStart + part.blockOffset, 0.0, 0.0), boxWidth, reverse).x;
                 (use layout).schedulePosition(PendingPosition { node: part.node, parent: node, depth: run.depth + 1,
                     x: x, y: inlineStart, rtl: reverse, fixed: fixed });
             }
             continue;
         }
         const childWidth = layout.box(part.node).border.width;
-        const offset = verticalRect(rect(inlineStart, blockStart + part.blockOffset, 0.0, childWidth), boxWidth, reverse);
+        const offset = verticalRect(rect(inlineStart, childBlockStart + part.blockOffset, 0.0, childWidth), boxWidth, reverse);
         (use layout).moveBorder(part.node, offset.x, offset.y);
         const placed = layout.box(part.node);
         const overflow = borderOverflow(placed);
@@ -2463,13 +2518,14 @@ function finishVerticalBlock(use layout: WebBlockLayout, view document: HtmlDocu
         clientWidth: padding.width, clientHeight: padding.height, rtl: reverse, reverseY: values.rtl,
         startX: minX, endX: maxX, endY: maxY };
     const box = WebLayoutBox { kind: WebBoxKind.Block, relativeTo: space.relativeTo, viewportFixed: space.viewportFixed, stickyIndex: -1,
-        border: border, padding: padding, content: content, overflow: overflow, firstBaseline: none, lastBaseline: none };
+        border: origin.bounds, padding: padding, content: content, overflow: overflow, firstBaseline: none, lastBaseline: none };
     (use layout).storeLayoutFrame(node, LayoutFrame { box: box, margins: edges, sticky: false, boundary: stickyBoundary(-1), rtl: reverse });
 
     let before = margin(values.topMargin);
     let after = margin(values.bottomMargin);
     if (contents.collapseStart) { before = mergeMargins(before, children.first); }
     if (contents.collapseEnd) { after = mergeMargins(after, children.pending); }
+    let flowX = origin.flowX;
     let inlineLeft = values.margins.left;
     let inlineRight = values.margins.right;
     if (parentVertical) {
@@ -2723,6 +2779,11 @@ function assignedBorderSize(width: Option<f64>, height: Option<f64>, naturalHeig
     return AssignedSize { width: width, height: height, naturalHeight: naturalHeight, definiteHeight: definiteHeight, x: x, y: y, contentShift: 0.0 };
 }
 
+function transposeAssignment(size: AssignedSize, definiteHeight: bool) -> AssignedSize {
+    return AssignedSize { width: size.height, height: size.width, naturalHeight: size.naturalHeight,
+        definiteHeight: definiteHeight, x: 0.0, y: 0.0, contentShift: size.contentShift };
+}
+
 function measureInlineAtom(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
     use text: WebTextMeasurer, use lines: WebInlineLines, use paragraph: StyledInlineParagraph,
     index: i64, input: InlineGroupInput) -> bool {
@@ -2818,14 +2879,19 @@ function reflowFormattingItem(use layout: WebBlockLayout, view document: HtmlDoc
     let definiteBlock: bool = true;
     match space.assigned {
         Some(size) {
-            assigned = Option<AssignedSize>.Some(assignedBorderSize(size.height, size.width, size.naturalHeight, size.width !== none, 0.0, 0.0));
+            assigned = Option<AssignedSize>.Some(transposeAssignment(size, size.width !== none));
             definiteBlock = size.definiteHeight;
         }
         None {}
     }
+    let border = Option<BlockEdges>.None;
+    match space.borderOverride {
+        Some(edges) { border = Option<BlockEdges>.Some(physicalVerticalEdges(edges, flow)); }
+        None {}
+    }
     const physical = BlockSpace { width: layoutPixelsOr(space.height, viewport.width), height: Option<f64>.Some(space.width),
         relativeTo: space.relativeTo, root: false, rtl: false, viewportFixed: false, quirksFill: none,
-        anchor: Option<PositionAnchor>.None, assigned: assigned, borderOverride: Option<BlockEdges>.None,
+        anchor: Option<PositionAnchor>.None, assigned: assigned, borderOverride: border,
         measure: space.measure, floats: outsideFloatContext(), floated: false };
     if (cssFlowVertical(styles.flow(node))) {
         const containing = VerticalContainingBlock { flow: flow, blockBasis: space.height, edgeBasis: space.width };
@@ -3524,7 +3590,7 @@ function layoutGridContents(use layout: WebBlockLayout, view document: HtmlDocum
 
 function tableCellBlockSpace(input: TableRun, room: TableCellSpace, measure: bool) -> BlockSpace {
     const assigned = AssignedSize { width: Option<f64>.Some(room.width), height: room.height,
-        naturalHeight: false, definiteHeight: false, x: room.x, y: room.y, contentShift: room.shift };
+        naturalHeight: room.naturalHeight, definiteHeight: false, x: room.x, y: room.y, contentShift: room.shift };
     return BlockSpace { width: room.width, height: input.space.height, relativeTo: room.row, root: false,
         rtl: input.rtl, viewportFixed: false, quirksFill: Option<f64>.None, anchor: Option<PositionAnchor>.None,
         assigned: Option<AssignedSize>.Some(assigned), borderOverride: room.border, measure: measure, floats: outsideFloatContext(), floated: false };
@@ -3546,15 +3612,17 @@ function tableCellEdges(border: Option<BlockEdges>) -> BlockEdges {
 
 function measureTableColumns(view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
     view structure: TableStructure, view borders: TableBorders, use columns: TableColumns, input: TableRun, fixed: bool) {
+    const vertical = cssFlowVertical(input.flow);
+    const inlineSize = flowDimension(!vertical, 0);
     let index = 0;
     while (index < structure.columnElementCount()) {
         const col = structure.column(index);
         const font = styles.fontMetrics(col.node);
         const units = new CssLayoutLengths(input.viewport.width, input.viewport.height,
             font.sizePx, font.rootSizePx, styles.lineHeightPixels(col.node));
-        let width = tableWidth(view units, styles.propertyValue(col.node, Bytes("width")), 0.0, true, fixed);
+        let width = tableWidth(view units, styles.propertyValue(col.node, inlineSize), 0.0, true, fixed);
         if (width.kind === TableWidthKind.Auto && col.group >= 0) {
-            width = tableWidth(view units, styles.propertyValue(col.group, Bytes("width")), 0.0, true, fixed);
+            width = tableWidth(view units, styles.propertyValue(col.group, inlineSize), 0.0, true, fixed);
         }
         (use columns).constrain(col.start, col.span, width);
         index = index + 1;
@@ -3575,6 +3643,7 @@ function measureTableColumns(view document: HtmlDocument, view styles: CssComput
             }
             const owner = tableRowOwner(view structure, cell.row, input.node);
             if (cell.node < 0) {
+                if (vertical) { throw -95; }
                 if (!fixed) {
                     const intrinsic = intrinsicFlowWidths(view document, view styles, use text, IntrinsicFlow { owner: owner,
                         first: cell.first, after: cell.after, viewport: input.viewport, depth: input.depth + 1,
@@ -3587,16 +3656,16 @@ function measureTableColumns(view document: HtmlDocument, view styles: CssComput
                 continue;
             }
             const room = TableCellSpace { row: owner, width: 0.0, height: Option<f64>.None,
-                border: border, x: 0.0, y: 0.0, shift: 0.0, first: -1, after: -1 };
+                border: border, x: 0.0, y: 0.0, shift: 0.0, first: -1, after: -1, naturalHeight: false };
             const font = styles.fontMetrics(cell.node);
             const units = new CssLayoutLengths(input.viewport.width, input.viewport.height,
                 font.sizePx, font.rootSizePx, styles.lineHeightPixels(cell.node));
-            const metrics = makeMetrics(view document, view styles, use text, view units, cell.node,
-                metricInput(tableCellBlockSpace(input, room, true), emptyInsets(true), Option<IntrinsicWidths>.None, -1));
+            const metrics = formattingItemMetrics(view document, view styles, use text, view units, cell.node,
+                metricInput(tableCellBlockSpace(input, room, true), emptyInsets(true), Option<IntrinsicWidths>.None, -1), input.flow);
             if (!metrics.valid) { throw -95; }
             const extra = metrics.padding.left + metrics.padding.right + metrics.border.left + metrics.border.right;
             const borderBox = htmlAsciiEqual(styles.propertyValue(cell.node, Bytes("box-sizing")), Bytes("border-box"));
-            const width = tableWidth(view units, styles.propertyValue(cell.node, Bytes("width")), extra, borderBox, fixed);
+            const width = tableWidth(view units, styles.propertyValue(cell.node, inlineSize), extra, borderBox, fixed);
             (use columns).constrain(cell.column, cell.columns, width);
             if (!fixed) {
                 const intrinsic = preferredContentWidths(view document, view styles, use text, cell.node, input.viewport, input.depth + 1);
@@ -3617,7 +3686,10 @@ function tableCaptionMinimum(view document: HtmlDocument, view styles: CssComput
     let index = 0;
     while (index < structure.captionCount()) {
         const node = structure.caption(index);
-        const widths = preferredChildWidths(view document, view styles, use text, node, input.viewport, input.depth + 1, false);
+        let widths = intrinsicWidths(false, 0.0, 0.0);
+        if (cssFlowVertical(input.flow)) {
+            widths = preferredVerticalChildWidths(view document, view styles, use text, node, input.viewport, input.depth + 1, input.flow, false);
+        } else { widths = preferredChildWidths(view document, view styles, use text, node, input.viewport, input.depth + 1, false); }
         if (!widths.valid) { throw -95; }
         minimum = maximumLayoutValue(minimum, widths.minimum);
         index = index + 1;
@@ -3636,19 +3708,20 @@ function tableIntrinsicWidths(view document: HtmlDocument, view styles: CssCompu
         const node = source.owner;
         const font = styles.fontMetrics(node);
         const units = new CssLayoutLengths(viewport.width, viewport.height, font.sizePx, font.rootSizePx, styles.lineHeightPixels(node));
-        const width = tableWidth(view units, styles.propertyValue(node, Bytes("width")), 0.0, true, false);
+        const flow = styles.flow(node);
+        const width = tableWidth(view units, styles.propertyValue(node, flowDimension(!cssFlowVertical(flow), 0)), 0.0, true, false);
         const style = tableStyle(view styles, view units, node, viewport.width, viewport.height, source.node >= 0 && width.kind !== TableWidthKind.Auto);
         if (!style.valid) { return intrinsicWidths(false, 0.0, 0.0); }
-        const rtl = htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("rtl"));
+        const rtl = cssFlowInlineReversed(flow);
         const structure = makeTableStructure(view document, view styles, source.first, source.after);
-        const borders = new TableBorders(structure.rowCount(), structure.columnCount(), style.collapse, rtl);
+        const borders = new TableBorders(structure.rowCount(), structure.columnCount(), style.collapse, flow);
         (use borders).build(view structure, view styles, source.node, style);
         const columns = new TableColumns(structure.columnCount(), style.fixed, style.spacingX);
         const space = BlockSpace { width: 0.0, height: Option<f64>.None, relativeTo: node, root: false, rtl: rtl,
             viewportFixed: false, quirksFill: Option<f64>.None, anchor: Option<PositionAnchor>.None,
             assigned: Option<AssignedSize>.None, borderOverride: Option<BlockEdges>.None, measure: true, floats: outsideFloatContext(), floated: false };
         const input = TableRun { node: node, space: space, depth: depth, x: 0.0, y: 0.0, rtl: rtl, collapse: style.collapse, viewport: viewport,
-            boundary: stickyBoundary(node) };
+            boundary: stickyBoundary(node), flow: flow, outerBlock: 0.0 };
         measureTableColumns(view document, view styles, use text, view structure, view borders, use columns, input, style.fixed);
         let edges = 0.0;
         if (source.node < 0 && style.collapse && structure.rowCount() > 0 && structure.columnCount() > 0) {
@@ -3702,6 +3775,8 @@ function layoutAnonymousCell(use layout: WebBlockLayout, view document: HtmlDocu
 
 function measureTableRows(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
     use text: WebTextMeasurer, use lines: WebInlineLines, view structure: TableStructure, use geometry: TableGeometry, input: TableRun) {
+    const vertical = cssFlowVertical(input.flow);
+    const blockSize = flowDimension(vertical, 0);
     let index = 0;
     while (index < structure.rowCount()) {
         const row = structure.row(index);
@@ -3709,7 +3784,7 @@ function measureTableRows(use layout: WebBlockLayout, view document: HtmlDocumen
             const font = styles.fontMetrics(row.node);
             const units = new CssLayoutLengths(input.viewport.width, input.viewport.height,
                 font.sizePx, font.rootSizePx, styles.lineHeightPixels(row.node));
-            (use geometry).constrain(index, tableWidth(view units, styles.propertyValue(row.node, Bytes("height")), 0.0, true, false));
+            (use geometry).constrain(index, tableWidth(view units, styles.propertyValue(row.node, blockSize), 0.0, true, false));
         }
         index = index + 1;
     }
@@ -3725,17 +3800,15 @@ function measureTableRows(use layout: WebBlockLayout, view document: HtmlDocumen
         const column = geometry.column(cell.column, cell.columns);
         const room = TableCellSpace { row: tableRowOwner(view structure, cell.row, input.node),
             width: column.size, height: Option<f64>.None, border: border, x: 0.0, y: 0.0, shift: 0.0,
-            first: cell.first, after: cell.after };
+            first: cell.first, after: cell.after, naturalHeight: false };
         if (cell.node < 0) {
+            if (vertical) { throw -95; }
             const measured = layoutAnonymousCell(use layout, view document, view styles, use text, use lines, input, room, true);
-            (use geometry).add(cell, tableCellHeight(measured.height, measured.baseline, Bytes("baseline")));
+            (use geometry).add(cell, tableCellHeight(measured.height, measured.height, measured.baseline, Bytes("baseline")));
             index = index + 1;
             continue;
         }
-        const result = (use layout).computeBox(view document, view styles, use text, cell.node,
-            tableCellBlockSpace(input, room, true), input.depth + 1, use lines);
-        if (result.kind !== WebBoxKind.Block) { throw -95; }
-        const box = layout.box(cell.node);
+        const measured = measureTableCell(use layout, view document, view styles, use text, use lines, cell.node, input, room);
         let alignment = styles.propertyValue(cell.node, Bytes("vertical-align"));
         if (alignment === Bytes("") && row.node >= 0) { alignment = styles.propertyValue(row.node, Bytes("vertical-align")); }
         if (alignment === Bytes("") && row.group >= 0) { alignment = styles.propertyValue(row.group, Bytes("vertical-align")); }
@@ -3743,22 +3816,75 @@ function measureTableRows(use layout: WebBlockLayout, view document: HtmlDocumen
         if (alignment === Bytes("") && (tag === Bytes("td") || tag === Bytes("th"))) { alignment = Bytes("middle"); }
         if (!htmlAsciiEqual(alignment, Bytes("top")) && !htmlAsciiEqual(alignment, Bytes("bottom"))
             && !htmlAsciiEqual(alignment, Bytes("middle"))) { alignment = Bytes("baseline"); }
-        (use geometry).add(cell, tableCellHeight(box.border.height,
-            layoutPixelsOr(box.firstBaseline, box.content.y + box.content.height), alignment));
+        (use geometry).add(cell, tableCellHeight(measured.minimum, measured.content, measured.baseline, alignment));
         index = index + 1;
     }
 }
 
-function tablePartFrame(box: LayoutRect, parent: i64, input: TableRun, sticky: bool) -> LayoutFrame {
+function tableCellBlockExtent(box: WebLayoutBox, flow: CssFlow) -> f64 {
+    if (cssFlowVertical(flow)) { return box.border.width; }
+    return box.border.height;
+}
+
+function measureTableCell(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
+    use text: WebTextMeasurer, use lines: WebInlineLines, node: i64, input: TableRun, room: TableCellSpace) -> TableCellMeasurement {
+    const result = reflowTableCell(use layout, view document, view styles, use text, use lines, node, input, room);
+    if (result.kind !== WebBoxKind.Block) { throw -95; }
+    const flow = input.flow;
+    let box = layout.box(node);
+    const specifiedMinimum = tableCellBlockExtent(box, flow);
+    if (document.firstChild(node) >= 0) {
+        const font = styles.fontMetrics(node);
+        const units = new CssLayoutLengths(input.viewport.width, input.viewport.height,
+            font.sizePx, font.rootSizePx, styles.lineHeightPixels(node));
+        const size = units.nonnegative(styles.propertyValue(node, flowDimension(cssFlowVertical(flow), 0)), input.space.height);
+        if (size.kind === LayoutLengthKind.Pixels) {
+            // A specified size contributes to the row minimum. Alignment uses the cell's natural content instead.
+            const natural = TableCellSpace { row: room.row, width: room.width, height: room.height, border: room.border,
+                x: room.x, y: room.y, shift: room.shift, first: room.first, after: room.after, naturalHeight: true };
+            const probe = reflowTableCell(use layout, view document, view styles, use text, use lines, node, input, natural);
+            if (probe.kind !== WebBoxKind.Block) { throw -95; }
+            box = layout.box(node);
+        }
+    }
+    const content = tableCellBlockExtent(box, flow);
+    let baseline = layoutPixelsOr(box.firstBaseline, box.content.y + box.content.height);
+    if (cssFlowVertical(flow)) {
+        baseline = box.content.x + box.content.width;
+        if (cssFlowBlockReversed(flow)) { baseline = box.border.width - box.content.x; }
+    }
+    return TableCellMeasurement { minimum: maximumLayoutValue(specifiedMinimum, content), content: content, baseline: baseline };
+}
+
+function reflowTableCell(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
+    use text: WebTextMeasurer, use lines: WebInlineLines, node: i64, input: TableRun, room: TableCellSpace) -> BlockResult {
+    const measure = room.height === Option<f64>.None || input.space.measure;
+    const space = tableCellBlockSpace(input, room, measure);
+    if (cssFlowVertical(input.flow)) {
+        return reflowFormattingItem(use layout, view document, view styles, use text, use lines, node, space, input.depth + 1);
+    }
+    return (use layout).computeBox(view document, view styles, use text, node, space, input.depth + 1, use lines);
+}
+
+function tablePartFrame(logical: LayoutRect, parent: i64, input: TableRun, parentBlock: f64, sticky: bool) -> LayoutFrame {
+    let box = logical;
+    let rtl: bool = input.rtl;
+    let reverseY: bool = false;
+    if (cssFlowVertical(input.flow)) {
+        rtl = cssFlowBlockReversed(input.flow);
+        reverseY = input.rtl;
+        box = verticalRect(logical, parentBlock, rtl);
+        if (sticky) { throw -95; }
+    }
     const inside = rect(0.0, 0.0, box.width, box.height);
     const overflow = BoxOverflow { x: WebOverflowMode.Visible, y: WebOverflowMode.Visible,
-        width: box.width, height: box.height, clientWidth: box.width, clientHeight: box.height, rtl: input.rtl, reverseY: false,
+        width: box.width, height: box.height, clientWidth: box.width, clientHeight: box.height, rtl: rtl, reverseY: reverseY,
         startX: 0.0, endX: box.width, endY: box.height };
     const frame = WebLayoutBox { kind: WebBoxKind.Block, relativeTo: parent, viewportFixed: false, stickyIndex: -1,
         border: box, padding: inside, content: inside, overflow: overflow,
         firstBaseline: Option<f64>.None, lastBaseline: Option<f64>.None };
     return LayoutFrame { box: frame, margins: fixedBlockEdges(0.0, 0.0, 0.0, 0.0),
-        sticky: !input.space.measure && sticky, boundary: input.boundary, rtl: input.rtl };
+        sticky: !input.space.measure && sticky, boundary: input.boundary, rtl: rtl };
 }
 
 function storeTableParts(use layout: WebBlockLayout, view styles: CssComputedStyles,
@@ -3770,7 +3896,8 @@ function storeTableParts(use layout: WebBlockLayout, view styles: CssComputedSty
         const group = structure.group(index);
         const area = geometry.row(group.start, group.end - group.start);
         const sticky = htmlAsciiEqual(styles.propertyValue(group.node, Bytes("position")), Bytes("sticky"));
-        (use layout).storeLayoutFrame(group.node, tablePartFrame(rect(x, input.y + area.first, columns.size, area.size), input.node, input, sticky));
+        (use layout).storeLayoutFrame(group.node,
+            tablePartFrame(rect(x, input.y + area.first, columns.size, area.size), input.node, input, input.outerBlock, sticky));
         index = index + 1;
     }
     index = 0;
@@ -3781,14 +3908,33 @@ function storeTableParts(use layout: WebBlockLayout, view styles: CssComputedSty
             let parent = input.node;
             let left = x;
             let top = input.y + area.first;
+            let parentBlock = input.outerBlock;
             if (row.group >= 0) {
                 parent = row.group;
                 left = 0.0;
-                top = area.first - geometry.row(row.groupStart, 1).first;
+                const group = geometry.row(row.groupStart, row.groupEnd - row.groupStart);
+                top = area.first - group.first;
+                parentBlock = group.size;
             }
             const sticky = htmlAsciiEqual(styles.propertyValue(row.node, Bytes("position")), Bytes("sticky"));
-            (use layout).storeLayoutFrame(row.node, tablePartFrame(rect(left, top, columns.size, area.size), parent, input, sticky));
+            (use layout).storeLayoutFrame(row.node, tablePartFrame(rect(left, top, columns.size, area.size), parent, input, parentBlock, sticky));
         }
+        index = index + 1;
+    }
+}
+
+function storeVerticalTableColumns(use layout: WebBlockLayout, view structure: TableStructure,
+    view geometry: TableGeometry, input: TableRun) {
+    const rows = geometry.row(0, structure.rowCount());
+    const columns = geometry.column(0, structure.columnCount());
+    let index = 0;
+    while (index < structure.columnElementCount()) {
+        const column = structure.column(index);
+        const strip = geometry.column(column.start, column.span);
+        let x = strip.first;
+        if (input.rtl) { x = 2.0 * columns.first + columns.size - strip.first - strip.size; }
+        const box = rect(input.x + x, input.y + rows.first, strip.size, rows.size);
+        (use layout).storeLayoutFrame(column.node, tablePartFrame(box, input.node, input, input.outerBlock, false));
         index = index + 1;
     }
 }
@@ -3796,13 +3942,24 @@ function storeTableParts(use layout: WebBlockLayout, view styles: CssComputedSty
 function tableRowOrigin(view structure: TableStructure, view geometry: TableGeometry, input: TableRun, index: i64, x: f64, track: f64) -> TableRowOrigin {
     const row = structure.row(index);
     if (row.node >= 0) {
-        return TableRowOrigin { parent: row.node, x: 0.0, y: 0.0, parentX: x, parentY: input.y + track };
+        return TableRowOrigin { parent: row.node, x: 0.0, y: 0.0, parentX: x, parentY: input.y + track,
+            blockExtent: geometry.row(index, 1).size };
     }
     if (row.group >= 0) {
-        const first = geometry.row(row.groupStart, 1).first;
-        return TableRowOrigin { parent: row.group, x: 0.0, y: track - first, parentX: x, parentY: input.y + first };
+        const group = geometry.row(row.groupStart, row.groupEnd - row.groupStart);
+        return TableRowOrigin { parent: row.group, x: 0.0, y: track - group.first, parentX: x, parentY: input.y + group.first,
+            blockExtent: group.size };
     }
-    return TableRowOrigin { parent: input.node, x: x, y: input.y + track, parentX: 0.0, parentY: 0.0 };
+    return TableRowOrigin { parent: input.node, x: x, y: input.y + track, parentX: 0.0, parentY: 0.0,
+        blockExtent: input.outerBlock };
+}
+
+function tableItemOverflow(box: WebLayoutBox, flow: CssFlow, parentBlock: f64) -> OverflowEdges {
+    const physical = borderOverflow(box);
+    if (!cssFlowVertical(flow)) { return physical; }
+    let bottom = physical.right;
+    if (cssFlowBlockReversed(flow)) { bottom = parentBlock - physical.left; }
+    return OverflowEdges { left: box.border.y, right: physical.bottom, bottom: bottom };
 }
 
 function placeTableCells(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
@@ -3826,16 +3983,19 @@ function placeTableCells(use layout: WebBlockLayout, view document: HtmlDocument
         const origin = tableRowOrigin(view structure, view geometry, input, cell.row, input.x + grid.first, row.first);
         const room = TableCellSpace { row: origin.parent, width: column.size,
             height: Option<f64>.Some(row.size), border: border, x: origin.x + x, y: origin.y,
-            shift: geometry.verticalOffset(index, cell), first: cell.first, after: cell.after };
+            shift: geometry.verticalOffset(index, cell), first: cell.first, after: cell.after, naturalHeight: false };
         let bounds = OverflowEdges { left: 0.0, right: 0.0, bottom: 0.0 };
         if (cell.node < 0) {
             bounds = layoutAnonymousCell(use layout, view document, view styles, use text, use lines, input, room, input.space.measure).overflow;
         } else {
-            const result = (use layout).computeBox(view document, view styles, use text, cell.node,
-                tableCellBlockSpace(input, room, input.space.measure), input.depth + 1, use lines);
+            const result = reflowTableCell(use layout, view document, view styles, use text, use lines, cell.node, input, room);
             if (result.kind !== WebBoxKind.Block) { throw -95; }
             (use layout).setStickyBoundary(cell.node, input.boundary);
-            bounds = borderOverflow(layout.box(cell.node));
+            if (cssFlowVertical(input.flow)) {
+                const offset = verticalRect(rect(room.x, room.y, room.width, row.size), origin.blockExtent, cssFlowBlockReversed(input.flow));
+                (use layout).moveBorder(cell.node, offset.x, offset.y);
+            }
+            bounds = tableItemOverflow(layout.box(cell.node), input.flow, origin.blockExtent);
         }
         left = minimumLayoutValue(left, origin.parentX + bounds.left);
         right = maximumLayoutValue(right, origin.parentX + bounds.right);
@@ -3875,17 +4035,80 @@ function writeTableBox(use layout: WebBlockLayout, view styles: CssComputedStyle
         independent: true, joinedTop: false };
 }
 
+function writeVerticalTableBox(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
+    use text: WebTextMeasurer, view units: CssLayoutLengths, run: VerticalBlockRun, values: BlockMetrics,
+    wrapper: TableBoxGeometry) -> BlockResult {
+    const flow = styles.flow(run.node);
+    const reversed = cssFlowBlockReversed(flow);
+    const origin = verticalBorderPosition(view document, view styles, use text, view units, run, values, wrapper.height, wrapper.width);
+    if (!origin.valid || !finiteLayoutValue(wrapper.width) || !finiteLayoutValue(wrapper.height)) { throw -95; }
+    const borders = physicalVerticalEdges(values.border, flow);
+    const padding = rect(borders.left, borders.top, wrapper.height - borders.left - borders.right,
+        wrapper.width - borders.top - borders.bottom);
+    let left = padding.x;
+    let right = padding.x + padding.width;
+    if (reversed) { left = minimumLayoutValue(left, wrapper.height - wrapper.extent.bottom); }
+    else { right = maximumLayoutValue(right, wrapper.extent.bottom); }
+    const top = minimumLayoutValue(padding.y, wrapper.extent.left);
+    const bottom = maximumLayoutValue(padding.y + padding.height, wrapper.extent.right);
+    let height = bottom - padding.y;
+    if (values.rtl) { height = padding.y + padding.height - top; }
+    const overflow = BoxOverflow { x: values.overflowY, y: values.overflowX, width: right - left, height: height,
+        clientWidth: padding.width, clientHeight: padding.height, rtl: reversed, reverseY: values.rtl,
+        startX: left, endX: right, endY: bottom };
+    const none = Option<f64>.None;
+    const box = WebLayoutBox { kind: WebBoxKind.Block, relativeTo: run.space.relativeTo, viewportFixed: run.space.viewportFixed,
+        stickyIndex: -1, border: origin.bounds, padding: padding, content: verticalRect(wrapper.grid, wrapper.height, reversed),
+        overflow: overflow, firstBaseline: none, lastBaseline: none };
+    const margins = physicalVerticalEdges(values.margins, flow);
+    (use layout).storeLayoutFrame(run.node, LayoutFrame { box: box, margins: margins, sticky: false, boundary: stickyBoundary(-1), rtl: reversed });
+    const containing = run.containing.flow;
+    if (!cssFlowVertical(containing)) {
+        return BlockResult { kind: WebBoxKind.Block, before: margin(margins.top), after: margin(margins.bottom),
+            through: false, inlineMarginLeft: margins.left, inlineMarginRight: margins.right, flowX: origin.flowX,
+            independent: true, joinedTop: false };
+    }
+    let before = values.topMargin;
+    let after = values.bottomMargin;
+    if (reversed !== cssFlowBlockReversed(containing)) { before = values.bottomMargin; after = values.topMargin; }
+    return BlockResult { kind: WebBoxKind.Block, before: margin(before), after: margin(after), through: false,
+        inlineMarginLeft: values.margins.left, inlineMarginRight: values.margins.right, flowX: values.leftMargin,
+        independent: true, joinedTop: false };
+}
+
 function computeTableBox(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
     use text: WebTextMeasurer, node: i64, space: BlockSpace, depth: i64, use lines: WebInlineLines) -> BlockResult {
     const viewport = layout.viewport();
     const font = styles.fontMetrics(node);
     const units = new CssLayoutLengths(viewport.width, viewport.height, font.sizePx, font.rootSizePx, styles.lineHeightPixels(node));
-    const width = units.resolve(styles.propertyValue(node, Bytes("width")), Option<f64>.Some(space.width));
+    let insets = emptyInsets(true);
+    if (space.anchor !== Option<PositionAnchor>.None) { insets = anchoredInsets(view styles, view units, node, space); }
+    if (!insets.valid) { throw -95; }
+    const axes = BlockMetricFlow { flow: styles.flow(node), inlineBasis: Option<f64>.Some(space.width), edgeBasis: space.width };
+    return computeTableLayout(use layout, view document, view styles, use text, use lines,
+        TableRequest { node: node, depth: depth, space: space, axes: axes, insets: insets, vertical: Option<VerticalBlockRun>.None });
+}
+
+function tableBoxMetrics(view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
+    view units: CssLayoutLengths, node: i64, input: BlockMetricInput, axes: BlockMetricFlow) -> BlockMetrics {
+    if (cssFlowVertical(axes.flow)) { return makeFlowMetrics(view document, view styles, use text, view units, node, input, axes); }
+    return makeMetrics(view document, view styles, use text, view units, node, input);
+}
+
+function computeTableLayout(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
+    use text: WebTextMeasurer, use lines: WebInlineLines, request: TableRequest) -> BlockResult {
+    const node = request.node;
+    const space = request.space;
+    const flow = request.axes.flow;
+    const viewport = layout.viewport();
+    const font = styles.fontMetrics(node);
+    const units = new CssLayoutLengths(viewport.width, viewport.height, font.sizePx, font.rootSizePx, styles.lineHeightPixels(node));
+    const width = units.resolve(styles.propertyValue(node, flowDimension(!cssFlowVertical(flow), 0)), request.axes.inlineBasis);
     const style = tableStyle(view styles, view units, node, viewport.width, viewport.height, width.kind === LayoutLengthKind.Pixels);
     if (!style.valid) { throw -95; }
-    const rtl = htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("rtl"));
+    const rtl = cssFlowInlineReversed(flow);
     const structure = makeTableStructure(view document, view styles, document.firstChild(node), -1);
-    const borders = new TableBorders(structure.rowCount(), structure.columnCount(), style.collapse, rtl);
+    const borders = new TableBorders(structure.rowCount(), structure.columnCount(), style.collapse, flow);
     (use borders).build(view structure, view styles, node, style);
     let border = Option<BlockEdges>.None;
     if (style.collapse && structure.rowCount() > 0 && structure.columnCount() > 0) {
@@ -3895,17 +4118,13 @@ function computeTableBox(use layout: WebBlockLayout, view document: HtmlDocument
     const room = BlockSpace { width: space.width, height: space.height, relativeTo: space.relativeTo, root: space.root, rtl: space.rtl,
         viewportFixed: space.viewportFixed, quirksFill: space.quirksFill, anchor: space.anchor, assigned: space.assigned,
         borderOverride: border, measure: space.measure, floats: outsideFloatContext(), floated: false };
-    let insets = emptyInsets(true);
-    if (space.anchor !== Option<PositionAnchor>.None) {
-        insets = anchoredInsets(view styles, view units, node, space);
-        if (!insets.valid) { throw -95; }
-    }
+    const insets = request.insets;
     const columns = new TableColumns(structure.columnCount(), style.fixed, style.spacingX);
-    const input = TableRun { node: node, space: room, depth: depth, x: 0.0, y: 0.0, rtl: rtl, collapse: style.collapse, viewport: viewport,
-        boundary: stickyBoundary(node) };
+    const input = TableRun { node: node, space: room, depth: request.depth, x: 0.0, y: 0.0, rtl: rtl, collapse: style.collapse, viewport: viewport,
+        boundary: stickyBoundary(node), flow: flow, outerBlock: 0.0 };
     measureTableColumns(view document, view styles, use text, view structure, view borders, use columns, input, style.fixed);
-    const limits = makeMetrics(view document, view styles, use text, view units, node,
-        metricInput(room, insets, Option<IntrinsicWidths>.None, -1));
+    const limits = tableBoxMetrics(view document, view styles, use text, view units, node,
+        metricInput(room, insets, Option<IntrinsicWidths>.None, -1), request.axes);
     if (!limits.valid) { throw -95; }
     const caption = tableCaptionMinimum(view document, view styles, use text, view structure, input) - tableWidthInsets(limits);
     const minimum = maximumLayoutValue(columns.minimum(), caption);
@@ -3922,14 +4141,18 @@ function computeTableBox(use layout: WebBlockLayout, view document: HtmlDocument
     wanted = maximumLayoutValue(minimum, boundedSize(wanted, limits.minWidth, limits.maxWidth));
     (use columns).resolve(wanted);
     const used = columns.contentWidth();
-    const values = makeMetrics(view document, view styles, use text, view units, node,
-        metricInput(room, insets, Option<IntrinsicWidths>.Some(intrinsicWidths(true, used, used)), -1));
+    const values = tableBoxMetrics(view document, view styles, use text, view units, node,
+        metricInput(room, insets, Option<IntrinsicWidths>.Some(intrinsicWidths(true, used, used)), -1), request.axes);
     if (!values.valid) { throw -95; }
     const rows = new TableRows(structure.rowCount(), structure.cellCount(), style.spacingY);
     const geometry = new TableGeometry(give columns, give rows, give borders);
     const placement = TablePlacement { run: input, anonymous: false, contentWidth: values.contentWidth, height: values.height,
         minHeight: values.minHeight, border: values.border, padding: values.padding };
     const wrapper = placeTable(use layout, view document, view styles, use text, use lines, view structure, use geometry, placement);
+    match request.vertical {
+        Some(run) { return writeVerticalTableBox(use layout, view document, view styles, use text, view units, run, values, wrapper); }
+        None {}
+    }
     return writeTableBox(use layout, view styles, input, values, insets, wrapper);
 }
 
@@ -3947,8 +4170,10 @@ function layoutAnonymousTable(use layout: WebBlockLayout, view document: HtmlDoc
     const style = tableStyle(view styles, view units, owner, viewport.width, viewport.height, false);
     if (!style.valid || flow.depth >= 255) { throw -95; }
     const structure = makeTableStructure(view document, view styles, source.first, source.after);
-    const rtl = htmlAsciiEqual(styles.propertyValue(owner, Bytes("direction")), Bytes("rtl"));
-    const borders = new TableBorders(structure.rowCount(), structure.columnCount(), style.collapse, rtl);
+    const writing = styles.flow(owner);
+    if (cssFlowVertical(writing)) { throw -95; }
+    const rtl = cssFlowInlineReversed(writing);
+    const borders = new TableBorders(structure.rowCount(), structure.columnCount(), style.collapse, writing);
     (use borders).build(view structure, view styles, -1, style);
     const padding = fixedBlockEdges(0.0, 0.0, 0.0, 0.0);
     let border = padding;
@@ -3959,7 +4184,7 @@ function layoutAnonymousTable(use layout: WebBlockLayout, view document: HtmlDoc
     const columns = new TableColumns(structure.columnCount(), false, style.spacingX);
     const anchor = space.relativeTo;
     const input = TableRun { node: anchor, space: space, depth: flow.depth + 1, x: flow.x, y: flow.y,
-        rtl: rtl, collapse: style.collapse, viewport: viewport, boundary: stickyBoundary(anchor) };
+        rtl: rtl, collapse: style.collapse, viewport: viewport, boundary: stickyBoundary(anchor), flow: writing, outerBlock: 0.0 };
     measureTableColumns(view document, view styles, use text, view structure, view borders, use columns, input, false);
     const extra = border.left + border.right;
     const caption = tableCaptionMinimum(view document, view styles, use text, view structure, input) - extra;
@@ -3971,47 +4196,76 @@ function layoutAnonymousTable(use layout: WebBlockLayout, view document: HtmlDoc
     let x = flow.x;
     if (rtl && !flow.inline) { x = x + space.width - used - extra; }
     const wrapper = TableRun { node: anchor, space: space, depth: input.depth, x: x, y: flow.y,
-        rtl: rtl, collapse: style.collapse, viewport: viewport, boundary: input.boundary };
+        rtl: rtl, collapse: style.collapse, viewport: viewport, boundary: input.boundary, flow: writing, outerBlock: 0.0 };
     const rows = new TableRows(structure.rowCount(), structure.cellCount(), style.spacingY);
     const geometry = new TableGeometry(give columns, give rows, give borders);
     const placement = TablePlacement { run: wrapper, anonymous: true, contentWidth: used, height: Option<f64>.None, minHeight: 0.0, border: border, padding: padding };
     return placeTable(use layout, view document, view styles, use text, use lines, view structure, use geometry, placement);
 }
 
+function scheduleTablePositions(use layout: WebBlockLayout, view styles: CssComputedStyles, view structure: TableStructure,
+    input: TableRun, inlineSize: f64) {
+    if (input.space.measure) { return; }
+    let inlineStart = input.x;
+    if (input.rtl) { inlineStart = inlineStart + inlineSize; }
+    let point = rect(inlineStart, input.y, 0.0, 0.0);
+    let reverse: bool = input.rtl;
+    if (cssFlowVertical(input.flow)) {
+        reverse = cssFlowBlockReversed(input.flow);
+        point = verticalRect(point, input.outerBlock, reverse);
+    }
+    let index = 0;
+    while (index < structure.positionedCount()) {
+        const child = structure.positionedChild(index);
+        const fixed = htmlAsciiEqual(styles.propertyValue(child, Bytes("position")), Bytes("fixed"));
+        (use layout).schedulePosition(PendingPosition { node: child, parent: input.node, depth: input.depth + 1,
+            x: point.x, y: point.y, rtl: reverse, fixed: fixed });
+        index = index + 1;
+    }
+}
+
 function placeTable(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
     use text: WebTextMeasurer, use lines: WebInlineLines, view structure: TableStructure,
     use geometry: TableGeometry, values: TablePlacement) -> TableBoxGeometry {
     const wrapper = values.run;
+    const vertical = cssFlowVertical(wrapper.flow);
     const borderWidth = values.contentWidth + values.border.left + values.padding.left + values.padding.right + values.border.right;
     const above = (use layout).placeTableCaptions(view document, view styles, use text, use lines, view structure, wrapper,
         TableCaptionSpace { x: wrapper.x, width: borderWidth, start: wrapper.y, bottom: false });
     const input = TableRun { node: wrapper.node, space: wrapper.space, depth: wrapper.depth,
         x: wrapper.x + values.border.left + values.padding.left, y: above.end + values.border.top + values.padding.top,
-        rtl: wrapper.rtl, collapse: wrapper.collapse, viewport: wrapper.viewport, boundary: wrapper.boundary };
-    if (!input.space.measure) {
-        let start = input.x;
-        if (input.rtl) { start = start + values.contentWidth; }
-        let index = 0;
-        while (index < structure.positionedCount()) {
-            const child = structure.positionedChild(index);
-            const fixed = htmlAsciiEqual(styles.propertyValue(child, Bytes("position")), Bytes("fixed"));
-            (use layout).schedulePosition(PendingPosition { node: child, parent: input.node, depth: input.depth + 1,
-                x: start, y: input.y, rtl: input.rtl, fixed: fixed });
-            index = index + 1;
-        }
-    }
+        rtl: wrapper.rtl, collapse: wrapper.collapse, viewport: wrapper.viewport, boundary: wrapper.boundary,
+        flow: wrapper.flow, outerBlock: 0.0 };
+    if (!vertical) { scheduleTablePositions(use layout, view styles, view structure, input, values.contentWidth); }
     measureTableRows(use layout, view document, view styles, use text, use lines, view structure, use geometry, input);
     (use geometry).resolve(view structure, values.height, values.minHeight);
     const grid = rect(input.x, input.y, values.contentWidth, geometry.height());
+    const gridEnd = input.y + geometry.height() + values.padding.bottom + values.border.bottom;
+    const tail = TableCaptionSpace { x: wrapper.x, width: borderWidth, start: gridEnd, bottom: true };
+    let below = above;
+    let outerBlock = 0.0;
+    if (vertical) {
+        below = (use layout).placeTableCaptions(view document, view styles, use text, use lines, view structure, input, tail);
+        outerBlock = maximumLayoutValue(0.0, below.end - wrapper.y);
+        if (cssFlowBlockReversed(wrapper.flow)) {
+            let index = 0;
+            while (index < structure.captionCount()) {
+                (use layout).moveBorder(structure.caption(index), outerBlock, 0.0);
+                index = index + 1;
+            }
+        }
+    }
     let boundary = input.boundary;
     if (values.anonymous) { boundary = StickyBoundary { node: input.node, area: Option<LayoutRect>.Some(grid) }; }
     const placed = TableRun { node: input.node, space: input.space, depth: input.depth, x: input.x, y: input.y,
-        rtl: input.rtl, collapse: input.collapse, viewport: input.viewport, boundary: boundary };
+        rtl: input.rtl, collapse: input.collapse, viewport: input.viewport, boundary: boundary, flow: wrapper.flow, outerBlock: outerBlock };
+    if (vertical) { scheduleTablePositions(use layout, view styles, view structure, placed, values.contentWidth); }
     storeTableParts(use layout, view styles, view structure, view geometry, placed);
+    if (vertical) { storeVerticalTableColumns(use layout, view structure, view geometry, placed); }
     const gridOverflow = placeTableCells(use layout, view document, view styles, use text, use lines, view structure, view geometry, placed);
-    const gridEnd = input.y + geometry.height() + values.padding.bottom + values.border.bottom;
-    const below = (use layout).placeTableCaptions(view document, view styles, use text, use lines, view structure, input,
-        TableCaptionSpace { x: wrapper.x, width: borderWidth, start: gridEnd, bottom: true });
+    if (!vertical) {
+        below = (use layout).placeTableCaptions(view document, view styles, use text, use lines, view structure, input, tail);
+    }
     const captionLeft = minimumLayoutValue(above.overflow.left, below.overflow.left);
     const captionRight = maximumLayoutValue(above.overflow.right, below.overflow.right);
     let left = gridOverflow.left;
