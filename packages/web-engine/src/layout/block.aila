@@ -2,8 +2,8 @@ import { byteLength } from "std/bytes";
 import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
 import { htmlAsciiEqual } from "../html/input.aila";
 import { CssComputedStyles } from "../style/computed.aila";
-import { FlexAlignment, FlexPlan, anonymousFlexItem, flexBoundedSize, flexConstraints, flexCrossMetrics,
-    flexItem, flexItemAlignment, flexLimits, flexMargins, flexStyle } from "./flex.aila";
+import { FlexAlignment, FlexPlan, anonymousFlexItem, boxAlignmentOffset, flexBoundedSize, flexConstraints, flexCrossMetrics,
+    flexItem, flexItemAlignment, flexLimits, flexMargins, flexStaticAlignment, flexStyle } from "./flex.aila";
 import { GridAxis, GridGeometry, GridPlan, GridTemplate, gridAxisInput, gridContribution, gridFlow, gridItem, gridItemAlignment } from "./grid.aila";
 import { TableBorders, TableColumns, TableGeometry, TableRows, TableStructure, TableWidthKind,
     makeTableStructure, tableCellHeight, tableStyle, tableWidth } from "./table.aila";
@@ -32,7 +32,11 @@ record WebLayoutBox {
     border: LayoutRect; padding: LayoutRect; content: LayoutRect; overflow: BoxOverflow;
     firstBaseline: Option<f64>; lastBaseline: Option<f64>;
 }
-record PositionAnchor { area: LayoutRect; staticX: f64; staticY: f64; staticRtl: bool; }
+record StaticAxis { start: f64; extent: f64; alignment: FlexAlignment; reversed: bool; }
+record StaticAlignment { horizontal: StaticAxis; vertical: StaticAxis; }
+record PositionAnchor {
+    area: LayoutRect; staticX: f64; staticY: f64; staticRtl: bool; alignment: Option<StaticAlignment>;
+}
 record PositionedInsets { left: Option<f64>; right: Option<f64>; top: Option<f64>; bottom: Option<f64>; valid: bool; }
 record PendingPosition { node: i64; parent: i64; depth: i64; x: f64; y: f64; rtl: bool; fixed: bool; }
 record AssignedSize { width: Option<f64>; height: Option<f64>; naturalHeight: bool; definiteHeight: bool; x: f64; y: f64; contentShift: f64; }
@@ -280,6 +284,56 @@ function positionedInsets(view styles: CssComputedStyles, view units: CssLayoutL
             && t.kind !== LayoutLengthKind.Deferred && b.kind !== LayoutLengthKind.Deferred };
 }
 
+function staticAxis(start: f64, extent: f64, alignment: FlexAlignment, reversed: bool) -> StaticAxis {
+    return StaticAxis { start: start, extent: extent, alignment: alignment, reversed: reversed };
+}
+
+function staticBoxOffset(axis: StaticAxis, outer: f64) -> f64 {
+    const free = axis.extent - outer;
+    const offset = boxAlignmentOffset(axis.alignment, free);
+    if (axis.reversed) { return axis.start + free - offset; }
+    return axis.start + offset;
+}
+
+function staticAvailableWidth(axis: StaticAxis, containingWidth: f64) -> f64 {
+    const point = staticBoxOffset(axis, 0.0);
+    if (axis.alignment === FlexAlignment.Center || axis.alignment === FlexAlignment.SafeCenter) {
+        return 2.0 * minimumLayoutValue(point, containingWidth - point);
+    }
+    const leading = axis.alignment !== FlexAlignment.End && axis.alignment !== FlexAlignment.SafeEnd;
+    if (leading !== axis.reversed) { return containingWidth - point; }
+    return point;
+}
+
+function formattingStaticAlignment(view styles: CssComputedStyles, item: PendingPosition, rtl: bool,
+    content: LayoutRect, gridPadding: Option<LayoutRect>) -> Option<StaticAlignment> {
+    const display = styles.propertyValue(item.parent, Bytes("display"));
+    if (flexContainer(display)) {
+        const alignment = flexStaticAlignment(view styles, item.parent, item.node, rtl);
+        let horizontal = staticAxis(content.x, content.width, alignment.main, alignment.mainReversed);
+        let vertical = staticAxis(content.y, content.height, alignment.cross, alignment.crossReversed);
+        if (!alignment.row) {
+            horizontal = staticAxis(content.x, content.width, alignment.cross, alignment.crossReversed);
+            vertical = staticAxis(content.y, content.height, alignment.main, alignment.mainReversed);
+        }
+        return Option<StaticAlignment>.Some(StaticAlignment { horizontal: horizontal, vertical: vertical });
+    }
+    if (gridContainer(display)) {
+        let area = content;
+        match gridPadding { Some(padding) { area = padding; } None {} }
+        const justify = gridItemAlignment(styles.propertyValue(item.node, Bytes("justify-self")),
+            styles.propertyValue(item.parent, Bytes("justify-items")), true, rtl,
+            htmlAsciiEqual(styles.propertyValue(item.node, Bytes("direction")), Bytes("rtl")));
+        const align = gridItemAlignment(styles.propertyValue(item.node, Bytes("align-self")),
+            styles.propertyValue(item.parent, Bytes("align-items")), false, false, false);
+        return Option<StaticAlignment>.Some(StaticAlignment {
+            horizontal: staticAxis(area.x, area.width, justify, rtl),
+            vertical: staticAxis(area.y, area.height, align, false)
+        });
+    }
+    return Option<StaticAlignment>.None;
+}
+
 function positionedFitWidth(space: BlockSpace, insets: PositionedInsets, available: f64, intrinsic: Option<IntrinsicWidths>) -> f64 {
     match intrinsic {
         Some(widths) {
@@ -287,8 +341,15 @@ function positionedFitWidth(space: BlockSpace, insets: PositionedInsets, availab
             if (insets.left === Option<f64>.None && insets.right === Option<f64>.None) {
                 match space.anchor {
                     Some(anchor) {
-                        if (anchor.staticRtl) { remaining = remaining - (space.width - anchor.staticX); }
-                        else { remaining = remaining - anchor.staticX; }
+                        match anchor.alignment {
+                            Some(alignment) {
+                                remaining = available - space.width + staticAvailableWidth(alignment.horizontal, space.width);
+                            }
+                            None {
+                                if (anchor.staticRtl) { remaining = remaining - (space.width - anchor.staticX); }
+                                else { remaining = remaining - anchor.staticX; }
+                            }
+                        }
                     }
                     None {}
                 }
@@ -472,14 +533,22 @@ function blockBorderBox(values: BlockMetrics, space: BlockSpace, insets: Positio
         Some(anchor) {
             const margins = values.margins;
             let fallbackX = anchor.staticX + margins.left;
+            let fallbackY = anchor.staticY + margins.top;
             if (anchor.staticRtl) { fallbackX = anchor.staticX - borderWidth - margins.right; }
+            match anchor.alignment {
+                Some(alignment) {
+                    fallbackX = staticBoxOffset(alignment.horizontal, borderWidth + margins.left + margins.right) + margins.left;
+                    fallbackY = staticBoxOffset(alignment.vertical, borderHeight + margins.top + margins.bottom) + margins.top;
+                }
+                None {}
+            }
             let axis = PositionedAxis.InlineLtr;
             if (space.rtl) { axis = PositionedAxis.InlineRtl; }
             const x = positionedOffset(insets.left, insets.right, space.width, borderWidth,
                 optionalMargin(margins.autoLeft, margins.left), optionalMargin(margins.autoRight, margins.right), fallbackX, axis);
             const y = positionedOffset(insets.top, insets.bottom, layoutPixelsOr(space.height, 0.0), borderHeight,
                 optionalMargin(margins.autoTop, margins.top), optionalMargin(margins.autoBottom, margins.bottom),
-                anchor.staticY + margins.top, PositionedAxis.Block);
+                fallbackY, PositionedAxis.Block);
             borderBox = rect(anchor.area.x + x, anchor.area.y + y, borderWidth, borderHeight);
         }
         None {}
@@ -1317,8 +1386,16 @@ export class WebBlockLayout {
             }
             const normalOrigin = self.documentOrigin(item.parent);
             const containingOrigin = self.documentOrigin(containing);
-            const anchor = PositionAnchor { area: area, staticX: normalOrigin.x + item.x - containingOrigin.x - area.x,
-                staticY: normalOrigin.y + item.y - containingOrigin.y - area.y, staticRtl: item.rtl };
+            const normalX = normalOrigin.x - containingOrigin.x - area.x;
+            const normalY = normalOrigin.y - containingOrigin.y - area.y;
+            const parentBox = self.boxes.at(item.parent);
+            const content = rect(normalX + parentBox.content.x, normalY + parentBox.content.y,
+                parentBox.content.width, parentBox.content.height);
+            let gridPadding = Option<LayoutRect>.None;
+            if (containing === item.parent) { gridPadding = Option<LayoutRect>.Some(rect(0.0, 0.0, area.width, area.height)); }
+            const alignment = formattingStaticAlignment(view styles, item, parentBox.overflow.rtl, content, gridPadding);
+            const anchor = PositionAnchor { area: area, staticX: normalX + item.x,
+                staticY: normalY + item.y, staticRtl: item.rtl, alignment: alignment };
             const space = BlockSpace { width: area.width, height: Option<f64>.Some(area.height), relativeTo: containing,
                 root: false, rtl: rtl, viewportFixed: item.fixed && containing < 0, quirksFill: Option<f64>.None,
                 anchor: Option<PositionAnchor>.Some(anchor), assigned: Option<AssignedSize>.None, borderOverride: Option<BlockEdges>.None, measure: false };
@@ -1405,7 +1482,8 @@ export class WebBlockLayout {
             if (htmlAsciiEqual(position, Bytes("absolute")) || fixed) {
                 let startX = 0.0;
                 if (rootRtl) { startX = viewportWidth; }
-                anchor = Option<PositionAnchor>.Some(PositionAnchor { area: self.viewport(), staticX: startX, staticY: 0.0, staticRtl: rootRtl });
+                anchor = Option<PositionAnchor>.Some(PositionAnchor { area: self.viewport(), staticX: startX, staticY: 0.0, staticRtl: rootRtl,
+                    alignment: Option<StaticAlignment>.None });
             }
             const space = BlockSpace { width: viewportWidth, height: Option<f64>.Some(viewportHeight), relativeTo: -1,
                 root: true, rtl: rootRtl, viewportFixed: fixed, quirksFill: quirksFill, anchor: anchor,
@@ -1800,13 +1878,6 @@ function layoutFlexContents(use layout: WebBlockLayout, view document: HtmlDocum
         const fixed = htmlAsciiEqual(position, Bytes("fixed"));
         if (fixed || htmlAsciiEqual(position, Bytes("absolute"))) {
             if (!childSpace.measure) {
-                const left = styles.propertyValue(current, Bytes("left"));
-                const right = styles.propertyValue(current, Bytes("right"));
-                const top = styles.propertyValue(current, Bytes("top"));
-                const bottom = styles.propertyValue(current, Bytes("bottom"));
-                if ((left === Bytes("auto") && right === Bytes("auto")) || (top === Bytes("auto") && bottom === Bytes("auto"))) {
-                    return failed;
-                }
                 (use layout).schedulePosition(PendingPosition { node: current, parent: input.node, depth: input.depth + 1,
                     x: contentX, y: contentY, rtl: values.rtl, fixed: fixed });
             }
@@ -1880,8 +1951,10 @@ function measureGridItem(use layout: WebBlockLayout, view document: HtmlDocument
     }
     const justifyItems = styles.propertyValue(input.owner, Bytes("justify-items"));
     const alignItems = styles.propertyValue(input.owner, Bytes("align-items"));
-    let justify = gridItemAlignment(justifyValue, justifyItems, true, input.rtl);
-    let align = gridItemAlignment(alignValue, alignItems, false, false);
+    let itemRtl: bool = input.rtl;
+    if (!input.anonymous) { itemRtl = htmlAsciiEqual(styles.propertyValue(input.node, Bytes("direction")), Bytes("rtl")); }
+    let justify = gridItemAlignment(justifyValue, justifyItems, true, input.rtl, itemRtl);
+    let align = gridItemAlignment(alignValue, alignItems, false, false, false);
     if (!input.anonymous && replacedElement(view document, input.node)) {
         if (normalGridAlignment(justifyValue, justifyItems)) { justify = FlexAlignment.Start; }
         if (normalGridAlignment(alignValue, alignItems)) { align = FlexAlignment.Start; }
@@ -1957,9 +2030,7 @@ function gridOffset(available: f64, size: f64, before: Option<f64>, after: Optio
         if (after === auto) { return free * 0.5; }
         return free;
     }
-    if (align === FlexAlignment.End) { return leading + free; }
-    if (align === FlexAlignment.Center) { return leading + free * 0.5; }
-    return leading;
+    return leading + boxAlignmentOffset(align, free);
 }
 
 function placeGridItem(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
@@ -2035,11 +2106,6 @@ function scheduleGridPositions(use layout: WebBlockLayout, view document: HtmlDo
             || styles.propertyValue(child, Bytes("grid-column-end")) !== Bytes("auto")
             || styles.propertyValue(child, Bytes("grid-row-start")) !== Bytes("auto")
             || styles.propertyValue(child, Bytes("grid-row-end")) !== Bytes("auto")) { return false; }
-        const left = styles.propertyValue(child, Bytes("left"));
-        const right = styles.propertyValue(child, Bytes("right"));
-        const top = styles.propertyValue(child, Bytes("top"));
-        const bottom = styles.propertyValue(child, Bytes("bottom"));
-        if ((left === Bytes("auto") && right === Bytes("auto")) || (top === Bytes("auto") && bottom === Bytes("auto"))) { return false; }
         (use layout).schedulePosition(PendingPosition { node: child, parent: input.node, depth: input.depth + 1,
             x: input.x, y: input.y, rtl: input.values.rtl, fixed: fixed });
     }
