@@ -1,9 +1,11 @@
-import { byteAt, byteLength } from "std/bytes";
+import { byteLength } from "std/bytes";
 import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
-import { htmlAsciiEqual, htmlSpace } from "../html/input.aila";
+import { htmlAsciiEqual } from "../html/input.aila";
 import { CssComputedStyles } from "../style/computed.aila";
-import { FlexAlignment, FlexPlan, flexBoundedSize, flexConstraints, flexItem, flexItemAlignment, flexLimits, flexMargins, flexStyle } from "./flex.aila";
-import { UnavailableWebText, WebInlineLines, WebTextMeasurer, collectInline, inlineSibling, inlineSpace, intrinsicInlineWidths } from "./inline.aila";
+import { FlexAlignment, FlexPlan, anonymousFlexItem, flexBoundedSize, flexConstraints, flexCrossMetrics,
+    flexItem, flexItemAlignment, flexLimits, flexMargins, flexStyle } from "./flex.aila";
+import { UnavailableWebText, WebInlineLines, WebTextMeasurer, appendInlineBaselines, boundInlineBaselines, collectInline,
+    inlineBaselines, inlineSibling, inlineSpace, intrinsicInlineWidths, noInlineBaselines } from "./inline.aila";
 import { CssLayoutLengths, LayoutLengthKind, finiteLayoutValue, maximumLayoutValue, minimumLayoutValue } from "./lengths.aila";
 import { PositionedAxis, layoutPixelsOr, pairedInsets, positionedOffset, stickyAxisShift } from "./position.aila";
 
@@ -22,6 +24,7 @@ record BoxOverflow {
 record WebLayoutBox {
     kind: WebBoxKind; relativeTo: i64; viewportFixed: bool; stickyIndex: i64;
     border: LayoutRect; padding: LayoutRect; content: LayoutRect; overflow: BoxOverflow;
+    firstBaseline: Option<f64>; lastBaseline: Option<f64>;
 }
 record PositionAnchor { area: LayoutRect; staticX: f64; staticY: f64; staticRtl: bool; }
 record PositionedInsets { left: Option<f64>; right: Option<f64>; top: Option<f64>; bottom: Option<f64>; valid: bool; }
@@ -49,7 +52,12 @@ record BlockMetrics {
 record FlexReflow {
     node: i64; depth: i64; space: BlockSpace; values: BlockMetrics; x: f64; y: f64; overflowNode: i64;
 }
-record FlexContents { valid: bool; end: f64; minX: f64; maxX: f64; maxY: f64; }
+record FlexContents {
+    valid: bool; end: f64; minX: f64; maxX: f64; maxY: f64;
+    firstBaseline: Option<f64>; lastBaseline: Option<f64>;
+}
+record FlexChildBounds { valid: bool; left: f64; right: f64; bottom: f64; }
+record FlexRowProbe { index: i64; needsBaseline: bool; }
 record IntrinsicWidths { valid: bool; minimum: f64; maximum: f64; }
 record MarginSet { positive: f64; negative: f64; }
 record BlockResult {
@@ -74,6 +82,7 @@ function flexItemSpace(parent: BlockSpace, assigned: AssignedSize, measure: bool
 function emptyBox(kind: WebBoxKind) -> WebLayoutBox {
     const zero = rect(0.0, 0.0, 0.0, 0.0);
     return WebLayoutBox { kind: kind, relativeTo: -1, viewportFixed: false, stickyIndex: -1,
+        firstBaseline: Option<f64>.None, lastBaseline: Option<f64>.None,
         border: zero, padding: zero, content: zero, overflow: BoxOverflow {
         x: WebOverflowMode.Visible, y: WebOverflowMode.Visible, width: 0.0, height: 0.0, clientWidth: 0.0,
         clientHeight: 0.0, rtl: false, startX: 0.0, endX: 0.0, endY: 0.0
@@ -372,18 +381,6 @@ function blockBorderBox(values: BlockMetrics, space: BlockSpace, insets: Positio
     return borderBox;
 }
 
-function collapsibleText(view styles: CssComputedStyles, node: i64, text: Bytes) -> bool {
-    if (byteLength(text) === 0) { return true; }
-    const whiteSpace = styles.propertyValue(node, Bytes("white-space"));
-    if (!htmlAsciiEqual(whiteSpace, Bytes("normal")) && !htmlAsciiEqual(whiteSpace, Bytes("nowrap"))) { return false; }
-    let cursor = 0;
-    while (cursor < byteLength(text)) {
-        if (!htmlSpace(byteAt(text, cursor))) { return false; }
-        cursor = cursor + 1;
-    }
-    return true;
-}
-
 function supportedBlock(view document: HtmlDocument, view styles: CssComputedStyles, node: i64, display: Bytes, flexItem: bool) -> bool {
     if (document.namespace(node) !== DomNamespace.Html) { return false; }
     const position = styles.propertyValue(node, Bytes("position"));
@@ -433,11 +430,17 @@ function preferredContentWidths(view document: HtmlDocument, view styles: CssCom
     let child = document.firstChild(node);
     while (child >= 0) {
         if (inlineSibling(view document, view styles, child)) {
-            const input = collectInline(view document, view styles, node, child);
-            const measured = intrinsicInlineWidths(use text, view styles, node, input);
-            if (!measured.valid) { return failed; }
-            minimum = maximumLayoutValue(minimum, measured.minimum);
-            maximum = maximumLayoutValue(maximum, measured.maximum);
+            const input = collectInline(view document, view styles, node, child, flex);
+            if (!input.valid) { return failed; }
+            if (byteLength(input.text) !== 0) {
+                const measured = intrinsicInlineWidths(use text, view styles, node, input);
+                if (!measured.valid) { return failed; }
+                if (sumMinimum) { minimum = minimum + measured.minimum; }
+                else { minimum = maximumLayoutValue(minimum, measured.minimum); }
+                if (row) { maximum = maximum + measured.maximum; }
+                else { maximum = maximumLayoutValue(maximum, measured.maximum); }
+                count = count + 1;
+            }
             child = input.next;
             continue;
         }
@@ -675,6 +678,7 @@ export class WebBlockLayout {
         (use self.boxes).set(node, WebLayoutBox { kind: item.kind, relativeTo: item.relativeTo,
             viewportFixed: item.viewportFixed, stickyIndex: item.stickyIndex,
             padding: item.padding, content: item.content, overflow: item.overflow,
+            firstBaseline: item.firstBaseline, lastBaseline: item.lastBaseline,
             border: rect(item.border.x + x, item.border.y + y, item.border.width, item.border.height) });
     }
 
@@ -744,6 +748,7 @@ export class WebBlockLayout {
         let previousInline: bool = false;
         let pendingPosition: bool = false;
         let child = document.firstChild(node);
+        let baselines = noInlineBaselines();
         if (flexContainer(display)) {
             const input = FlexReflow { node: node, depth: depth, space: childSpace, values: values,
                 x: contentX, y: contentY, overflowNode: self.viewportOverflowNode };
@@ -753,12 +758,13 @@ export class WebBlockLayout {
             minX = contents.minX;
             maxX = contents.maxX;
             maxY = contents.maxY;
+            baselines = inlineBaselines(contents.firstBaseline, contents.lastBaseline);
             noSolidChild = false;
             child = -1;
         }
         while (child >= 0) {
             if (inlineSibling(view document, view styles, child)) {
-                const input = collectInline(view document, view styles, node, child);
+                const input = collectInline(view document, view styles, node, child, false);
                 if (!input.valid) { return (use self).deferBox(node); }
                 if (byteLength(input.text) !== 0) {
                     if (pendingPosition) { return (use self).deferBox(node); }
@@ -767,6 +773,7 @@ export class WebBlockLayout {
                     const area = inlineSpace(node, contentX, y + gap, values.contentWidth, !space.measure);
                     const result = (use lines).appendParagraph(use text, view styles, input, area);
                     if (!result.valid) { return (use self).deferBox(node); }
+                    baselines = appendInlineBaselines(baselines, result.baselines, area.y);
                     y = y + gap + result.height;
                     pending = margin(0.0);
                     noSolidChild = false;
@@ -803,6 +810,7 @@ export class WebBlockLayout {
                     if (noSolidChild && topCollapses) { gap = 0.0; }
                     (use self).moveBorder(child, contentX, y + gap);
                     const placed = self.boxes.at(child);
+                    baselines = appendInlineBaselines(baselines, inlineBaselines(placed.firstBaseline, placed.lastBaseline), y + gap);
                     if (noSolidChild) {
                         first = mergeMargins(first, childResult.before);
                         if (childResult.through) { first = mergeMargins(first, childResult.after); }
@@ -874,8 +882,10 @@ export class WebBlockLayout {
             (use self.stickyBoxes).append(StickyBox { node: node, margins: values.margins, insets: emptyInsets(false),
                 limit: rect(0.0, 0.0, 0.0, 0.0), rtl: space.rtl });
         }
+        if (values.overflowY === WebOverflowMode.Scrollable) { baselines = boundInlineBaselines(baselines, borderHeight); }
         (use self.boxes).set(node, WebLayoutBox { kind: WebBoxKind.Block, overflow: overflow, relativeTo: space.relativeTo,
             viewportFixed: space.viewportFixed, stickyIndex: stickyIndex, border: borderBox,
+            firstBaseline: baselines.first, lastBaseline: baselines.last,
             padding: rect(values.border.left, values.border.top, clientWidth, clientHeight),
             content: rect(contentX, contentY, values.contentWidth, height) });
 
@@ -925,6 +935,7 @@ export class WebBlockLayout {
                 startX: startX, endX: endX, endY: endY };
             (use self.boxes).set(ancestor, WebLayoutBox { kind: parent.kind, relativeTo: parent.relativeTo,
                 viewportFixed: parent.viewportFixed, stickyIndex: parent.stickyIndex, border: parent.border, padding: parent.padding,
+                firstBaseline: parent.firstBaseline, lastBaseline: parent.lastBaseline,
                 content: parent.content, overflow: overflow });
 
             horizontal = horizontal && prior.x === WebOverflowMode.Visible;
@@ -1202,12 +1213,100 @@ function collectFlexItem(use layout: WebBlockLayout, view document: HtmlDocument
         limits = flexConstraints(widthLimits, heightLimits, marginX, marginY, item.preferredHeight === autoSize, definiteBasis);
         edges = extrasX;
     }
-    return (use plan).add(flexItem(view styles, current, style, layoutPixelsOr(basis, edges), edges, limits), cross);
+    return (use plan).add(flexItem(view styles, current, style, layoutPixelsOr(basis, edges), edges, limits),
+        flexCrossMetrics(cross, autoSize, autoSize));
+}
+
+function measureFlexRow(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
+    use text: WebTextMeasurer, use lines: WebInlineLines, use plan: FlexPlan, request: FlexRowProbe, input: FlexReflow) -> bool {
+    const style = plan.configuration();
+    const index = request.index;
+    const item = plan.item(index);
+    const width = plan.mainSize(index);
+    const autoSize = Option<f64>.None;
+    const cross = input.values.height;
+    if (item.anonymous) {
+        const paragraph = collectInline(view document, view styles, input.node, item.node, true);
+        const area = inlineSpace(input.node, 0.0, 0.0, width, false);
+        const result = (use lines).appendParagraph(use text, view styles, paragraph, area);
+        if (!result.valid) { return false; }
+        (use plan).setCrossMeasurement(index, flexCrossMetrics(result.height, result.baselines.first, result.baselines.last));
+        return true;
+    }
+
+    let height = autoSize;
+    if (!style.wrap && cross !== autoSize && item.autoCross && item.alignment === FlexAlignment.Stretch
+        && item.crossMargins.start !== autoSize && item.crossMargins.end !== autoSize) {
+        const available = layoutPixelsOr(cross, 0.0) - layoutPixelsOr(item.crossMargins.start, 0.0)
+            - layoutPixelsOr(item.crossMargins.end, 0.0);
+        height = Option<f64>.Some(flexBoundedSize(available, item.crossLimit.minimum, item.crossLimit.maximum));
+    }
+    if (height !== autoSize && !request.needsBaseline) {
+        (use plan).setCrossMeasurement(index, flexCrossMetrics(layoutPixelsOr(height, 0.0), autoSize, autoSize));
+        return true;
+    }
+    const probe = flexItemSpace(input.space, flexSize(Option<f64>.Some(width), height, false, height !== autoSize, 0.0, 0.0), true);
+    const result = (use layout).computeBox(view document, view styles, use text, item.node, probe, input.depth + 1, use lines);
+    if (result.kind !== WebBoxKind.Block) { return false; }
+    const box = layout.box(item.node);
+    (use plan).setCrossMeasurement(index, flexCrossMetrics(box.border.height, box.firstBaseline, box.lastBaseline));
+    return true;
+}
+
+function placeFlexChild(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
+    use text: WebTextMeasurer, use lines: WebInlineLines, use plan: FlexPlan, index: i64, input: FlexReflow) -> FlexChildBounds {
+    const failed = FlexChildBounds { valid: false, left: 0.0, right: 0.0, bottom: 0.0 };
+    const style = plan.configuration();
+    const item = plan.item(index);
+    const placed = plan.placement(index);
+    let x = input.x + placed.cross;
+    let y = input.y + placed.main;
+    let width = placed.crossSize;
+    let height = placed.mainSize;
+    let leftMargin = placed.crossBefore;
+    let rightMargin = placed.crossAfter;
+    let bottomMargin = placed.mainAfter;
+    if (style.row) {
+        x = input.x + placed.main;
+        y = input.y + placed.cross;
+        width = placed.mainSize;
+        height = placed.crossSize;
+        leftMargin = placed.mainBefore;
+        rightMargin = placed.mainAfter;
+        bottomMargin = placed.crossAfter;
+    }
+    if (item.anonymous) {
+        const paragraph = collectInline(view document, view styles, input.node, item.node, true);
+        const area = inlineSpace(input.node, x, y, width, !input.space.measure);
+        const result = (use lines).appendParagraph(use text, view styles, paragraph, area);
+        if (!result.valid) { return failed; }
+        (use plan).setCrossMeasurement(index, flexCrossMetrics(placed.crossSize, result.baselines.first, result.baselines.last));
+        return FlexChildBounds { valid: true, left: result.start,
+            right: maximumLayoutValue(x + width, result.end), bottom: y + maximumLayoutValue(height, result.height) };
+    }
+
+    const autoSize = Option<f64>.None;
+    let assignedHeight = Option<f64>.Some(height);
+    if (style.row && (!item.autoCross || item.alignment !== FlexAlignment.Stretch
+        || item.crossMargins.start === autoSize || item.crossMargins.end === autoSize)) { assignedHeight = autoSize; }
+    const definiteHeight = style.row || input.space.height !== autoSize || item.definiteBasis;
+    const assigned = flexItemSpace(input.space, flexSize(Option<f64>.Some(width), assignedHeight,
+        false, definiteHeight, x, y), input.space.measure);
+    const result = (use layout).computeBox(view document, view styles, use text, item.node, assigned, input.depth + 1, use lines);
+    if (result.kind !== WebBoxKind.Block) { return failed; }
+    const box = layout.box(item.node);
+    (use plan).setCrossMeasurement(index, flexCrossMetrics(placed.crossSize, box.firstBaseline, box.lastBaseline));
+    const bounds = borderOverflow(box);
+    return FlexChildBounds { valid: true, left: minimumLayoutValue(bounds.left, box.border.x - leftMargin),
+        right: maximumLayoutValue(bounds.right, box.border.x + box.border.width + rightMargin),
+        bottom: maximumLayoutValue(bounds.bottom, box.border.y + box.border.height + bottomMargin) };
 }
 
 function layoutFlexContents(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
     use text: WebTextMeasurer, use lines: WebInlineLines, input: FlexReflow) -> FlexContents {
-    const failed = FlexContents { valid: false, end: 0.0, minX: 0.0, maxX: 0.0, maxY: 0.0 };
+    const autoSize = Option<f64>.None;
+    const failed = FlexContents { valid: false, end: 0.0, minX: 0.0, maxX: 0.0, maxY: 0.0,
+        firstBaseline: autoSize, lastBaseline: autoSize };
     const values = input.values;
     const childSpace = input.space;
     const viewport = layout.viewport();
@@ -1225,15 +1324,36 @@ function layoutFlexContents(use layout: WebBlockLayout, view document: HtmlDocum
     let sibling = child;
     while (sibling >= 0) { count = count + 1; sibling = document.next(sibling); }
     const plan = new FlexPlan(style, count);
-    const autoSize = Option<f64>.None;
     while (child >= 0) {
         const current = child;
-        child = document.next(child);
-        const kind = document.kind(current);
-        if (kind === DomKind.Text && !collapsibleText(view styles, input.node, document.text(current))) {
-            return failed;
+        if (inlineSibling(view document, view styles, current)) {
+            const paragraph = collectInline(view document, view styles, input.node, current, true);
+            if (!paragraph.valid) { return failed; }
+            child = paragraph.next;
+            if (byteLength(paragraph.text) === 0) { continue; }
+            const widths = intrinsicInlineWidths(use text, view styles, input.node, paragraph);
+            if (!widths.valid) { return failed; }
+            let basis = widths.maximum;
+            let minimum = widths.minimum;
+            let width = 0.0;
+            if (!style.row) {
+                width = values.contentWidth;
+                if (style.wrap || style.items !== FlexAlignment.Stretch) {
+                    width = maximumLayoutValue(widths.minimum, minimumLayoutValue(width, widths.maximum));
+                }
+                const area = inlineSpace(input.node, 0.0, 0.0, width, false);
+                const result = (use lines).appendParagraph(use text, view styles, paragraph, area);
+                if (!result.valid) { return failed; }
+                basis = result.height;
+                minimum = basis;
+            }
+            if (!(use plan).add(anonymousFlexItem(current, style, basis, minimum), flexCrossMetrics(width, autoSize, autoSize))) {
+                return failed;
+            }
+            continue;
         }
-        if (kind !== DomKind.Element || htmlAsciiEqual(styles.propertyValue(current, Bytes("display")), Bytes("none"))) { continue; }
+        child = document.next(child);
+        if (document.kind(current) !== DomKind.Element) { continue; }
         const position = styles.propertyValue(current, Bytes("position"));
         const fixed = htmlAsciiEqual(position, Bytes("fixed"));
         if (fixed || htmlAsciiEqual(position, Bytes("absolute"))) {
@@ -1263,66 +1383,31 @@ function layoutFlexContents(use layout: WebBlockLayout, view document: HtmlDocum
         crossLimits = flexLimits(values.minHeight, values.maxHeight);
     }
     if (!(use plan).resolveMain(main, mainLimits)) { return failed; }
+    const first = plan.baselineSource(false);
+    const last = plan.baselineSource(true);
     let itemIndex = 0;
-    while (itemIndex < plan.count()) {
-        const item = plan.item(itemIndex);
-        let measuredCross = plan.crossSize(itemIndex);
-        if (style.row) {
-            let assignedHeight = autoSize;
-            if (!style.wrap && cross !== autoSize && item.autoCross && item.alignment === FlexAlignment.Stretch
-                && item.crossMargins.start !== autoSize && item.crossMargins.end !== autoSize) {
-                const availableCross = layoutPixelsOr(cross, 0.0) - layoutPixelsOr(item.crossMargins.start, 0.0)
-                    - layoutPixelsOr(item.crossMargins.end, 0.0);
-                assignedHeight = Option<f64>.Some(flexBoundedSize(availableCross, item.crossLimit.minimum, item.crossLimit.maximum));
-            }
-            if (assignedHeight === autoSize) {
-                const probe = flexItemSpace(childSpace, flexSize(Option<f64>.Some(plan.mainSize(itemIndex)),
-                    autoSize, false, false, 0.0, 0.0), true);
-                const result = (use layout).computeBox(view document, view styles, use text, item.node, probe, input.depth + 1, use lines);
-                if (result.kind !== WebBoxKind.Block) { return failed; }
-                measuredCross = layout.box(item.node).border.height;
-            } else { measuredCross = layoutPixelsOr(assignedHeight, 0.0); }
-        }
-        (use plan).setCrossSize(itemIndex, measuredCross);
+    while (style.row && itemIndex < plan.count()) {
+        const request = FlexRowProbe { index: itemIndex,
+            needsBaseline: childSpace.measure && (itemIndex === first.item || itemIndex === last.item) };
+        if (!measureFlexRow(use layout, view document, view styles, use text, use lines, use plan, request, input)) { return failed; }
         itemIndex = itemIndex + 1;
     }
     if (!(use plan).resolveCross(cross, crossLimits)) { return failed; }
     let end = contentY + plan.innerMain();
     if (style.row) { end = contentY + plan.innerCross(); }
     itemIndex = 0;
-    while (!childSpace.measure && itemIndex < plan.count()) {
-        const item = plan.item(itemIndex);
-        const placed = plan.placement(itemIndex);
-        let x = placed.cross;
-        let top = placed.main;
-        let width = placed.crossSize;
-        let height = placed.mainSize;
-        let leftMargin = placed.crossBefore;
-        let rightMargin = placed.crossAfter;
-        let bottomMargin = placed.mainAfter;
-        if (style.row) {
-            x = placed.main;
-            top = placed.cross;
-            width = placed.mainSize;
-            height = placed.crossSize;
-            leftMargin = placed.mainBefore;
-            rightMargin = placed.mainAfter;
-            bottomMargin = placed.crossAfter;
+    while ((!childSpace.measure || !style.row) && itemIndex < plan.count()) {
+        if (!childSpace.measure || itemIndex === first.item || itemIndex === last.item) {
+            const bounds = placeFlexChild(use layout, view document, view styles, use text, use lines, use plan, itemIndex, input);
+            if (!bounds.valid) { return failed; }
+            minX = minimumLayoutValue(minX, bounds.left);
+            maxX = maximumLayoutValue(maxX, bounds.right);
+            maxY = maximumLayoutValue(maxY, bounds.bottom);
         }
-        let assignedHeight = Option<f64>.Some(height);
-        if (style.row && (!item.autoCross || item.alignment !== FlexAlignment.Stretch
-            || item.crossMargins.start === autoSize || item.crossMargins.end === autoSize)) { assignedHeight = autoSize; }
-        const definiteHeight = style.row || childSpace.height !== autoSize || item.definiteBasis;
-        const assigned = flexItemSpace(childSpace, flexSize(Option<f64>.Some(width), assignedHeight,
-            false, definiteHeight, contentX + x, contentY + top), false);
-        const result = (use layout).computeBox(view document, view styles, use text, item.node, assigned, input.depth + 1, use lines);
-        if (result.kind !== WebBoxKind.Block) { return failed; }
-        const box = layout.box(item.node);
-        const bounds = borderOverflow(box);
-        minX = minimumLayoutValue(minX, minimumLayoutValue(bounds.left, box.border.x - leftMargin));
-        maxX = maximumLayoutValue(maxX, maximumLayoutValue(bounds.right, box.border.x + box.border.width + rightMargin));
-        maxY = maximumLayoutValue(maxY, maximumLayoutValue(bounds.bottom, box.border.y + box.border.height + bottomMargin));
         itemIndex = itemIndex + 1;
     }
-    return FlexContents { valid: true, end: end, minX: minX, maxX: maxX, maxY: maxY };
+    const baselines = appendInlineBaselines(noInlineBaselines(),
+        inlineBaselines(plan.containerBaseline(first), plan.containerBaseline(last)), contentY);
+    return FlexContents { valid: true, end: end, minX: minX, maxX: maxX, maxY: maxY,
+        firstBaseline: baselines.first, lastBaseline: baselines.last };
 }
