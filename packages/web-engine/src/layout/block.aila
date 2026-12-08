@@ -3,6 +3,7 @@ import { DomKind, DomNamespace, HtmlDocument, outerSvgElement } from "../dom/doc
 import { htmlAsciiEqual, htmlOnlySpace } from "../html/input.aila";
 import { cssAspectRatio } from "../style/aspect-ratio.aila";
 import { CssComputedStyles } from "../style/computed.aila";
+import { CssTransformKind, parseCssTransform, parseCssTransformOrigin } from "../style/transform-values.aila";
 import { CssFlow, cssFlowBlockReversed, cssFlowInlineReversed, cssFlowVertical } from "../style/flow.aila";
 import { CssGridAreas } from "../style/grid-areas.aila";
 import { FlexAlignment, FlexPlan, anonymousFlexItem, baselineAligned, boxAlignmentOffset, boxContentAlignment, flexBoundedSize, flexConstraints, flexCrossMetrics,
@@ -220,7 +221,7 @@ record TableRequest {
 record VerticalBorder { valid: bool; bounds: LayoutRect; flowX: f64; }
 record BlockChildRun {
     first: i64; after: i64; depth: i64; x: f64; y: f64; space: BlockSpace;
-    topCollapses: bool; scrollInline: bool; textBaseline: Option<f64>; omitBlankText: bool;
+    topCollapses: bool; scrollInline: bool; textBaseline: Option<f64>; omitBlankText: bool; projectionClip: Option<LayoutRect>;
 }
 record BlockChildLayout {
     valid: bool; end: f64; first: MarginSet; pending: MarginSet; noSolid: bool;
@@ -466,6 +467,69 @@ function borderOverflow(box: WebLayoutBox) -> OverflowEdges {
         bottom = maximumLayoutValue(bottom, box.border.y + box.overflow.endY);
     }
     return OverflowEdges { left: left, right: right, top: top, bottom: bottom };
+}
+
+function transformedOverflow(view styles: CssComputedStyles, node: i64, box: WebLayoutBox, extent: OverflowEdges) -> OverflowEdges {
+    const value = styles.propertyValue(node, Bytes("transform"));
+    if (value === Bytes("") || htmlAsciiEqual(value, Bytes("none"))) { return extent; }
+    let reference = box.border;
+    const transformBox = styles.propertyValue(node, Bytes("transform-box"));
+    if (htmlAsciiEqual(transformBox, Bytes("content-box")) || htmlAsciiEqual(transformBox, Bytes("fill-box"))) {
+        reference = rect(box.border.x + box.content.x, box.border.y + box.content.y, box.content.width, box.content.height);
+    }
+    const matrix = parseCssTransform(value, reference.width, reference.height);
+    const origin = parseCssTransformOrigin(styles.propertyValue(node, Bytes("transform-origin")), reference.width, reference.height);
+    if (matrix.kind !== CssTransformKind.Affine || origin.kind !== CssTransformKind.Affine) { return extent; }
+
+    const x = reference.x + origin.x;
+    const y = reference.y + origin.y;
+    const left = extent.left - x;
+    const right = extent.right - x;
+    const top = extent.top - y;
+    const bottom = extent.bottom - y;
+    const aLeft = matrix.a * left;
+    const aRight = matrix.a * right;
+    const bLeft = matrix.b * left;
+    const bRight = matrix.b * right;
+    const cTop = matrix.c * top;
+    const cBottom = matrix.c * bottom;
+    const dTop = matrix.d * top;
+    const dBottom = matrix.d * bottom;
+    const projectedLeft = x + matrix.x + minimumLayoutValue(aLeft, aRight) + minimumLayoutValue(cTop, cBottom);
+    const projectedRight = x + matrix.x + maximumLayoutValue(aLeft, aRight) + maximumLayoutValue(cTop, cBottom);
+    const projectedTop = y + matrix.y + minimumLayoutValue(bLeft, bRight) + minimumLayoutValue(dTop, dBottom);
+    const projectedBottom = y + matrix.y + maximumLayoutValue(bLeft, bRight) + maximumLayoutValue(dTop, dBottom);
+    if (!finiteLayoutValue(projectedLeft) || !finiteLayoutValue(projectedRight)
+        || !finiteLayoutValue(projectedTop) || !finiteLayoutValue(projectedBottom)) { return extent; }
+    return OverflowEdges { left: projectedLeft, right: projectedRight, top: projectedTop, bottom: projectedBottom };
+}
+
+function changesOverflowBounds(before: OverflowEdges, after: OverflowEdges) -> bool {
+    return before.left !== after.left || before.right !== after.right || before.top !== after.top || before.bottom !== after.bottom;
+}
+
+function upstreamOfScrollOrigin(bounds: OverflowEdges, padding: LayoutRect, rtl: bool, reverseY: bool) -> bool {
+    // Quarter-turn rotations may place the edge a fraction of a pixel past the origin.
+    const epsilon = 0.000000001;
+    if (rtl && bounds.left >= padding.x + padding.width - epsilon) { return true; }
+    if (!rtl && bounds.right <= padding.x + epsilon) { return true; }
+    if (reverseY) { return bounds.top >= padding.y + padding.height - epsilon; }
+    return bounds.bottom <= padding.y + epsilon;
+}
+
+function transformedFlowOverflow(view styles: CssComputedStyles, node: i64, box: WebLayoutBox,
+    extent: OverflowEdges, clip: Option<LayoutRect>, rtl: bool, reverseY: bool) -> OverflowEdges {
+    const border = borderOverflow(box);
+    const projected = transformedOverflow(view styles, node, box, border);
+    if (!changesOverflowBounds(border, projected)) { return extent; }
+    match clip {
+        Some(padding) {
+            // A scroll container also collects the original bounds of its in-flow children.
+            if (upstreamOfScrollOrigin(projected, padding, rtl, reverseY)) { return extent; }
+            return includeOverflow(extent, projected);
+        }
+        None { return projected; }
+    }
 }
 
 function quirksMinimumBlockSize(containing: Option<f64>, extras: f64, startMargin: f64, endMargin: f64) -> f64 {
@@ -1998,30 +2062,30 @@ export class WebBlockLayout {
         return ScrollOffset { x: x, y: y };
     }
 
-    method addPositionedOverflow(use self, node: i64) {
+    method addPositionedOverflow(use self, view styles: CssComputedStyles, node: i64) {
         const child = self.boxes.at(node);
         let ancestor = child.relativeTo;
-        const extent = borderOverflow(child);
-        let start = extent.left;
-        let end = extent.right;
-        let top = extent.top;
-        let bottom = extent.bottom;
+        const original = borderOverflow(child);
+        let bounds = transformedOverflow(view styles, node, child, original);
+        let transformed = changesOverflowBounds(original, bounds);
         let horizontal: bool = true;
         let vertical: bool = true;
         while (ancestor >= 0 && (horizontal || vertical)) {
             const parent = self.boxes.at(ancestor);
             const prior = parent.overflow;
+            if (transformed && prior.x !== WebOverflowMode.Visible && prior.y !== WebOverflowMode.Visible
+                && upstreamOfScrollOrigin(bounds, parent.padding, prior.rtl, prior.reverseY)) { return; }
             let startX = prior.startX;
             let endX = prior.endX;
             let startY = prior.startY;
             let endY = prior.endY;
             if (horizontal) {
-                startX = minimumLayoutValue(startX, start);
-                endX = maximumLayoutValue(endX, end);
+                startX = minimumLayoutValue(startX, bounds.left);
+                endX = maximumLayoutValue(endX, bounds.right);
             }
             if (vertical) {
-                startY = minimumLayoutValue(startY, top);
-                endY = maximumLayoutValue(endY, bottom);
+                startY = minimumLayoutValue(startY, bounds.top);
+                endY = maximumLayoutValue(endY, bounds.bottom);
             }
             let width = endX - parent.padding.x;
             if (prior.rtl) { width = prior.clientWidth + maximumLayoutValue(0.0, parent.padding.x - startX); }
@@ -2030,29 +2094,47 @@ export class WebBlockLayout {
             const overflow = BoxOverflow { x: prior.x, y: prior.y, width: width, height: height,
                 clientWidth: prior.clientWidth, clientHeight: prior.clientHeight, rtl: prior.rtl, reverseY: prior.reverseY,
                 startX: startX, endX: endX, startY: startY, endY: endY };
-            (use self.boxes).set(ancestor, WebLayoutBox { kind: parent.kind, relativeTo: parent.relativeTo,
+            const updated = WebLayoutBox { kind: parent.kind, relativeTo: parent.relativeTo,
                 viewportFixed: parent.viewportFixed, stickyIndex: parent.stickyIndex, border: parent.border, padding: parent.padding,
                 firstBaseline: parent.firstBaseline, lastBaseline: parent.lastBaseline,
-                content: parent.content, overflow: overflow });
+                content: parent.content, overflow: overflow };
+            (use self.boxes).set(ancestor, updated);
 
             horizontal = horizontal && prior.x === WebOverflowMode.Visible;
             vertical = vertical && prior.y === WebOverflowMode.Visible;
-            start = start + parent.border.x;
-            end = end + parent.border.x;
-            top = top + parent.border.y;
-            bottom = bottom + parent.border.y;
+            // Project the contribution into the next ancestor's coordinates.
+            const shifted = OverflowEdges { left: bounds.left + parent.border.x, right: bounds.right + parent.border.x,
+                top: bounds.top + parent.border.y, bottom: bounds.bottom + parent.border.y };
+            bounds = shifted;
+            if (horizontal && vertical) {
+                bounds = transformedOverflow(view styles, ancestor, parent, shifted);
+                transformed = transformed || changesOverflowBounds(shifted, bounds);
+            } else if (horizontal || vertical) {
+                // Project the visible portion with the clipped axis limited to the border box.
+                // An affine transform can carry that overflow onto both parent axes.
+                const clipped = borderOverflow(updated);
+                const projected = transformedOverflow(view styles, ancestor, parent, clipped);
+                if (changesOverflowBounds(clipped, projected)) {
+                    bounds = projected;
+                    transformed = true;
+                    horizontal = true;
+                    vertical = true;
+                }
+            }
             ancestor = parent.relativeTo;
         }
     }
 
-    method collectViewportArea(use self, root: i64) -> bool {
+    method collectViewportArea(use self, view styles: CssComputedStyles, root: i64) -> bool {
         let left = 0.0;
         let right = self.viewportWidth;
         let top = 0.0;
         let bottom = self.viewportHeight;
         const rootBox = self.boxes.at(root);
+        const viewport = rect(0.0, 0.0, self.viewportWidth, self.viewportHeight);
         if (!rootBox.viewportFixed) {
-            const bounds = borderOverflow(rootBox);
+            const bounds = transformedFlowOverflow(view styles, root, rootBox, borderOverflow(rootBox), Option<LayoutRect>.Some(viewport),
+                self.pageOverflow.rtl, self.pageOverflow.reverseY);
             left = minimumLayoutValue(left, bounds.left);
             right = maximumLayoutValue(right, bounds.right);
             top = minimumLayoutValue(top, bounds.top);
@@ -2060,13 +2142,18 @@ export class WebBlockLayout {
         }
         let index = 0;
         while (index < self.positioned.length()) {
-            const placed = self.boxes.at(self.positioned.at(index).node);
+            const node = self.positioned.at(index).node;
+            const placed = self.boxes.at(node);
             if (placed.kind === WebBoxKind.Block && placed.relativeTo < 0 && !placed.viewportFixed) {
-                const bounds = borderOverflow(placed);
-                left = minimumLayoutValue(left, bounds.left);
-                right = maximumLayoutValue(right, bounds.right);
-                top = minimumLayoutValue(top, bounds.top);
-                bottom = maximumLayoutValue(bottom, bounds.bottom);
+                const original = borderOverflow(placed);
+                const bounds = transformedOverflow(view styles, node, placed, original);
+                if (!changesOverflowBounds(original, bounds)
+                    || !upstreamOfScrollOrigin(bounds, viewport, self.pageOverflow.rtl, self.pageOverflow.reverseY)) {
+                    left = minimumLayoutValue(left, bounds.left);
+                    right = maximumLayoutValue(right, bounds.right);
+                    top = minimumLayoutValue(top, bounds.top);
+                    bottom = maximumLayoutValue(bottom, bounds.bottom);
+                }
             }
             index = index + 1;
         }
@@ -2236,7 +2323,7 @@ export class WebBlockLayout {
                 root: false, rtl: reference.rtl, viewportFixed: item.fixed && containing < 0, quirksFill: Option<f64>.None,
                 anchor: Option<PositionAnchor>.Some(anchor), assigned: Option<AssignedSize>.None, borderOverride: Option<BlockEdges>.None, measure: false, floats: outsideFloatContext(), floated: false, orthogonalInlineLimit: Option<f64>.None };
             const result = (use self).computeBox(view document, view styles, use text, item.node, space, item.depth, use lines);
-            if (result.kind === WebBoxKind.Block) { (use self).addPositionedOverflow(item.node); }
+            if (result.kind === WebBoxKind.Block) { (use self).addPositionedOverflow(view styles, item.node); }
             else if (result.kind === WebBoxKind.Deferred) { return false; }
             index = index + 1;
         }
@@ -2357,7 +2444,7 @@ export class WebBlockLayout {
                         else { (use self).moveBorder(root, margin, 0.0); }
                     }
                     if (!(use self).arrangePositions(view document, view styles, use text, use lines)
-                        || !(use self).collectViewportArea(root)
+                        || !(use self).collectViewportArea(view styles, root)
                         || !(use self).resolveStickyPositions(view styles)) { status = WebBoxKind.Deferred; }
                 }
             } catch (reason) {
@@ -2860,6 +2947,11 @@ function layoutBoxFlow(use layout: WebBlockLayout, view document: HtmlDocument, 
     if (values.replaced) { children = -1; }
     let y = input.y;
     const scroll = values.overflowX === WebOverflowMode.Scrollable;
+    let projectionClip = Option<LayoutRect>.None;
+    if (values.overflowX !== WebOverflowMode.Visible && values.overflowY !== WebOverflowMode.Visible) {
+        projectionClip = Option<LayoutRect>.Some(rect(values.border.left, values.border.top,
+            values.contentWidth + values.padding.left + values.padding.right, 0.0));
+    }
     if (document.name(input.node) === Bytes("button") && children >= 0
         && (values.height !== Option<f64>.None || values.minHeight > 0.0)) {
         // Ordinary buttons center their content when there is room.
@@ -2868,7 +2960,7 @@ function layoutBoxFlow(use layout: WebBlockLayout, view document: HtmlDocument, 
         const space = floatBlockSpace(input.space, origin, false, true);
         const probe = layoutBlockChildren(use layout, view document, view styles, use text, use lines,
             BlockChildRun { first: children, after: -1, depth: input.depth, x: input.x, y: y, space: space,
-                topCollapses: false, scrollInline: scroll, textBaseline: values.textBaseline, omitBlankText: false });
+                topCollapses: false, scrollInline: scroll, textBaseline: values.textBaseline, omitBlankText: false, projectionClip: projectionClip });
         const floatBottom = layout.floatClearance(origin, FloatSide.Both, y);
         (use layout).restoreFloats(first);
         if (!probe.valid) { return PositionedBlockFlow { flow: probe, y: y }; }
@@ -2879,7 +2971,7 @@ function layoutBoxFlow(use layout: WebBlockLayout, view document: HtmlDocument, 
     }
     const flow = layoutBlockChildren(use layout, view document, view styles, use text, use lines,
         BlockChildRun { first: children, after: -1, depth: input.depth, x: input.x, y: y, space: input.space,
-            topCollapses: topCollapses, scrollInline: scroll, textBaseline: values.textBaseline, omitBlankText: false });
+            topCollapses: topCollapses, scrollInline: scroll, textBaseline: values.textBaseline, omitBlankText: false, projectionClip: projectionClip });
     return PositionedBlockFlow { flow: flow, y: y };
 }
 
@@ -4033,9 +4125,12 @@ function layoutBlockChildren(use layout: WebBlockLayout, view document: HtmlDocu
                 if (placed.overflow.y === WebOverflowMode.Visible) {
                     bottom = maximumLayoutValue(bottom, placed.overflow.endY);
                 }
-                minX = minimumLayoutValue(minX, placed.border.x + left);
-                maxX = maximumLayoutValue(maxX, placed.border.x + right);
-                maxY = maximumLayoutValue(maxY, placed.border.y + bottom);
+                const extent = OverflowEdges { left: placed.border.x + left, right: placed.border.x + right,
+                    top: placed.border.y, bottom: placed.border.y + bottom };
+                const bounds = transformedFlowOverflow(view styles, child, placed, extent, input.projectionClip, childSpace.rtl, false);
+                minX = minimumLayoutValue(minX, bounds.left);
+                maxX = maximumLayoutValue(maxX, bounds.right);
+                maxY = maximumLayoutValue(maxY, bounds.bottom);
             }
         }
         child = document.next(child);
@@ -4059,7 +4154,9 @@ function placeFloatedChild(use layout: WebBlockLayout, view document: HtmlDocume
     const height = maximumLayoutValue(0.0, box.border.height + top + marginPixels(result.after));
     const outer = (use layout).placeFloat(run.space.floats, floated.band, width, height, floated.side, floated.clear);
     (use layout).moveBorder(child, outer.x + result.inlineMarginLeft, outer.y + top);
-    return Option<OverflowEdges>.Some(borderOverflow(layout.box(child)));
+    const placed = layout.box(child);
+    return Option<OverflowEdges>.Some(transformedFlowOverflow(view styles, child, placed, borderOverflow(placed),
+        run.projectionClip, run.space.rtl, false));
 }
 
 function placeBlockChild(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
@@ -5775,7 +5872,7 @@ function layoutAnonymousCell(use layout: WebBlockLayout, view document: HtmlDocu
     const y = room.y + border.top + room.shift;
     const flow = layoutBlockChildren(use layout, view document, view styles, use text, use lines,
         BlockChildRun { first: room.first, after: room.after, depth: input.depth + 1, x: x, y: y, space: space,
-            topCollapses: false, scrollInline: false, textBaseline: Option<f64>.None, omitBlankText: true });
+            topCollapses: false, scrollInline: false, textBaseline: Option<f64>.None, omitBlankText: true, projectionClip: Option<LayoutRect>.None });
     const floatBottom = layout.floatClearance(floatOrigin, FloatSide.Both, y);
     (use layout).restoreFloats(floatMark);
     if (!flow.valid) { throw -95; }
