@@ -1,3 +1,5 @@
+import { freeze } from "./bytes.aila";
+import { appendBufferI64, readI64LeAt } from "./internal/buffers.aila";
 import { BidiClass, bidiClass, bidiClassPropertyPage, scalarNeedsBidiOrdering } from "./internal/bidi-properties.aila";
 import { BidiDirection, explicitLevels, isolateInitiator, levelDirection, matchIsolates, paragraphLevel } from "./internal/bidi-embedding.aila";
 import { resolveBidiSequence } from "./internal/bidi-sequence.aila";
@@ -152,6 +154,7 @@ function reorderLine(use visual: List<i64>, view levels: List<i64>, first: i64, 
 export class BidiLine {
     levels: List<i64>;
     visual: List<i64>;
+    offset: i64;
 
     init(base: i64, view original: List<BidiClass>, view paragraphLevels: List<i64>, first: i64, last: i64) {
         if (base < 0 || base > 1 || original.length() !== paragraphLevels.length()
@@ -184,59 +187,98 @@ export class BidiLine {
         reorderLine(use visual, view levels, first, highest, lowestOdd);
         self.levels = give levels;
         self.visual = give visual;
+        self.offset = 0;
+    }
+
+    public method rebase(use self, offset: i64) {
+        if (offset < 0) { throw -22; }
+        self.offset = offset;
     }
 
     public method length(view self) -> i64 { return self.levels.length(); }
     public method level(view self, index: i64) -> i64 { return self.levels.at(index); }
     public method visualCount(view self) -> i64 { return self.visual.length(); }
-    public method logicalIndex(view self, visualIndex: i64) -> i64 { return self.visual.at(visualIndex); }
+    public method logicalIndex(view self, visualIndex: i64) -> i64 { return self.visual.at(visualIndex) + self.offset; }
+}
+
+function lineResetKind(kind: BidiClass) -> i64 {
+    if (kind === BidiClass.B || kind === BidiClass.S) { return 2; }
+    if (canResetLineLevel(kind)) { return 1; }
+    return 0;
+}
+
+record BidiParagraphData { cells: Bytes; count: i64; base: i64; }
+
+function resolveParagraph(view text: String, direction: BidiDirection) -> BidiParagraphData {
+    const length = text.byteLength();
+    const offsets = new List<i64> (length + 1);
+    const original = new List<BidiClass> (length);
+    const types = new List<BidiClass> (length);
+    const scalars = new List<i64> (length);
+    let offset = 0;
+    while (offset < length) {
+        const scalar = text.scalarAt(offset);
+        const kind = classOf(scalar);
+        (use offsets).append(offset);
+        (use original).append(kind);
+        (use scalars).append(scalar);
+        offset = offset + utf8ScalarWidth(scalar);
+        if (kind === BidiClass.B && offset < length) { throw -22; }
+    }
+    (use offsets).append(length);
+    const matching = matchIsolates(view original);
+    const base = paragraphLevel(view original, view matching, direction);
+    const levels = explicitLevels(view original, view matching, use types, base);
+    resolveSequences(view original, view scalars, view matching, view levels, use types, base);
+    resolveImplicit(view types, use levels);
+    // Ten low bits retain the resolved level and the kind of L1 reset.
+    // The terminal entry only contains the final byte offset.
+    const cells = Buffer.bytes(offsets.length() * 8);
+    let index = 0;
+    while (index < levels.length()) {
+        appendBufferI64(use cells, offsets.at(index) * 1024 + (levels.at(index) + 1) * 4 + lineResetKind(original.at(index)));
+        index = index + 1;
+    }
+    appendBufferI64(use cells, length * 1024);
+    return BidiParagraphData { cells: freeze(give cells), count: levels.length(), base: base };
 }
 
 // The paragraph keeps logical scalar indices and UTF-8 byte positions.
 // A paragraph separator, if present, must be the last scalar.
 export class BidiParagraph {
-    offsets: List<i64>;
-    original: List<BidiClass>;
-    levels: List<i64>;
+    cells: Bytes;
+    count: i64;
     base: i64;
 
     init(view text: String, direction: BidiDirection) {
-        const length = text.byteLength();
-        const offsets = new List<i64> (length + 1);
-        const original = new List<BidiClass> (length);
-        const types = new List<BidiClass> (length);
-        const scalars = new List<i64> (length);
-        let offset = 0;
-        while (offset < length) {
-            const scalar = text.scalarAt(offset);
-            const kind = classOf(scalar);
-            (use offsets).append(offset);
-            (use original).append(kind);
-            (use scalars).append(scalar);
-            offset = offset + utf8ScalarWidth(scalar);
-            if (kind === BidiClass.B && offset < length) { throw -22; }
-        }
-        (use offsets).append(length);
-        const matching = matchIsolates(view original);
-        const base = paragraphLevel(view original, view matching, direction);
-        const levels = explicitLevels(view original, view matching, use types, base);
-        resolveSequences(view original, view scalars, view matching, view levels, use types, base);
-        resolveImplicit(view types, use levels);
-        self.offsets = give offsets;
-        self.original = give original;
-        self.levels = give levels;
-        self.base = base;
+        const data = resolveParagraph(view text, direction);
+        self.cells = data.cells;
+        self.count = data.count;
+        self.base = data.base;
     }
 
-    public method length(view self) -> i64 { return self.original.length(); }
-    public method resolvedLevel(view self, index: i64) -> i64 { return self.levels.at(index); }
-    public method byteOffset(view self, index: i64) -> i64 { return self.offsets.at(index); }
+    public method reset(use self, view text: String, direction: BidiDirection) {
+        const data = resolveParagraph(view text, direction);
+        self.cells = data.cells;
+        self.count = data.count;
+        self.base = data.base;
+    }
+
+    public method length(view self) -> i64 { return self.count; }
+    public method resolvedLevel(view self, index: i64) -> i64 {
+        if (index < 0 || index >= self.count) { throw -34; }
+        return (readI64LeAt(self.cells, index * 8) % 1024) / 4 - 1;
+    }
+    public method byteOffset(view self, index: i64) -> i64 {
+        if (index < 0 || index > self.count) { throw -34; }
+        return readI64LeAt(self.cells, index * 8) / 1024;
+    }
     public method scalarIndex(view self, byteOffset: i64) -> i64 {
         let first = 0;
-        let last = self.offsets.length();
+        let last = self.count + 1;
         while (first < last) {
             const middle = (first + last) / 2;
-            const offset = self.offsets.at(middle);
+            const offset = self.byteOffset(middle);
             if (offset === byteOffset) { return middle; }
             if (offset < byteOffset) { first = middle + 1; }
             else { last = middle; }
@@ -245,6 +287,22 @@ export class BidiParagraph {
     }
     public method baseLevel(view self) -> i64 { return self.base; }
     public method line(view self, first: i64, last: i64) -> BidiLine {
-        return new BidiLine(self.base, view self.original, view self.levels, first, last);
+        if (first < 0 || last < first || last > self.count) { throw -22; }
+        const original = new List<BidiClass>(last - first);
+        const levels = new List<i64>(last - first);
+        let index = first;
+        while (index < last) {
+            const entry = readI64LeAt(self.cells, index * 8);
+            const flag = entry % 4;
+            let kind = BidiClass.L;
+            if (flag === 2) { kind = BidiClass.B; }
+            else if (flag === 1) { kind = BidiClass.WS; }
+            (use original).append(kind);
+            (use levels).append((entry % 1024) / 4 - 1);
+            index = index + 1;
+        }
+        const line = new BidiLine(self.base, view original, view levels, 0, last - first);
+        (use line).rebase(first);
+        return give line;
     }
 }

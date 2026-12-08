@@ -1,6 +1,7 @@
 import { appendByte, appendBytes, appendBytesRange, byteAt, byteLength, freeze } from "std/bytes";
+import { BidiDirection, BidiParagraph, needsBidiOrdering } from "std/bidi";
 import { LineBreaks } from "std/line-break";
-import { decodeUtf8 } from "std/string";
+import { String, decodeUtf8 } from "std/string";
 import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
 import { htmlAsciiEqual, htmlSpace } from "../html/input.aila";
 import { CssComputedStyles, CssLineHeightKind } from "../style/computed.aila";
@@ -9,11 +10,20 @@ import { finiteLayoutValue, maximumLayoutValue, minimumLayoutValue } from "./len
 import { layoutPixelsOr } from "./position.aila";
 
 record TextMeasurement { width: f64; height: f64; baseline: f64; fontAscent: f64; fontDescent: f64; }
+record TextShapingRange { source: Bytes; direction: BidiDirection; first: i64; last: i64; hyphen: bool; }
+
+function noShapingRange() -> TextShapingRange {
+    return TextShapingRange { source: Bytes(""), direction: BidiDirection.LeftToRight, first: 0, last: 0, hyphen: false };
+}
 
 export class WebTextMeasurement {
     value: TextMeasurement;
+    shaping: TextShapingRange;
 
-    init() { self.value = TextMeasurement { width: 0.0, height: 0.0, baseline: 0.0, fontAscent: 0.0, fontDescent: 0.0 }; }
+    init() {
+        self.value = TextMeasurement { width: 0.0, height: 0.0, baseline: 0.0, fontAscent: 0.0, fontDescent: 0.0 };
+        self.shaping = noShapingRange();
+    }
 
     // The font's natural line height and baseline use CSS pixels.
     public method set(use self, width: f64, height: f64, baseline: f64) {
@@ -32,6 +42,8 @@ export class WebTextMeasurement {
     }
 
     public method values(view self) -> TextMeasurement { return self.value; }
+    public method shapingRange(view self) -> TextShapingRange { return self.shaping; }
+    public method setShapingRange(use self, range: TextShapingRange) { self.shaping = range; }
 }
 
 export protocol WebTextMeasurer {
@@ -47,6 +59,7 @@ impl WebTextMeasurer for UnavailableWebText;
 
 record WebLineFragment {
     owner: i64; styleNode: i64; text: Bytes; x: f64; y: f64; width: f64; height: f64; baseline: f64;
+    shaping: TextShapingRange;
 }
 record WebInlineFragment {
     owner: i64; node: i64; x: f64; y: f64; width: f64; height: f64; starts: bool; ends: bool;
@@ -56,6 +69,9 @@ record InlineSpace { owner: i64; x: f64; y: f64; width: f64; recordLines: bool; 
 record InlineBaselines { first: Option<f64>; last: Option<f64>; }
 record InlineResult { valid: bool; height: f64; start: f64; end: f64; baselines: InlineBaselines; }
 record InlineWidths { valid: bool; minimum: f64; maximum: f64; }
+record InlineTextSpan { first: i64; last: i64; hyphen: bool; }
+record InlineParagraph { first: i64; next: i64; source: Bytes; direction: BidiDirection; rtl: bool; }
+record InlineBidiMode { direction: BidiDirection; override: bool; }
 export enum InlineAlignment { Left, Center, Right, Deferred }
 
 function isBreak(view document: HtmlDocument, view styles: CssComputedStyles, node: i64) -> bool {
@@ -175,8 +191,12 @@ export function boundInlineBaselines(baselines: InlineBaselines, height: f64) ->
 }
 
 export function inlineAlignment(view styles: CssComputedStyles, owner: i64) -> InlineAlignment {
-    const value = styles.propertyValue(owner, Bytes("text-align"));
     const rtl = htmlAsciiEqual(styles.propertyValue(owner, Bytes("direction")), Bytes("rtl"));
+    return inlineAlignmentForDirection(view styles, owner, rtl);
+}
+
+function inlineAlignmentForDirection(view styles: CssComputedStyles, owner: i64, rtl: bool) -> InlineAlignment {
+    const value = styles.propertyValue(owner, Bytes("text-align"));
     if (htmlAsciiEqual(value, Bytes("center"))) { return InlineAlignment.Center; }
     if (htmlAsciiEqual(value, Bytes("left")) || (htmlAsciiEqual(value, Bytes("start")) && !rtl)
         || (htmlAsciiEqual(value, Bytes("end")) && rtl)) { return InlineAlignment.Left; }
@@ -200,14 +220,76 @@ export function inlineTextSlice(text: Bytes, first: i64, last: i64, softHyphen: 
     return cssSlice(text, first, last);
 }
 
-function lineText(input: InlineInput, start: i64, end: i64, forced: bool) -> Bytes {
+function inlineTextSpan(input: InlineInput, start: i64, end: i64, forced: bool) -> InlineTextSpan {
     let first = start;
     let last = end;
     if (input.collapse) {
         while (first < last && byteAt(input.text, first) === 32) { first = first + 1; }
         while (first < last && byteAt(input.text, last - 1) === 32) { last = last - 1; }
     }
-    return inlineTextSlice(input.text, first, last, !forced && last === end);
+    const hyphen = !forced && last === end && last - first >= 2
+        && byteAt(input.text, last - 2) === 0xc2 && byteAt(input.text, last - 1) === 0xad;
+    return InlineTextSpan { first: first, last: last, hyphen: hyphen };
+}
+
+function paragraphBidiMode(view styles: CssComputedStyles, node: i64) -> InlineBidiMode {
+    const unicode = styles.propertyValue(node, Bytes("unicode-bidi"));
+    let direction = BidiDirection.LeftToRight;
+    if (htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("rtl"))) { direction = BidiDirection.RightToLeft; }
+    if (htmlAsciiEqual(unicode, Bytes("plaintext"))) { direction = BidiDirection.Auto; }
+    return InlineBidiMode { direction: direction, override: htmlAsciiEqual(unicode, Bytes("bidi-override"))
+        || htmlAsciiEqual(unicode, Bytes("isolate-override")) };
+}
+
+function emptyParagraph(direction: BidiDirection) -> InlineParagraph {
+    return InlineParagraph { first: 0, next: 0, source: Bytes(""), direction: direction, rtl: direction === BidiDirection.RightToLeft };
+}
+
+function inlineParagraph(input: InlineInput, view text: String, view breaks: LineBreaks, start: i64, boundary: i64,
+    mode: InlineBidiMode) -> InlineParagraph {
+    let stop = boundary;
+    while (stop < breaks.count() - 1) {
+        if (breaks.mandatory(stop)) {
+            const separator = text.scalarAt(breaks.contentEnd(stop));
+            // These mandatory line breaks fall outside bidi class B.
+            if (separator !== 0x000b && separator !== 0x000c && separator !== 0x2028) { break; }
+        }
+        stop = stop + 1;
+    }
+    const direction = mode.direction;
+    const end = breaks.contentEnd(stop);
+    let source = Bytes("");
+    let first = start;
+    if (mode.override) {
+        // U+202D is LRO and U+202E is RLO. The paragraph end closes the override.
+        const bytes = Buffer.bytes(3 + end - start);
+        appendByte(use bytes, 0xe2);
+        appendByte(use bytes, 0x80);
+        if (direction === BidiDirection.RightToLeft) { appendByte(use bytes, 0xae); }
+        else { appendByte(use bytes, 0xad); }
+        appendBytesRange(use bytes, input.text, start, end - start);
+        source = freeze(give bytes);
+        first = first - 3;
+    } else { source = cssSlice(input.text, start, end); }
+    let rtl: bool = direction === BidiDirection.RightToLeft;
+    if (direction === BidiDirection.Auto) {
+        const decoded = decodeUtf8(source);
+        const paragraph = new BidiParagraph(view decoded, direction);
+        rtl = paragraph.baseLevel() === 1;
+    }
+    return InlineParagraph { first: first, next: breaks.at(stop), source: source, direction: direction, rtl: rtl };
+}
+
+function inlineShapingRange(paragraph: InlineParagraph, span: InlineTextSpan) -> TextShapingRange {
+    if (paragraph.source === Bytes("")) { return noShapingRange(); }
+    return TextShapingRange { source: paragraph.source, direction: paragraph.direction,
+        first: span.first - paragraph.first, last: span.last - paragraph.first, hyphen: span.hyphen };
+}
+
+function measureInlineSpan(use measurer: WebTextMeasurer, use result: WebTextMeasurement, view styles: CssComputedStyles,
+    owner: i64, text: Bytes, shaping: TextShapingRange) -> bool {
+    (use result).setShapingRange(shaping);
+    return (use measurer).measure(use result, view styles, owner, text);
 }
 
 export function supportsInlineText(view styles: CssComputedStyles, owner: i64) -> bool {
@@ -230,26 +312,34 @@ export function intrinsicInlineWidths(use measurer: WebTextMeasurer, view styles
     const decoded = decodeUtf8(input.text);
     const breaks = new LineBreaks(view decoded);
     const metrics = new WebTextMeasurement();
+    const mode = paragraphBidiMode(view styles, owner);
+    const contextual = mode.direction !== BidiDirection.LeftToRight || mode.override || needsBidiOrdering(view decoded);
+    let paragraph = emptyParagraph(mode.direction);
     let minimum = 0.0;
     let maximum = 0.0;
     let lineStart = 0;
     let segmentStart = 0;
     let index = 0;
     while (index < breaks.count()) {
+        if (contextual && lineStart === paragraph.next) {
+            paragraph = inlineParagraph(input, view decoded, view breaks, lineStart, index, mode);
+        }
         const end = breaks.contentEnd(index);
         const mandatory = breaks.mandatory(index);
         if (input.wrap) {
-            const segment = lineText(input, segmentStart, end, mandatory);
+            const span = inlineTextSpan(input, segmentStart, end, mandatory);
+            const segment = inlineTextSlice(input.text, span.first, span.last, span.hyphen);
             if (byteLength(segment) > 0) {
-                if (!(use measurer).measure(use metrics, view styles, owner, segment)) { return failed; }
+                if (!measureInlineSpan(use measurer, use metrics, view styles, owner, segment, inlineShapingRange(paragraph, span))) { return failed; }
                 minimum = maximumLayoutValue(minimum, metrics.values().width);
             }
             segmentStart = breaks.at(index);
         }
         if (mandatory) {
-            const line = lineText(input, lineStart, end, true);
+            const span = inlineTextSpan(input, lineStart, end, true);
+            const line = inlineTextSlice(input.text, span.first, span.last, span.hyphen);
             if (byteLength(line) > 0) {
-                if (!(use measurer).measure(use metrics, view styles, owner, line)) { return failed; }
+                if (!measureInlineSpan(use measurer, use metrics, view styles, owner, line, inlineShapingRange(paragraph, span))) { return failed; }
                 maximum = maximumLayoutValue(maximum, metrics.values().width);
             }
             lineStart = breaks.at(index);
@@ -304,33 +394,42 @@ export class WebInlineLines {
         const strut = result.values();
         const height = layoutPixelsOr(lineHeight, strut.height);
         const baseline = strut.baseline + (height - strut.height) / 2.0;
-        const rtl = htmlAsciiEqual(styles.propertyValue(owner, Bytes("direction")), Bytes("rtl"));
         let minX = area.x;
         let maxX = area.x;
         let y = area.y;
         const decoded = decodeUtf8(input.text);
         const breaks = new LineBreaks(view decoded);
+        const mode = paragraphBidiMode(view styles, owner);
+        const contextual = mode.direction !== BidiDirection.LeftToRight || mode.override || needsBidiOrdering(view decoded);
+        let paragraph = emptyParagraph(mode.direction);
         let next = 0;
         let start = 0;
         const size = byteLength(input.text);
         while (start < size) {
+            if (contextual && start === paragraph.next) {
+                paragraph = inlineParagraph(input, view decoded, view breaks, start, next, mode);
+            }
             let selected = -1;
             let width = 0.0;
             let content = Bytes("");
+            let shaping = noShapingRange();
             let candidate = next;
             while (candidate < breaks.count()) {
                 const forced = breaks.mandatory(candidate);
                 if (forced || input.wrap) {
-                    const text = lineText(input, start, breaks.contentEnd(candidate), forced);
+                    const span = inlineTextSpan(input, start, breaks.contentEnd(candidate), forced);
+                    const text = inlineTextSlice(input.text, span.first, span.last, span.hyphen);
+                    const run = inlineShapingRange(paragraph, span);
                     let measured = 0.0;
                     if (byteLength(text) !== 0) {
-                        if (!(use measurer).measure(use result, view styles, owner, text)) { return failed; }
+                        if (!measureInlineSpan(use measurer, use result, view styles, owner, text, run)) { return failed; }
                         measured = result.values().width;
                     }
                     if (selected >= 0 && measured > area.width) { break; }
                     selected = candidate;
                     width = measured;
                     content = text;
+                    shaping = run;
                     if (forced || measured > area.width) { break; }
                 }
                 candidate = candidate + 1;
@@ -338,14 +437,16 @@ export class WebInlineLines {
             // On overlong lines, align at the logical start of the container.
             let offset = 0.0;
             const free = area.width - width;
+            let alignment = align;
+            if (mode.direction === BidiDirection.Auto) { alignment = inlineAlignmentForDirection(view styles, owner, paragraph.rtl); }
             if (free < 0.0) {
-                if (rtl) { offset = free; }
-            } else if (align === InlineAlignment.Center) { offset = free / 2.0; }
-            else if (align === InlineAlignment.Right) { offset = free; }
+                if (paragraph.rtl) { offset = free; }
+            } else if (alignment === InlineAlignment.Center) { offset = free / 2.0; }
+            else if (alignment === InlineAlignment.Right) { offset = free; }
             const x = area.x + offset;
             if (area.recordLines) {
                 (use self).appendRun(WebLineFragment { owner: owner, styleNode: owner, text: content, x: x, y: y, width: width,
-                    height: height, baseline: baseline });
+                    height: height, baseline: baseline, shaping: shaping });
             }
             minX = minimumLayoutValue(minX, x);
             maxX = maximumLayoutValue(maxX, x + width);
@@ -364,7 +465,7 @@ export class WebInlineLines {
 
 export function inlineRun(owner: i64, styleNode: i64, text: Bytes, area: InlineSpace, height: f64, baseline: f64) -> WebLineFragment {
     return WebLineFragment { owner: owner, styleNode: styleNode, text: text,
-        x: area.x, y: area.y, width: area.width, height: height, baseline: baseline };
+        x: area.x, y: area.y, width: area.width, height: height, baseline: baseline, shaping: noShapingRange() };
 }
 
 export function inlineBoxFragment(owner: i64, node: i64, area: InlineSpace, height: f64, starts: bool, ends: bool) -> WebInlineFragment {
