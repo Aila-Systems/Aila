@@ -1,15 +1,17 @@
 import { appendByte, byteAt, byteLength, freeze } from "std/bytes";
 import { BidiDirection, needsBidiOrdering } from "std/bidi";
+import { GraphemeBoundaries } from "std/grapheme";
 import { LineBreaks, allowsInlineObjectBreak } from "std/line-break";
 import { String, StringBuilder, decodeUtf8 } from "std/string";
+import { UnicodeVerticalOrientation, graphemeVerticalOrientation } from "std/vertical-orientation";
 import { UnicodeCaseLanguage, UnicodeTextCase, UnicodeTextTransformer, unicodeTextTransform } from "std/text-case";
 import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
 import { htmlAsciiEqual, htmlOnlySpace, htmlSpace } from "../html/input.aila";
 import { CssComputedStyles } from "../style/computed.aila";
 import { cssFlow, cssFlowBlockReversed, cssFlowInlineReversed } from "../style/flow.aila";
-import { InlineAlignment, WebInlineLines, WebTextMeasurement, WebTextMeasurer,
-    inlineAlignment, inlineAlignmentForDirection, inlineBoxFragment, inlineParagraphBreak, inlineRun, inlineShapedRun,
-    inlineSibling, inlineSpace, inlineTextSlice, paragraphBidiMode, supportsInlineText } from "./inline.aila";
+import { InlineAlignment, WebInlineLines, WebLineTurn, WebTextMeasurement, WebTextMeasurer,
+    inlineAlignment, inlineAlignmentForDirection, inlineBoxFragment, inlineParagraphBreak, inlineShapedRun,
+    inlineSibling, inlineSpace, inlineTextSlice, noShapingRange, paragraphBidiMode, supportsInlineText } from "./inline.aila";
 import { anonymousTableEnd } from "./table.aila";
 import { activeTextTransform, appendRenderedText } from "./text-transform.aila";
 import { InlineBidiContext, inlineBidiCodes } from "./inline-bidi.aila";
@@ -19,6 +21,7 @@ import { layoutPixelsOr, relativeInset } from "./position.aila";
 import { replacedElement } from "./replaced.aila";
 
 enum InlinePieceKind { Text, Opening, Closing, Atomic }
+enum InlineOrientation { Sideways, Mixed, Upright }
 enum InlineWidthMode { Layout, Minimum, Maximum }
 export enum InlineAtomAlignment { Baseline, Top, Bottom }
 
@@ -36,9 +39,9 @@ record InlineScope {
     node: i64; parent: i64; empty: bool;
     ascent: f64; descent: f64; fontAscent: f64; fontDescent: f64;
     left: f64; right: f64; marginLeft: f64; marginRight: f64; top: f64; bottom: f64;
-    shift: InlineShift;
+    shift: InlineShift; orientation: InlineOrientation; paintBaseline: f64;
 }
-record InlinePiece { kind: InlinePieceKind; scope: i64; start: i64; end: i64; atom: i64; }
+record InlinePiece { kind: InlinePieceKind; scope: i64; start: i64; end: i64; atom: i64; upright: bool; }
 record InlineScopeOrder {
     start: i64; end: i64; opening: i64; openingExtra: i64; closing: i64; closingExtra: i64; rtl: bool;
 }
@@ -78,6 +81,24 @@ record InlineAtom {
 
 function skipInlineBox(view styles: CssComputedStyles, node: i64) -> bool {
     return htmlAsciiEqual(styles.propertyValue(node, Bytes("display")), Bytes("none"));
+}
+
+function inlineOrientation(view styles: CssComputedStyles, node: i64, writing: Bytes) -> InlineOrientation {
+    if (writing !== Bytes("vertical-rl") && writing !== Bytes("vertical-lr")) { return InlineOrientation.Sideways; }
+    const orientation = styles.propertyValue(node, Bytes("text-orientation"));
+    if (orientation === Bytes("upright")) { return InlineOrientation.Upright; }
+    if (orientation === Bytes("sideways")) { return InlineOrientation.Sideways; }
+    return InlineOrientation.Mixed;
+}
+
+function paintBaseline(box: InlineScope, upright: bool) -> f64 {
+    if (upright) { return (box.ascent + box.descent) / 2.0; }
+    return box.paintBaseline;
+}
+
+function textTurn(upright: bool) -> WebLineTurn {
+    if (upright) { return WebLineTurn.Upright; }
+    return WebLineTurn.None;
 }
 
 function inlineOutOfFlow(view styles: CssComputedStyles, node: i64) -> bool {
@@ -348,12 +369,19 @@ export class StyledInlineParagraph {
     direction: BidiDirection;
     contextual: bool;
     transformsText: bool;
+    orientGlyphs: bool;
 
     init(context: InlineContext, extent: InlineExtent, mode: InlineWhitespace, alignment: InlineAlignment) {
         self.context = context;
         self.scopes = new List<InlineScope>(extent.scopes);
         self.ordering = new List<InlineScopeOrder>(extent.scopes);
-        self.pieces = new List<InlinePiece>(extent.pieces);
+        let bidiCapacity = extent.bytes;
+        if (extent.transform) { bidiCapacity = bidiCapacity * 3; }
+        let pieceCapacity = extent.pieces;
+        if (context.writing === Bytes("vertical-rl") || context.writing === Bytes("vertical-lr")) {
+            pieceCapacity = pieceCapacity + bidiCapacity;
+        }
+        self.pieces = new List<InlinePiece>(pieceCapacity);
         self.atoms = new List<InlineAtom>(extent.atoms);
         self.positioned = new List<InlinePosition>(extent.positioned);
         self.text = Bytes("");
@@ -363,12 +391,11 @@ export class StyledInlineParagraph {
         self.seen = new List<i64>(extent.scopes);
         self.stamp = 0;
         self.byteCapacity = extent.bytes;
-        let bidiCapacity = extent.bytes;
-        if (extent.transform) { bidiCapacity = bidiCapacity * 3; }
         self.bidi = new InlineBidiContext(bidiCapacity + 5 * extent.scopes);
         self.direction = BidiDirection.LeftToRight;
         self.contextual = false;
         self.transformsText = extent.transform;
+        self.orientGlyphs = false;
     }
 
     public method atomCount(view self) -> i64 { return self.atoms.length(); }
@@ -402,18 +429,24 @@ export class StyledInlineParagraph {
     method addScope(use self, use measurer: WebTextMeasurer, view styles: CssComputedStyles, node: i64, parent: i64, offset: i64) -> i64 io {
         const container = self.context;
         const vertical = container.writing !== Bytes("horizontal-tb");
-        const typographicVertical = container.writing === Bytes("vertical-rl") || container.writing === Bytes("vertical-lr");
-        if (typographicVertical && styles.propertyValue(node, Bytes("text-orientation")) !== Bytes("sideways")) { throw -95; }
+        const orientation = inlineOrientation(view styles, node, container.writing);
+        const dominant = inlineOrientation(view styles, container.owner, container.writing);
+        self.orientGlyphs = self.orientGlyphs || orientation !== InlineOrientation.Sideways;
         const metrics = new WebTextMeasurement();
         if (!supportsInlineText(view styles, node) || !(use measurer).measure(use metrics, view styles, node, Bytes(""))) { throw -95; }
         const font = metrics.values();
         const css = styles.fontMetrics(node);
         const specified = styles.lineHeightPixels(node);
         const height = layoutPixelsOr(specified, font.height);
-        let ascent = font.baseline + (height - font.height) / 2.0;
+        const paintBaseline = font.baseline + (height - font.height) / 2.0;
+        let ascent = paintBaseline;
         let fontAscent = font.fontAscent;
         let fontDescent = font.fontDescent;
-        if (container.writing === Bytes("vertical-lr")) {
+        if (dominant !== InlineOrientation.Sideways) {
+            ascent = height / 2.0;
+            fontAscent = (font.fontAscent + font.fontDescent) / 2.0;
+            fontDescent = fontAscent;
+        } else if (container.writing === Bytes("vertical-lr")) {
             // Clockwise glyphs stay aligned to their alphabetic baseline as the lines stack to the right.
             ascent = height - ascent;
             fontAscent = font.fontDescent;
@@ -482,9 +515,10 @@ export class StyledInlineParagraph {
         const index = self.scopes.length();
         (use self.scopes).append(InlineScope { node: node, parent: parent, empty: false, ascent: ascent, descent: height - ascent,
             fontAscent: fontAscent, fontDescent: fontDescent,
-            left: left, right: right, top: top, bottom: bottom, marginLeft: marginLeft, marginRight: marginRight, shift: shift });
+            left: left, right: right, top: top, bottom: bottom, marginLeft: marginLeft, marginRight: marginRight, shift: shift,
+            orientation: orientation, paintBaseline: paintBaseline });
         const codes = inlineBidiCodes(view styles, node, parent < 0);
-        const rtl = htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("rtl"));
+        const rtl = orientation !== InlineOrientation.Upright && htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("rtl"));
         self.contextual = self.contextual || rtl || codes.first !== 0;
         (use self.ordering).append(InlineScopeOrder { start: offset, end: offset, opening: codes.first,
             openingExtra: codes.second, closing: codes.third, closingExtra: codes.fourth, rtl: rtl });
@@ -502,9 +536,9 @@ export class StyledInlineParagraph {
             (use self.scopes).set(scope, InlineScope { node: item.node, parent: item.parent, empty: true,
                 ascent: item.ascent, descent: item.descent, fontAscent: item.fontAscent, fontDescent: item.fontDescent,
                 left: item.left, right: item.right, marginLeft: item.marginLeft, marginRight: item.marginRight,
-                top: item.top, bottom: item.bottom, shift: item.shift });
+                top: item.top, bottom: item.bottom, shift: item.shift, orientation: item.orientation, paintBaseline: item.paintBaseline });
         }
-        (use self.pieces).append(InlinePiece { kind: InlinePieceKind.Closing, scope: scope, start: offset, end: offset, atom: -1 });
+        (use self.pieces).append(InlinePiece { kind: InlinePieceKind.Closing, scope: scope, start: offset, end: offset, atom: -1, upright: false });
     }
 
     method appendText(use self, scope: i64, start: i64, end: i64) {
@@ -512,11 +546,11 @@ export class StyledInlineParagraph {
         if (index >= 0) {
             const last = self.pieces.at(index);
             if (last.kind === InlinePieceKind.Text && last.scope === scope && last.end === start) {
-                (use self.pieces).set(index, InlinePiece { kind: InlinePieceKind.Text, scope: scope, start: last.start, end: end, atom: -1 });
+                (use self.pieces).set(index, InlinePiece { kind: InlinePieceKind.Text, scope: scope, start: last.start, end: end, atom: -1, upright: false });
                 return;
             }
         }
-        (use self.pieces).append(InlinePiece { kind: InlinePieceKind.Text, scope: scope, start: start, end: end, atom: -1 });
+        (use self.pieces).append(InlinePiece { kind: InlinePieceKind.Text, scope: scope, start: start, end: end, atom: -1, upright: false });
     }
 
     method appendAtom(use self, view document: HtmlDocument, view styles: CssComputedStyles, use bytes: Buffer<Byte>,
@@ -526,7 +560,7 @@ export class StyledInlineParagraph {
         appendByte(use bytes, 0xbf);
         appendByte(use bytes, 0xbc);
         (use self.pieces).append(InlinePiece { kind: InlinePieceKind.Atomic, scope: scope, start: offset, end: offset + 3,
-            atom: self.atoms.length() });
+            atom: self.atoms.length(), upright: false });
         const box = inlineAtomBox(0.0, 0.0, inlineAtomMargins(0.0, 0.0, 0.0, 0.0), 0.0, InlineAtomAlignment.Baseline);
         let direction = BidiDirection.Auto;
         if (rangeEnd === node && replacedElement(view document, node)
@@ -583,7 +617,7 @@ export class StyledInlineParagraph {
                     openingExtra: order.openingExtra, closing: order.closing, closingExtra: order.closingExtra, rtl: order.rtl });
             }
             (use self.pieces).set(index, InlinePiece { kind: piece.kind, scope: piece.scope, start: start,
-                end: target.byteLength(), atom: piece.atom });
+                end: target.byteLength(), atom: piece.atom, upright: false });
             index = index + 1;
         }
         while (positioned < self.positioned.length()) {
@@ -596,10 +630,72 @@ export class StyledInlineParagraph {
         self.text = text.toBytes();
     }
 
+    method orientText(use self) {
+        const decoded = decodeUtf8(self.text);
+        const breaks = new GraphemeBoundaries(view decoded);
+        const count = self.pieces.length();
+        const oriented = new List<InlinePiece>(count + breaks.count());
+        const pieceIndex = new List<i64>(count + 1);
+        let grapheme = 0;
+        let index = 0;
+        while (index < count) {
+            const piece = self.pieces.at(index);
+            const mode = self.scopes.at(piece.scope).orientation;
+            (use pieceIndex).append(oriented.length());
+            index = index + 1;
+            if (piece.kind !== InlinePieceKind.Text || mode === InlineOrientation.Sideways) {
+                (use oriented).append(piece);
+                continue;
+            }
+            while (grapheme < breaks.count() && breaks.at(grapheme + 1) <= piece.start) { grapheme = grapheme + 1; }
+            let first = piece.start;
+            let end = first;
+            while (end < piece.end) {
+                const graphemeEnd = breaks.at(grapheme + 1);
+                let last = graphemeEnd;
+                if (piece.end < last) { last = piece.end; }
+                let upright = mode === InlineOrientation.Upright;
+                if (!upright) {
+                    upright = graphemeVerticalOrientation(view decoded, breaks.at(grapheme), graphemeEnd) !== UnicodeVerticalOrientation.Rotated;
+                }
+                if (upright) {
+                    if (end > first) {
+                        (use oriented).append(InlinePiece { kind: piece.kind, scope: piece.scope, start: first, end: end, atom: -1, upright: false });
+                    }
+                    (use oriented).append(InlinePiece { kind: piece.kind, scope: piece.scope, start: end, end: last, atom: -1, upright: true });
+                    first = last;
+                }
+                end = last;
+                if (end === graphemeEnd) { grapheme = grapheme + 1; }
+            }
+            if (end > first) {
+                (use oriented).append(InlinePiece { kind: piece.kind, scope: piece.scope, start: first, end: end, atom: -1, upright: false });
+            }
+        }
+        (use pieceIndex).append(oriented.length());
+        index = 0;
+        while (index < self.positioned.length()) {
+            const mark = self.positioned.at(index);
+            (use self.positioned).set(index, InlinePosition { node: mark.node, offset: mark.offset,
+                beforePiece: pieceIndex.at(mark.beforePiece), block: mark.block, fixed: mark.fixed, placed: false, x: 0.0, y: 0.0 });
+            index = index + 1;
+        }
+        (use self.pieces).clear();
+        index = 0;
+        while (index < oriented.length()) {
+            (use self.pieces).append(oriented.at(index));
+            index = index + 1;
+        }
+    }
+
     public method build(use self, view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
         first: i64, next: i64) -> bool io {
         if (!self.mode.valid || self.alignment === InlineAlignment.Deferred) { return false; }
         self.direction = paragraphBidiMode(view styles, self.context.owner).direction;
+        if (inlineOrientation(view styles, self.context.owner, self.context.writing) === InlineOrientation.Upright) {
+            self.direction = BidiDirection.LeftToRight;
+            self.alignment = inlineAlignmentForDirection(view styles, self.context.owner, false);
+        }
         self.contextual = self.direction !== BidiDirection.LeftToRight;
         const bytes = Buffer.bytes(self.byteCapacity);
         try {
@@ -643,7 +739,7 @@ export class StyledInlineParagraph {
                         }
                         const opened = (use self).addScope(use text, view styles, node, scope, cursor.offset);
                         (use self.pieces).append(InlinePiece { kind: InlinePieceKind.Opening, scope: opened,
-                            start: cursor.offset, end: cursor.offset, atom: -1 });
+                            start: cursor.offset, end: cursor.offset, atom: -1, upright: false });
                         if (document.firstChild(node) >= 0) {
                             scope = opened;
                             depth = depth + 1;
@@ -669,6 +765,7 @@ export class StyledInlineParagraph {
         const input = freeze(give bytes);
         if (self.transformsText) { (use self).transformText(view document, view styles, input); }
         else { self.text = input; }
+        if (self.orientGlyphs) { (use self).orientText(); }
         if (!self.contextual) {
             const decoded = decodeUtf8(self.text);
             self.contextual = needsBidiOrdering(view decoded);
@@ -782,7 +879,11 @@ export class StyledInlineParagraph {
             let last = piece.end;
             if (first < start) { first = start; }
             if (last > end) { last = end; }
-            if (last > first) { (use self.bidi).addText(use output, self.text, view decoded, index, first, last); }
+            if (last > first) {
+                if (self.scopes.at(piece.scope).orientation === InlineOrientation.Upright) {
+                    (use self.bidi).addObject(use output, index, first, last - first, BidiDirection.LeftToRight);
+                } else { (use self.bidi).addText(use output, self.text, view decoded, index, first, last); }
+            }
         } else if (piece.kind === InlinePieceKind.Atomic) {
             if (piece.start >= start && piece.end <= end) {
                 const atom = self.atoms.at(piece.atom);
@@ -864,6 +965,7 @@ export class StyledInlineParagraph {
                 if (piece.kind === InlinePieceKind.Text && !self.contextual) {
                     const content = self.pieceText(piece, range);
                     if (byteLength(content) !== 0) {
+                        (use measure).setUpright(piece.upright);
                         if (!(use text).measure(use measure, view styles, self.scopes.at(piece.scope).node, content)) {
                             return LineMetrics { valid: false, solid: false, width: 0.0, ascent: 0.0, descent: 0.0, firstPiece: 0, endPiece: 0 };
                         }
@@ -912,7 +1014,9 @@ export class StyledInlineParagraph {
                 if (self.pieces.at(part.piece).kind === InlinePieceKind.Text && part.last > part.first) {
                     const hyphen = self.bidiHyphen(part.first, part.last, range);
                     const content = self.bidi.textForPart(use measure, self.text, part, hyphen);
-                    if (!(use text).measure(use measure, view styles, self.scopes.at(self.pieces.at(part.piece).scope).node, content)) {
+                    const piece = self.pieces.at(part.piece);
+                    (use measure).setUpright(piece.upright);
+                    if (!(use text).measure(use measure, view styles, self.scopes.at(piece.scope).node, content)) {
                         return LineMetrics { valid: false, solid: false, width: 0.0, ascent: 0.0, descent: 0.0, firstPiece: 0, endPiece: 0 };
                     }
                     width = width + measure.values().width;
@@ -1195,11 +1299,12 @@ export class StyledInlineParagraph {
             } else if (piece.kind === InlinePieceKind.Text && part.last > part.first) {
                 const hyphen = self.bidiHyphen(part.first, part.last, range);
                 const content = self.bidi.textForPart(use measure, self.text, part, hyphen);
+                (use measure).setUpright(piece.upright);
                 if (!(use text).measure(use measure, view styles, box.node, content)) { throw -95; }
                 const width = measure.values().width;
                 const run = inlineSpace(self.context.owner, x + box.shift.x, area.y + metrics.ascent - box.ascent + box.shift.y, width, true);
                 (use lines).appendRun(inlineShapedRun(self.context.owner, box.node, content, run, box.ascent + box.descent,
-                    box.ascent, measure.shapingRange()));
+                    paintBaseline(box, piece.upright), measure.shapingRange(), textTurn(piece.upright)));
                 x = x + width;
             }
             (use self).positionAnchors(use text, view styles, range,
@@ -1239,10 +1344,12 @@ export class StyledInlineParagraph {
                 if (piece.kind === InlinePieceKind.Text) {
                     const content = self.pieceText(piece, range);
                     if (byteLength(content) !== 0) {
+                        (use measure).setUpright(piece.upright);
                         if (!(use text).measure(use measure, view styles, box.node, content)) { throw -95; }
                         width = measure.values().width;
                         const run = inlineSpace(self.context.owner, x + box.shift.x, baseline - box.ascent + box.shift.y, width, true);
-                        (use lines).appendRun(inlineRun(self.context.owner, box.node, content, run, box.ascent + box.descent, box.ascent));
+                        (use lines).appendRun(inlineShapedRun(self.context.owner, box.node, content, run, box.ascent + box.descent,
+                            paintBaseline(box, piece.upright), noShapingRange(), textTurn(piece.upright)));
                     }
                     end = x + width;
                 } else if (piece.kind === InlinePieceKind.Atomic) {

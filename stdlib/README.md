@@ -205,6 +205,10 @@ if (word.byteLength() !== 4 || word.scalarLength() !== 2) { fail(); }
 
 Таблицы обновляются командой `python3 native/generate-grapheme-properties.py ПУТЬ_К_UCD`, где каталог содержит `auxiliary/GraphemeBreakProperty.txt`, `DerivedCoreProperties.txt` и `emoji/emoji-data.txt`. Команда `python3 native/check-unicode-graphemes.py ПУТЬ_К_UCD/auxiliary/GraphemeBreakTest.txt` сверяет границы с официальными примерами той же версии. [Лицензия данных Unicode](third-party/Unicode-LICENSE.txt)
 
+### Вертикальная ориентация графем
+
+`std/vertical-orientation` возвращает свойство `Vertical_Orientation` Unicode 17.0.0 для скаляра через `unicodeVerticalOrientation(scalar)`. Функция `graphemeVerticalOrientation(view text, first, last)` принимает байтовые границы одной расширенной графемы. Результат определяется первым скаляром. Обрамляющий комбинируемый знак в любой позиции даёт `Upright` для всей графемы. Таблицы генерирует `python3 native/generate-vertical-orientation-properties.py ПУТЬ_К_UCD` из `VerticalOrientation.txt` и `UnicodeData.txt`. [UAX № 50](https://www.unicode.org/reports/tr50/) · [Тест stdlib](tests/grapheme.aila)
+
 ### Перенос строк
 
 `std/line-break` экспортирует `LineBreaks(view text)` для проверенной строки UTF-8. `count()` возвращает число допустимых границ, `at(index)` — смещение следующей строки, `mandatory(index)` отличает обязательный разрыв. `contentEnd(index)` возвращает конец текста строки перед разделителем. Для `CRLF` он указывает на `CR`, а `at(index)` — после `LF`. Конец строки всегда обязательный, у пустого текста он находится на смещении 0. Применяется алгоритм по умолчанию для Unicode 17.0.0. [UAX #14](https://www.unicode.org/reports/tr14/tr14-55.html)

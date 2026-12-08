@@ -31,9 +31,11 @@ static struct {
     int (*fc_charset_is_subset)(const FcCharSet *, const FcCharSet *);
     void (*fc_charset_destroy)(FcCharSet *);
     hb_blob_t *(*hb_blob_create_from_file_or_fail)(const char *);
+    unsigned (*hb_blob_get_length)(hb_blob_t *);
     void (*hb_blob_destroy)(hb_blob_t *);
     hb_face_t *(*hb_face_create)(hb_blob_t *, unsigned);
     hb_face_t *(*hb_face_reference)(hb_face_t *);
+    hb_blob_t *(*hb_face_reference_table)(const hb_face_t *, hb_tag_t);
     void (*hb_face_destroy)(hb_face_t *);
     hb_font_t *(*hb_font_create)(hb_face_t *);
     void (*hb_font_destroy)(hb_font_t *);
@@ -198,12 +200,15 @@ static int load_api(void)
     LOAD(fc_charset_is_subset, fontconfig, "FcCharSetIsSubset");
     LOAD(fc_charset_destroy, fontconfig, "FcCharSetDestroy");
     LOAD(hb_blob_create_from_file_or_fail, harfbuzz, "hb_blob_create_from_file_or_fail");
+    LOAD(hb_blob_get_length, harfbuzz, "hb_blob_get_length");
     LOAD(hb_blob_destroy, harfbuzz, "hb_blob_destroy");
     LOAD(hb_face_create, harfbuzz, "hb_face_create");
     LOAD(hb_face_reference, harfbuzz, "hb_face_reference");
+    LOAD(hb_face_reference_table, harfbuzz, "hb_face_reference_table");
     LOAD(hb_face_destroy, harfbuzz, "hb_face_destroy");
     LOAD(hb_font_create, harfbuzz, "hb_font_create");
     LOAD(hb_font_destroy, harfbuzz, "hb_font_destroy");
+    LOAD(hb_font_get_face, harfbuzz, "hb_font_get_face");
     LOAD(hb_ot_font_set_funcs, harfbuzz, "hb_ot_font_set_funcs");
     LOAD(hb_font_set_scale, harfbuzz, "hb_font_set_scale");
     LOAD(hb_font_get_h_extents, harfbuzz, "hb_font_get_h_extents");
@@ -246,7 +251,6 @@ static int load_draw_api(void)
     LOAD_DRAW(hb_draw_funcs_set_quadratic_to_func, "hb_draw_funcs_set_quadratic_to_func");
     LOAD_DRAW(hb_draw_funcs_set_cubic_to_func, "hb_draw_funcs_set_cubic_to_func");
     LOAD_DRAW(hb_draw_funcs_set_close_path_func, "hb_draw_funcs_set_close_path_func");
-    LOAD_DRAW(hb_font_get_face, "hb_font_get_face");
     LOAD_DRAW(hb_face_get_glyph_count, "hb_face_get_glyph_count");
     LOAD_DRAW(hb_font_draw_glyph, "hb_font_draw_glyph");
 #undef LOAD_DRAW
@@ -604,12 +608,13 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     const uint32_t script = get_u32(input + 22);
     const size_t text_end = HEADER_SIZE + (size_t)family_length + text_length;
     if (family_length < 1 || family_length > 255 || weight < 1 || weight > 1000
-        || size == 0 || size > 268435456 || text_length > 65535 || flow > 2
+        || size == 0 || size > 268435456 || text_length > 65535
         || input[5] > 31 || input_size < text_end || (!has_primary && input_size != text_end)
         || first > text_length || count_bytes > text_length - first) return -22;
     hb_direction_t direction = HB_DIRECTION_INVALID;
     if (flow == 1) direction = HB_DIRECTION_LTR;
     if (flow == 2) direction = HB_DIRECTION_RTL;
+    if (flow == 3) direction = HB_DIRECTION_TTB;
     const uint8_t *family = input + HEADER_SIZE;
     if (memchr(family, '\0', family_length)) return -22;
     const ShapeItem item = {
@@ -657,6 +662,18 @@ static int64_t shape(const uint8_t *input, size_t input_size,
         api.hb_font_destroy(font);
         return -5;
     }
+    int32_t synthetic_vertical_advance = 0;
+    if (direction == HB_DIRECTION_TTB) {
+        hb_blob_t *table = api.hb_face_reference_table(api.hb_font_get_face(font), HB_TAG('v', 'm', 't', 'x'));
+        const unsigned length = api.hb_blob_get_length(table);
+        api.hb_blob_destroy(table);
+        if (length == 0) {
+            const int64_t ascent = ((int64_t)extents.ascender + 32768) / 65536;
+            const int64_t descent = (32768 - (int64_t)extents.descender) / 65536;
+            const int64_t advance = (ascent + descent) * 65536;
+            if (advance > 0 && advance <= INT32_MAX) synthetic_vertical_advance = -(int32_t)advance;
+        }
+    }
     const size_t resolved_length = strlen(resolved_name);
     const size_t path_length = strlen(resolved_path);
     const int reused_primary = opened_primary && !used_coverage_fallback;
@@ -699,7 +716,9 @@ static int64_t shape(const uint8_t *input, size_t input_size,
         put_u32(output + cursor, glyphs[index].codepoint);
         put_u32(output + cursor + 4, glyphs[index].cluster);
         put_u32(output + cursor + 8, (uint32_t)positions[index].x_advance);
-        put_u32(output + cursor + 12, (uint32_t)positions[index].y_advance);
+        int32_t y_advance = positions[index].y_advance;
+        if (synthetic_vertical_advance && y_advance != 0) y_advance = synthetic_vertical_advance;
+        put_u32(output + cursor + 12, (uint32_t)y_advance);
         put_u32(output + cursor + 16, (uint32_t)positions[index].x_offset);
         put_u32(output + cursor + 20, (uint32_t)positions[index].y_offset);
         cursor += 24;
