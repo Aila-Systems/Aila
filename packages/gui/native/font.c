@@ -345,7 +345,7 @@ static int open_font(const uint8_t *family_bytes, uint16_t family_length,
     char *resolved_path, uint32_t *resolved_index)
 {
     if (family_length < 1 || family_length > 255 || weight < 1 || weight > 1000
-        || italic > 1 || size < 65536 || size > 268435456) return -22;
+        || italic > 1 || size == 0 || size > 268435456) return -22;
     if (!load_api()) return -38;
     char family[256];
     memcpy(family, family_bytes, family_length);
@@ -560,7 +560,7 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     const uint32_t script = get_u32(input + 22);
     const size_t text_end = HEADER_SIZE + (size_t)family_length + text_length;
     if (family_length < 1 || family_length > 255 || weight < 1 || weight > 1000
-        || size < 65536 || size > 268435456 || text_length > 65535 || flow > 2
+        || size == 0 || size > 268435456 || text_length > 65535 || flow > 2
         || input[5] > 15 || input_size < text_end || (!has_primary && input_size != text_end)
         || first > text_length || count_bytes > text_length - first) return -22;
     hb_direction_t direction = HB_DIRECTION_INVALID;
@@ -853,7 +853,7 @@ static int64_t outline_batch_face(const uint8_t *input, size_t input_size,
     const uint32_t size = get_u32(input + 7);
     const uint16_t count = get_u16(input + 11);
     if (path_length < 1 || path_length > FONT_PATH_LIMIT - 1 || count < 1 || count > 8
-        || input[13] != 0 || size < 65536 || size > 268435456
+        || input[13] != 0 || size == 0 || size > 268435456
         || face_index > INT_MAX || input_size != 14u + path_length + (size_t)count * 4u
         || memchr(input + 14, '\0', path_length)) return -22;
     if (!load_draw_api()) return -38;
