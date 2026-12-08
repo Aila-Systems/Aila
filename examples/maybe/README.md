@@ -59,3 +59,17 @@ sh native/aila run candidate/history.aila offers.ailtr --explain >> history.ailt
 ```sh
 native/aila test --manifest-path examples/maybe/aila.toml
 ```
+
+Запишите входные события, затем получите AILTR с решениями и прочитайте его через CLI.
+
+```sh
+native/aila compile examples/maybe/emit-invite-trace.aila target/emit-invites
+target/emit-invites > target/invites.ailtr
+native/aila compile examples/maybe/replay-decisions.aila target/replay-decisions
+target/replay-decisions < target/invites.ailtr > target/decisions.ailtr
+native/aila explain target/decisions.ailtr --offer 42 --event 4 --json
+```
+
+Трасса объяснений хранит решение в схеме `maybe.offer.decision` и отдельные строки чтений и ожиданий. Это опубликованные схемы AILTR версии 1. `aila explain` читает те же записи для текстового и JSON-вывода. Идентификаторы в JSON представлены десятичными строками, чтобы их точно читали и JavaScript-клиенты. Если в трассе нет объяснений, команда возвращает код 2 и `outcome: unavailable`. По входной трассе можно заново получить объяснения через `--source examples/maybe/replay-decisions.aila`.
+
+`aila compare BASELINE CANDIDATE target/invites.ailtr --channel values` сравнивает значения прогнозов и ответы. С `--channel explanations` в сравнение также входят причины, ожидания и фактические чтения. В AilaIDE эти режимы доступны в окне сравнения трасс. Чтобы открыть уже записанное решение, выберите «Прочитать объяснения решений» и укажите `target/decisions.ailtr`.
