@@ -589,8 +589,9 @@ static int64_t shape(const uint8_t *input, size_t input_size,
 {
     enum { HEADER_SIZE = 26, PRIMARY_FACE = 8, DISABLE_OPTIONAL_LIGATURES = 16 };
     enum { SUBSTITUTED_FAMILY = 1, UNSAFE_BREAK = 2, COVERAGE_FALLBACK = 4 };
-    if (input_size < HEADER_SIZE || (input[0] != 1 && input[0] != 5)) return -22;
+    if (input_size < HEADER_SIZE || (input[0] != 1 && input[0] != 5 && input[0] != 9)) return -22;
     const int raw_clusters = input[0] == 5;
+    const int allow_coverage_fallback = input[0] == 1;
     const uint16_t family_length = get_u16(input + 1);
     const uint16_t weight = get_u16(input + 3);
     const uint8_t italic = input[5] & 1;
@@ -638,7 +639,7 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     int shaped = shape_font(font, &item,
         &buffer, &glyphs, &positions, &count, raw_clusters);
     int used_coverage_fallback = 0;
-    if (shaped == -2 && !raw_clusters) {
+    if (shaped == -2 && allow_coverage_fallback) {
         api.hb_font_destroy(font);
         font = NULL;
         const int chosen = open_covering_font(family, family_length,
@@ -942,11 +943,10 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
 {
     if (!input || !output) return -22;
     if (input_size < 1) return -22;
-    if (input[0] == 1) return shape(input, input_size, output, output_capacity);
+    if (input[0] == 1 || input[0] == 5 || input[0] == 9) return shape(input, input_size, output, output_capacity);
     if (input[0] == 2) return outline(input, input_size, output, output_capacity);
     if (input[0] == 3) return outline_batch(input, input_size, output, output_capacity);
     if (input[0] == 4) return outline_batch_face(input, input_size, output, output_capacity);
-    if (input[0] == 5) return shape(input, input_size, output, output_capacity);
     if (input[0] == 6 || input[0] == 8) return select_primary_face(input, input_size, output, output_capacity);
     if (input[0] == 7) return face_revision(input, input_size, output, output_capacity);
     return -22;

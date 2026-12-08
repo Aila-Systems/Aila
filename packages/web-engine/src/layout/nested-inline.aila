@@ -6,6 +6,7 @@ import { UnicodeCaseLanguage, UnicodeTextCase, UnicodeTextTransformer, unicodeTe
 import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
 import { htmlAsciiEqual, htmlOnlySpace, htmlSpace } from "../html/input.aila";
 import { CssComputedStyles } from "../style/computed.aila";
+import { cssFlow, cssFlowBlockReversed, cssFlowInlineReversed } from "../style/flow.aila";
 import { InlineAlignment, WebInlineLines, WebTextMeasurement, WebTextMeasurer,
     inlineAlignment, inlineAlignmentForDirection, inlineBoxFragment, inlineParagraphBreak, inlineRun, inlineShapedRun,
     inlineSibling, inlineSpace, inlineTextSlice, paragraphBidiMode, supportsInlineText } from "./inline.aila";
@@ -23,7 +24,11 @@ export enum InlineAtomAlignment { Baseline, Top, Bottom }
 
 record InlineGroup { next: i64; nested: bool; positionsOnly: bool; }
 record InlineExtent { bytes: i64; pieces: i64; scopes: i64; atoms: i64; positioned: i64; transform: bool; }
-record InlineContext { owner: i64; width: Option<f64>; height: Option<f64>; viewportWidth: f64; viewportHeight: f64; omitBlankText: bool; }
+record InlineContext {
+    owner: i64; width: Option<f64>; height: Option<f64>; viewportWidth: f64; viewportHeight: f64;
+    omitBlankText: bool; writing: Bytes;
+}
+record InlineSide { extent: f64; margin: f64; }
 record InlineLineArea { x: f64; y: f64; width: f64; emit: bool; }
 record StyledLineRoom { area: InlineLineArea; firstFloat: i64; originX: f64; originY: f64; }
 record InlineShift { x: f64; y: f64; }
@@ -224,15 +229,40 @@ function inlineRelativeShift(view styles: CssComputedStyles, view units: CssLayo
     inherited: InlineShift) -> InlineShift {
     const right = styles.propertyValue(node, Bytes("right"));
     const left = styles.propertyValue(node, Bytes("left"));
+    const top = styles.propertyValue(node, Bytes("top"));
+    const bottom = styles.propertyValue(node, Bytes("bottom"));
+    const direction = styles.propertyValue(container.owner, Bytes("direction"));
+    if (container.writing !== Bytes("horizontal-tb")) {
+        const flow = cssFlow(container.writing, direction);
+        const reverse = cssFlowBlockReversed(flow);
+        const flipped = container.writing === Bytes("sideways-lr");
+        let inline = relativeInset(view units, top, bottom, container.width);
+        if (cssFlowInlineReversed(flow)) { inline = relativeInset(view units, bottom, top, container.width); }
+        let block = relativeInset(view units, left, right, container.height);
+        if (reverse) { block = relativeInset(view units, right, left, container.height); }
+        if (inline === Option<f64>.None || block === Option<f64>.None) { throw -95; }
+        let offset = layoutPixelsOr(inline, 0.0);
+        if (flipped !== cssFlowInlineReversed(flow)) { offset = 0.0 - offset; }
+        return InlineShift { x: inherited.x + offset, y: inherited.y + layoutPixelsOr(block, 0.0) };
+    }
     let dx = relativeInset(view units, left, right, container.width);
     let sign = 1.0;
-    if (htmlAsciiEqual(styles.propertyValue(container.owner, Bytes("direction")), Bytes("rtl"))) {
+    if (htmlAsciiEqual(direction, Bytes("rtl"))) {
         dx = relativeInset(view units, right, left, container.width);
         sign = -1.0;
     }
-    const dy = relativeInset(view units, styles.propertyValue(node, Bytes("top")), styles.propertyValue(node, Bytes("bottom")), container.height);
+    const dy = relativeInset(view units, top, bottom, container.height);
     if (dx === Option<f64>.None || dy === Option<f64>.None) { throw -95; }
     return InlineShift { x: inherited.x + sign * layoutPixelsOr(dx, 0.0), y: inherited.y + layoutPixelsOr(dy, 0.0) };
+}
+
+function inlineSide(view styles: CssComputedStyles, view units: CssLayoutLengths, node: i64, basis: Option<f64>,
+    padding: Bytes, borderStyle: Bytes, borderWidth: Bytes, margin: Bytes) -> InlineSide {
+    const extent = inlineLength(view styles, view units, node, padding, basis, false)
+        + inlineBorder(view styles, view units, node, borderStyle, borderWidth);
+    let space = 0.0;
+    if (margin !== Bytes("")) { space = inlineLength(view styles, view units, node, margin, basis, true); }
+    return InlineSide { extent: extent, margin: space };
 }
 
 function normalizedText(use target: Buffer<Byte>, source: Bytes, mode: InlineWhitespace, initial: InlineCursor) -> InlineCursor {
@@ -370,13 +400,25 @@ export class StyledInlineParagraph {
     }
 
     method addScope(use self, use measurer: WebTextMeasurer, view styles: CssComputedStyles, node: i64, parent: i64, offset: i64) -> i64 io {
+        const container = self.context;
+        const vertical = container.writing !== Bytes("horizontal-tb");
+        const typographicVertical = container.writing === Bytes("vertical-rl") || container.writing === Bytes("vertical-lr");
+        if (typographicVertical && styles.propertyValue(node, Bytes("text-orientation")) !== Bytes("sideways")) { throw -95; }
         const metrics = new WebTextMeasurement();
         if (!supportsInlineText(view styles, node) || !(use measurer).measure(use metrics, view styles, node, Bytes(""))) { throw -95; }
         const font = metrics.values();
         const css = styles.fontMetrics(node);
         const specified = styles.lineHeightPixels(node);
         const height = layoutPixelsOr(specified, font.height);
-        const ascent = font.baseline + (height - font.height) / 2.0;
+        let ascent = font.baseline + (height - font.height) / 2.0;
+        let fontAscent = font.fontAscent;
+        let fontDescent = font.fontDescent;
+        if (container.writing === Bytes("vertical-lr")) {
+            // Clockwise glyphs stay aligned to their alphabetic baseline as the lines stack to the right.
+            ascent = height - ascent;
+            fontAscent = font.fontDescent;
+            fontDescent = font.fontAscent;
+        }
         let left = 0.0;
         let right = 0.0;
         let top = 0.0;
@@ -393,27 +435,53 @@ export class StyledInlineParagraph {
             if ((!relative && !htmlAsciiEqual(position, Bytes("static"))) || (align !== Bytes("") && !htmlAsciiEqual(align, Bytes("baseline")))
                 || (floated !== Bytes("") && !htmlAsciiEqual(floated, Bytes("none")))
                 || (decoration !== Bytes("") && !htmlAsciiEqual(decoration, Bytes("slice")))
-                || !htmlAsciiEqual(styles.propertyValue(node, Bytes("writing-mode")), Bytes("horizontal-tb"))) { throw -95; }
+                || styles.propertyValue(node, Bytes("writing-mode")) !== container.writing) { throw -95; }
             const mode = whitespace(view styles, node);
             if (mode !== self.mode) { throw -95; }
-            const container = self.context;
             const units = new CssLayoutLengths(container.viewportWidth, container.viewportHeight, css.sizePx, css.rootSizePx, specified);
             shift = self.scopes.at(parent).shift;
             if (relative) { shift = inlineRelativeShift(view styles, view units, node, container, shift); }
-            left = inlineLength(view styles, view units, node, Bytes("padding-left"), container.width, false)
-                + inlineBorder(view styles, view units, node, Bytes("border-left-style"), Bytes("border-left-width"));
-            right = inlineLength(view styles, view units, node, Bytes("padding-right"), container.width, false)
-                + inlineBorder(view styles, view units, node, Bytes("border-right-style"), Bytes("border-right-width"));
-            top = inlineLength(view styles, view units, node, Bytes("padding-top"), container.width, false)
-                + inlineBorder(view styles, view units, node, Bytes("border-top-style"), Bytes("border-top-width"));
-            bottom = inlineLength(view styles, view units, node, Bytes("padding-bottom"), container.width, false)
-                + inlineBorder(view styles, view units, node, Bytes("border-bottom-style"), Bytes("border-bottom-width"));
-            marginLeft = inlineLength(view styles, view units, node, Bytes("margin-left"), container.width, true);
-            marginRight = inlineLength(view styles, view units, node, Bytes("margin-right"), container.width, true);
+            let horizontalMarginStart = Bytes("margin-left");
+            let horizontalMarginEnd = Bytes("margin-right");
+            let verticalMarginStart = Bytes("");
+            let verticalMarginEnd = Bytes("");
+            if (vertical) {
+                horizontalMarginStart = Bytes("");
+                horizontalMarginEnd = Bytes("");
+                verticalMarginStart = Bytes("margin-top");
+                verticalMarginEnd = Bytes("margin-bottom");
+            }
+            const physicalLeft = inlineSide(view styles, view units, node, container.width, Bytes("padding-left"),
+                Bytes("border-left-style"), Bytes("border-left-width"), horizontalMarginStart);
+            const physicalRight = inlineSide(view styles, view units, node, container.width, Bytes("padding-right"),
+                Bytes("border-right-style"), Bytes("border-right-width"), horizontalMarginEnd);
+            const physicalTop = inlineSide(view styles, view units, node, container.width, Bytes("padding-top"),
+                Bytes("border-top-style"), Bytes("border-top-width"), verticalMarginStart);
+            const physicalBottom = inlineSide(view styles, view units, node, container.width, Bytes("padding-bottom"),
+                Bytes("border-bottom-style"), Bytes("border-bottom-width"), verticalMarginEnd);
+            let near = physicalLeft;
+            let far = physicalRight;
+            top = physicalTop.extent;
+            bottom = physicalBottom.extent;
+            if (vertical) {
+                near = physicalTop;
+                far = physicalBottom;
+                top = physicalLeft.extent;
+                bottom = physicalRight.extent;
+                if (container.writing === Bytes("sideways-lr")) { near = physicalBottom; far = physicalTop; }
+                if (cssFlowBlockReversed(cssFlow(container.writing, Bytes("ltr")))) {
+                    top = physicalRight.extent;
+                    bottom = physicalLeft.extent;
+                }
+            }
+            left = near.extent;
+            right = far.extent;
+            marginLeft = near.margin;
+            marginRight = far.margin;
         }
         const index = self.scopes.length();
         (use self.scopes).append(InlineScope { node: node, parent: parent, empty: false, ascent: ascent, descent: height - ascent,
-            fontAscent: font.fontAscent, fontDescent: font.fontDescent,
+            fontAscent: fontAscent, fontDescent: fontDescent,
             left: left, right: right, top: top, bottom: bottom, marginLeft: marginLeft, marginRight: marginRight, shift: shift });
         const codes = inlineBidiCodes(view styles, node, parent < 0);
         const rtl = htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("rtl"));
@@ -1328,7 +1396,13 @@ export class StyledInlineParagraph {
 
 export function styledInlineContext(owner: i64, width: Option<f64>, height: Option<f64>, viewportWidth: f64, viewportHeight: f64, omitBlankText: bool) -> InlineContext {
     return InlineContext { owner: owner, width: width, height: height, viewportWidth: viewportWidth, viewportHeight: viewportHeight,
-        omitBlankText: omitBlankText };
+        omitBlankText: omitBlankText, writing: Bytes("horizontal-tb") };
+}
+
+export function styledVerticalInlineContext(owner: i64, width: f64, height: Option<f64>, viewportWidth: f64,
+    viewportHeight: f64, writing: Bytes) -> InlineContext {
+    return InlineContext { owner: owner, width: Option<f64>.Some(width), height: height, viewportWidth: viewportWidth,
+        viewportHeight: viewportHeight, omitBlankText: false, writing: writing };
 }
 
 export function styledInlineArea(x: f64, y: f64, width: f64, emit: bool) -> InlineLineArea {
