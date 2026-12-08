@@ -1,0 +1,883 @@
+import { byteAt, byteLength } from "std/bytes";
+import { AscendingI64 } from "std/collections";
+import { SortedI64Map } from "std/sorted-map";
+import { htmlAsciiEqual } from "../html/input.aila";
+import { CssValueParts, cssFunctionName } from "../style/components.aila";
+import { CssComputedStyles } from "../style/computed.aila";
+import { cssSlice } from "../style/input.aila";
+import { CssUnit, parseCssScalar } from "../style/scalar.aila";
+import { FlexAlignment, boxAlignmentSpacing, boxAlignmentValue } from "./flex.aila";
+import { CssLayoutLengths, LayoutLengthKind, finiteLayoutValue, maximumLayoutValue, minimumLayoutValue } from "./lengths.aila";
+import { layoutPixelsOr } from "./position.aila";
+
+enum GridBreadthKind { Fixed, Auto, MinContent, MaxContent, Fraction, FitContent }
+enum GridLineKind { Invalid, Auto, Line, Span }
+
+record GridBreadth { kind: GridBreadthKind; value: f64; }
+record GridTrack { minimum: GridBreadth; maximum: GridBreadth; }
+record GridTrackSize { base: f64; limit: f64; offset: f64; }
+record GridLine { kind: GridLineKind; value: i64; }
+record GridSpan { known: bool; start: i64; count: i64; }
+record GridArea { columns: GridSpan; rows: GridSpan; }
+record GridItem { node: i64; anonymous: bool; order: f64; area: GridArea; }
+record GridFlow { valid: bool; columns: bool; dense: bool; }
+record GridBounds { start: i64; end: i64; }
+record GridAxisInput { explicit: Bytes; implicit: Bytes; gap: Bytes; alignment: Bytes; available: Option<f64>; }
+record GridAxisRange { start: f64; size: f64; }
+record GridContribution { minimum: f64; minContent: f64; maxContent: f64; }
+record TrackContribution { first: i64; count: i64; size: GridContribution; }
+record GridInterval { first: i64; end: i64; next: i64; }
+record GridStripe { primary: GridSpan; secondary: GridSpan; }
+
+function gridTrackLimit() -> i64 { return 10000; }
+function minIndex(left: i64, right: i64) -> i64 { if (left < right) { return left; } return right; }
+function maxIndex(left: i64, right: i64) -> i64 { if (left > right) { return left; } return right; }
+
+function breadth(kind: GridBreadthKind, amount: f64) -> GridBreadth {
+    return GridBreadth { kind: kind, value: amount };
+}
+
+function track(minimum: GridBreadth, maximum: GridBreadth) -> GridTrack {
+    return GridTrack { minimum: minimum, maximum: maximum };
+}
+
+function autoTrack() -> GridTrack {
+    const auto = breadth(GridBreadthKind.Auto, 0.0);
+    return track(auto, auto);
+}
+
+function parseBreadth(view units: CssLayoutLengths, value: Bytes, available: Option<f64>) -> GridBreadth {
+    if (htmlAsciiEqual(value, Bytes("auto"))) { return breadth(GridBreadthKind.Auto, 0.0); }
+    if (htmlAsciiEqual(value, Bytes("min-content"))) { return breadth(GridBreadthKind.MinContent, 0.0); }
+    if (htmlAsciiEqual(value, Bytes("max-content"))) { return breadth(GridBreadthKind.MaxContent, 0.0); }
+    const number = parseCssScalar(value);
+    if (!finiteLayoutValue(number.amount) || number.amount < 0.0) { throw -95; }
+    if (number.unit === CssUnit.Fr) { return breadth(GridBreadthKind.Fraction, number.amount); }
+    const length = units.resolve(value, available);
+    if (length.kind === LayoutLengthKind.Pixels) { return breadth(GridBreadthKind.Fixed, length.value); }
+    if (number.unit === CssUnit.Percent && available === Option<f64>.None) { return breadth(GridBreadthKind.Auto, 0.0); }
+    throw -95;
+}
+
+function gridInteger(value: Bytes) -> i64 {
+    const length = byteLength(value);
+    if (length === 0) { return 0; }
+    let offset = 0;
+    const first = byteAt(value, offset);
+    if (first === 43 || first === 45) { offset = offset + 1; }
+    let number = 0;
+    while (offset < length) {
+        const digit = byteAt(value, offset) - 48;
+        if (digit < 0 || digit > 9) { return 0; }
+        number = number * 10 + digit;
+        if (number > gridTrackLimit()) { return 0; }
+        offset = offset + 1;
+    }
+    if (first === 45) { return 0 - number; }
+    return number;
+}
+
+function trackCount(value: Bytes) -> i64 {
+    const count = gridInteger(value);
+    if (count < 1) { throw -95; }
+    return count;
+}
+
+function parseSingleTrack(view units: CssLayoutLengths, value: Bytes, available: Option<f64>) -> GridTrack {
+    const name = cssFunctionName(value);
+    if (htmlAsciiEqual(name, Bytes("minmax")) || htmlAsciiEqual(name, Bytes("fit-content"))) {
+        const arguments = new CssValueParts(cssSlice(value, byteLength(name) + 1, byteLength(value) - 1));
+        if (!(use arguments).parse()) { throw -95; }
+        if (htmlAsciiEqual(name, Bytes("fit-content"))) {
+            if (arguments.count() !== 1) { throw -95; }
+            const maximum = parseBreadth(view units, arguments.part(0), available);
+            if (maximum.kind === GridBreadthKind.Fixed) {
+                return track(breadth(GridBreadthKind.Auto, 0.0), breadth(GridBreadthKind.FitContent, maximum.value));
+            }
+            if (maximum.kind === GridBreadthKind.Auto) { return autoTrack(); }
+            throw -95;
+        }
+        if (arguments.count() !== 3 || arguments.part(1) !== Bytes(",")) { throw -95; }
+        const minimum = parseBreadth(view units, arguments.part(0), available);
+        const maximum = parseBreadth(view units, arguments.part(2), available);
+        if (minimum.kind === GridBreadthKind.Fraction) { throw -95; }
+        return track(minimum, maximum);
+    }
+    const width = parseBreadth(view units, value, available);
+    if (width.kind === GridBreadthKind.Fraction) { return track(breadth(GridBreadthKind.Auto, 0.0), width); }
+    return track(width, width);
+}
+
+function appendTrackList(use output: List<GridTrack>, view units: CssLayoutLengths, value: Bytes, available: Option<f64>,
+    explicit: bool) {
+    if (explicit && htmlAsciiEqual(value, Bytes("none"))) { return; }
+    const parts = new CssValueParts(value);
+    if (!(use parts).parse()) { throw -95; }
+    let i = 0;
+    while (i < parts.count()) {
+        const part = parts.part(i);
+        const name = cssFunctionName(part);
+        if (htmlAsciiEqual(name, Bytes("repeat")) && explicit) {
+            const arguments = new CssValueParts(cssSlice(part, byteLength(name) + 1, byteLength(part) - 1));
+            if (!(use arguments).parse() || arguments.count() < 3 || arguments.part(1) !== Bytes(",")) { throw -95; }
+            const count = trackCount(arguments.part(0));
+            const width = arguments.count() - 2;
+            if (count * width > gridTrackLimit() - output.length()) { throw -95; }
+            const repeated = new List<GridTrack>(width);
+            let j = 2;
+            while (j < arguments.count()) {
+                (use repeated).append(parseSingleTrack(view units, arguments.part(j), available));
+                j = j + 1;
+            }
+            let copy = 0;
+            while (copy < count) {
+                j = 0;
+                while (j < width) {
+                    (use output).append(repeated.at(j));
+                    j = j + 1;
+                }
+                copy = copy + 1;
+            }
+        } else {
+            if (output.length() === gridTrackLimit()) { throw -95; }
+            (use output).append(parseSingleTrack(view units, part, available));
+        }
+        i = i + 1;
+    }
+}
+
+function gridLine(value: Bytes, count: i64) -> GridLine {
+    if (htmlAsciiEqual(value, Bytes("auto"))) { return GridLine { kind: GridLineKind.Auto, value: 0 }; }
+    const parts = new CssValueParts(value);
+    if (!(use parts).parse() || parts.count() > 2) { return GridLine { kind: GridLineKind.Invalid, value: 0 }; }
+    let scalar = parts.part(0);
+    let span: bool = false;
+    if (parts.count() === 2) {
+        span = true;
+        if (htmlAsciiEqual(scalar, Bytes("span"))) { scalar = parts.part(1); }
+        else if (!htmlAsciiEqual(parts.part(1), Bytes("span"))) { return GridLine { kind: GridLineKind.Invalid, value: 0 }; }
+    }
+    const index = gridInteger(scalar);
+    if (index === 0) { return GridLine { kind: GridLineKind.Invalid, value: 0 }; }
+    if (span) {
+        if (index < 1) { return GridLine { kind: GridLineKind.Invalid, value: 0 }; }
+        return GridLine { kind: GridLineKind.Span, value: index };
+    }
+    if (index < 0) { return GridLine { kind: GridLineKind.Line, value: count + index + 1 }; }
+    return GridLine { kind: GridLineKind.Line, value: index - 1 };
+}
+
+function gridSpan(known: bool, start: i64, count: i64) -> GridSpan {
+    return GridSpan { known: known, start: start, count: count };
+}
+
+function resolvedSpan(first: GridLine, last: GridLine) -> GridSpan {
+    if (first.kind === GridLineKind.Invalid || last.kind === GridLineKind.Invalid) { return gridSpan(false, 0, 0); }
+    if (first.kind === GridLineKind.Line && last.kind === GridLineKind.Line) {
+        return gridSpan(true, minIndex(first.value, last.value), maxIndex(1, maxIndex(first.value, last.value) - minIndex(first.value, last.value)));
+    }
+    if (first.kind === GridLineKind.Line) {
+        let span = 1;
+        if (last.kind === GridLineKind.Span) { span = last.value; }
+        return gridSpan(true, first.value, span);
+    }
+    if (last.kind === GridLineKind.Line) {
+        let span = 1;
+        if (first.kind === GridLineKind.Span) { span = first.value; }
+        return gridSpan(true, last.value - span, span);
+    }
+    if (first.kind === GridLineKind.Span) { return gridSpan(false, 0, first.value); }
+    if (last.kind === GridLineKind.Span) { return gridSpan(false, 0, last.value); }
+    return gridSpan(false, 0, 1);
+}
+
+export function gridFlow(value: Bytes) -> GridFlow {
+    const parts = new CssValueParts(value);
+    if (!(use parts).parse() || parts.count() > 2) { return GridFlow { valid: false, columns: false, dense: false }; }
+    let columns: bool = false;
+    let direction: bool = false;
+    let dense: bool = false;
+    let index = 0;
+    while (index < parts.count()) {
+        const part = parts.part(index);
+        if (htmlAsciiEqual(part, Bytes("dense")) && !dense) { dense = true; }
+        else if (!direction && (htmlAsciiEqual(part, Bytes("row")) || htmlAsciiEqual(part, Bytes("column")))) {
+            direction = true;
+            columns = htmlAsciiEqual(part, Bytes("column"));
+        } else { return GridFlow { valid: false, columns: false, dense: false }; }
+        index = index + 1;
+    }
+    return GridFlow { valid: true, columns: columns, dense: dense };
+}
+
+export function gridItem(view styles: CssComputedStyles, node: i64, anonymous: bool,
+    columns: i64, rows: i64) -> GridItem {
+    const auto = gridSpan(false, 0, 1);
+    if (anonymous) {
+        return GridItem { node: node, anonymous: true, order: 0.0, area: GridArea { columns: auto, rows: auto } };
+    }
+    const x = resolvedSpan(gridLine(styles.propertyValue(node, Bytes("grid-column-start")), columns),
+        gridLine(styles.propertyValue(node, Bytes("grid-column-end")), columns));
+    const y = resolvedSpan(gridLine(styles.propertyValue(node, Bytes("grid-row-start")), rows),
+        gridLine(styles.propertyValue(node, Bytes("grid-row-end")), rows));
+    const order = parseCssScalar(styles.propertyValue(node, Bytes("order")));
+    let key = 0.0;
+    if (order.unit === CssUnit.Number && finiteLayoutValue(order.amount)) { key = order.amount; }
+    return GridItem { node: node, anonymous: false, order: key, area: GridArea { columns: x, rows: y } };
+}
+
+function stripe(area: GridArea, columns: bool) -> GridStripe {
+    if (columns) { return GridStripe { primary: area.rows, secondary: area.columns }; }
+    return GridStripe { primary: area.columns, secondary: area.rows };
+}
+
+function overlaps(first: GridSpan, second: GridSpan) -> bool {
+    return first.start < second.start + second.count && second.start < first.start + first.count;
+}
+
+export class GridPlan {
+    flow: GridFlow;
+    items: List<GridItem>;
+    rows: SortedI64Map;
+    intervals: List<GridInterval>;
+    tall: List<GridStripe>;
+    cursors: SortedI64Map;
+    major: GridBounds;
+    minor: GridBounds;
+
+    init(flow: GridFlow, capacity: i64, columns: i64, rows: i64) {
+        self.flow = flow;
+        self.items = new List<GridItem>(capacity);
+        const rowOrder = new AscendingI64();
+        self.rows = new SortedI64Map(give rowOrder, capacity);
+        self.intervals = new List<GridInterval>(capacity);
+        self.tall = new List<GridStripe>(capacity);
+        const cursorOrder = new AscendingI64();
+        self.cursors = new SortedI64Map(give cursorOrder, capacity);
+        let primary = columns;
+        let secondary = rows;
+        if (flow.columns) { primary = rows; secondary = columns; }
+        self.major = GridBounds { start: 0, end: primary };
+        self.minor = GridBounds { start: 0, end: secondary };
+    }
+
+    public method count(view self) -> i64 { return self.items.length(); }
+    public method item(view self, index: i64) -> GridItem { return self.items.at(index); }
+
+    public method bounds(view self, columns: bool) -> GridBounds {
+        if (columns !== self.flow.columns) { return self.major; }
+        return self.minor;
+    }
+
+    public method add(use self, item: GridItem) -> bool {
+        if (item.area.columns.count < 1 || item.area.rows.count < 1) { return false; }
+        let index = self.items.length();
+        (use self.items).append(item);
+        while (index > 0 && self.items.at(index - 1).order > item.order) {
+            (use self.items).set(index, self.items.at(index - 1));
+            index = index - 1;
+        }
+        (use self.items).set(index, item);
+        return true;
+    }
+
+    method record(use self, index: i64, primary: GridSpan, secondary: GridSpan) -> bool {
+        const primaryEnd = primary.start + primary.count;
+        const secondaryEnd = secondary.start + secondary.count;
+        const major = GridBounds { start: minIndex(self.major.start, primary.start), end: maxIndex(self.major.end, primaryEnd) };
+        const minor = GridBounds { start: minIndex(self.minor.start, secondary.start), end: maxIndex(self.minor.end, secondaryEnd) };
+        if (major.end - major.start > gridTrackLimit() || minor.end - minor.start > gridTrackLimit()) { return false; }
+        self.major = major;
+        self.minor = minor;
+        if (secondary.count === 1) {
+            const head = self.rows.get(secondary.start);
+            let next = -1;
+            if (head.found()) { next = head.value(); }
+            const slot = self.intervals.length();
+            (use self.intervals).append(GridInterval { first: primary.start, end: primaryEnd, next: next });
+            const prior = (use self.rows).put(secondary.start, slot);
+        } else {
+            (use self.tall).append(GridStripe { primary: primary, secondary: secondary });
+        }
+        let area = GridArea { columns: primary, rows: secondary };
+        if (self.flow.columns) { area = GridArea { columns: secondary, rows: primary }; }
+        const source = self.items.at(index);
+        (use self.items).set(index, GridItem { node: source.node, anonymous: source.anonymous, order: source.order, area: area });
+        return true;
+    }
+
+    method collision(view self, primary: GridSpan, secondary: GridSpan, scanPrimary: bool) -> Option<i64> {
+        let end = primary.start;
+        if (!scanPrimary) { end = secondary.start; }
+        const start = end;
+        let row = self.rows.lowerBound(secondary.start);
+        while (row < self.rows.length() && self.rows.keyAt(row) < secondary.start + secondary.count) {
+            let item = self.rows.valueAt(row);
+            while (item >= 0) {
+                const interval = self.intervals.at(item);
+                if (primary.start < interval.end && interval.first < primary.start + primary.count) {
+                    if (scanPrimary) { end = maxIndex(end, interval.end); }
+                    else { end = maxIndex(end, self.rows.keyAt(row) + 1); }
+                }
+                item = interval.next;
+            }
+            row = row + 1;
+        }
+        let index = 0;
+        while (index < self.tall.length()) {
+            const area = self.tall.at(index);
+            if (overlaps(secondary, area.secondary) && overlaps(primary, area.primary)) {
+                if (scanPrimary) { end = maxIndex(end, area.primary.start + area.primary.count); }
+                else { end = maxIndex(end, area.secondary.start + area.secondary.count); }
+            }
+            index = index + 1;
+        }
+        if (end === start) { return Option<i64>.None; }
+        return Option<i64>.Some(end);
+    }
+
+    method placeSecondary(use self, index: i64, area: GridStripe) -> bool {
+        let start = self.major.start;
+        if (!self.flow.dense) {
+            const cursor = self.cursors.get(area.secondary.start);
+            if (cursor.found()) { start = cursor.value(); }
+        }
+        while (start + area.primary.count - self.major.start <= gridTrackLimit()) {
+            const primary = gridSpan(true, start, area.primary.count);
+            match self.collision(primary, area.secondary, true) {
+                Some(next) { start = next; }
+                None {
+                    if (!(use self).record(index, primary, area.secondary)) { return false; }
+                    if (!self.flow.dense) { const prior = (use self.cursors).put(area.secondary.start, start + area.primary.count); }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    method placeAuto(use self, index: i64, area: GridStripe, primaryStart: i64, secondaryStart: i64) -> bool {
+        let x = primaryStart;
+        let y = secondaryStart;
+        if (area.primary.known) {
+            if (area.primary.start < x) { y = y + 1; }
+            x = area.primary.start;
+        }
+        while (y + area.secondary.count - self.minor.start <= gridTrackLimit()) {
+            if (!area.primary.known && x + area.primary.count > self.major.end) {
+                x = self.major.start;
+                y = y + 1;
+                continue;
+            }
+            const primary = gridSpan(true, x, area.primary.count);
+            const secondary = gridSpan(true, y, area.secondary.count);
+            match self.collision(primary, secondary, !area.primary.known) {
+                Some(next) {
+                    if (area.primary.known) { y = next; }
+                    else { x = next; }
+                }
+                None { return (use self).record(index, primary, secondary); }
+            }
+        }
+        return false;
+    }
+
+    public method place(use self) -> bool {
+        let i = 0;
+        while (i < self.items.length()) {
+            const area = stripe(self.items.at(i).area, self.flow.columns);
+            if (area.primary.known) {
+                self.major = GridBounds { start: minIndex(self.major.start, area.primary.start),
+                    end: maxIndex(self.major.end, area.primary.start + area.primary.count) };
+            }
+            if (area.secondary.known) {
+                self.minor = GridBounds { start: minIndex(self.minor.start, area.secondary.start),
+                    end: maxIndex(self.minor.end, area.secondary.start + area.secondary.count) };
+            }
+            if (self.major.end - self.major.start > gridTrackLimit() || self.minor.end - self.minor.start > gridTrackLimit()) {
+                return false;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < self.items.length()) {
+            const area = stripe(self.items.at(i).area, self.flow.columns);
+            if (area.primary.known && area.secondary.known && !(use self).record(i, area.primary, area.secondary)) { return false; }
+            i = i + 1;
+        }
+        i = 0;
+        let widest = 0;
+        while (i < self.items.length()) {
+            const area = stripe(self.items.at(i).area, self.flow.columns);
+            if (!area.primary.known) {
+                if (area.secondary.known) {
+                    if (!(use self).placeSecondary(i, area)) { return false; }
+                } else { widest = maxIndex(widest, area.primary.count); }
+            }
+            i = i + 1;
+        }
+        self.major = GridBounds { start: self.major.start, end: maxIndex(self.major.end, self.major.start + widest) };
+
+        i = 0;
+        let x = self.major.start;
+        let y = self.minor.start;
+        while (i < self.items.length()) {
+            const area = stripe(self.items.at(i).area, self.flow.columns);
+            if (!area.secondary.known) {
+                if (!(use self).placeAuto(i, area, x, y)) { return false; }
+                if (!self.flow.dense) {
+                    const placed = stripe(self.items.at(i).area, self.flow.columns);
+                    x = placed.primary.start;
+                    y = placed.secondary.start;
+                }
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+}
+
+export function gridAxisInput(view styles: CssComputedStyles, node: i64, columns: bool, available: Option<f64>) -> GridAxisInput {
+    if (columns) {
+        return GridAxisInput { explicit: styles.propertyValue(node, Bytes("grid-template-columns")),
+            implicit: styles.propertyValue(node, Bytes("grid-auto-columns")), gap: styles.propertyValue(node, Bytes("column-gap")),
+            alignment: styles.propertyValue(node, Bytes("justify-content")), available: available };
+    }
+    return GridAxisInput { explicit: styles.propertyValue(node, Bytes("grid-template-rows")),
+        implicit: styles.propertyValue(node, Bytes("grid-auto-rows")), gap: styles.propertyValue(node, Bytes("row-gap")),
+        alignment: styles.propertyValue(node, Bytes("align-content")), available: available };
+}
+
+export function gridContribution(minimum: f64, minContent: f64, maxContent: f64) -> GridContribution {
+    return GridContribution { minimum: minimum, minContent: minContent, maxContent: maxContent };
+}
+
+function trackListCapacity(source: Bytes, explicit: bool) -> i64 {
+    if (explicit && htmlAsciiEqual(source, Bytes("none"))) { return 0; }
+    const parts = new CssValueParts(source);
+    if (!(use parts).parse()) { throw -95; }
+    let count = 0;
+    let index = 0;
+    while (index < parts.count()) {
+        const part = parts.part(index);
+        const name = cssFunctionName(part);
+        if (explicit && htmlAsciiEqual(name, Bytes("repeat"))) {
+            const arguments = new CssValueParts(cssSlice(part, byteLength(name) + 1, byteLength(part) - 1));
+            if (!(use arguments).parse() || arguments.count() < 3 || arguments.part(1) !== Bytes(",")) { throw -95; }
+            count = count + trackCount(arguments.part(0)) * (arguments.count() - 2);
+        } else { count = count + 1; }
+        if (count > gridTrackLimit()) { throw -95; }
+        index = index + 1;
+    }
+    return count;
+}
+
+export class GridTemplate {
+    explicit: List<GridTrack>;
+    implicit: List<GridTrack>;
+    available: Option<f64>;
+    gap: f64;
+    alignment: FlexAlignment;
+
+    init(view units: CssLayoutLengths, input: GridAxisInput) {
+        self.explicit = new List<GridTrack>(trackListCapacity(input.explicit, true));
+        self.implicit = new List<GridTrack>(trackListCapacity(input.implicit, false));
+        appendTrackList(use self.explicit, view units, input.explicit, input.available, true);
+        appendTrackList(use self.implicit, view units, input.implicit, input.available, false);
+        self.available = input.available;
+        let gap = 0.0;
+        if (!htmlAsciiEqual(input.gap, Bytes("normal"))) {
+            const resolved = units.resolve(input.gap, input.available);
+            if (resolved.kind === LayoutLengthKind.Deferred) { throw -95; }
+            gap = resolved.value;
+        }
+        self.gap = gap;
+        self.alignment = boxAlignmentValue(input.alignment, FlexAlignment.Stretch, false, false);
+        if (self.alignment === FlexAlignment.Deferred) { throw -95; }
+    }
+
+    public method count(view self) -> i64 { return self.explicit.length(); }
+    public method lengthConstraint(view self) -> Option<f64> { return self.available; }
+    public method gapSize(view self) -> f64 { return self.gap; }
+    public method contentAlignment(view self) -> FlexAlignment { return self.alignment; }
+
+    public method specification(view self, index: i64) -> GridTrack {
+        const length = self.explicit.length();
+        if (index >= 0 && index < length) { return self.explicit.at(index); }
+        const count = self.implicit.length();
+        let implicit = (index - length) % count;
+        if (index < 0) { implicit = (index % count + count) % count; }
+        return self.implicit.at(implicit);
+    }
+}
+
+function trackGrowthLimit(spec: GridTrack) -> f64 {
+    if (spec.maximum.kind === GridBreadthKind.Fixed || spec.maximum.kind === GridBreadthKind.FitContent) {
+        return spec.maximum.value;
+    }
+    return 1.0 / 0.0;
+}
+
+function trackSize(base: f64, limit: f64, offset: f64) -> GridTrackSize {
+    return GridTrackSize { base: base, limit: maximumLayoutValue(base, limit), offset: offset };
+}
+
+function intrinsicMinimum(spec: GridTrack, size: GridContribution) -> f64 {
+    if (spec.minimum.kind === GridBreadthKind.MinContent) { return size.minContent; }
+    if (spec.minimum.kind === GridBreadthKind.MaxContent) { return size.maxContent; }
+    return size.minimum;
+}
+
+function intrinsicMaximum(spec: GridTrack, size: GridContribution) -> f64 {
+    if (spec.maximum.kind === GridBreadthKind.MinContent) { return size.minContent; }
+    return minimumLayoutValue(size.maxContent, trackGrowthLimit(spec));
+}
+
+export class GridAxis {
+    specs: List<GridTrack>;
+    sizes: List<GridTrackSize>;
+    contributions: List<TrackContribution>;
+    available: Option<f64>;
+    alignment: FlexAlignment;
+    firstTrack: i64;
+    gap: f64;
+    minimumExtent: f64;
+    extent: f64;
+
+    init(view template: GridTemplate, bounds: GridBounds, capacity: i64) {
+        const count = bounds.end - bounds.start;
+        self.specs = new List<GridTrack>(count);
+        self.sizes = new List<GridTrackSize>(count);
+        self.contributions = new List<TrackContribution>(capacity);
+        self.available = template.lengthConstraint();
+        self.alignment = template.contentAlignment();
+        self.gap = template.gapSize();
+        self.firstTrack = bounds.start;
+        self.minimumExtent = 0.0;
+        self.extent = 0.0;
+        let index = bounds.start;
+        while (index < bounds.end) {
+            const spec = template.specification(index);
+            let base = 0.0;
+            let limit = 0.0;
+            if (spec.minimum.kind === GridBreadthKind.Fixed) { base = spec.minimum.value; }
+            if (spec.maximum.kind === GridBreadthKind.Fixed) { limit = spec.maximum.value; }
+            (use self.specs).append(spec);
+            (use self.sizes).append(trackSize(base, limit, 0.0));
+            index = index + 1;
+        }
+    }
+
+    public method innerSize(view self) -> f64 { return self.extent; }
+    public method minContentSize(view self) -> f64 { return self.minimumExtent; }
+
+    public method needsIntrinsic(view self, span: GridSpan) -> bool {
+        let index = span.start - self.firstTrack;
+        const end = index + span.count;
+        while (index < end) {
+            const spec = self.specs.at(index);
+            if (spec.minimum.kind !== GridBreadthKind.Fixed
+                || (spec.maximum.kind !== GridBreadthKind.Fixed && spec.maximum.kind !== GridBreadthKind.Fraction)
+                || (spec.maximum.kind === GridBreadthKind.Fraction && self.available === Option<f64>.None)) { return true; }
+            index = index + 1;
+        }
+        return false;
+    }
+
+    public method hasAutomaticMinimum(view self, span: GridSpan) -> bool {
+        let index = span.start - self.firstTrack;
+        const end = index + span.count;
+        let automatic: bool = false;
+        while (index < end) {
+            const spec = self.specs.at(index);
+            if (span.count > 1 && spec.maximum.kind === GridBreadthKind.Fraction) { return false; }
+            automatic = automatic || spec.minimum.kind === GridBreadthKind.Auto;
+            index = index + 1;
+        }
+        return automatic;
+    }
+
+    public method add(use self, span: GridSpan, contribution: GridContribution) {
+        (use self.contributions).append(TrackContribution { first: span.start - self.firstTrack, count: span.count, size: contribution });
+    }
+
+    method updateSingle(use self, item: TrackContribution) {
+        const spec = self.specs.at(item.first);
+        const prior = self.sizes.at(item.first);
+        let base = prior.base;
+        let limit = prior.limit;
+        if (spec.minimum.kind !== GridBreadthKind.Fixed) {
+            base = maximumLayoutValue(base, intrinsicMinimum(spec, item.size));
+        }
+        if (spec.maximum.kind !== GridBreadthKind.Fixed && spec.maximum.kind !== GridBreadthKind.Fraction) {
+            limit = maximumLayoutValue(limit, intrinsicMaximum(spec, item.size));
+        }
+        (use self.sizes).set(item.first, trackSize(base, limit, 0.0));
+    }
+
+    method distribute(use self, item: TrackContribution, growth: bool, flexible: bool) {
+        const end = item.first + item.count;
+        let target = item.size.minimum;
+        if (growth) { target = item.size.maxContent; }
+        let remaining = target - self.gap * f64(item.count - 1);
+        let index = item.first;
+        while (index < end) {
+            const prior = self.sizes.at(index);
+            if (growth) { remaining = remaining - prior.limit; }
+            else { remaining = remaining - prior.base; }
+            index = index + 1;
+        }
+
+        // Grow tracks with room first, then recompute the equal share.
+        while (remaining > 0.0) {
+            let weight = 0.0;
+            index = item.first;
+            while (index < end) {
+                const spec = self.specs.at(index);
+                const prior = self.sizes.at(index);
+                if (growth) {
+                    if (spec.maximum.kind !== GridBreadthKind.Fixed && prior.limit < trackGrowthLimit(spec)) { weight = weight + 1.0; }
+                } else if (spec.minimum.kind !== GridBreadthKind.Fixed && prior.base < trackGrowthLimit(spec)
+                    && (!flexible || spec.maximum.kind === GridBreadthKind.Fraction)) {
+                    if (flexible) { weight = weight + spec.maximum.value; }
+                    else { weight = weight + 1.0; }
+                }
+                index = index + 1;
+            }
+            if (weight <= 0.0) { break; }
+            const share = remaining / weight;
+            let used = 0.0;
+            index = item.first;
+            while (index < end) {
+                const spec = self.specs.at(index);
+                const prior = self.sizes.at(index);
+                let increase = 0.0;
+                if (growth) {
+                    if (spec.maximum.kind !== GridBreadthKind.Fixed && prior.limit < trackGrowthLimit(spec)) {
+                        increase = minimumLayoutValue(share, trackGrowthLimit(spec) - prior.limit);
+                        (use self.sizes).set(index, trackSize(prior.base, prior.limit + increase, 0.0));
+                    }
+                } else if (spec.minimum.kind !== GridBreadthKind.Fixed && prior.base < trackGrowthLimit(spec)
+                    && (!flexible || spec.maximum.kind === GridBreadthKind.Fraction)) {
+                    let part = share;
+                    if (flexible) { part = part * spec.maximum.value; }
+                    increase = minimumLayoutValue(part, trackGrowthLimit(spec) - prior.base);
+                    (use self.sizes).set(index, trackSize(prior.base + increase, prior.limit, 0.0));
+                }
+                used = used + increase;
+                index = index + 1;
+            }
+            const rest = remaining - used;
+            if (rest >= remaining) { break; }
+            remaining = rest;
+        }
+    }
+
+    method fraction(view self, start: i64, count: i64, available: f64) -> f64 {
+        const end = start + count;
+        let unit = 1.0 / 0.0;
+        let rounds = 0;
+        while (rounds <= count) {
+            let free = available - self.gap * f64(maxIndex(0, count - 1));
+            let factors = 0.0;
+            let index = start;
+            while (index < end) {
+                const spec = self.specs.at(index);
+                const size = self.sizes.at(index).base;
+                if (spec.maximum.kind === GridBreadthKind.Fraction && spec.maximum.value > 0.0
+                    && size <= unit * spec.maximum.value) { factors = factors + spec.maximum.value; }
+                else { free = free - size; }
+                index = index + 1;
+            }
+            const next = maximumLayoutValue(0.0, free) / maximumLayoutValue(1.0, factors);
+            if (next >= unit) { return unit; }
+            unit = next;
+            rounds = rounds + 1;
+        }
+        return unit;
+    }
+
+    method total(view self) -> f64 {
+        let size = self.gap * f64(maxIndex(0, self.sizes.length() - 1));
+        let index = 0;
+        while (index < self.sizes.length()) {
+            size = size + self.sizes.at(index).base;
+            index = index + 1;
+        }
+        return size;
+    }
+
+    method maximize(use self) {
+        let available = 0.0;
+        match self.available {
+            Some(size) { available = size - self.total(); }
+            None {
+                let index = 0;
+                while (index < self.sizes.length()) {
+                    const prior = self.sizes.at(index);
+                    (use self.sizes).set(index, trackSize(prior.limit, prior.limit, 0.0));
+                    index = index + 1;
+                }
+                return;
+            }
+        }
+        while (available > 0.0) {
+            let active = 0;
+            let index = 0;
+            while (index < self.sizes.length()) {
+                const prior = self.sizes.at(index);
+                if (prior.base < prior.limit) { active = active + 1; }
+                index = index + 1;
+            }
+            if (active === 0) { break; }
+            const share = available / f64(active);
+            let used = 0.0;
+            index = 0;
+            while (index < self.sizes.length()) {
+                const prior = self.sizes.at(index);
+                if (prior.base < prior.limit) {
+                    const extra = minimumLayoutValue(share, prior.limit - prior.base);
+                    (use self.sizes).set(index, trackSize(prior.base + extra, prior.limit, 0.0));
+                    used = used + extra;
+                }
+                index = index + 1;
+            }
+            const rest = available - used;
+            if (rest >= available) { break; }
+            available = rest;
+        }
+    }
+
+    public method resolve(use self, minimum: f64, maximum: Option<f64>) -> bool {
+        let index = 0;
+        let widest = 0;
+        while (index < self.contributions.length()) {
+            const item = self.contributions.at(index);
+            if (item.count === 1) { (use self).updateSingle(item); }
+            widest = maxIndex(widest, item.count);
+            index = index + 1;
+        }
+        let span = 2;
+        while (span <= widest) {
+            index = 0;
+            while (index < self.contributions.length()) {
+                const item = self.contributions.at(index);
+                if (item.count === span) {
+                    let flexible: bool = false;
+                    let j = item.first;
+                    while (j < item.first + item.count) {
+                        flexible = flexible || self.specs.at(j).maximum.kind === GridBreadthKind.Fraction;
+                        j = j + 1;
+                    }
+                    (use self).distribute(item, false, flexible);
+                    if (!flexible) { (use self).distribute(item, true, false); }
+                }
+                index = index + 1;
+            }
+            span = span + 1;
+        }
+        self.minimumExtent = self.total();
+        (use self).maximize();
+        let unit = 0.0;
+        match self.available {
+            Some(size) { unit = self.fraction(0, self.sizes.length(), size); }
+            None {
+                index = 0;
+                while (index < self.sizes.length()) {
+                    const spec = self.specs.at(index);
+                    if (spec.maximum.kind === GridBreadthKind.Fraction) {
+                        unit = maximumLayoutValue(unit, self.sizes.at(index).base / maximumLayoutValue(1.0, spec.maximum.value));
+                    }
+                    index = index + 1;
+                }
+                index = 0;
+                while (index < self.contributions.length()) {
+                    const item = self.contributions.at(index);
+                    let flexible: bool = false;
+                    let j = item.first;
+                    while (j < item.first + item.count) {
+                        flexible = flexible || self.specs.at(j).maximum.kind === GridBreadthKind.Fraction;
+                        j = j + 1;
+                    }
+                    if (flexible) { unit = maximumLayoutValue(unit, self.fraction(item.first, item.count, item.size.maxContent)); }
+                    index = index + 1;
+                }
+            }
+        }
+        index = 0;
+        while (index < self.sizes.length()) {
+            const spec = self.specs.at(index);
+            if (spec.maximum.kind === GridBreadthKind.Fraction) {
+                const prior = self.sizes.at(index);
+                const size = maximumLayoutValue(prior.base, unit * spec.maximum.value);
+                (use self.sizes).set(index, trackSize(size, size, 0.0));
+            }
+            index = index + 1;
+        }
+        const used = self.total();
+        self.extent = layoutPixelsOr(self.available, maximumLayoutValue(minimum, minimumLayoutValue(used, layoutPixelsOr(maximum, used))));
+        if (!finiteLayoutValue(used) || !finiteLayoutValue(self.extent)) { return false; }
+        const free = self.extent - used;
+        let stretch = 0.0;
+        if (self.alignment === FlexAlignment.Stretch && free > 0.0) {
+            let active = 0;
+            index = 0;
+            while (index < self.sizes.length()) {
+                if (self.specs.at(index).maximum.kind === GridBreadthKind.Auto) { active = active + 1; }
+                index = index + 1;
+            }
+            if (active > 0) { stretch = free / f64(active); }
+        }
+        const spacing = boxAlignmentSpacing(self.alignment, free, self.sizes.length());
+        let offset = spacing.start;
+        index = 0;
+        while (index < self.sizes.length()) {
+            const prior = self.sizes.at(index);
+            let size = prior.base;
+            if (self.specs.at(index).maximum.kind === GridBreadthKind.Auto) { size = size + stretch; }
+            (use self.sizes).set(index, trackSize(size, size, offset));
+            offset = offset + size + self.gap + spacing.gap;
+            index = index + 1;
+        }
+        return true;
+    }
+
+    public method range(view self, span: GridSpan) -> GridAxisRange {
+        const index = span.start - self.firstTrack;
+        const first = self.sizes.at(index);
+        const last = self.sizes.at(index + span.count - 1);
+        return GridAxisRange { start: first.offset, size: last.offset + last.base - first.offset };
+    }
+
+    public method trackRange(view self) -> GridAxisRange {
+        const count = self.sizes.length();
+        if (count === 0) { return GridAxisRange { start: 0.0, size: 0.0 }; }
+        return self.range(gridSpan(true, self.firstTrack, count));
+    }
+}
+
+export function gridItemAlignment(value: Bytes, common: Bytes, horizontal: bool, rtl: bool) -> FlexAlignment {
+    let used = value;
+    if (htmlAsciiEqual(used, Bytes("auto"))) { used = common; }
+    if (horizontal && (htmlAsciiEqual(used, Bytes("left")) || htmlAsciiEqual(used, Bytes("right")))) {
+        if (htmlAsciiEqual(used, Bytes("right")) !== rtl) { return FlexAlignment.End; }
+        return FlexAlignment.Start;
+    }
+    return boxAlignmentValue(used, FlexAlignment.Stretch, false, false);
+}
+
+export class GridGeometry {
+    columns: GridAxis;
+    rows: GridAxis;
+
+    init(take columns: GridAxis, take rows: GridAxis) {
+        self.columns = give columns;
+        self.rows = give rows;
+    }
+
+    public method column(view self, area: GridArea) -> GridAxisRange { return self.columns.range(area.columns); }
+    public method row(view self, area: GridArea) -> GridAxisRange { return self.rows.range(area.rows); }
+    public method columnTracks(view self) -> GridAxisRange { return self.columns.trackRange(); }
+    public method rowTracks(view self) -> GridAxisRange { return self.rows.trackRange(); }
+    public method height(view self) -> f64 { return self.rows.innerSize(); }
+}
