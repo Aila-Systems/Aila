@@ -64,12 +64,14 @@ def argument(value):
 
 
 def run_parser(cases):
-    with tempfile.TemporaryDirectory(prefix="aila-html-parser-") as temporary:
+    artifacts = ROOT / "target/web-engine-reference"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="aila-html-parser-", dir=artifacts) as temporary:
         project = Path(temporary)
         (project / "src").mkdir()
         (project / "aila.toml").write_text(
             '[package]\nname = "html-parser-probe"\nversion = "0.1.0"\nmode = "safe"\n'
-            'trusted-adapters = ["std/bytes"]\n\n[dependencies]\n'
+            'trusted-adapters = ["std/bytes", "std/ffi-bytes"]\n\n[dependencies]\n'
             f'web-engine = {{ path = {json.dumps(str(ROOT / "packages/web-engine"))} }}\n'
         )
         calls = []
