@@ -167,8 +167,10 @@ record VerticalPlacement {
     node: i64; blockOffset: f64; positioned: bool; premeasuredInline: bool; table: Option<VerticalTablePlacement>;
     inlineOffset: Option<f64>; inlineSize: f64; inlineRtl: Option<bool>;
 }
+record FlowOverflowProjection { clip: Option<LayoutRect>; reverseX: bool; reverseY: bool; }
 record VerticalChildFrame {
     node: i64; depth: i64; measure: bool; flow: CssFlow; content: LayoutRect; outerBlock: f64; percentageBlock: Option<f64>;
+    projection: FlowOverflowProjection;
 }
 record VerticalFragmentFrame { content: LayoutRect; flow: CssFlow; sidewaysLeft: bool; }
 record GridContributionSpace { viewport: LayoutRect; depth: i64; flow: CssFlow; }
@@ -469,9 +471,7 @@ function borderOverflow(box: WebLayoutBox) -> OverflowEdges {
     return OverflowEdges { left: left, right: right, top: top, bottom: bottom };
 }
 
-function transformedOverflow(view styles: CssComputedStyles, node: i64, box: WebLayoutBox, extent: OverflowEdges) -> OverflowEdges {
-    const value = styles.propertyValue(node, Bytes("transform"));
-    if (value === Bytes("") || htmlAsciiEqual(value, Bytes("none"))) { return extent; }
+function projectOverflow(view styles: CssComputedStyles, node: i64, box: WebLayoutBox, extent: OverflowEdges, value: Bytes) -> OverflowEdges {
     let reference = box.border;
     const transformBox = styles.propertyValue(node, Bytes("transform-box"));
     if (htmlAsciiEqual(transformBox, Bytes("content-box")) || htmlAsciiEqual(transformBox, Bytes("fill-box"))) {
@@ -504,6 +504,12 @@ function transformedOverflow(view styles: CssComputedStyles, node: i64, box: Web
     return OverflowEdges { left: projectedLeft, right: projectedRight, top: projectedTop, bottom: projectedBottom };
 }
 
+function transformedOverflow(view styles: CssComputedStyles, node: i64, box: WebLayoutBox, extent: OverflowEdges) -> OverflowEdges {
+    const value = styles.propertyValue(node, Bytes("transform"));
+    if (value === Bytes("") || htmlAsciiEqual(value, Bytes("none"))) { return extent; }
+    return projectOverflow(view styles, node, box, extent, value);
+}
+
 function changesOverflowBounds(before: OverflowEdges, after: OverflowEdges) -> bool {
     return before.left !== after.left || before.right !== after.right || before.top !== after.top || before.bottom !== after.bottom;
 }
@@ -519,8 +525,10 @@ function upstreamOfScrollOrigin(bounds: OverflowEdges, padding: LayoutRect, rtl:
 
 function transformedFlowOverflow(view styles: CssComputedStyles, node: i64, box: WebLayoutBox,
     extent: OverflowEdges, clip: Option<LayoutRect>, rtl: bool, reverseY: bool) -> OverflowEdges {
+    const value = styles.propertyValue(node, Bytes("transform"));
+    if (value === Bytes("") || htmlAsciiEqual(value, Bytes("none"))) { return extent; }
     const border = borderOverflow(box);
-    const projected = transformedOverflow(view styles, node, box, border);
+    const projected = projectOverflow(view styles, node, box, border, value);
     if (!changesOverflowBounds(border, projected)) { return extent; }
     match clip {
         Some(padding) {
@@ -530,6 +538,22 @@ function transformedFlowOverflow(view styles: CssComputedStyles, node: i64, box:
         }
         None { return projected; }
     }
+}
+
+function flowOverflowProjection(values: BlockMetrics, flow: CssFlow, padding: LayoutRect) -> FlowOverflowProjection {
+    let clip = Option<LayoutRect>.None;
+    if (values.overflowX !== WebOverflowMode.Visible && values.overflowY !== WebOverflowMode.Visible) {
+        clip = Option<LayoutRect>.Some(padding);
+    }
+    if (cssFlowVertical(flow)) {
+        return FlowOverflowProjection { clip: clip, reverseX: cssFlowBlockReversed(flow), reverseY: values.rtl };
+    }
+    return FlowOverflowProjection { clip: clip, reverseX: values.rtl, reverseY: false };
+}
+
+function projectFlowOverflow(view styles: CssComputedStyles, node: i64, box: WebLayoutBox, extent: OverflowEdges,
+    projection: FlowOverflowProjection) -> OverflowEdges {
+    return transformedFlowOverflow(view styles, node, box, extent, projection.clip, projection.reverseX, projection.reverseY);
 }
 
 function quirksMinimumBlockSize(containing: Option<f64>, extras: f64, startMargin: f64, endMargin: f64) -> f64 {
@@ -2981,6 +3005,17 @@ function verticalRect(graph: LayoutRect, blockSize: f64, reversed: bool) -> Layo
     return rect(x, graph.x, graph.height, graph.width);
 }
 
+function formattingOverflowProjection(values: BlockMetrics, flow: CssFlow, blockSize: f64) -> FlowOverflowProjection {
+    const inlinePadding = values.padding.left + values.contentWidth + values.padding.right;
+    const blockPadding = values.padding.top + blockSize + values.padding.bottom;
+    let padding = rect(values.border.left, values.border.top, inlinePadding, blockPadding);
+    if (cssFlowVertical(flow)) {
+        const outerBlock = values.border.top + blockPadding + values.border.bottom;
+        padding = verticalRect(padding, outerBlock, cssFlowBlockReversed(flow));
+    }
+    return flowOverflowProjection(values, flow, padding);
+}
+
 function verticalInlineRect(graph: LayoutRect, content: LayoutRect, flow: CssFlow, sidewaysLeft: bool) -> LayoutRect {
     const box = verticalRect(graph, content.width, cssFlowBlockReversed(flow));
     let inline = box.y;
@@ -3629,7 +3664,9 @@ function placeVerticalChildren(use layout: WebBlockLayout, view document: HtmlDo
             const box = layout.box(part.node).border;
             const offset = verticalRect(rect(line, top, 0.0, box.width), frame.outerBlock, reverse);
             (use layout).moveBorder(part.node, offset.x, offset.y);
-            bounds = includeOverflow(bounds, borderOverflow(layout.box(part.node)));
+            const placed = layout.box(part.node);
+            const extent = projectFlowOverflow(view styles, part.node, placed, borderOverflow(placed), frame.projection);
+            bounds = includeOverflow(bounds, extent);
             continue;
         }
         if (part.positioned) {
@@ -3655,7 +3692,9 @@ function placeVerticalChildren(use layout: WebBlockLayout, view document: HtmlDo
         const childWidth = layout.box(part.node).border.width;
         const offset = verticalRect(rect(line, top, 0.0, childWidth), frame.outerBlock, reverse);
         (use layout).moveBorder(part.node, offset.x, offset.y);
-        bounds = includeOverflow(bounds, borderOverflow(layout.box(part.node)));
+        const placed = layout.box(part.node);
+        const extent = projectFlowOverflow(view styles, part.node, placed, borderOverflow(placed), frame.projection);
+        bounds = includeOverflow(bounds, extent);
     }
     return bounds;
 }
@@ -3949,7 +3988,7 @@ function finishVerticalBlock(use layout: WebBlockLayout, view document: HtmlDocu
     }
     const childFrame = VerticalChildFrame { node: node, depth: run.depth, measure: space.measure, flow: flow,
         content: rect(inlineStart, childBlockStart, values.contentWidth, blockSize), outerBlock: boxWidth,
-        percentageBlock: percentageBlockSize(values.height, space.assigned) };
+        percentageBlock: percentageBlockSize(values.height, space.assigned), projection: flowOverflowProjection(values, flow, padding) };
     const bounds = placeVerticalChildren(use layout, view document, view styles, use text, use lines, view placements, childFrame,
         OverflowEdges { left: minX, top: minY, right: maxX, bottom: maxY });
     minX = bounds.left;
@@ -4864,15 +4903,21 @@ function layoutFlexContents(use layout: WebBlockLayout, view document: HtmlDocum
         minY = contentX;
         maxY = contentX + values.contentWidth;
     }
+    const projection = formattingOverflowProjection(values, flow, end - contentY);
     itemIndex = 0;
     while ((!childSpace.measure || !style.row) && itemIndex < plan.count()) {
         if (!childSpace.measure || itemIndex === first.item || itemIndex === last.item) {
             const bounds = placeFlexChild(use layout, view document, view styles, use text, use lines, use plan, itemIndex, input);
             if (!bounds.valid) { return failed; }
-            minX = minimumLayoutValue(minX, bounds.left);
-            maxX = maximumLayoutValue(maxX, bounds.right);
-            minY = minimumLayoutValue(minY, bounds.top);
-            maxY = maximumLayoutValue(maxY, bounds.bottom);
+            let extent = OverflowEdges { left: bounds.left, right: bounds.right, top: bounds.top, bottom: bounds.bottom };
+            const item = plan.item(itemIndex);
+            if (!item.anonymous && !childSpace.measure) {
+                extent = projectFlowOverflow(view styles, item.node, layout.box(item.node), extent, projection);
+            }
+            minX = minimumLayoutValue(minX, extent.left);
+            maxX = maximumLayoutValue(maxX, extent.right);
+            minY = minimumLayoutValue(minY, extent.top);
+            maxY = maximumLayoutValue(maxY, extent.bottom);
         }
         itemIndex = itemIndex + 1;
     }
@@ -5436,7 +5481,9 @@ function arrangeGridItems(use layout: WebBlockLayout, view document: HtmlDocumen
     const groups = collectGridBaselines(use layout, view document, view styles, use text, use lines, view plan, view geometry, request);
     const outerBlock = gridOuterBlockSize(view geometry, input);
     const frame = GridItemFrame { content: rect(input.x, input.y, input.values.contentWidth, geometry.height()), outerBlock: outerBlock };
-    const tracks = gridTrackOverflow(view geometry, input, layout.writingFlow(view styles, input.node), outerBlock);
+    const flow = layout.writingFlow(view styles, input.node);
+    const tracks = gridTrackOverflow(view geometry, input, flow, outerBlock);
+    const projection = formattingOverflowProjection(input.values, flow, geometry.height());
     let minX = tracks.x;
     let maxX = tracks.x + tracks.width;
     let minY = tracks.y;
@@ -5459,10 +5506,14 @@ function arrangeGridItems(use layout: WebBlockLayout, view document: HtmlDocumen
         const offsets = groups.offsets(view plan, index, column.size, row.size);
         const bounds = placeGridItem(use layout, view document, view styles, use text, use lines, room, frame, offsets);
         if (!bounds.valid) { return unavailableFormattingContents(); }
-        minX = minimumLayoutValue(minX, bounds.left);
-        maxX = maximumLayoutValue(maxX, bounds.right);
-        minY = minimumLayoutValue(minY, bounds.top);
-        maxY = maximumLayoutValue(maxY, bounds.bottom);
+        let extent = OverflowEdges { left: bounds.left, right: bounds.right, top: bounds.top, bottom: bounds.bottom };
+        if (!item.anonymous && !input.space.measure) {
+            extent = projectFlowOverflow(view styles, item.node, layout.box(item.node), extent, projection);
+        }
+        minX = minimumLayoutValue(minX, extent.left);
+        maxX = maximumLayoutValue(maxX, extent.right);
+        minY = minimumLayoutValue(minY, extent.top);
+        maxY = maximumLayoutValue(maxY, extent.bottom);
         const startRow = item.area.rows.start;
         const endRow = startRow + item.area.rows.count - 1;
         const startColumn = item.area.columns.start;
@@ -5921,7 +5972,8 @@ function layoutVerticalAnonymousCell(use layout: WebBlockLayout, view document: 
     const cell = verticalRect(rect(room.x, room.y, room.width, layoutPixelsOr(room.height, natural)), parentBlock, reverse);
     let bounds = includeOverflow(rectOverflow(cell), rectOverflow(lineExtent));
     const frame = VerticalChildFrame { node: room.row, depth: childFlow.depth, measure: measure,
-        flow: input.flow, content: content, outerBlock: parentBlock, percentageBlock: none };
+        flow: input.flow, content: content, outerBlock: parentBlock, percentageBlock: none,
+        projection: FlowOverflowProjection { clip: Option<LayoutRect>.None, reverseX: reverse, reverseY: cssFlowInlineReversed(input.flow) } };
     bounds = placeVerticalChildren(use layout, view document, view styles, use text, use lines, view placements, frame, bounds);
     if (!measure) {
         // Direct fragments are relative to the generated cell, which has no DOM box of its own.
