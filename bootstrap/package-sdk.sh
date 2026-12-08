@@ -37,7 +37,7 @@ mkdir -p "$comparison/native/replay"
 install -m 0755 native/aila "$comparison/native/aila"
 install -m 0644 native/compare-report.awk "$comparison/native/compare-report.awk"
 install -m 0644 native/replay/*.py "$comparison/native/replay/"
-for package in examples/packet tools/packet tools/rule-text; do
+for package in examples/packet examples/state-transport tools/packet tools/rule-text; do
     mkdir -p "$comparison/$package"
     cp -R "$package/aila.toml" "$package/src" "$comparison/$package/"
 done

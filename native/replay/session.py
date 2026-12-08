@@ -25,6 +25,7 @@ class Capture:
     baseline: subprocess.CompletedProcess
     candidate: subprocess.CompletedProcess
     properties: subprocess.CompletedProcess | None
+    baseline_properties: subprocess.CompletedProcess | None = None
 
 
 class Compiler:
@@ -80,7 +81,7 @@ class Compiler:
 
 
 class ReplayPair:
-    def __init__(self, compiler, baseline, candidate):
+    def __init__(self, compiler, baseline, candidate, capture_baseline=False):
         self.compiler = compiler
         self.baseline = baseline
         self.candidate = candidate
@@ -89,6 +90,12 @@ class ReplayPair:
         self.right = None
         self.oracle = None
         self.property_input = None
+        self.baseline_input = None
+        self.capture_baseline = capture_baseline
+
+    def instrument(self, program, output, property_input=None):
+        flags = ["--transition-report"] if property_input is None else ["--property-input", "--property-output", property_input]
+        self.compiler.call(*flags, "--replay-data", program.source, "-o", output, release=True)
 
     def __enter__(self):
         self.compiler.verify_runner()
@@ -98,15 +105,14 @@ class ReplayPair:
         self.left = folder / ("baseline" + suffix)
         self.right = folder / ("candidate" + suffix)
         try:
-            self.compiler.call("--transition-report", "--replay-data", self.baseline.source, "-o", self.left, release=True)
             if self.baseline.model.properties:
                 self.oracle = folder / ("property-oracle" + suffix)
                 self.property_input = folder / "property-input"
+                if self.capture_baseline:
+                    self.baseline_input = folder / "baseline-input"
                 self.compiler.call("--property-oracle", "--replay-data", self.baseline.source, "-o", self.oracle, release=True)
-                self.compiler.call("--property-input", "--replay-data", "--property-output", self.property_input, self.candidate.source,
-                                   "-o", self.right, release=True)
-            else:
-                self.compiler.call("--transition-report", "--replay-data", self.candidate.source, "-o", self.right, release=True)
+            self.instrument(self.baseline, self.left, self.baseline_input)
+            self.instrument(self.candidate, self.right, self.property_input)
             for program in (self.baseline, self.candidate):
                 require(self.compiler.revision(program.source) == program.digest,
                         f"source changed while preparing {program.source}")
@@ -118,13 +124,16 @@ class ReplayPair:
     def __exit__(self, *exc):
         self.directory.cleanup()
 
-    def replay(self, trace):
-        left = self.compiler.execute(self.left, trace)
-        if self.property_input is None:
-            return Capture(left, self.compiler.execute(self.right, trace), None)
+    def run(self, image, trace, property_input):
+        if property_input is None:
+            return self.compiler.execute(image, trace), None
         # The capture stream is append-only. Every attempted trace starts with
         # an empty file, including traces with no transition invocations.
-        self.property_input.write_bytes(b"")
-        right = self.compiler.execute(self.right, trace)
-        oracle = self.compiler.execute(self.oracle, self.property_input)
-        return Capture(left, right, oracle)
+        property_input.write_bytes(b"")
+        completed = self.compiler.execute(image, trace)
+        return completed, self.compiler.execute(self.oracle, property_input)
+
+    def replay(self, trace):
+        left, original = self.run(self.left, trace, self.baseline_input)
+        right, edited = self.run(self.right, trace, self.property_input)
+        return Capture(left, right, edited, original)

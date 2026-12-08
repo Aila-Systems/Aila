@@ -77,9 +77,15 @@ def normalized(value):
     return None if value is ABSENT else value
 
 
+def state_subjects(transitions):
+    addresses = {address for transition in transitions for address in transition.before}
+    return [{"state": state, "key": key} for state, key in sorted(addresses)]
+
+
 def difference(frame, kind, before, after, **identity):
     return {"event": frame.number, "prefixBytes": frame.boundary, "kind": kind, "input": frame.input_value,
-            "inputSchema": frame.input_schema, **identity, "baseline": normalized(before), "candidate": normalized(after)}
+            "inputSchema": frame.input_schema, "subjects": state_subjects(frame.transitions.values()),
+            **identity, "baseline": normalized(before), "candidate": normalized(after)}
 
 
 def state_differences(frame, baseline, candidate, left_model, right_model):
@@ -153,7 +159,7 @@ def observations(frame, left_model, candidate, right_model, intent):
                 yield difference(frame, "observation", old, new, **identity, field=path), len({id(t) for t in matching}) == 1
 
 
-def property_rows(results, original, edited, baseline, intent):
+def property_rows(results, original, edited, baseline, intent, side="candidate"):
     expected = defaultdict(deque)
     for number, frame in sorted(edited.items()):
         for transition in frame.transitions.values():
@@ -177,13 +183,13 @@ def property_rows(results, original, edited, baseline, intent):
                 transition for transition in original[result.event].transitions.values() if transition.name == changed.name
             ]
             covered = False
-            if result.status == "violated" and len(peers) == len(matching):
+            if side == "candidate" and result.status == "violated" and len(peers) == len(matching):
                 index = next(i for i, peer in enumerate(peers) if peer is changed)
                 covered = any(name in rule.properties and rule.matches(original[result.event], matching[index])
                               for rule in intent.rules)
             yield {"event": result.event, "prefixBytes": result.boundary, "status": result.status, "code": result.code,
                    "transition": result.transition, "name": name, "declaredBy": "baseline",
-                   "covered": covered, "version": "candidate"}
+                   "covered": covered, "version": side, "subjects": state_subjects([changed])}
     require(not any(expected.values()), "original property oracle omitted a verdict")
 
 
@@ -217,6 +223,9 @@ def check_capture(report, capture, baseline, candidate, intent, size):
     right, right_stderr = read_capture(capture.candidate, candidate, size, "candidate")
     results = read_properties(capture.properties)
     report["properties"] = list(property_rows(results, left, right, baseline, intent))
+    if capture.baseline_properties is not None:
+        original_results = read_properties(capture.baseline_properties)
+        report["properties"].extend(property_rows(original_results, left, left, baseline, intent, "baseline"))
     require(not any(item["status"] == "unchecked" for item in report["properties"]),
             "one or more original properties could not be checked")
     matches = {item["event"] for item in report["properties"] if item["covered"]}
@@ -229,3 +238,4 @@ def check_capture(report, capture, baseline, candidate, intent, size):
     report["stdoutChanged"] = capture.baseline.stdout != capture.candidate.stdout
     report["stderrChanged"] = left_stderr != right_stderr
     report["matchedEvents"] = len(matches)
+    return tuple(frame.boundary for _, frame in sorted(left.items()) if frame.input)

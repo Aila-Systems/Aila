@@ -41,10 +41,10 @@ with tempfile.TemporaryDirectory(prefix="aila-intent-check-") as directory:
     source = source.replace("fix(8, 20, 80)", "fix(9, 20, 90)").replace("VehicleId(8)", "VehicleId(9)")
     source = source.replace("    trace.write(fix(7, 9, 60));", """    trace.write(fix(7, 9, 60));
     trace.write(fix(9, 19, 80));""")
-    source = source.replace("function fix(", """property nonnegative_time on accept_fix(fix)
+    source = source.replace("export function fix(", """property nonnegative_time on accept_fix(fix)
     require after.Latest[fix.vehicle].measured_at >= MeasuredAt(0);
 
-function fix(""")
+export function fix(""")
     # Use a separate published observation so the compiler must describe a
     # type that appears in neither a transition parameter nor a state value.
     source = source.replace("record Coordinates", """record PositionView schema "state-demo.position" version 1 {
@@ -170,4 +170,67 @@ record Coordinates""").replace("trace.observe(Fix {", "trace.observe(PositionVie
         error = compare(corrected, 2, trace_file=work / "missing.ailtr", intent=invalid)
         assert expected in error["error"]["message"], error
 
-print("Edit intent GPS acceptance passed.")
+    def reduce(candidate, output, *flags, status=0, trace_file=trace, reference=baseline):
+        return json.loads(run([launch, "reduce", reference, candidate, trace_file, "--output", output,
+                               "--json", *flags, *profile], status, env=env))
+
+    reduced = work / "reduced.ailtr"
+    path.write_text(json.dumps(contract))
+    summary = reduce(bad, reduced, "--intent", path)
+    assert summary["originalFrames"] == 5 and summary["finalFrames"] == 2, summary
+    assert summary["singleFrameMinimal"] and summary["failure"]["key"] == 9, summary
+    assert summary["failure"]["intentViolation"] and summary["failure"]["event"] == 2, summary
+    replay = run(summary["replay"]["argv"], 1, cwd=summary["replay"]["cwd"], env=env)
+    assert json.loads(replay)["firstDifference"]["key"] == 9, replay
+    if not target:
+        ordinary = json.loads(run([launch, "compare", "--json", baseline, bad, reduced, *profile], 1, env=env))
+        assert ordinary["firstDifference"]["event"] == 2, ordinary
+
+    saved = work / "budget.ailtr"
+    stop = reduce(bad, saved, "--intent", path, "--budget", "1")
+    assert stop["runs"] == 1 and stop["stopReason"] == "budget" and not stop["singleFrameMinimal"], stop
+    assert saved.read_bytes() == trace.read_bytes(), stop
+    assert compare(bad, 1, trace_file=saved)["firstDifference"]["key"] == 9
+
+    pair = variant("both-equal", removed.replace("fix.measured_at > position.measured_at",
+                                                "fix.measured_at >= position.measured_at"))
+    longer = variant("two-property-failures", source.replace("    trace.write(fix(9, 19, 80));",
+                                                           "    trace.write(fix(9, 20, 91));"))
+    run([compiler, longer, "-o", executable, *target_args, *release_args])
+    two = work / "two.ailtr"
+    two.write_bytes(run([*([runner] if runner else []), executable, "--emit"]))
+    property_trace = work / "property.ailtr"
+    summary = reduce(pair, property_trace, "--property", "equal_time_keeps_point", trace_file=two)
+    assert summary["failure"]["subjects"] == [{"state": "transport.aila::Latest", "key": 7}], summary
+    assert summary["failure"]["side"] == "candidate" and summary["finalFrames"] == 2, summary
+    protected = reduce(pair, work / "no-other-property.ailtr", "--property", "nonnegative_time", status=1, trace_file=two)
+    assert protected["outcome"] == "no-counterexample", protected
+    failing_baseline = variant("failing-baseline", source.replace("fix.measured_at > position.measured_at",
+                                                               "fix.measured_at >= position.measured_at"))
+    summary = reduce(baseline, work / "baseline-property.ailtr", "--property", "equal_time_keeps_point",
+                     "--side", "baseline", reference=failing_baseline)
+    assert summary["failure"]["side"] == "baseline" and summary["failure"]["subjects"][0]["key"] == 7, summary
+    if not target:
+        repeated = json.loads(run(summary["replay"]["argv"], 1, cwd=summary["replay"]["cwd"], env=env))
+        assert any(item["event"] == 2 and item["status"] == "violated" for item in repeated["properties"]), repeated
+
+    def search(candidate, output, *flags, status=0):
+        return json.loads(run([launch, "search", baseline, candidate, "--output", output, "--seed", "42",
+                               "--vehicles", "7", "9", "--events", "16", "--budget", "4", "--json",
+                               *flags, *profile], status, env=env))
+
+    generated = work / "found.ailtr"
+    again = work / "found-again.ailtr"
+    first = search(bad, generated)
+    repeat = search(bad, again)
+    assert first["failure"] == repeat["failure"] and generated.read_bytes() == again.read_bytes(), (first, repeat)
+    assert first["generator"]["seed"] == 42 and first["generator"]["version"] == 1, first
+    less = reduce(bad, work / "found-reduced.ailtr", trace_file=generated)
+    assert less["finalFrames"] < less["originalFrames"] and less["failure"]["key"] == 9, less
+    property_search = search(pair, work / "found-property.ailtr", "--property", "equal_time_keeps_point")
+    assert property_search["failure"]["name"] == "equal_time_keeps_point", property_search
+    not_found = work / "not-found.ailtr"
+    healthy = search(baseline, not_found, status=1)
+    assert healthy["runs"] == 4 and healthy["stopReason"] == "budget" and not not_found.exists(), healthy
+
+print("Edit intent, counterexample reduction and seeded GPS search passed.")
