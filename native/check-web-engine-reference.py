@@ -24,6 +24,7 @@ from gi.repository import Gio, GLib, Gtk, WebKit2
 
 RADIX_COMMIT = "2201760de2f96682fec84219de8bf18f0379f4ee"
 ERP_FIXTURE = pathlib.Path("examples/erp-web-reference")
+ERP_LAYOUT_CAPTURE = pathlib.Path(__file__).with_name("fixtures") / "erp-layout-snapshot.js"
 ERP_CHECKPOINTS = (
     "country-editor", "vehicles-top", "vehicles-scrolled",
     "vehicles-filtered", "vehicle-documents", "vehicle-saved",
@@ -85,7 +86,7 @@ def process_tree_rss():
     return total
 
 
-def check_contract(window, url, name, artifact_dir=None, erp=False):
+def check_contract(window, url, name, artifact_dir=None, erp=False, layout_dir=None):
     view = WebKit2.WebView.new_with_context(WebKit2.WebContext.new_ephemeral())
     window.add(view)
     window.show_all()
@@ -98,6 +99,7 @@ def check_contract(window, url, name, artifact_dir=None, erp=False):
     evaluating = False
     cancellable = Gio.Cancellable.new()
     captured = []
+    capture_script = ERP_LAYOUT_CAPTURE.read_text(encoding="utf-8") if layout_dir else None
     rss_baseline = process_tree_rss() if erp else 0
     rss_peak = rss_baseline
     next_rss = started
@@ -111,9 +113,35 @@ def check_contract(window, url, name, artifact_dir=None, erp=False):
         loop.quit()
         return False
 
-    def snapshot_ready(webview, job, checkpoint):
+    def resume_checkpoint(checkpoint):
         nonlocal evaluating
         evaluating = False
+        captured.append(checkpoint)
+        view.evaluate_javascript("window.dispatchEvent(new Event('aila-reference-captured'))",
+                                 -1, None, None, cancellable, None, None)
+
+    def capture_png(checkpoint):
+        view.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, WebKit2.SnapshotOptions.NONE,
+                          cancellable, snapshot_ready, checkpoint)
+
+    def layout_ready(webview, job, checkpoint):
+        if not loop.is_running():
+            return
+        try:
+            snapshot = json.loads(webview.evaluate_javascript_finish(job).to_string())
+            (layout_dir / (checkpoint + ".json")).write_text(
+                json.dumps(snapshot, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+        except (GLib.Error, OSError, ValueError) as error:
+            result.update(status="fail", details=str(error))
+            loop.quit()
+            return
+        if artifact_dir is not None:
+            capture_png(checkpoint)
+        else:
+            resume_checkpoint(checkpoint)
+
+    def snapshot_ready(webview, job, checkpoint):
         if not loop.is_running():
             return
         try:
@@ -124,9 +152,7 @@ def check_contract(window, url, name, artifact_dir=None, erp=False):
             result.update(status="fail", details=str(error))
             loop.quit()
             return
-        captured.append(checkpoint)
-        view.evaluate_javascript("window.dispatchEvent(new Event('aila-reference-captured'))",
-                                 -1, None, None, cancellable, None, None)
+        resume_checkpoint(checkpoint)
 
     def evaluated(webview, job, _data):
         nonlocal evaluating
@@ -140,15 +166,18 @@ def check_contract(window, url, name, artifact_dir=None, erp=False):
         if observation["status"] in ("pass", "fail"):
             result.update(observation)
             loop.quit()
+            return
         checkpoint = observation.get("checkpoint")
-        if artifact_dir is not None and checkpoint and checkpoint not in captured:
+        if (artifact_dir is not None or layout_dir is not None) and checkpoint and checkpoint not in captured:
             if not re.fullmatch(r"[a-z][a-z0-9-]*", checkpoint):
                 result.update(status="fail", details="Invalid checkpoint name.")
                 loop.quit()
                 return
             evaluating = True
-            view.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, WebKit2.SnapshotOptions.NONE,
-                              cancellable, snapshot_ready, checkpoint)
+            if layout_dir is not None:
+                view.evaluate_javascript(capture_script, -1, None, None, cancellable, layout_ready, checkpoint)
+            else:
+                capture_png(checkpoint)
 
     def poll():
         nonlocal evaluating, next_rss, rss_peak
@@ -175,9 +204,11 @@ def check_contract(window, url, name, artifact_dir=None, erp=False):
     if erp:
         result["rss_baseline_kib"] = rss_baseline
         result["rss_peak_kib"] = max(rss_peak, process_tree_rss())
-        result["snapshots"] = [checkpoint + ".png" for checkpoint in captured]
-        if artifact_dir is not None and result["status"] == "pass" and tuple(captured) != ERP_CHECKPOINTS:
-            result.update(status="fail", details=f"Unexpected screenshot sequence: {captured}.")
+        result["snapshots"] = [checkpoint + ".png" for checkpoint in captured] if artifact_dir else []
+        if layout_dir is not None:
+            result["layout_snapshots"] = [checkpoint + ".json" for checkpoint in captured]
+        if (artifact_dir or layout_dir) and result["status"] == "pass" and tuple(captured) != ERP_CHECKPOINTS:
+            result.update(status="fail", details=f"Unexpected capture sequence: {captured}.")
     view.destroy()
     return result
 
@@ -189,15 +220,21 @@ def main():
     parser.add_argument("--erp-checkout", type=pathlib.Path, help="Run the ERP fixture from this checkout")
     parser.add_argument("--erp-revision", help="Export the ERP fixture from this Git commit")
     parser.add_argument("--artifacts", type=pathlib.Path, help="Capture ERP PNGs in this directory")
+    parser.add_argument("--layout-snapshots", type=pathlib.Path, help="Capture live DOM, CSS and geometry at ERP checkpoints")
+    parser.add_argument("--viewport", type=int, nargs=2, default=(1200, 800), metavar=("WIDTH", "HEIGHT"))
     options = parser.parse_args()
-    if not options.erp_checkout and (options.erp_revision or options.artifacts):
-        parser.error("--erp-revision and --artifacts require --erp-checkout")
+    if not options.erp_checkout and (options.erp_revision or options.artifacts or options.layout_snapshots):
+        parser.error("--erp-revision, --artifacts and --layout-snapshots require --erp-checkout")
+    if min(options.viewport) < 1:
+        parser.error("--viewport dimensions must be positive")
     if options.artifacts is not None:
         gi.require_foreign("cairo")
         options.artifacts.mkdir(parents=True, exist_ok=True)
+    if options.layout_snapshots is not None:
+        options.layout_snapshots.mkdir(parents=True, exist_ok=True)
     Gtk.init([])
     window = Gtk.Window()
-    window.set_default_size(1200, 800)
+    window.set_default_size(*options.viewport)
     erp_revision = None
     with tempfile.TemporaryDirectory(prefix="aila-web-reference-") as scratch:
         directory = pathlib.Path(scratch)
@@ -219,9 +256,10 @@ def main():
             try:
                 base = f"http://127.0.0.1:{server.server_port}"
                 if options.erp_checkout:
-                    query = "check&capture" if options.artifacts else "check"
+                    query = "check&capture" if options.artifacts or options.layout_snapshots else "check"
                     url = f"{base}/{ERP_FIXTURE}/index.html?{query}"
-                    results = [check_contract(window, url, "erp-directories", options.artifacts, erp=True)]
+                    results = [check_contract(window, url, "erp-directories", options.artifacts,
+                                              erp=True, layout_dir=options.layout_snapshots)]
                 else:
                     results = [check_contract(window, f"{base}/test/{name}.html", name) for name in CONTRACTS]
             finally:
