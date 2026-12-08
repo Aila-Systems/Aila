@@ -9,9 +9,10 @@ import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
 import { htmlAsciiEqual, htmlOnlySpace, htmlSpace } from "../html/input.aila";
 import { CssComputedStyles } from "../style/computed.aila";
 import { cssFlow, cssFlowBlockReversed, cssFlowInlineReversed } from "../style/flow.aila";
-import { InlineAlignment, WebInlineLines, WebLineTurn, WebTextMeasurement, WebTextMeasurer,
-    inlineAlignment, inlineAlignmentForDirection, inlineBoxFragment, inlineParagraphBreak, inlineShapedRun,
-    inlineSibling, inlineSpace, inlineTextSlice, noShapingRange, paragraphBidiMode, supportsInlineText } from "./inline.aila";
+import { InlineAlignment, OverflowWrap, WebInlineLines, WebLineTurn, WebTextMeasurement, WebTextMeasurer,
+    inlineAlignment, inlineAlignmentForDirection, inlineBoxFragment, inlineEmergencyBreakAllowed, inlineParagraphBreak,
+    inlineShapedRun, inlineSibling, inlineSpace, inlineTextSlice, leftToRightShapingRange, noShapingRange, overflowWrap,
+    paragraphBidiMode, supportsInlineText } from "./inline.aila";
 import { anonymousTableEnd } from "./table.aila";
 import { activeTextTransform, appendRenderedText } from "./text-transform.aila";
 import { InlineBidiContext, inlineBidiCodes } from "./inline-bidi.aila";
@@ -39,7 +40,7 @@ record InlineScope {
     node: i64; parent: i64; empty: bool;
     ascent: f64; descent: f64; fontAscent: f64; fontDescent: f64;
     left: f64; right: f64; marginLeft: f64; marginRight: f64; top: f64; bottom: f64;
-    shift: InlineShift; orientation: InlineOrientation; paintBaseline: f64;
+    shift: InlineShift; orientation: InlineOrientation; paintBaseline: f64; wrap: bool; overflow: OverflowWrap;
 }
 record InlinePiece { kind: InlinePieceKind; scope: i64; start: i64; end: i64; atom: i64; upright: bool; }
 record InlineScopeOrder {
@@ -53,6 +54,10 @@ record InlineRange {
 record LineMetrics {
     valid: bool; solid: bool; width: f64; ascent: f64; descent: f64; firstPiece: i64; endPiece: i64;
 }
+record InlineLineProbe { range: InlineRange; metrics: LineMetrics; left: f64; right: f64; nextFloat: Option<f64>; }
+record InlineProbeInput { range: InlineRange; space: StyledLineRoom; y: f64; }
+record InlinePointRange { first: i64; last: i64; }
+record InlineCandidate { first: bool; continuation: bool; }
 record LineBounds { left: f64; right: f64; bottom: f64; }
 record InlineScopeBounds { stamp: i64; left: f64; right: f64; starts: bool; ends: bool; }
 record VisualScopeRange { first: i64; last: i64; opening: bool; closing: bool; }
@@ -81,6 +86,22 @@ record InlineAtom {
 
 function skipInlineBox(view styles: CssComputedStyles, node: i64) -> bool {
     return htmlAsciiEqual(styles.propertyValue(node, Bytes("display")), Bytes("none"));
+}
+
+function inlineProbeFits(probe: InlineLineProbe) -> bool { return probe.metrics.width <= probe.right - probe.left; }
+
+// WebFontMeasurer cannot accept a larger single text slice.
+function inlineMeasurementLimit() -> i64 { return 65535; }
+
+function inlinePointIndex(view points: List<i64>, offset: i64) -> i64 {
+    let first = 0;
+    let last = points.length();
+    while (first < last) {
+        const index = first + (last - first) / 2;
+        if (points.at(index) < offset) { first = index + 1; }
+        else { last = index; }
+    }
+    return first;
 }
 
 function inlineOrientation(view styles: CssComputedStyles, node: i64, writing: Bytes) -> InlineOrientation {
@@ -385,6 +406,9 @@ export class StyledInlineParagraph {
     contextual: bool;
     transformsText: bool;
     orientGlyphs: bool;
+    canWrap: bool;
+    mixedWrap: bool;
+    emergency: bool;
 
     init(context: InlineContext, extent: InlineExtent, mode: InlineWhitespace, alignment: InlineAlignment) {
         self.context = context;
@@ -411,6 +435,9 @@ export class StyledInlineParagraph {
         self.contextual = false;
         self.transformsText = extent.transform;
         self.orientGlyphs = false;
+        self.canWrap = mode.wrap;
+        self.mixedWrap = false;
+        self.emergency = false;
     }
 
     public method atomCount(view self) -> i64 { return self.atoms.length(); }
@@ -446,6 +473,11 @@ export class StyledInlineParagraph {
         const vertical = container.writing !== Bytes("horizontal-tb");
         const orientation = inlineOrientation(view styles, node, container.writing);
         const dominant = inlineOrientation(view styles, container.owner, container.writing);
+        const mode = whitespace(view styles, node);
+        const overflow = overflowWrap(view styles, node);
+        self.canWrap = self.canWrap || mode.wrap;
+        self.mixedWrap = self.mixedWrap || mode.wrap !== self.mode.wrap;
+        self.emergency = self.emergency || (mode.wrap && overflow !== OverflowWrap.Normal);
         self.orientGlyphs = self.orientGlyphs || orientation !== InlineOrientation.Sideways;
         const metrics = new WebTextMeasurement();
         if (!supportsInlineText(view styles, node) || !(use measurer).measure(use metrics, view styles, node, Bytes(""))) { throw -95; }
@@ -484,8 +516,7 @@ export class StyledInlineParagraph {
                 || (floated !== Bytes("") && !htmlAsciiEqual(floated, Bytes("none")))
                 || (decoration !== Bytes("") && !htmlAsciiEqual(decoration, Bytes("slice")))
                 || styles.propertyValue(node, Bytes("writing-mode")) !== container.writing) { throw -95; }
-            const mode = whitespace(view styles, node);
-            if (mode !== self.mode) { throw -95; }
+            if (!mode.valid || mode.collapse !== self.mode.collapse || mode.newlines !== self.mode.newlines) { throw -95; }
             const units = new CssLayoutLengths(container.viewportWidth, container.viewportHeight, css.sizePx, css.rootSizePx, specified);
             shift = self.scopes.at(parent).shift;
             if (relative) { shift = inlineRelativeShift(view styles, view units, node, container, shift); }
@@ -531,7 +562,7 @@ export class StyledInlineParagraph {
         (use self.scopes).append(InlineScope { node: node, parent: parent, empty: false, ascent: ascent, descent: height - ascent,
             fontAscent: fontAscent, fontDescent: fontDescent,
             left: left, right: right, top: top, bottom: bottom, marginLeft: marginLeft, marginRight: marginRight, shift: shift,
-            orientation: orientation, paintBaseline: paintBaseline });
+            orientation: orientation, paintBaseline: paintBaseline, wrap: mode.wrap, overflow: overflow });
         const codes = inlineBidiCodes(view styles, node, parent < 0);
         const rtl = orientation !== InlineOrientation.Upright && htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("rtl"));
         self.contextual = self.contextual || rtl || codes.first !== 0;
@@ -551,7 +582,8 @@ export class StyledInlineParagraph {
             (use self.scopes).set(scope, InlineScope { node: item.node, parent: item.parent, empty: true,
                 ascent: item.ascent, descent: item.descent, fontAscent: item.fontAscent, fontDescent: item.fontDescent,
                 left: item.left, right: item.right, marginLeft: item.marginLeft, marginRight: item.marginRight,
-                top: item.top, bottom: item.bottom, shift: item.shift, orientation: item.orientation, paintBaseline: item.paintBaseline });
+                top: item.top, bottom: item.bottom, shift: item.shift, orientation: item.orientation,
+                paintBaseline: item.paintBaseline, wrap: item.wrap, overflow: item.overflow });
         }
         (use self.pieces).append(InlinePiece { kind: InlinePieceKind.Closing, scope: scope, start: offset, end: offset, atom: -1, upright: false });
     }
@@ -813,13 +845,20 @@ export class StyledInlineParagraph {
         return (piece.start > range.start || range.start === 0) && piece.start <= range.next;
     }
 
-    method pieceText(view self, piece: InlinePiece, range: InlineRange) -> Bytes {
+    method pieceText(view self, use measure: WebTextMeasurement, piece: InlinePiece, range: InlineRange) -> Bytes {
         let first = range.first;
         let last = range.last;
         if (piece.start > first) { first = piece.start; }
         if (piece.end < last) { last = piece.end; }
         if (last <= first) { return Bytes(""); }
-        return inlineTextSlice(self.text, first, last, !range.forced && last === range.last);
+        const mayHyphenate = !range.forced && last === range.last;
+        (use measure).setShapingRange(noShapingRange());
+        if (self.emergency && (piece.start < first || last < piece.end)) {
+            const hyphen = mayHyphenate && last - first >= 2 && byteAt(self.text, last - 2) === 0xc2
+                && byteAt(self.text, last - 1) === 0xad;
+            (use measure).setShapingRange(leftToRightShapingRange(self.text, first, last, piece.start, piece.end, hyphen));
+        }
+        return inlineTextSlice(self.text, first, last, mayHyphenate);
     }
 
     method edgeWidth(view self, piece: InlinePiece) -> f64 {
@@ -838,13 +877,54 @@ export class StyledInlineParagraph {
         return box.right !== 0.0 || box.marginRight !== 0.0;
     }
 
+    method commonInlineScope(view self, left: i64, right: i64) -> i64 {
+        let first = left;
+        let last = right;
+        while (first !== last) {
+            if (first > last) { first = self.scopes.at(first).parent; }
+            else { last = self.scopes.at(last).parent; }
+        }
+        return first;
+    }
+
+    method pieceAtOffset(view self, first: i64, offset: i64) -> i64 {
+        let index = first;
+        while (index < self.pieces.length() && self.pieces.at(index).end <= offset) { index = index + 1; }
+        return index;
+    }
+
+    method boundaryScope(view self, left: i64, right: i64, offset: i64) -> i64 {
+        const before = self.pieces.at(left).scope;
+        if (byteAt(self.text, offset - 1) === 32) { return before; }
+        return self.commonInlineScope(before, self.pieces.at(right).scope);
+    }
+
+    method wrappingBoundaries(view self, view boundaries: List<InlineBoundary>) -> List<InlineBoundary> {
+        const result = new List<InlineBoundary>(boundaries.length());
+        let left = 0;
+        let index = 0;
+        while (index < boundaries.length()) {
+            const point = boundaries.at(index);
+            if (point.forced) { (use result).append(point); }
+            else {
+                left = self.pieceAtOffset(left, point.next - 1);
+                const right = self.pieceAtOffset(left, point.next);
+                if (right < self.pieces.length() && self.scopes.at(self.boundaryScope(left, right, point.next)).wrap) {
+                    (use result).append(point);
+                }
+            }
+            index = index + 1;
+        }
+        return give result;
+    }
+
     method breaks(view self) -> List<InlineBoundary> {
         const decoded = decodeUtf8(self.text);
         const base = new LineBreaks(view decoded);
         const result = new List<InlineBoundary>(base.count() + self.atoms.length() * 2);
         let atomIndex = 0;
         let index = 0;
-        while (self.mode.wrap && atomIndex < self.atoms.length()) {
+        while (self.canWrap && atomIndex < self.atoms.length()) {
             const offset = self.atoms.at(atomIndex).offset;
             index = mergeAtomicBoundary(use result, view base, view decoded, self.text, index, offset, true);
             index = mergeAtomicBoundary(use result, view base, view decoded, self.text, index, offset + 3, false);
@@ -854,7 +934,35 @@ export class StyledInlineParagraph {
             (use result).append(InlineBoundary { next: base.at(index), end: base.contentEnd(index), forced: base.mandatory(index) });
             index = index + 1;
         }
-        return give result;
+        if (!self.mixedWrap) { return give result; }
+        return self.wrappingBoundaries(view result);
+    }
+
+    method emergencyScope(view self, scope: i64, minimum: bool) -> bool {
+        const box = self.scopes.at(scope);
+        return box.wrap && (box.overflow === OverflowWrap.Anywhere || (!minimum && box.overflow === OverflowWrap.BreakWord));
+    }
+
+    method emergencyPoints(view self, view decoded: String, minimum: bool) -> List<i64> {
+        if (!self.emergency) { return new List<i64>(0); }
+        const graphemes = new GraphemeBoundaries(view decoded);
+        const points = new List<i64>(graphemes.count());
+        let left = 0;
+        let cluster = 1;
+        while (cluster < graphemes.count()) {
+            const previous = graphemes.at(cluster - 1);
+            const offset = graphemes.at(cluster);
+            if (inlineEmergencyBreakAllowed(view decoded, previous, offset)) {
+                left = self.pieceAtOffset(left, offset - 1);
+                const right = self.pieceAtOffset(left, offset);
+                if (right < self.pieces.length() && self.scopes.at(self.boundaryScope(left, right, offset)).wrap
+                    && (self.emergencyScope(self.pieces.at(left).scope, minimum) || self.emergencyScope(self.pieces.at(right).scope, minimum))) {
+                    (use points).append(offset);
+                }
+            }
+            cluster = cluster + 1;
+        }
+        return give points;
     }
 
     method firstBidiPiece(view self, offset: i64) -> i64 {
@@ -1023,7 +1131,7 @@ export class StyledInlineParagraph {
             if (piece.start > range.next) { break; }
             if (self.piecePresent(piece, range)) {
                 if (piece.kind === InlinePieceKind.Text && !self.contextual) {
-                    const content = self.pieceText(piece, range);
+                    const content = self.pieceText(use measure, piece, range);
                     if (byteLength(content) !== 0) {
                         (use measure).setUpright(piece.upright);
                         if (!(use text).measure(use measure, view styles, self.scopes.at(piece.scope).node, content)) {
@@ -1090,11 +1198,13 @@ export class StyledInlineParagraph {
     public method intrinsicWidths(use self, use text: WebTextMeasurer, view styles: CssComputedStyles) -> StyledWidths io {
         const breaks = self.breaks();
         const decoded = decodeUtf8(self.text);
+        const points = self.emergencyPoints(view decoded, true);
         let line = 0;
         let segment = 0;
         let firstLinePiece = 0;
         let firstSegmentPiece = 0;
         let index = 0;
+        let point = 0;
         let minimum = 0.0;
         let maximum = 0.0;
         while (index < breaks.length()) {
@@ -1103,7 +1213,18 @@ export class StyledInlineParagraph {
             const next = boundary.next;
             const end = boundary.end;
             const forced: bool = boundary.forced;
-            if (self.mode.wrap) {
+            if (self.canWrap) {
+                while (point < points.length() && points.at(point) < next) {
+                    const offset = points.at(point);
+                    point = point + 1;
+                    if (offset >= end || offset <= segment) { continue; }
+                    const partial = self.measureRange(use text, view styles, self.lineRange(segment, firstSegmentPiece, offset, offset, false),
+                        InlineWidthMode.Minimum);
+                    if (!partial.valid) { return StyledWidths { valid: false, minimum: 0.0, maximum: 0.0 }; }
+                    minimum = maximumLayoutValue(minimum, partial.width);
+                    firstSegmentPiece = partial.firstPiece;
+                    segment = offset;
+                }
                 const run = self.measureRange(use text, view styles, self.lineRange(segment, firstSegmentPiece, next, end, forced),
                     InlineWidthMode.Minimum);
                 if (!run.valid) { return StyledWidths { valid: false, minimum: 0.0, maximum: 0.0 }; }
@@ -1127,7 +1248,7 @@ export class StyledInlineParagraph {
             minimum = run.width;
             maximum = run.width;
         }
-        if (!self.mode.wrap) { minimum = maximum; }
+        if (!self.canWrap) { minimum = maximum; }
         return StyledWidths { valid: true, minimum: minimum, maximum: maximum };
     }
 
@@ -1261,16 +1382,6 @@ export class StyledInlineParagraph {
             (use scopes).set(current, VisualScopeRange { first: first, last: position, opening: row.opening, closing: row.closing });
             current = self.scopes.at(current).parent;
         }
-    }
-
-    method commonInlineScope(view self, left: i64, right: i64) -> i64 {
-        let first = left;
-        let last = right;
-        while (first !== last) {
-            if (first > last) { first = self.scopes.at(first).parent; }
-            else { last = self.scopes.at(last).parent; }
-        }
-        return first;
     }
 
     method openVisualBoxes(view self, use stack: List<ActiveInlineBox>, view path: List<i64>,
@@ -1417,14 +1528,14 @@ export class StyledInlineParagraph {
                 let start = x;
                 let end = x;
                 if (piece.kind === InlinePieceKind.Text) {
-                    const content = self.pieceText(piece, range);
+                    const content = self.pieceText(use measure, piece, range);
                     if (byteLength(content) !== 0) {
                         (use measure).setUpright(piece.upright);
                         if (!(use text).measure(use measure, view styles, box.node, content)) { throw -95; }
                         width = measure.values().width;
                         const run = inlineSpace(self.context.owner, x + box.shift.x, baseline - box.ascent + box.shift.y, width, true);
                         (use lines).appendRun(inlineShapedRun(self.context.owner, box.node, content, run, box.ascent + box.descent,
-                            paintBaseline(box, piece.upright), noShapingRange(), textTurn(piece.upright)));
+                            paintBaseline(box, piece.upright), measure.shapingRange(), textTurn(piece.upright)));
                     }
                     end = x + width;
                 } else if (piece.kind === InlinePieceKind.Atomic) {
@@ -1477,16 +1588,83 @@ export class StyledInlineParagraph {
         return LineBounds { left: left, right: right, bottom: bottom };
     }
 
+    method probeLine(view self, use text: WebTextMeasurer, view styles: CssComputedStyles,
+        view floats: BlockFloats, input: InlineProbeInput) -> InlineLineProbe io {
+        const metrics = self.measureRange(use text, view styles, input.range, InlineWidthMode.Layout);
+        const space = input.space;
+        const area = space.area;
+        const room = floats.room(space.firstFloat, space.originX, space.originY,
+            floatBand(area.x, input.y, area.width, metrics.ascent + metrics.descent));
+        return InlineLineProbe { range: input.range, metrics: metrics, left: room.left, right: room.right, nextFloat: room.next };
+    }
+
+    method probeEmergencyPoint(view self, use text: WebTextMeasurer, view styles: CssComputedStyles,
+        view floats: BlockFloats, input: InlineProbeInput, offset: i64) -> InlineLineProbe io {
+        const normal = input.range;
+        const range = self.lineRange(normal.start, normal.firstPiece, offset, offset, false);
+        return self.probeLine(use text, view styles, view floats, InlineProbeInput { range: range, space: input.space, y: input.y });
+    }
+
+    method emergencyLine(view self, use text: WebTextMeasurer, view styles: CssComputedStyles,
+        view floats: BlockFloats, input: InlineProbeInput, view points: List<i64>, span: InlinePointRange) -> InlineLineProbe io {
+        let best = self.probeEmergencyPoint(use text, view styles, view floats, input, points.at(span.first));
+        if (!best.metrics.valid || !inlineProbeFits(best)) { return best; }
+        let low = span.first;
+        let high = span.last;
+        let step = 1;
+        // Grow from the start of this line so a very long remainder is not shaped on every line.
+        while (low + step < high) {
+            const middle = low + step;
+            const tested = self.probeEmergencyPoint(use text, view styles, view floats, input, points.at(middle));
+            if (!tested.metrics.valid) { return tested; }
+            if (!inlineProbeFits(tested)) { high = middle; break; }
+            low = middle;
+            best = tested;
+            step = step * 2;
+        }
+        while (low + 1 < high) {
+            const middle = low + (high - low) / 2;
+            const tested = self.probeEmergencyPoint(use text, view styles, view floats, input, points.at(middle));
+            if (!tested.metrics.valid) { return tested; }
+            if (!inlineProbeFits(tested)) { high = middle; }
+            else { low = middle; best = tested; }
+        }
+        return best;
+    }
+
+    method candidateLine(view self, use text: WebTextMeasurer, view styles: CssComputedStyles,
+        view floats: BlockFloats, input: InlineProbeInput, view points: List<i64>, candidate: InlineCandidate) -> InlineLineProbe io {
+        if (!candidate.first || points.length() === 0) { return self.probeLine(use text, view styles, view floats, input); }
+        const first = inlinePointIndex(view points, input.range.start + 1);
+        const measureEnd = input.range.first + inlineMeasurementLimit();
+        const oversized = input.range.last > measureEnd;
+        let last = inlinePointIndex(view points, input.range.last);
+        if (oversized) { last = inlinePointIndex(view points, measureEnd + 1); }
+        if (first >= last) { return self.probeLine(use text, view styles, view floats, input); }
+        const span = InlinePointRange { first: first, last: last };
+        if (candidate.continuation) {
+            const emergency = self.emergencyLine(use text, view styles, view floats, input, view points, span);
+            if (oversized || !emergency.metrics.valid || !inlineProbeFits(emergency) || emergency.range.next < points.at(last - 1)) {
+                return emergency;
+            }
+            const regular = self.probeLine(use text, view styles, view floats, input);
+            if (!regular.metrics.valid || inlineProbeFits(regular)) { return regular; }
+            return emergency;
+        }
+        if (oversized) { return self.emergencyLine(use text, view styles, view floats, input, view points, span); }
+        const regular = self.probeLine(use text, view styles, view floats, input);
+        if (!regular.metrics.valid || inlineProbeFits(regular)) { return regular; }
+        return self.emergencyLine(use text, view styles, view floats, input, view points, span);
+    }
+
     public method lines(use self, use text: WebTextMeasurer, view styles: CssComputedStyles, use lines: WebInlineLines,
         space: StyledLineRoom, view floats: BlockFloats) -> StyledLines io {
         const area = space.area;
-        const firstFloat = space.firstFloat;
-        const originX = space.originX;
-        const originY = space.originY;
         const failed = StyledLines { valid: false, solid: false, height: 0.0, start: area.x, end: area.x, bottom: area.y,
             firstBaseline: Option<f64>.None, lastBaseline: Option<f64>.None };
         const breaks = self.breaks();
         const decoded = decodeUtf8(self.text);
+        const points = self.emergencyPoints(view decoded, false);
         let first = Option<f64>.None;
         let last = Option<f64>.None;
         let xMin = area.x;
@@ -1498,45 +1676,55 @@ export class StyledInlineParagraph {
         let piece = 0;
         const size = byteLength(self.text);
         let empty: bool = size === 0 && self.pieces.length() > 0;
+        let continuation: bool = false;
         while (start < size || empty) {
             (use self).prepareBidi(view decoded, view breaks, start, index);
             let selected = -1;
             let range = self.lineRange(start, piece, size, size, true);
             let measured = LineMetrics { valid: false, solid: false, width: 0.0, ascent: 0.0, descent: 0.0, firstPiece: 0, endPiece: 0 };
-            let room = floats.room(firstFloat, originX, originY, floatBand(area.x, y, area.width, 0.0));
+            let roomLeft = area.x;
+            let roomRight = area.x + area.width;
+            let nextFloat = Option<f64>.None;
+            let partial: bool = false;
             if (empty) {
-                measured = self.measureRange(use text, view styles, range, InlineWidthMode.Layout);
-                room = floats.room(firstFloat, originX, originY, floatBand(area.x, y, area.width, measured.ascent + measured.descent));
+                const probe = self.probeLine(use text, view styles, view floats, InlineProbeInput { range: range, space: space, y: y });
+                measured = probe.metrics;
+                roomLeft = probe.left;
+                roomRight = probe.right;
+                nextFloat = probe.nextFloat;
             }
             else {
                 let candidate = index;
                 while (candidate < breaks.length()) {
                     const boundary = breaks.at(candidate);
                     const forced: bool = boundary.forced;
-                    if (forced || self.mode.wrap) {
+                    if (forced || self.canWrap) {
                         const proposal = self.lineRange(start, piece, boundary.next, boundary.end, forced);
-                        const metrics = self.measureRange(use text, view styles, proposal, InlineWidthMode.Layout);
-                        if (!metrics.valid) { return failed; }
-                        const slot = floats.room(firstFloat, originX, originY,
-                            floatBand(area.x, y, area.width, metrics.ascent + metrics.descent));
-                        const available = slot.right - slot.left;
-                        if (selected >= 0 && metrics.width > available) { break; }
+                        if (selected >= 0 && self.emergency && proposal.last - proposal.first > inlineMeasurementLimit()) { break; }
+                        const probe = self.candidateLine(use text, view styles, view floats,
+                            InlineProbeInput { range: proposal, space: space, y: y }, view points,
+                            InlineCandidate { first: selected < 0, continuation: continuation });
+                        if (!probe.metrics.valid) { return failed; }
+                        if (selected >= 0 && !inlineProbeFits(probe)) { break; }
                         selected = candidate;
-                        measured = metrics;
-                        range = proposal;
-                        room = slot;
-                        if (forced || metrics.width > available) { break; }
+                        measured = probe.metrics;
+                        range = probe.range;
+                        roomLeft = probe.left;
+                        roomRight = probe.right;
+                        nextFloat = probe.nextFloat;
+                        partial = range.next < boundary.next;
+                        if (partial || forced || !inlineProbeFits(probe)) { break; }
                     }
                     candidate = candidate + 1;
                 }
             }
             if (!measured.valid) { return failed; }
-            const free = room.right - room.left - measured.width;
-            if (measured.solid && free < 0.0 && room.next !== Option<f64>.None) {
-                y = layoutPixelsOr(room.next, y);
+            const free = roomRight - roomLeft - measured.width;
+            if (measured.solid && free < 0.0 && nextFloat !== Option<f64>.None) {
+                y = layoutPixelsOr(nextFloat, y);
                 continue;
             }
-            let x = room.left;
+            let x = roomLeft;
             let alignment = self.alignment;
             let rtl: bool = self.direction === BidiDirection.RightToLeft;
             if (self.direction === BidiDirection.Auto) {
@@ -1567,7 +1755,9 @@ export class StyledInlineParagraph {
             bottom = maximumLayoutValue(bottom, y);
             piece = measured.firstPiece;
             start = range.next;
-            index = selected + 1;
+            continuation = partial;
+            index = selected;
+            if (!partial) { index = index + 1; }
             empty = false;
         }
         (use self).placeTrailingPositions(area, y, size);
