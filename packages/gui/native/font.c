@@ -46,7 +46,7 @@ static struct {
     void (*hb_buffer_set_direction)(hb_buffer_t *, hb_direction_t);
     void (*hb_buffer_set_script)(hb_buffer_t *, hb_script_t);
     void (*hb_buffer_guess_segment_properties)(hb_buffer_t *);
-    void (*hb_shape)(hb_font_t *, hb_buffer_t *, const void *, unsigned);
+    void (*hb_shape)(hb_font_t *, hb_buffer_t *, const hb_feature_t *, unsigned);
     hb_glyph_info_t *(*hb_buffer_get_glyph_infos)(hb_buffer_t *, unsigned *);
     hb_glyph_position_t *(*hb_buffer_get_glyph_positions)(hb_buffer_t *, unsigned *);
     hb_draw_funcs_t *(*hb_draw_funcs_create)(void);
@@ -457,6 +457,7 @@ typedef struct {
     uint32_t count;
     hb_direction_t direction;
     hb_script_t script;
+    int disable_optional_ligatures;
 } ShapeItem;
 
 static int shape_font(hb_font_t *font, const ShapeItem *item,
@@ -470,7 +471,17 @@ static int shape_font(hb_font_t *font, const ShapeItem *item,
     if (item->direction != HB_DIRECTION_INVALID) api.hb_buffer_set_direction(buffer, item->direction);
     if (item->script != HB_SCRIPT_INVALID) api.hb_buffer_set_script(buffer, item->script);
     api.hb_buffer_guess_segment_properties(buffer);
-    api.hb_shape(font, buffer, NULL, 0);
+    static const hb_feature_t disable_ligatures[] = {
+        { HB_TAG('l', 'i', 'g', 'a'), 0, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
+        { HB_TAG('c', 'l', 'i', 'g'), 0, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
+        { HB_TAG('d', 'l', 'i', 'g'), 0, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
+        { HB_TAG('h', 'l', 'i', 'g'), 0, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END }
+    };
+    if (item->disable_optional_ligatures) {
+        api.hb_shape(font, buffer, disable_ligatures, sizeof(disable_ligatures) / sizeof(disable_ligatures[0]));
+    } else {
+        api.hb_shape(font, buffer, NULL, 0);
+    }
     *glyphs = api.hb_buffer_get_glyph_infos(buffer, count);
     *positions = api.hb_buffer_get_glyph_positions(buffer, NULL);
     if (*count > 0 && (!*glyphs || !*positions)) {
@@ -544,7 +555,7 @@ static int open_primary_face(const uint8_t *input, size_t length, uint32_t size,
 static int64_t shape(const uint8_t *input, size_t input_size,
     uint8_t *output, size_t output_capacity)
 {
-    enum { HEADER_SIZE = 26, PRIMARY_FACE = 8 };
+    enum { HEADER_SIZE = 26, PRIMARY_FACE = 8, DISABLE_OPTIONAL_LIGATURES = 16 };
     enum { SUBSTITUTED_FAMILY = 1, UNSAFE_BREAK = 2, COVERAGE_FALLBACK = 4 };
     if (input_size < HEADER_SIZE || (input[0] != 1 && input[0] != 5)) return -22;
     const int raw_clusters = input[0] == 5;
@@ -561,7 +572,7 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     const size_t text_end = HEADER_SIZE + (size_t)family_length + text_length;
     if (family_length < 1 || family_length > 255 || weight < 1 || weight > 1000
         || size == 0 || size > 268435456 || text_length > 65535 || flow > 2
-        || input[5] > 15 || input_size < text_end || (!has_primary && input_size != text_end)
+        || input[5] > 31 || input_size < text_end || (!has_primary && input_size != text_end)
         || first > text_length || count_bytes > text_length - first) return -22;
     hb_direction_t direction = HB_DIRECTION_INVALID;
     if (flow == 1) direction = HB_DIRECTION_LTR;
@@ -570,7 +581,8 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     if (memchr(family, '\0', family_length)) return -22;
     const ShapeItem item = {
         .text = family + family_length, .length = text_length,
-        .first = first, .count = count_bytes, .direction = direction, .script = (hb_script_t)script
+        .first = first, .count = count_bytes, .direction = direction, .script = (hb_script_t)script,
+        .disable_optional_ligatures = input[5] & DISABLE_OPTIONAL_LIGATURES
     };
     hb_font_t *font = NULL;
     char resolved_name[256];

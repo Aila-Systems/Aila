@@ -1,6 +1,7 @@
 import { BinaryWriter } from "std/binary";
 import { appendBytes, appendBytesRange, byteAt, byteLength, clearBuffer, freeze } from "std/bytes";
 import { BidiDirection, BidiParagraph, needsBidiOrdering } from "std/bidi";
+import { scriptTag } from "std/script";
 import { decodeUtf8, utf8ScalarAt, utf8ScalarWidth } from "std/string";
 import { FontSpec } from "./spec.aila";
 import { FontPacketReader } from "./packet.aila";
@@ -12,6 +13,8 @@ import { ScriptProbe, ScriptRuns, fitsScript, uniformScript } from "./script-run
 record FontSpan { first: i64; last: i64; path: Bytes; index: i64; }
 record DirectionSpan { first: i64; last: i64; level: i64; }
 record ShapeRange { contextFirst: i64; first: i64; last: i64; contextLast: i64; }
+record GlyphTracking { source: Bytes; offset: i64; spacing: i64; rtl: bool; }
+record PacketCluster { end: i64; offset: i64; advance: i64; }
 record FontHorizontalMetrics { ascent: i64; descent: i64; lineGap: i64; }
 
 export function fontShapeRange(contextFirst: i64, first: i64, last: i64, contextLast: i64) -> ShapeRange {
@@ -25,6 +28,7 @@ export class ShapingFont {
     primaryFamilyValue: Bytes;
     primaryPathValue: Bytes;
     primaryIndexValue: i64;
+    letterSpacing: i64;
 
     init(view font: FontSpec) {
         self.style = new FontSpec(font.family(), font.weight(), font.italic(), font.size(), font.lineHeight());
@@ -34,6 +38,7 @@ export class ShapingFont {
         self.primaryFamilyValue = empty;
         self.primaryPathValue = empty;
         self.primaryIndexValue = 0;
+        self.letterSpacing = 0;
     }
 
     public method family(view self) -> Bytes { return self.style.family(); }
@@ -45,6 +50,14 @@ export class ShapingFont {
     public method primaryFamily(view self) -> Bytes { return self.primaryFamilyValue; }
     public method primaryPath(view self) -> Bytes { return self.primaryPathValue; }
     public method primaryIndex(view self) -> i64 { return self.primaryIndexValue; }
+
+    public method spacing(view self) -> i64 { return self.letterSpacing; }
+
+    public method setLetterSpacing(use self, spacing: i64) {
+        const limit = maximumSceneTextExtent();
+        if (spacing < -limit || spacing > limit) { throw -22; }
+        self.letterSpacing = spacing;
+    }
 
     public method configure(use self, view font: FontSpec) {
         if (self.style.family() === font.family() && self.style.weight() === font.weight()
@@ -132,7 +145,13 @@ function shapeRequestCapacity(view font: ShapingFont, contextLength: i64) -> i64
     return 26 + byteLength(font.family()) + contextLength + byteLength(font.primaryFace());
 }
 
-function writeShapeHeader(view font: ShapingFont, mode: i64, direction: BidiDirection, use request: Buffer<Byte>) {
+function allowsScriptTracking(tag: i64) -> bool {
+    // ISO 15924 tags for scripts with cursive joining.
+    return tag !== 0x41726162 && tag !== 0x53797263 && tag !== 0x4d6f6e67 && tag !== 0x4e6b6f6f
+        && tag !== 0x50686c70 && tag !== 0x4d616e64 && tag !== 0x41646c6d && tag !== 0x526f6867;
+}
+
+function writeShapeHeader(view font: ShapingFont, mode: i64, direction: BidiDirection, script: i64, use request: Buffer<Byte>) {
     const writer = new BinaryWriter(true);
     (view writer).writeU8(use request, u8(mode));
     (view writer).writeU16(use request, u16(byteLength(font.family())));
@@ -142,6 +161,7 @@ function writeShapeHeader(view font: ShapingFont, mode: i64, direction: BidiDire
     if (direction === BidiDirection.LeftToRight) { style = style + 2; }
     if (direction === BidiDirection.RightToLeft) { style = style + 4; }
     if (byteLength(font.primaryFace()) > 0) { style = style + 8; }
+    if (font.spacing() !== 0 && allowsScriptTracking(script)) { style = style + 16; }
     (view writer).writeU8(use request, u8(style));
     (view writer).writeU32(use request, u32(font.size()));
 }
@@ -168,7 +188,7 @@ function shapePacket(view font: ShapingFont, use reply: FontPacketReader, source
     const contextLength = range.contextLast - range.contextFirst;
     const textLength = range.last - range.first;
     const request = Buffer.bytes(shapeRequestCapacity(view font, contextLength));
-    writeShapeHeader(view font, mode, direction, use request);
+    writeShapeHeader(view font, mode, direction, script, use request);
     writeShapeText(view font, source, range.contextFirst, contextLength,
         range.first - range.contextFirst, textLength, script, use request);
     const outputCapacity = shapeReplyCapacity(textLength);
@@ -323,6 +343,69 @@ function readGlyphPositions(use reader: FontPacketReader, use glyphs: GlyphWrite
     return measuredWidth;
 }
 
+function packetCluster(use reader: FontPacketReader, first: i64, glyphCount: i64) -> PacketCluster {
+    const start = reader.position();
+    (use reader).seek(start + 4);
+    const cluster = (use reader).readU32();
+    let advance = i64((use reader).readI32());
+    let end = first + 1;
+    let offset = start + 24;
+    while (end < glyphCount) {
+        (use reader).seek(offset + 4);
+        if ((use reader).readU32() !== cluster) { break; }
+        advance = advance + i64((use reader).readI32());
+        offset = offset + 24;
+        end = end + 1;
+    }
+    (use reader).seek(start);
+    return PacketCluster { end: end, offset: i64(cluster), advance: advance };
+}
+
+function permitsLetterSpacing(scalar: i64) -> bool {
+    if (scalar < 128) { return true; }
+    // Preserve cursive connections when the shaper cannot stretch them.
+    return scalar !== 0x0640 && allowsScriptTracking(scriptTag(scalar));
+}
+
+function readTrackedPositions(use reader: FontPacketReader, use glyphs: GlyphWriter, glyphCount: i64, tracking: GlyphTracking) -> i64 {
+    let penX = 0;
+    let penY = 0;
+    let minimumX = 0;
+    let maximumX = 0;
+    let shift = 0;
+    let glyph = 0;
+    while (glyph < glyphCount) {
+        const group = packetCluster(use reader, glyph, glyphCount);
+        const cluster = group.offset - tracking.offset;
+        let spacing = 0;
+        if (group.advance !== 0 && cluster >= 0 && cluster < byteLength(tracking.source)
+            && permitsLetterSpacing(utf8ScalarAt(tracking.source, cluster))) { spacing = tracking.spacing; }
+        while (glyph < group.end) {
+            const id = i64((use reader).readU32());
+            (use reader).readU32();
+            const advanceX = i64((use reader).readI32());
+            const advanceY = i64((use reader).readI32());
+            const offsetX = i64((use reader).readI32());
+            const offsetY = i64((use reader).readI32());
+            let glyphShift = shift;
+            if (tracking.rtl) { glyphShift = glyphShift + spacing; }
+            let advance = advanceX;
+            if (glyph + 1 === group.end) { advance = advance + spacing; }
+            const glyphX = penX + offsetX;
+            (use glyphs).addGlyph(id, cluster, glyphX + glyphShift, 0 - penY - offsetY, advance, 0 - advanceY);
+            if (glyphX < minimumX) { minimumX = glyphX; }
+            if (glyphX + advanceX > maximumX) { maximumX = glyphX + advanceX; }
+            penX = penX + advanceX;
+            penY = penY + advanceY;
+            glyph = glyph + 1;
+        }
+        shift = shift + spacing;
+    }
+    const width = maximumX - minimumX + shift;
+    if (width < 0) { return 0; }
+    return width;
+}
+
 function readShapePacket(view font: ShapingFont, use reader: FontPacketReader, source: Bytes,
     range: ShapeRange, paint: i64, mode: i64, direction: BidiDirection) -> TextLayout {
     const metrics = new ShapeMetrics();
@@ -336,10 +419,17 @@ function readShapePacket(view font: ShapingFont, use reader: FontPacketReader, s
     (use run).setFontResolution(font.family(), metrics.resolution());
     (use run).setFace(metrics.facePath(), metrics.faceIndex());
     (use run).setRightToLeft(direction === BidiDirection.RightToLeft);
-    const measuredWidth = readGlyphPositions(use reader, use run, glyphCount, range.first - range.contextFirst);
-    const layout = new TextLayout(fontTextSlice(source, range.first, range.last), 1, glyphCount, 1);
+    const visible = fontTextSlice(source, range.first, range.last);
+    const offset = range.first - range.contextFirst;
+    let measuredWidth = 0;
+    if (mode === 1 && font.spacing() !== 0) {
+        measuredWidth = readTrackedPositions(use reader, use run, glyphCount, GlyphTracking {
+            source: visible, offset: offset, spacing: font.spacing(), rtl: direction === BidiDirection.RightToLeft
+        });
+    } else { measuredWidth = readGlyphPositions(use reader, use run, glyphCount, offset); }
+    const layout = new TextLayout(visible, 1, glyphCount, 1);
     (use layout).measureUnwrappedWidth();
-    if (mode === 1 && metrics.canReuseBreaks()) { (use layout).markReusableBreaks(); }
+    if (mode === 1 && font.spacing() === 0 && metrics.canReuseBreaks()) { (use layout).markReusableBreaks(); }
     (use layout).addRun(view run);
     (use layout).addLine(0, textLength, 0, glyphCount, metrics.lineBaseline(), measuredWidth);
     (use layout).finish(measuredWidth, font.lineHeight());
@@ -417,14 +507,17 @@ export class ShapedLine {
         if (script < 0) { return false; }
         checkShapingFont(view font);
         clearBuffer(use self.request);
-        writeShapeHeader(view font, 1, BidiDirection.Auto, use self.request);
+        writeShapeHeader(view font, 1, BidiDirection.Auto, script, use self.request);
         writeShapeText(view font, source, 0, length, 0, length, script, use self.request);
         try { (use reply).receiveWithin(use self.request, shapeReplyCapacity(length)); }
         catch (reason) { if (reason === -2) { return false; } throw reason; }
         (use self.metrics).read(view font, use reply);
         (use self.positions).reset(length);
         const glyphCount = self.metrics.glyphCount();
-        self.widthFixed = readGlyphPositions(use reply, use self.positions, glyphCount, 0);
+        if (font.spacing() !== 0) {
+            self.widthFixed = readTrackedPositions(use reply, use self.positions, glyphCount,
+                GlyphTracking { source: source, offset: 0, spacing: font.spacing(), rtl: false });
+        } else { self.widthFixed = readGlyphPositions(use reply, use self.positions, glyphCount, 0); }
         const limit = maximumSceneTextExtent();
         if (self.widthFixed > limit || font.lineHeight() > limit
             || self.metrics.lineBaseline() < 0 || self.metrics.lineBaseline() > limit) { throw -22; }
@@ -785,6 +878,10 @@ export class FontLineShaper {
         (use self.font).configure(view spec);
         (use self.font).resolvePrimaryWithReply(use self.reply);
         return self.font.primaryFamily();
+    }
+
+    public method setLetterSpacing(use self, spacing: i64) {
+        (use self.font).setLetterSpacing(spacing);
     }
 
     public method metrics(use self) -> FontHorizontalMetrics io {
