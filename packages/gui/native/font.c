@@ -23,6 +23,8 @@ static struct {
     int (*fc_pattern_get_string)(const FcPattern *, const char *, int, unsigned char **);
     int (*fc_pattern_get_integer)(const FcPattern *, const char *, int, int *);
     int (*fc_pattern_get_charset)(const FcPattern *, const char *, int, FcCharSet **);
+    FcResult (*fc_pattern_get_with_binding)(const FcPattern *, const char *, int, FcValue *, FcValueBinding *);
+    int (*fc_str_cmp_ignore_case)(const FcChar8 *, const FcChar8 *);
     void (*fc_pattern_destroy)(FcPattern *);
     FcCharSet *(*fc_charset_create)(void);
     int (*fc_charset_add_char)(FcCharSet *, FcChar32);
@@ -188,6 +190,8 @@ static int load_api(void)
     LOAD(fc_pattern_get_string, fontconfig, "FcPatternGetString");
     LOAD(fc_pattern_get_integer, fontconfig, "FcPatternGetInteger");
     LOAD(fc_pattern_get_charset, fontconfig, "FcPatternGetCharSet");
+    LOAD(fc_str_cmp_ignore_case, fontconfig, "FcStrCmpIgnoreCase");
+    api.fc_pattern_get_with_binding = font_library_symbol(fontconfig, "FcPatternGetWithBinding");
     LOAD(fc_pattern_destroy, fontconfig, "FcPatternDestroy");
     LOAD(fc_charset_create, fontconfig, "FcCharSetCreate");
     LOAD(fc_charset_add_char, fontconfig, "FcCharSetAddChar");
@@ -339,10 +343,35 @@ static int open_matched_font(FcPattern *match, uint32_t size,
     return open_font_file(font_path, (uint32_t)face_index, size, opened);
 }
 
+static int has_family(const FcPattern *font, const FcChar8 *requested)
+{
+    FcChar8 *actual;
+    for (int index = 0;
+        api.fc_pattern_get_string(font, FC_FAMILY, index, &actual) == FcResultMatch; ++index) {
+        if (api.fc_str_cmp_ignore_case(actual, requested) == 0) return 1;
+    }
+    return 0;
+}
+
+static int is_named_match(const FcPattern *request, const FcPattern *font, const FcChar8 *family)
+{
+    if (has_family(font, family)) return 1;
+    if (!api.fc_pattern_get_with_binding) return 0;
+    // Strong names include configured aliases. Weak names are last-resort
+    // matches for families the application can skip in its own list.
+    FcValue value;
+    FcValueBinding binding;
+    for (int index = 0;
+        api.fc_pattern_get_with_binding(request, FC_FAMILY, index, &value, &binding) == FcResultMatch; ++index) {
+        if (binding == FcValueBindingStrong && value.type == FcTypeString && has_family(font, value.u.s)) return 1;
+    }
+    return 0;
+}
+
 static int open_font(const uint8_t *family_bytes, uint16_t family_length,
     uint16_t weight, uint8_t italic, uint32_t size,
     hb_font_t **opened, char resolved_name[256],
-    char *resolved_path, uint32_t *resolved_index)
+    char *resolved_path, uint32_t *resolved_index, int named)
 {
     if (family_length < 1 || family_length > 255 || weight < 1 || weight > 1000
         || italic > 1 || size == 0 || size > 268435456) return -22;
@@ -355,10 +384,11 @@ static int open_font(const uint8_t *family_bytes, uint16_t family_length,
     if (!request) return -12;
     int match_result = 0;
     FcPattern *match = api.fc_font_match(NULL, request, &match_result);
+    const int accepted = match && (!named || is_named_match(request, match, (const FcChar8 *)family));
     api.fc_pattern_destroy(request);
     if (!match) return -2;
-    const int result = open_matched_font(match, size, opened,
-        resolved_name, resolved_path, resolved_index);
+    const int result = accepted
+        ? open_matched_font(match, size, opened, resolved_name, resolved_path, resolved_index) : -2;
     api.fc_pattern_destroy(match);
     return result;
 }
@@ -513,8 +543,10 @@ static int64_t select_primary_face(const uint8_t *input, size_t length,
     char name[256];
     char path[FONT_PATH_LIMIT];
     uint32_t index = 0;
+    const int named = input[0] == 8;
     const int opened = open_font(input + HEADER_SIZE, requested,
-        get_u16(input + 3), input[5], get_u32(input + 6), &font, name, path, &index);
+        get_u16(input + 3), input[5], get_u32(input + 6), &font, name, path, &index, named);
+    if (named && opened == -2) return 0;
     if (opened) return opened;
     api.hb_font_destroy(font);
     const size_t name_length = strlen(name);
@@ -596,7 +628,7 @@ static int64_t shape(const uint8_t *input, size_t input_size,
     const int opened_primary = opened == 0;
     if (opened == -2) {
         opened = open_font(family, family_length, weight, italic, size,
-            &font, resolved_name, resolved_path, &resolved_index);
+            &font, resolved_name, resolved_path, &resolved_index, 0);
     }
     if (opened) return opened;
     hb_buffer_t *buffer = NULL;
@@ -788,7 +820,7 @@ static int64_t outline(const uint8_t *input, size_t input_size,
     hb_font_t *font = NULL;
     char resolved_name[256];
     const int opened = open_font(input + 14, family_length, get_u16(input + 3),
-        input[5], get_u32(input + 6), &font, resolved_name, NULL, NULL);
+        input[5], get_u32(input + 6), &font, resolved_name, NULL, NULL, 0);
     if (opened) return opened;
     const uint32_t glyph = get_u32(input + 14 + family_length);
     hb_face_t *face = api.hb_font_get_face(font);
@@ -846,7 +878,7 @@ static int64_t outline_batch(const uint8_t *input, size_t input_size,
     hb_font_t *font = NULL;
     char resolved_name[256];
     const int opened = open_font(input + 14, family_length, get_u16(input + 3),
-        input[5], get_u32(input + 6), &font, resolved_name, NULL, NULL);
+        input[5], get_u32(input + 6), &font, resolved_name, NULL, NULL, 0);
     if (opened) return opened;
     const int64_t result = write_outline_batch(font, input + 14 + family_length,
         glyph_bytes / 4, output, output_capacity);
@@ -915,7 +947,7 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
     if (input[0] == 3) return outline_batch(input, input_size, output, output_capacity);
     if (input[0] == 4) return outline_batch_face(input, input_size, output, output_capacity);
     if (input[0] == 5) return shape(input, input_size, output, output_capacity);
-    if (input[0] == 6) return select_primary_face(input, input_size, output, output_capacity);
+    if (input[0] == 6 || input[0] == 8) return select_primary_face(input, input_size, output, output_capacity);
     if (input[0] == 7) return face_revision(input, input_size, output, output_capacity);
     return -22;
 }
