@@ -1,0 +1,127 @@
+id DocumentId;
+id WarehouseId;
+id OperationId;
+id RecipientId;
+id ActorId;
+
+enum DocumentAction { Approve, Post }
+enum Posting { Posted, Duplicate, Conflict, WaitingForApproval, WrongDocument, InvalidQuantity }
+
+record DocumentCommand schema "outbox.document.command" version 1 {
+    action @1: DocumentAction, operation @2: OperationId, document @3: DocumentId, warehouse @4: WarehouseId,
+    units @5: i64, recipient @6: RecipientId, actor @7: ActorId
+}
+record NoticeContent schema "outbox.document.content" version 1 {
+    warehouse @1: WarehouseId, units @2: i64
+}
+record SendNotice schema "outbox.intent.send-notice" version 1 {
+    key @1: OperationId, document @2: DocumentId, recipient @3: RecipientId, content @4: NoticeContent
+}
+record ExpectedApproval schema "outbox.document.approval" version 1 {
+    document @1: DocumentId, author @2: ActorId
+}
+record Document { warehouse: WarehouseId, units: i64, approver: ActorId, posted: bool }
+record Inventory { units: i64 }
+record Approval { author: ActorId }
+
+state Documents[DocumentId]: Document;
+state Stock[WarehouseId]: Inventory;
+state Approvals[DocumentId]: Approval;
+state Outbox[OperationId]: SendNotice;
+
+transition approve(input: DocumentCommand)
+    reads Documents[input.document], Approvals[input.document]
+    inserts Approvals[input.document]
+{
+    if (!Documents.has(input.document) || Documents[input.document].approver !== input.actor) { return; }
+    if (!Approvals.has(input.document)) { Approvals.insert(input.document, Approval { author: input.actor }); }
+}
+
+function notice(input: DocumentCommand) -> SendNotice {
+    return SendNotice { key: input.operation, document: input.document, recipient: input.recipient,
+        content: NoticeContent { warehouse: input.warehouse, units: input.units } };
+}
+
+transition post(input: DocumentCommand) -> Posting
+    reads Documents[input.document], Stock[input.warehouse], Approvals[input.document], Outbox[input.operation]
+    writes Documents[input.document].posted, Stock[input.warehouse].units
+    inserts Outbox[input.operation]
+{
+    const proposal = notice(input);
+    if (Outbox.has(input.operation)) {
+        if (Outbox[input.operation] === proposal) { return Posting.Duplicate; }
+        return Posting.Conflict;
+    }
+    if (!Documents.has(input.document) || !Stock.has(input.warehouse)) { return Posting.WrongDocument; }
+    const document = Documents[input.document];
+    if (document.posted || document.warehouse !== input.warehouse || document.units !== input.units) {
+        return Posting.WrongDocument;
+    }
+    if (input.units <= 0) { return Posting.InvalidQuantity; }
+    if (!Approvals.has(input.document)) { return Posting.WaitingForApproval; }
+    change Documents[input.document] as draft { draft.posted = true; }
+    change Stock[input.warehouse] as draft { draft.units = draft.units - input.units; }
+    Outbox.insert(input.operation, proposal);
+    return Posting.Posted;
+}
+
+property stock_matches_posting on post(input)
+    given after.Outbox.has(input.operation) && !before.Outbox.has(input.operation)
+    require after.Stock[input.warehouse].units === before.Stock[input.warehouse].units - input.units
+        && after.Stock[input.warehouse].units >= 0 && after.Documents[input.document].posted;
+
+property duplicate_keeps_stock on post(input)
+    given before.Outbox.has(input.operation) && before.Stock.has(input.warehouse)
+    require after.Stock[input.warehouse].units === before.Stock[input.warehouse].units;
+
+function seedDocuments() {
+    Documents.seed(DocumentId(42), Document { warehouse: WarehouseId(7), units: 3, approver: ActorId(2), posted: false });
+    Documents.seed(DocumentId(43), Document { warehouse: WarehouseId(7), units: 12, approver: ActorId(2), posted: false });
+    Stock.seed(WarehouseId(7), Inventory { units: 10 });
+}
+
+function command(action: DocumentAction, id: i64, units: i64, recipient: i64, actor: i64) -> DocumentCommand {
+    return DocumentCommand { action: action, operation: OperationId(id), document: DocumentId(id), warehouse: WarehouseId(7),
+        units: units, recipient: RecipientId(recipient), actor: ActorId(actor) };
+}
+
+export function emitDocumentTrace() {
+    trace.write(command(DocumentAction.Post, 42, 3, 5, 1));
+    trace.write(command(DocumentAction.Approve, 42, 3, 5, 1));
+    trace.write(command(DocumentAction.Approve, 42, 3, 5, 2));
+    trace.write(command(DocumentAction.Post, 42, 3, 5, 1));
+    trace.write(command(DocumentAction.Post, 42, 3, 5, 1));
+    trace.write(command(DocumentAction.Post, 42, 3, 6, 1));
+}
+
+export function replayDocuments() {
+    seedDocuments();
+    while (trace.more()) {
+        const input = trace.read(DocumentCommand);
+        if (input.action === DocumentAction.Approve) { approve(input); }
+        else {
+            const result = post(input);
+            if (result === Posting.Posted) { trace.observe(Outbox[input.operation]); }
+            else if (result === Posting.WaitingForApproval) {
+                trace.observe(ExpectedApproval { document: input.document, author: Documents[input.document].approver });
+            }
+        }
+    }
+}
+
+export function checkPosting() {
+    seedDocuments();
+    const input = command(DocumentAction.Post, 42, 3, 5, 1);
+    if (post(input) !== Posting.WaitingForApproval) { fail(); }
+    approve(command(DocumentAction.Approve, 42, 3, 5, 1));
+    if (post(input) !== Posting.WaitingForApproval) { fail(); }
+    approve(command(DocumentAction.Approve, 42, 3, 5, 2));
+    if (post(input) !== Posting.Posted || !Documents[DocumentId(42)].posted
+        || Stock[WarehouseId(7)].units !== 7 || Outbox[OperationId(42)] !== notice(input)) { fail(); }
+    if (post(input) !== Posting.Duplicate || post(command(DocumentAction.Post, 42, 3, 6, 1)) !== Posting.Conflict
+        || Stock[WarehouseId(7)].units !== 7 || Outbox.version(OperationId(42)) !== 1) { fail(); }
+    approve(command(DocumentAction.Approve, 43, 12, 5, 2));
+    try { post(command(DocumentAction.Post, 43, 12, 5, 1)); fail(); }
+    catch (error) { if (error !== -2205) { throw error; } }
+    if (Documents[DocumentId(43)].posted || Outbox.has(OperationId(43)) || Stock[WarehouseId(7)].units !== 7) { fail(); }
+}

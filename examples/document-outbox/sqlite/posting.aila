@@ -1,0 +1,77 @@
+import { Connection, ConnectionWork, DbError, DbErrorCategory, DbValues, Transaction, TransactionWork } from "db";
+import { SqlStatement, commit, dbCount, waitForCrash, withDatabase } from "./sql.aila";
+
+record PostingRequest { operation: i64, document: i64, warehouse: i64, units: i64, recipient: i64 }
+
+class RecordPosting {
+    request: PostingRequest;
+    crash: bool;
+
+    init(request: PostingRequest, crash: bool) { self.request = request; self.crash = crash; }
+
+    public method run(use self, use tx: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const request = self.request;
+        const values = new DbValues(5);
+        (use values).addInteger(request.operation);
+        (use values).addInteger(request.document);
+        (use values).addInteger(request.warehouse);
+        (use values).addInteger(request.units);
+        (use values).addInteger(request.recipient);
+        {
+            const insert = new SqlStatement(give values, 0);
+            const armed = dbCount((use tx).prepare(Bytes("INSERT INTO outbox(operation,document,warehouse,units,recipient) SELECT ?1,d.id,d.warehouse,d.units,?5 FROM documents d JOIN stock s ON s.id=d.warehouse WHERE d.id=?2 AND d.warehouse=?3 AND d.units=?4 AND d.approved=1 AND d.posted=0 AND s.units>=d.units ON CONFLICT DO NOTHING"), use insert, use error), view error);
+            if (!armed) {
+                const key = new DbValues(1);
+                (use key).addInteger(request.operation);
+                const lookup = new SqlStatement(give key, 4);
+                if (!dbCount((use tx).prepare(Bytes("SELECT document,warehouse,units,recipient FROM outbox WHERE operation=?"), use lookup, use error), view error)) {
+                    return commit(use tx, use error, 0);
+                }
+                if (lookup.integer(0) === request.document && lookup.integer(1) === request.warehouse
+                    && lookup.integer(2) === request.units && lookup.integer(3) === request.recipient) {
+                    return commit(use tx, use error, 2);
+                }
+                (use error).set(Option<i64>.None, Bytes(""), Bytes("The operation key belongs to a different notice"));
+                return Result<i64, DbErrorCategory>.Err(DbErrorCategory.BusyOrConflict);
+            }
+        }
+        {
+            const document = new DbValues(1);
+            (use document).addInteger(request.document);
+            const update = new SqlStatement(give document, 0);
+            if (dbCount((use tx).prepare(Bytes("UPDATE documents SET posted=1 WHERE id=? AND posted=0"), use update, use error), view error) !== 1) { fail(); }
+        }
+        {
+            const stock = new DbValues(2);
+            (use stock).addInteger(request.units);
+            (use stock).addInteger(request.warehouse);
+            const update = new SqlStatement(give stock, 0);
+            if (dbCount((use tx).prepare(Bytes("UPDATE stock SET units=units-?1 WHERE id=?2 AND units>=?1"), use update, use error), view error) !== 1) { fail(); }
+        }
+        if (self.crash) { waitForCrash(Bytes("staged\n")); }
+        return commit(use tx, use error, 1);
+    }
+}
+
+impl TransactionWork for RecordPosting;
+
+class PostDocument {
+    request: PostingRequest;
+    crash: bool;
+
+    init(request: PostingRequest, crash: bool) { self.request = request; self.crash = crash; }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const posting = new RecordPosting(self.request, self.crash);
+        return (use connection).begin(use posting, use error);
+    }
+}
+
+impl ConnectionWork for PostDocument;
+
+export function postDocument(path: Bytes, operation: i64, document: i64, warehouse: i64, units: i64, recipient: i64,
+    crash: bool, use error: DbError) -> Result<i64, DbErrorCategory> {
+    const request = PostingRequest { operation: operation, document: document, warehouse: warehouse, units: units, recipient: recipient };
+    const job = new PostDocument(request, crash);
+    return withDatabase(path, use job, use error);
+}

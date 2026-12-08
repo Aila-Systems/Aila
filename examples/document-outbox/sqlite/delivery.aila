@@ -1,0 +1,144 @@
+import { Connection, ConnectionWork, DbError, DbErrorCategory, DbValues, Transaction, TransactionWork } from "db";
+import { checkedAddI64 } from "std/int";
+import { SqlStatement, commit, dbCount, waitForCrash, withDatabase } from "./sql.aila";
+
+record Delivery { operation: i64, document: i64, warehouse: i64, units: i64, recipient: i64, attempt: i64 }
+
+class Claim {
+    now: i64;
+    deadline: i64;
+    delivery: Option<Delivery>;
+
+    init(now: i64, deadline: i64) {
+        self.now = now;
+        self.deadline = deadline;
+        self.delivery = Option<Delivery>.None;
+    }
+
+    public method item(view self) -> Option<Delivery> { return self.delivery; }
+
+    public method run(use self, use tx: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const parameters = new DbValues(2);
+        (use parameters).addInteger(self.deadline);
+        (use parameters).addInteger(self.now);
+        const update = new SqlStatement(give parameters, 6);
+        const count = dbCount((use tx).prepare(Bytes("UPDATE outbox SET attempts=attempts+1,lease_until=?1 WHERE operation=(SELECT operation FROM outbox WHERE delivered=0 AND lease_until<=?2 ORDER BY operation LIMIT 1) RETURNING operation,document,warehouse,units,recipient,attempts"), use update, use error), view error);
+        if (count) {
+            self.delivery = Option<Delivery>.Some(Delivery { operation: update.integer(0), document: update.integer(1),
+                warehouse: update.integer(2), units: update.integer(3), recipient: update.integer(4), attempt: update.integer(5) });
+        }
+        return commit(use tx, use error, count);
+    }
+}
+
+impl TransactionWork for Claim;
+
+class OpenClaim {
+    claim: Claim;
+
+    init(now: i64, deadline: i64) { self.claim = new Claim(now, deadline); }
+
+    public method item(view self) -> Option<Delivery> { return self.claim.item(); }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        return (use connection).begin(use self.claim, use error);
+    }
+}
+
+impl ConnectionWork for OpenClaim;
+
+class Acknowledge {
+    item: Delivery;
+
+    init(item: Delivery) { self.item = item; }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const parameters = new DbValues(2);
+        (use parameters).addInteger(self.item.operation);
+        (use parameters).addInteger(self.item.attempt);
+        const update = new SqlStatement(give parameters, 0);
+        return (use connection).prepare(Bytes("UPDATE outbox SET delivered=1,lease_until=0 WHERE operation=? AND attempts=? AND delivered=0"), use update, use error);
+    }
+}
+
+impl ConnectionWork for Acknowledge;
+
+class Receive {
+    item: Delivery;
+
+    init(item: Delivery) { self.item = item; }
+
+    public method run(use self, use tx: Transaction, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const item = self.item;
+        {
+            const received = new DbValues(2);
+            (use received).addInteger(item.operation);
+            (use received).addInteger(item.attempt);
+            const insert = new SqlStatement(give received, 0);
+            if (dbCount((use tx).prepare(Bytes("INSERT INTO attempts(operation,attempt) VALUES (?,?)"), use insert, use error), view error) !== 1) { fail(); }
+        }
+        const values = new DbValues(5);
+        (use values).addInteger(item.operation);
+        (use values).addInteger(item.document);
+        (use values).addInteger(item.warehouse);
+        (use values).addInteger(item.units);
+        (use values).addInteger(item.recipient);
+        {
+            const insert = new SqlStatement(give values, 0);
+            if (dbCount((use tx).prepare(Bytes("INSERT INTO received(operation,document,warehouse,units,recipient) VALUES (?,?,?,?,?) ON CONFLICT(operation) DO NOTHING"), use insert, use error), view error)) {
+                return commit(use tx, use error, 1);
+            }
+        }
+        const key = new DbValues(1);
+        (use key).addInteger(item.operation);
+        const lookup = new SqlStatement(give key, 4);
+        const found = dbCount((use tx).prepare(Bytes("SELECT document,warehouse,units,recipient FROM received WHERE operation=?"), use lookup, use error), view error);
+        if (!found || lookup.integer(0) !== item.document || lookup.integer(1) !== item.warehouse ||
+            lookup.integer(2) !== item.units || lookup.integer(3) !== item.recipient) {
+            (use error).set(Option<i64>.None, Bytes(""), Bytes("The recipient already recorded different content for this key"));
+            return Result<i64, DbErrorCategory>.Err(DbErrorCategory.BusyOrConflict);
+        }
+        return commit(use tx, use error, 0);
+    }
+}
+
+impl TransactionWork for Receive;
+
+class OpenReceiver {
+    item: Delivery;
+
+    init(item: Delivery) { self.item = item; }
+
+    public method run(use self, use connection: Connection, use error: DbError) -> Result<i64, DbErrorCategory> io {
+        const receive = new Receive(self.item);
+        return (use connection).begin(use receive, use error);
+    }
+}
+
+impl ConnectionWork for OpenReceiver;
+
+function send(path: Bytes, receiver: Bytes, item: Delivery, crash: bool, use error: DbError) -> i64 {
+    {
+        const endpoint = new OpenReceiver(item);
+        dbCount(withDatabase(receiver, use endpoint, use error), view error);
+    }
+    if (crash) { waitForCrash(Bytes("sent\n")); }
+    const acknowledgement = new Acknowledge(item);
+    const changed = dbCount(withDatabase(path, use acknowledgement, use error), view error);
+    if (!changed) { return 2; }
+    return 1;
+}
+
+export function deliver(path: Bytes, receiver: Bytes, now: i64, length: i64, crash: bool, use error: DbError) -> i64 {
+    if (now < 0 || length <= 0) { fail(); }
+    let item = Option<Delivery>.None;
+    {
+        const claim = new OpenClaim(now, checkedAddI64(now, length));
+        if (!dbCount(withDatabase(path, use claim, use error), view error)) { return 0; }
+        item = claim.item();
+    }
+    match item {
+        Some(delivery) { return send(path, receiver, delivery, crash, use error); }
+        None { fail(); return 0; }
+    }
+}

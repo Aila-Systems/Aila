@@ -82,12 +82,7 @@ def observations(result, model):
 
 
 def replay(compiler, source, trace, output):
-    program = compiler.inspect(source)
-    compiler.call("--transition-report", "--replay-data", program.source, "-o", output, release=True)
-    capture = compiler.execute(output, trace)
-    require(capture.returncode == 0,
-            f"decision replay returned {capture.returncode}: {capture.stderr.decode(errors='replace')[-1000:]}")
-    return observations(capture, program.model)
+    return observations(*compiler.observe(source, trace, output))
 
 
 def replay_comparison(compiler, args, folder, report):
@@ -168,7 +163,7 @@ def main(compiler_path, command, argv):
     if command == "compare":
         parser.add_argument("baseline", type=Path)
         parser.add_argument("candidate", type=Path)
-        parser.add_argument("--channel", choices=("values", "explanations"), required=True)
+        parser.add_argument("--channel", choices=("values", "explanations", "intents"), required=True)
         report.update(firstDifference=None, properties=[])
     else:
         parser.add_argument("--source", type=Path)
@@ -187,7 +182,11 @@ def main(compiler_path, command, argv):
             folder = Path(directory)
             if command == "compare":
                 report["channel"] = args.channel
-                status = replay_comparison(compiler, args, folder, report)
+                if args.channel == "intents":
+                    from outgoing import compare_intents
+                    status = compare_intents(compiler, args, folder, report)
+                else:
+                    status = replay_comparison(compiler, args, folder, report)
             else:
                 status = load_explanations(compiler, args, folder, report)
     except (OSError, ValueError, UnicodeError, ReplayError) as error:
@@ -200,7 +199,7 @@ def main(compiler_path, command, argv):
     elif report["outcome"] == "unavailable":
         print("No recorded decision explanations.", file=sys.stderr)
     elif command == "compare":
-        print(f"Decision {report['channel']} {report['outcome']}.")
+        print(f"Replay {report['channel']} {report['outcome']}.")
         if report["firstDifference"]:
             print(json.dumps(report["firstDifference"], ensure_ascii=False))
     else:

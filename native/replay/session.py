@@ -79,6 +79,14 @@ class Compiler:
             return subprocess.run(command, stdin=stream, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   check=False)
 
+    def observe(self, source, trace, output):
+        program = self.inspect(source)
+        self.call("--transition-report", "--replay-data", program.source, "-o", output, release=True)
+        result = self.execute(output, trace)
+        require(result.returncode == 0,
+                f"replay returned {result.returncode}: {result.stderr.decode(errors='replace')[-1000:]}")
+        return result, program.model
+
 
 class ReplayPair:
     def __init__(self, compiler, baseline, candidate, capture_baseline=False):
