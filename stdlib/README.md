@@ -213,6 +213,8 @@ if (word.byteLength() !== 4 || word.scalarLength() !== 2) { fail(); }
 
 `std/line-break` экспортирует `LineBreaks(view text)` для проверенной строки UTF-8. `count()` возвращает число допустимых границ, `at(index)` — смещение следующей строки, `mandatory(index)` отличает обязательный разрыв. `contentEnd(index)` возвращает конец текста строки перед разделителем. Для `CRLF` он указывает на `CR`, а `at(index)` — после `LF`. Конец строки всегда обязательный, у пустого текста он находится на смещении 0. Применяется алгоритм по умолчанию для Unicode 17.0.0. [UAX #14](https://www.unicode.org/reports/tr14/tr14-55.html)
 
+Для настройки переноса `insideWord(index)` отмечает необязательную границу между буквенно-числовыми единицами. `ideographicLineBoundaries(view text)` рассчитывает границы с классификацией букв и чисел как идеографических единиц. Потребитель может добавить эти точки к обычным на границах графем.
+
 Таблицы обновляются командой `python3 native/generate-line-break-properties.py ПУТЬ_К_UCD`. Нужны `LineBreak.txt`, `EastAsianWidth.txt`, `UnicodeData.txt` и `emoji/emoji-data.txt`. Команда `python3 native/check-unicode-line-breaks.py ПУТЬ_К_UCD/auxiliary/LineBreakTest.txt` сверяет границы с официальными примерами той же версии. Обязательные разрывы и смещения содержимого отдельно проверяет [тест stdlib](tests/line-break.aila). [Набор проверок Unicode](https://www.unicode.org/Public/17.0.0/ucd/auxiliary/LineBreakTest.txt) · [Лицензия данных Unicode](third-party/Unicode-LICENSE.txt)
 
 ### Письменности Unicode

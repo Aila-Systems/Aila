@@ -1,7 +1,7 @@
 import { appendByte, byteAt, byteLength, freeze } from "std/bytes";
 import { BidiDirection, needsBidiOrdering } from "std/bidi";
 import { GraphemeBoundaries } from "std/grapheme";
-import { LineBreaks, allowsInlineObjectBreak } from "std/line-break";
+import { allowsInlineObjectBreak } from "std/line-break";
 import { String, StringBuilder, decodeUtf8 } from "std/string";
 import { UnicodeVerticalOrientation, graphemeVerticalOrientation } from "std/vertical-orientation";
 import { UnicodeCaseLanguage, UnicodeTextCase, UnicodeTextTransformer, unicodeTextTransform } from "std/text-case";
@@ -9,10 +9,11 @@ import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
 import { htmlAsciiEqual, htmlOnlySpace, htmlSpace } from "../html/input.aila";
 import { CssComputedStyles } from "../style/computed.aila";
 import { cssFlow, cssFlowBlockReversed, cssFlowInlineReversed } from "../style/flow.aila";
-import { InlineAlignment, OverflowWrap, WebInlineLines, WebLineTurn, WebTextMeasurement, WebTextMeasurer,
+import { InlineAlignment, InlineBreakKind, InlineWordBreaks, OverflowWrap, WebInlineLines, WebLineTurn, WebTextMeasurement,
+    WebTextMeasurer, WordBreak, allowsWordBreak,
     inlineAlignment, inlineAlignmentForDirection, inlineBoxFragment, inlineEmergencyBreakAllowed, inlineParagraphBreak,
     inlineShapedRun, inlineSibling, inlineSpace, inlineTextSlice, leftToRightShapingRange, noShapingRange, overflowWrap,
-    paragraphBidiMode, supportsInlineText } from "./inline.aila";
+    paragraphBidiMode, supportsInlineText, wordBreak } from "./inline.aila";
 import { anonymousTableEnd } from "./table.aila";
 import { activeTextTransform, appendRenderedText } from "./text-transform.aila";
 import { InlineBidiContext, inlineBidiCodes } from "./inline-bidi.aila";
@@ -40,13 +41,13 @@ record InlineScope {
     node: i64; parent: i64; empty: bool;
     ascent: f64; descent: f64; fontAscent: f64; fontDescent: f64;
     left: f64; right: f64; marginLeft: f64; marginRight: f64; top: f64; bottom: f64;
-    shift: InlineShift; orientation: InlineOrientation; paintBaseline: f64; wrap: bool; overflow: OverflowWrap;
+    shift: InlineShift; orientation: InlineOrientation; paintBaseline: f64; wrap: bool; overflow: OverflowWrap; word: WordBreak;
 }
 record InlinePiece { kind: InlinePieceKind; scope: i64; start: i64; end: i64; atom: i64; upright: bool; }
 record InlineScopeOrder {
     start: i64; end: i64; opening: i64; openingExtra: i64; closing: i64; closingExtra: i64; rtl: bool;
 }
-record InlineBoundary { next: i64; end: i64; forced: bool; }
+record InlineBoundary { next: i64; end: i64; forced: bool; kind: InlineBreakKind; }
 record InlineWhitespace { valid: bool; wrap: bool; collapse: bool; newlines: bool; }
 record InlineRange {
     start: i64; next: i64; first: i64; last: i64; forced: bool; firstPiece: i64;
@@ -349,19 +350,21 @@ function normalizedText(use target: Buffer<Byte>, source: Bytes, mode: InlineWhi
     return InlineCursor { offset: at, space: space };
 }
 
-function mergeAtomicBoundary(use target: List<InlineBoundary>, view base: LineBreaks, view decoded: String,
+function mergeAtomicBoundary(use target: List<InlineBoundary>, view base: InlineWordBreaks, view decoded: String,
     source: Bytes, initial: i64, offset: i64, opening: bool) -> i64 {
     if (offset === 0 || offset === byteLength(source)) { return initial; }
     let index = initial;
-    while (index < base.count() && base.at(index) < offset) {
-        (use target).append(InlineBoundary { next: base.at(index), end: base.contentEnd(index), forced: base.mandatory(index) });
+    while (index < base.count() && base.at(index).next < offset) {
+        const point = base.at(index);
+        (use target).append(InlineBoundary { next: point.next, end: point.end, forced: point.forced, kind: point.kind });
         index = index + 1;
     }
     let hasMandatory: bool = false;
-    if (index < base.count() && base.at(index) === offset) {
-        hasMandatory = base.mandatory(index);
+    if (index < base.count() && base.at(index).next === offset) {
+        const point = base.at(index);
+        hasMandatory = point.forced;
         if (hasMandatory) {
-            (use target).append(InlineBoundary { next: offset, end: base.contentEnd(index), forced: true });
+            (use target).append(InlineBoundary { next: offset, end: point.end, forced: true, kind: point.kind });
         }
         index = index + 1;
     }
@@ -372,7 +375,7 @@ function mergeAtomicBoundary(use target: List<InlineBoundary>, view base: LineBr
             while (byteAt(source, neighbor) >= 0x80 && byteAt(source, neighbor) < 0xc0) { neighbor = neighbor - 1; }
         }
         if (allowsInlineObjectBreak(decoded.scalarAt(neighbor))) {
-            (use target).append(InlineBoundary { next: offset, end: offset, forced: false });
+            (use target).append(InlineBoundary { next: offset, end: offset, forced: false, kind: InlineBreakKind.Regular });
         }
     }
     return index;
@@ -409,6 +412,8 @@ export class StyledInlineParagraph {
     canWrap: bool;
     mixedWrap: bool;
     emergency: bool;
+    breakAll: bool;
+    keepAll: bool;
 
     init(context: InlineContext, extent: InlineExtent, mode: InlineWhitespace, alignment: InlineAlignment) {
         self.context = context;
@@ -438,6 +443,8 @@ export class StyledInlineParagraph {
         self.canWrap = mode.wrap;
         self.mixedWrap = false;
         self.emergency = false;
+        self.breakAll = false;
+        self.keepAll = false;
     }
 
     public method atomCount(view self) -> i64 { return self.atoms.length(); }
@@ -474,7 +481,10 @@ export class StyledInlineParagraph {
         const orientation = inlineOrientation(view styles, node, container.writing);
         const dominant = inlineOrientation(view styles, container.owner, container.writing);
         const mode = whitespace(view styles, node);
-        const overflow = overflowWrap(view styles, node);
+        const word = wordBreak(view styles, node);
+        const overflow = overflowWrap(view styles, node, word);
+        self.breakAll = self.breakAll || word === WordBreak.BreakAll;
+        self.keepAll = self.keepAll || word === WordBreak.KeepAll;
         self.canWrap = self.canWrap || mode.wrap;
         self.mixedWrap = self.mixedWrap || mode.wrap !== self.mode.wrap;
         self.emergency = self.emergency || (mode.wrap && overflow !== OverflowWrap.Normal);
@@ -562,7 +572,7 @@ export class StyledInlineParagraph {
         (use self.scopes).append(InlineScope { node: node, parent: parent, empty: false, ascent: ascent, descent: height - ascent,
             fontAscent: fontAscent, fontDescent: fontDescent,
             left: left, right: right, top: top, bottom: bottom, marginLeft: marginLeft, marginRight: marginRight, shift: shift,
-            orientation: orientation, paintBaseline: paintBaseline, wrap: mode.wrap, overflow: overflow });
+            orientation: orientation, paintBaseline: paintBaseline, wrap: mode.wrap, overflow: overflow, word: word });
         const codes = inlineBidiCodes(view styles, node, parent < 0);
         const rtl = orientation !== InlineOrientation.Upright && htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("rtl"));
         self.contextual = self.contextual || rtl || codes.first !== 0;
@@ -583,7 +593,7 @@ export class StyledInlineParagraph {
                 ascent: item.ascent, descent: item.descent, fontAscent: item.fontAscent, fontDescent: item.fontDescent,
                 left: item.left, right: item.right, marginLeft: item.marginLeft, marginRight: item.marginRight,
                 top: item.top, bottom: item.bottom, shift: item.shift, orientation: item.orientation,
-                paintBaseline: item.paintBaseline, wrap: item.wrap, overflow: item.overflow });
+                paintBaseline: item.paintBaseline, wrap: item.wrap, overflow: item.overflow, word: item.word });
         }
         (use self.pieces).append(InlinePiece { kind: InlinePieceKind.Closing, scope: scope, start: offset, end: offset, atom: -1, upright: false });
     }
@@ -853,7 +863,7 @@ export class StyledInlineParagraph {
         if (last <= first) { return Bytes(""); }
         const mayHyphenate = !range.forced && last === range.last;
         (use measure).setShapingRange(noShapingRange());
-        if (self.emergency && (piece.start < first || last < piece.end)) {
+        if ((self.emergency || self.breakAll) && (piece.start < first || last < piece.end)) {
             const hyphen = mayHyphenate && last - first >= 2 && byteAt(self.text, last - 2) === 0xc2
                 && byteAt(self.text, last - 1) === 0xad;
             (use measure).setShapingRange(leftToRightShapingRange(self.text, first, last, piece.start, piece.end, hyphen));
@@ -909,7 +919,8 @@ export class StyledInlineParagraph {
             else {
                 left = self.pieceAtOffset(left, point.next - 1);
                 const right = self.pieceAtOffset(left, point.next);
-                if (right < self.pieces.length() && self.scopes.at(self.boundaryScope(left, right, point.next)).wrap) {
+                if (right < self.pieces.length() && self.scopes.at(self.boundaryScope(left, right, point.next)).wrap
+                    && allowsWordBreak(point.kind, self.scopes.at(self.pieces.at(left).scope).word)) {
                     (use result).append(point);
                 }
             }
@@ -920,7 +931,7 @@ export class StyledInlineParagraph {
 
     method breaks(view self) -> List<InlineBoundary> {
         const decoded = decodeUtf8(self.text);
-        const base = new LineBreaks(view decoded);
+        const base = new InlineWordBreaks(view decoded, self.canWrap && self.breakAll);
         const result = new List<InlineBoundary>(base.count() + self.atoms.length() * 2);
         let atomIndex = 0;
         let index = 0;
@@ -931,10 +942,11 @@ export class StyledInlineParagraph {
             atomIndex = atomIndex + 1;
         }
         while (index < base.count()) {
-            (use result).append(InlineBoundary { next: base.at(index), end: base.contentEnd(index), forced: base.mandatory(index) });
+            const point = base.at(index);
+            (use result).append(InlineBoundary { next: point.next, end: point.end, forced: point.forced, kind: point.kind });
             index = index + 1;
         }
-        if (!self.mixedWrap) { return give result; }
+        if (!self.canWrap || (!self.mixedWrap && !self.breakAll && !self.keepAll)) { return give result; }
         return self.wrappingBoundaries(view result);
     }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Aila's default Unicode line break properties from a local UCD."""
+"""Generate Aila's Unicode line break properties from a local UCD."""
 
 import argparse
 from itertools import groupby
@@ -18,6 +18,7 @@ CLASSES = (
 EAST_ASIAN, INITIAL_QUOTE, FINAL_QUOTE, RESERVED_PICTOGRAPH, DOTTED_CIRCLE = (
     64, 128, 256, 512, 1024,
 )
+LETTER_OR_NUMBER, WORD_LINE_CLASS = 2048, 4096
 PAGE_SIZE = 4096
 SCALARS = 0x110000
 
@@ -64,12 +65,17 @@ def read_properties(ucd: Path) -> tuple[str, list[int]]:
                 values[scalar] = CLASSES.index("CM") if categories[scalar] in {"Mn", "Mc"} else 0
         else:
             resolved = {"AI": "AL", "CJ": "NS", "SG": "AL", "XX": "AL"}.get(kind, kind)
-            values[first:last + 1] = [CLASSES.index(resolved)] * (last - first + 1)
+            packed = CLASSES.index(resolved)
+            if kind in {"AL", "AI", "ID", "NU"}:
+                packed |= WORD_LINE_CLASS
+            values[first:last + 1] = [packed] * (last - first + 1)
     for first, last, kind in entries(width):
         if kind in {"F", "W", "H"}:
             for scalar in range(first, last + 1):
                 values[scalar] |= EAST_ASIAN
     for scalar, category in enumerate(categories):
+        if category[0] in {"L", "N"}:
+            values[scalar] |= LETTER_OR_NUMBER
         if category == "Pi":
             values[scalar] |= INITIAL_QUOTE
         elif category == "Pf":
@@ -103,7 +109,7 @@ def render(version: str, values: list[int]) -> str:
         for value, run in groupby(values[start:start + PAGE_SIZE]):
             length = sum(1 for _ in run)
             if value:
-                packed.append(f"{offset:03x}{offset + length - 1:03x}{value:03x}")
+                packed.append(f"{offset:03x}{offset + length - 1:03x}{value:04x}")
             offset += length
         if packed:
             lines.append(f'    if (page === 0x{start // PAGE_SIZE:x}) {{ return Bytes("{"".join(packed)}"); }}')

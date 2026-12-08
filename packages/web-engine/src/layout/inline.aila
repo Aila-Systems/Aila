@@ -2,7 +2,7 @@ import { appendByte, appendBytes, appendBytesRange, byteAt, byteLength, freeze }
 import { BidiDirection, BidiParagraph, needsBidiOrdering } from "std/bidi";
 import { AscendingI64, I64List, lowerBound } from "std/collections";
 import { GraphemeBoundaries } from "std/grapheme";
-import { LineBreaks } from "std/line-break";
+import { LineBreaks, ideographicLineBoundaries } from "std/line-break";
 import { String, decodeUtf8 } from "std/string";
 import { DomKind, DomNamespace, HtmlDocument } from "../dom/document.aila";
 import { htmlAsciiEqual, htmlOnlySpace, htmlSpace } from "../html/input.aila";
@@ -116,12 +116,81 @@ record InlineBidiMode { direction: BidiDirection; override: bool; }
 record PlainLine { valid: bool; next: i64; width: f64; text: Bytes; shaping: TextShapingRange; }
 export enum InlineAlignment { Left, Center, Right, Deferred }
 export enum OverflowWrap { Normal, Anywhere, BreakWord }
+export enum WordBreak { Normal, BreakAll, KeepAll, BreakWord }
+export enum InlineBreakKind { Regular, WithinWord, Added }
+record WordBreakBoundary { next: i64; end: i64; forced: bool; kind: InlineBreakKind; }
 
-export function overflowWrap(view styles: CssComputedStyles, node: i64) -> OverflowWrap {
+export function wordBreak(view styles: CssComputedStyles, node: i64) -> WordBreak {
+    const value = styles.propertyValue(node, Bytes("word-break"));
+    if (value === Bytes("break-all")) { return WordBreak.BreakAll; }
+    if (value === Bytes("keep-all")) { return WordBreak.KeepAll; }
+    if (value === Bytes("break-word")) { return WordBreak.BreakWord; }
+    return WordBreak.Normal;
+}
+
+export function overflowWrap(view styles: CssComputedStyles, node: i64, word: WordBreak) -> OverflowWrap {
+    if (word === WordBreak.BreakWord) { return OverflowWrap.Anywhere; }
     const value = styles.propertyValue(node, Bytes("overflow-wrap"));
     if (htmlAsciiEqual(value, Bytes("anywhere"))) { return OverflowWrap.Anywhere; }
     if (htmlAsciiEqual(value, Bytes("break-word"))) { return OverflowWrap.BreakWord; }
     return OverflowWrap.Normal;
+}
+
+export function allowsWordBreak(kind: InlineBreakKind, word: WordBreak) -> bool {
+    if (kind === InlineBreakKind.Added) { return word === WordBreak.BreakAll; }
+    return kind !== InlineBreakKind.WithinWord || word !== WordBreak.KeepAll;
+}
+
+function standardWordBoundary(view breaks: LineBreaks, index: i64) -> WordBreakBoundary {
+    let kind = InlineBreakKind.Regular;
+    if (breaks.insideWord(index)) { kind = InlineBreakKind.WithinWord; }
+    return WordBreakBoundary { next: breaks.at(index), end: breaks.contentEnd(index), forced: breaks.mandatory(index), kind: kind };
+}
+
+function expandedWordBoundaries(view decoded: String, view standard: LineBreaks) -> List<WordBreakBoundary> {
+    const expanded = ideographicLineBoundaries(view decoded);
+    const graphemes = new GraphemeBoundaries(view decoded);
+    const result = new List<WordBreakBoundary>(standard.count() + expanded.length());
+    let ordinary = 0;
+    let extra = 0;
+    let cluster = 1;
+    while (ordinary < standard.count()) {
+        const point = standardWordBoundary(view standard, ordinary);
+        while (extra < expanded.length() && expanded.at(extra).offset < point.next) {
+            const offset = expanded.at(extra).offset;
+            while (cluster < graphemes.count() && graphemes.at(cluster) < offset) { cluster = cluster + 1; }
+            if (cluster < graphemes.count() && graphemes.at(cluster) === offset) {
+                (use result).append(WordBreakBoundary { next: offset, end: offset, forced: false, kind: InlineBreakKind.Added });
+            }
+            extra = extra + 1;
+        }
+        if (extra < expanded.length() && expanded.at(extra).offset === point.next) { extra = extra + 1; }
+        (use result).append(point);
+        ordinary = ordinary + 1;
+    }
+    return give result;
+}
+
+export class InlineWordBreaks {
+    standard: LineBreaks;
+    expanded: List<WordBreakBoundary>;
+
+    init(view decoded: String, breakAll: bool) {
+        const standard = new LineBreaks(view decoded);
+        if (breakAll) { self.expanded = expandedWordBoundaries(view decoded, view standard); }
+        else { self.expanded = new List<WordBreakBoundary>(0); }
+        self.standard = give standard;
+    }
+
+    public method count(view self) -> i64 {
+        if (self.expanded.length() > 0) { return self.expanded.length(); }
+        return self.standard.count();
+    }
+
+    public method at(view self, index: i64) -> WordBreakBoundary {
+        if (self.expanded.length() > 0) { return self.expanded.at(index); }
+        return standardWordBoundary(view self.standard, index);
+    }
 }
 
 // The caller enumerates complete grapheme clusters. Soft hyphens and
@@ -322,15 +391,17 @@ export function inlineParagraphBreak(view text: String, offset: i64) -> bool {
     return separator !== 0x000b && separator !== 0x000c && separator !== 0x2028;
 }
 
-function inlineParagraph(input: InlineInput, view text: String, view breaks: LineBreaks, start: i64, boundary: i64,
+function inlineParagraph(input: InlineInput, view text: String, view breaks: InlineWordBreaks, start: i64, boundary: i64,
     mode: InlineBidiMode) -> InlineParagraph {
     let stop = boundary;
     while (stop < breaks.count() - 1) {
-        if (breaks.mandatory(stop) && inlineParagraphBreak(view text, breaks.contentEnd(stop))) { break; }
+        const point = breaks.at(stop);
+        if (point.forced && inlineParagraphBreak(view text, point.end)) { break; }
         stop = stop + 1;
     }
     const direction = mode.direction;
-    const end = breaks.contentEnd(stop);
+    const point = breaks.at(stop);
+    const end = point.end;
     let source = Bytes("");
     let first = start;
     if (mode.override) {
@@ -350,7 +421,7 @@ function inlineParagraph(input: InlineInput, view text: String, view breaks: Lin
         const paragraph = new BidiParagraph(view decoded, direction);
         rtl = paragraph.baseLevel() === 1;
     }
-    return InlineParagraph { first: first, next: breaks.at(stop), source: source, direction: direction, rtl: rtl, plainContext: false };
+    return InlineParagraph { first: first, next: point.next, source: source, direction: direction, rtl: rtl, plainContext: false };
 }
 
 function inlineShapingRange(paragraph: InlineParagraph, span: InlineTextSpan) -> TextShapingRange {
@@ -450,7 +521,6 @@ export function supportsInlineText(view styles: CssComputedStyles, owner: i64) -
         && (indent === Bytes("0") || htmlAsciiEqual(indent, Bytes("0px")))
         && !hasNonDefaultValue(view styles, owner, Bytes("text-align-last"), Bytes("auto"))
         && !hasNonDefaultValue(view styles, owner, Bytes("line-break"), Bytes("auto"))
-        && !hasNonDefaultValue(view styles, owner, Bytes("word-break"), Bytes("normal"))
         && !hasNonDefaultValue(view styles, owner, Bytes("hyphens"), Bytes("manual"));
 }
 
@@ -460,12 +530,14 @@ export function intrinsicInlineWidths(use measurer: WebTextMeasurer, view styles
     if (!input.valid) { return failed; }
     if (byteLength(input.text) === 0) { return InlineWidths { valid: true, minimum: 0.0, maximum: 0.0 }; }
     const decoded = decodeUtf8(input.text);
-    const breaks = new LineBreaks(view decoded);
-    const emergency = plainEmergencyBreaks(view decoded, input.wrap && overflowWrap(view styles, owner) === OverflowWrap.Anywhere);
+    const word = wordBreak(view styles, owner);
+    const breakAll = input.wrap && word === WordBreak.BreakAll;
+    const breaks = new InlineWordBreaks(view decoded, breakAll);
+    const emergency = plainEmergencyBreaks(view decoded, input.wrap && overflowWrap(view styles, owner, word) === OverflowWrap.Anywhere);
     const metrics = new WebTextMeasurement();
     const mode = paragraphBidiMode(view styles, owner);
     const contextual = mode.direction !== BidiDirection.LeftToRight || mode.override || needsBidiOrdering(view decoded);
-    let paragraph = initialInlineParagraph(mode.direction, input.text, !contextual && emergency.length() > 0);
+    let paragraph = initialInlineParagraph(mode.direction, input.text, !contextual && (breakAll || emergency.length() > 0));
     let minimum = 0.0;
     let maximum = 0.0;
     let lineStart = 0;
@@ -476,9 +548,10 @@ export function intrinsicInlineWidths(use measurer: WebTextMeasurer, view styles
         if (contextual && lineStart === paragraph.next) {
             paragraph = inlineParagraph(input, view decoded, view breaks, lineStart, index, mode);
         }
-        const end = breaks.contentEnd(index);
-        const mandatory = breaks.mandatory(index);
-        if (input.wrap) {
+        const boundary = breaks.at(index);
+        const end = boundary.end;
+        const mandatory = boundary.forced;
+        if (input.wrap && (mandatory || allowsWordBreak(boundary.kind, word))) {
             const trimmed = inlineTextSpan(input, segmentStart, end, mandatory);
             while (nextEmergency < emergency.length() && emergency.at(nextEmergency) < trimmed.last) {
                 const offset = emergency.at(nextEmergency);
@@ -495,14 +568,14 @@ export function intrinsicInlineWidths(use measurer: WebTextMeasurer, view styles
             const run = measurePlainLine(use measurer, use metrics, view styles, owner, input.text, paragraph, span, end);
             if (!run.valid) { return failed; }
             minimum = maximumLayoutValue(minimum, run.width);
-            segmentStart = breaks.at(index);
+            segmentStart = boundary.next;
         }
         if (mandatory) {
             const span = inlineTextSpan(input, lineStart, end, true);
             const run = measurePlainLine(use measurer, use metrics, view styles, owner, input.text, paragraph, span, end);
             if (!run.valid) { return failed; }
             maximum = maximumLayoutValue(maximum, run.width);
-            lineStart = breaks.at(index);
+            lineStart = boundary.next;
         }
         index = index + 1;
     }
@@ -681,11 +754,13 @@ export class WebInlineLines {
         let maxX = area.x;
         let y = area.y;
         const decoded = decodeUtf8(input.text);
-        const breaks = new LineBreaks(view decoded);
-        const emergency = plainEmergencyBreaks(view decoded, input.wrap && overflowWrap(view styles, owner) !== OverflowWrap.Normal);
+        const word = wordBreak(view styles, owner);
+        const breakAll = input.wrap && word === WordBreak.BreakAll;
+        const breaks = new InlineWordBreaks(view decoded, breakAll);
+        const emergency = plainEmergencyBreaks(view decoded, input.wrap && overflowWrap(view styles, owner, word) !== OverflowWrap.Normal);
         const mode = paragraphBidiMode(view styles, owner);
         const contextual = mode.direction !== BidiDirection.LeftToRight || mode.override || needsBidiOrdering(view decoded);
-        let paragraph = initialInlineParagraph(mode.direction, input.text, !contextual && emergency.length() > 0);
+        let paragraph = initialInlineParagraph(mode.direction, input.text, !contextual && (breakAll || emergency.length() > 0));
         let next = 0;
         let start = 0;
         const size = byteLength(input.text);
@@ -697,9 +772,10 @@ export class WebInlineLines {
             let line = PlainLine { valid: false, next: start, width: 0.0, text: Bytes(""), shaping: noShapingRange() };
             let candidate = next;
             while (candidate < breaks.count()) {
-                const forced = breaks.mandatory(candidate);
-                if (forced || input.wrap) {
-                    const span = inlineTextSpan(input, start, breaks.contentEnd(candidate), forced);
+                const boundary = breaks.at(candidate);
+                const forced = boundary.forced;
+                if (forced || (input.wrap && allowsWordBreak(boundary.kind, word))) {
+                    const span = inlineTextSpan(input, start, boundary.end, forced);
                     let proposal = line;
                     if (emergency.length() > 0) {
                         proposal = fitPlainLine(use measurer, use result, view styles, area, input, paragraph, span, view emergency);
@@ -736,7 +812,7 @@ export class WebInlineLines {
             maxX = maximumLayoutValue(maxX, x + line.width);
             y = y + height;
             if (selected >= 0) {
-                start = breaks.at(selected);
+                start = breaks.at(selected).next;
                 next = selected + 1;
             } else { start = line.next; }
         }
