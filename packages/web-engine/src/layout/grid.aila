@@ -1,4 +1,5 @@
-import { byteAt, byteLength } from "std/bytes";
+import { byteAt, byteLength, freeze } from "std/bytes";
+import { BinaryWriter, readI64LeAt } from "std/binary";
 import { AscendingI64 } from "std/collections";
 import { SortedI64Map } from "std/sorted-map";
 import { htmlAsciiEqual } from "../html/input.aila";
@@ -26,6 +27,10 @@ record GridAxisInput {
     explicit: Bytes; implicit: Bytes; gap: Bytes; alignment: Bytes; available: Option<f64>; horizontal: bool; rtl: bool;
 }
 record GridAxisRange { start: f64; size: f64; }
+record PositionedLines { tracks: Bytes; firstTrack: i64; explicitCount: i64; }
+record PositionedEdges { first: Option<f64>; last: Option<f64>; }
+record PositionedGrid { columns: PositionedLines; rows: PositionedLines; }
+record PositionedGridEdges { columns: PositionedEdges; rows: PositionedEdges; }
 record GridContribution { minimum: f64; minContent: f64; maxContent: f64; }
 record TrackContribution { first: i64; count: i64; size: GridContribution; }
 record GridInterval { first: i64; end: i64; next: i64; }
@@ -71,8 +76,8 @@ function gridInteger(value: Bytes) -> i64 {
     while (offset < length) {
         const digit = byteAt(value, offset) - 48;
         if (digit < 0 || digit > 9) { return 0; }
-        number = number * 10 + digit;
-        if (number > gridTrackLimit()) { return 0; }
+        if (number < 1000000000) { number = number * 10 + digit; }
+        if (number > 1000000000) { number = 1000000000; }
         offset = offset + 1;
     }
     if (first === 45) { return 0 - number; }
@@ -81,7 +86,7 @@ function gridInteger(value: Bytes) -> i64 {
 
 function trackCount(value: Bytes) -> i64 {
     const count = gridInteger(value);
-    if (count < 1) { throw -95; }
+    if (count < 1 || count > gridTrackLimit()) { throw -95; }
     return count;
 }
 
@@ -148,7 +153,7 @@ function appendTrackList(use output: List<GridTrack>, view units: CssLayoutLengt
     }
 }
 
-function gridLine(value: Bytes, count: i64) -> GridLine {
+function gridLine(value: Bytes, count: i64, positioned: bool) -> GridLine {
     if (htmlAsciiEqual(value, Bytes("auto"))) { return GridLine { kind: GridLineKind.Auto, value: 0 }; }
     const parts = new CssValueParts(value);
     if (!(use parts).parse() || parts.count() > 2) { return GridLine { kind: GridLineKind.Invalid, value: 0 }; }
@@ -160,7 +165,9 @@ function gridLine(value: Bytes, count: i64) -> GridLine {
         else if (!htmlAsciiEqual(parts.part(1), Bytes("span"))) { return GridLine { kind: GridLineKind.Invalid, value: 0 }; }
     }
     const index = gridInteger(scalar);
-    if (index === 0) { return GridLine { kind: GridLineKind.Invalid, value: 0 }; }
+    if (index === 0 || (!positioned && (index > gridTrackLimit() || index < (0 - gridTrackLimit())))) {
+        return GridLine { kind: GridLineKind.Invalid, value: 0 };
+    }
     if (span) {
         if (index < 1) { return GridLine { kind: GridLineKind.Invalid, value: 0 }; }
         return GridLine { kind: GridLineKind.Span, value: index };
@@ -218,10 +225,10 @@ export function gridItem(view styles: CssComputedStyles, node: i64, anonymous: b
     if (anonymous) {
         return GridItem { node: node, anonymous: true, order: 0.0, area: GridArea { columns: auto, rows: auto } };
     }
-    const x = resolvedSpan(gridLine(styles.propertyValue(node, Bytes("grid-column-start")), columns),
-        gridLine(styles.propertyValue(node, Bytes("grid-column-end")), columns));
-    const y = resolvedSpan(gridLine(styles.propertyValue(node, Bytes("grid-row-start")), rows),
-        gridLine(styles.propertyValue(node, Bytes("grid-row-end")), rows));
+    const x = resolvedSpan(gridLine(styles.propertyValue(node, Bytes("grid-column-start")), columns, false),
+        gridLine(styles.propertyValue(node, Bytes("grid-column-end")), columns, false));
+    const y = resolvedSpan(gridLine(styles.propertyValue(node, Bytes("grid-row-start")), rows, false),
+        gridLine(styles.propertyValue(node, Bytes("grid-row-end")), rows, false));
     const order = parseCssScalar(styles.propertyValue(node, Bytes("order")));
     let key = 0.0;
     if (order.unit === CssUnit.Number && finiteLayoutValue(order.amount)) { key = order.amount; }
@@ -852,6 +859,20 @@ export class GridAxis {
         return GridAxisRange { start: first.offset, size: last.offset + last.base - first.offset };
     }
 
+    public method positionedLines(view self, explicitCount: i64) -> PositionedLines {
+        const extent = self.sizes.length();
+        const buffer = Buffer.bytes(extent * 16);
+        const writer = new BinaryWriter(true);
+        let index = 0;
+        while (index < extent) {
+            const size = self.sizes.at(index);
+            writer.writeI64(use buffer, f64Bits(size.offset));
+            writer.writeI64(use buffer, f64Bits(size.offset + size.base));
+            index = index + 1;
+        }
+        return PositionedLines { tracks: freeze(give buffer), firstTrack: self.firstTrack, explicitCount: explicitCount };
+    }
+
     public method trackRange(view self) -> GridAxisRange {
         const count = self.sizes.length();
         if (count === 0) { return GridAxisRange { start: 0.0, size: 0.0 }; }
@@ -901,5 +922,69 @@ export class GridGeometry {
     public method row(view self, area: GridArea) -> GridAxisRange { return self.rows.range(area.rows); }
     public method columnTracks(view self) -> GridAxisRange { return self.columns.trackRange(); }
     public method rowTracks(view self) -> GridAxisRange { return self.rows.trackRange(); }
+    public method positionedGrid(view self, columns: i64, rows: i64) -> PositionedGrid {
+        return PositionedGrid { columns: self.columns.positionedLines(columns), rows: self.rows.positionedLines(rows) };
+    }
     public method height(view self) -> f64 { return self.rows.innerSize(); }
+}
+
+function positionedLineOffset(lines: PositionedLines, line: Option<i64>, end: bool) -> Option<f64> {
+    match line {
+        Some(ordinal) {
+            const index = ordinal - lines.firstTrack;
+            const count = byteLength(lines.tracks) / 16;
+            if (index < 0 || index > count) { return Option<f64>.None; }
+            if (count === 0) { return Option<f64>.Some(0.0); }
+            // An interior line starts the next track and ends the preceding
+            // track. The open space between those edges is the gutter.
+            let offset = index * 16;
+            if (index === count || (end && index > 0)) { offset = offset - 8; }
+            return Option<f64>.Some(f64FromBits(readI64LeAt(lines.tracks, offset)));
+        }
+        None { return Option<f64>.None; }
+    }
+}
+
+function positionedTrackEdges(lines: PositionedLines, firstValue: Bytes, lastValue: Bytes) -> PositionedEdges {
+    const first = gridLine(firstValue, lines.explicitCount, true);
+    const last = gridLine(lastValue, lines.explicitCount, true);
+    if (first.kind === GridLineKind.Invalid || last.kind === GridLineKind.Invalid) { throw -95; }
+    let start = Option<i64>.None;
+    let end = start;
+    if (first.kind === GridLineKind.Line && last.kind === GridLineKind.Line) {
+        start = Option<i64>.Some(minIndex(first.value, last.value));
+        end = Option<i64>.Some(maxIndex(first.value + (first.value === last.value), last.value));
+    } else if (first.kind === GridLineKind.Line) {
+        start = Option<i64>.Some(first.value);
+        if (last.kind === GridLineKind.Span) { end = Option<i64>.Some(first.value + last.value); }
+    } else if (last.kind === GridLineKind.Line) {
+        end = Option<i64>.Some(last.value);
+        if (first.kind === GridLineKind.Span) { start = Option<i64>.Some(last.value - first.value); }
+    }
+    return PositionedEdges { first: positionedLineOffset(lines, start, false), last: positionedLineOffset(lines, end, true) };
+}
+
+export class GridPositionFrames {
+    frames: HashMap<i64, PositionedGrid>;
+
+    init(capacity: i64) { self.frames = new HashMap<i64, PositionedGrid>(capacity); }
+
+    public method clear(use self) { (use self.frames).clear(); }
+
+    public method remember(use self, node: i64, view geometry: GridGeometry, columns: i64, rows: i64) {
+        (use self.frames).put(node, geometry.positionedGrid(columns, rows));
+    }
+
+    public method edges(view self, grid: i64, view styles: CssComputedStyles, item: i64) -> Option<PositionedGridEdges> {
+        match self.frames.get(grid) {
+            Some(frame) {
+                const columns = positionedTrackEdges(frame.columns, styles.propertyValue(item, Bytes("grid-column-start")),
+                    styles.propertyValue(item, Bytes("grid-column-end")));
+                const rows = positionedTrackEdges(frame.rows, styles.propertyValue(item, Bytes("grid-row-start")),
+                    styles.propertyValue(item, Bytes("grid-row-end")));
+                return Option<PositionedGridEdges>.Some(PositionedGridEdges { columns: columns, rows: rows });
+            }
+            None { return Option<PositionedGridEdges>.None; }
+        }
+    }
 }
