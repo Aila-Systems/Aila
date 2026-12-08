@@ -1,0 +1,197 @@
+import { BidiDirection, BidiParagraph } from "std/bidi";
+import { appendByte, appendBytesRange } from "std/bytes";
+import { String, decodeUtf8, utf8ScalarWidth } from "std/string";
+import { htmlAsciiEqual } from "../html/input.aila";
+import { CssComputedStyles } from "../style/computed.aila";
+import { WebTextMeasurement, directionalShapingRange, inlineTextSlice } from "./inline.aila";
+
+record InlineBidiCodes { first: i64; second: i64; third: i64; fourth: i64; }
+record BidiSourceMark { piece: i64; offset: i64; width: i64; }
+record InlineVisualPart { piece: i64; first: i64; last: i64; low: i64; high: i64; level: i64; }
+
+export function inlineBidiCodes(view styles: CssComputedStyles, node: i64, root: bool) -> InlineBidiCodes {
+    const mode = styles.propertyValue(node, Bytes("unicode-bidi"));
+    const empty = InlineBidiCodes { first: 0, second: 0, third: 0, fourth: 0 };
+    const rtl = htmlAsciiEqual(styles.propertyValue(node, Bytes("direction")), Bytes("rtl"));
+    let override = 0x202d;
+    if (rtl) { override = 0x202e; }
+    if (htmlAsciiEqual(mode, Bytes("bidi-override")) || (root && htmlAsciiEqual(mode, Bytes("isolate-override")))) {
+        return InlineBidiCodes { first: override, second: 0, third: 0x202c, fourth: 0 };
+    }
+    if (root) { return empty; }
+    if (htmlAsciiEqual(mode, Bytes("isolate-override"))) {
+        return InlineBidiCodes { first: 0x2068, second: override, third: 0x202c, fourth: 0x2069 };
+    }
+    if (htmlAsciiEqual(mode, Bytes("plaintext"))) {
+        return InlineBidiCodes { first: 0x2068, second: 0, third: 0x2069, fourth: 0 };
+    }
+    if (htmlAsciiEqual(mode, Bytes("isolate"))) {
+        let open = 0x2066;
+        if (rtl) { open = 0x2067; }
+        return InlineBidiCodes { first: open, second: 0, third: 0x2069, fourth: 0 };
+    }
+    if (htmlAsciiEqual(mode, Bytes("embed"))) {
+        let open = 0x202a;
+        if (rtl) { open = 0x202b; }
+        return InlineBidiCodes { first: open, second: 0, third: 0x202c, fourth: 0 };
+    }
+    return empty;
+}
+
+function appendBidiControl(use target: Buffer<Byte>, value: i64) {
+    appendByte(use target, 0xe2);
+    appendByte(use target, 0x80 + (value / 64) % 64);
+    appendByte(use target, 0x80 + value % 64);
+}
+
+function isAdjacent(prior: InlineVisualPart, piece: i64, first: i64, last: i64, level: i64) -> bool {
+    if (prior.piece !== piece || prior.level !== level) { return false; }
+    if (level % 2 === 0) { return prior.last === first; }
+    return prior.first === last;
+}
+
+// Injected controls participate in UAX #9. Only mapped content participates
+// in line geometry or gets passed to the font shaper.
+export class InlineBidiContext {
+    paragraph: BidiParagraph;
+    marks: List<BidiSourceMark>;
+    first: i64;
+    next: i64;
+
+    init(capacity: i64) {
+        const empty = decodeUtf8(Bytes(""));
+        self.paragraph = new BidiParagraph(view empty, BidiDirection.LeftToRight);
+        self.marks = new List<BidiSourceMark>(capacity);
+        self.first = -1;
+        self.next = -1;
+    }
+
+    public method contains(view self, start: i64) -> bool { return start >= self.first && start < self.next; }
+    public method rtl(view self) -> bool { return self.paragraph.baseLevel() === 1; }
+
+    public method begin(use self, first: i64, next: i64) {
+        (use self.marks).clear();
+        self.first = first;
+        self.next = next;
+    }
+
+    public method addControls(use self, use target: Buffer<Byte>, first: i64, second: i64, offset: i64) {
+        if (first === 0) { return; }
+        appendBidiControl(use target, first);
+        (use self.marks).append(BidiSourceMark { piece: -1, offset: offset, width: 0 });
+        if (second !== 0) {
+            appendBidiControl(use target, second);
+            (use self.marks).append(BidiSourceMark { piece: -1, offset: offset, width: 0 });
+        }
+    }
+
+    public method addObject(use self, use target: Buffer<Byte>, piece: i64, offset: i64, width: i64, direction: BidiDirection) {
+        if (direction === BidiDirection.LeftToRight) { appendByte(use target, 65); }
+        else if (direction === BidiDirection.RightToLeft) {
+            appendByte(use target, 0xd7);
+            appendByte(use target, 0x90);
+        } else {
+            appendByte(use target, 0xef);
+            appendByte(use target, 0xbf);
+            appendByte(use target, 0xbc);
+        }
+        (use self.marks).append(BidiSourceMark { piece: piece, offset: offset, width: width });
+    }
+
+    public method addText(use self, use target: Buffer<Byte>, source: Bytes, view decoded: String,
+        piece: i64, first: i64, last: i64) {
+        appendBytesRange(use target, source, first, last - first);
+        let offset = first;
+        while (offset < last) {
+            const width = utf8ScalarWidth(decoded.scalarAt(offset));
+            (use self.marks).append(BidiSourceMark { piece: piece, offset: offset, width: width });
+            offset = offset + width;
+        }
+    }
+
+    public method resolve(use self, source: Bytes, direction: BidiDirection) {
+        const decoded = decodeUtf8(source);
+        (use self.paragraph).reset(view decoded, direction);
+    }
+
+    method lowerBound(view self, offset: i64) -> i64 {
+        let lo = 0;
+        let hi = self.marks.length();
+        while (lo < hi) {
+            const middle = lo + (hi - lo) / 2;
+            if (self.marks.at(middle).offset < offset) { lo = middle + 1; }
+            else { hi = middle; }
+        }
+        return lo;
+    }
+
+    public method visualParts(view self, start: i64, next: i64, first: i64, last: i64, final: bool) -> List<InlineVisualPart> {
+        const begin = self.lowerBound(start);
+        let end = self.lowerBound(next);
+        if (final || next >= self.next) { end = self.marks.length(); }
+        const line = self.paragraph.line(begin, end);
+        const parts = new List<InlineVisualPart>(line.visualCount());
+        let index = 0;
+        while (index < line.visualCount()) {
+            const scalar = line.logicalIndex(index);
+            const mark = self.marks.at(scalar);
+            index = index + 1;
+            if (mark.piece < 0 || (mark.width > 0 && (mark.offset < first || mark.offset >= last))) { continue; }
+            const level = line.level(scalar - begin);
+            const finish = mark.offset + mark.width;
+            const previous = parts.length() - 1;
+            if (previous >= 0) {
+                const part = parts.at(previous);
+                if (isAdjacent(part, mark.piece, mark.offset, finish, level)) {
+                    if (level % 2 === 0) {
+                        (use parts).set(previous, InlineVisualPart { piece: part.piece, first: part.first, last: finish,
+                            low: part.low, high: scalar + 1, level: level });
+                    } else {
+                        (use parts).set(previous, InlineVisualPart { piece: part.piece, first: mark.offset, last: part.last,
+                            low: scalar, high: part.high, level: level });
+                    }
+                    continue;
+                }
+            }
+            (use parts).append(InlineVisualPart { piece: mark.piece, first: mark.offset, last: finish,
+                low: scalar, high: scalar + 1, level: level });
+        }
+        return give parts;
+    }
+
+    method shapingContext(view self, part: InlineVisualPart) -> InlineVisualPart {
+        let left = part.first;
+        let right = part.last;
+        let step = 1;
+        while (step <= 5 && part.low >= step) {
+            const scalar = part.low - step;
+            const mark = self.marks.at(scalar);
+            if (mark.piece < 0 || mark.offset + mark.width !== left
+                || self.paragraph.resolvedLevel(scalar) !== part.level) { break; }
+            left = mark.offset;
+            step = step + 1;
+        }
+        step = 0;
+        while (step < 5 && part.high + step < self.marks.length()) {
+            const scalar = part.high + step;
+            const mark = self.marks.at(scalar);
+            if (mark.piece < 0 || mark.offset !== right
+                || self.paragraph.resolvedLevel(scalar) !== part.level) { break; }
+            right = mark.offset + mark.width;
+            step = step + 1;
+        }
+        return InlineVisualPart { piece: part.piece, first: left, last: right,
+            low: part.low, high: part.high, level: part.level };
+    }
+
+    public method textForPart(view self, use measure: WebTextMeasurement, source: Bytes,
+        part: InlineVisualPart, hyphen: bool) -> Bytes {
+        let direction = BidiDirection.LeftToRight;
+        if (part.level % 2 !== 0) { direction = BidiDirection.RightToLeft; }
+        const context = self.shapingContext(part);
+        let last = context.last;
+        if (hyphen) { last = part.last; }
+        (use measure).setShapingRange(directionalShapingRange(source, direction, part.first, part.last, context.first, last, hyphen));
+        return inlineTextSlice(source, part.first, part.last, hyphen);
+    }
+}
