@@ -7,40 +7,33 @@ sysroot=${AILA_MINGW_SYSROOT:-/usr/x86_64-w64-mingw32/sys-root/mingw}
 [ -r "$sysroot/include/ffi.h" ] && [ -r "$sysroot/lib/libffi.a" ] ||
     skip_example_check 'GUI Win32' 'set AILA_MINGW_SYSROOT to the MinGW-w64 libffi installation'
 export AILA_MINGW_SYSROOT="$sysroot"
-work=$(mktemp -d)
+mkdir -p target
+work=$(mktemp -d "$PWD/target/check-gui-win32.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 package="$work/package"
-mkdir -p "$package/src/gui" "$package/native"
-cp -R packages/gui/src/. "$package/src/gui/"
+mkdir -p "$package/src"
 cp native/fixtures/gui-win32/window.aila "$package/src/main.aila"
-cp packages/gui/native/pixel-window.c packages/gui/native/pixel-window-win32.c \
-    packages/gui/native/window-wire.h packages/gui/native/window-timers.h packages/gui/native/window-ime-win32.h "$package/native/"
 "${MINGW_CC:-x86_64-w64-mingw32-gcc}" -std=c11 -O2 -Wall -Wextra -Werror \
     native/fixtures/gui-win32/ime.c -o "$work/ime.exe"
 "${MINGW_CC:-x86_64-w64-mingw32-gcc}" -std=c11 -O2 -Wall -Wextra -Werror \
     native/fixtures/gui-win32/dpi.c -o "$work/dpi.exe"
-# Both targets use the same Aila PixelWindow and adapter name.
-cat > "$package/aila.toml" <<'TOML'
+# Exercise the same package graph as the applications.
+cat > "$package/aila.toml" <<TOML
 [package]
 name = "win-window"
 version = "0.1.0"
 mode = "safe"
 trusted-adapters = ["std/ffi-bytes", "std/bytes"]
 
-[ffi]
-bridge = "toolchain"
-
-[ffi.adapters]
-pixel-window = { source = "native/pixel-window.c", library = "libpixel-window.so" }
-
-[ffi.adapters.windows]
-pixel-window = { source = "native/pixel-window-win32.c", library = "libpixel-window.dll" }
+[dependencies]
+gui = { path = "$PWD/packages/gui" }
+graphics = { path = "$PWD/packages/graphics" }
 TOML
 target=x86_64-pc-windows-msvc
-native/aila build --manifest-path "$package/aila.toml" --target "$target" --release
-binary=$(realpath "$package/target/$target/release/win-window.exe")
-test -f "${binary%/*}/libpixel-window.dll"
-test ! -e "${binary%/*}/libpixel-window.so"
+native/aila build --manifest-path "$package/aila.toml" --target-dir "$work/build" --target "$target" --release
+binary=$(realpath "$work/build/$target/release/win-window.exe")
+test -f "${binary%/*}/libaila-gui-pixel-window.dll"
+test ! -e "${binary%/*}/libaila-gui-pixel-window.so"
 if ! timeout 100s native/xvfb-gui.sh -a -s '-screen 0 1280x900x24' sh -c '
     set -eu
     export WINEPREFIX="$1/wine" WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree,mshtml="

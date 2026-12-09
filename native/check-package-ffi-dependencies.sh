@@ -4,7 +4,8 @@ cd "$(dirname "$0")/.."
 project=$PWD
 compiler=$(realpath "${1:-target/native/ailac}")
 builder=$(realpath "${AILABUILD:-target/native/aila-build}")
-work=$(mktemp -d)
+mkdir -p target
+work=$(mktemp -d "$PWD/target/check-package-ffi.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/provider/src" "$work/provider/native" \
     "$work/first/src" "$work/second/src"
@@ -183,15 +184,19 @@ status=0
 grep -Fq '"code":"PKG042"' "$work/diagnostic.err"
 sed -i 's/mode = "raw"/mode = "safe"/' "$work/first/aila.toml"
 
-# The GUI package owns the font and pixel-window adapters. Neither consumer declares one.
+# Graphics supplies the font adapter, and GUI supplies the window adapter.
 for app in first second; do
     sed "s@provider = .*@gui = { path = \"$project/packages/gui\" }@" \
         "$work/$app/aila.toml" | sed '/^other = /d' > "$work/$app/gui.toml"
     sed 's/^trusted-adapters = .*/trusted-adapters = ["std\/ffi-bytes", "std\/bytes"]/' \
         "$work/$app/gui.toml" > "$work/$app/aila.toml"
+    printf 'graphics = { path = "%s/packages/graphics" }\n' "$project" >> "$work/$app/aila.toml"
     cat > "$work/$app/src/main.aila" <<'AILA'
-import { FontSpec, colorRgba, shapeTextLine } from "gui";
+import { FontSpec, colorRgba, shapeTextLine } from "graphics";
+import { PixelWindow } from "gui";
 if (colorRgba(1, 2, 3, 255) !== 16909311) { fail(); }
+const window = new PixelWindow();
+if (window.id() !== 0) { fail(); }
 const font = new FontSpec(Bytes("Sans"), 400, false, 12 * 65536, 16 * 65536);
 const metrics = shapeTextLine(view font, Bytes("A"), 0);
 if (metrics.width() < 1 || metrics.height() < 1) { fail(); }
@@ -201,6 +206,9 @@ AILA
     AILAC="$compiler" AILABUILD="$builder" native/aila build --manifest-path "$work/$app/aila.toml"
     [ "$("$work/$app/target/debug/$app")" = 'gui ok' ]
     [ "$(AILAC="$compiler" AILABUILD="$builder" native/aila run --manifest-path "$work/$app/aila.toml")" = 'gui ok' ]
+    runtime=$(realpath "$work/$app/target/debug/$app")
+    test -f "${runtime%/*}/libaila-gui-font.so"
+    test -f "${runtime%/*}/libaila-gui-pixel-window.so"
     test ! -d "$work/$app/native"
 done
 printf '%s\n' 'Dependency-owned FFI adapters, trust, source boundaries, conflicts and GUI consumers passed.'

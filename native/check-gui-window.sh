@@ -3,10 +3,13 @@ set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
 require_example_commands GUI Xvfb xvfb-run dbus-run-session xdotool import magick python3 timeout cmp
-work=$(mktemp -d)
+mkdir -p target
+work=$(mktemp -d "$PWD/target/check-gui-window.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-native/aila build --manifest-path packages/gui/aila.toml --target-dir "$work/build"
-program="$work/build/debug/gui"
+native/aila build --manifest-path packages/gui/aila.toml --target-dir "$work/gui"
+native/aila build --manifest-path packages/graphics/aila.toml --target-dir "$work/graphics"
+program="$work/gui/debug/gui"
+renderer="$work/graphics/debug/graphics"
 
 status=0
 env -u DISPLAY -u WAYLAND_DISPLAY GDK_BACKEND=x11 "$program" --window \
@@ -20,10 +23,10 @@ for scale in 100 150; do
     mkdir "$run"
     if [ "$scale" = 150 ]; then
         mode=--window-150
-        env -u DISPLAY -u WAYLAND_DISPLAY "$program" "$run/headless.png" --scale-150
+        env -u DISPLAY -u WAYLAND_DISPLAY "$renderer" "$run/headless.png" --scale-150
     else
         mode=--window
-        env -u DISPLAY -u WAYLAND_DISPLAY "$program" "$run/headless.png"
+        env -u DISPLAY -u WAYLAND_DISPLAY "$renderer" "$run/headless.png"
     fi
     magick "$run/headless.png" -depth 8 rgba:- > "$run/headless.rgba"
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \

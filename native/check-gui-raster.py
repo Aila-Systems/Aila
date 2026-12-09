@@ -65,12 +65,12 @@ def main() -> None:
             outputs = [directory / f"{mode[2:]}-first.png", directory / f"{mode[2:]}-repeat.png"]
             for output in outputs:
                 subprocess.run(
-                    [str(ROOT / "native/aila"), "run", "--manifest-path", "packages/gui/aila.toml", "--target-dir", str(directory / "build"),
+                    [str(ROOT / "native/aila"), "run", "--manifest-path", "packages/graphics/aila.toml", "--target-dir", str(directory / "build"),
                      "--", str(output), mode],
                     cwd=ROOT, check=True, capture_output=True, timeout=60,
                 )
             assert outputs[0].read_bytes() == outputs[1].read_bytes()
-            assert outputs[0].read_bytes() == (ROOT / "packages/gui/fixtures" / fixture).read_bytes()
+            assert outputs[0].read_bytes() == (ROOT / "packages/graphics/fixtures" / fixture).read_bytes()
             raw = pixels(outputs[0], size)
             assert color(raw, size[0], *background) == (238, 243, 239, 255)
             assert color(raw, size[0], *border) == (28, 54, 72, 255)
@@ -85,7 +85,7 @@ def main() -> None:
             outputs = [directory / f"{mode[2:]}-first.png", directory / f"{mode[2:]}-repeat.png"]
             for output in outputs:
                 subprocess.run(
-                    [str(ROOT / "native/aila"), "run", "--manifest-path", "packages/gui/aila.toml", "--target-dir", str(directory / "build"),
+                    [str(ROOT / "native/aila"), "run", "--manifest-path", "packages/graphics/aila.toml", "--target-dir", str(directory / "build"),
                      "--", str(output), mode],
                     cwd=ROOT, check=True, capture_output=True, timeout=60,
                 )

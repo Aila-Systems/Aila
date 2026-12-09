@@ -4,10 +4,11 @@ cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
 require_example_commands GUI xvfb-run xdotool xprop kwin_wayland Xwayland dbus-run-session timeout
 
-work=$(mktemp -d)
+mkdir -p target
+work=$(mktemp -d "$PWD/target/check-gui-window-actions.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-mkdir -m 700 "$work/config" "$work/cache" "$work/data" "$work/state" "$work/forms"
-native/aila build --manifest-path examples/gui-form-editor/aila.toml --target-dir "$work/build"
+mkdir -m 700 "$work/config" "$work/cache" "$work/data" "$work/state"
+native/aila build --manifest-path packages/gui/aila.toml --target-dir "$work/build"
 export XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache"
 export XDG_DATA_HOME="$work/data" XDG_STATE_HOME="$work/state"
 export LIBGL_ALWAYS_SOFTWARE=1 AILA_WM_PROBE_DIR="$work"
@@ -16,10 +17,12 @@ cat > "$work/actions" <<'SH'
 #!/bin/sh
 set -eu
 work=$AILA_WM_PROBE_DIR
-GDK_BACKEND=x11 GDK_SCALE=1 "$work/build/debug/gui-form-editor" --window "$work/forms" > "$work/app-x11.out" 2> "$work/app-x11.err" &
+restored_width=480
+restored_height=240
+GDK_BACKEND=x11 GDK_SCALE=1 "$work/build/debug/gui" --chrome-actions > "$work/app-x11.out" 2> "$work/app-x11.err" &
 process=$!
 trap 'kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :' EXIT
-window=$(timeout 8s xdotool search --sync --onlyvisible --name '^Aila · Редактор формы$')
+window=$(timeout 8s xdotool search --sync --onlyvisible --name '^Aila chrome$')
 geometry() {
     xdotool getwindowgeometry --shell "$window" | awk -F= '
         /^X=/ { x=$2 } /^Y=/ { y=$2 } /^WIDTH=/ { w=$2 } /^HEIGHT=/ { h=$2 }
@@ -39,7 +42,7 @@ await_state() {
 await_geometry() {
     for attempt in $(seq 1 30); do
         set -- $(geometry)
-        if [ "$3" = 754 ] && [ "$4" = 462 ]; then return; fi
+        if [ "$3" = "$restored_width" ] && [ "$4" = "$restored_height" ]; then return; fi
         sleep .08
     done
     geometry >&2
@@ -75,7 +78,8 @@ for attempt in $(seq 1 30); do
     sleep .08
 done
 printf 'Move %s -> %s\n' "$before" "$(geometry)"
-[ "$1" -gt "$origin_x" ] && [ "$2" -gt "$origin_y" ] && [ "$3" = 754 ] && [ "$4" = 462 ]
+[ "$1" -gt "$origin_x" ] && [ "$2" -gt "$origin_y" ] &&
+    [ "$3" = "$restored_width" ] && [ "$4" = "$restored_height" ]
 right=$(($1 + $3 - 3))
 bottom=$(($2 + $4 - 3))
 mouse mousemove "$right" "$bottom" mousedown 1
@@ -87,11 +91,11 @@ sleep .20
 mouse mouseup 1
 for attempt in $(seq 1 30); do
     set -- $(geometry)
-    if [ "$3" -gt 754 ] && [ "$4" -gt 462 ]; then break; fi
+    if [ "$3" -gt "$restored_width" ] && [ "$4" -gt "$restored_height" ]; then break; fi
     sleep .08
 done
 printf 'Resized %s\n' "$(geometry)"
-[ "$3" -gt 754 ] && [ "$4" -gt 462 ]
+[ "$3" -gt "$restored_width" ] && [ "$4" -gt "$restored_height" ]
 
 mouse mousemove "$(($1 + $3 - 90))" "$(($2 + 16))" click 1
 await_state _NET_WM_STATE_HIDDEN yes
@@ -106,7 +110,9 @@ done
 ! kill -0 "$process" 2>/dev/null
 wait "$process"
 trap - EXIT
-grep -Fxq 'FORM EDITOR CLOSED' "$work/app-x11.out"
+grep -Fxq 'CHROME FRAME PRESENTED' "$work/app-x11.out"
+grep -Fxq 'CHROME RESIZED' "$work/app-x11.out"
+grep -Fxq 'CHROME CLOSED' "$work/app-x11.out"
 [ ! -s "$work/app-x11.err" ]
 printf 'PASS XWayland keyboard close through KWin\n'
 SH
@@ -118,7 +124,7 @@ if ! timeout 45s native/xvfb-gui.sh -a -s '-screen 0 1700x1100x24' sh -c '
         --width 1500 --height 1000 --xwayland --no-lockscreen --no-kactivities --inputmethod /usr/bin/true --exit-with-session "$1"
 ' sh "$work/actions" > "$work/kwin.log" 2>&1 ||
     ! grep -Fxq 'PASS XWayland keyboard close through KWin' "$work/kwin.log"; then
-    cat "$work/kwin.log" "$work/app-x11.err" >&2
+    cat "$work/kwin.log" "$work/app-x11.out" "$work/app-x11.err" >&2 || :
     exit 1
 fi
 grep -E '^(PASS|Move|Resized)' "$work/kwin.log"

@@ -56,7 +56,7 @@ def main():
         for profile in ("debug", "release"):
             for scale, expected in (("100", (480, 240)), ("150", (720, 360))):
                 output = directory / f"{profile}-{scale}.png"
-                command = [str(ROOT / "native/aila"), "run", "--manifest-path", "packages/gui/aila.toml",
+                command = [str(ROOT / "native/aila"), "run", "--manifest-path", "packages/graphics/aila.toml",
                            "--target-dir", str(directory / "build")]
                 if profile == "release":
                     command.append("--release")
@@ -80,7 +80,7 @@ def main():
                 dark = sum(all(component < 100 for component in color(channels, rows, x, y))
                            for y in range(y0, y1) for x in range(x0, x1))
                 assert dark > 100, (profile, scale, dark)
-                print(f"PASS GUI {profile} {scale}%: {expected[0]}x{expected[1]} Aila RGBA, PNG checksums, clip and text")
+                print(f"PASS graphics {profile} {scale}%: {expected[0]}x{expected[1]} Aila RGBA, PNG checksums, clip and text")
 
 
 if __name__ == "__main__":

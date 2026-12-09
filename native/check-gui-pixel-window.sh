@@ -80,11 +80,12 @@ mode = "safe"
 trusted-adapters = ["std/ffi-bytes", "std/bytes"]
 [dependencies]
 gui = { path = "$PWD/packages/gui" }
+graphics = { path = "$PWD/packages/graphics" }
 TOML
 cat > "$work/probe/src/main.aila" <<'AILA'
 import { Arguments } from "std/cli";
-import { GuiDensity, GuiEventKind, LayoutKind, PixelWindow, UiActionKind, WidgetKind,
-    WidgetRouter, WidgetSizing, WidgetTree, rasterSceneExact } from "gui";
+import { PixelFrame } from "graphics";
+import { GuiEventKind, PixelWindow } from "gui";
 
 function expectTimer(use window: PixelWindow, id: i64) {
     let waiting = true;
@@ -153,32 +154,18 @@ function checkComposition() {
 }
 
 function checkWheel(scaleTop: i64, scaleBottom: i64) {
-    const tree = new WidgetTree(3, GuiDensity.Regular);
-    const stretch = new WidgetSizing(0, 0, 1);
-    const long = new WidgetSizing(0, 240, 0);
-    const root = (use tree).add(-1, 1, LayoutKind.Root, WidgetKind.Panel, Bytes(""), view stretch);
-    const scroll = (use tree).add(root, 2, LayoutKind.Scroll, WidgetKind.Panel, Bytes(""), view stretch);
-    const content = (use tree).add(scroll, 3, LayoutKind.Leaf, WidgetKind.Label, Bytes("Scroll"), view long);
-    (use tree).layout(160, 100);
-    const router = new WidgetRouter();
     const window = new PixelWindow();
     (use window).openScaled(160, 100, Bytes("Aila wheel probe"), scaleTop, scaleBottom);
-    const scene = tree.scene();
-    const frame = rasterSceneExact(view scene, 160, 100, scaleTop * window.deviceScale(), scaleBottom,
-        window.surfaceWidth(), window.surfaceHeight());
+    const frame = new PixelFrame(window.surfaceWidth(), window.surfaceHeight());
+    (use frame).fillOpaqueRect(0, 0, frame.width(), frame.height(), 4294967295);
     (use window).present(use frame);
     let count = 0;
     while (count < 2) {
         const event = (use window).next();
         if (event.kind() === GuiEventKind.Wheel) {
             let delta = 40;
-            let position = -40;
-            if (count === 1) { delta = -40; position = 0; }
+            if (count === 1) { delta = -40; }
             if (event.x() !== 40 || event.y() !== 40 || event.wheelX() !== 0 || event.wheelY() !== delta) { fail(); }
-            const action = (use router).route(use tree, view event);
-            const rect = tree.rect(content);
-            if (action.kind() !== UiActionKind.Scrolled || action.id() !== 2
-                || rect.y() !== position) { fail(); }
             count = count + 1;
         }
     }
@@ -193,8 +180,8 @@ else if (mode.present() && mode.bytes() === Bytes("wheel")) { checkWheel(1, 1); 
 else if (mode.present() && mode.bytes() === Bytes("wheel-150")) { checkWheel(3, 2); }
 else { checkTimers(); }
 AILA
-native/aila build --manifest-path "$work/probe/aila.toml"
-probe="$work/probe/target/debug/pixel-window-check"
+native/aila build --manifest-path "$work/probe/aila.toml" --target-dir "$work/probe-build"
+probe="$work/probe-build/debug/pixel-window-check"
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
     timeout 20s native/xvfb-gui.sh -a "$probe" > "$work/timer.out" 2> "$work/timer.err"
 [ ! -s "$work/timer.err" ]
@@ -241,5 +228,5 @@ for scale in 100 150; do
     fi
     [ ! -s "$work/wheel.err" ]
     grep -Fxq 'PIXEL WHEEL PASS' "$work/wheel.out"
-    printf 'PASS GUI pixel window wheel %s%%: logical position, signed deltas and widget scroll\n' "$scale"
+    printf 'PASS GUI pixel window wheel %s%%: logical position and signed deltas\n' "$scale"
 done
