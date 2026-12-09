@@ -610,6 +610,24 @@ function blendCoverage(view scene: Scene, paint: i64, x: i64, y: i64,
     (use frame).blend(pixelX, pixelY, color - color % 256 + alpha);
 }
 
+function paintConstantAlongRow(view scene: Scene, paint: i64) -> bool {
+    const kind = scene.paintKind(paint);
+    return kind === PaintKind.Solid || (kind === PaintKind.LinearGradient
+        && scene.paintX0(paint) === scene.paintX1(paint));
+}
+
+function fillPaintRow(use frame: RasterSurface, left: i64, right: i64, y: i64, color: i64) {
+    if (color % 256 === 255) {
+        (use frame).fillOpaqueRect(left, y, right, y + 1, color);
+    } else if (color % 256 > 0) {
+        let x = left;
+        while (x < right) {
+            (use frame).blend(x, y, color);
+            x = x + 1;
+        }
+    }
+}
+
 function drawRect(view scene: Scene, command: i64, use frame: RasterSurface,
     view area: RasterArea, view clip: ClipStack, view shape: StrokeShape) {
     const scale = area.scale();
@@ -648,9 +666,16 @@ function drawRect(view scene: Scene, command: i64, use frame: RasterSurface,
         }
     }
     const smoothStroke = stroke && shape.joinStyle() !== StrokeJoin.Miter;
+    const constantAlongRow = !stroke && paintConstantAlongRow(view scene, paint);
     let py = pixelTop;
     while (py < pixelBottom) {
         const cy = pixelCenter(py, scaleTop, scaleBottom);
+        if (constantAlongRow) {
+            const color = samplePaint(view scene, paint, 0, cy);
+            fillPaintRow(use frame, pixelLeft, pixelRight, py, color);
+            py = py + 1;
+            continue;
+        }
         let px = pixelLeft;
         while (px < pixelRight) {
             const cx = pixelCenter(px, scaleTop, scaleBottom);
@@ -679,6 +704,121 @@ function drawRect(view scene: Scene, command: i64, use frame: RasterSurface,
                 if (covered) {
                     const color = samplePaint(view scene, paint, cx, cy);
                     (use frame).blend(px, py, color);
+                }
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+function arcSpanInset(shapeTop: i64, shapeBottom: i64, radius: i64, top: i64, bottom: i64) -> i64 {
+    if (top >= shapeTop + radius && bottom < shapeBottom - radius) { return 0; }
+    return radius;
+}
+
+function roundedPixelCoverage(view area: RasterArea, view clip: ClipStack, scale: RasterScale, px: i64, py: i64) -> i64 {
+    let coverage = 0;
+    let sy = 0;
+    while (sy < 4) {
+        const y = pixelSubsample(py, sy, scale.top, scale.bottom);
+        let sx = 0;
+        while (sx < 4) {
+            const x = pixelSubsample(px, sx, scale.top, scale.bottom);
+            if (clip.worldContains(x, y) && area.outerContains(x, y) && !area.holeContains(x, y)) {
+                coverage = coverage + 1;
+            }
+            sx = sx + 1;
+        }
+        sy = sy + 1;
+    }
+    return coverage;
+}
+
+// For screen-aligned geometry, only the corners and fractional-pixel edges
+// need subpixel samples. Full spans preserve the sampled paint exactly.
+function drawRoundedRect(view scene: Scene, command: i64, use frame: RasterSurface,
+    use area: RasterArea, view clip: ClipStack, transform: Affine) {
+    const outerLeft = scene.x(command) + transform.x;
+    const outerTop = scene.y(command) + transform.y;
+    const outerRight = outerLeft + scene.width(command);
+    const outerBottom = outerTop + scene.height(command);
+    const visibleLeft = maximum(0, maximum(clip.worldLeft(), outerLeft));
+    const visibleTop = maximum(0, maximum(clip.worldTop(), outerTop));
+    const visibleRight = minimum(clip.worldRight(), outerRight);
+    const visibleBottom = minimum(clip.worldBottom(), outerBottom);
+    if (visibleLeft >= visibleRight || visibleTop >= visibleBottom) { return; }
+    const inset = scene.roundedRectInset(command);
+    const radius = scene.roundedRectRadius(command);
+    const innerRadius = maximum(0, radius - inset);
+    const innerLeft = outerLeft + inset;
+    const innerTop = outerTop + inset;
+    const innerRight = outerRight - inset;
+    const innerBottom = outerBottom - inset;
+    const hasHole = inset > 0 && innerLeft < innerRight && innerTop < innerBottom;
+    (use area).setOuter(outerLeft, outerTop, outerRight, outerBottom);
+    (use area).roundOuter(radius, inset);
+    const scale = area.scale();
+    const unit = scale.bottom * 65536;
+    const pixelLeft = maximum(area.damageLeft(), visibleLeft * scale.top / unit);
+    const pixelTop = maximum(area.damageTop(), visibleTop * scale.top / unit);
+    const pixelRight = minimum(area.damageRight(), (visibleRight * scale.top + unit - 1) / unit);
+    const pixelBottom = minimum(area.damageBottom(), (visibleBottom * scale.top + unit - 1) / unit);
+    if (pixelLeft >= pixelRight || pixelTop >= pixelBottom) { return; }
+    const paint = scene.paint(command);
+    const constantAlongRow = paintConstantAlongRow(view scene, paint);
+    let py = pixelTop;
+    while (py < pixelBottom) {
+        const cy = pixelCenter(py, scale.top, scale.bottom) - transform.y;
+        const topSample = pixelSubsample(py, 0, scale.top, scale.bottom);
+        const bottomSample = pixelSubsample(py, 3, scale.top, scale.bottom);
+        const side = arcSpanInset(outerTop, outerBottom, radius, topSample, bottomSample);
+        let filledLeft = pixelRight;
+        let filledRight = pixelRight;
+        if (topSample >= visibleTop && bottomSample < visibleBottom) {
+            filledLeft = maximum(pixelLeft, (firstSampleAt(maximum(visibleLeft, outerLeft + side), scale) + 3) / 4);
+            filledRight = minimum(pixelRight, firstSampleAt(minimum(visibleRight, outerRight - side), scale) / 4);
+        }
+        let holeLeft = pixelRight;
+        let holeRight = pixelRight;
+        let emptyLeft = pixelRight;
+        let emptyRight = pixelRight;
+        if (hasHole && bottomSample >= innerTop && topSample < innerBottom) {
+            holeLeft = firstSampleAt(innerLeft, scale) / 4;
+            holeRight = (firstSampleAt(innerRight, scale) + 3) / 4;
+            if (topSample >= innerTop && bottomSample < innerBottom) {
+                const holeSide = arcSpanInset(innerTop, innerBottom, innerRadius, topSample, bottomSample);
+                emptyLeft = (firstSampleAt(innerLeft + holeSide, scale) + 3) / 4;
+                emptyRight = minimum(pixelRight, firstSampleAt(innerRight - holeSide, scale) / 4);
+            }
+        }
+        let rowColor = 0;
+        if (constantAlongRow) { rowColor = samplePaint(view scene, paint, 0, cy); }
+        let px = pixelLeft;
+        while (px < pixelRight) {
+            if (px >= emptyLeft && px < emptyRight) {
+                px = emptyRight;
+                continue;
+            }
+            let coverage = 16;
+            if (px >= filledLeft && px < filledRight && (px < holeLeft || px >= holeRight)) {
+                if (constantAlongRow) {
+                    let end = filledRight;
+                    if (px < holeLeft) { end = minimum(end, holeLeft); }
+                    fillPaintRow(use frame, px, end, py, rowColor);
+                    px = end;
+                    continue;
+                }
+            } else {
+                coverage = roundedPixelCoverage(view area, view clip, scale, px, py);
+            }
+            if (coverage > 0) {
+                if (constantAlongRow) {
+                    const alpha = rowColor % 256;
+                    (use frame).blend(px, py, rowColor - alpha + (alpha * coverage + 8) / 16);
+                } else {
+                    const cx = pixelCenter(px, scale.top, scale.bottom) - transform.x;
+                    blendCoverage(view scene, paint, cx, cy, coverage, use frame, px, py);
                 }
             }
             px = px + 1;
@@ -1689,7 +1829,10 @@ export class SceneRasterizer {
                     (use self).trackTextCaret(view scene, index, use frame, scale, transform);
                 }
                 if (kind === SceneKind.StrokeRect) { (use self.stroke).prepare(view scene, index); }
-                if (kind !== SceneKind.FillRoundedRect && isIdentity(transform) && !self.clipStack.isTransformed()) {
+                if (kind === SceneKind.FillRoundedRect && isTranslation(transform) && self.clips.length() === 0
+                    && translatedCenterIsValid(view scene, index, scale)) {
+                    drawRoundedRect(view scene, index, use frame, use self.area, view self.clipStack, transform);
+                } else if (kind !== SceneKind.FillRoundedRect && isIdentity(transform) && !self.clipStack.isTransformed()) {
                     drawRect(view scene, index, use frame, view self.area, view self.clipStack, view self.stroke);
                 } else {
                     drawMappedRect(view scene, index, use frame, use self.area,
