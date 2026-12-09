@@ -1,10 +1,10 @@
-import { appendBytes, bufferLength, byteLength, clearBuffer } from "std/bytes";
+import { bufferLength, byteLength } from "std/bytes";
 import { I64List } from "std/collections";
 import { JsonReader } from "std/json/reader";
 import { JsonWriter } from "std/json/writer";
 import { MemoryReader } from "std/stream";
-import { String, decodeUtf8 } from "std/string";
 import { DomAttributeNamespace, DomDocument, DomKind, DomNamespace, domHandleStride } from "./document.aila";
+import { DomJsonCommandTable, DomJsonInsert, DomJsonOp, DomJsonSpan } from "./json-command.aila";
 
 export enum DomJsonStatus { Applied, Malformed, InvalidCommand, StaleDocument, StaleNode, Cycle, Capacity, Mutation }
 export class DomJsonResult {
@@ -36,12 +36,6 @@ export class DomJsonResult {
         if (self.status === DomJsonStatus.Applied && self.cleanupCode === 0) { self.cleanupCode = code; }
     }
 }
-enum DomJsonOp { Insert, Move, Remove, SetText, SetAttribute, RemoveAttribute }
-record DomJsonCommand {
-    op: DomJsonOp; byte: i64; node: i64; parent: i64; before: i64;
-    kind: Bytes; space: Bytes; name: Bytes; value: Bytes; publicId: Bytes; systemId: Bytes;
-}
-
 export function domJsonHandle(view document: DomDocument, node: i64) -> i64 {
     const generation = document.slotGeneration(node);
     if (generation === 0 || node < 0 || node >= domHandleStride()) { throw -116; }
@@ -173,163 +167,6 @@ export function writeDomJsonSnapshot(use writer: JsonWriter, view document: DomD
     (use workspace).write(use writer, view document, epoch, rootHandle);
 }
 
-function strictDecimal(view text: String, start: i64) -> i64 {
-    const end = text.byteLength();
-    if (start >= end || (end - start > 1 && text.byteAt(start) === 48)) { throw -22; }
-    // Accumulate negatively so the upper signed i64 boundary is exact.
-    let value = 0i64;
-    let offset = start;
-    while (offset < end) {
-        const digit = text.byteAt(offset) - 48;
-        if (digit < 0 || digit > 9 || value < -922337203685477580i64
-            || (value === -922337203685477580i64 && digit > 7)) { throw -22; }
-        value = value * 10 - digit;
-        offset = offset + 1;
-    }
-    return 0 - value;
-}
-
-function readIdentifier(value: Bytes, allowReference: bool) -> i64 {
-    const text = decodeUtf8(value);
-    if (allowReference && text.byteLength() > 0 && text.byteAt(0) === 64) {
-        const index = strictDecimal(view text, 1);
-        if (index >= domHandleStride()) { throw -22; }
-        return -2 - index;
-    }
-    const id = strictDecimal(view text, 0);
-    if (allowReference && id < domHandleStride()) { throw -22; }
-    return id;
-}
-
-function member(view fields: HashMap<Bytes, Bytes>, name: Bytes) -> Bytes {
-    match fields.get(name) {
-        Some(value) { return value; }
-        None { throw -22; }
-    }
-    return Bytes("");
-}
-
-function optionalMember(view fields: HashMap<Bytes, Bytes>, name: Bytes, fallback: Bytes) -> Bytes {
-    match fields.get(name) {
-        Some(value) { return value; }
-        None { return fallback; }
-    }
-    return fallback;
-}
-
-function validName(value: Bytes) -> bool {
-    const text = decodeUtf8(value);
-    if (text.byteLength() === 0) { return false; }
-    let byte = 0;
-    while (byte < text.byteLength()) {
-        const character = text.byteAt(byte);
-        if (character < 128 && !((character >= 65 && character <= 90) || (character >= 97 && character <= 122)
-            || character === 95 || character === 58 || (byte > 0 && ((character >= 48 && character <= 57)
-            || character === 45 || character === 46)))) { return false; }
-        byte = byte + 1;
-    }
-    return true;
-}
-
-function nodeNamespace(space: Bytes) -> DomNamespace {
-    if (space === Bytes("html")) { return DomNamespace.Html; }
-    if (space === Bytes("svg")) { return DomNamespace.Svg; }
-    if (space === Bytes("mathml")) { return DomNamespace.MathMl; }
-    throw -22;
-}
-
-function placementReference(view fields: HashMap<Bytes, Bytes>) -> i64 {
-    const before = optionalMember(view fields, Bytes("before"), Bytes(""));
-    if (before === Bytes("")) { return -1; }
-    return readIdentifier(before, true);
-}
-
-function readCommand(use reader: JsonReader) -> DomJsonCommand {
-    if (!reader.isObjectStart()) { throw -22; }
-    const offset = reader.bytePosition();
-    const fields = new HashMap<Bytes, Bytes>(9);
-    while ((use reader).next() && !reader.isObjectEnd()) {
-        if (!reader.isName()) { throw -22; }
-        const field = reader.text();
-        const key = field.toBytes();
-        if (fields.get(key) !== Option<Bytes>.None || fields.length() >= 9 || !(use reader).next()) { throw -22; }
-        let value = Bytes("");
-        if (reader.isString()) {
-            const text = reader.text();
-            value = text.toBytes();
-            if (key === Bytes("before") && value === Bytes("")) { throw -22; }
-        } else if (key !== Bytes("before") || !reader.isNull()) { throw -22; }
-        (use fields).put(key, value);
-    }
-    if (!reader.isObjectEnd()) { throw -22; }
-    const op = member(view fields, Bytes("op"));
-    let operation = DomJsonOp.Remove;
-    let node = -1;
-    let parent = -1;
-    let before = -1;
-    let kind = Bytes("");
-    let space = Bytes("");
-    let name = Bytes("");
-    let value = Bytes("");
-    let publicId = Bytes("");
-    let systemId = Bytes("");
-    let expected = 0;
-    if (op === Bytes("insert")) {
-        operation = DomJsonOp.Insert;
-        parent = readIdentifier(member(view fields, Bytes("parent")), true);
-        before = placementReference(view fields);
-        kind = member(view fields, Bytes("kind"));
-        expected = 3;
-        if (fields.get(Bytes("before")) !== Option<Bytes>.None) { expected = expected + 1; }
-        if (kind === Bytes("element")) {
-            name = member(view fields, Bytes("name"));
-            space = optionalMember(view fields, Bytes("namespace"), Bytes("html"));
-            nodeNamespace(space);
-            if (!validName(name)) { throw -22; }
-            expected = expected + 1;
-            if (fields.get(Bytes("namespace")) !== Option<Bytes>.None) { expected = expected + 1; }
-        } else if (kind === Bytes("text") || kind === Bytes("comment")) {
-            value = member(view fields, Bytes("text"));
-            expected = expected + 1;
-        } else if (kind === Bytes("doctype")) {
-            name = member(view fields, Bytes("name"));
-            if (!validName(name)) { throw -22; }
-            publicId = optionalMember(view fields, Bytes("publicId"), Bytes(""));
-            systemId = optionalMember(view fields, Bytes("systemId"), Bytes(""));
-            expected = expected + 1;
-            if (fields.get(Bytes("publicId")) !== Option<Bytes>.None) { expected = expected + 1; }
-            if (fields.get(Bytes("systemId")) !== Option<Bytes>.None) { expected = expected + 1; }
-        } else { throw -22; }
-    } else {
-        node = readIdentifier(member(view fields, Bytes("id")), true);
-        expected = 2;
-        if (op === Bytes("move")) {
-            operation = DomJsonOp.Move;
-            parent = readIdentifier(member(view fields, Bytes("parent")), true);
-            before = placementReference(view fields);
-            expected = expected + 1;
-            if (fields.get(Bytes("before")) !== Option<Bytes>.None) { expected = expected + 1; }
-        } else if (op === Bytes("setText")) {
-            operation = DomJsonOp.SetText;
-            value = member(view fields, Bytes("text"));
-            expected = expected + 1;
-        } else if (op === Bytes("setAttribute") || op === Bytes("removeAttribute")) {
-            operation = DomJsonOp.RemoveAttribute;
-            name = member(view fields, Bytes("name"));
-            if (!validName(name)) { throw -22; }
-            expected = expected + 1;
-            if (op === Bytes("setAttribute")) {
-                operation = DomJsonOp.SetAttribute;
-                value = member(view fields, Bytes("value"));
-                expected = expected + 1;
-            }
-        } else if (op !== Bytes("remove")) { throw -22; }
-    }
-    if (fields.length() !== expected) { throw -22; }
-    return DomJsonCommand { op: operation, byte: offset, node: node, parent: parent, before: before,
-        kind: kind, space: space, name: name, value: value, publicId: publicId, systemId: systemId };
-}
-
 function result(status: DomJsonStatus, revision: i64, command: i64, offset: i64, error: i64) -> DomJsonResult {
     const report = new DomJsonResult(status, revision, command, offset, error);
     return give report;
@@ -341,11 +178,19 @@ protocol DomJsonDecodedRequest {
     method expectedEpoch(view self) -> i64;
     method expectedRevision(view self) -> i64;
     method count(view self) -> i64;
-    method at(view self, index: i64) -> DomJsonCommand;
+    method op(view self, index: i64) -> DomJsonOp;
+    method kind(view self, index: i64) -> DomJsonInsert;
+    method space(view self, index: i64) -> DomNamespace;
+    method byte(view self, index: i64) -> i64;
+    method node(view self, index: i64) -> i64;
+    method parent(view self, index: i64) -> i64;
+    method before(view self, index: i64) -> i64;
+    method bytes(use self, index: i64, span: DomJsonSpan) -> Bytes;
+    method copySpan(use self, index: i64, span: DomJsonSpan, use target: Buffer<Byte>) -> i64;
 }
 
 class DomJsonRequest {
-    commands: List<DomJsonCommand>;
+    commands: DomJsonCommandTable;
     epoch: i64;
     revision: i64;
     command: i64;
@@ -355,8 +200,8 @@ class DomJsonRequest {
     errorByte: i64;
     bytePosition: i64;
 
-    init(limit: i64) {
-        self.commands = new List<DomJsonCommand>(limit);
+    init(byteCapacity: i64, limit: i64) {
+        self.commands = new DomJsonCommandTable(byteCapacity, limit);
         self.epoch = -1;
         self.revision = -1;
         self.command = -1;
@@ -381,14 +226,23 @@ class DomJsonRequest {
 
     public method expectedEpoch(view self) -> i64 { return self.epoch; }
     public method expectedRevision(view self) -> i64 { return self.revision; }
-    public method count(view self) -> i64 { return self.commands.length(); }
-    public method at(view self, index: i64) -> DomJsonCommand { return self.commands.at(index); }
+    public method count(view self) -> i64 { return self.commands.count(); }
+    public method op(view self, index: i64) -> DomJsonOp { return self.commands.op(index); }
+    public method kind(view self, index: i64) -> DomJsonInsert { return self.commands.kind(index); }
+    public method space(view self, index: i64) -> DomNamespace { return self.commands.space(index); }
+    public method byte(view self, index: i64) -> i64 { return self.commands.byte(index); }
+    public method node(view self, index: i64) -> i64 { return self.commands.node(index); }
+    public method parent(view self, index: i64) -> i64 { return self.commands.parent(index); }
+    public method before(view self, index: i64) -> i64 { return self.commands.before(index); }
+    public method bytes(use self, index: i64, span: DomJsonSpan) -> Bytes { return (use self.commands).bytes(index, span); }
+    public method copySpan(use self, index: i64, span: DomJsonSpan, use target: Buffer<Byte>) -> i64 {
+        return (use self.commands).copySpan(index, span, use target);
+    }
 
     method parseCommand(use self, use reader: JsonReader) io {
-        self.command = self.commands.length();
+        self.command = self.commands.count();
         if (self.command >= self.limit) { throw -7; }
-        const command = readCommand(use reader);
-        (use self.commands).append(command);
+        (use self.commands).readCommand(use reader);
         self.command = -1;
     }
 
@@ -396,32 +250,33 @@ class DomJsonRequest {
         if (!(use reader).next() || !reader.isObjectStart()) { throw -22; }
         while ((use reader).next() && !reader.isObjectEnd()) {
             if (!reader.isName()) { throw -22; }
-            const member = reader.text();
-            const key = member.toBytes();
+            const epoch = reader.tokenEquals(Bytes("epoch"));
+            const revision = reader.tokenEquals(Bytes("revision"));
+            const command = reader.tokenEquals(Bytes("command"));
+            const operations = reader.tokenEquals(Bytes("operations"));
             if (!(use reader).next()) { throw -22; }
-            if (key === Bytes("epoch") || key === Bytes("revision")) {
+            if (epoch || revision) {
                 if (!reader.isString()) { throw -22; }
-                const value = reader.text();
-                const number = strictDecimal(view value, 0);
-                if (key === Bytes("epoch")) {
+                const number = (use self.commands).readDecimal(use reader);
+                if (epoch) {
                     if (self.epoch >= 0 || number === 0) { throw -22; }
                     self.epoch = number;
                 } else {
                     if (self.revision >= 0) { throw -22; }
                     self.revision = number;
                 }
-            } else if (key === Bytes("command")) {
+            } else if (command) {
                 if (self.bodySeen) { throw -22; }
                 (use self).parseCommand(use reader);
                 self.bodySeen = true;
-            } else if (key === Bytes("operations")) {
+            } else if (operations) {
                 if (self.bodySeen || !reader.isArrayStart()) { throw -22; }
                 while ((use reader).next() && !reader.isArrayEnd()) { (use self).parseCommand(use reader); }
                 if (!reader.isArrayEnd()) { throw -22; }
                 self.bodySeen = true;
             } else { throw -22; }
         }
-        if (!reader.isObjectEnd() || self.epoch < 0 || !self.bodySeen || self.commands.length() === 0) { throw -22; }
+        if (!reader.isObjectEnd() || self.epoch < 0 || !self.bodySeen || self.commands.count() === 0) { throw -22; }
         if ((use reader).next()) { throw -22; }
     }
 
@@ -462,7 +317,7 @@ export class DomJsonPacketWorkspace {
         if (inputCapacity < 1 || commandCapacity < 1 || commandCapacity > domHandleStride()) { throw -22; }
         const source = new MemoryReader(Bytes(""), 1);
         self.reader = new JsonReader(give source, inputCapacity, inputCapacity, 5);
-        self.request = new DomJsonRequest(commandCapacity);
+        self.request = new DomJsonRequest(inputCapacity, commandCapacity);
         self.maxCommands = commandCapacity;
         self.maxBytes = inputCapacity;
     }
@@ -479,7 +334,17 @@ export class DomJsonPacketWorkspace {
     public method expectedEpoch(view self) -> i64 { return self.request.expectedEpoch(); }
     public method expectedRevision(view self) -> i64 { return self.request.expectedRevision(); }
     public method count(view self) -> i64 { return self.request.count(); }
-    public method at(view self, index: i64) -> DomJsonCommand { return self.request.at(index); }
+    public method op(view self, index: i64) -> DomJsonOp { return self.request.op(index); }
+    public method kind(view self, index: i64) -> DomJsonInsert { return self.request.kind(index); }
+    public method space(view self, index: i64) -> DomNamespace { return self.request.space(index); }
+    public method byte(view self, index: i64) -> i64 { return self.request.byte(index); }
+    public method node(view self, index: i64) -> i64 { return self.request.node(index); }
+    public method parent(view self, index: i64) -> i64 { return self.request.parent(index); }
+    public method before(view self, index: i64) -> i64 { return self.request.before(index); }
+    public method bytes(use self, index: i64, span: DomJsonSpan) -> Bytes { return (use self.request).bytes(index, span); }
+    public method copySpan(use self, index: i64, span: DomJsonSpan, use target: Buffer<Byte>) -> i64 {
+        return (use self.request).copySpan(index, span, use target);
+    }
     public method failed(view self) -> bool { return self.request.failed(); }
     public method failure(view self, revision: i64) -> DomJsonResult { return self.request.failure(revision); }
 }
@@ -545,29 +410,37 @@ export class DomJsonBinding {
         return self.resolve(id);
     }
 
-    method copyPayload(use self, source: Bytes) {
-        clearBuffer(use self.payload);
-        appendBytes(use self.payload, source);
+    method attributeCommandName(use self, node: i64, use request: DomJsonDecodedRequest, index: i64) -> Bytes {
+        const length = (use request).copySpan(index, DomJsonSpan.Name, use self.payload);
+        const existing = self.staging.findAttributeFrom(node, use self.payload, 0, length);
+        if (existing >= 0) { return self.staging.attributeName(existing); }
+        return (use request).bytes(index, DomJsonSpan.Name);
     }
 
-    method insert(use self, command: DomJsonCommand) -> i64 {
-        const parent = self.resolve(command.parent);
-        const before = self.resolveBefore(command.before);
+    method insert(use self, use request: DomJsonDecodedRequest, index: i64) -> i64 {
+        const parent = self.resolve(request.parent(index));
+        const before = self.resolveBefore(request.before(index));
+        const kind = request.kind(index);
         let node = -1;
-        if (command.kind === Bytes("element")) {
-            node = (use self.staging).createElement(nodeNamespace(command.space), command.name);
-        } else if (command.kind === Bytes("doctype")) {
-            node = (use self.staging).createDoctype(command.name, command.publicId, command.systemId);
-        } else if (command.kind === Bytes("comment")) {
-            if (self.staging.editPayloads()) {
-                node = (use self.staging).createComment(Bytes(""));
-                (use self).copyPayload(command.value);
-                (use self.staging).setCharacterDataFrom(node, use self.payload, 0, byteLength(command.value));
-            } else { node = (use self.staging).createComment(command.value); }
+        if (kind === DomJsonInsert.Element) {
+            const name = (use request).bytes(index, DomJsonSpan.Name);
+            node = (use self.staging).createElement(request.space(index), name);
+        } else if (kind === DomJsonInsert.Doctype) {
+            const name = (use request).bytes(index, DomJsonSpan.Name);
+            const publicId = (use request).bytes(index, DomJsonSpan.PublicId);
+            const systemId = (use request).bytes(index, DomJsonSpan.SystemId);
+            node = (use self.staging).createDoctype(name, publicId, systemId);
         } else if (self.staging.editPayloads()) {
-            (use self).copyPayload(command.value);
-            node = (use self.staging).createTextFrom(use self.payload, 0, byteLength(command.value));
-        } else { node = (use self.staging).createText(command.value); }
+            const length = (use request).copySpan(index, DomJsonSpan.Value, use self.payload);
+            if (kind === DomJsonInsert.Comment) {
+                node = (use self.staging).createComment(Bytes(""));
+                (use self.staging).setCharacterDataFrom(node, use self.payload, 0, length);
+            } else { node = (use self.staging).createTextFrom(use self.payload, 0, length); }
+        } else {
+            const value = (use request).bytes(index, DomJsonSpan.Value);
+            if (kind === DomJsonInsert.Comment) { node = (use self.staging).createComment(value); }
+            else { node = (use self.staging).createText(value); }
+        }
         (use self.staging).insertBefore(parent, node, before);
         return domJsonHandle(view self.staging, node);
     }
@@ -602,26 +475,29 @@ export class DomJsonBinding {
         (use self.staging).reclaimDetached(node);
     }
 
-    method execute(use self, view original: DomDocument, command: DomJsonCommand) -> i64 {
-        if (command.op === DomJsonOp.Insert) { return (use self).insert(command); }
-        const node = self.resolve(command.node);
-        if (command.op === DomJsonOp.Move) {
-            const parent = self.resolve(command.parent);
-            const before = self.resolveBefore(command.before);
+    method execute(use self, view original: DomDocument, use request: DomJsonDecodedRequest, index: i64) -> i64 {
+        const op = request.op(index);
+        if (op === DomJsonOp.Insert) { return (use self).insert(use request, index); }
+        const node = self.resolve(request.node(index));
+        if (op === DomJsonOp.Move) {
+            const parent = self.resolve(request.parent(index));
+            const before = self.resolveBefore(request.before(index));
             (use self).move(node, parent, before);
-        } else if (command.op === DomJsonOp.Remove) {
+        } else if (op === DomJsonOp.Remove) {
             (use self).remove(view original, node);
-        } else if (command.op === DomJsonOp.SetText) {
+        } else if (op === DomJsonOp.SetText) {
             if (self.staging.editPayloads()) {
-                (use self).copyPayload(command.value);
-                (use self.staging).setCharacterDataFrom(node, use self.payload, 0, byteLength(command.value));
-            } else { (use self.staging).setCharacterData(node, command.value); }
-        } else if (command.op === DomJsonOp.SetAttribute) {
-            if (self.staging.editPayloads()) {
-                (use self).copyPayload(command.value);
-                (use self.staging).setAttributeFrom(node, command.name, use self.payload, 0, byteLength(command.value));
-            } else { (use self.staging).setAttribute(node, command.name, command.value); }
-        } else { (use self.staging).removeAttribute(node, command.name); }
+                const length = (use request).copySpan(index, DomJsonSpan.Value, use self.payload);
+                (use self.staging).setCharacterDataFrom(node, use self.payload, 0, length);
+            } else { (use self.staging).setCharacterData(node, (use request).bytes(index, DomJsonSpan.Value)); }
+        } else {
+            const name = (use self).attributeCommandName(node, use request, index);
+            if (op === DomJsonOp.RemoveAttribute) { (use self.staging).removeAttribute(node, name); }
+            else if (self.staging.editPayloads()) {
+                const length = (use request).copySpan(index, DomJsonSpan.Value, use self.payload);
+                (use self.staging).setAttributeFrom(node, name, use self.payload, 0, length);
+            } else { (use self.staging).setAttribute(node, name, (use request).bytes(index, DomJsonSpan.Value)); }
+        }
         return -1;
     }
 
@@ -633,7 +509,7 @@ export class DomJsonBinding {
     }
 
     method applyDecoded(use self, use document: DomDocument, epoch: i64, revision: i64,
-        view request: DomJsonDecodedRequest) -> DomJsonResult io {
+        use request: DomJsonDecodedRequest) -> DomJsonResult io {
         if (request.failed()) { return request.failure(revision); }
         if (request.expectedEpoch() !== epoch
             || (request.expectedRevision() >= 0 && request.expectedRevision() !== revision)) {
@@ -643,11 +519,10 @@ export class DomJsonBinding {
         catch (error) { return result(mutationStatus(error), revision, -1, -1, error); }
         let index = 0;
         while (index < request.count()) {
-            const command = request.at(index);
             try {
-                const inserted = (use self).execute(view document, command);
+                const inserted = (use self).execute(view document, use request, index);
                 (use self.inserted).append(inserted);
-            } catch (error) { return result(mutationStatus(error), revision, index, command.byte, error); }
+            } catch (error) { return result(mutationStatus(error), revision, index, request.byte(index), error); }
             index = index + 1;
         }
         index = 0;
@@ -673,9 +548,9 @@ export class DomJsonBinding {
         if (byteLength(input) > self.inputLimit) { return result(DomJsonStatus.Capacity, revision, -1, -1, -7); }
         const source = new MemoryReader(input, 4096);
         const reader = new JsonReader(give source, 4096, byteLength(input), 5);
-        const request = new DomJsonRequest(self.limit);
+        const request = new DomJsonRequest(byteLength(input), self.limit);
         (use request).read(use reader, self.limit);
-        return (use self).applyDecoded(use document, epoch, revision, view request);
+        return (use self).applyDecoded(use document, epoch, revision, use request);
     }
 
     public method applyPacket(use self, use document: DomDocument, epoch: i64, use packet: Buffer<Byte>,
@@ -688,6 +563,6 @@ export class DomJsonBinding {
             return result(DomJsonStatus.Capacity, revision, -1, -1, -7);
         }
         (use workspace).read(use packet, self.limit);
-        return (use self).applyDecoded(use document, epoch, revision, view workspace);
+        return (use self).applyDecoded(use document, epoch, revision, use workspace);
     }
 }

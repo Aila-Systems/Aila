@@ -1,0 +1,303 @@
+import { appendBufferRange, bufferByteAt, bufferBytes, bufferLength, byteAt, byteLength, clearBuffer } from "std/bytes";
+import { I64List } from "std/collections";
+import { JsonReader } from "std/json/reader";
+import { DomNamespace, domHandleStride } from "./document.aila";
+
+export enum DomJsonOp { Insert, Move, Remove, SetText, SetAttribute, RemoveAttribute }
+export enum DomJsonInsert { Element, Text, Comment, Doctype }
+export enum DomJsonSpan { Name, Value, PublicId, SystemId }
+
+function rowWidth() -> i64 { return 15; }
+function fieldWidth() -> i64 { return 4; }
+function fieldLimit() -> i64 { return 9; }
+
+function spanColumn(span: DomJsonSpan) -> i64 {
+    if (span === DomJsonSpan.Name) { return 7; }
+    if (span === DomJsonSpan.Value) { return 9; }
+    if (span === DomJsonSpan.PublicId) { return 11; }
+    return 13;
+}
+
+function equalRanges(use data: Buffer<Byte>, left: i64, size: i64, right: i64) -> bool {
+    let index = 0;
+    while (index < size) {
+        if (bufferByteAt(use data, left + index) !== bufferByteAt(use data, right + index)) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function literalEquals(use data: Buffer<Byte>, offset: i64, size: i64, expected: Bytes) -> bool {
+    if (size !== byteLength(expected)) { return false; }
+    let index = 0;
+    while (index < size) {
+        if (bufferByteAt(use data, offset + index) !== byteAt(expected, index)) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+function decimalInRange(use data: Buffer<Byte>, begin: i64, size: i64, allowReference: bool) -> i64 {
+    const end = begin + size;
+    let index = begin;
+    const local = allowReference && size > 0 && bufferByteAt(use data, index) === 64;
+    if (local) { index = index + 1; }
+    if (index >= end || (end - index > 1 && bufferByteAt(use data, index) === 48)) { throw -22; }
+    let value = 0i64;
+    while (index < end) {
+        const digit = bufferByteAt(use data, index) - 48;
+        if (digit < 0 || digit > 9 || value > 922337203685477580i64
+            || (value === 922337203685477580i64 && digit > 7)) { throw -22; }
+        value = value * 10 + digit;
+        index = index + 1;
+    }
+    if (local) {
+        if (value >= domHandleStride()) { throw -22; }
+        return -2 - value;
+    }
+    if (allowReference && value < domHandleStride()) { throw -22; }
+    return value;
+}
+
+function validName(use data: Buffer<Byte>, offset: i64, size: i64) -> bool {
+    if (size === 0) { return false; }
+    let index = 0;
+    while (index < size) {
+        const ch = bufferByteAt(use data, offset + index);
+        if (ch < 128 && !((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95 || ch === 58
+            || (index > 0 && ((ch >= 48 && ch <= 57) || ch === 45 || ch === 46)))) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+
+// The packet owns all decoded strings. Field words record name and value spans;
+// command rows hold scalars plus spans, with no immutable command or token copies.
+export class DomJsonCommandTable {
+    data: Buffer<Byte>;
+    fields: I64List;
+    rows: I64List;
+
+    init(byteCapacity: i64, commandCapacity: i64) {
+        self.data = Buffer.bytes(byteCapacity);
+        self.fields = new I64List(0, fieldLimit() * fieldWidth());
+        self.rows = new I64List(0, commandCapacity * rowWidth());
+    }
+
+    public method clear(use self) {
+        clearBuffer(use self.data);
+        (use self.fields).clear();
+        (use self.rows).clear();
+    }
+
+    public method count(view self) -> i64 { return self.rows.length() / rowWidth(); }
+    public method byte(view self, index: i64) -> i64 { return self.rows.at(index * rowWidth() + 1); }
+    public method node(view self, index: i64) -> i64 { return self.rows.at(index * rowWidth() + 2); }
+    public method parent(view self, index: i64) -> i64 { return self.rows.at(index * rowWidth() + 3); }
+    public method before(view self, index: i64) -> i64 { return self.rows.at(index * rowWidth() + 4); }
+
+    public method op(view self, index: i64) -> DomJsonOp {
+        const tag = self.rows.at(index * rowWidth());
+        if (tag === 0) { return DomJsonOp.Insert; }
+        if (tag === 1) { return DomJsonOp.Move; }
+        if (tag === 2) { return DomJsonOp.Remove; }
+        if (tag === 3) { return DomJsonOp.SetText; }
+        if (tag === 4) { return DomJsonOp.SetAttribute; }
+        return DomJsonOp.RemoveAttribute;
+    }
+
+    public method kind(view self, index: i64) -> DomJsonInsert {
+        const tag = self.rows.at(index * rowWidth() + 5);
+        if (tag === 0) { return DomJsonInsert.Element; }
+        if (tag === 1) { return DomJsonInsert.Text; }
+        if (tag === 2) { return DomJsonInsert.Comment; }
+        return DomJsonInsert.Doctype;
+    }
+
+    public method space(view self, index: i64) -> DomNamespace {
+        const tag = self.rows.at(index * rowWidth() + 6);
+        if (tag === 1) { return DomNamespace.Svg; }
+        if (tag === 2) { return DomNamespace.MathMl; }
+        return DomNamespace.Html;
+    }
+
+    public method bytes(use self, index: i64, span: DomJsonSpan) -> Bytes {
+        const column = index * rowWidth() + spanColumn(span);
+        const size = self.rows.at(column + 1);
+        if (size === 0) { return Bytes(""); }
+        return bufferBytes(use self.data, self.rows.at(column), size);
+    }
+
+    public method copySpan(use self, index: i64, span: DomJsonSpan, use target: Buffer<Byte>) -> i64 {
+        const column = index * rowWidth() + spanColumn(span);
+        const size = self.rows.at(column + 1);
+        clearBuffer(use target);
+        if (size > 0) { appendBufferRange(use target, use self.data, self.rows.at(column), size); }
+        return size;
+    }
+
+    public method readDecimal(use self, use reader: JsonReader) -> i64 {
+        const offset = bufferLength(use self.data);
+        const size = (use reader).appendToken(use self.data);
+        return decimalInRange(use self.data, offset, size, false);
+    }
+
+    method find(use self, name: Bytes) -> i64 {
+        let index = 0;
+        while (index < self.fields.length()) {
+            if (literalEquals(use self.data, self.fields.at(index), self.fields.at(index + 1), name)) { return index; }
+            index = index + fieldWidth();
+        }
+        return -1;
+    }
+
+    method require(use self, name: Bytes) -> i64 {
+        const index = (use self).find(name);
+        if (index < 0) { throw -22; }
+        return index;
+    }
+
+    method equals(use self, index: i64, expected: Bytes) -> bool {
+        return literalEquals(use self.data, self.fields.at(index + 2), self.fields.at(index + 3), expected);
+    }
+
+    method identifier(use self, index: i64) -> i64 {
+        return decimalInRange(use self.data, self.fields.at(index + 2), self.fields.at(index + 3), true);
+    }
+
+    method placement(use self, index: i64) -> i64 {
+        if (index < 0 || self.fields.at(index + 3) === 0) { return -1; }
+        return (use self).identifier(index);
+    }
+
+    method checkedName(use self) -> i64 {
+        const index = (use self).require(Bytes("name"));
+        if (!validName(use self.data, self.fields.at(index + 2), self.fields.at(index + 3))) { throw -22; }
+        return index;
+    }
+
+    method captureField(use self, use reader: JsonReader) io {
+        if (!reader.isName() || self.fields.length() >= fieldLimit() * fieldWidth()) { throw -22; }
+        const keyOffset = bufferLength(use self.data);
+        const keySize = (use reader).appendToken(use self.data);
+        const before = reader.tokenEquals(Bytes("before"));
+        let prior = 0;
+        while (prior < self.fields.length()) {
+            if (keySize === self.fields.at(prior + 1)
+                && equalRanges(use self.data, keyOffset, keySize, self.fields.at(prior))) { throw -22; }
+            prior = prior + fieldWidth();
+        }
+        if (!(use reader).next()) { throw -22; }
+        let start = -1;
+        let size = 0;
+        if (reader.isString()) {
+            if (before && reader.tokenLength() === 0) { throw -22; }
+            start = bufferLength(use self.data);
+            size = (use reader).appendToken(use self.data);
+        } else if (!before || !reader.isNull()) { throw -22; }
+        (use self.fields).append(keyOffset);
+        (use self.fields).append(keySize);
+        (use self.fields).append(start);
+        (use self.fields).append(size);
+    }
+
+    method appendSpan(use self, index: i64) {
+        if (index < 0) {
+            (use self.rows).append(-1);
+            (use self.rows).append(0);
+        } else {
+            (use self.rows).append(self.fields.at(index + 2));
+            (use self.rows).append(self.fields.at(index + 3));
+        }
+    }
+
+    // Validate the completed command before storing its row. In particular a
+    // later lexical fault takes precedence over an earlier semantic mistake.
+    public method readCommand(use self, use reader: JsonReader) io {
+        if (!reader.isObjectStart()) { throw -22; }
+        const byte = reader.bytePosition();
+        (use self.fields).clear();
+        while ((use reader).next() && !reader.isObjectEnd()) { (use self).captureField(use reader); }
+        if (!reader.isObjectEnd()) { throw -22; }
+        const op = (use self).require(Bytes("op"));
+        let operation = 2;
+        let node = -1;
+        let parent = -1;
+        let before = -1;
+        let kind = -1;
+        let space = 0;
+        let name = -1;
+        let value = -1;
+        let publicId = -1;
+        let systemId = -1;
+        let expected = 0;
+        if ((use self).equals(op, Bytes("insert"))) {
+            operation = 0;
+            parent = (use self).identifier((use self).require(Bytes("parent")));
+            const placement = (use self).find(Bytes("before"));
+            before = (use self).placement(placement);
+            const kindField = (use self).require(Bytes("kind"));
+            expected = 3 + (placement >= 0);
+            if ((use self).equals(kindField, Bytes("element"))) {
+                kind = 0;
+                name = (use self).checkedName();
+                const namespaced = (use self).find(Bytes("namespace"));
+                if (namespaced >= 0) {
+                    if ((use self).equals(namespaced, Bytes("svg"))) { space = 1; }
+                    else if ((use self).equals(namespaced, Bytes("mathml"))) { space = 2; }
+                    else if (!(use self).equals(namespaced, Bytes("html"))) { throw -22; }
+                }
+                expected = expected + 1 + (namespaced >= 0);
+            } else if ((use self).equals(kindField, Bytes("text"))) {
+                kind = 1;
+                value = (use self).require(Bytes("text"));
+                expected = expected + 1;
+            } else if ((use self).equals(kindField, Bytes("comment"))) {
+                kind = 2;
+                value = (use self).require(Bytes("text"));
+                expected = expected + 1;
+            } else if ((use self).equals(kindField, Bytes("doctype"))) {
+                kind = 3;
+                name = (use self).checkedName();
+                publicId = (use self).find(Bytes("publicId"));
+                systemId = (use self).find(Bytes("systemId"));
+                expected = expected + 1 + (publicId >= 0) + (systemId >= 0);
+            } else { throw -22; }
+        } else {
+            node = (use self).identifier((use self).require(Bytes("id")));
+            expected = 2;
+            if ((use self).equals(op, Bytes("move"))) {
+                operation = 1;
+                parent = (use self).identifier((use self).require(Bytes("parent")));
+                const placement = (use self).find(Bytes("before"));
+                before = (use self).placement(placement);
+                expected = expected + 1 + (placement >= 0);
+            } else if ((use self).equals(op, Bytes("setText"))) {
+                operation = 3;
+                value = (use self).require(Bytes("text"));
+                expected = expected + 1;
+            } else if ((use self).equals(op, Bytes("setAttribute"))) {
+                operation = 4;
+                name = (use self).checkedName();
+                value = (use self).require(Bytes("value"));
+                expected = expected + 2;
+            } else if ((use self).equals(op, Bytes("removeAttribute"))) {
+                operation = 5;
+                name = (use self).checkedName();
+                expected = expected + 1;
+            } else if (!(use self).equals(op, Bytes("remove"))) { throw -22; }
+        }
+        if (self.fields.length() !== expected * fieldWidth()) { throw -22; }
+        (use self.rows).append(operation);
+        (use self.rows).append(byte);
+        (use self.rows).append(node);
+        (use self.rows).append(parent);
+        (use self.rows).append(before);
+        (use self.rows).append(kind);
+        (use self.rows).append(space);
+        (use self).appendSpan(name);
+        (use self).appendSpan(value);
+        (use self).appendSpan(publicId);
+        (use self).appendSpan(systemId);
+    }
+}
