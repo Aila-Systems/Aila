@@ -1,0 +1,412 @@
+import { byteLength } from "std/bytes";
+import { I64List } from "std/collections";
+import { Scene, colorRgba } from "gui";
+import { DomKind, HtmlDocument } from "../dom/document.aila";
+import { htmlAsciiEqual } from "../html/input.aila";
+import { WebBlockLayout, WebBoxKind, WebOverflowMode } from "../layout/block.aila";
+import { WebFontMeasurer } from "../layout/fonts.aila";
+import { WebInlineLines, WebLineTurn } from "../layout/inline.aila";
+import { finiteLayoutValue, maximumLayoutValue, minimumLayoutValue } from "../layout/lengths.aila";
+import { CssSelectorTarget } from "../selectors/program.aila";
+import { CssComputedStyles } from "../style/computed.aila";
+import { CssUnit, parseCssScalar } from "../style/scalar.aila";
+import { cssPaintColor, currentPaintColor } from "./color.aila";
+import { paintFixed } from "./geometry.aila";
+
+record PaintBounds { x: f64; y: f64; right: f64; bottom: f64; }
+
+function paintBounds(x: f64, y: f64, width: f64, height: f64) -> PaintBounds {
+    return PaintBounds { x: x, y: y, right: x + width, bottom: y + height };
+}
+
+function paintViewport(view layout: WebBlockLayout) -> PaintBounds {
+    const viewport = layout.viewport();
+    return paintBounds(0.0, 0.0, viewport.width, viewport.height);
+}
+
+function intersectPaintBounds(bounds: PaintBounds, clip: PaintBounds) -> PaintBounds {
+    return PaintBounds { x: maximumLayoutValue(bounds.x, clip.x), y: maximumLayoutValue(bounds.y, clip.y),
+        right: minimumLayoutValue(bounds.right, clip.right), bottom: minimumLayoutValue(bounds.bottom, clip.bottom) };
+}
+
+function hasPaintArea(bounds: PaintBounds) -> bool { return bounds.x < bounds.right && bounds.y < bounds.bottom; }
+
+function samePaintBounds(bounds: PaintBounds, other: PaintBounds) -> bool {
+    return bounds.x === other.x && bounds.y === other.y && bounds.right === other.right && bounds.bottom === other.bottom;
+}
+
+function paintClip(view document: HtmlDocument, view layout: WebBlockLayout, first: i64) -> PaintBounds {
+    let clip = paintViewport(view layout);
+    let ancestor = first;
+    while (ancestor >= 0 && hasPaintArea(clip)) {
+        const box = layout.box(ancestor);
+        const horizontal = box.overflow.x !== WebOverflowMode.Visible;
+        const vertical = box.overflow.y !== WebOverflowMode.Visible;
+        if (box.kind === WebBoxKind.Block && ancestor !== layout.propagatedOverflowNode() && (horizontal || vertical)) {
+            const origin = layout.viewportBox(view document, ancestor);
+            let edge = clip;
+            if (horizontal) {
+                edge = PaintBounds { x: origin.x + box.padding.x, y: edge.y,
+                    right: origin.x + box.padding.x + box.padding.width, bottom: edge.bottom };
+            }
+            if (vertical) {
+                edge = PaintBounds { x: edge.x, y: origin.y + box.padding.y,
+                    right: edge.right, bottom: origin.y + box.padding.y + box.padding.height };
+            }
+            clip = intersectPaintBounds(clip, edge);
+        }
+        ancestor = box.relativeTo;
+    }
+    return clip;
+}
+
+record PaintHit { node: i64; left: i64; top: i64; right: i64; bottom: i64; }
+record PaintFrame { root: i64; canvas: i64; viewport: PaintBounds; }
+
+function fillPaint(use scene: Scene, bounds: PaintBounds, clip: PaintBounds, color: i64) {
+    const visible = intersectPaintBounds(bounds, clip);
+    if (!hasPaintArea(visible) || color % 256 === 0) { return; }
+    const x = paintFixed(visible.x);
+    const y = paintFixed(visible.y);
+    const width = paintFixed(visible.right) - x;
+    const height = paintFixed(visible.bottom) - y;
+    if (width > 0 && height > 0) {
+        const paint = (use scene).addSolidPaint(color);
+        (use scene).fillRect(x, y, width, height, paint);
+    }
+}
+
+function fillBorder(use scene: Scene, view document: HtmlDocument, view styles: CssComputedStyles,
+    node: i64, border: PaintBounds, padding: PaintBounds, clip: PaintBounds) {
+    const target = CssSelectorTarget.Element;
+    if (padding.y > border.y) {
+        fillPaint(use scene, PaintBounds { x: border.x, y: border.y, right: border.right, bottom: padding.y },
+            clip, cssPaintColor(view document, view styles, node, target, Bytes("border-top-color")));
+    }
+    if (padding.bottom < border.bottom) {
+        fillPaint(use scene, PaintBounds { x: border.x, y: padding.bottom, right: border.right, bottom: border.bottom },
+            clip, cssPaintColor(view document, view styles, node, target, Bytes("border-bottom-color")));
+    }
+    if (padding.x > border.x) {
+        fillPaint(use scene, PaintBounds { x: border.x, y: padding.y, right: padding.x, bottom: padding.bottom },
+            clip, cssPaintColor(view document, view styles, node, target, Bytes("border-left-color")));
+    }
+    if (padding.right < border.right) {
+        fillPaint(use scene, PaintBounds { x: padding.right, y: padding.y, right: border.right, bottom: padding.bottom },
+            clip, cssPaintColor(view document, view styles, node, target, Bytes("border-right-color")));
+    }
+}
+
+function paintsTarget(view styles: CssComputedStyles, node: i64, target: CssSelectorTarget) -> bool {
+    return htmlAsciiEqual(styles.targetPropertyValue(node, target, Bytes("visibility")), Bytes("visible"));
+}
+
+function pointerTarget(view styles: CssComputedStyles, node: i64, target: CssSelectorTarget) -> bool {
+    return !htmlAsciiEqual(styles.targetPropertyValue(node, target, Bytes("pointer-events")), Bytes("none"));
+}
+
+function paintFrame(view document: HtmlDocument, view styles: CssComputedStyles, view layout: WebBlockLayout) -> PaintFrame {
+    const root = layout.snapshotPage().root;
+    let canvas = root;
+    if (root >= 0 && htmlAsciiEqual(document.name(root), Bytes("html"))
+        && htmlAsciiEqual(styles.propertyValue(root, Bytes("background-image")), Bytes("none"))
+        && cssPaintColor(view document, view styles, root, CssSelectorTarget.Element, Bytes("background-color")) % 256 === 0) {
+        let child = document.firstChild(root);
+        while (child >= 0) {
+            if (document.kind(child) === DomKind.Element && htmlAsciiEqual(document.name(child), Bytes("body"))
+                && layout.box(child).kind === WebBoxKind.Block) { canvas = child; break; }
+            child = document.next(child);
+        }
+    }
+    return PaintFrame { root: root, canvas: canvas, viewport: paintViewport(view layout) };
+}
+
+function layerIndex(value: Bytes) -> i64 {
+    const scalar = parseCssScalar(value);
+    if (scalar.unit !== CssUnit.Number) { return 0; }
+    if (scalar.amount >= 2147483647.0) { return 2147483647; }
+    if (scalar.amount <= -2147483648.0) { return -2147483648; }
+    let amount = scalar.amount;
+    if (amount < 0.0) { amount = 0.0 - amount; }
+    const hiddenBit = 4503599627370496i64;
+    const bits = f64Bits(amount);
+    const exponent = bits / hiddenBit - 1023;
+    if (exponent < 0) { return 0; }
+    const index = i64(u64ShiftRight(u64(bits % hiddenBit + hiddenBit), 52 - exponent));
+    if (scalar.amount < 0.0) { return 0 - index; }
+    return index;
+}
+
+function resizeIndices(use list: I64List, count: i64) {
+    (use list).clear();
+    let index = 0;
+    while (index < count) { (use list).append(-1); index = index + 1; }
+}
+
+// The caller owns Scene capacity and chooses headless raster or window presentation.
+// Hit areas are added in the same order as paint and use the same clipping geometry.
+export class WebScenePainter {
+    maxNodes: i64;
+    maxFragments: i64;
+    scope: I64List;
+    firstLayer: I64List;
+    lastLayer: I64List;
+    nextLayer: I64List;
+    zOrder: I64List;
+    layerScope: I64List;
+    firstText: I64List;
+    nextText: I64List;
+    firstInline: I64List;
+    nextInline: I64List;
+    hits: List<PaintHit>;
+    revision: i64;
+    ready: bool;
+
+    init(nodeCapacity: i64, fragmentCapacity: i64) {
+        if (nodeCapacity < 0 || nodeCapacity > 1048576 || fragmentCapacity < 0 || fragmentCapacity > 1048576) { throw -22; }
+        self.maxNodes = nodeCapacity;
+        self.maxFragments = fragmentCapacity;
+        self.scope = new I64List(0, nodeCapacity);
+        self.firstLayer = new I64List(0, nodeCapacity);
+        self.lastLayer = new I64List(0, nodeCapacity);
+        self.nextLayer = new I64List(0, nodeCapacity);
+        self.zOrder = new I64List(0, nodeCapacity);
+        self.layerScope = new I64List(0, nodeCapacity);
+        self.firstText = new I64List(0, nodeCapacity);
+        self.nextText = new I64List(0, fragmentCapacity);
+        self.firstInline = new I64List(0, nodeCapacity);
+        self.nextInline = new I64List(0, fragmentCapacity);
+        self.hits = new List<PaintHit>(nodeCapacity + fragmentCapacity);
+        self.revision = -1;
+        self.ready = false;
+    }
+
+    method insertLayer(use self, parent: i64, node: i64, z: i64) {
+        (use self.zOrder).set(node, z);
+        (use self.layerScope).set(node, parent);
+        let prior = self.lastLayer.at(parent);
+        let next = -1;
+        if (prior >= 0 && self.zOrder.at(prior) > z) {
+            prior = -1;
+            next = self.firstLayer.at(parent);
+            while (next >= 0 && self.zOrder.at(next) <= z) {
+                prior = next;
+                next = self.nextLayer.at(next);
+            }
+        }
+        if (prior < 0) { (use self.firstLayer).set(parent, node); }
+        else { (use self.nextLayer).set(prior, node); }
+        (use self.nextLayer).set(node, next);
+        if (next < 0) { (use self.lastLayer).set(parent, node); }
+    }
+
+    method prepare(use self, view document: HtmlDocument, view styles: CssComputedStyles,
+        view layout: WebBlockLayout, view lines: WebInlineLines, root: i64) {
+        const count = document.count();
+        resizeIndices(use self.scope, count);
+        resizeIndices(use self.firstLayer, count);
+        resizeIndices(use self.lastLayer, count);
+        resizeIndices(use self.nextLayer, count);
+        resizeIndices(use self.zOrder, count);
+        resizeIndices(use self.layerScope, count);
+        resizeIndices(use self.firstText, count);
+        resizeIndices(use self.nextText, lines.count());
+        resizeIndices(use self.firstInline, count);
+        resizeIndices(use self.nextInline, lines.inlineCount());
+        let index = lines.count();
+        while (index > 0) {
+            index = index - 1;
+            const owner = lines.fragment(index).owner;
+            (use self.nextText).set(index, self.firstText.at(owner));
+            (use self.firstText).set(owner, index);
+        }
+        index = lines.inlineCount();
+        while (index > 0) {
+            index = index - 1;
+            const node = lines.inlineFragment(index).node;
+            (use self.nextInline).set(index, self.firstInline.at(node));
+            (use self.firstInline).set(node, index);
+        }
+        (use self.scope).set(root, root);
+        let node = document.firstChild(root);
+        while (node >= 0) {
+            let context = self.scope.at(document.parent(node));
+            const kind = layout.box(node).kind;
+            if (kind === WebBoxKind.Deferred) { throw -95; }
+            if (kind === WebBoxKind.Block && document.kind(node) === DomKind.Element) {
+                const position = styles.propertyValue(node, Bytes("position"));
+                if (!htmlAsciiEqual(position, Bytes("static"))) {
+                    const z = styles.propertyValue(node, Bytes("z-index"));
+                    (use self).insertLayer(context, node, layerIndex(z));
+                    if (!htmlAsciiEqual(z, Bytes("auto")) || htmlAsciiEqual(position, Bytes("fixed"))
+                        || htmlAsciiEqual(position, Bytes("sticky"))) { context = node; }
+                }
+            }
+            (use self.scope).set(node, context);
+            node = document.nextWithin(root, node, true);
+        }
+    }
+
+    method addHit(use self, node: i64, bounds: PaintBounds, clip: PaintBounds) {
+        const visible = intersectPaintBounds(bounds, clip);
+        if (!hasPaintArea(visible)) { return; }
+        const left = paintFixed(visible.x);
+        const top = paintFixed(visible.y);
+        const right = paintFixed(visible.right);
+        const bottom = paintFixed(visible.bottom);
+        if (left < right && top < bottom) {
+            (use self.hits).append(PaintHit { node: node, left: left, top: top, right: right, bottom: bottom });
+        }
+    }
+
+    method paintBlock(use self, use scene: Scene, view document: HtmlDocument, view styles: CssComputedStyles,
+        view layout: WebBlockLayout, node: i64, frame: PaintFrame) {
+        const box = layout.box(node);
+        if (box.kind !== WebBoxKind.Block || !paintsTarget(view styles, node, CssSelectorTarget.Element)) { return; }
+        const origin = layout.viewportBox(view document, node);
+        const border = paintBounds(origin.x, origin.y, origin.width, origin.height);
+        const clip = paintClip(view document, view layout, box.relativeTo);
+        if (!hasPaintArea(intersectPaintBounds(border, clip))) { return; }
+        if (pointerTarget(view styles, node, CssSelectorTarget.Element)) { (use self).addHit(node, border, clip); }
+        const padding = paintBounds(origin.x + box.padding.x, origin.y + box.padding.y, box.padding.width, box.padding.height);
+        if (node !== frame.canvas) {
+            let background = border;
+            const clipValue = styles.propertyValue(node, Bytes("background-clip"));
+            if (htmlAsciiEqual(clipValue, Bytes("padding-box"))) { background = padding; }
+            else if (htmlAsciiEqual(clipValue, Bytes("content-box"))) {
+                background = paintBounds(origin.x + box.content.x, origin.y + box.content.y, box.content.width, box.content.height);
+            }
+            const color = cssPaintColor(view document, view styles, node, CssSelectorTarget.Element, Bytes("background-color"));
+            fillPaint(use scene, background, clip, color);
+        }
+        fillBorder(use scene, view document, view styles, node, border, padding, clip);
+    }
+
+    method paintInline(use self, use scene: Scene, view document: HtmlDocument, view styles: CssComputedStyles,
+        view layout: WebBlockLayout, view lines: WebInlineLines, node: i64) {
+        let index = self.firstInline.at(node);
+        while (index >= 0) {
+            const item = lines.inlineFragment(index);
+            if (paintsTarget(view styles, node, item.styleTarget)) {
+                const origin = layout.viewportBox(view document, item.owner);
+                const scroll = layout.scrollOffset(item.owner);
+                const bounds = paintBounds(origin.x + item.x - scroll.x, origin.y + item.y - scroll.y, item.width, item.height);
+                const clip = paintClip(view document, view layout, item.owner);
+                if (hasPaintArea(intersectPaintBounds(bounds, clip))) {
+                    if (pointerTarget(view styles, node, item.styleTarget)) { (use self).addHit(node, bounds, clip); }
+                    const color = cssPaintColor(view document, view styles, node, item.styleTarget, Bytes("background-color"));
+                    fillPaint(use scene, bounds, clip, color);
+                }
+            }
+            index = self.nextInline.at(index);
+        }
+    }
+
+    method paintText(use self, use scene: Scene, use fonts: WebFontMeasurer, view document: HtmlDocument,
+        view styles: CssComputedStyles, view layout: WebBlockLayout, view lines: WebInlineLines, owner: i64) io {
+        let index = self.firstText.at(owner);
+        if (index < 0) { return; }
+        const origin = layout.viewportBox(view document, owner);
+        const scroll = layout.scrollOffset(owner);
+        const viewport = paintViewport(view layout);
+        const clip = paintClip(view document, view layout, owner);
+        if (!hasPaintArea(clip)) { return; }
+        const clipped = !samePaintBounds(clip, viewport);
+        if (clipped) {
+            const x = paintFixed(clip.x);
+            const y = paintFixed(clip.y);
+            (use scene).pushClip(x, y, paintFixed(clip.right) - x, paintFixed(clip.bottom) - y);
+        }
+        while (index >= 0) {
+            const line = lines.fragment(index);
+            const x = origin.x + line.x - scroll.x;
+            const y = origin.y + line.y - scroll.y;
+            const bounds = paintBounds(x, y, line.width, line.height);
+            if (byteLength(line.text) > 0 && hasPaintArea(intersectPaintBounds(bounds, clip))
+                && paintsTarget(view styles, line.styleNode, line.styleTarget)) {
+                if (line.turn !== WebLineTurn.None) { throw -95; }
+                const color = currentPaintColor(view document, view styles, line.styleNode, line.styleTarget);
+                if (color % 256 !== 0) {
+                    const ink = (use scene).addSolidPaint(color);
+                    const text = (use fonts).shapeLine(view styles, view lines, index, ink);
+                    if (text.glyphCount() > 0) {
+                        (use scene).drawText(paintFixed(x), paintFixed(y + line.baseline) - text.lineBaseline(0), view text);
+                    }
+                }
+            }
+            index = self.nextText.at(index);
+        }
+        if (clipped) { (use scene).popClip(); }
+    }
+
+    method nextInFlow(view self, view document: HtmlDocument, root: i64, current: i64) -> i64 {
+        let node = document.nextWithin(root, current, true);
+        while (node >= 0 && self.layerScope.at(node) >= 0) { node = document.nextWithin(root, node, false); }
+        return node;
+    }
+
+    method paintSubtree(use self, use scene: Scene, use fonts: WebFontMeasurer, view document: HtmlDocument,
+        view styles: CssComputedStyles, view layout: WebBlockLayout, view lines: WebInlineLines, frame: PaintFrame) io {
+        const root = frame.root;
+        (use self).paintBlock(use scene, view document, view styles, view layout, root, frame);
+        let layer = self.firstLayer.at(root);
+        while (layer >= 0 && self.zOrder.at(layer) < 0) {
+            const child = PaintFrame { root: layer, canvas: frame.canvas, viewport: frame.viewport };
+            (use self).paintSubtree(use scene, use fonts, view document, view styles, view layout, view lines, child);
+            layer = self.nextLayer.at(layer);
+        }
+        let node = self.nextInFlow(view document, root, root);
+        while (node >= 0) {
+            (use self).paintBlock(use scene, view document, view styles, view layout, node, frame);
+            node = self.nextInFlow(view document, root, node);
+        }
+        node = root;
+        while (node >= 0) {
+            (use self).paintInline(use scene, view document, view styles, view layout, view lines, node);
+            node = self.nextInFlow(view document, root, node);
+        }
+        node = root;
+        while (node >= 0) {
+            (use self).paintText(use scene, use fonts, view document, view styles, view layout, view lines, node);
+            node = self.nextInFlow(view document, root, node);
+        }
+        while (layer >= 0) {
+            const child = PaintFrame { root: layer, canvas: frame.canvas, viewport: frame.viewport };
+            (use self).paintSubtree(use scene, use fonts, view document, view styles, view layout, view lines, child);
+            layer = self.nextLayer.at(layer);
+        }
+    }
+
+    public method compose(use self, use scene: Scene, use fonts: WebFontMeasurer,
+        view document: HtmlDocument, view styles: CssComputedStyles, view layout: WebBlockLayout, view lines: WebInlineLines) io {
+        self.ready = false;
+        (use self.hits).clear();
+        if (document.styleRevision() !== layout.documentRevision() || document.count() !== layout.boxCount()) { throw -22; }
+        if (document.count() > self.maxNodes || lines.count() > self.maxFragments || lines.inlineCount() > self.maxFragments) { throw -28; }
+        const frame = paintFrame(view document, view styles, view layout);
+        if (frame.root >= 0 && layout.box(frame.root).kind !== WebBoxKind.Block) { throw -95; }
+        fillPaint(use scene, frame.viewport, frame.viewport, colorRgba(255, 255, 255, 255));
+        if (frame.root >= 0) {
+            const canvas = cssPaintColor(view document, view styles, frame.canvas, CssSelectorTarget.Element, Bytes("background-color"));
+            fillPaint(use scene, frame.viewport, frame.viewport, canvas);
+            (use self).prepare(view document, view styles, view layout, view lines, frame.root);
+            (use self).paintSubtree(use scene, use fonts, view document, view styles, view layout, view lines, frame);
+        }
+        self.revision = document.styleRevision();
+        self.ready = true;
+    }
+
+    public method hitTest(view self, view document: HtmlDocument, x: f64, y: f64) -> i64 {
+        if (!self.ready || self.revision !== document.styleRevision() || !finiteLayoutValue(x) || !finiteLayoutValue(y)
+            || x < 0.0 || y < 0.0 || x >= 16384.0 || y >= 16384.0) { return -1; }
+        const fixedX = paintFixed(x);
+        const fixedY = paintFixed(y);
+        let index = self.hits.length();
+        while (index > 0) {
+            index = index - 1;
+            const hit = self.hits.at(index);
+            if (fixedX >= hit.left && fixedX < hit.right && fixedY >= hit.top && fixedY < hit.bottom) { return hit.node; }
+        }
+        return -1;
+    }
+}
