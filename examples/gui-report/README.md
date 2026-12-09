@@ -3,9 +3,9 @@
 Две страницы готового табличного документа рисуются собственным рендерером GUI. Пример не выполняет запросы: данные, ячейки и стили создаются локально. Одинаковая сцена идёт в PNG и в окно `PixelWindow`.
 
 ```sh
-native/aila run --manifest-path examples/gui-report/aila.toml -- --png /tmp/aila-report.png
-native/aila run --manifest-path examples/gui-report/aila.toml -- --page-png /tmp/aila-report-page.png
-native/aila run --manifest-path examples/gui-report/aila.toml -- --window
+native/aila run --manifest-path examples/gui-report/aila.toml --target-dir target/gui-report -- --png /tmp/aila-report.png
+native/aila run --manifest-path examples/gui-report/aila.toml --target-dir target/gui-report -- --page-png /tmp/aila-report-page.png
+native/aila run --manifest-path examples/gui-report/aila.toml --target-dir target/gui-report -- --window
 ```
 
 `--png` сохраняет область предпросмотра, а `--page-png` — первую страницу целиком. Для масштаба приложения 150% используются `--png-150`, `--page-png-150` и `--window-150`. `--png-200` и `--png-300` сохраняют кадры 800×600 и 1200×900 для проверки дисплея с физическим масштабом 2×: окно определяет масштаб GTK и строит кадр в том же разрешении. [Эталон первой страницы при 150%](fixtures/report-page-150.png) создан с `dejavu-sans-fonts-2.37-29.fc44` и HarfBuzz из стенда совместимости Debian 13; PNG сжат без изменения RGBA-пикселей. На системах с другим файлом шрифта сравнивайте расположение и цвета, а не побайтовое совпадение текста.

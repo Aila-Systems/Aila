@@ -5,10 +5,10 @@
 Из корня репозитория запустите приложение или сохраните начальный кадр.
 
 ```sh
-native/aila run --manifest-path examples/gui-purchases/aila.toml -- --window
-native/aila run --manifest-path examples/gui-purchases/aila.toml -- --window-150
-native/aila run --manifest-path examples/gui-purchases/aila.toml -- --png /tmp/aila-purchases.png
-native/aila run --manifest-path examples/gui-purchases/aila.toml -- --window --data-dir /path/to/existing/directory
+native/aila run --manifest-path examples/gui-purchases/aila.toml --target-dir target/gui-purchases -- --window
+native/aila run --manifest-path examples/gui-purchases/aila.toml --target-dir target/gui-purchases -- --window-150
+native/aila run --manifest-path examples/gui-purchases/aila.toml --target-dir target/gui-purchases -- --png /tmp/aila-purchases.png
+native/aila run --manifest-path examples/gui-purchases/aila.toml --target-dir target/gui-purchases -- --window --data-dir /path/to/existing/directory
 ```
 
 Для прямого предъявления кадра через OpenGL в GTK запустите `--window-gpu` или `--window-gpu-150`. Если контекст недоступен или GPU отклоняет кадр, приложение продолжает работу с программной отрисовкой. [Контракт и замеры](../../tech_doc/GUI-GPU-ATLAS.md#прямое-предъявление-в-gtk)
@@ -34,7 +34,7 @@ Ctrl+V в таблице вставляет TSV от выделенной яче
 [Тест журнала](tests/journal.aila) проверяет поиск, фильтры, группы, сортировку и соответствие ID позиции на 12 и 10 000 записях. [Тест позиций](tests/invoice-lines.aila) проверяет арифметику, порядок строк и атомарность TSV. В Xvfb при 100% и 150% можно проверить [возврат в журнал](../../native/check-gui-journal.sh), [редактирование накладной](../../native/check-gui-invoice-lines.sh), [оболочку с сохранением на диск](../../native/check-gui-purchases-shell.sh) и [выбор товара и поставщика](../../native/check-gui-purchases-reference.sh).
 
 ```sh
-native/aila test --manifest-path examples/gui-purchases/aila.toml
+native/aila test --manifest-path examples/gui-purchases/aila.toml --target-dir target/gui-purchases
 native/check-gui-journal.sh
 native/check-gui-invoice-lines.sh
 native/check-gui-purchases-shell.sh

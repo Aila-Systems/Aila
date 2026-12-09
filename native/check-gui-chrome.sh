@@ -3,9 +3,12 @@ set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
 require_example_commands GUI xvfb-run dbus-run-session xdotool import identify magick timeout
-work=$(mktemp -d)
+mkdir -p target
+work=$(mktemp -d "$PWD/target/check-gui-chrome.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-native/aila build --manifest-path packages/gui/aila.toml
+native/aila build --manifest-path packages/gui/aila.toml --target-dir "$work/build"
+program="$work/build/debug/gui"
+export program
 
 for scale in 100 150; do
     mode=--chrome-window
@@ -23,12 +26,12 @@ for scale in 100 150; do
         click_y=24
     fi
     rm -f -- "$work/headless.png"
-    packages/gui/target/debug/gui "$work/headless.png" "$png"
+    "$program" "$work/headless.png" "$png"
     [ "$(identify -format '%wx%h' "$work/headless.png")" = "${width}x${height}" ]
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
         timeout 20s native/xvfb-gui.sh -a -s '-screen 0 1920x1080x24' sh -c '
         set -eu
-        packages/gui/target/debug/gui "$2" > "$1/window.out" 2> "$1/window.err" &
+        "$program" "$2" > "$1/window.out" 2> "$1/window.err" &
         process=$!
         trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
         window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila chrome$")
@@ -60,7 +63,7 @@ for scale in 100 150; do
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
         timeout 20s native/xvfb-gui.sh -a -s '-screen 0 1920x1080x24' sh -c '
         set -eu
-        packages/gui/target/debug/gui "$2" > "$1/resize.out" 2> "$1/resize.err" &
+        "$program" "$2" > "$1/resize.out" 2> "$1/resize.err" &
         process=$!
         trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
         window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila chrome$")

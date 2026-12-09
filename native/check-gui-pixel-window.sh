@@ -3,13 +3,16 @@ set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
 require_example_commands GUI xvfb-run dbus-run-session xdotool xmodmap timeout python3
-work=$(mktemp -d)
+mkdir -p target
+work=$(mktemp -d "$PWD/target/check-gui-pixel-window.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-native/aila build --manifest-path packages/gui/aila.toml
+native/aila build --manifest-path packages/gui/aila.toml --target-dir "$work/build"
+program="$work/build/debug/gui"
+export program
 
 status=0
 env -u DISPLAY -u WAYLAND_DISPLAY GDK_BACKEND=x11 \
-    packages/gui/target/debug/gui --pixel-window-probe \
+    "$program" --pixel-window-probe \
     > "$work/no-display.out" 2> "$work/no-display.err" || status=$?
 [ "$status" = 2 ]
 [ ! -s "$work/no-display.out" ]
@@ -17,7 +20,7 @@ grep -Fxq 'uncaught exception: -19' "$work/no-display.err"
 
 for mode in --pixel-window-probe --pixel-window-probe-150; do
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-        timeout 30s native/xvfb-gui.sh -a packages/gui/target/debug/gui "$mode" \
+        timeout 30s native/xvfb-gui.sh -a "$program" "$mode" \
         > "$work/window.out" 2> "$work/window.err"
     [ ! -s "$work/window.err" ]
     grep -Fxq 'PIXEL WINDOW PASS' "$work/window.out"
@@ -27,7 +30,7 @@ done
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
     timeout 20s native/xvfb-gui.sh -a sh -c '
     set -eu
-    packages/gui/target/debug/gui --pixel-window-input > "$1/input.out" 2> "$1/input.err" &
+    "$program" --pixel-window-input > "$1/input.out" 2> "$1/input.err" &
     process=$!
     trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
     window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila pixel input$")
@@ -46,7 +49,7 @@ printf 'PASS GUI pixel window events: scaled pointer, Cyrillic commit, external 
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
     timeout 20s native/xvfb-gui.sh -a sh -c '
     set -eu
-    packages/gui/target/debug/gui --pixel-window-drag-probe > "$1/drag.out" 2> "$1/drag.err" &
+    "$program" --pixel-window-drag-probe > "$1/drag.out" 2> "$1/drag.err" &
     process=$!
     trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
     window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila pixel drag$")
@@ -62,7 +65,7 @@ cmp -s "$work/drag.expected" "$work/drag.out"
 printf 'PASS GUI pixel window drag requests: one native action per click\n'
 
 env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
-    timeout 20s native/xvfb-gui.sh -a packages/gui/target/debug/gui --pixel-window-close \
+    timeout 20s native/xvfb-gui.sh -a "$program" --pixel-window-close \
     > "$work/close.out" 2> "$work/close.err"
 [ ! -s "$work/close.err" ]
 grep -Fxq 'PIXEL INPUT PASS' "$work/close.out"

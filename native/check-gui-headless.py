@@ -49,7 +49,9 @@ def main():
     environment = os.environ.copy()
     environment.pop("DISPLAY", None)
     environment.pop("WAYLAND_DISPLAY", None)
-    with tempfile.TemporaryDirectory(prefix="aila-gui-headless-") as temporary:
+    target = ROOT / "target"
+    target.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="aila-gui-headless-", dir=target) as temporary:
         directory = Path(temporary)
         for profile in ("debug", "release"):
             for scale, expected in (("100", (480, 240)), ("150", (720, 360))):

@@ -448,8 +448,8 @@ Grid журнала сохраняет выбранный шрифт между 
 В тестовой сессии отключены виртуальная клавиатура и бэкенды портала. На стенде Fedora копия KDE ClipboardPortal падала при завершении вложенного композитора и выводила системное уведомление.
 
 ```sh
-native/aila build --manifest-path examples/gui-purchases/aila.toml --release
-python3 native/measure-gui-wheel.py examples/gui-purchases/target/release/gui-purchases
+native/aila build --manifest-path examples/gui-purchases/aila.toml --target-dir target/gui-purchases --release
+python3 native/measure-gui-wheel.py target/gui-purchases/release/gui-purchases
 ```
 
 ### Перерисовка строк журнала

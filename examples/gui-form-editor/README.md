@@ -6,8 +6,8 @@
 
 ```sh
 mkdir -p /tmp/aila-purchase-layout
-native/aila run --manifest-path examples/gui-form-editor/aila.toml -- --window /tmp/aila-purchase-layout
-native/aila run --manifest-path examples/gui-purchases/aila.toml -- --window --form-dir /tmp/aila-purchase-layout
+native/aila run --manifest-path examples/gui-form-editor/aila.toml --target-dir target/gui-form-editor -- --window /tmp/aila-purchase-layout
+native/aila run --manifest-path examples/gui-purchases/aila.toml --target-dir target/gui-purchases -- --window --form-dir /tmp/aila-purchase-layout
 ```
 
 Кнопка «Сохранить» и Ctrl+S атомарно заменяют `purchase-form.json`. Кнопка «Загрузить» и Ctrl+R перечитывают его. При неверной привязке редактор показывает ID элемента и имя поля, сохраняя открытый предпросмотр. «Закупки» читают описание при запуске. Когда файла нет, оба приложения используют встроенную форму. Каталог описания можно задавать независимо от `--data-dir`, где «Закупки» хранят накладные.

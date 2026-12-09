@@ -4,9 +4,12 @@ cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
 require_example_commands GUI spectacle identify magick timeout
 [ -n "${WAYLAND_DISPLAY:-}" ] || { echo 'Wayland display required' >&2; exit 1; }
-work=$(mktemp -d)
+mkdir -p target
+work=$(mktemp -d "$PWD/target/check-gui-report-wayland.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-native/aila build --manifest-path examples/gui-report/aila.toml
+native/aila build --manifest-path examples/gui-report/aila.toml --target-dir "$work/build"
+program="$work/build/debug/gui-report"
+export program
 
 for scale in 200 300; do
     window_mode=--window
@@ -18,13 +21,13 @@ for scale in 200 300; do
     expected="$work/expected.png"
     actual="$work/actual.png"
     rm -f -- "$expected" "$actual"
-    examples/gui-report/target/debug/gui-report "--png-$scale" "$expected" \
+    "$program" "--png-$scale" "$expected" \
         > "$work/headless.out" 2> "$work/headless.err"
     [ ! -s "$work/headless.err" ]
     grep -Fxq 'REPORT PNG PASS' "$work/headless.out"
     env -u DISPLAY GDK_BACKEND=wayland GDK_SCALE=2 timeout 30s sh -c '
         set -eu
-        examples/gui-report/target/debug/gui-report "$1" > "$3" 2> "$4" &
+        "$program" "$1" > "$3" 2> "$4" &
         process=$!
         trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
         sleep 2

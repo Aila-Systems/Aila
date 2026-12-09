@@ -54,7 +54,9 @@ def color(raw: bytes, width: int, x: int, y: int) -> tuple[int, ...]:
 
 
 def main() -> None:
-    with tempfile.TemporaryDirectory(prefix="aila-gui-raster-") as temporary:
+    target = ROOT / "target"
+    target.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="aila-gui-raster-", dir=target) as temporary:
         directory = Path(temporary)
         for mode, fixture, size, background, border, center in (
             ("--native-raster", "raster-100.png", (64, 48), (0, 0), (8, 8), (32, 24)),
@@ -63,7 +65,7 @@ def main() -> None:
             outputs = [directory / f"{mode[2:]}-first.png", directory / f"{mode[2:]}-repeat.png"]
             for output in outputs:
                 subprocess.run(
-                    [str(ROOT / "native/aila"), "run", "--manifest-path", "packages/gui/aila.toml",
+                    [str(ROOT / "native/aila"), "run", "--manifest-path", "packages/gui/aila.toml", "--target-dir", str(directory / "build"),
                      "--", str(output), mode],
                     cwd=ROOT, check=True, capture_output=True, timeout=60,
                 )
@@ -83,7 +85,7 @@ def main() -> None:
             outputs = [directory / f"{mode[2:]}-first.png", directory / f"{mode[2:]}-repeat.png"]
             for output in outputs:
                 subprocess.run(
-                    [str(ROOT / "native/aila"), "run", "--manifest-path", "packages/gui/aila.toml",
+                    [str(ROOT / "native/aila"), "run", "--manifest-path", "packages/gui/aila.toml", "--target-dir", str(directory / "build"),
                      "--", str(output), mode],
                     cwd=ROOT, check=True, capture_output=True, timeout=60,
                 )

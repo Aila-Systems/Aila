@@ -8,7 +8,6 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-GUI = ROOT / "examples/gui-form/target/debug/gui-form"
 
 CAPTURE = r"""
 set -eu
@@ -71,13 +70,17 @@ def pixel(frame, width, x, y):
 
 
 def main():
-    run(ROOT / "native/aila", "build", "--manifest-path", "examples/gui-form/aila.toml")
     environment = os.environ.copy()
     environment.pop("DISPLAY", None)
     environment.pop("WAYLAND_DISPLAY", None)
     environment.update(GDK_BACKEND="x11", GDK_SCALE="1")
-    with tempfile.TemporaryDirectory(prefix="aila-gui-css-") as directory:
+    target = ROOT / "target"
+    target.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="aila-gui-css-", dir=target) as directory:
         work = Path(directory)
+        build = work / "build"
+        run(ROOT / "native/aila", "build", "--manifest-path", "examples/gui-form/aila.toml", "--target-dir", build)
+        gui = build / "debug/gui-form"
         theme = work / "custom.css"
         baseline = (ROOT / "packages/gui/theme/default.css").read_text()
         custom = baseline.replace("--surface: #ffffff;", "--surface: #dce8f0;")
@@ -97,7 +100,7 @@ text-field { background: radial-gradient(circle closest-side, #ffffff 0%, #006b7
             height = 360 * percent // 100
             for state in ("wide", "narrow", "popup"):
                 output = capture / f"{state}.png"
-                run(GUI, output, f"--form-{state}{suffix}", theme, environment=environment)
+                run(gui, output, f"--form-{state}{suffix}", theme, environment=environment)
                 (capture / f"{state}.rgba").write_bytes(rgba(output))
             wide = (capture / "wide.rgba").read_bytes()
             assert len(wide) == width * 2 * height * 4
@@ -111,7 +114,7 @@ text-field { background: radial-gradient(circle closest-side, #ffffff 0%, #006b7
             assert sample(200, 130) == (0, 107, 112, 255), "wrong radial gradient boundary"
 
             run(ROOT / "native/xvfb-gui.sh", "-a", "-s", "-screen 0 1600x1000x24", "sh", "-c",
-                CAPTURE, "sh", GUI, f"--form-window{suffix}", theme, capture,
+                CAPTURE, "sh", gui, f"--form-window{suffix}", theme, capture,
                 str(width), str(height), environment=environment)
             assert (capture / "err").read_bytes() == b""
             assert b"FORM CLOSED" in (capture / "out").read_bytes()
@@ -119,7 +122,7 @@ text-field { background: radial-gradient(circle closest-side, #ffffff 0%, #006b7
 
         broken = work / "bad.css"
         broken.write_text("button { color: #000000; }\nunknown { color: #ffffff; }\n")
-        result = subprocess.run((GUI, work / "bad.png", "--form-wide", broken), cwd=ROOT,
+        result = subprocess.run((gui, work / "bad.png", "--form-wide", broken), cwd=ROOT,
                                 env=environment, capture_output=True, timeout=10)
         assert result.returncode != 0
         assert f"{broken}:2: unsupported CSS selector".encode() in result.stderr

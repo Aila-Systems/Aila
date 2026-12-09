@@ -3,9 +3,12 @@ set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
 require_example_commands GUI xvfb-run dbus-run-session xdotool xmodmap import magick timeout python3
-work=$(mktemp -d)
+mkdir -p target
+work=$(mktemp -d "$PWD/target/check-gui-text-field.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-native/aila build --manifest-path examples/gui-form/aila.toml
+native/aila build --manifest-path examples/gui-form/aila.toml --target-dir "$work/build"
+program="$work/build/debug/gui-form"
+export program
 printf '<dead_acute> <e> : "é"\n' > "$work/compose"
 
 for scale in 100 150; do
@@ -18,7 +21,7 @@ for scale in 100 150; do
     set -eu
     work=$1
     scale=$3
-    examples/gui-form/target/debug/gui-form "$2" > "$work/form.out" 2> "$work/form.err" &
+    "$program" "$2" > "$work/form.out" 2> "$work/form.err" &
     app=$!
     supplier=
     finish() {

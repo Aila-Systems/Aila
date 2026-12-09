@@ -3,10 +3,11 @@ set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
 require_example_commands GUI xvfb-run dbus-run-session xdotool import magick timeout cc
-work=$(mktemp -d)
+mkdir -p target
+work=$(mktemp -d "$PWD/target/check-gui-layers.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-native/aila build --manifest-path examples/gui-form/aila.toml
-program=examples/gui-form/target/debug/gui-form
+native/aila build --manifest-path examples/gui-form/aila.toml --target-dir "$work/build"
+program="$work/build/debug/gui-form"
 cat > "$work/close-window.c" <<'C'
 #include <X11/Xlib.h>
 #include <stdlib.h>

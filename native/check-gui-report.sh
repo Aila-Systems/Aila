@@ -3,13 +3,16 @@ set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
 require_example_commands GUI xvfb-run dbus-run-session xdotool import identify magick timeout
-work=$(mktemp -d)
+mkdir -p target
+work=$(mktemp -d "$PWD/target/check-gui-report.XXXXXXXX")
 if [ "${GUI_REPORT_KEEP_WORK:-0}" = 1 ]; then
     printf 'GUI report work: %s\n' "$work"
 else
     trap 'rm -rf -- "$work"' EXIT
 fi
-native/aila build --manifest-path examples/gui-report/aila.toml
+native/aila build --manifest-path examples/gui-report/aila.toml --target-dir "$work/build"
+program="$work/build/debug/gui-report"
+export program
 
 for scale in 100 150; do
     png=--png
@@ -43,11 +46,11 @@ for scale in 100 150; do
         total_y=294
     fi
     rm -f -- "$work/headless.png" "$work/headless-resized.png" "$work/page.png"
-    examples/gui-report/target/debug/gui-report "$png" "$work/headless.png" \
+    "$program" "$png" "$work/headless.png" \
         > "$work/headless.out" 2> "$work/headless.err"
-    examples/gui-report/target/debug/gui-report "$page_png" "$work/page.png" \
+    "$program" "$page_png" "$work/page.png" \
         > "$work/page.out" 2> "$work/page.err"
-    examples/gui-report/target/debug/gui-report "$resized_png" "$work/headless-resized.png" \
+    "$program" "$resized_png" "$work/headless-resized.png" \
         > "$work/headless-resized.out" 2> "$work/headless-resized.err"
     [ ! -s "$work/headless.err" ]
     [ ! -s "$work/page.err" ]
@@ -63,7 +66,7 @@ for scale in 100 150; do
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
         timeout 45s native/xvfb-gui.sh -a -s '-screen 0 1920x1080x24' sh -c '
         set -eu
-        examples/gui-report/target/debug/gui-report "$2" > "$1/window.out" 2> "$1/window.err" &
+        "$program" "$2" > "$1/window.out" 2> "$1/window.err" &
         process=$!
         trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
         window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila report preview$")
@@ -128,7 +131,7 @@ for hidpi in 200 300; do
         geometry=1200x900
     fi
     rm -f -- "$work/hidpi-headless.png" "$work/hidpi-live.png"
-    examples/gui-report/target/debug/gui-report "--png-$hidpi" "$work/hidpi-headless.png" \
+    "$program" "--png-$hidpi" "$work/hidpi-headless.png" \
         > "$work/hidpi-headless.out" 2> "$work/hidpi-headless.err"
     [ ! -s "$work/hidpi-headless.err" ]
     grep -Fxq 'REPORT PNG PASS' "$work/hidpi-headless.out"
@@ -136,7 +139,7 @@ for hidpi in 200 300; do
     env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=2 \
         timeout 30s native/xvfb-gui.sh -a -s '-screen 0 1920x1080x24' sh -c '
         set -eu
-        examples/gui-report/target/debug/gui-report "$2" > "$1/hidpi-window.out" 2> "$1/hidpi-window.err" &
+        "$program" "$2" > "$1/hidpi-window.out" 2> "$1/hidpi-window.err" &
         process=$!
         trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
         window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila report preview$")

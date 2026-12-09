@@ -13,8 +13,8 @@
 Команды выполняются из корня репозитория.
 
 ```sh
-native/aila test --manifest-path packages/gui/aila.toml
-native/aila test --manifest-path examples/gui-purchases/aila.toml
+native/aila test --manifest-path packages/gui/aila.toml --target-dir target/gui
+native/aila test --manifest-path examples/gui-purchases/aila.toml --target-dir target/gui-purchases
 native/check-gui-journal.sh
 native/check-gui-purchases-reference.sh
 native/check-gui-invoice-lines.sh

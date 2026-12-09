@@ -3,16 +3,17 @@ set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
 require_example_commands GUI xvfb-run dbus-run-session xdotool import identify magick timeout
-work=$(mktemp -d)
+mkdir -p target
+work=$(mktemp -d "$PWD/target/check-gui-form.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-native/aila build --manifest-path examples/gui-form/aila.toml
+native/aila build --manifest-path examples/gui-form/aila.toml --target-dir "$work/build"
+program="$work/build/debug/gui-form"
 
 for scale in 100 150; do
     directory="$work/$scale"
     mkdir "$directory"
     suffix=
     if [ "$scale" = 150 ]; then suffix=-150; fi
-    program=examples/gui-form/target/debug/gui-form
     "$program" "$directory/wide.png" "--form-wide$suffix"
     "$program" "$directory/narrow.png" "--form-narrow$suffix"
     for form in wide narrow; do
