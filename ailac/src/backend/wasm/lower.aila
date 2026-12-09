@@ -1,0 +1,437 @@
+import { appendByte, appendBytes, byteLength, clearBuffer } from "std/bytes";
+import { u64FromWords } from "std/u64";
+import { publishImage } from "../../artifact/publish.aila";
+import { CoreBlocks, buildCoreBlocks } from "../../core/flow.aila";
+import { CoreOperation, instructionOperation } from "../../core/instructions.aila";
+import { CoreOperandField, CoreProgram } from "../../core/program.aila";
+import { coreArgumentLimit, coreFirstArgumentSlot, coreInvokeArgumentLimit, coreMemoryCells,
+    coreResultSlot, coreSlotBytes, coreSlotCount } from "../../core/slots.aila";
+import { CoreCheckStage, rejectCoreInstruction } from "../../diagnostics/core.aila";
+import { createWasmImage, writeName, writeSigned, writeSized, writeUnsigned } from "./binary.aila";
+
+record FunctionBlocks { first: i64; limit: i64; }
+
+function functionAt(view entries: List<i64>, at: i64) -> i64 {
+    let first = 0;
+    let limit = entries.length();
+    while (first < limit) {
+        const middle = first + (limit - first) / 2;
+        if (entries.at(middle) < at) { first = middle + 1; }
+        else { limit = middle; }
+    }
+    if (first < entries.length() && entries.at(first) === at) { return first + 1; }
+    return -1;
+}
+
+function localGet(use code: Buffer<Byte>, index: i64) {
+    appendByte(use code, 0x20);
+    writeUnsigned(use code, index);
+}
+
+function localSet(use code: Buffer<Byte>, index: i64) {
+    appendByte(use code, 0x21);
+    writeUnsigned(use code, index);
+}
+
+function readSlot(use code: Buffer<Byte>, index: i64) {
+    localGet(use code, coreInvokeArgumentLimit() + index);
+}
+
+function writeSlot(use code: Buffer<Byte>, index: i64) {
+    localSet(use code, coreInvokeArgumentLimit() + index);
+}
+
+function i64Constant(use code: Buffer<Byte>, value: i64) {
+    appendByte(use code, 0x42);
+    writeSigned(use code, value);
+}
+
+function i32Constant(use code: Buffer<Byte>, value: i64) {
+    appendByte(use code, 0x41);
+    writeSigned(use code, value);
+}
+
+function callFunction(use code: Buffer<Byte>, index: i64) {
+    appendByte(use code, 0x10);
+    writeUnsigned(use code, index);
+}
+
+function binaryOpcode(operation: CoreOperation) -> i64 {
+    if (operation === CoreOperation.Eq) { return 0x51; }
+    if (operation === CoreOperation.Lt) { return 0x53; }
+    if (operation === CoreOperation.Ult) { return 0x54; }
+    if (operation === CoreOperation.Add) { return 0x7c; }
+    if (operation === CoreOperation.Sub) { return 0x7d; }
+    if (operation === CoreOperation.Mul) { return 0x7e; }
+    if (operation === CoreOperation.Div) { return 0x7f; }
+    if (operation === CoreOperation.Udiv) { return 0x80; }
+    if (operation === CoreOperation.Rem) { return 0x81; }
+    if (operation === CoreOperation.Urem) { return 0x82; }
+    if (operation === CoreOperation.Uand) { return 0x83; }
+    if (operation === CoreOperation.Uor) { return 0x84; }
+    if (operation === CoreOperation.Uxor) { return 0x85; }
+    return -1;
+}
+
+function emitBinary(use code: Buffer<Byte>, operation: CoreOperation, result: i64, left: i64, right: i64) -> bool {
+    const opcode = binaryOpcode(operation);
+    if (opcode < 0) { return false; }
+    if (operation === CoreOperation.Rem) {
+        // Core shares the overflow fault of signed division. Wasm rem_s
+        // otherwise returns zero for the minimum signed value and -1.
+        readSlot(use code, left);
+        i64Constant(use code, u64Bits(9223372036854775808u64));
+        appendByte(use code, 0x51); // i64.eq
+        readSlot(use code, right);
+        i64Constant(use code, -1);
+        appendByte(use code, 0x51);
+        appendByte(use code, 0x71); // i32.and
+        appendByte(use code, 0x04); // if
+        appendByte(use code, 0x40); // empty block type
+        appendByte(use code, 0x00); // unreachable
+        appendByte(use code, 0x0b); // end
+    }
+    readSlot(use code, left);
+    readSlot(use code, right);
+    appendByte(use code, opcode);
+    if (operation === CoreOperation.Eq || operation === CoreOperation.Lt || operation === CoreOperation.Ult) {
+        appendByte(use code, 0xad); // i64.extend_i32_u
+    }
+    writeSlot(use code, result);
+    return true;
+}
+
+function emitMemory(use code: Buffer<Byte>, operation: CoreOperation, first: i64, second: i64) {
+    let index = first;
+    if (operation === CoreOperation.Load) { index = second; }
+    readSlot(use code, index);
+    i64Constant(use code, coreMemoryCells());
+    appendByte(use code, 0x5a); // i64.ge_u also rejects negative indices
+    appendByte(use code, 0x04); // if
+    appendByte(use code, 0x40); // empty block type
+    appendByte(use code, 0x00); // unreachable
+    appendByte(use code, 0x0b); // end
+    readSlot(use code, index);
+    appendByte(use code, 0xa7); // i32.wrap_i64
+    i32Constant(use code, coreSlotBytes());
+    appendByte(use code, 0x6c); // i32.mul
+    if (operation === CoreOperation.Load) {
+        appendByte(use code, 0x29); // i64.load
+    } else {
+        readSlot(use code, second);
+        appendByte(use code, 0x37); // i64.store
+    }
+    writeUnsigned(use code, 3); // natural alignment
+    writeUnsigned(use code, 0); // offset
+    if (operation === CoreOperation.Load) { writeSlot(use code, first); }
+}
+
+function emitValue(use code: Buffer<Byte>, view entries: List<i64>, operation: CoreOperation,
+    first: i64, second: i64, third: i64) -> bool {
+    if (operation === CoreOperation.Lit || operation === CoreOperation.Lit64) {
+        let value = second;
+        if (operation === CoreOperation.Lit64) { value = u64Bits(u64FromWords(third, second)); }
+        i64Constant(use code, value);
+        writeSlot(use code, first);
+    } else if (operation === CoreOperation.Mov) {
+        readSlot(use code, second);
+        writeSlot(use code, first);
+    } else if (operation === CoreOperation.Invoke) {
+        const target = functionAt(view entries, first);
+        if (target < 0 || third > coreInvokeArgumentLimit()) { return false; }
+        let index = 0;
+        while (index < coreInvokeArgumentLimit()) {
+            if (index < third) { readSlot(use code, second + index); }
+            else { i64Constant(use code, 0); }
+            index = index + 1;
+        }
+        callFunction(use code, target);
+        writeSlot(use code, coreResultSlot());
+    } else if (operation === CoreOperation.Load || operation === CoreOperation.Store) {
+        emitMemory(use code, operation, first, second);
+    } else if (operation !== CoreOperation.ErasedTypeOp) {
+        return emitBinary(use code, operation, first, second, third);
+    }
+    return true;
+}
+
+function dispatchLocal() -> i64 { return coreInvokeArgumentLimit() + coreSlotCount(); }
+
+function dispatch(use code: Buffer<Byte>, depth: i64) {
+    localSet(use code, dispatchLocal());
+    appendByte(use code, 0x0c); // br to dispatch loop
+    writeUnsigned(use code, depth);
+}
+
+function emitBlock(use code: Buffer<Byte>, view program: CoreProgram, view blocks: CoreBlocks,
+    view entries: List<i64>, span: FunctionBlocks, current: i64) -> i64 {
+    const end = blocks.end(current);
+    const depth = span.limit - current - 1;
+    let at = blocks.start(current);
+    while (at < end) {
+        const operation = instructionOperation(program.opcode(at));
+        const first = program.operand(at, CoreOperandField.First);
+        const second = program.operand(at, CoreOperandField.Second);
+        const third = program.operand(at, CoreOperandField.Third);
+        if (operation === CoreOperation.Jmp || operation === CoreOperation.Jz) {
+            let destination = first;
+            if (operation === CoreOperation.Jz) { destination = second; }
+            const target = blocks.blockAt(destination);
+            if (target < span.first || target >= span.limit) { return at; }
+            i32Constant(use code, target - span.first);
+            if (operation === CoreOperation.Jz) {
+                if (current + 1 >= span.limit) { return at; }
+                i32Constant(use code, current + 1 - span.first);
+                readSlot(use code, first);
+                appendByte(use code, 0x50); // i64.eqz
+                appendByte(use code, 0x1b); // select target when zero
+            }
+            dispatch(use code, depth);
+            return -1;
+        }
+        if (operation === CoreOperation.Halt || operation === CoreOperation.Ret) {
+            if (operation === CoreOperation.Halt) { i64Constant(use code, 0); }
+            else { readSlot(use code, coreResultSlot()); }
+            appendByte(use code, 0x0f); // return
+            return -1;
+        }
+        if (operation === CoreOperation.Fail || operation === CoreOperation.Throw) {
+            appendByte(use code, 0x00); // uncaught Core fault
+            return -1;
+        }
+        if (!emitValue(use code, view entries, operation, first, second, third)) { return at; }
+        at = at + 1;
+    }
+    if (current + 1 >= span.limit) { return end - 1; }
+    i32Constant(use code, current + 1 - span.first);
+    dispatch(use code, depth);
+    return -1;
+}
+
+function enterVoidBlock(use code: Buffer<Byte>, opcode: i64) {
+    appendByte(use code, opcode);
+    appendByte(use code, 0x40); // empty block type
+}
+
+function emitFunction(use code: Buffer<Byte>, view program: CoreProgram, view blocks: CoreBlocks,
+    view entries: List<i64>, span: FunctionBlocks) -> i64 {
+    writeUnsigned(use code, 2); // local declarations
+    writeUnsigned(use code, coreSlotCount());
+    appendByte(use code, 0x7e); // i64 Core slots
+    writeUnsigned(use code, 1);
+    appendByte(use code, 0x7f); // i32 dispatcher index
+    let index = 0;
+    while (index < coreInvokeArgumentLimit()) {
+        localGet(use code, index);
+        writeSlot(use code, coreFirstArgumentSlot() + index);
+        index = index + 1;
+    }
+    const count = span.limit - span.first;
+    enterVoidBlock(use code, 0x02); // exit for an invalid index
+    enterVoidBlock(use code, 0x03); // dispatch loop
+    index = 0;
+    while (index < count) {
+        enterVoidBlock(use code, 0x02);
+        index = index + 1;
+    }
+    // Exiting the innermost block enters case zero. Each following case
+    // has one fewer enclosing block between it and the dispatcher.
+    localGet(use code, dispatchLocal());
+    appendByte(use code, 0x0e); // br_table
+    writeUnsigned(use code, count);
+    index = 0;
+    while (index < count) {
+        writeUnsigned(use code, index);
+        index = index + 1;
+    }
+    writeUnsigned(use code, count + 1);
+    let block = span.first;
+    while (block < span.limit) {
+        appendByte(use code, 0x0b);
+        const unsupported = emitBlock(use code, view program, view blocks, view entries, span, block);
+        if (unsupported >= 0) { return unsupported; }
+        block = block + 1;
+    }
+    appendByte(use code, 0x0b); // end loop
+    appendByte(use code, 0x0b); // end invalid-index exit
+    appendByte(use code, 0x00); // unreachable
+    appendByte(use code, 0x0b); // end function
+    return -1;
+}
+
+function emitExportFunction(use code: Buffer<Byte>, target: i64, parameters: i64) {
+    writeUnsigned(use code, 0); // locals
+    let index = 0;
+    while (index < coreInvokeArgumentLimit()) {
+        if (index < parameters) { localGet(use code, index); }
+        else { i64Constant(use code, 0); }
+        index = index + 1;
+    }
+    callFunction(use code, target);
+    appendByte(use code, 0x0b); // end function
+}
+
+function emitTypes(use payload: Buffer<Byte>) {
+    writeUnsigned(use payload, coreInvokeArgumentLimit() + 1);
+    let count = 0;
+    while (count <= coreInvokeArgumentLimit()) {
+        appendByte(use payload, 0x60); // function type
+        writeUnsigned(use payload, count);
+        let index = 0;
+        while (index < count) {
+            appendByte(use payload, 0x7e);
+            index = index + 1;
+        }
+        writeUnsigned(use payload, 1);
+        appendByte(use payload, 0x7e);
+        count = count + 1;
+    }
+}
+
+function exportCount(view program: CoreProgram) -> i64 {
+    if (program.moduleExportCount() === 0) { return 1; }
+    return program.moduleExportCount();
+}
+
+function emitSignatures(use payload: Buffer<Byte>, view program: CoreProgram, entries: i64) {
+    const count = exportCount(view program);
+    writeUnsigned(use payload, entries + count);
+    let index = 0;
+    while (index < entries) {
+        writeUnsigned(use payload, coreInvokeArgumentLimit());
+        index = index + 1;
+    }
+    index = 0;
+    while (index < count) {
+        let parameters = 0;
+        if (program.moduleExportCount() > 0) { parameters = program.moduleExport(index).parameters; }
+        writeUnsigned(use payload, parameters);
+        index = index + 1;
+    }
+}
+
+function emitExports(use payload: Buffer<Byte>, view program: CoreProgram, entries: i64) {
+    const count = exportCount(view program);
+    writeUnsigned(use payload, count + 1);
+    writeName(use payload, Bytes("memory"));
+    appendByte(use payload, 2); // memory export
+    writeUnsigned(use payload, 0);
+    let index = 0;
+    while (index < count) {
+        let name = Bytes("run");
+        if (program.moduleExportCount() > 0) { name = program.moduleExport(index).name; }
+        writeName(use payload, name);
+        appendByte(use payload, 0); // function export
+        writeUnsigned(use payload, entries + index);
+        index = index + 1;
+    }
+}
+
+function appendSection(use module: Buffer<Byte>, use payload: Buffer<Byte>, section: i64) {
+    appendByte(use module, section);
+    writeSized(use module, use payload);
+    clearBuffer(use payload);
+}
+
+function writeCode(use payload: Buffer<Byte>, use scratch: Buffer<Byte>, view program: CoreProgram, view blocks: CoreBlocks,
+    view entries: List<i64>) -> i64 {
+    const internal = entries.length() + 1;
+    const exports = exportCount(view program);
+    writeUnsigned(use payload, internal + exports);
+    let index = 0;
+    let start = 0;
+    while (index < internal) {
+        let limit = blocks.count();
+        if (index < entries.length()) { limit = blocks.blockAt(entries.at(index)); }
+        const span = FunctionBlocks { first: start, limit: limit };
+        const unsupported = emitFunction(use scratch, view program, view blocks, view entries, span);
+        if (unsupported >= 0) { return unsupported; }
+        writeSized(use payload, use scratch);
+        clearBuffer(use scratch);
+        start = limit;
+        index = index + 1;
+    }
+    index = 0;
+    while (index < exports) {
+        let target = 0;
+        let parameters = 0;
+        if (program.moduleExportCount() > 0) {
+            const entry = program.moduleExport(index);
+            target = functionAt(view entries, entry.entry);
+            parameters = entry.parameters;
+        }
+        emitExportFunction(use scratch, target, parameters);
+        writeSized(use payload, use scratch);
+        clearBuffer(use scratch);
+        index = index + 1;
+    }
+    return -1;
+}
+
+export function publishWasm(view program: CoreProgram, view entries: List<i64>, output: Bytes, json: bool,
+    stage: CoreCheckStage) -> bool {
+    let names = 0;
+    let index = 0;
+    while (index < program.moduleExportCount()) {
+        const entry = program.moduleExport(index);
+        if (!entry.scalarSignature || entry.parameters > coreArgumentLimit()) {
+            return rejectCoreInstruction(stage, entry.entry, Bytes("WebAssembly exports require i64 parameters and an i64 result"), Bytes("TARGET006"), json);
+        }
+        if (entry.name === Bytes("memory")) {
+            return rejectCoreInstruction(stage, entry.entry, Bytes("WebAssembly reserves the export name 'memory'"), Bytes("TARGET006"), json);
+        }
+        names = names + byteLength(entry.name);
+        index = index + 1;
+    }
+    if (program.moduleExportCount() > 0 && instructionOperation(program.opcode(0)) !== CoreOperation.Halt) {
+        return rejectCoreInstruction(stage, 0, Bytes("WebAssembly with named exports requires a declaration-only entry source"), Bytes("TARGET006"), json);
+    }
+    const blocks: CoreBlocks = buildCoreBlocks(view program, view entries);
+    let longest = 0;
+    let start = 0;
+    index = 0;
+    while (index <= entries.length()) {
+        let end = program.instructionCount();
+        if (index < entries.length()) { end = entries.at(index); }
+        if (end <= start) {
+            return rejectCoreInstruction(stage, end, Bytes("WebAssembly requires nonempty, ordered Core function bodies"), Bytes("TARGET006"), json);
+        }
+        if (end - start > longest) { longest = end - start; }
+        start = end;
+        index = index + 1;
+    }
+    // Includes each instruction, its dispatch encoding, and the per-function
+    // local declarations, parameter copies, and export wrapper.
+    const capacity = program.instructionCount() * 64 + (entries.length() + exportCount(view program) + 2) * 128 + names;
+    if (capacity > 4294967295i64) {
+        return rejectCoreInstruction(stage, -1, Bytes("WebAssembly module exceeds the binary size limit"), Bytes("TARGET006"), json);
+    }
+    const module = Buffer.bytes(capacity);
+    const payload = Buffer.bytes(capacity);
+    const scratch = Buffer.bytes(longest * 64 + 128);
+    appendBytes(use module, Bytes("\0asm"));
+    appendByte(use module, 1);
+    appendByte(use module, 0);
+    appendByte(use module, 0);
+    appendByte(use module, 0);
+    emitTypes(use payload);
+    appendSection(use module, use payload, 1);
+    const internal = entries.length() + 1;
+    emitSignatures(use payload, view program, internal);
+    appendSection(use module, use payload, 3);
+    const pages = coreMemoryCells() * coreSlotBytes() / 65536;
+    writeUnsigned(use payload, 1);
+    appendByte(use payload, 1); // minimum and maximum
+    writeUnsigned(use payload, pages);
+    writeUnsigned(use payload, pages);
+    appendSection(use module, use payload, 5);
+    emitExports(use payload, view program, internal);
+    appendSection(use module, use payload, 7);
+    const unsupported = writeCode(use payload, use scratch, view program, view blocks, view entries);
+    if (unsupported >= 0) {
+        return rejectCoreInstruction(stage, unsupported, Bytes("operation or control edge unavailable in the WebAssembly backend"), Bytes("TARGET006"), json);
+    }
+    appendSection(use module, use payload, 10);
+    const image = createWasmImage(give module);
+    return publishImage(give image, output, json, 420); // 0644
+}
