@@ -1,0 +1,276 @@
+import { appendByte, appendBytes, byteLength, freeze } from "std/bytes";
+import { decodeUtf8, isUnicodeWhitespace, utf8ScalarWidth } from "std/string";
+import { TextDraft } from "aila-ui";
+import { AilaDomDocumentVisitor, AilaDomEventDocument, HtmlDocument } from "web-engine";
+
+export enum FormEdit { Insert, SelectAll, Previous, Next, LineStart, LineEnd, Backspace, Delete, Cut, Preedit, EndComposition }
+enum NoticeMode { Normal, Strict }
+
+record FormValues {
+    name: Bytes;
+    notes: Bytes;
+    search: Bytes;
+    notify: bool;
+    mode: NoticeMode;
+    priority: i64;
+}
+
+record FormSlots {
+    name: i64; notes: i64; search: i64; notify: i64; normal: i64; strict: i64; priority: i64;
+    save: i64; cancel: i64; status: i64;
+}
+
+export class FieldCursor {
+    node: i64;
+    offset: i64;
+    first: i64;
+    last: i64;
+
+    init(node: i64, offset: i64, first: i64, last: i64) {
+        self.node = node;
+        self.offset = offset;
+        self.first = first;
+        self.last = last;
+    }
+
+    public method node(view self) -> i64 { return self.node; }
+    public method offset(view self) -> i64 { return self.offset; }
+    public method first(view self) -> i64 { return self.first; }
+    public method last(view self) -> i64 { return self.last; }
+}
+
+class FirstChild {
+    parent: i64;
+    child: i64;
+
+    init(parent: i64) { self.parent = parent; self.child = -1; }
+
+    public method visit(use self, view document: HtmlDocument) io { self.child = document.firstChild(self.parent); }
+    public method slot(view self) -> i64 { return self.child; }
+}
+impl AilaDomDocumentVisitor for FirstChild;
+
+function slotFor(view document: AilaDomEventDocument, prefix: Bytes, suffix: Bytes) -> i64 {
+    const selector = Buffer.bytes(byteLength(prefix) + byteLength(suffix) + 2);
+    appendByte(use selector, 35); // #
+    appendBytes(use selector, prefix);
+    appendByte(use selector, 45); // -
+    appendBytes(use selector, suffix);
+    const node = document.select(freeze(give selector));
+    if (!document.valid(view node)) { throw -2; }
+    return node.slot();
+}
+
+function formSlots(view document: AilaDomEventDocument, prefix: Bytes) -> FormSlots {
+    const status = new FirstChild(slotFor(view document, prefix, Bytes("status")));
+    document.visitDocument(use status);
+    if (status.slot() < 0) { throw -2; }
+    return FormSlots { name: slotFor(view document, prefix, Bytes("name")), notes: slotFor(view document, prefix, Bytes("notes")),
+        search: slotFor(view document, prefix, Bytes("search")), notify: slotFor(view document, prefix, Bytes("notify")),
+        normal: slotFor(view document, prefix, Bytes("normal")), strict: slotFor(view document, prefix, Bytes("strict")),
+        priority: slotFor(view document, prefix, Bytes("priority")), save: slotFor(view document, prefix, Bytes("save")),
+        cancel: slotFor(view document, prefix, Bytes("cancel")), status: status.slot() };
+}
+
+function priorityText(value: i64) -> Bytes {
+    if (value === 10) { return Bytes("10"); }
+    const result = Buffer.bytes(1);
+    appendByte(use result, 48 + value);
+    return freeze(give result);
+}
+
+function hasName(value: Bytes) -> bool {
+    const name = decodeUtf8(value);
+    let offset = 0;
+    while (offset < name.byteLength()) {
+        const scalar = name.scalarAt(offset);
+        if (!isUnicodeWhitespace(scalar)) { return true; }
+        offset = offset + utf8ScalarWidth(scalar);
+    }
+    return false;
+}
+
+function applyEdit(use field: TextDraft, action: FormEdit, text: Bytes, parameter: i64, extend: bool) {
+    if (action === FormEdit.Insert) { (use field).endComposition(); (use field).insert(text); }
+    else if (action === FormEdit.Preedit) { (use field).preedit(text, parameter); }
+    else if (action === FormEdit.EndComposition) { (use field).endComposition(); }
+    else if (action === FormEdit.SelectAll) { (use field).selectAll(); }
+    else if (action === FormEdit.Previous) { (use field).move(-1, extend); }
+    else if (action === FormEdit.Next) { (use field).move(1, extend); }
+    else if (action === FormEdit.LineStart) { (use field).moveLineEdge(false, extend); }
+    else if (action === FormEdit.LineEnd) { (use field).moveLineEdge(true, extend); }
+    else if (action === FormEdit.Cut) { (use field).deleteSelection(); }
+    else { (use field).deleteGrapheme(action === FormEdit.Backspace); }
+}
+
+function publishText(use field: TextDraft, use document: AilaDomEventDocument, slot: i64,
+    action: FormEdit, text: Bytes, parameter: i64, extend: bool) {
+    applyEdit(use field, action, text, parameter, extend);
+    const node = document.reference(slot);
+    (use document).setTextControlValue(view node, field.visibleText());
+}
+
+function cursorFor(view field: TextDraft, slot: i64) -> FieldCursor {
+    let first = field.first();
+    let last = field.last();
+    if (field.composing()) {
+        first = field.visibleCursor();
+        last = first;
+    }
+    return new FieldCursor(slot, field.visibleCursor(), first, last);
+}
+
+export class DemoForm {
+    slots: FormSlots;
+    name: TextDraft;
+    notes: TextDraft;
+    search: TextDraft;
+    notify: bool;
+    mode: NoticeMode;
+    priority: i64;
+    saved: FormValues;
+
+    init(view document: AilaDomEventDocument, prefix: Bytes, name: Bytes) {
+        self.slots = formSlots(view document, prefix);
+        self.name = new TextDraft(name, 384, false);
+        self.notes = new TextDraft(Bytes(""), 2048, true);
+        self.search = new TextDraft(Bytes(""), 384, false);
+        self.notify = false;
+        self.mode = NoticeMode.Normal;
+        self.priority = 5;
+        self.saved = FormValues { name: name, notes: Bytes(""), search: Bytes(""), notify: false, mode: NoticeMode.Normal, priority: 5 };
+    }
+
+    public method appendFocusTargets(view self, use output: List<i64>) {
+        (use output).append(self.slots.name);
+        (use output).append(self.slots.notes);
+        (use output).append(self.slots.search);
+        (use output).append(self.slots.notify);
+        (use output).append(self.slots.normal);
+        (use output).append(self.slots.strict);
+        (use output).append(self.slots.priority);
+        (use output).append(self.slots.save);
+        (use output).append(self.slots.cancel);
+    }
+
+    public method textSlot(view self, slot: i64) -> bool {
+        return slot === self.slots.name || slot === self.slots.notes || slot === self.slots.search;
+    }
+
+    public method contains(view self, slot: i64) -> bool {
+        return self.textSlot(slot) || slot === self.slots.notify || slot === self.slots.normal || slot === self.slots.strict
+            || slot === self.slots.priority || slot === self.slots.save || slot === self.slots.cancel;
+    }
+
+    public method tabEligible(view self, slot: i64) -> bool {
+        if (slot === self.slots.normal) { return self.mode === NoticeMode.Normal; }
+        if (slot === self.slots.strict) { return self.mode === NoticeMode.Strict; }
+        return true;
+    }
+
+    public method selection(view self, slot: i64) -> Bytes {
+        if (slot === self.slots.name) { return self.name.selection(); }
+        if (slot === self.slots.notes) { return self.notes.selection(); }
+        if (slot === self.slots.search) { return self.search.selection(); }
+        return Bytes("");
+    }
+
+    public method caret(view self, slot: i64) -> FieldCursor {
+        if (slot === self.slots.name) { return cursorFor(view self.name, slot); }
+        if (slot === self.slots.notes) { return cursorFor(view self.notes, slot); }
+        if (slot === self.slots.search) { return cursorFor(view self.search, slot); }
+        return new FieldCursor(-1, 0, 0, 0);
+    }
+
+    public method edit(use self, use document: AilaDomEventDocument, slot: i64,
+        action: FormEdit, text: Bytes, parameter: i64, extend: bool) {
+        if (slot === self.slots.name) { publishText(use self.name, use document, slot, action, text, parameter, extend); }
+        else if (slot === self.slots.notes) { publishText(use self.notes, use document, slot, action, text, parameter, extend); }
+        else if (slot === self.slots.search) { publishText(use self.search, use document, slot, action, text, parameter, extend); }
+    }
+
+    method status(view self, use document: AilaDomEventDocument, message: Bytes) {
+        const node = document.reference(self.slots.status);
+        (use document).setCharacterData(view node, message);
+    }
+
+    method setMode(use self, use document: AilaDomEventDocument, mode: NoticeMode) {
+        self.mode = mode;
+        const normal = document.reference(self.slots.normal);
+        const strict = document.reference(self.slots.strict);
+        (use document).setInputChecked(view normal, mode === NoticeMode.Normal);
+        (use document).setInputChecked(view strict, mode === NoticeMode.Strict);
+    }
+
+    method setPriority(use self, use document: AilaDomEventDocument, value: i64) {
+        if (value < 0 || value > 10) { return; }
+        self.priority = value;
+        const node = document.reference(self.slots.priority);
+        (use document).setAttribute(view node, Bytes("value"), priorityText(value));
+    }
+
+    method cancel(use self, use document: AilaDomEventDocument) {
+        (use self.name).reset(self.saved.name);
+        (use self.notes).reset(self.saved.notes);
+        (use self.search).reset(self.saved.search);
+        self.notify = self.saved.notify;
+        const name = document.reference(self.slots.name);
+        const notes = document.reference(self.slots.notes);
+        const search = document.reference(self.slots.search);
+        const notify = document.reference(self.slots.notify);
+        (use document).setTextControlValue(view name, self.name.value());
+        (use document).setAttribute(view name, Bytes("aria-invalid"), Bytes("false"));
+        (use document).setTextControlValue(view notes, self.notes.value());
+        (use document).setTextControlValue(view search, self.search.value());
+        (use document).setInputChecked(view notify, self.notify);
+        (use self).setMode(use document, self.saved.mode);
+        (use self).setPriority(use document, self.saved.priority);
+        self.status(use document, Bytes("Изменения отменены"));
+    }
+
+    method save(use self, use document: AilaDomEventDocument) io {
+        const name = document.reference(self.slots.name);
+        if (!hasName(self.name.value())) {
+            (use document).setAttribute(view name, Bytes("aria-invalid"), Bytes("true"));
+            self.status(use document, Bytes("Укажите название"));
+            (use document).focus(view name, true);
+            return;
+        }
+        (use document).setAttribute(view name, Bytes("aria-invalid"), Bytes("false"));
+        self.saved = FormValues { name: self.name.value(), notes: self.notes.value(), search: self.search.value(),
+            notify: self.notify, mode: self.mode, priority: self.priority };
+        self.status(use document, Bytes("Сохранено"));
+    }
+
+    public method activate(use self, use document: AilaDomEventDocument, slot: i64, sliderValue: i64) io {
+        if (slot === self.slots.save) { (use self).save(use document); }
+        else if (slot === self.slots.cancel) { (use self).cancel(use document); }
+        else if (slot === self.slots.notify) {
+            self.notify = !self.notify;
+            const node = document.reference(slot);
+            (use document).setInputChecked(view node, self.notify);
+        } else if (slot === self.slots.normal) { (use self).setMode(use document, NoticeMode.Normal); }
+        else if (slot === self.slots.strict) { (use self).setMode(use document, NoticeMode.Strict); }
+        else if (slot === self.slots.priority) { (use self).setPriority(use document, sliderValue); }
+    }
+
+    public method keyboardActivate(use self, use document: AilaDomEventDocument, slot: i64, enter: bool) io {
+        if (enter && slot === self.slots.notes) { (use self).edit(use document, slot, FormEdit.Insert, Bytes("\n"), 0, false); }
+        else if (enter && (slot === self.slots.name || slot === self.slots.search)) { (use self).save(use document); }
+        else if (!self.textSlot(slot)) { (use self).activate(use document, slot, self.priority); }
+    }
+
+    public method step(use self, use document: AilaDomEventDocument, slot: i64, direction: i64) -> bool io {
+        if (slot === self.slots.priority) {
+            (use self).setPriority(use document, self.priority + direction);
+        } else if (slot === self.slots.normal || slot === self.slots.strict) {
+            let mode = NoticeMode.Normal;
+            let next = self.slots.normal;
+            if (self.mode === NoticeMode.Normal) { mode = NoticeMode.Strict; next = self.slots.strict; }
+            (use self).setMode(use document, mode);
+            const node = document.reference(next);
+            (use document).focus(view node, true);
+        } else { return false; }
+        return true;
+    }
+}

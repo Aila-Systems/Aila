@@ -39,12 +39,39 @@ export function attachAilaActions(root, exports) {
     return () => listeners.abort();
 }
 
+export function attachAilaThemes(root, exports) {
+    const listeners = new AbortController();
+    const selector = "button[data-aila-theme-choice][data-aila-theme-id]";
+    const options = { signal: listeners.signal };
+    for (const menu of root.querySelectorAll("[data-aila-theme-menu]")) {
+        const select = exports[menu.dataset.ailaThemeMenu];
+        if (typeof select !== "function") throw new Error(`Unbound Aila theme menu ${menu.id}`);
+        menu.addEventListener("pointerdown", (event) => {
+            if (event.target.closest(selector)) event.preventDefault();
+        }, options);
+        menu.addEventListener("click", (event) => {
+            const button = event.target.closest(selector);
+            if (!button || !menu.contains(button) || button.matches(":disabled")) return;
+            const index = Number(button.dataset.ailaThemeChoice);
+            if (!Number.isSafeInteger(index) || index < 0 || select(BigInt(index)) !== BigInt(index)) return;
+            root.dataset.ailaTheme = button.dataset.ailaThemeId;
+            for (const choice of menu.querySelectorAll(selector)) {
+                choice.setAttribute("aria-pressed", String(choice === button));
+            }
+        }, options);
+    }
+    return () => listeners.abort();
+}
+
 if (typeof document !== "undefined" && document.documentElement.dataset.ailaModule) {
     const root = document.documentElement;
     const exports = await loadAilaModule(root.dataset.ailaModule);
-    const close = attachAilaActions(root, exports);
+    const closeActions = attachAilaActions(root, exports);
+    const closeThemes = attachAilaThemes(root, exports);
     window.addEventListener("pagehide", (event) => {
-        if (!event.persisted) close();
+        if (event.persisted) return;
+        closeActions();
+        closeThemes();
     });
     root.dataset.ailaReady = "true";
 }

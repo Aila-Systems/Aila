@@ -131,6 +131,48 @@ def check_demo(page):
         page.mouse("mouseReleased", *location, False)
         page.expect(expected, output)
     print("PASS Aila UI catalog command, disabled control and offline update")
+    check_themes(page)
+
+
+def check_themes(page):
+    root_theme = "document.documentElement.dataset.ailaTheme"
+    choices = page.evaluate("""
+        [...document.querySelectorAll('#theme-picker button')].map(button => button.dataset.ailaThemeId)
+    """)
+    assert choices == [
+        "w7", "w10-light", "w10-dark", "w11-light", "w11-dark",
+        "halo-light", "halo-dark", "blue", "gtk4", "kde", "macos",
+    ]
+    page.evaluate("document.getElementById('draft-a-name').focus()")
+    page.call("Input.insertText", text="Тест")
+    draft = "document.getElementById('draft-a-name').value"
+    focused = "document.activeElement.id"
+    text = page.evaluate(draft)
+    assert "Тест" in text, text
+    states = []
+    for theme in [*choices, "w7"]:
+        selector = json.dumps(f'[data-aila-theme-id="{theme}"]')
+        element = f"document.querySelector({selector})"
+        location = page.evaluate(f"""
+            (() => {{ const r = {element}.getBoundingClientRect();
+                     return [r.left + r.width / 2, r.top + r.height / 2]; }})()
+        """)
+        page.mouse("mousePressed", *location, True)
+        page.mouse("mouseReleased", *location, False)
+        page.expect(theme, root_theme)
+        page.expect("true", f"{element}.getAttribute('aria-pressed')")
+        page.expect(text, draft)
+        page.expect("draft-a-name", focused)
+        states.append(page.evaluate("""
+            (() => {
+                const root = getComputedStyle(document.documentElement);
+                const header = getComputedStyle(document.querySelector('.header'));
+                const button = getComputedStyle(document.querySelector('#theme-picker button'));
+                return [root.backgroundColor, root.color, header.backgroundColor, button.borderRadius].join(' ');
+            })()
+        """))
+    assert len(set(states)) == 11 and states[0] == states[-1], states
+    print("PASS 11 offline themes, live style refresh and draft/focus round trip")
 
 
 def run(browser, url, work, demo):
@@ -154,10 +196,17 @@ def run(browser, url, work, demo):
                 page.call("Runtime.enable")
                 page.call("Page.enable")
                 page.call("Network.enable")
-                page.call("Page.navigate", url=url)
                 if demo:
-                    check_demo(page)
+                    for factor in (1, 1.5):
+                        page.call("Network.emulateNetworkConditions", offline=False,
+                                  latency=0, downloadThroughput=-1, uploadThroughput=-1)
+                        page.call("Emulation.setDeviceMetricsOverride", width=860, height=900,
+                                  deviceScaleFactor=factor, mobile=False)
+                        page.call("Page.navigate", url=url)
+                        check_demo(page)
+                        print(f"PASS catalog at {factor * 100:.0f}%")
                 else:
+                    page.call("Page.navigate", url=url)
                     check_drag(page)
         finally:
             process.terminate()
