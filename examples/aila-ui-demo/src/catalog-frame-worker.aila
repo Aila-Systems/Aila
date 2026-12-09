@@ -36,7 +36,7 @@ function disposeQueue(use queue: JobQueue) {
 
 record PaintJob {
     input: i64; domBytes: i64; cssBytes: i64; identityBytes: i64;
-    epoch: i64; revision: i64; request: i64;
+    epoch: i64; revision: i64; contentRevision: i64; request: i64;
     width: i64; height: i64; pixelWidth: i64; pixelHeight: i64; scaleTop: i64; scaleBottom: i64;
     output: i64; outputLimit: i64; gpu: bool; fontRequests: i64; fontReplies: i64; completion: i64;
 }
@@ -44,7 +44,8 @@ record PaintJob {
 function readPaintJob(use packet: Buffer<Byte>) -> PaintJob {
     return PaintJob { input: bufferI64(use packet, 0), domBytes: bufferI64(use packet, 8),
         cssBytes: bufferI64(use packet, 16), identityBytes: bufferI64(use packet, 24), epoch: bufferI64(use packet, 32),
-        revision: bufferI64(use packet, 40), request: bufferI64(use packet, 48), width: bufferI64(use packet, 56),
+        revision: bufferI64(use packet, 40), contentRevision: bufferI64(use packet, 128),
+        request: bufferI64(use packet, 48), width: bufferI64(use packet, 56),
         height: bufferI64(use packet, 64), pixelWidth: bufferI64(use packet, 72), pixelHeight: bufferI64(use packet, 80),
         scaleTop: bufferI64(use packet, 88), scaleBottom: bufferI64(use packet, 96), output: bufferI64(use packet, 104),
         outputLimit: bufferI64(use packet, 112), gpu: bufferI64(use packet, 120) === 1, fontRequests: bufferI64(use packet, 136),
@@ -67,7 +68,7 @@ function renderGpu(job: PaintJob, use surface: DemoSurface, use commands: GpuFra
 record FrameChrome { height: i64; menu: bool; title: Bytes; }
 
 record PaintKey {
-    epoch: i64; revision: i64; width: i64; height: i64; pixelWidth: i64; pixelHeight: i64;
+    epoch: i64; revision: i64; contentRevision: i64; width: i64; height: i64; pixelWidth: i64; pixelHeight: i64;
     scaleTop: i64; scaleBottom: i64; chrome: FrameChrome;
 }
 
@@ -82,21 +83,37 @@ function readChrome(use packet: Buffer<Byte>, received: i64) -> FrameChrome {
 }
 
 function paintKey(job: PaintJob, chrome: FrameChrome) -> PaintKey {
-    return PaintKey { epoch: job.epoch, revision: job.revision, width: job.width, height: job.height,
+    return PaintKey { epoch: job.epoch, revision: job.revision, contentRevision: job.contentRevision, width: job.width, height: job.height,
         pixelWidth: job.pixelWidth, pixelHeight: job.pixelHeight, scaleTop: job.scaleTop, scaleBottom: job.scaleBottom,
         chrome: chrome };
 }
 
-function samePaintKey(left: PaintKey, right: PaintKey) -> bool {
-    return left.epoch === right.epoch && left.revision === right.revision && left.width === right.width
+function samePaintSurface(left: PaintKey, right: PaintKey) -> bool {
+    return left.epoch === right.epoch && left.contentRevision === right.contentRevision && left.width === right.width
         && left.height === right.height && left.pixelWidth === right.pixelWidth && left.pixelHeight === right.pixelHeight
         && left.scaleTop === right.scaleTop && left.scaleBottom === right.scaleBottom
         && left.chrome.height === right.chrome.height && left.chrome.menu === right.chrome.menu
         && left.chrome.title === right.chrome.title;
 }
 
+function samePaintKey(left: PaintKey, right: PaintKey) -> bool {
+    return left.revision === right.revision && samePaintSurface(left, right);
+}
+
+function advancesPaintStyle(previous: PaintKey, next: PaintKey) -> bool {
+    return next.revision > previous.revision && next.contentRevision > 0 && samePaintSurface(previous, next);
+}
+
+function readJobDocument(use input: LayoutInputReader, job: PaintJob) -> HtmlDocument {
+    const limits = domSnapshotLimits(layoutInputNodeLimit(), 65536, 1048576, layoutInputDomCapacity());
+    const document = readHtmlDocumentSnapshot(use input, limits);
+    if (document.styleRevision() !== job.revision || document.layoutContentRevision() !== job.contentRevision) { throw -116; }
+    return give document;
+}
+
 class CatalogPaint {
     key: PaintKey;
+    css: Bytes;
     document: HtmlDocument;
     identity: WorkerLayoutIdentity;
     surface: DemoSurface;
@@ -108,11 +125,10 @@ class CatalogPaint {
     geometry: Buffer<Byte>;
 
     init(job: PaintJob, chrome: FrameChrome) {
-        const limits = domSnapshotLimits(layoutInputNodeLimit(), 65536, 1048576, layoutInputDomCapacity());
         const input = new LayoutInputReader(job.input, frameTimeout(), job.domBytes);
-        const document = readHtmlDocumentSnapshot(use input, limits);
-        if (document.styleRevision() !== job.revision) { throw -116; }
+        const document = readJobDocument(use input, job);
         const css = (use input).readCss(job.cssBytes, layoutInputDomCapacity());
+        self.css = css;
         const generations = (use input).readIdentity(job.identityBytes, job.epoch, job.revision, document.count());
         self.identity = new WorkerLayoutIdentity(job.epoch, job.revision, document.count(), generations);
         const surface = new DemoSurface(css, document.count(), job.width, job.height);
@@ -136,6 +152,25 @@ class CatalogPaint {
 
     public method checkRetained(use self, key: PaintKey) io {
         if (!samePaintKey(self.key, key) || !(use self.surface).retainedFontsAreCurrent()) { throw -116; }
+    }
+
+    public method restage(use self, job: PaintJob, key: PaintKey) io {
+        if (!advancesPaintStyle(self.key, key) || !(use self.surface).retainedFontsAreCurrent()) { throw -116; }
+        const input = new LayoutInputReader(job.input, frameTimeout(), job.domBytes);
+        const document = readJobDocument(use input, job);
+        if (document.count() !== self.document.count() || (use input).readCss(job.cssBytes, layoutInputDomCapacity()) !== self.css) {
+            throw -116;
+        }
+        const generations = (use input).readIdentity(job.identityBytes, job.epoch, job.revision, document.count());
+        const identity = new WorkerLayoutIdentity(job.epoch, job.revision, document.count(), generations);
+        let slot = 0;
+        while (slot < document.count()) {
+            if (identity.generation(slot) !== self.identity.generation(slot)) { throw -116; }
+            slot = slot + 1;
+        }
+        self.document = give document;
+        self.identity = give identity;
+        self.key = key;
     }
 
     public method draw(use self, job: PaintJob, use packet: Buffer<Byte>) -> Publication io {
@@ -214,8 +249,8 @@ function receiveRetainedFrame(view receiver: JobReceiver, use packet: Buffer<Byt
     return available;
 }
 
-// This task owns one otherwise immutable DOM and layout. Only scroll and
-// caret state transit on a hit. Closing the queue wakes the idle task.
+// The task keeps geometry across scroll, caret and paint-only restyles.
+// Closing the queue wakes the idle task.
 export function retainedCatalogTask(bootstrap: i64) -> i64 {
     const receiver = new JobReceiver(bootstrap);
     const packet = Buffer.bytes(bootstrapCapacity());
@@ -236,8 +271,9 @@ export function retainedCatalogTask(bootstrap: i64) -> i64 {
             const job = readPaintJob(use packet);
             let next = failedPublication(-5);
             try {
-                if (job.input !== 0) { throw -74; }
-                (use paint).checkRetained(paintKey(job, readChrome(use packet, received)));
+                const nextKey = paintKey(job, readChrome(use packet, received));
+                if (job.input !== 0) { (use paint).restage(job, nextKey); }
+                else { (use paint).checkRetained(nextKey); }
                 next = (use paint).draw(job, use packet);
             } catch (error) { next = failedPublication(error); }
             completePaint(job, next);
@@ -266,6 +302,7 @@ class CatalogFrameWorker {
     retryOneShot: bool;
     retainedFrames: i64;
     retainedKey: PaintKey;
+    acceptedKey: PaintKey;
     sendBootstrap: JobSender;
     receiveCompletion: JobReceiver;
     request: Buffer<Byte>;
@@ -273,6 +310,7 @@ class CatalogFrameWorker {
     binary: BinaryWriter;
     epoch: i64;
     revision: i64;
+    contentRevision: i64;
     width: i64;
     height: i64;
     pixelWidth: i64;
@@ -315,6 +353,7 @@ class CatalogFrameWorker {
         self.bootstrap = give bootstrap;
         self.epoch = 0;
         self.revision = -1;
+        self.contentRevision = 0;
         self.width = 0;
         self.height = 0;
         self.pixelWidth = 0;
@@ -330,8 +369,9 @@ class CatalogFrameWorker {
         self.retentionRenewal = false;
         self.retryOneShot = false;
         self.retainedFrames = 0;
-        self.retainedKey = PaintKey { epoch: 0, revision: -1, width: 0, height: 0, pixelWidth: 0, pixelHeight: 0,
+        self.retainedKey = PaintKey { epoch: 0, revision: -1, contentRevision: 0, width: 0, height: 0, pixelWidth: 0, pixelHeight: 0,
             scaleTop: 1, scaleBottom: 1, chrome: FrameChrome { height: 0, menu: false, title: Bytes("") } };
+        self.acceptedKey = self.retainedKey;
     }
 
     public method retainedQueue(view self) -> i64 { return self.retained.id(); }
@@ -372,10 +412,13 @@ class CatalogFrameWorker {
     }
 
     method currentKey(view self) -> PaintKey {
-        return PaintKey { epoch: self.epoch, revision: self.revision, width: self.width, height: self.height,
+        return PaintKey { epoch: self.epoch, revision: self.revision, contentRevision: self.contentRevision,
+            width: self.width, height: self.height,
             pixelWidth: self.pixelWidth, pixelHeight: self.pixelHeight, scaleTop: self.scaleTop, scaleBottom: self.scaleBottom,
             chrome: FrameChrome { height: self.frameHeight, menu: self.frameMenu === 1, title: self.frameTitle } };
     }
+
+    public method acceptPublication(use self) { self.acceptedKey = (view self).currentKey(); }
 
     public method setChrome(use self, height: i64, title: Bytes, menu: bool) {
         if (height < 0 || (height === 0 && (byteLength(title) !== 0 || menu))
@@ -394,12 +437,14 @@ class CatalogFrameWorker {
     public method stage(use self, view document: HtmlDocument, css: Bytes, epoch: i64) io {
         if (self.disposed) { throw -9; }
         const revision = document.styleRevision();
+        const contentRevision = document.layoutContentRevision();
         // CatalogFrames keeps the same stylesheet for the life of this worker.
-        if (self.epoch === epoch && self.revision === revision) { return; }
+        if (self.epoch === epoch && self.revision === revision && self.contentRevision === contentRevision) { return; }
         self.revision = -1;
         (use self.input).stageLive(view document, css, epoch);
         self.epoch = epoch;
         self.revision = revision;
+        self.contentRevision = contentRevision;
     }
 
     public method viewport(use self, width: i64, height: i64, pixelWidth: i64, pixelHeight: i64, top: i64, bottom: i64) {
@@ -442,7 +487,7 @@ class CatalogFrameWorker {
         (view self.binary).writeI64(use self.request, output);
         (view self.binary).writeI64(use self.request, limit);
         (view self.binary).writeI64(use self.request, i64(gpu));
-        (view self.binary).writeI64(use self.request, 0);
+        (view self.binary).writeI64(use self.request, self.contentRevision);
         (view self.binary).writeI64(use self.request, self.fonts.requestId());
         (view self.binary).writeI64(use self.request, self.fonts.replyId());
         (view self.binary).writeI64(use self.request, self.completion.id());
@@ -503,7 +548,7 @@ class CatalogFrameWorker {
     }
 
     method drawRetained(use self, id: i64, output: i64, limit: i64, gpu: bool, key: PaintKey) -> i64 io {
-        const reuse = self.retainedFrames > 0;
+        const reuse = self.retainedFrames > 0 && samePaintKey(self.retainedKey, key);
         (use self).packRequest(id, output, limit, gpu, reuse);
         checkStatus((use self.sendRetained).trySendFrom(use self.request));
         self.retentionBusy = true;
@@ -542,11 +587,14 @@ class CatalogFrameWorker {
         self.retryOneShot = false;
         clearBuffer(use self.result);
         const key = (view self).currentKey();
-        if (self.retainedFrames > 0 && !samePaintKey(self.retainedKey, key)) {
+        if (self.retainedFrames > 0 && !samePaintKey(self.retainedKey, key) && !advancesPaintStyle(self.retainedKey, key)) {
             self.retentionRenewal = true;
         }
+        // A single publication can be a transient resize or document state.
+        // Wait for a compatible request before keeping its buffers alive.
+        const keep = self.retainedFrames > 0 || samePaintKey(self.acceptedKey, key) || advancesPaintStyle(self.acceptedKey, key);
         let frameBytes = 0;
-        if (self.retentionActive && !self.retentionRenewal) {
+        if (self.retentionActive && !self.retentionRenewal && keep) {
             frameBytes = (use self).drawRetained(id, output, limit, gpu, key);
         } else { frameBytes = (use self).drawOnce(id, output, limit, gpu); }
         const geometry = bufferI64(use self.result, 24);
@@ -654,6 +702,7 @@ export class CatalogFrames {
         else { hitsReady = (use self.reader).publishStaged(self.request, self.nextRevision, 1); }
         if (!hitsReady || !(use self.layout).publishStaged(self.request, self.nextRevision, 1)) { throw -74; }
         (use self.layout).setScrollOffset(-1, 0.0, self.stagedScrollY);
+        (use self.worker).acceptPublication();
         self.publishedRevision = self.nextRevision;
         self.publishedGpu = self.stagedGpu;
         self.scrollY = self.stagedScrollY;
