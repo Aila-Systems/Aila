@@ -1,0 +1,165 @@
+import { BinaryWriter } from "std/binary";
+import { appendBufferRange, bufferI64, bufferLength, clearBuffer } from "std/bytes";
+import { Reader, readSome } from "std/stream";
+import { domHandleStride } from "../dom/document.aila";
+import { paintFixed, paintHitPointValid } from "./geometry.aila";
+
+// WPHITMAP uses little-endian i64 words: magic, version, byte length,
+// request, document epoch, revision, slot count, hit count. Each hit has
+// slot, generation, left, top, right, bottom in paint order. Rectangles
+// are clipped to the viewport in signed 16.16 CSS pixels, with open ends.
+function hitMagic() -> i64 { return 5782988420922495063i64; }
+function hitHeaderBytes() -> i64 { return 64; }
+function hitStride() -> i64 { return 48; }
+function hitCoordinateLimit() -> i64 { return 1073741824; }
+
+export function paintHitMapLength(count: i64) -> i64 { return hitHeaderBytes() + count * hitStride(); }
+
+export function validPaintHitNode(slot: i64, generation: i64, slotCount: i64) -> bool {
+    return slot >= 0 && slot < slotCount && generation > 0 && generation <= 9223372036854775807i64 / domHandleStride();
+}
+
+export function writePaintHitMapHeader(view writer: BinaryWriter, use target: Buffer<Byte>, request: i64,
+    epoch: i64, revision: i64, slotCount: i64, count: i64) {
+    (view writer).writeI64(use target, hitMagic());
+    (view writer).writeI64(use target, 1);
+    (view writer).writeI64(use target, paintHitMapLength(count));
+    (view writer).writeI64(use target, request);
+    (view writer).writeI64(use target, epoch);
+    (view writer).writeI64(use target, revision);
+    (view writer).writeI64(use target, slotCount);
+    (view writer).writeI64(use target, count);
+}
+
+function receivePaintHitMap(use target: Buffer<Byte>, use source: Reader, length: i64) -> bool {
+    clearBuffer(use target);
+    let remaining = length;
+    try {
+        while (remaining > 0) {
+            const count = readSome(use source, use target, remaining);
+            if (count === 0) { return false; }
+            remaining = remaining - count;
+        }
+    } catch (error) { return false; }
+    return true;
+}
+
+function validatePaintHitMap(use packet: Buffer<Byte>, length: i64, request: i64, revision: i64, epoch: i64) -> i64 {
+    if (bufferI64(use packet, 0) !== hitMagic() || bufferI64(use packet, 8) !== 1 || bufferI64(use packet, 16) !== length
+        || bufferI64(use packet, 24) !== request || bufferI64(use packet, 32) !== epoch || bufferI64(use packet, 40) !== revision) { return -1; }
+    const slots = bufferI64(use packet, 48);
+    const count = bufferI64(use packet, 56);
+    if (slots < 0 || slots > domHandleStride() || count < 0 || count > (length - hitHeaderBytes()) / hitStride()
+        || paintHitMapLength(count) !== length) { return -1; }
+    let index = 0;
+    let offset = hitHeaderBytes();
+    while (index < count) {
+        const slot = bufferI64(use packet, offset);
+        const generation = bufferI64(use packet, offset + 8);
+        const left = bufferI64(use packet, offset + 16);
+        const top = bufferI64(use packet, offset + 24);
+        const right = bufferI64(use packet, offset + 32);
+        const bottom = bufferI64(use packet, offset + 40);
+        if (!validPaintHitNode(slot, generation, slots) || left < 0 || top < 0 || left >= right || top >= bottom
+            || right > hitCoordinateLimit() || bottom > hitCoordinateLimit()) { return -1; }
+        index = index + 1;
+        offset = offset + hitStride();
+    }
+    return count;
+}
+
+function findPaintHit(use packet: Buffer<Byte>, count: i64, x: i64, y: i64) -> i64 {
+    let offset = paintHitMapLength(count);
+    while (offset > hitHeaderBytes()) {
+        offset = offset - hitStride();
+        if (x >= bufferI64(use packet, offset + 16) && x < bufferI64(use packet, offset + 32)
+            && y >= bufferI64(use packet, offset + 24) && y < bufferI64(use packet, offset + 40)) {
+            return bufferI64(use packet, offset + 8) * domHandleStride() + bufferI64(use packet, offset);
+        }
+    }
+    return -1;
+}
+
+// The caller publishes only completed paint output. Reads and validation use
+// the inactive bank, so a failed producer or malformed packet keeps the front.
+export class WebPaintHitMapReader {
+    first: Buffer<Byte>;
+    second: Buffer<Byte>;
+    capacity: i64;
+    active: bool;
+    request: i64;
+    revision: i64;
+    epoch: i64;
+    count: i64;
+
+    init(packetCapacity: i64) {
+        if (packetCapacity < hitHeaderBytes() || packetCapacity > paintHitMapLength(2 * domHandleStride())) { throw -22; }
+        self.first = Buffer.bytes(packetCapacity);
+        self.second = Buffer.bytes(packetCapacity);
+        self.capacity = packetCapacity;
+        self.active = false;
+        self.request = -1;
+        self.revision = -1;
+        self.epoch = 0;
+        self.count = 0;
+    }
+
+    method validRequest(view self, length: i64, request: i64, revision: i64, epoch: i64) -> bool {
+        return length >= hitHeaderBytes() && length <= self.capacity && request >= 0 && revision >= 0 && epoch > 0;
+    }
+
+    method publish(use self, length: i64, request: i64, revision: i64, epoch: i64) -> bool {
+        let count = 0;
+        if (self.active) { count = validatePaintHitMap(use self.first, length, request, revision, epoch); }
+        else { count = validatePaintHitMap(use self.second, length, request, revision, epoch); }
+        if (count < 0) { return false; }
+        self.active = !self.active;
+        self.request = request;
+        self.revision = revision;
+        self.epoch = epoch;
+        self.count = count;
+        return true;
+    }
+
+    public method install(use self, use source: Reader, length: i64, request: i64, revision: i64, epoch: i64) -> bool io {
+        if (!self.validRequest(length, request, revision, epoch)) { return false; }
+        if (self.active) {
+            if (!receivePaintHitMap(use self.first, use source, length)) { return false; }
+        } else if (!receivePaintHitMap(use self.second, use source, length)) { return false; }
+        return (use self).publish(length, request, revision, epoch);
+    }
+
+    public method installBuffer(use self, use source: Buffer<Byte>, offset: i64, length: i64, request: i64, revision: i64, epoch: i64) -> bool {
+        if (!self.validRequest(length, request, revision, epoch) || offset < 0 || offset > bufferLength(use source)
+            || length > bufferLength(use source) - offset) { return false; }
+        if (self.active) {
+            clearBuffer(use self.first);
+            appendBufferRange(use self.first, use source, offset, length);
+        } else {
+            clearBuffer(use self.second);
+            appendBufferRange(use self.second, use source, offset, length);
+        }
+        return (use self).publish(length, request, revision, epoch);
+    }
+
+    public method requestId(view self) -> i64 { return self.request; }
+    public method documentRevision(view self) -> i64 { return self.revision; }
+    public method documentEpoch(view self) -> i64 { return self.epoch; }
+
+    public method reset(use self) {
+        self.request = -1;
+        self.revision = -1;
+        self.epoch = 0;
+        self.count = 0;
+    }
+
+    // Return the same opaque DOM handle as the session. The owner checks
+    // the epoch, connection and generation before dispatching a hit.
+    public method hitTest(use self, epoch: i64, revision: i64, x: f64, y: f64) -> i64 {
+        if (self.epoch <= 0 || self.epoch !== epoch || self.revision !== revision || !paintHitPointValid(x, y)) { return -1; }
+        const fixedX = paintFixed(x);
+        const fixedY = paintFixed(y);
+        if (self.active) { return findPaintHit(use self.second, self.count, fixedX, fixedY); }
+        return findPaintHit(use self.first, self.count, fixedX, fixedY);
+    }
+}
