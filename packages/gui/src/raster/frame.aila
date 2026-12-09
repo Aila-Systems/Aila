@@ -14,13 +14,34 @@ function initializePrefix(use pixels: Buffer<Byte>) {
     appendBufferHistory(use pixels, 1, prefixCapacity() - 1);
 }
 
-function initializePixels(use pixels: Buffer<Byte>, count: i64, packed: i64) {
-    initializePrefix(use pixels);
+function appendPackedPixels(use pixels: Buffer<Byte>, count: i64, packed: i64) {
+    if (count === 0) { return; }
     appendByte(use pixels, packed % 256);
     appendByte(use pixels, packed / 256 % 256);
     appendByte(use pixels, packed / 65536 % 256);
     appendByte(use pixels, packed / 16777216 % 256);
-    appendBufferHistory(use pixels, 4, count * 4 - 4);
+    // Double the initialized span so the remaining copies do not overlap.
+    let written = 1;
+    while (written < count) {
+        let next = count - written;
+        if (next > written) { next = written; }
+        appendBufferHistory(use pixels, written * 4, next * 4);
+        written = written + next;
+    }
+}
+
+function initializePixels(use pixels: Buffer<Byte>, count: i64, packed: i64) {
+    initializePrefix(use pixels);
+    appendPackedPixels(use pixels, count, packed);
+}
+
+function readRgbaBytes(use source: Reader, use pixels: Buffer<Byte>, length: i64) {
+    let remaining = length;
+    while (remaining > 0) {
+        const received = readSome(use source, use pixels, remaining);
+        if (received === 0) { throw -61; }
+        remaining = remaining - received;
+    }
 }
 
 function mixChannel(source: i64, sourceAlpha: i64,
@@ -61,6 +82,10 @@ export class PixelFrame {
     caretY: i64;
     caretWidth: i64;
     caretHeight: i64;
+    trackExtent: bool;
+    background: i64;
+    extentWidth: i64;
+    extentHeight: i64;
 
     init(width: i64, height: i64) {
         if (!validFrameSize(width, height)) { throw -22; }
@@ -74,6 +99,10 @@ export class PixelFrame {
         self.caretY = 0;
         self.caretWidth = 0;
         self.caretHeight = 0;
+        self.trackExtent = false;
+        self.background = -1;
+        self.extentWidth = 0;
+        self.extentHeight = 0;
     }
 
     public method width(view self) -> i64 { return self.pixelWidth; }
@@ -92,6 +121,7 @@ export class PixelFrame {
         self.caretY = 0;
         self.caretWidth = 0;
         self.caretHeight = 0;
+        self.background = -1;
     }
 
     public method setTextCaret(use self, left: i64, top: i64, right: i64, bottom: i64) {
@@ -109,21 +139,33 @@ export class PixelFrame {
         return new GuiRect(self.caretX, self.caretY, self.caretWidth, self.caretHeight);
     }
 
+    // A subsequent full-frame fill establishes the uniform base color.
+    // Every later pixel write expands the rectangle that must be sent.
+    public method trackRgbaExtent(use self) {
+        self.trackExtent = true;
+        self.background = -1;
+    }
+
+    public method rgbaBackground(view self) -> i64 { return self.background; }
+    public method rgbaExtentWidth(view self) -> i64 { return self.extentWidth; }
+    public method rgbaExtentHeight(view self) -> i64 { return self.extentHeight; }
+
+    method includePixels(use self, right: i64, bottom: i64) {
+        if (!self.trackExtent || self.background < 0) { return; }
+        if (right > self.extentWidth) { self.extentWidth = right; }
+        if (bottom > self.extentHeight) { self.extentHeight = bottom; }
+    }
+
     // Load straight RGBA8 rows into a staging frame without allocating a separate pixel value.
     // A short or failed read clears the staging frame so that a later receive can reuse it.
     public method readRgba(use self, use source: Reader) io {
         const pixels = self.pixelWidth * self.pixelHeight;
         clearBuffer(use self.pixels);
         initializePrefix(use self.pixels);
+        self.background = -1;
         (use self).setTextCaret(0, 0, 0, 0);
-        let remaining = pixels * 4;
-        try {
-            while (remaining > 0) {
-                const received = readSome(use source, use self.pixels, remaining);
-                if (received === 0) { throw -61; }
-                remaining = remaining - received;
-            }
-        } catch (reason) {
+        try { readRgbaBytes(use source, use self.pixels, pixels * 4); }
+        catch (reason) {
             clearBuffer(use self.pixels);
             initializePixels(use self.pixels, pixels, 0);
             throw reason;
@@ -135,6 +177,45 @@ export class PixelFrame {
         if (result.error() !== 0) { throw result.error(); }
     }
 
+    public method writeRgbaExtent(use self, use output: Writer) io {
+        if (self.background < 0) { throw -22; }
+        let row = 0;
+        while (row < self.extentHeight) {
+            const offset = prefixCapacity() + row * self.pixelWidth * 4;
+            const result = writeAll(use output, use self.pixels, offset, self.extentWidth * 4);
+            if (result.error() !== 0) { throw result.error(); }
+            row = row + 1;
+        }
+    }
+
+    // Read a rectangle anchored at the origin and expand its uniform border.
+    public method readRgbaExtent(use self, use source: Reader, width: i64, height: i64, packed: i64) io {
+        if (width < 0 || width > self.pixelWidth || height < 0 || height > self.pixelHeight
+            || (width === 0) !== (height === 0) || packed < 0 || packed > 4294967295i64) { throw -22; }
+        clearBuffer(use self.pixels);
+        initializePrefix(use self.pixels);
+        self.background = -1;
+        (use self).setTextCaret(0, 0, 0, 0);
+        try {
+            let row = 0;
+            while (row < height) {
+                readRgbaBytes(use source, use self.pixels, width * 4);
+                appendPackedPixels(use self.pixels, self.pixelWidth - width, packed);
+                row = row + 1;
+            }
+            appendPackedPixels(use self.pixels, (self.pixelHeight - height) * self.pixelWidth, packed);
+        } catch (reason) {
+            clearBuffer(use self.pixels);
+            initializePixels(use self.pixels, self.pixelWidth * self.pixelHeight, 0);
+            throw reason;
+        }
+        if (self.trackExtent) {
+            self.background = packed;
+            self.extentWidth = width;
+            self.extentHeight = height;
+        }
+    }
+
     method fillPackedRect(use self, left: i64, top: i64, right: i64, bottom: i64, pixel: i64) {
         if (left < 0 || top < 0 || right > self.pixelWidth || bottom > self.pixelHeight
             || left > right || top > bottom) { throw -22; }
@@ -142,8 +223,14 @@ export class PixelFrame {
         if (left === 0 && top === 0 && right === self.pixelWidth && bottom === self.pixelHeight) {
             clearBuffer(use self.pixels);
             initializePixels(use self.pixels, self.pixelWidth * self.pixelHeight, pixel);
+            if (self.trackExtent) {
+                self.background = pixel;
+                self.extentWidth = 0;
+                self.extentHeight = 0;
+            }
             return;
         }
+        (use self).includePixels(right, bottom);
         const pair = u64Bits(u64ShiftLeft(u64(pixel), 32) + u64(pixel));
         const pairs = (right - left) / 2;
         const trailingPixel = (right - left) % 2 !== 0;
@@ -179,6 +266,7 @@ export class PixelFrame {
             || rows < 0 || rows > self.pixelHeight || source > self.pixelHeight - rows
             || destination > self.pixelHeight - rows) { throw -22; }
         if (left === right || source === destination || rows === 0) { return; }
+        (use self).includePixels(right, destination + rows);
         const stride = self.pixelWidth * 4;
         const bytes = (right - left) * 4;
         const x = prefixCapacity() + left * 4;
@@ -213,6 +301,9 @@ export class PixelFrame {
             || x < 0 || y < 0 || x >= self.pixelWidth || y >= self.pixelHeight) { throw -22; }
         const sourceAlpha = alpha(color);
         if (sourceAlpha === 0) { return; }
+        if (self.trackExtent && (x >= self.extentWidth || y >= self.extentHeight)) {
+            (use self).includePixels(x + 1, y + 1);
+        }
         const offset = prefixCapacity() + (y * self.pixelWidth + x) * 4;
         if (sourceAlpha === 255) {
             setBufferByte(use self.pixels, offset, red(color));

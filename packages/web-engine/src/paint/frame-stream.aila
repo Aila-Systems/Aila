@@ -7,8 +7,10 @@ import { WebPaintHitMapReader, validPaintHitCapacity } from "./hit-map.aila";
 import { WebScenePainter } from "./scene.aila";
 
 // Little-endian header, clipped hit map, then straight RGBA8 rows.
+// Version 2 adds an origin-anchored extent and the RGBA word outside it.
 function frameMagic() -> i64 { return 0x454d415246424557i64; } // WEBFRAME
 function headerBytes() -> i64 { return 96; }
+function extentBytes() -> i64 { return 24; }
 function hitLengthOffset() -> i64 { return 56; }
 
 export class WebPaintFrameWriter {
@@ -17,7 +19,7 @@ export class WebPaintFrameWriter {
 
     init(hitCapacity: i64) {
         if (!validPaintHitCapacity(hitCapacity)) { throw -22; }
-        self.prefix = Buffer.bytes(headerBytes() + hitCapacity);
+        self.prefix = Buffer.bytes(headerBytes() + extentBytes() + hitCapacity);
         self.binary = new BinaryWriter(true);
     }
 
@@ -25,8 +27,18 @@ export class WebPaintFrameWriter {
         view painter: WebScenePainter, view identity: LayoutSnapshotIdentity, request: i64) -> i64 io {
         clearBuffer(use self.prefix);
         const caret = frame.textCaret();
+        let version = 1;
+        let pixels = frame.width() * frame.height() * 4;
+        const extentWidth = frame.rgbaExtentWidth();
+        const extentHeight = frame.rgbaExtentHeight();
+        const background = frame.rgbaBackground();
+        const extentPixels = extentWidth * extentHeight * 4;
+        if (background >= 0 && extentPixels + extentBytes() < pixels) {
+            version = 2;
+            pixels = extentPixels;
+        }
         (view self.binary).writeI64(use self.prefix, frameMagic());
-        (view self.binary).writeI64(use self.prefix, 1);
+        (view self.binary).writeI64(use self.prefix, version);
         (view self.binary).writeI64(use self.prefix, request);
         (view self.binary).writeI64(use self.prefix, identity.epoch());
         (view self.binary).writeI64(use self.prefix, identity.revision());
@@ -37,13 +49,19 @@ export class WebPaintFrameWriter {
         (view self.binary).writeI64(use self.prefix, caret.y());
         (view self.binary).writeI64(use self.prefix, caret.x() + caret.w());
         (view self.binary).writeI64(use self.prefix, caret.y() + caret.h());
+        if (version === 2) {
+            (view self.binary).writeI64(use self.prefix, extentWidth);
+            (view self.binary).writeI64(use self.prefix, extentHeight);
+            (view self.binary).writeI64(use self.prefix, background);
+        }
         const hits = painter.writeHitMap(view identity, use self.prefix, request);
         setBufferI64(use self.prefix, hitLengthOffset(), hits);
         const prefixBytes = bufferLength(use self.prefix);
         const written = writeAll(use output, use self.prefix, 0, prefixBytes);
         if (written.error() !== 0) { throw written.error(); }
-        (use frame).writeRgba(use output);
-        return prefixBytes + frame.width() * frame.height() * 4;
+        if (version === 2) { (use frame).writeRgbaExtent(use output); }
+        else { (use frame).writeRgba(use output); }
+        return prefixBytes + pixels;
     }
 }
 
@@ -52,13 +70,12 @@ export class WebPaintFrameReader {
     hits: WebPaintHitMapReader;
 
     init(hitCapacity: i64) {
-        self.header = Buffer.bytes(headerBytes());
+        self.header = Buffer.bytes(headerBytes() + extentBytes());
         self.hits = new WebPaintHitMapReader(hitCapacity);
     }
 
-    method readHeader(use self, use source: Reader) io {
-        clearBuffer(use self.header);
-        let remaining = headerBytes();
+    method readHeader(use self, use source: Reader, length: i64) io {
+        let remaining = length;
         while (remaining > 0) {
             const count = readSome(use source, use self.header, remaining);
             if (count === 0) { throw -61; }
@@ -73,10 +90,11 @@ export class WebPaintFrameReader {
         (use self.hits).discardStaged();
         const width = frame.width();
         const height = frame.height();
-        const fixedBytes = headerBytes() + width * height * 4;
-        if (length < fixedBytes || request < 0 || revision < 0 || epoch <= 0) { throw -22; }
-        (use self).readHeader(use source);
-        if (bufferI64(use self.header, 0) !== frameMagic() || bufferI64(use self.header, 8) !== 1) { throw -74; }
+        if (length < headerBytes() || request < 0 || revision < 0 || epoch <= 0) { throw -22; }
+        clearBuffer(use self.header);
+        (use self).readHeader(use source, headerBytes());
+        const version = bufferI64(use self.header, 8);
+        if (bufferI64(use self.header, 0) !== frameMagic() || (version !== 1 && version !== 2)) { throw -74; }
         if (bufferI64(use self.header, 16) !== request || bufferI64(use self.header, 24) !== epoch
             || bufferI64(use self.header, 32) !== revision || bufferI64(use self.header, 40) !== width
             || bufferI64(use self.header, 48) !== height) { throw -116; }
@@ -85,10 +103,27 @@ export class WebPaintFrameReader {
         const top = bufferI64(use self.header, 72);
         const right = bufferI64(use self.header, 80);
         const bottom = bufferI64(use self.header, 88);
+        let fixedBytes = headerBytes() + width * height * 4;
+        let extentWidth = 0;
+        let extentHeight = 0;
+        let background = 0;
+        if (version === 2) {
+            if (length < headerBytes() + extentBytes()) { throw -74; }
+            (use self).readHeader(use source, extentBytes());
+            extentWidth = bufferI64(use self.header, 96);
+            extentHeight = bufferI64(use self.header, 104);
+            background = bufferI64(use self.header, 112);
+            if (extentWidth < 0 || extentWidth > width || extentHeight < 0 || extentHeight > height
+                || (extentWidth === 0) !== (extentHeight === 0) || background < 0 || background > 4294967295i64) { throw -74; }
+            fixedBytes = headerBytes() + extentBytes() + extentWidth * extentHeight * 4;
+        }
         if (hits !== length - fixedBytes || left < 0 || top < 0 || left > right || top > bottom
             || right > width || bottom > height
             || !(use self.hits).stage(use source, hits, request, revision, epoch)) { throw -74; }
-        try { (use frame).readRgba(use source); }
+        try {
+            if (version === 2) { (use frame).readRgbaExtent(use source, extentWidth, extentHeight, background); }
+            else { (use frame).readRgba(use source); }
+        }
         catch (error) { (use self.hits).discardStaged(); throw error; }
         (use frame).setTextCaret(left, top, right, bottom);
     }
