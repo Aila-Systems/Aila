@@ -4,7 +4,7 @@ import { StdinReader, StdoutWriter, readSome, writeAll } from "std/stream";
 import { StringBuilder, decodeUtf8 } from "std/string";
 import { monotonicMillis } from "std/time";
 import { Button } from "aila-ui";
-import { PixelFrame, writePngFrame } from "graphics";
+import { GpuFrameCommands, PixelFrame, writePngFrame } from "graphics";
 import { GuiEventKind, PixelWindow, PixelWindowEvent, WindowFrame } from "gui";
 import { AilaDomDocumentVisitor, AilaDomEventControl, AilaDomEventDocument, AilaDomEventHandler,
     DomEvent, DomEventSubscription, DomMouseAction, HtmlDocument, domHandleStride, querySelector } from "web-engine";
@@ -267,12 +267,13 @@ class Demo {
         }
     }
 
-    method drawWorkerFrame(use self, use worker: CatalogFrames, use frame: PixelFrame,
+    method drawWorkerFrame(use self, use worker: CatalogFrames, use frame: PixelFrame, use commands: GpuFrameCommands,
         width: i64, height: i64, top: i64, bottom: i64) io {
         (use self).prepareSurfaceState();
+        (use self.surface).captureFrameScroll();
         (use worker).prepare(view self.surface, width, height, view frame, top, bottom);
         self.document.visitDocument(use worker);
-        (use worker).draw(use frame);
+        (use worker).draw(use frame, use commands);
     }
 
     public method acceptWorkerFrame(use self, use worker: CatalogFrames) {
@@ -289,14 +290,14 @@ class Demo {
         (use worker).publishBox(use self.surface, self.countries.reportPort());
     }
 
-    public method workerFrame(use self, use worker: CatalogFrames, use frame: PixelFrame,
+    public method workerFrame(use self, use worker: CatalogFrames, use frame: PixelFrame, use commands: GpuFrameCommands,
         width: i64, height: i64, top: i64, bottom: i64) io {
-        (use self).drawWorkerFrame(use worker, use frame, width, height, top, bottom);
+        (use self).drawWorkerFrame(use worker, use frame, use commands, width, height, top, bottom);
         const workspace = self.mdi.workspaceSlot();
         const clientWidth = (use worker).stagedClientExtent(workspace, true);
         const clientHeight = (use worker).stagedClientExtent(workspace, false);
         if ((use self.mdi).layout(use self.document, clientWidth, clientHeight)) {
-            (use self).drawWorkerFrame(use worker, use frame, width, height, top, bottom);
+            (use self).drawWorkerFrame(use worker, use frame, use commands, width, height, top, bottom);
         }
     }
 
@@ -985,22 +986,38 @@ class Demo {
 
 class DemoPixelBuffer {
     pixels: PixelFrame;
+    commands: GpuFrameCommands;
     capacity: i64;
     presentedWidth: i64;
     presentedHeight: i64;
     scaleTop: i64;
     scaleBottom: i64;
+    pendingGpu: i64;
+    submittedTop: i64;
+    submittedBottom: i64;
 
     init(width: i64, height: i64) {
         self.pixels = new PixelFrame(width, height);
+        self.commands = new GpuFrameCommands(width, height);
         self.capacity = width * height;
         self.presentedWidth = 0;
         self.presentedHeight = 0;
         self.scaleTop = 0;
         self.scaleBottom = 0;
+        self.pendingGpu = 0;
+        self.submittedTop = 0;
+        self.submittedBottom = 0;
+    }
+
+    public method awaitingGpu(view self) -> bool { return self.pendingGpu > 0; }
+
+    method submissionMatches(view self, view window: PixelWindow) -> bool {
+        return self.commands.width() === window.surfaceWidth() && self.commands.height() === window.surfaceHeight()
+            && self.submittedTop === window.scaleTop() && self.submittedBottom === window.scaleBottom();
     }
 
     public method matchesSurface(view self, view window: PixelWindow) -> bool {
+        if (self.pendingGpu > 0) { return (view self).submissionMatches(view window); }
         return self.presentedWidth === window.surfaceWidth() && self.presentedHeight === window.surfaceHeight()
             && self.scaleTop === window.scaleTop() && self.scaleBottom === window.scaleBottom();
     }
@@ -1016,8 +1033,29 @@ class DemoPixelBuffer {
         return give exact;
     }
 
+    method accept(use self, use demo: Demo, use worker: CatalogFrames, view window: PixelWindow) {
+        (use demo).acceptWorkerFrame(use worker);
+        self.presentedWidth = window.surfaceWidth();
+        self.presentedHeight = window.surfaceHeight();
+        self.scaleTop = window.scaleTop();
+        self.scaleBottom = window.scaleBottom();
+    }
+
+    public method discardGpu(use self, use worker: CatalogFrames) {
+        if (self.pendingGpu === 0) { return; }
+        self.pendingGpu = 0;
+        (use worker).discardStaged();
+    }
+
+    public method acceptGpu(use self, use demo: Demo, use worker: CatalogFrames, view window: PixelWindow, request: i64) -> bool {
+        if (self.pendingGpu !== request || request <= 0 || !(view self).submissionMatches(view window)) { return false; }
+        self.pendingGpu = 0;
+        (use self).accept(use demo, use worker, view window);
+        return true;
+    }
+
     public method present(use self, use demo: Demo, use window: PixelWindow, use worker: CatalogFrames,
-        contentWidth: i64, contentHeight: i64) io {
+        contentWidth: i64, contentHeight: i64, gpu: bool) io {
         const width = window.surfaceWidth();
         const height = window.surfaceHeight();
         if (width * height > self.capacity) {
@@ -1028,7 +1066,21 @@ class DemoPixelBuffer {
         const scaleTop = window.scaleTop();
         const scaleBottom = window.scaleBottom();
         (use self.pixels).resize(width, height);
-        (use demo).workerFrame(use worker, use self.pixels, contentWidth, contentHeight, scaleTop, scaleBottom);
+        (use worker).preferGpu(gpu);
+        (use demo).workerFrame(use worker, use self.pixels, use self.commands,
+            contentWidth, contentHeight, scaleTop, scaleBottom);
+        if (worker.stagedUsesGpu()) {
+            const request = worker.stagedRequest();
+            if ((use window).presentGpuTracked(use self.commands, request)) {
+                self.pendingGpu = request;
+                self.submittedTop = scaleTop;
+                self.submittedBottom = scaleBottom;
+                return;
+            }
+            (use worker).preferGpu(false);
+            (use demo).workerFrame(use worker, use self.pixels, use self.commands,
+                contentWidth, contentHeight, scaleTop, scaleBottom);
+        }
         try { (use window).present(use self.pixels); }
         catch (reason) {
             (use worker).discardStaged();
@@ -1036,11 +1088,7 @@ class DemoPixelBuffer {
             if (reason === -116) { return; }
             throw reason;
         }
-        (use demo).acceptWorkerFrame(use worker);
-        self.presentedWidth = width;
-        self.presentedHeight = height;
-        self.scaleTop = scaleTop;
-        self.scaleBottom = scaleBottom;
+        (use self).accept(use demo, use worker, view window);
     }
 }
 
@@ -1110,8 +1158,13 @@ class DemoNativeWindow {
     wheelY: i64;
     wheelSlot: i64;
     operationFrameAt: i64;
+    pointerFrameAt: i64;
     inputFrameAt: i64;
     inputFrameDeadline: i64;
+    gpuRequested: bool;
+    gpuAvailable: bool;
+    gpuDeadline: i64;
+    redrawAfterGpu: bool;
 
     init(html: Bytes, css: Bytes, title: Bytes, width: i64, height: i64, scaleTop: i64, scaleBottom: i64) {
         const demo = new Demo(html, css);
@@ -1139,12 +1192,18 @@ class DemoNativeWindow {
         self.wheelY = -1;
         self.wheelSlot = -1;
         self.operationFrameAt = 0;
+        self.pointerFrameAt = 0;
         self.inputFrameAt = 0;
         self.inputFrameDeadline = 0;
+        self.gpuRequested = false;
+        self.gpuAvailable = false;
+        self.gpuDeadline = 0;
+        self.redrawAfterGpu = false;
     }
 
     public method active(view self) -> bool { return self.opened; }
     public method theme(view self) -> Bytes { return self.currentTheme; }
+    public method preferGpu(use self, gpu: bool) { self.gpuRequested = gpu; }
 
     method offset(view self) -> i64 {
         if (self.systemFrame) { return 0; }
@@ -1152,13 +1211,35 @@ class DemoNativeWindow {
     }
 
     method redraw(use self) io {
+        self.wheelFrameAt = 0;
+        self.pointerFrameAt = 0;
+        self.inputFrameAt = 0;
+        self.inputFrameDeadline = 0;
+        if (self.buffer.awaitingGpu()) {
+            self.redrawAfterGpu = true;
+            return;
+        }
+        self.redrawAfterGpu = false;
+        if (self.gpuAvailable && !self.window.hasGpu()) {
+            self.gpuAvailable = (use self.window).enableGpu();
+        }
         if (self.systemFrame) { (use self.worker).setChrome(0, Bytes(""), false); }
         else { (use self.worker).setChrome(self.height, self.title, true); }
         (use self.buffer).present(use self.demo, use self.window, use self.worker,
-            self.width, self.height - (view self).offset());
-        self.wheelFrameAt = 0;
-        self.inputFrameAt = 0;
-        self.inputFrameDeadline = 0;
+            self.width, self.height - (view self).offset(), self.gpuAvailable);
+        if (self.buffer.awaitingGpu()) { self.gpuDeadline = monotonicMillis() + 1200; }
+    }
+
+    method cancelGpuFrame(use self) {
+        (use self.buffer).discardGpu(use self.worker);
+        self.gpuDeadline = 0;
+        self.redrawAfterGpu = false;
+    }
+
+    method recoverGpu(use self) io {
+        (use self).cancelGpuFrame();
+        self.gpuAvailable = false;
+        (use self).redraw();
     }
 
     method resize(use self, width: i64, height: i64) {
@@ -1174,6 +1255,7 @@ class DemoNativeWindow {
                 self.scaleTop, self.scaleBottom, systemFrame);
             self.opened = true;
             self.systemFrame = systemFrame;
+            self.gpuAvailable = self.gpuRequested;
             (use self.demo).setDesktopFrame(systemFrame);
             (use self).resize(self.width, self.height);
             (use self).redraw();
@@ -1182,6 +1264,7 @@ class DemoNativeWindow {
 
     public method setFrame(use self, systemFrame: bool) io {
         if (self.systemFrame === systemFrame) { return; }
+        (use self).cancelGpuFrame();
         if (self.opened) { (use self.window).setSystemFrame(systemFrame); }
         self.systemFrame = systemFrame;
         (use self.demo).closeCatalogMenu(true);
@@ -1219,6 +1302,7 @@ class DemoNativeWindow {
 
     public method hide(use self) io {
         if (self.opened) {
+            (use self).cancelGpuFrame();
             (use self.window).hide();
             self.wheelFrameAt = 0;
             (use self).clearPointer();
@@ -1227,6 +1311,7 @@ class DemoNativeWindow {
 
     public method hideToTray(use self, use desktop: DemoDesktop) io {
         if (self.opened) {
+            (use self).cancelGpuFrame();
             (use desktop).hideToTray(use self.window);
             self.wheelFrameAt = 0;
             (use self).clearPointer();
@@ -1245,6 +1330,7 @@ class DemoNativeWindow {
 
     public method closeWindow(use self) io {
         if (self.opened) {
+            (use self).cancelGpuFrame();
             (use self.window).close();
             self.opened = false;
             self.wheelFrameAt = 0;
@@ -1310,14 +1396,26 @@ class DemoNativeWindow {
             if (remaining <= 0) { waitMillis = 0; }
             else if (waitMillis > remaining) { waitMillis = remaining; }
         }
+        if (self.pointerFrameAt > 0) {
+            const remaining = self.pointerFrameAt - now;
+            if (remaining <= 0) { waitMillis = 0; }
+            else if (waitMillis > remaining) { waitMillis = remaining; }
+        }
         if (self.inputFrameAt > 0) {
             const remaining = self.inputFrameAt - now;
             if (remaining <= 0) { waitMillis = 0; }
             else if (waitMillis > remaining) { waitMillis = remaining; }
         }
+        if (self.gpuDeadline > 0) {
+            const remaining = self.gpuDeadline - now;
+            if (remaining <= 0) { waitMillis = 0; }
+            else if (waitMillis > remaining) { waitMillis = remaining; }
+        }
         if (!(use self.window).waitEvent(use self.event, waitMillis)) {
             const finish = monotonicMillis();
-            if ((use self).advanceOperation(finish) || (view self).frameDue(finish)) {
+            if (self.gpuDeadline > 0 && finish >= self.gpuDeadline) { (use self).recoverGpu(); }
+            else if ((use self).advanceOperation(finish) || (view self).frameDue(finish)
+                || (self.pointerFrameAt > 0 && finish >= self.pointerFrameAt)) {
                 (use self).redraw();
             }
             return DesktopDemoCommand.None;
@@ -1325,6 +1423,17 @@ class DemoNativeWindow {
         const kind = self.event.kind();
         if (kind === GuiEventKind.CloseRequested || kind === GuiEventKind.Closed) {
             (use self).closeWindow();
+            return DesktopDemoCommand.None;
+        }
+        if (kind === GuiEventKind.GpuLost) {
+            (use self).recoverGpu();
+            return DesktopDemoCommand.None;
+        }
+        if (kind === GuiEventKind.GpuPresented) {
+            if ((use self.buffer).acceptGpu(use self.demo, use self.worker, view self.window, self.event.gpuPresentationId())) {
+                self.gpuDeadline = 0;
+                if (self.redrawAfterGpu) { (use self).redraw(); }
+            }
             return DesktopDemoCommand.None;
         }
         if (!self.systemFrame && (use self.chrome).routeSlot(use self.window, view self.event)) {
@@ -1346,6 +1455,7 @@ class DemoNativeWindow {
             const height = self.event.height();
             if (width > 0 && height > 0 && (width !== self.width || height !== self.height
                 || !self.buffer.matchesSurface(view self.window))) {
+                (use self).cancelGpuFrame();
                 (use self).resize(width, height);
                 redraw = true;
             }
@@ -1424,7 +1534,16 @@ class DemoNativeWindow {
             (use self).batchInputFrame(finish);
             redraw = false;
         }
-        if ((use self).advanceOperation(finish) || redraw || (view self).frameDue(finish)) {
+        // Give release a chance to publish the final interaction state in the
+        // same frame. A drag or a long press still gets visible feedback.
+        if (redraw && (kind === GuiEventKind.PointerMoved || kind === GuiEventKind.PointerPressed
+            || kind === GuiEventKind.PointerLeft)) {
+            if (self.pointerFrameAt === 0) { self.pointerFrameAt = finish + 16; }
+            redraw = false;
+        }
+        if (self.gpuDeadline > 0 && finish >= self.gpuDeadline) { (use self).recoverGpu(); }
+        else if ((use self).advanceOperation(finish) || redraw || (view self).frameDue(finish)
+            || (self.pointerFrameAt > 0 && finish >= self.pointerFrameAt + 16)) {
             self.currentTheme = self.demo.theme();
             (use self).redraw();
         }
@@ -1487,9 +1606,11 @@ function handleDesktop(command: DesktopDemoCommand, use desktop: DemoDesktop,
     return systemFrame;
 }
 
-function showWindow(html: Bytes, css: Bytes, scaleTop: i64, scaleBottom: i64, checkFields: bool) {
+function showWindow(html: Bytes, css: Bytes, scaleTop: i64, scaleBottom: i64, checkFields: bool, gpu: bool) {
     const primary = new DemoNativeWindow(html, css, Bytes("Aila UI"), demoWidth(), demoHeight(), scaleTop, scaleBottom);
     const secondary = new DemoNativeWindow(html, css, Bytes("Aila UI — второе окно"), demoWidth(), 560, scaleTop, scaleBottom);
+    (use primary).preferGpu(gpu);
+    (use secondary).preferGpu(gpu);
     const desktop = new DemoDesktop();
     let systemFrame: bool = true;
     try {
@@ -1563,7 +1684,7 @@ function run() {
     let mode = Bytes("--window");
     if (command.present()) { mode = command.bytes(); }
     if (mode === Bytes("--help")) {
-        write("Usage: aila-ui-demo [--window | --window-150 | --check | --png PATH | --web MODULE.wasm [PORT]]\n");
+        write("Usage: aila-ui-demo [--window | --window-150 | --window-gpu | --window-gpu-150 | --check | --png PATH | --web MODULE.wasm [PORT]]\n");
         return;
     }
     if (mode === Bytes("--web")) {
@@ -1579,12 +1700,12 @@ function run() {
     const report = readBytes(Bytes("examples/aila-ui-demo/assets/countries-report.html"), 8192);
     const html = withCountryReportMarkup(catalog, report);
     const css = demoStyleSheet();
-    if (mode === Bytes("--window") || mode === Bytes("--check-window-fields")) {
-        showWindow(html, css, 1, 1, mode === Bytes("--check-window-fields"));
+    if (mode === Bytes("--window") || mode === Bytes("--window-gpu") || mode === Bytes("--check-window-fields")) {
+        showWindow(html, css, 1, 1, mode === Bytes("--check-window-fields"), mode === Bytes("--window-gpu"));
         return;
     }
-    if (mode === Bytes("--window-150") || mode === Bytes("--check-window-fields-150")) {
-        showWindow(html, css, 3, 2, mode === Bytes("--check-window-fields-150"));
+    if (mode === Bytes("--window-150") || mode === Bytes("--window-gpu-150") || mode === Bytes("--check-window-fields-150")) {
+        showWindow(html, css, 3, 2, mode === Bytes("--check-window-fields-150"), mode === Bytes("--window-gpu-150"));
         return;
     }
     if (mode === Bytes("--check")) {
