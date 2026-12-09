@@ -1,15 +1,59 @@
-import { byteLength } from "std/bytes";
+import { bufferBytes, bufferLength, byteLength, clearBuffer } from "std/bytes";
+import { MemoryReader } from "std/stream";
 import { TextLayout } from "gui";
-import { CssCascadedStyle, CssComputedStyles, CssSheetStyles, CssStyleTracker, WebBlockLayout, WebBoxKind,
-    WebFontMeasurer, WebInlineLines, WebTextMeasurement, WebTextMeasurer, parseHtml, parseStyleSheet, querySelector } from "../src/lib.aila";
+import { CssCascadedStyle, CssComputedStyles, CssSheetStyles, CssStyleTracker, LayoutSnapshotIdentity, WebBlockLayout, WebBoxKind,
+    WebFontMeasurer, WebInlineLines, WebLayoutSnapshotReader, WebTextMeasurement, WebTextMeasurer,
+    parseHtml, parseStyleSheet, querySelector, writeIdentifiedLayoutSnapshot, writeLayoutSnapshot } from "../src/lib.aila";
 
-function firstGlyphForByte(view line: TextLayout, offset: i64) -> i64 {
+class LigatureDocumentIdentity {
+    count: i64;
+    rev: i64;
+
+    init(count: i64, revision: i64) { self.count = count; self.rev = revision; }
+    public method epoch(view self) -> i64 { return 61; }
+    public method revision(view self) -> i64 { return self.rev; }
+    public method slotCount(view self) -> i64 { return self.count; }
+    public method generation(view self, slot: i64) -> i64 { return 1; }
+}
+impl LayoutSnapshotIdentity for LigatureDocumentIdentity;
+
+function glyphIndexForByte(view line: TextLayout, offset: i64) -> i64 {
     let glyph = 0;
     while (glyph < line.glyphCount()) {
-        if (line.glyphCluster(glyph) === offset) { return line.glyphId(glyph); }
+        if (line.glyphCluster(glyph) === offset) { return glyph; }
         glyph = glyph + 1;
     }
     return -1;
+}
+
+function firstGlyphForByte(view line: TextLayout, offset: i64) -> i64 {
+    const index = glyphIndexForByte(view line, offset);
+    if (index >= 0) { return line.glyphId(index); }
+    return -1;
+}
+
+function checkPaintedFragment(view plain: TextLayout, view fragment: TextLayout, firstByte: i64,
+    origin: f64, paint: i64) {
+    let index = 0;
+    while (index < fragment.runCount()) {
+        if (fragment.runPaint(index) !== paint) { fail(); }
+        index = index + 1;
+    }
+    index = 0;
+    while (index < fragment.glyphCount()) {
+        const reference = glyphIndexForByte(view plain, firstByte + fragment.glyphCluster(index));
+        if (reference < 0 || fragment.glyphId(index) !== plain.glyphId(reference)
+            || origin + f64(fragment.glyphX(index)) / 65536.0 !== f64(plain.glyphX(reference)) / 65536.0) { fail(); }
+        index = index + 1;
+    }
+}
+
+function checkSnapshotShapingItem(use frame: WebLayoutSnapshotReader, line: i64, last: i64) {
+    const shared = (use frame).lineShapingItem(line);
+    match shared {
+        Some(item) { if (item.first !== 0 || item.last !== last) { fail(); } }
+        None { fail(); }
+    }
 }
 
 function lineForText(view lines: WebInlineLines, owner: i64, text: Bytes) -> i64 {
@@ -22,6 +66,74 @@ function lineForText(view lines: WebInlineLines, owner: i64, text: Bytes) -> i64
     writeError("Missing visual text fragment\n");
     fail();
     return -1;
+}
+
+function ligatureAcrossInlineEdges(markup: Bytes, whole: Bytes, leftText: Bytes, rightText: Bytes) {
+    const doc = parseHtml(markup);
+    const sheet = parseStyleSheet(Bytes("html,body{margin:0} article{font:32px/40px 'DejaVu Sans';text-align:left} span{color:blue;background:#efe} #padded span{padding-inline-start:2px} #hyphenated{width:75px;overflow-wrap:anywhere}"));
+    const reference = querySelector(view doc, doc.root(), Bytes("#plain"));
+    const split = querySelector(view doc, doc.root(), Bytes("#split"));
+    const padded = querySelector(view doc, doc.root(), Bytes("#padded"));
+    const styles = new CssComputedStyles(doc.count(), 512);
+    const sheets = new CssSheetStyles(give sheet);
+    const tracker = new CssStyleTracker();
+    const cascade = new CssCascadedStyle(80);
+    const layout = new WebBlockLayout(doc.count());
+    const lines = new WebInlineLines(128);
+    const fonts = new WebFontMeasurer();
+    (use tracker).restyle(use styles, use cascade, view doc, view sheets, 320, false);
+    const status = (use layout).reflowWithText(view doc, view styles, use fonts, use lines, 320.0, 420.0);
+    if (status !== WebBoxKind.Block) { fail(); }
+    const plainIndex = lineForText(view lines, reference, whole);
+    const leftIndex = lineForText(view lines, split, leftText);
+    const rightIndex = lineForText(view lines, split, rightText);
+    const plain = (use fonts).shapeLine(view styles, view lines, plainIndex, 0);
+    const first = (use fonts).shapeLine(view styles, view lines, leftIndex, 3);
+    const second = (use fonts).shapeLine(view styles, view lines, rightIndex, 7);
+    const plainLine = lines.fragment(plainIndex);
+    const leftLine = lines.fragment(leftIndex);
+    const rightLine = lines.fragment(rightIndex);
+    if (whole === Bytes("office") && plain.glyphCount() !== 4) { fail(); }
+    if (first.width() + second.width() !== plain.width() || leftLine.width + rightLine.width !== plainLine.width
+        || first.glyphCount() + second.glyphCount() !== plain.glyphCount()) {
+        writeError("An inline color boundary changed shared advances or duplicated glyphs\n"); fail();
+    }
+    checkPaintedFragment(view plain, view first, 0, leftLine.x - plainLine.x, 3);
+    checkPaintedFragment(view plain, view second, byteLength(leftText), rightLine.x - plainLine.x, 7);
+    if (whole === Bytes("لا") && (plain.glyphCount() !== 1 || first.glyphCount() !== 1 || second.glyphCount() !== 0
+        || first.width() !== plain.width() || rightLine.width !== 0.0)) { fail(); }
+    const paddedLeft = (use fonts).shapeLine(view styles, view lines, lineForText(view lines, padded, leftText), 0);
+    const paddedRight = (use fonts).shapeLine(view styles, view lines, lineForText(view lines, padded, rightText), 0);
+    if (paddedLeft.glyphCount() + paddedRight.glyphCount() <= plain.glyphCount()) {
+        writeError("An inline padding edge should break cross-boundary ligatures\n"); fail();
+    }
+    const packet = Buffer.bytes(32768);
+    writeLayoutSnapshot(view layout, view lines, use packet, 7, 32768, status);
+    const count = bufferLength(use packet);
+    const source = new MemoryReader(bufferBytes(use packet, 0, count), count);
+    const frame = new WebLayoutSnapshotReader(32768, doc.count());
+    if (!(use frame).install(use source, count, 7, doc.styleRevision())) { fail(); }
+    checkSnapshotShapingItem(use frame, leftIndex, byteLength(whole));
+    checkSnapshotShapingItem(use frame, rightIndex, byteLength(whole));
+    clearBuffer(use packet);
+    const identity = new LigatureDocumentIdentity(doc.count(), doc.styleRevision());
+    writeIdentifiedLayoutSnapshot(view layout, view lines, use packet, 8, 32768, status, view identity);
+    const identifiedSize = bufferLength(use packet);
+    const identified = new MemoryReader(bufferBytes(use packet, 0, identifiedSize), identifiedSize);
+    if (!(use frame).installForDocument(use identified, identifiedSize, 8, doc.styleRevision(), identity.epoch())
+        || (use frame).documentEpoch() !== identity.epoch() || (use frame).nodeGeneration(split) !== 1) { fail(); }
+    checkSnapshotShapingItem(use frame, rightIndex, byteLength(whole));
+
+    const hyphenated = querySelector(view doc, doc.root(), Bytes("#hyphenated"));
+    if (hyphenated >= 0) {
+        const lead = lines.fragment(lineForText(view lines, hyphenated, Bytes("of")));
+        const hyphen = lines.fragment(lineForText(view lines, hyphenated, Bytes("fi‐")));
+        const continuation = lines.fragment(lineForText(view lines, hyphenated, Bytes("ce")));
+        const expected = (use fonts).shape(view styles, hyphenated, Bytes("offi‐"), 0);
+        if (lead.y !== hyphen.y || continuation.y <= lead.y || lead.width + hyphen.width !== f64(expected.width()) / 65536.0) {
+            writeError("A line break should restore the soft hyphen and keep the shared ligature\n"); fail();
+        }
+    }
 }
 
 function inlineBaselineShift(style: Bytes, vertical: bool, towardHigh: bool) {
@@ -233,6 +345,11 @@ if (expected < 0 || firstGlyphForByte(view joined, 0) !== expected || firstGlyph
     || firstGlyphForByte(view shifted, 0) !== firstGlyphForByte(view isolated, 0)) {
     writeError("Arabic joining should cross a color boundary and stop at padding or a shifted baseline\n"); fail();
 }
+
+ligatureAcrossInlineEdges(Bytes("<!doctype html><article id=plain>office</article><article id=split>of<span>fice</span></article><article id=padded>of<span>fice</span></article><article id=hyphenated>of<span>fi&#173;ce</span></article>"),
+    Bytes("office"), Bytes("of"), Bytes("fice"));
+ligatureAcrossInlineEdges(Bytes("<!doctype html><article id=plain dir=rtl>لا</article><article id=split dir=rtl>ل<span>ا</span></article><article id=padded dir=rtl>ل<span>ا</span></article>"),
+    Bytes("لا"), Bytes("ل"), Bytes("ا"));
 
 inlineBaselineShift(Bytes("writing-mode:horizontal-tb"), false, false);
 inlineBaselineShift(Bytes("writing-mode:vertical-rl"), true, true);

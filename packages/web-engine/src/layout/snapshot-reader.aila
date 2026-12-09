@@ -3,10 +3,12 @@ import { Reader } from "std/stream";
 import { finiteLayoutValue, maximumLayoutValue, minimumLayoutValue } from "./lengths.aila";
 
 export enum LayoutSnapshotSection { Header, Box, Sticky, Line, Inline, Marker }
+record SnapshotShapingItem { first: i64; last: i64; }
 
 function containsIndex(index: i64, count: i64) -> bool { return index >= 0 && index < count; }
 function acceptsIndex(index: i64, count: i64) -> bool { return index === -1 || containsIndex(index, count); }
 function flag(value: i64) -> bool { return value === 0 || value === 1; }
+function identifiedVersion(value: i64) -> bool { return value === 3 || value === 5; }
 function word(use packet: Buffer<Byte>, offset: i64) -> i64 { return bufferI64(use packet, offset); }
 function finite(use packet: Buffer<Byte>, offset: i64, count: i64) -> bool {
     let index = 0;
@@ -147,18 +149,28 @@ function validateBoxGraph(use packet: Buffer<Byte>, use work: Buffer<Byte>, visi
     return true;
 }
 
-function validateShaping(use packet: Buffer<Byte>, line: i64) -> bool {
+function itemStart(from: i64, mode: i64) -> i64 { return from - (mode - 2) % 65536; }
+function itemEnd(to: i64, mode: i64) -> i64 { return to + (mode - 2) / 65536; }
+
+function validateShaping(use packet: Buffer<Byte>, line: i64, sharedItems: bool) -> bool {
     const from = word(use packet, line + 96);
     const to = word(use packet, line + 104);
-    const resolved = word(use packet, line + 120);
+    const mode = word(use packet, line + 120);
     const contextFrom = word(use packet, line + 128);
     const contextTo = word(use packet, line + 136);
     const source = word(use packet, line + 144);
     const size = word(use packet, line + 152);
-    return indexed(use packet, line + 88, 3) && flag(word(use packet, line + 112)) && flag(resolved)
-        && from <= to && contextFrom <= contextTo && (resolved === 0 || (contextFrom <= from && to <= contextTo))
-        && utf8Boundary(use packet, source, size, from) && utf8Boundary(use packet, source, size, to)
-        && utf8Boundary(use packet, source, size, contextFrom) && utf8Boundary(use packet, source, size, contextTo);
+    const hyphen = word(use packet, line + 112);
+    if (!indexed(use packet, line + 88, 3) || !flag(hyphen) || from > to || contextFrom > contextTo
+        || !utf8Boundary(use packet, source, size, from) || !utf8Boundary(use packet, source, size, to)
+        || !utf8Boundary(use packet, source, size, contextFrom) || !utf8Boundary(use packet, source, size, contextTo)) { return false; }
+    if (mode === 0) { return true; }
+    if (mode === 1) { return contextFrom <= from && to <= contextTo; }
+    if (!sharedItems || mode <= 2 || mode > 4294967297i64 || from === to || word(use packet, line + 88) === 0) { return false; }
+    const first = itemStart(from, mode);
+    const last = itemEnd(to, mode);
+    return contextFrom <= first && last <= contextTo && last - first + hyphen <= 65535
+        && utf8Boundary(use packet, source, size, first) && utf8Boundary(use packet, source, size, last);
 }
 
 function liveReference(use packet: Buffer<Byte>, identityAt: i64, slot: i64) -> bool {
@@ -179,7 +191,7 @@ function validateIdentity(use packet: Buffer<Byte>, identityAt: i64, nodes: i64,
 
 function validatePayload(use packet: Buffer<Byte>, total: i64, nodes: i64, lineAt: i64, inlineAt: i64,
     markerAt: i64, textAt: i64, identityAt: i64) -> bool {
-    const sharedShaping = word(use packet, 8) >= 2;
+    const version = word(use packet, 8);
     let lastSource = -1;
     let lastSize = 0;
     let text = textAt;
@@ -194,12 +206,12 @@ function validatePayload(use packet: Buffer<Byte>, total: i64, nodes: i64, lineA
         if (text < 0) { return false; }
         const source = word(use packet, offset + 144);
         const size = word(use packet, offset + 152);
-        if (!sharedShaping || size === 0 || source !== lastSource || size !== lastSize) {
+        if (version < 2 || size === 0 || source !== lastSource || size !== lastSize) {
             text = textEnd(use packet, offset + 144, text, total);
             if (text < 0) { return false; }
             if (size > 0) { lastSource = source; lastSize = size; }
         }
-        if (!validateShaping(use packet, offset)) { return false; }
+        if (!validateShaping(use packet, offset, version >= 4)) { return false; }
         offset = offset + 160;
     }
     while (offset < markerAt) {
@@ -228,8 +240,8 @@ function validPacket(use packet: Buffer<Byte>, use work: Buffer<Byte>, visitedAt
         || word(use packet, 24) !== expectedRequest || word(use packet, 32) !== expectedRevision) { return false; }
     const version = word(use packet, 8);
     if (expectedEpoch === 0) {
-        if (version !== 1 && version !== 2) { return false; }
-    } else if (version !== 3) { return false; }
+        if (version !== 1 && version !== 2 && version !== 4) { return false; }
+    } else if (!identifiedVersion(version)) { return false; }
     const nodes = word(use packet, 40);
     const stickyCount = word(use packet, 48);
     const stickyAt = word(use packet, 80);
@@ -250,7 +262,7 @@ function validPacket(use packet: Buffer<Byte>, use work: Buffer<Byte>, visitedAt
     if (empty && (stickyCount !== 0 || lineAt !== textAt || word(use packet, 216) !== -1)) { return false; }
     let payloadEnd = total;
     let identityAt = -1;
-    if (version === 3) {
+    if (identifiedVersion(version)) {
         identityAt = total - (nodes + 1) * 8;
         if (identityAt < textAt || !validateIdentity(use packet, identityAt, nodes, expectedEpoch)) { return false; }
         payloadEnd = identityAt;
@@ -325,7 +337,7 @@ export class WebLayoutSnapshotReader {
         return word(use self.first, offset);
     }
     method identityAt(use self, bank: bool) -> i64 {
-        if ((use self).slotWord(bank, 8) !== 3) { return -1; }
+        if (!identifiedVersion((use self).slotWord(bank, 8))) { return -1; }
         const count = (use self).slotWord(bank, 40);
         return (use self).slotWord(bank, 16) - (count + 1) * 8;
     }
@@ -431,7 +443,7 @@ export class WebLayoutSnapshotReader {
         return true;
     }
 
-    // Legacy callers accept v1/v2 only. The identified path cannot downgrade silently.
+    // The identified path requires an identity table and checks the requested epoch.
     public method install(use self, use source: Reader, byteLength: i64, request: i64, revision: i64) -> bool io {
         return (use self).installPacket(use source, byteLength, request, revision, 0);
     }
@@ -504,6 +516,13 @@ export class WebLayoutSnapshotReader {
     public method lineTextLength(use self, line: i64, shapingContext: bool) -> i64 {
         if (shapingContext) { return (use self).field(LayoutSnapshotSection.Line, line, 19); }
         return (use self).field(LayoutSnapshotSection.Line, line, 10);
+    }
+    public method lineShapingItem(use self, line: i64) -> Option<SnapshotShapingItem> {
+        const mode = (use self).field(LayoutSnapshotSection.Line, line, 15);
+        if (mode <= 1) { return Option<SnapshotShapingItem>.None; }
+        const first = (use self).field(LayoutSnapshotSection.Line, line, 12);
+        const last = (use self).field(LayoutSnapshotSection.Line, line, 13);
+        return Option<SnapshotShapingItem>.Some(SnapshotShapingItem { first: itemStart(first, mode), last: itemEnd(last, mode) });
     }
     public method markerTextOffset(use self, marker: i64) -> i64 {
         return (use self).field(LayoutSnapshotSection.Marker, marker, 8);

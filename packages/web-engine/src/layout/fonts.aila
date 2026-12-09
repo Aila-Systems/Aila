@@ -1,7 +1,7 @@
 import { appendByte, appendBytes, byteAt, byteLength, freeze } from "std/bytes";
 import { BidiDirection, BidiParagraph } from "std/bidi";
 import { decodeUtf8 } from "std/string";
-import { FontLineShaper, FontSpec, TextLayout, fontShapeRange, maximumSceneTextExtent } from "gui";
+import { FontLineShaper, FontSpec, TextLayout, TextRangeMap, fontShapeRange, maximumSceneTextExtent } from "gui";
 import { htmlAsciiEqual } from "../html/input.aila";
 import { SelectorProgram } from "../selectors/program.aila";
 import { CssValueParts } from "../style/components.aila";
@@ -14,6 +14,14 @@ record WebFontKey { families: Bytes; weight: i64; italic: bool; size: i64; }
 record WebFontMetrics { ascent: f64; descent: f64; gap: f64; xHeight: f64; }
 record SystemFamily { name: Bytes; generic: bool; }
 record ControlColumns { advance: f64; inputExtra: f64; }
+record SharedFontItem {
+    source: Bytes; direction: BidiDirection; contextFirst: i64; first: i64; last: i64; contextLast: i64; hyphen: bool;
+}
+
+function emptySharedItem() -> SharedFontItem {
+    return SharedFontItem { source: Bytes(""), direction: BidiDirection.LeftToRight,
+        contextFirst: 0, first: 0, last: 0, contextLast: 0, hyphen: false };
+}
 
 function genericFamily(value: Bytes) -> Bytes {
     if (htmlAsciiEqual(value, Bytes("serif")) || htmlAsciiEqual(value, Bytes("ui-serif"))) { return Bytes("serif"); }
@@ -118,6 +126,10 @@ export class WebFontMeasurer {
     paragraph: BidiParagraph;
     paragraphSource: Bytes;
     paragraphDirection: BidiDirection;
+    letterSpacing: i64;
+    sharedItem: SharedFontItem;
+    sharedLayout: TextLayout;
+    sharedMap: TextRangeMap;
 
     init() {
         self.shaper = new FontLineShaper();
@@ -130,10 +142,18 @@ export class WebFontMeasurer {
         self.paragraph = new BidiParagraph(view empty, BidiDirection.LeftToRight);
         self.paragraphSource = Bytes("");
         self.paragraphDirection = BidiDirection.LeftToRight;
+        self.letterSpacing = 0;
+        self.sharedItem = emptySharedItem();
+        const layout = new TextLayout(Bytes(""), 128, 2048, 1);
+        (use layout).addLine(0, 0, 0, 0, 0, 0);
+        (use layout).finish(0, 0);
+        self.sharedMap = new TextRangeMap(view layout);
+        self.sharedLayout = give layout;
     }
 
     public method useFontRelay(use self, requests: i64, replies: i64, packetLimit: i64, timeoutMs: i64) {
         (use self.shaper).useRelay(requests, replies, packetLimit, timeoutMs);
+        self.sharedItem = emptySharedItem();
     }
 
     method prepare(use self, view styles: CssComputedStyles, node: i64) -> bool io {
@@ -155,13 +175,18 @@ export class WebFontMeasurer {
             }
             None {}
         }
-        (use self.shaper).setLetterSpacing(spacing);
+        if (self.letterSpacing !== spacing) {
+            (use self.shaper).setLetterSpacing(spacing);
+            self.letterSpacing = spacing;
+            self.sharedItem = emptySharedItem();
+        }
         const family = styles.propertyValue(node, Bytes("font-family"));
         const italic = !htmlAsciiEqual(styles.propertyValue(node, Bytes("font-style")), Bytes("normal"));
         const size = roundedFontUnits(pixels * 65536.0);
         const key = WebFontKey { families: family, weight: roundedFontUnits(weight), italic: italic, size: size };
         if (self.ready && self.active.families === key.families && self.active.weight === key.weight
             && self.active.italic === key.italic && self.active.size === key.size) { return true; }
+        self.sharedItem = emptySharedItem();
         self.ready = false;
         if (size === 0) { self.metrics = WebFontMetrics { ascent: 0.0, descent: 0.0, gap: 0.0, xHeight: 0.0 }; }
         else {
@@ -177,6 +202,41 @@ export class WebFontMeasurer {
         self.active = key;
         self.ready = true;
         return true;
+    }
+
+    method cachedSharedItem(view self, item: SharedFontItem) -> bool {
+        const saved = self.sharedItem;
+        return saved.source === item.source && saved.direction === item.direction && saved.hyphen === item.hyphen
+            && saved.contextFirst === item.contextFirst && saved.contextLast === item.contextLast
+            && saved.first === item.first && saved.last === item.last;
+    }
+
+    method shapeSharedItem(use self, item: SharedFontItem) -> TextLayout io {
+        const bounds = fontShapeRange(item.contextFirst, item.first, item.last, item.contextLast);
+        return (use self.shaper).shapeResolved(item.source, bounds, 0, item.direction, item.hyphen);
+    }
+
+    method cacheSharedItem(use self, item: SharedFontItem, view shaped: TextLayout) -> bool {
+        self.sharedItem = emptySharedItem();
+        if (!(use self.sharedMap).reset(view shaped) || !(use self.sharedLayout).copyFrom(view shaped)) { return false; }
+        self.sharedItem = item;
+        return true;
+    }
+
+    method sharedWidth(use self, item: SharedFontItem, from: i64, to: i64) -> i64 io {
+        if (self.cachedSharedItem(item)) { return self.sharedMap.ownedWidth(from, to); }
+        const shaped = (use self).shapeSharedItem(item);
+        if ((use self).cacheSharedItem(item, view shaped)) { return self.sharedMap.ownedWidth(from, to); }
+        const map = new TextRangeMap(view shaped);
+        return map.ownedWidth(from, to);
+    }
+
+    method paintSharedItem(use self, item: SharedFontItem, from: i64, to: i64, paint: i64) -> TextLayout io {
+        if (self.cachedSharedItem(item)) { return self.sharedMap.ownedLayout(view self.sharedLayout, from, to, paint); }
+        const shaped = (use self).shapeSharedItem(item);
+        if ((use self).cacheSharedItem(item, view shaped)) { return self.sharedMap.ownedLayout(view self.sharedLayout, from, to, paint); }
+        const map = new TextRangeMap(view shaped);
+        return map.ownedLayout(view shaped, from, to, paint);
     }
 
     method shapeInParagraph(use self, source: Bytes, direction: BidiDirection, first: i64, last: i64,
@@ -220,9 +280,20 @@ export class WebFontMeasurer {
                 const shaped = (use self.shaper).shapeUpright(text, 0);
                 width = f64(shaped.height()) / 65536.0;
             } else if (range.resolved) {
-                const bounds = fontShapeRange(range.contextFirst, range.first, range.last, range.contextLast);
-                const shaped = (use self.shaper).shapeResolved(range.source, bounds, 0, range.direction, range.hyphen);
-                width = f64(shaped.width()) / 65536.0;
+                match range.sharedItem {
+                    Some(item) {
+                        const shared = SharedFontItem { source: range.source, direction: range.direction,
+                            contextFirst: range.contextFirst, first: item.first, last: item.last,
+                            contextLast: range.contextLast, hyphen: range.hyphen };
+                        width = f64((use self).sharedWidth(shared, range.first - item.first,
+                            shapedPartEnd(range.last, item.last, range.hyphen) - item.first)) / 65536.0;
+                    }
+                    None {
+                        const bounds = fontShapeRange(range.contextFirst, range.first, range.last, range.contextLast);
+                        const shaped = (use self.shaper).shapeResolved(range.source, bounds, 0, range.direction, range.hyphen);
+                        width = f64(shaped.width()) / 65536.0;
+                    }
+                }
             } else if (range.source !== Bytes("")) {
                 const shaped = (use self).shapeInParagraph(range.source, range.direction, range.first, range.last, range.hyphen, 0);
                 width = f64(shaped.width()) / 65536.0;
@@ -233,6 +304,7 @@ export class WebFontMeasurer {
         }
         const metrics = self.metrics;
         (use result).set(width, metrics.ascent + metrics.descent + metrics.gap, metrics.ascent + metrics.gap / 2.0);
+        (use result).enableSharedShaping();
         (use result).setFontBox(metrics.ascent, metrics.descent);
         if (metrics.xHeight > 0.0) { (use result).setFontXHeight(metrics.xHeight); }
         if (inputExtra !== 0.0) { (use result).setInputWidthExtra(inputExtra); }
@@ -263,12 +335,28 @@ export class WebFontMeasurer {
         }
         if (paint < 0 || !(use self).prepare(view styles, line.styleNode)) { throw -22; }
         if (self.active.size === 0) { return (use self).shape(view styles, line.styleNode, line.text, paint); }
+        match range.sharedItem {
+            Some(item) {
+                const shared = SharedFontItem { source: range.source, direction: range.direction,
+                    contextFirst: range.contextFirst, first: item.first, last: item.last,
+                    contextLast: range.contextLast, hyphen: range.hyphen };
+                return (use self).paintSharedItem(shared, range.first - item.first,
+                    shapedPartEnd(range.last, item.last, range.hyphen) - item.first, paint);
+            }
+            None {}
+        }
         if (range.resolved) {
             const bounds = fontShapeRange(range.contextFirst, range.first, range.last, range.contextLast);
             return (use self.shaper).shapeResolved(range.source, bounds, paint, range.direction, range.hyphen);
         }
         return (use self).shapeInParagraph(range.source, range.direction, range.first, range.last, range.hyphen, paint);
     }
+}
+
+function shapedPartEnd(last: i64, itemLast: i64, hyphen: bool) -> i64 {
+    // The discretionary glyph replaces two UTF-8 bytes with the three-byte hyphen.
+    if (hyphen && last === itemLast) { return last + 1; }
+    return last;
 }
 
 impl WebTextMeasurer for WebFontMeasurer;

@@ -1,5 +1,5 @@
 import { BidiDirection, BidiParagraph } from "std/bidi";
-import { appendByte, appendBytesRange } from "std/bytes";
+import { appendByte, appendBytesRange, byteAt } from "std/bytes";
 import { String, decodeUtf8, utf8ScalarWidth } from "std/string";
 import { htmlAsciiEqual } from "../html/input.aila";
 import { CssComputedStyles } from "../style/computed.aila";
@@ -8,6 +8,78 @@ import { WebTextMeasurement, directionalShapingRange, inlineTextSlice } from "./
 record InlineBidiCodes { first: i64; second: i64; third: i64; fourth: i64; }
 record BidiSourceMark { piece: i64; offset: i64; width: i64; }
 record InlineVisualPart { piece: i64; first: i64; last: i64; low: i64; high: i64; level: i64; }
+
+function itemGroup(view groups: List<i64>, piece: i64) -> i64 {
+    if (piece >= groups.length()) { return -1; }
+    return groups.at(piece);
+}
+
+function adjacentShapingParts(first: InlineVisualPart, second: InlineVisualPart) -> bool {
+    if (first.level !== second.level) { return false; }
+    // A gap in mark indices contains an injected bidi control or a non-joining boundary.
+    if (first.level % 2 !== 0) { return first.first === second.last && first.low === second.high; }
+    return first.last === second.first && first.high === second.low;
+}
+
+function sharedVisualItems(view parts: List<InlineVisualPart>, view groups: List<i64>) -> List<InlineVisualPart> {
+    if (groups.length() === 0 || parts.length() <= 1) { return new List<InlineVisualPart>(0); }
+    const items = new List<InlineVisualPart>(parts.length());
+    let index = 0;
+    while (index < parts.length()) {
+        let item = parts.at(index);
+        const group = itemGroup(view groups, item.piece);
+        let next = index + 1;
+        if (group >= 0 && item.first < item.last) {
+            let edge = item;
+            let scan = next;
+            while (scan < parts.length()) {
+                const following = parts.at(scan);
+                if (!adjacentShapingParts(edge, following)) { break; }
+                if (following.first === following.last) {
+                    edge = following;
+                    scan = scan + 1;
+                    continue;
+                }
+                if (itemGroup(view groups, following.piece) !== group) { break; }
+                let first = item.first;
+                let last = following.last;
+                let low = item.low;
+                let high = following.high;
+                if (item.level % 2 !== 0) {
+                    first = following.first;
+                    last = item.last;
+                    low = following.low;
+                    high = item.high;
+                }
+                // Reserve one byte for a rendered discretionary hyphen.
+                if (last - first >= 65535) { break; }
+                item = InlineVisualPart { piece: item.piece, first: first, last: last, low: low, high: high, level: item.level };
+                edge = item;
+                scan = scan + 1;
+                next = scan;
+            }
+        }
+        while (index < next) { (use items).append(item); index = index + 1; }
+    }
+    return give items;
+}
+
+export class InlineVisualParts {
+    parts: List<InlineVisualPart>;
+    items: List<InlineVisualPart>;
+
+    init(take parts: List<InlineVisualPart>, view groups: List<i64>) {
+        self.items = sharedVisualItems(view parts, view groups);
+        self.parts = give parts;
+    }
+
+    public method length(view self) -> i64 { return self.parts.length(); }
+    public method at(view self, index: i64) -> InlineVisualPart { return self.parts.at(index); }
+    public method item(view self, index: i64) -> InlineVisualPart {
+        if (self.items.length() === 0) { return self.parts.at(index); }
+        return self.items.at(index);
+    }
+}
 
 export function inlineBidiCodes(view styles: CssComputedStyles, node: i64, root: bool) -> InlineBidiCodes {
     const mode = styles.propertyValue(node, Bytes("unicode-bidi"));
@@ -125,12 +197,54 @@ export class InlineBidiContext {
         return lo;
     }
 
-    public method visualParts(view self, start: i64, next: i64, first: i64, last: i64, final: bool) -> List<InlineVisualPart> {
+    method restoreDiscretionaryHyphen(view self, use parts: List<InlineVisualPart>, first: i64, last: i64) {
+        // UAX #9 removes the soft hyphen. The chosen line break makes it visible again.
+        let scalar = self.lowerBound(first);
+        while (scalar < self.marks.length()) {
+            const mark = self.marks.at(scalar);
+            if (mark.offset !== first) { return; }
+            if (mark.piece >= 0 && mark.width === last - first) { break; }
+            scalar = scalar + 1;
+        }
+        if (scalar === self.marks.length()) { return; }
+        const mark = self.marks.at(scalar);
+        let level = self.paragraph.baseLevel();
+        let slot = parts.length();
+        let index = 0;
+        while (index < parts.length()) {
+            const part = parts.at(index);
+            if (part.last === first && part.first < part.last) {
+                level = part.level;
+                if (part.piece === mark.piece) {
+                    (use parts).set(index, InlineVisualPart { piece: part.piece, first: part.first, last: last,
+                        low: part.low, high: scalar + 1, level: level });
+                    return;
+                }
+                slot = index;
+                if (level % 2 === 0) { slot = index + 1; }
+                break;
+            }
+            index = index + 1;
+        }
+        const hyphen = InlineVisualPart { piece: mark.piece, first: first, last: last, low: scalar, high: scalar + 1, level: level };
+        let tail = parts.length();
+        (use parts).append(hyphen);
+        while (tail > slot) {
+            (use parts).set(tail, parts.at(tail - 1));
+            tail = tail - 1;
+        }
+        (use parts).set(slot, hyphen);
+    }
+
+    public method visualParts(view self, start: i64, next: i64, first: i64, last: i64, final: bool,
+        view groups: List<i64>, discretionary: bool) -> InlineVisualParts {
         const begin = self.lowerBound(start);
         let end = self.lowerBound(next);
         if (final || next >= self.next) { end = self.marks.length(); }
         const line = self.paragraph.line(begin, end);
-        const parts = new List<InlineVisualPart>(line.visualCount());
+        let capacity = line.visualCount();
+        if (discretionary) { capacity = capacity + 1; }
+        const parts = new List<InlineVisualPart>(capacity);
         let index = 0;
         while (index < line.visualCount()) {
             const scalar = line.logicalIndex(index);
@@ -156,7 +270,8 @@ export class InlineBidiContext {
             (use parts).append(InlineVisualPart { piece: mark.piece, first: mark.offset, last: finish,
                 low: scalar, high: scalar + 1, level: level });
         }
-        return give parts;
+        if (discretionary) { self.restoreDiscretionaryHyphen(use parts, last - 2, last); }
+        return new InlineVisualParts(give parts, view groups);
     }
 
     method shapingContext(view self, part: InlineVisualPart) -> InlineVisualPart {
@@ -185,13 +300,18 @@ export class InlineBidiContext {
     }
 
     public method textForPart(view self, use measure: WebTextMeasurement, source: Bytes,
-        part: InlineVisualPart, hyphen: bool) -> Bytes {
+        view parts: InlineVisualParts, index: i64, lineEnd: i64, forced: bool) -> Bytes {
+        const part = parts.at(index);
+        const item = parts.item(index);
+        const hyphen = !forced && item.last === lineEnd && item.last - item.first >= 2
+            && byteAt(source, item.last - 2) === 0xc2 && byteAt(source, item.last - 1) === 0xad;
         let direction = BidiDirection.LeftToRight;
-        if (part.level % 2 !== 0) { direction = BidiDirection.RightToLeft; }
-        const context = self.shapingContext(part);
-        let last = context.last;
-        if (hyphen) { last = part.last; }
-        (use measure).setShapingRange(directionalShapingRange(source, direction, part.first, part.last, context.first, last, hyphen));
-        return inlineTextSlice(source, part.first, part.last, hyphen);
+        if (item.level % 2 !== 0) { direction = BidiDirection.RightToLeft; }
+        const context = self.shapingContext(item);
+        let contextLast = context.last;
+        if (hyphen) { contextLast = item.last; }
+        (use measure).setShapingRange(directionalShapingRange(source, direction, part.first, part.last, context.first, contextLast, hyphen));
+        if (part.first !== item.first || part.last !== item.last) { (use measure).shareShapingItem(item.first, item.last); }
+        return inlineTextSlice(source, part.first, part.last, hyphen && part.last === item.last);
     }
 }
