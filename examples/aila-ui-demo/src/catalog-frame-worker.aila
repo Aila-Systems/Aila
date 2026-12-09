@@ -3,7 +3,7 @@ import { appendBufferRange, appendBytes, bufferBytes, bufferI64, bufferLength, b
 import { checkedAddI64 } from "std/int";
 import { JobQueue, JobReceiver, JobSender, jobQueueRevision, waitForJobQueueChange } from "std/job-queue";
 import { monotonicMillis } from "std/time";
-import { FontPacketRelay, GpuFrameCommands, PixelFrame, Scene } from "graphics";
+import { FontPacketRelay, GpuFrameCommands, GuiRect, PixelFrame, PixelRegion, Scene } from "graphics";
 import { WindowFrame } from "gui";
 import { AilaDomDocumentVisitor, HtmlDocument, LayoutInputReader, LayoutSnapshotSection, LayoutWorkerInput, WebLayoutSnapshotReader,
     WebPaintFrameReader, WebPaintFrameWriter, WebPaintGpuFrameReader, WebPaintGpuFrameWriter,
@@ -36,7 +36,7 @@ function disposeQueue(use queue: JobQueue) {
 
 record PaintJob {
     input: i64; domBytes: i64; cssBytes: i64; identityBytes: i64;
-    epoch: i64; revision: i64; contentRevision: i64; request: i64;
+    epoch: i64; revision: i64; contentRevision: i64; request: i64; base: i64;
     width: i64; height: i64; pixelWidth: i64; pixelHeight: i64; scaleTop: i64; scaleBottom: i64;
     output: i64; outputLimit: i64; gpu: bool; fontRequests: i64; fontReplies: i64; completion: i64;
 }
@@ -45,7 +45,7 @@ function readPaintJob(use packet: Buffer<Byte>) -> PaintJob {
     return PaintJob { input: bufferI64(use packet, 0), domBytes: bufferI64(use packet, 8),
         cssBytes: bufferI64(use packet, 16), identityBytes: bufferI64(use packet, 24), epoch: bufferI64(use packet, 32),
         revision: bufferI64(use packet, 40), contentRevision: bufferI64(use packet, 128),
-        request: bufferI64(use packet, 48), width: bufferI64(use packet, 56),
+        request: bufferI64(use packet, 48), base: bufferI64(use packet, 160), width: bufferI64(use packet, 56),
         height: bufferI64(use packet, 64), pixelWidth: bufferI64(use packet, 72), pixelHeight: bufferI64(use packet, 80),
         scaleTop: bufferI64(use packet, 88), scaleBottom: bufferI64(use packet, 96), output: bufferI64(use packet, 104),
         outputLimit: bufferI64(use packet, 112), gpu: bufferI64(use packet, 120) === 1, fontRequests: bufferI64(use packet, 136),
@@ -121,7 +121,7 @@ class CatalogPaint {
     pixels: PixelFrame;
     previousScene: Scene;
     retainPixels: bool;
-    pixelsCurrent: bool;
+    pixelRequest: i64;
     commands: GpuFrameCommands;
     cpuWriter: WebPaintFrameWriter;
     gpuWriter: WebPaintGpuFrameWriter;
@@ -149,7 +149,7 @@ class CatalogPaint {
         self.pixels = new PixelFrame(1, 1);
         self.previousScene = new Scene(0, 0, 0, 0, 0, 0);
         self.retainPixels = retainPixels;
-        self.pixelsCurrent = false;
+        self.pixelRequest = 0;
         self.commands = new GpuFrameCommands(job.pixelWidth, job.pixelHeight);
         self.cpuWriter = new WebPaintFrameWriter(hitCapacity());
         self.gpuWriter = new WebPaintGpuFrameWriter(hitCapacity());
@@ -179,25 +179,35 @@ class CatalogPaint {
         self.key = key;
     }
 
-    method drawCpu(use self, framed: bool, job: PaintJob) io {
+    method redrawCpu(use self, framed: bool, job: PaintJob) -> PixelRegion io {
+        const ready = self.pixelRequest > 0;
+        if (framed) {
+            return (use self.surface).drawFramedRetained(use self.pixels, use self.previousScene,
+                job.scaleTop, job.scaleBottom, ready, use self.chrome);
+        }
+        return (use self.surface).drawRetained(use self.pixels, use self.previousScene, job.scaleTop, job.scaleBottom, ready);
+    }
+
+    method writeCpu(use self, use output: WebPaintTransferWriter, framed: bool, job: PaintJob) -> i64 io {
         if (self.pixels.width() !== job.pixelWidth || self.pixels.height() !== job.pixelHeight) {
             self.pixels = new PixelFrame(job.pixelWidth, job.pixelHeight);
-            self.pixelsCurrent = false;
+            self.pixelRequest = 0;
         }
         if (self.retainPixels) {
-            const ready = self.pixelsCurrent;
-            if (framed) {
-                (use self.surface).drawFramedRetained(use self.pixels, use self.previousScene,
-                    job.scaleTop, job.scaleBottom, ready, use self.chrome);
-            } else {
-                (use self.surface).drawRetained(use self.pixels, use self.previousScene, job.scaleTop, job.scaleBottom, ready);
+            const base = self.pixelRequest;
+            const region = (use self).redrawCpu(framed, job);
+            self.pixelRequest = job.request;
+            const area = (region.right() - region.left()) * (region.bottom() - region.top());
+            if (base > 0 && base === job.base && area * 2 < job.pixelWidth * job.pixelHeight) {
+                return (use self.surface).writePatch(use self.cpuWriter, use output, use self.pixels,
+                    view self.identity, job.request, base, view region);
             }
-            self.pixelsCurrent = true;
         } else {
             (use self.pixels).trackRgbaExtent();
             if (framed) { (use self.surface).drawFramed(use self.pixels, job.scaleTop, job.scaleBottom, use self.chrome); }
             else { (use self.surface).draw(use self.pixels, job.scaleTop, job.scaleBottom); }
         }
+        return (use self.surface).writeFrame(use self.cpuWriter, use output, use self.pixels, view self.identity, job.request);
     }
 
     public method draw(use self, job: PaintJob, use packet: Buffer<Byte>) -> Publication io {
@@ -215,9 +225,7 @@ class CatalogPaint {
             }
         }
         if (!gpu) {
-            (use self).drawCpu(framed, job);
-            frameBytes = (use self.surface).writeFrame(use self.cpuWriter, use output, use self.pixels,
-                view self.identity, job.request);
+            frameBytes = (use self).writeCpu(use output, framed, job);
         }
         const geometryBytes = self.surface.writeFrameGeometry(use output, use self.geometry, view self.identity, job.request);
         const total = (use output).finish();
@@ -342,6 +350,7 @@ class CatalogFrameWorker {
     frameHeight: i64;
     frameMenu: i64;
     frameTitle: Bytes;
+    patchBase: i64;
     disposed: bool;
 
     init() {
@@ -385,6 +394,7 @@ class CatalogFrameWorker {
         self.frameHeight = 0;
         self.frameMenu = 0;
         self.frameTitle = Bytes("");
+        self.patchBase = 0;
         self.disposed = false;
         self.retentionActive = false;
         self.retentionBusy = false;
@@ -397,6 +407,7 @@ class CatalogFrameWorker {
     }
 
     public method retainedQueue(view self) -> i64 { return self.retained.id(); }
+    public method setPatchBase(use self, base: i64) { self.patchBase = base; }
     public method retainedNeedsRenewal(view self) -> bool { return self.retentionRenewal; }
     public method retainedInFlight(view self) -> bool { return self.retentionBusy; }
     public method retryAfterRetainedError(view self) -> bool { return self.retryOneShot; }
@@ -513,7 +524,7 @@ class CatalogFrameWorker {
         (view self.binary).writeI64(use self.request, self.fonts.requestId());
         (view self.binary).writeI64(use self.request, self.fonts.replyId());
         (view self.binary).writeI64(use self.request, self.completion.id());
-        (view self.binary).writeI64(use self.request, 0);
+        (view self.binary).writeI64(use self.request, self.patchBase);
         (view self.binary).writeI64(use self.request, 0);
         (view self.binary).writeI64(use self.request, 0);
         appendBufferRange(use self.request, use self.surfaceState, 0, catalogSurfaceStateBytes());
@@ -658,6 +669,7 @@ export class CatalogFrames {
     stagedGpu: bool;
     publishedGpu: bool;
     wantGpu: bool;
+    patchBase: i64;
     stagedScrollY: f64;
     scrollY: f64;
 
@@ -676,6 +688,7 @@ export class CatalogFrames {
         self.stagedGpu = false;
         self.publishedGpu = false;
         self.wantGpu = false;
+        self.patchBase = 0;
         self.stagedScrollY = 0.0;
         self.scrollY = 0.0;
     }
@@ -692,6 +705,11 @@ export class CatalogFrames {
     }
 
     public method preferGpu(use self, gpu: bool) { self.wantGpu = gpu; }
+
+    public method setPatchBase(use self, base: i64) {
+        self.patchBase = base;
+        (use self.worker).setPatchBase(base);
+    }
 
     public method prepare(use self, view surface: DemoSurface, width: i64, height: i64, view pixels: PixelFrame,
         top: i64, bottom: i64) {
@@ -713,6 +731,12 @@ export class CatalogFrames {
 
     public method stagedRequest(view self) -> i64 { return self.request; }
     public method stagedUsesGpu(view self) -> bool { return self.stagedGpu; }
+    public method stagedPatchBase(view self) -> i64 { return self.reader.stagedPatchBase(); }
+    public method stagedPatchRegion(use self) -> PixelRegion { return (use self.reader).stagedPatchRegion(); }
+    public method stagedPatchCaret(use self) -> GuiRect { return (use self.reader).stagedPatchCaret(); }
+    public method copyStagedPatch(use self, use target: Buffer<Byte>) {
+        (use self.reader).copyStagedPatch(use target);
+    }
 
     public method stagedClientExtent(use self, node: i64, horizontal: bool) -> i64 {
         return fixedFormCoordinate((use self.layout).stagedClientExtent(node, horizontal)) / 65536;
@@ -762,7 +786,9 @@ export class CatalogFrames {
             if (self.stagedGpu) {
                 (use commands).resize(frame.width(), frame.height());
                 (use self.gpuReader).stage(use self.wire, use commands, frameBytes, self.request, self.nextRevision, 1);
-            } else { (use self.reader).stage(use self.wire, use frame, frameBytes, self.request, self.nextRevision, 1); }
+            } else {
+                (use self.reader).stageForBase(use self.wire, use frame, frameBytes, self.request, self.nextRevision, 1, self.patchBase);
+            }
             if (!(use self.layout).stageForDocument(use self.wire, (use self.worker).geometryBytes(), self.request,
                 self.nextRevision, 1)) { throw -74; }
             (use self.wire).finish();
