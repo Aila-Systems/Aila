@@ -18,7 +18,7 @@ function frameTimeout() -> i64 { return 15000; }
 function hitCapacity() -> i64 { return 262144; }
 function geometryCapacity() -> i64 { return 1048576; }
 function titleCapacity() -> i64 { return 256; }
-function surfaceOffset() -> i64 { return 216; }
+function surfaceOffset() -> i64 { return 248; }
 function chromeOffset() -> i64 { return surfaceOffset() + catalogSurfaceStateBytes(); }
 function titleOffset() -> i64 { return chromeOffset() + 24; }
 function bootstrapCapacity() -> i64 { return titleOffset() + titleCapacity(); }
@@ -35,11 +35,16 @@ function disposeQueue(use queue: JobQueue) {
 }
 
 record PaintInteraction { focusRevision: i64; focus: i64; hover: i64; active: i64; indicator: bool; }
+record ScrollbarValue { node: i64; generation: i64; contentRevision: i64; position: i64; }
+
+function noScrollbarValue() -> ScrollbarValue {
+    return ScrollbarValue { node: -1, generation: 0, contentRevision: 0, position: 0 };
+}
 
 record PaintJob {
     input: i64; domBytes: i64; cssBytes: i64; identityBytes: i64;
     epoch: i64; revision: i64; contentRevision: i64; request: i64; base: i64;
-    snapshotRevision: i64; interaction: PaintInteraction;
+    snapshotRevision: i64; interaction: PaintInteraction; scrollbar: ScrollbarValue;
     width: i64; height: i64; pixelWidth: i64; pixelHeight: i64; scaleTop: i64; scaleBottom: i64;
     output: i64; outputLimit: i64; gpu: bool; fontRequests: i64; fontReplies: i64; completion: i64;
 }
@@ -51,10 +56,12 @@ function readPaintJob(use packet: Buffer<Byte>) -> PaintJob {
     const interaction = PaintInteraction { focusRevision: bufferI64(use packet, 200),
         focus: bufferI64(use packet, 176), hover: bufferI64(use packet, 184), active: bufferI64(use packet, 192),
         indicator: indicator === 1 };
+    const scrollbar = ScrollbarValue { node: bufferI64(use packet, 216), generation: bufferI64(use packet, 224),
+        contentRevision: bufferI64(use packet, 232), position: bufferI64(use packet, 240) };
     return PaintJob { input: bufferI64(use packet, 0), domBytes: bufferI64(use packet, 8),
         cssBytes: bufferI64(use packet, 16), identityBytes: bufferI64(use packet, 24), epoch: bufferI64(use packet, 32),
         revision: revision, contentRevision: bufferI64(use packet, 128), snapshotRevision: bufferI64(use packet, 168),
-        interaction: interaction,
+        interaction: interaction, scrollbar: scrollbar,
         request: bufferI64(use packet, 48), base: bufferI64(use packet, 160), width: bufferI64(use packet, 56),
         height: bufferI64(use packet, 64), pixelWidth: bufferI64(use packet, 72), pixelHeight: bufferI64(use packet, 80),
         scaleTop: bufferI64(use packet, 88), scaleBottom: bufferI64(use packet, 96), output: bufferI64(use packet, 104),
@@ -98,12 +105,16 @@ function paintKey(job: PaintJob, chrome: FrameChrome) -> PaintKey {
         chrome: chrome };
 }
 
-function samePaintSurface(left: PaintKey, right: PaintKey) -> bool {
-    return left.epoch === right.epoch && left.contentRevision === right.contentRevision && left.width === right.width
+function samePaintViewport(left: PaintKey, right: PaintKey) -> bool {
+    return left.epoch === right.epoch && left.width === right.width
         && left.height === right.height && left.pixelWidth === right.pixelWidth && left.pixelHeight === right.pixelHeight
         && left.scaleTop === right.scaleTop && left.scaleBottom === right.scaleBottom
         && left.chrome.height === right.chrome.height && left.chrome.menu === right.chrome.menu
         && left.chrome.title === right.chrome.title;
+}
+
+function samePaintSurface(left: PaintKey, right: PaintKey) -> bool {
+    return left.contentRevision === right.contentRevision && samePaintViewport(left, right);
 }
 
 function samePaintKey(left: PaintKey, right: PaintKey) -> bool {
@@ -112,6 +123,17 @@ function samePaintKey(left: PaintKey, right: PaintKey) -> bool {
 
 function advancesPaintStyle(previous: PaintKey, next: PaintKey) -> bool {
     return next.revision > previous.revision && next.contentRevision > 0 && samePaintSurface(previous, next);
+}
+
+function advancesScrollbar(previous: PaintKey, next: PaintKey, value: ScrollbarValue) -> bool {
+    return value.node >= 0 && value.generation > 0 && value.position >= 0
+        && previous.contentRevision > 0 && previous.contentRevision + 1 === next.contentRevision
+        && value.contentRevision === next.contentRevision && previous.revision + 1 === next.revision
+        && samePaintViewport(previous, next);
+}
+
+function canRetainPaint(previous: PaintKey, next: PaintKey, value: ScrollbarValue) -> bool {
+    return samePaintKey(previous, next) || advancesPaintStyle(previous, next) || advancesScrollbar(previous, next, value);
 }
 
 function syncJobInteraction(use document: HtmlDocument, job: PaintJob) {
@@ -176,9 +198,15 @@ class CatalogPaint {
     }
 
     public method checkRetained(use self, job: PaintJob, key: PaintKey) io {
-        if (job.input !== 0 || (!samePaintKey(self.key, key) && !advancesPaintStyle(self.key, key))
+        if (job.input !== 0 || !canRetainPaint(self.key, key, job.scrollbar)
             || !(use self.surface).retainedFontsAreCurrent()) {
             throw -116;
+        }
+        if (advancesScrollbar(self.key, key, job.scrollbar)) {
+            const value = job.scrollbar;
+            if (!(use self.surface).applyScrollbarPosition(use self.document, value.node, value.generation, value.position)) {
+                throw -116;
+            }
         }
         syncJobInteraction(use self.document, job);
         (use self.identity).advanceRevision(job.revision);
@@ -354,6 +382,7 @@ class CatalogFrameWorker {
     contentRevision: i64;
     snapshotRevision: i64;
     interaction: PaintInteraction;
+    scrollbar: ScrollbarValue;
     width: i64;
     height: i64;
     pixelWidth: i64;
@@ -400,6 +429,7 @@ class CatalogFrameWorker {
         self.contentRevision = 0;
         self.snapshotRevision = -1;
         self.interaction = PaintInteraction { focusRevision: 0, focus: -1, hover: -1, active: -1, indicator: true };
+        self.scrollbar = noScrollbarValue();
         self.width = 0;
         self.height = 0;
         self.pixelWidth = 0;
@@ -423,6 +453,7 @@ class CatalogFrameWorker {
 
     public method retainedQueue(view self) -> i64 { return self.retained.id(); }
     public method setPatchBase(use self, base: i64) { self.patchBase = base; }
+    public method setScrollbarValue(use self, value: ScrollbarValue) { self.scrollbar = value; }
     public method retainedNeedsRenewal(view self) -> bool { return self.retentionRenewal; }
     public method retainedInFlight(view self) -> bool { return self.retentionBusy; }
     public method retryAfterRetainedError(view self) -> bool { return self.retryOneShot; }
@@ -553,6 +584,11 @@ class CatalogFrameWorker {
         (view self.binary).writeI64(use self.request, interaction.active);
         (view self.binary).writeI64(use self.request, interaction.focusRevision);
         (view self.binary).writeI64(use self.request, i64(interaction.indicator));
+        const scrollbar = self.scrollbar;
+        (view self.binary).writeI64(use self.request, scrollbar.node);
+        (view self.binary).writeI64(use self.request, scrollbar.generation);
+        (view self.binary).writeI64(use self.request, scrollbar.contentRevision);
+        (view self.binary).writeI64(use self.request, scrollbar.position);
         appendBufferRange(use self.request, use self.surfaceState, 0, catalogSurfaceStateBytes());
         (view self.binary).writeI64(use self.request, self.frameHeight);
         (view self.binary).writeI64(use self.request, self.frameMenu);
@@ -607,7 +643,7 @@ class CatalogFrameWorker {
     }
 
     method drawRetained(use self, id: i64, output: i64, limit: i64, gpu: bool, key: PaintKey) -> i64 io {
-        const reuse = self.retainedFrames > 0 && (samePaintKey(self.retainedKey, key) || advancesPaintStyle(self.retainedKey, key));
+        const reuse = self.retainedFrames > 0 && canRetainPaint(self.retainedKey, key, self.scrollbar);
         (use self).packRequest(id, output, limit, gpu, reuse);
         checkStatus((use self.sendRetained).trySendFrom(use self.request));
         self.retentionBusy = true;
@@ -646,12 +682,12 @@ class CatalogFrameWorker {
         self.retryOneShot = false;
         clearBuffer(use self.result);
         const key = (view self).currentKey();
-        if (self.retainedFrames > 0 && !samePaintKey(self.retainedKey, key) && !advancesPaintStyle(self.retainedKey, key)) {
+        if (self.retainedFrames > 0 && !canRetainPaint(self.retainedKey, key, self.scrollbar)) {
             self.retentionRenewal = true;
         }
         // A single publication can be a transient resize or document state.
         // Wait for a compatible request before keeping its buffers alive.
-        const keep = self.retainedFrames > 0 || samePaintKey(self.acceptedKey, key) || advancesPaintStyle(self.acceptedKey, key);
+        const keep = self.retainedFrames > 0 || canRetainPaint(self.acceptedKey, key, self.scrollbar);
         let frameBytes = 0;
         if (self.retentionActive && !self.retentionRenewal && keep) {
             frameBytes = (use self).drawRetained(id, output, limit, gpu, key);
@@ -738,6 +774,10 @@ export class CatalogFrames {
     public method setPatchBase(use self, base: i64) {
         self.patchBase = base;
         (use self.worker).setPatchBase(base);
+    }
+
+    public method setScrollbarValue(use self, node: i64, generation: i64, revision: i64, position: i64) {
+        (use self.worker).setScrollbarValue(ScrollbarValue { node: node, generation: generation, contentRevision: revision, position: position });
     }
 
     public method prepare(use self, view surface: DemoSurface, width: i64, height: i64, view pixels: PixelFrame,
