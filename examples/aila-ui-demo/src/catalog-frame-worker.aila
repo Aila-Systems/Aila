@@ -138,6 +138,8 @@ class CatalogPaint {
     previousScene: Scene;
     retainPixels: bool;
     pixelRequest: i64;
+    patchWritten: bool;
+    lastGeometryRequest: i64;
     commands: GpuFrameCommands;
     cpuWriter: WebPaintFrameWriter;
     gpuWriter: WebPaintGpuFrameWriter;
@@ -165,6 +167,8 @@ class CatalogPaint {
         self.previousScene = new Scene(0, 0, 0, 0, 0, 0);
         self.retainPixels = retainPixels;
         self.pixelRequest = 0;
+        self.patchWritten = false;
+        self.lastGeometryRequest = 0;
         self.commands = new GpuFrameCommands(job.pixelWidth, job.pixelHeight);
         self.cpuWriter = new WebPaintFrameWriter(hitCapacity());
         self.gpuWriter = new WebPaintGpuFrameWriter(hitCapacity());
@@ -201,6 +205,7 @@ class CatalogPaint {
             self.pixelRequest = job.request;
             const area = (region.right() - region.left()) * (region.bottom() - region.top());
             if (base > 0 && base === job.base && area * 2 < job.pixelWidth * job.pixelHeight) {
+                self.patchWritten = true;
                 return (use self.surface).writePatch(use self.cpuWriter, use output, use self.pixels,
                     view self.identity, job.request, base, view region);
             }
@@ -217,6 +222,7 @@ class CatalogPaint {
         (use self.surface).visit(view self.document);
         const framed = self.key.chrome.height !== 0;
         const output = new WebPaintTransferWriter(job.output, job.outputLimit);
+        self.patchWritten = false;
         let frameBytes = 0;
         let gpu: bool = false;
         if (job.gpu) {
@@ -229,9 +235,13 @@ class CatalogPaint {
         if (!gpu) {
             frameBytes = (use self).writeCpu(use output, framed, job);
         }
-        const geometryBytes = self.surface.writeFrameGeometry(use output, use self.geometry, view self.identity, job.request);
+        let geometryBytes = 0;
+        if (!self.patchWritten || job.base !== self.lastGeometryRequest || !self.surface.frameGeometryUnchanged()) {
+            geometryBytes = self.surface.writeFrameGeometry(use output, use self.geometry, view self.identity, job.request);
+        }
         const total = (use output).finish();
         if (total !== frameBytes + geometryBytes) { throw -74; }
+        self.lastGeometryRequest = job.request;
         return Publication { frameBytes: frameBytes, geometryBytes: geometryBytes,
             scrollY: self.surface.frameScrollY(), totalBytes: total, gpu: gpu };
     }
@@ -651,7 +661,8 @@ class CatalogFrameWorker {
         const total = bufferI64(use self.result, 40);
         const mode = bufferI64(use self.result, 56);
         if (!(use self).resultMatches(id) || bufferI64(use self.result, 16) !== frameBytes
-            || frameBytes <= 0 || geometry <= 0 || geometry > geometryCapacity() || total <= frameBytes || total > limit
+            || frameBytes <= 0 || geometry < 0 || geometry > geometryCapacity() || total < frameBytes || total > limit
+            || geometry === 0 && (mode !== 0 || self.patchBase <= 0)
             || total - frameBytes !== geometry || !validScroll(scroll) || mode < 0 || mode > i64(gpu)) { throw -74; }
         return frameBytes;
     }
@@ -683,6 +694,7 @@ export class CatalogFrames {
     nextRevision: i64;
     publishedRevision: i64;
     stagedGpu: bool;
+    stagedReusesGeometry: bool;
     publishedGpu: bool;
     wantGpu: bool;
     patchBase: i64;
@@ -702,6 +714,7 @@ export class CatalogFrames {
         self.nextRevision = -1;
         self.publishedRevision = -1;
         self.stagedGpu = false;
+        self.stagedReusesGeometry = false;
         self.publishedGpu = false;
         self.wantGpu = false;
         self.patchBase = 0;
@@ -743,6 +756,7 @@ export class CatalogFrames {
         (use self.reader).discardStaged();
         (use self.gpuReader).discardStaged();
         (use self.layout).discardStaged();
+        self.stagedReusesGeometry = false;
     }
 
     public method stagedRequest(view self) -> i64 { return self.request; }
@@ -755,6 +769,13 @@ export class CatalogFrames {
     }
 
     public method stagedClientExtent(use self, node: i64, horizontal: bool) -> i64 {
+        if (self.stagedReusesGeometry) {
+            if (node < 0 || node >= (use self.layout).count(LayoutSnapshotSection.Box)) { return 0; }
+            let column = 23;
+            if (horizontal) { column = 22; }
+            const extent = f64FromBits((use self.layout).field(LayoutSnapshotSection.Box, node, column));
+            return fixedFormCoordinate(extent) / 65536;
+        }
         return fixedFormCoordinate((use self.layout).stagedClientExtent(node, horizontal)) / 65536;
     }
 
@@ -762,7 +783,8 @@ export class CatalogFrames {
         let hitsReady = false;
         if (self.stagedGpu) { hitsReady = (use self.gpuReader).publishStaged(self.request, self.nextRevision, 1); }
         else { hitsReady = (use self.reader).publishStaged(self.request, self.nextRevision, 1); }
-        if (!hitsReady || !(use self.layout).publishStaged(self.request, self.nextRevision, 1)) { throw -74; }
+        if (!hitsReady || (!self.stagedReusesGeometry && !(use self.layout).publishStaged(self.request, self.nextRevision, 1))) { throw -74; }
+        self.stagedReusesGeometry = false;
         (use self.layout).setScrollOffset(-1, 0.0, self.stagedScrollY);
         (use self.worker).acceptPublication();
         self.publishedRevision = self.nextRevision;
@@ -805,8 +827,13 @@ export class CatalogFrames {
             } else {
                 (use self.reader).stageForBase(use self.wire, use frame, frameBytes, self.request, self.nextRevision, 1, self.patchBase);
             }
-            if (!(use self.layout).stageForDocument(use self.wire, (use self.worker).geometryBytes(), self.request,
-                self.nextRevision, 1)) { throw -74; }
+            const geometry = (use self.worker).geometryBytes();
+            if (geometry > 0) {
+                if (!(use self.layout).stageForDocument(use self.wire, geometry, self.request, self.nextRevision, 1)) { throw -74; }
+            } else {
+                if (self.reader.stagedPatchBase() !== self.patchBase || !self.layout.hasFrame()) { throw -74; }
+                self.stagedReusesGeometry = true;
+            }
             (use self.wire).finish();
             self.stagedScrollY = (use self.worker).publicationScroll();
         } catch (reason) {
