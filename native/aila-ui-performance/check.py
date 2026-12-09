@@ -37,6 +37,16 @@ def wait_for(predicate, label, timeout=15, interval=.01):
     raise RuntimeError(f"Timeout waiting for {label}")
 
 
+def wait_for_browser_viewport(page, geometry, state):
+    width, height = geometry[2:]
+
+    def matches():
+        css_width, css_height, scale = page.evaluate("[innerWidth, innerHeight, devicePixelRatio]")
+        return scale == 2 and abs(css_width * 2 - width) <= 1 and abs(css_height * 2 - height) <= 1
+
+    wait_for(matches, f"Chromium {state} viewport at 2×")
+
+
 def window(title):
     ids = command("xdotool", "search", "--onlyvisible", "--name", f"^{title}$", fail=False).splitlines()
     return int(ids[-1]) if ids else None
@@ -239,13 +249,21 @@ class Bench:
         def presentations():
             return logfile.read_text().splitlines().count(small_frame)
 
+        boxes = ((25, 28, 250, 58), (42, 309, 480, 128), (738, 1112, 360, 90))
+        if page is not None:
+            # Chromium can re-rasterize rounded corners during resize. Sample
+            # the title, button interiors and status separately when restoring.
+            boxes = ((25, 28, 250, 58), (42, 309, 480, 42), (67, 368, 454, 33),
+                     (42, 409, 480, 28), (738, 1112, 360, 90))
+
         def restored_pixels():
             geometry = self.inner.geometry(wid)
-            boxes = ((25, 28, 250, 58), (42, 309, 480, 128), (738, 1112, 360, 90))
             return tuple(self.patch(geometry, box).tobytes() for box in boxes)
 
         if page is None:
             wait_for(presentations, "initial GTK presentation")
+        else:
+            wait_for_browser_viewport(page, initial, "initial")
         time.sleep(.20)
         initial_frame = restored_pixels()
         self.inner.maximize(wid)
@@ -255,8 +273,7 @@ class Bench:
             wait_for(lambda: frame in logfile.read_text().splitlines(), "full-size GTK presentation")
             row_top = wait_for(lambda: self.gtk_table_top(geometry), "the visible GTK table at 2×")
         else:
-            viewport = page.evaluate("[innerWidth, innerHeight, devicePixelRatio]")
-            assert viewport[2] == 2 and all(abs(a * 2 - b) <= 1 for a, b in zip(viewport, geometry[2:])), viewport
+            wait_for_browser_viewport(page, geometry, "maximized")
             row_top = round(page.evaluate(
                 "document.getElementById('sample-row-1').getBoundingClientRect().top * devicePixelRatio"
             ))
@@ -289,6 +306,8 @@ class Bench:
             wait_for(lambda: self.inner.geometry(wid)[2:] == initial[2:], f"{host} restored geometry")
             if page is None:
                 wait_for(lambda: presentations() > previous, "new GTK restored presentation")
+            else:
+                wait_for_browser_viewport(page, initial, "restored")
             wait_for(lambda: restored_pixels() == initial_frame, f"{host} restored pixels")
             before = capture()
             assert before != expected, (host, "restore kept the maximized pixels")
