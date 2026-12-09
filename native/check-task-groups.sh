@@ -75,6 +75,9 @@ with subprocess.Popen([f"./target/{profile}/checked-group"], cwd=directory, stdi
 PY
 done
 
+"$compiler" --safe --release tests/native/task-byte-literals.aila -o "$work/task-byte-literals"
+timeout 10 "$work/task-byte-literals"
+
 reject() {
     diagnostic=$1
     cat > "$work/wrong.aila"
