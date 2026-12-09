@@ -1,8 +1,11 @@
-import { sharedAcquireOperation, sharedNotifyOperation, sharedReadOperation, sharedReleaseOperation,
-    sharedReserveOperation, sharedRevisionOperation, sharedWaitOperation, sharedWriteOperation } from "../core/shared_cell_operations.aila";
-import { recordAccessError } from "../core/faults.aila";
-import { coreSlotBytes } from "../core/slots.aila";
+import { bytesLengthFromPayload } from "../core/byte_values.aila";
+import { sharedAcquireOperation, sharedAppendBufferOperation, sharedNotifyOperation, sharedReadOperation, sharedReleaseOperation,
+    sharedReserveOperation, sharedRevisionOperation, sharedWaitOperation, sharedWriteBufferOperation,
+    sharedWriteOperation } from "../core/shared_cell_operations.aila";
+import { bytesBoundsError, invalidResourceError, recordAccessError } from "../core/faults.aila";
+import { coreSlotBytes, coreSlotShift } from "../core/slots.aila";
 import { MachineCode } from "../machine/code.aila";
+import { emitBufferSpan } from "./linux/buffers.aila";
 import { sharedCellRuntimeEntry } from "./linux/entries.aila";
 import { coreMemoryBase, coreMemoryOffset } from "./linux/layout.aila";
 import { RawArenaAllocator, emitAccessArena, emitReserveArena } from "./linux/raw_arena_services.aila";
@@ -96,8 +99,92 @@ function prepareArena(use code: MachineCode, view machine: RuntimeMachine, inval
     (view machine).move(use code, Register.Scope, Register.Value);
 }
 
+// Argument is the first shared cell and Scope is the checked byte count.
+// Validate the full packed span before deriving its address in Parent.
+function emitPackedAddress(use code: MachineCode, view machine: RuntimeMachine, invalid: i64) {
+    const word = coreSlotBytes();
+    addressShared(use code, view machine, Register.Owner, sharedArenaRow());
+    (view machine).load(use code, Register.Frame, Register.Owner, word);
+    (view machine).compareImmediate(use code, Register.Frame, word);
+    (view machine).branch(use code, Condition.Below, invalid);
+    (view machine).load(use code, Register.Parent, Register.Owner, 0);
+    // The first shared cell is StdLib's allocation cursor.
+    (view machine).load(use code, Register.Temporary, Register.Parent, 0);
+    (view machine).immediate(use code, Register.Count, coreSlotShift());
+    (view machine).shiftRightByCount(use code, Register.Frame);
+    (view machine).compare(use code, Register.Temporary, Register.Frame);
+    (view machine).branch(use code, Condition.Above, invalid);
+    // Cells 0 through 5 belong to the shared heap header in StdLib.
+    (view machine).compareImmediate(use code, Register.Argument, 6);
+    (view machine).branch(use code, Condition.Below, invalid);
+    (view machine).compare(use code, Register.Argument, Register.Temporary);
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).subtract(use code, Register.Temporary, Register.Argument);
+    (view machine).address(use code, Register.Frame, Register.Scope, word - 1);
+    (view machine).shiftRightByCount(use code, Register.Frame);
+    (view machine).compare(use code, Register.Frame, Register.Temporary);
+    (view machine).branch(use code, Condition.Above, invalid);
+    (view machine).shiftLeftByCount(use code, Register.Argument);
+    (view machine).add(use code, Register.Parent, Register.Argument);
+}
+
+function emitPackedWrite(use code: MachineCode, view machine: RuntimeMachine) {
+    const copy = (use code).newLabel();
+    (view machine).move(use code, Register.Count, Register.Scope);
+    (view machine).move(use code, Register.Scope, Register.Value);
+    (view machine).move(use code, Register.Next, Register.Count);
+    (view machine).immediate(use code, Register.Temporary, 0 - coreSlotBytes());
+    (view machine).bitAnd(use code, Register.Next, Register.Temporary);
+    (view machine).compare(use code, Register.Next, Register.Count);
+    (view machine).branch(use code, Condition.Equal, copy);
+    // Keep the high bytes of the final partial word zero, as for cell writes.
+    (view machine).add(use code, Register.Next, Register.Parent);
+    (view machine).immediate(use code, Register.Value, 0);
+    (view machine).store(use code, Register.Value, Register.Next, 0);
+    (use code).bind(copy);
+    (view machine).copyByteBlocks(use code);
+    (view machine).copyBytesForward(use code);
+}
+
+function emitPackedAppend(use code: MachineCode, view machine: RuntimeMachine) {
+    (view machine).move(use code, Register.Count, Register.Scope);
+    (view machine).move(use code, Register.Scope, Register.Parent);
+    (view machine).move(use code, Register.Parent, Register.Value);
+    (view machine).add(use code, Register.Parent, Register.Next);
+    (view machine).add(use code, Register.Next, Register.Count);
+    (view machine).push(use code, Register.Value);
+    (view machine).push(use code, Register.Next);
+    (view machine).copyByteBlocks(use code);
+    (view machine).copyBytesForward(use code);
+    (view machine).pop(use code, Register.Next);
+    (view machine).pop(use code, Register.Value);
+    (view machine).store(use code, Register.Next, Register.Value, bytesLengthFromPayload());
+}
+
+// Value is a local buffer handle. Both validated mappings stay in place
+// throughout the copy because the shared lock is held and nothing allocates.
+function emitSharedBufferCopy(use code: MachineCode, view machine: RuntimeMachine, writing: bool,
+    invalid: i64, invalidBuffer: i64, bounds: i64) {
+    requireSharedLock(use code, view machine, invalid);
+    emitBufferSpan(use code, view machine, invalidBuffer);
+    if (writing) {
+        (view machine).compare(use code, Register.Scope, Register.Next);
+    } else {
+        (view machine).subtract(use code, Register.Flags, Register.Next);
+        (view machine).compare(use code, Register.Scope, Register.Flags);
+    }
+    (view machine).branch(use code, Condition.Above, bounds);
+    emitPackedAddress(use code, view machine, invalid);
+    if (writing) { emitPackedWrite(use code, view machine); }
+    else { emitPackedAppend(use code, view machine); }
+    (view machine).immediate(use code, Register.Value, 0);
+    (view machine).returnToCaller(use code);
+}
+
 export function emitSharedCells(use code: MachineCode, view machine: RuntimeMachine, view platform: SharedCellPlatform, view allocator: RawArenaAllocator, entries: i64) {
     const invalid = (use code).newLabel();
+    const invalidBuffer = (use code).newLabel();
+    const bounds = (use code).newLabel();
     (use code).bind(sharedCellRuntimeEntry(entries, sharedAcquireOperation()));
     emitAcquire(use code, view machine, view platform, invalid);
     (use code).bind(sharedCellRuntimeEntry(entries, sharedReleaseOperation()));
@@ -127,7 +214,18 @@ export function emitSharedCells(use code: MachineCode, view machine: RuntimeMach
     (use code).bind(sharedCellRuntimeEntry(entries, sharedWaitOperation()));
     emitWait(use code, view machine, view platform, invalid);
 
+    (use code).bind(sharedCellRuntimeEntry(entries, sharedWriteBufferOperation()));
+    emitSharedBufferCopy(use code, view machine, true, invalid, invalidBuffer, bounds);
+    (use code).bind(sharedCellRuntimeEntry(entries, sharedAppendBufferOperation()));
+    emitSharedBufferCopy(use code, view machine, false, invalid, invalidBuffer, bounds);
+
     (use code).bind(invalid);
     (view machine).immediate(use code, Register.Value, recordAccessError());
+    (view machine).returnToCaller(use code);
+    (use code).bind(invalidBuffer);
+    (view machine).immediate(use code, Register.Value, invalidResourceError());
+    (view machine).returnToCaller(use code);
+    (use code).bind(bounds);
+    (view machine).immediate(use code, Register.Value, bytesBoundsError());
     (view machine).returnToCaller(use code);
 }
