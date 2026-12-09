@@ -11,6 +11,14 @@ record DomListener {
     passive: bool;
 }
 
+function listenerFlags(capture: bool, once: bool, passive: bool) -> i64 {
+    let flags = 0;
+    if (capture) { flags = flags + 1; }
+    if (once) { flags = flags + 2; }
+    if (passive) { flags = flags + 4; }
+    return flags;
+}
+
 export class DomEventSubscription {
     epoch: i64;
     documentId: i64;
@@ -50,7 +58,9 @@ export class DomListenerOptions {
 }
 
 export class DomEventListeners {
-    entries: List<DomListener>;
+    // Each published slot has a byte string and five signed scalar words.
+    types: List<Bytes>;
+    rows: List<i64>;
     order: I64List;
     available: I64List;
     capacity: i64;
@@ -64,7 +74,8 @@ export class DomEventListeners {
 
     init(capacity: i64) {
         if (capacity < 0 || capacity > 134217727) { throw -34; }
-        self.entries = new List<DomListener>(capacity);
+        self.types = new List<Bytes>(capacity);
+        self.rows = new List<i64>(capacity * 5);
         self.order = new I64List(0, capacity);
         self.available = new I64List(0, capacity);
         self.capacity = capacity;
@@ -79,7 +90,33 @@ export class DomEventListeners {
 
     public method count(view self) -> i64 { return self.order.length(); }
     public method isClosed(view self) -> bool { return self.closed; }
-    public method listener(view self, slot: i64) -> DomListener { return self.entries.at(slot); }
+    method row(view self, slot: i64) -> i64 {
+        if (slot < 0 || slot >= self.types.length()) { throw -34; }
+        return slot * 5;
+    }
+
+    public method subscriptionAt(view self, slot: i64) -> i64 { return self.rows.at(self.row(slot)); }
+    public method targetAt(view self, slot: i64) -> i64 { return self.rows.at(self.row(slot) + 1); }
+    public method generationAt(view self, slot: i64) -> i64 { return self.rows.at(self.row(slot) + 2); }
+    public method callbackAt(view self, slot: i64) -> i64 { return self.rows.at(self.row(slot) + 3); }
+    method flagsAt(view self, slot: i64) -> i64 { return self.rows.at(self.row(slot) + 4); }
+    public method onceAt(view self, slot: i64) -> bool { return (self.flagsAt(slot) / 2) % 2 !== 0; }
+    public method passiveAt(view self, slot: i64) -> bool { return self.flagsAt(slot) >= 4; }
+
+    public method listener(view self, slot: i64) -> DomListener {
+        return DomListener { subscription: self.subscriptionAt(slot), target: self.targetAt(slot), generation: self.generationAt(slot),
+            eventType: self.types.at(slot), callback: self.callbackAt(slot), capture: self.flagsAt(slot) % 2 !== 0,
+            once: self.onceAt(slot), passive: self.passiveAt(slot) };
+    }
+
+    method writeRow(use self, slot: i64, serial: i64, target: i64, generation: i64, callback: i64, flags: i64) {
+        const row = self.row(slot);
+        (use self.rows).set(row, serial);
+        (use self.rows).set(row + 1, target);
+        (use self.rows).set(row + 2, generation);
+        (use self.rows).set(row + 3, callback);
+        (use self.rows).set(row + 4, flags);
+    }
     public method firstSlot(view self) -> i64 { return self.order.at(0); }
     public method slotAt(view self, index: i64) -> i64 { return self.order.at(index); }
 
@@ -87,9 +124,8 @@ export class DomEventListeners {
         let index = 0;
         while (index < self.order.length()) {
             const slot = self.order.at(index);
-            const item = self.entries.at(slot);
-            if (item.target === target && (generation === 0 || item.generation === generation)
-                && item.callback === callback && item.capture === capture && item.eventType === eventType) {
+            if (self.targetAt(slot) === target && (generation === 0 || self.generationAt(slot) === generation)
+                && self.callbackAt(slot) === callback && (self.flagsAt(slot) % 2 !== 0) === capture && self.types.at(slot) === eventType) {
                 return slot;
             }
             index = index + 1;
@@ -105,7 +141,7 @@ export class DomEventListeners {
         let index = 0;
         while (index < self.order.length()) {
             const slot = self.order.at(index);
-            if (self.entries.at(slot).subscription === subscription) { return slot; }
+            if (self.subscriptionAt(slot) === subscription) { return slot; }
             index = index + 1;
         }
         return -1;
@@ -115,13 +151,17 @@ export class DomEventListeners {
         if (self.closed || target < 0 || generation < 0 || callback < 0) { throw -22; }
         if (self.order.length() >= self.capacity || self.serial === 9223372036854775807i64) { throw -34; }
         const serial = self.serial + 1;
-        const item = DomListener { subscription: serial, target: target, generation: generation, eventType: eventType, callback: callback,
-            capture: capture, once: once, passive: passive };
-        let slot = self.entries.length();
+        let slot = self.types.length();
         if (self.available.length() > 0) {
             slot = (use self.available).pop();
-            (use self.entries).set(slot, item);
-        } else { (use self.entries).append(item); }
+            (use self.types).set(slot, eventType);
+        } else {
+            // Prepare the scalar storage first. If allocation fails, the slot count and active order stay intact.
+            const length = (slot + 1) * 5;
+            while (self.rows.length() < length) { (use self.rows).append(0); }
+            (use self.types).append(eventType);
+        }
+        (use self).writeRow(slot, serial, target, generation, callback, listenerFlags(capture, once, passive));
         (use self.order).append(slot);
         self.serial = serial;
         return serial;
@@ -132,13 +172,12 @@ export class DomEventListeners {
     }
 
     public method retire(use self, slot: i64) {
-        const item = self.entries.at(slot);
-        if (item.subscription === 0) { return; }
+        if (self.subscriptionAt(slot) === 0) { return; }
         let index = 0;
         while (self.order.at(index) !== slot) { index = index + 1; }
         (use self.order).remove(index);
-        (use self.entries).set(slot, DomListener { subscription: 0, target: -1, generation: 0, eventType: self.emptyType, callback: -1,
-            capture: false, once: false, passive: false });
+        (use self.types).set(slot, self.emptyType);
+        (use self).writeRow(slot, 0, -1, 0, -1, 0);
         (use self.available).append(slot);
     }
 
@@ -148,10 +187,9 @@ export class DomEventListeners {
         let index = 0;
         while (index < self.order.length()) {
             const slot = self.order.at(index);
-            const item = self.entries.at(slot);
-            if (item.target === target && item.capture === capture && item.eventType === eventType) {
+            if (self.targetAt(slot) === target && (self.flagsAt(slot) % 2 !== 0) === capture && self.types.at(slot) === eventType) {
                 (use entries).append(slot);
-                (use entries).append(item.subscription);
+                (use entries).append(self.subscriptionAt(slot));
             }
             index = index + 1;
         }
@@ -169,6 +207,14 @@ export class DomEventListeners {
         self.nativeDocumentId = documentId;
     }
 
+    public method reopenNativeDocument(use self, epoch: i64, documentId: i64) {
+        if (epoch <= 0 || documentId <= 0 || documentId === self.nativeDocumentId || !self.closed
+            || self.count() !== 0 || self.currentSubscription !== 0 || self.pendingReleases.length() !== 0) { throw -22; }
+        self.nativeEpoch = epoch;
+        self.nativeDocumentId = documentId;
+        self.closed = false;
+    }
+
     public method activeSubscription(view self) -> i64 { return self.currentSubscription; }
 
     public method setActiveSubscription(use self, serial: i64) { self.currentSubscription = serial; }
@@ -178,7 +224,7 @@ export class DomEventListeners {
     }
 
     method queueRelease(use self, slot: i64) {
-        const callback = self.entries.at(slot).callback;
+        const callback = self.callbackAt(slot);
         (use self.pendingReleases).append(callback);
         (use self).retire(slot);
     }
