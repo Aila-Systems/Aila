@@ -1,6 +1,7 @@
 import { byteAt, byteLength } from "std/bytes";
 import { StringBuilder } from "std/string";
 import { htmlSignedAttribute } from "../html/dimensions.aila";
+import { HtmlDirectionBoundary, htmlDirectionBoundary } from "../html/direction.aila";
 import { DomKind, DomNamespace, HtmlDocument, outerSvgElement } from "../dom/document.aila";
 import { htmlAsciiEqual, htmlOnlySpace } from "../html/input.aila";
 import { cssAspectRatio } from "../style/aspect-ratio.aila";
@@ -17,7 +18,7 @@ import { GridAxis, GridBaselineContributions, GridBaselineGroups, GridGeometry, 
 import { TableBorders, TableColumns, TableGeometry, TableRows, TableStructure, TableWidthKind,
     anonymousTableEnd, makeTableStructure, tableCellHeight, tableStyle, tableWidth } from "./table.aila";
 import { UnavailableWebText, WebInlineLines, WebLineTurn, WebListMarkerKind, WebTextMeasurement, WebTextMeasurer,
-    appendInlineBaselines, boundInlineBaselines, collectInline, collectInlineRange, inlineBaselines, inlineSibling, inlineSpace,
+    appendInlineBaselines, boundInlineBaselines, collectInline, collectInlineRange, fixedCellInlineInput, inlineBaselines, inlineSibling, inlineSpace,
     intrinsicInlineWidths, needsStyledInlineLayout, noInlineBaselines } from "./inline.aila";
 import { CssLayoutLengths, LayoutLengthKind, finiteLayoutValue, maximumLayoutValue, minimumLayoutValue,
     transferRatioSize } from "./lengths.aila";
@@ -1811,6 +1812,55 @@ function appendOutsideListMarker(use lines: WebInlineLines, use text: WebTextMea
     }
 }
 
+record FixedTableTextEdit { slot: i64; generation: i64; text: Bytes; }
+
+export class WebFixedTableTextEdits {
+    edits: List<FixedTableTextEdit>;
+    replacements: WebInlineLines;
+    indices: List<i64>;
+    capacity: i64;
+
+    init(capacity: i64) {
+        if (capacity < 1) { throw -22; }
+        self.edits = new List<FixedTableTextEdit>(capacity);
+        self.replacements = new WebInlineLines(capacity);
+        self.indices = new List<i64>(capacity);
+        self.capacity = capacity;
+    }
+
+    public method clear(use self) { (use self.edits).clear(); }
+
+    public method append(use self, slot: i64, generation: i64, text: Bytes) {
+        const count = self.edits.length();
+        if (slot < 0 || generation < 1 || (count > 0 && slot <= self.edits.at(count - 1).slot)) { throw -22; }
+        if (count === self.capacity) { throw -28; }
+        (use self.edits).append(FixedTableTextEdit { slot: slot, generation: generation, text: text });
+    }
+
+    public method count(view self) -> i64 { return self.edits.length(); }
+    public method edit(view self, index: i64) -> FixedTableTextEdit { return self.edits.at(index); }
+
+    public method begin(use self) {
+        (use self.replacements).clear();
+        (use self.indices).clear();
+    }
+
+    public method stage(use self, index: i64, view oneLine: WebInlineLines) {
+        (use self.indices).append(index);
+        (use self.replacements).appendRun(oneLine.fragment(0));
+    }
+
+    public method apply(view self, use document: HtmlDocument, use lines: WebInlineLines) {
+        let index = 0;
+        while (index < self.count()) {
+            const edit = self.edit(index);
+            (use document).setCharacterData(edit.slot, edit.text);
+            (use lines).replaceRun(self.indices.at(index), self.replacements.fragment(index));
+            index = index + 1;
+        }
+    }
+}
+
 // One instance owns the unrounded geometry and scroll offsets of one document.
 export class WebBlockLayout {
     boxes: List<WebLayoutBox>;
@@ -1820,6 +1870,7 @@ export class WebBlockLayout {
     stickyBoxes: List<StickyBox>;
     floats: BlockFloats;
     formattingMeasures: List<FormattingMeasure>;
+    fixedTables: List<bool>;
     nextFormattingMeasure: i64;
     capacity: i64;
     viewportWidth: f64;
@@ -1842,6 +1893,7 @@ export class WebBlockLayout {
         self.stickyBoxes = new List<StickyBox>(nodeCapacity);
         self.floats = new BlockFloats(nodeCapacity);
         self.formattingMeasures = new List<FormattingMeasure>(formattingMeasureCapacity());
+        self.fixedTables = new List<bool>(nodeCapacity);
         self.nextFormattingMeasure = 0;
         self.capacity = nodeCapacity;
         self.viewportWidth = 0.0;
@@ -1887,6 +1939,90 @@ export class WebBlockLayout {
             return false;
         }
         self.revision = revision;
+        return true;
+    }
+
+    public method rememberFixedTable(use self, node: i64, fixed: bool) {
+        (use self.fixedTables).set(node, fixed);
+    }
+
+    method canReplaceCellText(view self, view document: HtmlDocument, view styles: CssComputedStyles, cell: i64) -> bool {
+        if (cell < 0 || document.name(cell) !== Bytes("td") || document.namespace(cell) !== DomNamespace.Html
+            || self.box(cell).kind !== WebBoxKind.Block || self.box(cell).stickyIndex >= 0
+            || self.box(cell).viewportFixed || styles.flow(cell) !== CssFlow.HorizontalLtr
+            || !htmlAsciiEqual(styles.propertyValue(cell, Bytes("display")), Bytes("table-cell"))
+            || !htmlAsciiEqual(styles.propertyValue(cell, Bytes("position")), Bytes("static"))
+            || !htmlAsciiEqual(styles.propertyValue(cell, Bytes("transform")), Bytes("none"))
+            || styles.hasGeneratedInline(cell)) { return false; }
+        const row = document.parent(cell);
+        if (row < 0 || document.name(row) !== Bytes("tr") || self.box(cell).relativeTo !== row) { return false; }
+        const group = document.parent(row);
+        if (group < 0 || document.name(group) !== Bytes("tbody")) { return false; }
+        const table = document.parent(group);
+        if (table < 0 || !self.fixedTables.at(table) || styles.flow(table) !== CssFlow.HorizontalLtr) { return false; }
+        let ancestor = cell;
+        while (ancestor >= 0) {
+            const boundary = htmlDirectionBoundary(view document, ancestor);
+            if (boundary === HtmlDirectionBoundary.Automatic) { return false; }
+            if (boundary === HtmlDirectionBoundary.Isolated) { break; }
+            ancestor = document.parent(ancestor);
+        }
+        return true;
+    }
+
+    method stageFixedCellText(view self, view document: HtmlDocument, view styles: CssComputedStyles,
+        use text: WebTextMeasurer, view lines: WebInlineLines, use candidate: WebInlineLines, edit: FixedTableTextEdit) -> i64 io {
+        const slot = edit.slot;
+        if (slot >= document.count() || document.slotGeneration(slot) !== edit.generation
+            || document.kind(slot) !== DomKind.Text || document.next(slot) >= 0 || document.previous(slot) >= 0) { return -1; }
+        const cell = document.parent(slot);
+        if (!self.canReplaceCellText(view document, view styles, cell)) { return -1; }
+        const index = lines.singleRun(cell);
+        if (index < 0) { return -1; }
+        const old = lines.fragment(index);
+        const bounds = self.box(cell).content;
+        const limit = bounds.x + bounds.width;
+        if (old.styleNode !== cell || old.styleTarget !== CssSelectorTarget.Element || old.physical
+            || old.turn !== WebLineTurn.None || old.x < bounds.x || old.x + old.width > limit
+            || old.y < bounds.y || old.y + old.height > bounds.y + bounds.height
+            || needsStyledInlineLayout(view document, view styles, cell, slot, -1)) { return -1; }
+        const input = fixedCellInlineInput(view styles, cell, edit.text);
+        const original = fixedCellInlineInput(view styles, cell, document.text(slot));
+        if (!input.valid || !original.valid || old.text !== original.text) { return -1; }
+        (use candidate).clear();
+        const area = inlineSpace(cell, bounds.x, old.y, bounds.width, true);
+        try {
+            const result = (use candidate).appendParagraph(use text, view styles, input, area);
+            if (!result.valid || candidate.count() !== 1) { return -1; }
+        } catch (reason) {
+            if (reason === -28 || reason === -84) { return -1; }
+            throw reason;
+        }
+        const next = candidate.fragment(0);
+        if (next.x < bounds.x || next.x + next.width > limit || next.height !== old.height
+            || next.baseline !== old.baseline) { return -1; }
+        return index;
+    }
+
+    // Validate the entire batch before writing either the DOM or inline runs.
+    // The styles and viewport are those used to lay out the supplied DOM.
+    public method applyFixedTableText(use self, use document: HtmlDocument, view styles: CssComputedStyles,
+        use text: WebTextMeasurer, use lines: WebInlineLines, use edits: WebFixedTableTextEdits) -> bool io {
+        if (self.revision < 0 || self.revision !== document.styleRevision() || self.contentRevision <= 0
+            || self.contentRevision !== document.layoutContentRevision() || self.boxCount() !== document.count()) { return false; }
+        (use edits).begin();
+        if (edits.count() === 0) { return true; }
+        const candidate = new WebInlineLines(2);
+        let index = 0;
+        while (index < edits.count()) {
+            const run = self.stageFixedCellText(view document, view styles, use text, view lines, use candidate, edits.edit(index));
+            if (run < 0) { return false; }
+            (use edits).stage(run, view candidate);
+            index = index + 1;
+        }
+        edits.apply(use document, use lines);
+        self.revision = document.styleRevision();
+        self.contentRevision = document.layoutContentRevision();
         return true;
     }
 
@@ -2938,12 +3074,14 @@ export class WebBlockLayout {
         (use self.stickyBoxes).clear();
         (use self.floats).restore(0);
         (use self.formattingMeasures).clear();
+        (use self.fixedTables).clear();
         self.nextFormattingMeasure = 0;
         (use lines).clear();
         const unlaid = emptyBox(WebBoxKind.None);
         let node = 0;
         while (node < count) {
             (use self.boxes).append(unlaid);
+            (use self.fixedTables).append(false);
             if (node >= self.offsets.length()) { (use self.offsets).append(initialOffset); }
             node = node + 1;
         }
@@ -7952,6 +8090,7 @@ function computeTableLayout(use layout: WebBlockLayout, view document: HtmlDocum
     const width = units.resolve(styles.propertyValue(node, flowDimension(!cssFlowVertical(flow), 0)), request.axes.inlineBasis);
     const style = tableStyle(view styles, view units, node, viewport.width, viewport.height, width.kind === LayoutLengthKind.Pixels);
     if (!style.valid) { throw -95; }
+    if (!space.measure) { (use layout).rememberFixedTable(node, style.fixed); }
     const rtl = cssFlowInlineReversed(flow);
     const structure = makeTableStructure(view document, view styles, document.firstChild(node), -1);
     const borders = new TableBorders(structure.rowCount(), structure.columnCount(), style.collapse, flow);

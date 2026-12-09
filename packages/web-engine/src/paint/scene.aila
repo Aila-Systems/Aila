@@ -7,7 +7,7 @@ import { htmlAsciiEqual } from "../html/input.aila";
 import { WebBlockLayout, WebBoxKind, WebOverflowMode } from "../layout/block.aila";
 import { WebFontMeasurer } from "../layout/fonts.aila";
 import { WebInlineLines, WebLineTurn } from "../layout/inline.aila";
-import { maximumLayoutValue, minimumLayoutValue } from "../layout/lengths.aila";
+import { finiteLayoutValue, maximumLayoutValue, minimumLayoutValue } from "../layout/lengths.aila";
 import { LayoutSnapshotIdentity } from "../layout/snapshot.aila";
 import { CssSelectorTarget } from "../selectors/program.aila";
 import { CssComputedStyles } from "../style/computed.aila";
@@ -19,10 +19,24 @@ import { gradientArea, linearBackgroundPaint } from "./gradient.aila";
 import { paintHitMapLength, validPaintHitNode, writePaintHitMapHeader } from "./hit-map.aila";
 
 record PaintBounds { x: f64; y: f64; right: f64; bottom: f64; }
+record PaintOrigin { x: f64; y: f64; width: f64; height: f64; }
+record PaintOriginCache { frame: i64; origin: PaintOrigin; }
+record PaintClipCache { frame: i64; clip: PaintBounds; }
 record BackgroundImageArea { origin: PaintBounds; bounds: PaintBounds; clip: PaintBounds; radius: f64; }
 
 function paintBounds(x: f64, y: f64, width: f64, height: f64) -> PaintBounds {
     return PaintBounds { x: x, y: y, right: x + width, bottom: y + height };
+}
+
+// The caller passes the logical bounds of all physical pixels it will redraw.
+// Leave space for rounding when the scene converts CSS geometry to 16.16.
+export function webPaintDamage(x: f64, y: f64, width: f64, height: f64) -> PaintBounds {
+    const right = x + width;
+    const bottom = y + height;
+    if (!finiteLayoutValue(x) || !finiteLayoutValue(y) || !finiteLayoutValue(right)
+        || !finiteLayoutValue(bottom) || x >= right || y >= bottom) { throw -22; }
+    const unit = 1.0 / 65536.0;
+    return PaintBounds { x: x - unit, y: y - unit, right: right + unit, bottom: bottom + unit };
 }
 
 function paintViewport(view layout: WebBlockLayout) -> PaintBounds {
@@ -39,31 +53,6 @@ function hasPaintArea(bounds: PaintBounds) -> bool { return bounds.x < bounds.ri
 
 function samePaintBounds(bounds: PaintBounds, other: PaintBounds) -> bool {
     return bounds.x === other.x && bounds.y === other.y && bounds.right === other.right && bounds.bottom === other.bottom;
-}
-
-function paintClip(view document: HtmlDocument, view layout: WebBlockLayout, first: i64) -> PaintBounds {
-    let clip = paintViewport(view layout);
-    let ancestor = first;
-    while (ancestor >= 0 && hasPaintArea(clip)) {
-        const box = layout.box(ancestor);
-        const horizontal = box.overflow.x !== WebOverflowMode.Visible;
-        const vertical = box.overflow.y !== WebOverflowMode.Visible;
-        if (box.kind === WebBoxKind.Block && ancestor !== layout.propagatedOverflowNode() && (horizontal || vertical)) {
-            const origin = layout.viewportBox(view document, ancestor);
-            let edge = clip;
-            if (horizontal) {
-                edge = PaintBounds { x: origin.x + box.padding.x, y: edge.y,
-                    right: origin.x + box.padding.x + box.padding.width, bottom: edge.bottom };
-            }
-            if (vertical) {
-                edge = PaintBounds { x: edge.x, y: origin.y + box.padding.y,
-                    right: edge.right, bottom: origin.y + box.padding.y + box.padding.height };
-            }
-            clip = intersectPaintBounds(clip, edge);
-        }
-        ancestor = box.relativeTo;
-    }
-    return clip;
 }
 
 record PaintHit { node: i64; left: i64; top: i64; right: i64; bottom: i64; }
@@ -251,6 +240,10 @@ export class WebScenePainter {
     slots: i64;
     revision: i64;
     ready: bool;
+    damage: Option<PaintBounds>;
+    geometryFrame: i64;
+    origins: List<PaintOriginCache>;
+    clips: List<PaintClipCache>;
     controls: WebSceneControlPainter;
     hasControls: bool;
 
@@ -273,6 +266,10 @@ export class WebScenePainter {
         self.slots = 0;
         self.revision = -1;
         self.ready = false;
+        self.damage = Option<PaintBounds>.None;
+        self.geometryFrame = 0;
+        self.origins = new List<PaintOriginCache>(nodeCapacity);
+        self.clips = new List<PaintClipCache>(nodeCapacity);
         self.controls = new EmptyControlPainter();
         self.hasControls = false;
     }
@@ -364,15 +361,69 @@ export class WebScenePainter {
         }
     }
 
+    method intersectsDamage(view self, bounds: PaintBounds) -> bool {
+        match self.damage {
+            Some(area) { return hasPaintArea(intersectPaintBounds(bounds, area)); }
+            None { return true; }
+        }
+        return false;
+    }
+
+    method beginGeometry(use self, count: i64) {
+        self.geometryFrame = self.geometryFrame + 1;
+        const origin = PaintOrigin { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+        const clip = paintBounds(0.0, 0.0, 0.0, 0.0);
+        while (self.origins.length() < count) {
+            (use self.origins).append(PaintOriginCache { frame: 0, origin: origin });
+            (use self.clips).append(PaintClipCache { frame: 0, clip: clip });
+        }
+    }
+
+    method paintOrigin(use self, view document: HtmlDocument, view layout: WebBlockLayout, node: i64) -> PaintOrigin {
+        const cached = self.origins.at(node);
+        if (cached.frame === self.geometryFrame) { return cached.origin; }
+        const box = layout.viewportBox(view document, node);
+        const origin = PaintOrigin { x: box.x, y: box.y, width: box.width, height: box.height };
+        (use self.origins).set(node, PaintOriginCache { frame: self.geometryFrame, origin: origin });
+        return origin;
+    }
+
+    method paintClip(use self, view document: HtmlDocument, view layout: WebBlockLayout, node: i64) -> PaintBounds {
+        if (node < 0) { return paintViewport(view layout); }
+        const cached = self.clips.at(node);
+        if (cached.frame === self.geometryFrame) { return cached.clip; }
+        const box = layout.box(node);
+        let clip = (use self).paintClip(view document, view layout, box.relativeTo);
+        const horizontal = box.overflow.x !== WebOverflowMode.Visible;
+        const vertical = box.overflow.y !== WebOverflowMode.Visible;
+        if (hasPaintArea(clip) && box.kind === WebBoxKind.Block && node !== layout.propagatedOverflowNode() && (horizontal || vertical)) {
+            const origin = (use self).paintOrigin(view document, view layout, node);
+            let edge = clip;
+            if (horizontal) {
+                edge = PaintBounds { x: origin.x + box.padding.x, y: edge.y,
+                    right: origin.x + box.padding.x + box.padding.width, bottom: edge.bottom };
+            }
+            if (vertical) {
+                edge = PaintBounds { x: edge.x, y: origin.y + box.padding.y,
+                    right: edge.right, bottom: origin.y + box.padding.y + box.padding.height };
+            }
+            clip = intersectPaintBounds(clip, edge);
+        }
+        (use self.clips).set(node, PaintClipCache { frame: self.geometryFrame, clip: clip });
+        return clip;
+    }
+
     method paintBlock(use self, use scene: Scene, view document: HtmlDocument, view styles: CssComputedStyles,
         view layout: WebBlockLayout, node: i64, frame: PaintFrame) {
         const box = layout.box(node);
         if (box.kind !== WebBoxKind.Block || !paintsTarget(view styles, node, CssSelectorTarget.Element)) { return; }
-        const origin = layout.viewportBox(view document, node);
+        const origin = (use self).paintOrigin(view document, view layout, node);
         const border = paintBounds(origin.x, origin.y, origin.width, origin.height);
-        const clip = paintClip(view document, view layout, box.relativeTo);
-        if (!hasPaintArea(intersectPaintBounds(border, clip))) { return; }
+        const clip = (use self).paintClip(view document, view layout, box.relativeTo);
+        const visible = intersectPaintBounds(border, clip);
+        if (!hasPaintArea(visible)) { return; }
         if (pointerTarget(view styles, node, CssSelectorTarget.Element)) { (use self).addHit(node, border, clip); }
+        if (!self.intersectsDamage(visible)) { return; }
         const padding = paintBounds(origin.x + box.padding.x, origin.y + box.padding.y, box.padding.width, box.padding.height);
         const target = CssSelectorTarget.Element;
         let radius = 0.0;
@@ -424,12 +475,14 @@ export class WebScenePainter {
         while (index >= 0) {
             const item = lines.inlineFragment(index);
             if (paintsTarget(view styles, node, item.styleTarget)) {
-                const origin = layout.viewportBox(view document, item.owner);
+                const origin = (use self).paintOrigin(view document, view layout, item.owner);
                 const scroll = layout.scrollOffset(item.owner);
                 const bounds = paintBounds(origin.x + item.x - scroll.x, origin.y + item.y - scroll.y, item.width, item.height);
-                const clip = paintClip(view document, view layout, item.owner);
-                if (hasPaintArea(intersectPaintBounds(bounds, clip))) {
+                const clip = (use self).paintClip(view document, view layout, item.owner);
+                const visible = intersectPaintBounds(bounds, clip);
+                if (hasPaintArea(visible)) {
                     if (pointerTarget(view styles, node, item.styleTarget)) { (use self).addHit(node, bounds, clip); }
+                    if (!self.intersectsDamage(visible)) { index = self.nextInline.at(index); continue; }
                     const color = cssPaintColor(view document, view styles, node, item.styleTarget, Bytes("background-color"));
                     let radius = 0.0;
                     if (canPaintDecoration(bounds)) {
@@ -454,11 +507,13 @@ export class WebScenePainter {
         view styles: CssComputedStyles, view layout: WebBlockLayout, view lines: WebInlineLines, owner: i64) io {
         let index = self.firstText.at(owner);
         if (index < 0) { return; }
-        const origin = layout.viewportBox(view document, owner);
+        const origin = (use self).paintOrigin(view document, view layout, owner);
         const scroll = layout.scrollOffset(owner);
         const viewport = paintViewport(view layout);
-        const clip = paintClip(view document, view layout, owner);
-        if (!hasPaintArea(clip)) { return; }
+        const clip = (use self).paintClip(view document, view layout, owner);
+        // Glyph ink can extend beyond the advance. The effective CSS clip
+        // bounds it even when a line's layout rectangle does not.
+        if (!hasPaintArea(clip) || !self.intersectsDamage(clip)) { return; }
         const clipped = !samePaintBounds(clip, viewport);
         if (clipped) {
             const x = paintFixed(clip.x);
@@ -500,9 +555,10 @@ export class WebScenePainter {
         if (name !== Bytes("input") && name !== Bytes("textarea")) { return; }
         const box = layout.box(node);
         if (box.kind !== WebBoxKind.Block || !paintsTarget(view styles, node, CssSelectorTarget.Element)) { return; }
-        const rect = layout.viewportBox(view document, node);
-        const clip = paintClip(view document, view layout, box.relativeTo);
-        if (!hasPaintArea(intersectPaintBounds(paintBounds(rect.x, rect.y, rect.width, rect.height), clip))) { return; }
+        const rect = (use self).paintOrigin(view document, view layout, node);
+        const clip = (use self).paintClip(view document, view layout, box.relativeTo);
+        if (!hasPaintArea(intersectPaintBounds(paintBounds(rect.x, rect.y, rect.width, rect.height), clip))
+            || !self.intersectsDamage(clip)) { return; }
         const clipped = !samePaintBounds(clip, paintViewport(view layout));
         if (clipped) {
             const x = paintFixed(clip.x);
@@ -547,12 +603,15 @@ export class WebScenePainter {
         }
     }
 
-    public method compose(use self, use scene: Scene, use fonts: WebFontMeasurer,
-        view document: HtmlDocument, view styles: CssComputedStyles, view layout: WebBlockLayout, view lines: WebInlineLines) io {
+    method composeFrame(use self, use scene: Scene, use fonts: WebFontMeasurer,
+        view document: HtmlDocument, view styles: CssComputedStyles, view layout: WebBlockLayout, view lines: WebInlineLines,
+        damage: Option<PaintBounds>) io {
         self.ready = false;
         (use self.hits).clear();
+        self.damage = damage;
         if (document.styleRevision() !== layout.documentRevision() || document.count() !== layout.boxCount()) { throw -22; }
         if (document.count() > self.maxNodes || lines.count() > self.maxFragments || lines.inlineCount() > self.maxFragments) { throw -28; }
+        (use self).beginGeometry(document.count());
         const frame = paintFrame(view document, view styles, view layout);
         if (frame.root >= 0 && layout.box(frame.root).kind !== WebBoxKind.Block) { throw -95; }
         fillPaint(use scene, frame.viewport, frame.viewport, colorRgba(255, 255, 255, 255));
@@ -567,6 +626,20 @@ export class WebScenePainter {
         self.slots = document.count();
         self.revision = document.styleRevision();
         self.ready = true;
+    }
+
+    public method compose(use self, use scene: Scene, use fonts: WebFontMeasurer,
+        view document: HtmlDocument, view styles: CssComputedStyles, view layout: WebBlockLayout, view lines: WebInlineLines) io {
+        (use self).composeFrame(use scene, use fonts, view document, view styles, view layout, view lines, Option<PaintBounds>.None);
+    }
+
+    // Omit drawing commands outside the damage. Hit regions still describe
+    // the whole viewport and can be published with the updated frame.
+    public method composeDamage(use self, use scene: Scene, use fonts: WebFontMeasurer,
+        view document: HtmlDocument, view styles: CssComputedStyles, view layout: WebBlockLayout, view lines: WebInlineLines,
+        damage: PaintBounds) io {
+        if (!hasPaintArea(intersectPaintBounds(damage, paintViewport(view layout)))) { throw -22; }
+        (use self).composeFrame(use scene, use fonts, view document, view styles, view layout, view lines, Option<PaintBounds>.Some(damage));
     }
 
     // Append the current frame to a bounded buffer. Check capacity and
