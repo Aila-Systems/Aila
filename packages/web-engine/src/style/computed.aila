@@ -1,4 +1,5 @@
-import { appendBytes, appendBytesRange, byteAt, byteLength, freeze } from "std/bytes";
+import { BinaryReader, BinaryWriter } from "std/binary";
+import { appendBytes, appendBytesRange, bufferLength, bufferRemaining, byteAt, byteLength, freeze } from "std/bytes";
 import { DomKind, DomNamespace, HtmlDocument, outerSvgElement } from "../dom/document.aila";
 import { htmlDimensionHint } from "../html/dimensions.aila";
 import { htmlBidiDefaults } from "../html/direction.aila";
@@ -193,6 +194,84 @@ function ordinaryDeclaration(name: Bytes, value: Option<Bytes>, rank: Declaratio
     }
     return ComputedDeclaration { name: name, value: result, kind: kind, rank: rank, shorthand: shorthand,
         first: parts.first, second: parts.second, third: parts.third, fourth: parts.fourth };
+}
+
+// The snapshot carries resolved declarations keyed by the original DOM node IDs.
+function layoutSnapshotMagic() -> i64 { return 0x00535343414c4941i64; } // AILACSS followed by NUL, little-endian.
+
+function writeSnapshotString(view writer: BinaryWriter, use target: Buffer<Byte>, value: Bytes) {
+    const length = byteLength(value);
+    if (length > bufferRemaining(use target) - 8) { throw -28; }
+    writer.writeI64(use target, length);
+    appendBytes(use target, value);
+}
+
+function writeSnapshotDeclaration(view writer: BinaryWriter, use target: Buffer<Byte>, entry: ComputedDeclaration) {
+    writeSnapshotString(view writer, use target, entry.name);
+    let important = 0;
+    if (entry.rank.important) { important = 1; }
+    writer.writeI64(use target, important);
+    writer.writeI64(use target, entry.rank.specificity);
+    writer.writeI64(use target, entry.rank.order);
+    match entry.kind {
+        ValueKind.Unset { writer.writeI64(use target, 0); }
+        ValueKind.Value { writer.writeI64(use target, 1); }
+        ValueKind.Custom { writer.writeI64(use target, 2); }
+        ValueKind.Inherit { writer.writeI64(use target, 3); }
+        ValueKind.Initial { writer.writeI64(use target, 4); }
+        ValueKind.Revert { writer.writeI64(use target, 5); }
+    }
+    match entry.value {
+        Some(value) {
+            writer.writeI64(use target, 1);
+            writeSnapshotString(view writer, use target, value);
+        }
+        None { writer.writeI64(use target, 0); }
+    }
+}
+
+function readSnapshotString(use reader: BinaryReader) -> Bytes {
+    const size = (use reader).readI64();
+    if (size < 0 || size > reader.remaining()) { throw -61; }
+    if (size === 0) { return Bytes(""); }
+    const value = Buffer.bytes(size);
+    (use reader).readIntoBuffer(use value, size);
+    return freeze(give value);
+}
+
+function readSnapshotDeclaration(use reader: BinaryReader) -> ComputedDeclaration {
+    const name = readSnapshotString(use reader);
+    const important = (use reader).readI64();
+    const specificity = (use reader).readI64();
+    const order = (use reader).readI64();
+    const tag = (use reader).readI64();
+    const present = (use reader).readI64();
+    if (byteLength(name) === 0 || (important !== 0 && important !== 1) || specificity < 0 || order < 0
+        || tag < 0 || tag > 5 || (present !== 0 && present !== 1)) { throw -22; }
+    if (isCssCustomProperty(name) !== (tag === 2)) { throw -22; }
+    if ((tag === 1 && present !== 1) || (tag !== 1 && tag !== 2 && present !== 0)) { throw -22; }
+    let value = Option<Bytes>.None;
+    if (present === 1) { value = Option<Bytes>.Some(readSnapshotString(use reader)); }
+    if (tag === 2) { return customDeclaration(name, value); }
+    if (tag === 3) { value = Option<Bytes>.Some(Bytes("inherit")); }
+    else if (tag === 4) { value = Option<Bytes>.Some(Bytes("initial")); }
+    else if (tag === 5) { value = Option<Bytes>.Some(Bytes("revert")); }
+    const rank = DeclarationRank { important: important === 1, specificity: specificity, order: order };
+    const decoded = ordinaryDeclaration(name, value, rank);
+    if (tag === 1 && decoded.kind !== ValueKind.Value) { throw -22; }
+    return decoded;
+}
+
+function readSnapshotDeclarations(use reader: BinaryReader, available: i64) -> List<ComputedDeclaration> {
+    const count = (use reader).readI64();
+    if (count < 0 || count > available || count > reader.remaining() / 49) { throw -22; }
+    const declarations = new List<ComputedDeclaration>(count);
+    let index = 0;
+    while (index < count) {
+        (use declarations).append(readSnapshotDeclaration(use reader));
+        index = index + 1;
+    }
+    return give declarations;
 }
 
 function affectsFlow(name: Bytes) -> bool {
@@ -754,6 +833,76 @@ export class CssComputedStyles {
         const style = self.nodes.at(node);
         (use self.nodes).set(node, StyleNode { parent: style.parent, declarations: style.declarations, sliderTrack: head,
             computed: style.computed, defaults: style.defaults, font: style.font, flow: style.flow, logical: style.logical });
+    }
+
+    method writeSnapshotChain(view self, view writer: BinaryWriter, use target: Buffer<Byte>, head: i64) {
+        let count = 0;
+        let index = head;
+        while (index >= 0) {
+            count = count + 1;
+            index = self.entries.at(index).next;
+        }
+        writer.writeI64(use target, count);
+        index = head;
+        while (index >= 0) {
+            const item = self.entries.at(index);
+            writeSnapshotDeclaration(view writer, use target, item.declaration);
+            index = item.next;
+        }
+    }
+
+    // The tracker supplies the keys of the completed restyle. Discard staging on failure.
+    public method writeLayoutSnapshot(view self, view document: HtmlDocument, view writer: BinaryWriter, use target: Buffer<Byte>,
+        styledRevision: i64, styledWidth: i64, reducedMotion: bool) {
+        if (bufferLength(use target) !== 0 || styledRevision !== document.styleRevision() || styledWidth < 0) { throw -22; }
+        writer.writeI64(use target, layoutSnapshotMagic());
+        writer.writeI64(use target, 1);
+        writer.writeI64(use target, styledRevision);
+        writer.writeI64(use target, document.count());
+        writer.writeI64(use target, styledWidth);
+        let motion = 0;
+        if (reducedMotion) { motion = 1; }
+        writer.writeI64(use target, motion);
+        const root = document.root();
+        let node = document.firstChild(root);
+        while (node >= 0) {
+            if (document.kind(node) === DomKind.Element) {
+                if (node >= self.nodes.length() || !self.nodes.at(node).computed) { throw -22; }
+                const style = self.nodes.at(node);
+                writer.writeI64(use target, node);
+                self.writeSnapshotChain(view writer, use target, style.declarations);
+                self.writeSnapshotChain(view writer, use target, style.sliderTrack);
+            }
+            node = document.nextWithin(root, node, true);
+        }
+    }
+
+    // Called on a fresh instance. The caller publishes it only after the whole packet succeeds.
+    public method readLayoutSnapshot(use self, view document: HtmlDocument, use reader: BinaryReader,
+        styledWidth: i64, reducedMotion: bool) {
+        let motion = 0;
+        if (reducedMotion) { motion = 1; }
+        if (self.nodes.length() !== 0 || document.count() > self.nodeCapacity || styledWidth < 0
+            || (use reader).readI64() !== layoutSnapshotMagic() || (use reader).readI64() !== 1
+            || (use reader).readI64() !== document.styleRevision() || (use reader).readI64() !== document.count()
+            || (use reader).readI64() !== styledWidth || (use reader).readI64() !== motion) { throw -22; }
+        const root = document.root();
+        let node = document.firstChild(root);
+        while (node >= 0) {
+            if (document.kind(node) === DomKind.Element) {
+                if ((use reader).readI64() !== node) { throw -22; }
+                let parent = document.parent(node);
+                while (parent >= 0 && document.kind(parent) !== DomKind.Element) { parent = document.parent(parent); }
+                const room = self.declarationCapacity - self.entries.length();
+                const declarations = readSnapshotDeclarations(use reader, room);
+                const track = readSnapshotDeclarations(use reader, room - declarations.length());
+                const defaults = elementDefaults(view document, node, parent);
+                (use self).replace(node, parent, defaults, view declarations, track.length());
+                if (track.length() > 0) { (use self).replaceSliderTrack(node, view track); }
+            }
+            node = document.nextWithin(root, node, true);
+        }
+        if (reader.remaining() !== 0) { throw -22; }
     }
 
     public method computeElement(use self, view document: HtmlDocument, node: i64, view cascade: CssCascadedStyle) {
