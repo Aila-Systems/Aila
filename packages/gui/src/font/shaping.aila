@@ -17,7 +17,7 @@ record ShapeRange { contextFirst: i64; first: i64; last: i64; contextLast: i64; 
 enum FontShapeFlow { Guess, LeftToRight, RightToLeft, TopToBottom }
 record GlyphTracking { source: Bytes; offset: i64; spacing: i64; rtl: bool; vertical: bool; }
 record PacketCluster { end: i64; offset: i64; advance: i64; }
-record FontHorizontalMetrics { ascent: i64; descent: i64; lineGap: i64; }
+record FontHorizontalMetrics { ascent: i64; descent: i64; lineGap: i64; xHeight: i64; }
 
 export function fontShapeRange(contextFirst: i64, first: i64, last: i64, contextLast: i64) -> ShapeRange {
     return ShapeRange { contextFirst: contextFirst, first: first, last: last, contextLast: contextLast };
@@ -246,6 +246,12 @@ export function newShapeReply(textLength: i64) -> FontPacketReader {
 
 function fontReplyNameLimit() -> i64 { return 16; }
 
+function horizontalLineBaseline(view font: ShapingFont, ascent: i64, descent: i64, gap: i64) -> i64 {
+    const height = ascent - descent + gap;
+    if (font.lineHeight() > height) { return ascent + (font.lineHeight() - height) / 2; }
+    return ascent;
+}
+
 class ShapeMetrics {
     flags: u8;
     family: Bytes;
@@ -267,7 +273,7 @@ class ShapeMetrics {
         self.index = 0;
         self.glyphs = 0;
         self.baseline = 0;
-        self.horizontal = FontHorizontalMetrics { ascent: 0, descent: 0, lineGap: 0 };
+        self.horizontal = FontHorizontalMetrics { ascent: 0, descent: 0, lineGap: 0, xHeight: 0 };
     }
 
     // Reuse strings only after comparing the full current reply. Fontconfig
@@ -322,18 +328,13 @@ class ShapeMetrics {
         const gap = i64((use reader).readI32());
         const glyphCount = i64((use reader).readU32());
         if (glyphCount > 65535 || reader.remaining() !== glyphCount * 24) { throw -5; }
-        let baseline = ascent;
-        const fontHeight = ascent - descent + gap;
-        if (font.lineHeight() > fontHeight) {
-            baseline = baseline + (font.lineHeight() - fontHeight) / 2;
-        }
         self.flags = flags;
         self.family = actualFamily;
         self.path = facePath;
         self.index = faceIndex;
         self.glyphs = glyphCount;
-        self.baseline = baseline;
-        self.horizontal = FontHorizontalMetrics { ascent: ascent, descent: 0 - descent, lineGap: gap };
+        self.baseline = horizontalLineBaseline(view font, ascent, descent, gap);
+        self.horizontal = FontHorizontalMetrics { ascent: ascent, descent: 0 - descent, lineGap: gap, xHeight: 0 };
     }
 
     public method familyName(view self) -> Bytes { return self.family; }
@@ -596,6 +597,31 @@ export class ShapedLine {
     public method width(view self) -> i64 { return self.widthFixed; }
     public method baseline(view self) -> i64 { return self.metrics.lineBaseline(); }
     public method horizontalMetrics(view self) -> FontHorizontalMetrics { return self.metrics.horizontalMetrics(); }
+
+    public method measureFont(use self, view font: ShapingFont, use reply: FontPacketReader) -> Option<FontHorizontalMetrics> io {
+        const empty = Bytes("");
+        checkShapingFont(view font);
+        clearBuffer(use self.request);
+        // Operation 10 returns horizontal metrics without constructing a glyph run.
+        writeShapeHeader(view font, 10, FontShapeFlow.Guess, 0, use self.request);
+        writeShapeText(view font, empty, 0, 0, 0, 0, 0, use self.request);
+        let length = 0;
+        try { length = (use reply).receiveWithin(use self.request, 16); }
+        catch (error) {
+            // Older native adapters reject the metrics-only operation.
+            if (error === -22) { return Option<FontHorizontalMetrics>.None; }
+            throw error;
+        }
+        if (length !== 16) { throw -5; }
+        const ascent = i64((use reply).readI32());
+        const descent = i64((use reply).readI32());
+        const gap = i64((use reply).readI32());
+        const xHeight = i64((use reply).readI32());
+        const baseline = horizontalLineBaseline(view font, ascent, descent, gap);
+        if (baseline < 0 || baseline > maximumSceneTextExtent() || xHeight < 0) { throw -22; }
+        return Option<FontHorizontalMetrics>.Some(FontHorizontalMetrics { ascent: ascent, descent: 0 - descent, lineGap: gap, xHeight: xHeight });
+    }
+
     public method family(view self) -> Bytes { return self.metrics.familyName(); }
     public method resolution(view self) -> FontResolution { return self.metrics.resolution(); }
     public method facePath(view self) -> Bytes { return self.metrics.facePath(); }
@@ -923,16 +949,19 @@ export class FontLineShaper {
     font: ShapingFont;
     reply: FontPacketReader;
     line: ShapedLine;
+    metricsOperation: bool;
 
     init() {
         const fallback = new FontSpec(Bytes("serif"), 400, false, 65536, 65536);
         self.font = new ShapingFont(view fallback);
         self.reply = new FontPacketReader(shapeReplyCapacity(shortShapeLimit()), maxFontRelayPacketBytes());
         self.line = new ShapedLine();
+        self.metricsOperation = true;
     }
 
     public method useRelay(use self, requests: i64, replies: i64, packetLimit: i64, timeoutMs: i64) {
         (use self.reply).useRelay(requests, replies, packetLimit, timeoutMs);
+        self.metricsOperation = true;
     }
 
     public method select(use self, view spec: FontSpec) -> Bytes io {
@@ -954,7 +983,15 @@ export class FontLineShaper {
     public method keepPrimaryClusters(use self) { (use self.font).keepPrimaryClusters(); }
 
     public method metrics(use self) -> FontHorizontalMetrics io {
+        if (self.metricsOperation) {
+            const measured = (use self.line).measureFont(view self.font, use self.reply);
+            match measured {
+                Some(metrics) { return metrics; }
+                None {}
+            }
+        }
         if (!(use self.line).prepare(view self.font, use self.reply, Bytes(""), 0)) { throw -5; }
+        self.metricsOperation = false;
         return self.line.horizontalMetrics();
     }
 

@@ -44,6 +44,9 @@ static struct {
     void (*hb_ot_font_set_funcs)(hb_font_t *);
     void (*hb_font_set_scale)(hb_font_t *, int, int);
     int (*hb_font_get_h_extents)(hb_font_t *, hb_font_extents_t *);
+    hb_bool_t (*hb_ot_metrics_get_position)(hb_font_t *, hb_ot_metrics_tag_t, hb_position_t *);
+    hb_bool_t (*hb_font_get_nominal_glyph)(hb_font_t *, hb_codepoint_t, hb_codepoint_t *);
+    hb_bool_t (*hb_font_get_glyph_extents)(hb_font_t *, hb_codepoint_t, hb_glyph_extents_t *);
     hb_buffer_t *(*hb_buffer_create)(void);
     void (*hb_buffer_destroy)(hb_buffer_t *);
     void (*hb_buffer_add_utf8)(hb_buffer_t *, const char *, int, unsigned, int);
@@ -212,6 +215,9 @@ static int load_api(void)
     LOAD(hb_ot_font_set_funcs, harfbuzz, "hb_ot_font_set_funcs");
     LOAD(hb_font_set_scale, harfbuzz, "hb_font_set_scale");
     LOAD(hb_font_get_h_extents, harfbuzz, "hb_font_get_h_extents");
+    api.hb_ot_metrics_get_position = font_library_symbol(harfbuzz, "hb_ot_metrics_get_position");
+    api.hb_font_get_nominal_glyph = font_library_symbol(harfbuzz, "hb_font_get_nominal_glyph");
+    api.hb_font_get_glyph_extents = font_library_symbol(harfbuzz, "hb_font_get_glyph_extents");
     LOAD(hb_buffer_create, harfbuzz, "hb_buffer_create");
     LOAD(hb_buffer_destroy, harfbuzz, "hb_buffer_destroy");
     LOAD(hb_buffer_add_utf8, harfbuzz, "hb_buffer_add_utf8");
@@ -588,12 +594,43 @@ static int open_primary_face(const uint8_t *input, size_t length, uint32_t size,
     return open_font_file(path, face_index, size, font);
 }
 
+enum { HORIZONTAL_METRICS = 10 };
+
+static hb_position_t font_x_height(hb_font_t *font)
+{
+    hb_position_t height = 0;
+    if (api.hb_ot_metrics_get_position
+        && api.hb_ot_metrics_get_position(font, HB_OT_METRICS_TAG_X_HEIGHT, &height)
+        && height > 0) return height;
+    hb_codepoint_t glyph = 0;
+    hb_glyph_extents_t extents = {0};
+    if (api.hb_font_get_nominal_glyph && api.hb_font_get_glyph_extents
+        && api.hb_font_get_nominal_glyph(font, 'x', &glyph) && glyph != 0
+        && api.hb_font_get_glyph_extents(font, glyph, &extents)
+        && extents.y_bearing > 0) return extents.y_bearing;
+    return 0;
+}
+
+// The metrics request returns four signed 16.16 values. Zero x-height means unknown.
+static int64_t horizontal_metrics(hb_font_t *font, uint8_t *output, size_t capacity)
+{
+    if (capacity < 16) return -28;
+    hb_font_extents_t extents = {0};
+    if (!api.hb_font_get_h_extents(font, &extents)) return -5;
+    put_u32(output, (uint32_t)extents.ascender);
+    put_u32(output + 4, (uint32_t)extents.descender);
+    put_u32(output + 8, (uint32_t)extents.line_gap);
+    put_u32(output + 12, (uint32_t)font_x_height(font));
+    return 16;
+}
+
 static int64_t shape(const uint8_t *input, size_t input_size,
     uint8_t *output, size_t output_capacity)
 {
     enum { HEADER_SIZE = 26, PRIMARY_FACE = 8, DISABLE_OPTIONAL_LIGATURES = 16 };
     enum { SUBSTITUTED_FAMILY = 1, UNSAFE_BREAK = 2, COVERAGE_FALLBACK = 4 };
-    if (input_size < HEADER_SIZE || (input[0] != 1 && input[0] != 5 && input[0] != 9)) return -22;
+    if (input_size < HEADER_SIZE) return -22;
+    const int metrics_only = input[0] == HORIZONTAL_METRICS;
     const int raw_clusters = input[0] == 5;
     const int allow_coverage_fallback = input[0] == 1;
     const uint16_t family_length = get_u16(input + 1);
@@ -611,6 +648,7 @@ static int64_t shape(const uint8_t *input, size_t input_size,
         || size == 0 || size > 268435456 || text_length > 65535
         || input[5] > 31 || input_size < text_end || (!has_primary && input_size != text_end)
         || first > text_length || count_bytes > text_length - first) return -22;
+    if (metrics_only && (text_length != 0 || flow != 0 || script != 0)) return -22;
     hb_direction_t direction = HB_DIRECTION_INVALID;
     if (flow == 1) direction = HB_DIRECTION_LTR;
     if (flow == 2) direction = HB_DIRECTION_RTL;
@@ -637,6 +675,11 @@ static int64_t shape(const uint8_t *input, size_t input_size,
             &font, resolved_name, resolved_path, &resolved_index, 0);
     }
     if (opened) return opened;
+    if (metrics_only) {
+        const int64_t result = horizontal_metrics(font, output, output_capacity);
+        api.hb_font_destroy(font);
+        return result;
+    }
     hb_buffer_t *buffer = NULL;
     hb_glyph_info_t *glyphs = NULL;
     hb_glyph_position_t *positions = NULL;
@@ -962,7 +1005,9 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t input_size,
 {
     if (!input || !output) return -22;
     if (input_size < 1) return -22;
-    if (input[0] == 1 || input[0] == 5 || input[0] == 9) return shape(input, input_size, output, output_capacity);
+    if (input[0] == 1 || input[0] == 5 || input[0] == 9 || input[0] == HORIZONTAL_METRICS) {
+        return shape(input, input_size, output, output_capacity);
+    }
     if (input[0] == 2) return outline(input, input_size, output, output_capacity);
     if (input[0] == 3) return outline_batch(input, input_size, output, output_capacity);
     if (input[0] == 4) return outline_batch_face(input, input_size, output, output_capacity);
