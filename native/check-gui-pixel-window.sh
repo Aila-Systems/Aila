@@ -2,10 +2,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 . native/test-prerequisites.sh
-require_example_commands GUI xvfb-run dbus-run-session xdotool xmodmap timeout python3
+require_example_commands GUI cc xvfb-run dbus-run-session xdotool xmodmap timeout python3
 mkdir -p target
 work=$(mktemp -d "$PWD/target/check-gui-pixel-window.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
+cc -std=c11 -Wall -Wextra -Werror native/fixtures/gui-window-queue.c -o "$work/window-queue"
+"$work/window-queue"
 native/aila build --manifest-path packages/gui/aila.toml --target-dir "$work/build"
 program="$work/build/debug/gui"
 export program
@@ -197,12 +199,41 @@ function checkWheel(scaleTop: i64, scaleBottom: i64) {
     write("PIXEL WHEEL PASS\n");
 }
 
+function checkWheelBurst() {
+    const window = new PixelWindow();
+    (use window).open(160, 100, Bytes("Aila wheel burst"));
+    let forward = 0;
+    let backward = 0;
+    let pressed: bool = false;
+    let released: bool = false;
+    while (backward > -480) {
+        const event = (use window).next();
+        if (event.kind() === GuiEventKind.Wheel) {
+            if (event.x() !== 40 || event.y() !== 40 || event.wheelX() !== 0) { writeError("wheel burst position or axis\n"); fail(); }
+            const delta = event.wheelY();
+            if (!pressed && delta > 0) { forward = forward + delta; }
+            else if (released && delta < 0 && event.modifiers() % 2 === 1) { backward = backward + delta; }
+            else { writeError("wheel burst direction, modifiers or click order\n"); fail(); }
+        } else if (event.kind() === GuiEventKind.PointerPressed) {
+            if (forward !== 480 || event.detail() !== 1 || pressed) { writeError("wheel burst distance before click\n"); fail(); }
+            pressed = true;
+        } else if (event.kind() === GuiEventKind.PointerReleased) {
+            if (!pressed || released || event.detail() !== 1) { writeError("wheel burst click release\n"); fail(); }
+            released = true;
+        }
+    }
+    if (forward !== 480 || backward !== -480) { writeError("wheel burst distance\n"); fail(); }
+    (use window).close();
+    write("PIXEL WHEEL BURST PASS\n");
+}
+
 const args = new Arguments();
 const mode = args.get(1);
 if (mode.present() && mode.bytes() === Bytes("compose")) { checkComposition(false); }
 else if (mode.present() && mode.bytes() === Bytes("compose-slot")) { checkComposition(true); }
 else if (mode.present() && mode.bytes() === Bytes("wheel")) { checkWheel(1, 1); }
 else if (mode.present() && mode.bytes() === Bytes("wheel-150")) { checkWheel(3, 2); }
+else if (mode.present() && mode.bytes() === Bytes("wheel-burst")) { checkWheelBurst(); }
 else { checkTimers(); }
 AILA
 native/aila build --manifest-path "$work/probe/aila.toml" --target-dir "$work/probe-build"
@@ -257,3 +288,25 @@ for scale in 100 150; do
     grep -Fxq 'PIXEL WHEEL PASS' "$work/wheel.out"
     printf 'PASS GUI pixel window wheel %s%%: logical position and signed deltas\n' "$scale"
 done
+
+if ! env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 \
+    timeout 20s native/xvfb-gui.sh -a sh -c '
+    set -eu
+    "$1" wheel-burst > "$2/wheel-burst.out" 2> "$2/wheel-burst.err" &
+    process=$!
+    trap '\''kill -CONT "$process" 2>/dev/null || :; kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
+    window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila wheel burst$")
+    xdotool windowfocus --sync "$window"
+    xdotool mousemove --sync --window "$window" 40 40
+    kill -STOP "$process"
+    xdotool click --repeat 12 --delay 0 5 click 1 keydown shift click --repeat 12 --delay 0 4 keyup shift
+    kill -CONT "$process"
+    wait "$process"
+    trap - EXIT
+' sh "$probe" "$work"; then
+    cat "$work/wheel-burst.out" "$work/wheel-burst.err" >&2
+    exit 1
+fi
+[ ! -s "$work/wheel-burst.err" ]
+grep -Fxq 'PIXEL WHEEL BURST PASS' "$work/wheel-burst.out"
+printf 'PASS GTK queued wheel bursts preserve signed distance, modifiers and pointer clicks\n'

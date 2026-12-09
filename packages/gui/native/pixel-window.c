@@ -172,6 +172,7 @@ struct WindowSession {
     uint16_t scale_top, scale_bottom;
     uint32_t device_scale;
     int accept_resize;
+    int reported_resize;
     uint64_t last_gpu_presentation;
     int trace_presentation;
     int trace_memory;
@@ -562,9 +563,12 @@ static void on_resize(GtkWidget *window, void *allocation, void *data)
         session->events.overflow = 1;
         return;
     }
-    if (session->accept_resize && (session->width != width * (uint32_t)device_scale
+    const int changed = session->width != width * (uint32_t)device_scale
         || session->height != height * (uint32_t)device_scale
-        || session->device_scale != (uint32_t)device_scale)) {
+        || session->device_scale != (uint32_t)device_scale;
+    // Updating the image can cause a new size allocation with the same viewport.
+    if (session->accept_resize && session->reported_resize && !changed) return;
+    if (session->accept_resize && changed) {
         WindowGpu *gpu = &session->gpu;
         if (gpu->pending_id) {
             gpu->length = 0;
@@ -575,6 +579,7 @@ static void on_resize(GtkWidget *window, void *allocation, void *data)
     }
     session->device_scale = (uint32_t)device_scale;
     if (session->accept_resize) {
+        session->reported_resize = 1;
         session->width = width * session->device_scale;
         session->height = height * session->device_scale;
     }

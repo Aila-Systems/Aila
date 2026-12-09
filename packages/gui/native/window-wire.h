@@ -133,15 +133,34 @@ static inline int64_t encode_window_open(uint8_t *output, size_t capacity,
     return WINDOW_OPEN_SURFACE_REPLY;
 }
 
+static inline int same_wheel_direction(int32_t first, int32_t second)
+{
+    return (first > 0) == (second > 0) && (first < 0) == (second < 0);
+}
+
+static inline int combine_wheel_event(const WindowEvent *last, WindowEvent *event)
+{
+    if (last->x != event->x || last->y != event->y || last->modifiers != event->modifiers
+        || !same_wheel_direction(last->wheel_x, event->wheel_x)
+        || !same_wheel_direction(last->wheel_y, event->wheel_y)) return 0;
+    const int64_t x = (int64_t)last->wheel_x + event->wheel_x;
+    const int64_t y = (int64_t)last->wheel_y + event->wheel_y;
+    if (x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX) return 0;
+    event->wheel_x = (int32_t)x;
+    event->wheel_y = (int32_t)y;
+    return 1;
+}
+
 static inline WindowEvent *queue_window_event(EventQueue *queue, WindowEvent event)
 {
-    if (event.kind == EVENT_POINTER_MOVE && queue->length) {
+    if (queue->length) {
         WindowEvent *last = &queue->entries[(queue->head + queue->length - 1) % 64];
-        if (last->kind == EVENT_POINTER_MOVE) { *last = event; return last; }
-    }
-    if (event.kind == EVENT_RESIZED && queue->length) {
-        WindowEvent *last = &queue->entries[(queue->head + queue->length - 1) % 64];
-        if (last->kind == EVENT_RESIZED) { *last = event; return last; }
+        if (last->kind == event.kind && (event.kind == EVENT_RESIZED
+            || (event.kind == EVENT_POINTER_MOVE && last->modifiers == event.modifiers)
+            || (event.kind == EVENT_WHEEL && combine_wheel_event(last, &event)))) {
+            *last = event;
+            return last;
+        }
     }
     if (queue->length == 64) {
         if (event.kind != EVENT_POINTER_MOVE) queue->overflow = 1;
