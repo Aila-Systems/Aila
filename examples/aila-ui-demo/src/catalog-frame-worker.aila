@@ -18,7 +18,7 @@ function frameTimeout() -> i64 { return 15000; }
 function hitCapacity() -> i64 { return 262144; }
 function geometryCapacity() -> i64 { return 1048576; }
 function titleCapacity() -> i64 { return 256; }
-function surfaceOffset() -> i64 { return 184; }
+function surfaceOffset() -> i64 { return 216; }
 function chromeOffset() -> i64 { return surfaceOffset() + catalogSurfaceStateBytes(); }
 function titleOffset() -> i64 { return chromeOffset() + 24; }
 function bootstrapCapacity() -> i64 { return titleOffset() + titleCapacity(); }
@@ -34,17 +34,27 @@ function disposeQueue(use queue: JobQueue) {
     checkStatus((use queue).dispose());
 }
 
+record PaintInteraction { focusRevision: i64; focus: i64; hover: i64; active: i64; indicator: bool; }
+
 record PaintJob {
     input: i64; domBytes: i64; cssBytes: i64; identityBytes: i64;
     epoch: i64; revision: i64; contentRevision: i64; request: i64; base: i64;
+    snapshotRevision: i64; interaction: PaintInteraction;
     width: i64; height: i64; pixelWidth: i64; pixelHeight: i64; scaleTop: i64; scaleBottom: i64;
     output: i64; outputLimit: i64; gpu: bool; fontRequests: i64; fontReplies: i64; completion: i64;
 }
 
 function readPaintJob(use packet: Buffer<Byte>) -> PaintJob {
+    const revision = bufferI64(use packet, 40);
+    const indicator = bufferI64(use packet, 208);
+    if (indicator < 0 || indicator > 1) { throw -74; }
+    const interaction = PaintInteraction { focusRevision: bufferI64(use packet, 200),
+        focus: bufferI64(use packet, 176), hover: bufferI64(use packet, 184), active: bufferI64(use packet, 192),
+        indicator: indicator === 1 };
     return PaintJob { input: bufferI64(use packet, 0), domBytes: bufferI64(use packet, 8),
         cssBytes: bufferI64(use packet, 16), identityBytes: bufferI64(use packet, 24), epoch: bufferI64(use packet, 32),
-        revision: bufferI64(use packet, 40), contentRevision: bufferI64(use packet, 128),
+        revision: revision, contentRevision: bufferI64(use packet, 128), snapshotRevision: bufferI64(use packet, 168),
+        interaction: interaction,
         request: bufferI64(use packet, 48), base: bufferI64(use packet, 160), width: bufferI64(use packet, 56),
         height: bufferI64(use packet, 64), pixelWidth: bufferI64(use packet, 72), pixelHeight: bufferI64(use packet, 80),
         scaleTop: bufferI64(use packet, 88), scaleBottom: bufferI64(use packet, 96), output: bufferI64(use packet, 104),
@@ -104,16 +114,22 @@ function advancesPaintStyle(previous: PaintKey, next: PaintKey) -> bool {
     return next.revision > previous.revision && next.contentRevision > 0 && samePaintSurface(previous, next);
 }
 
+function syncJobInteraction(use document: HtmlDocument, job: PaintJob) {
+    const state = job.interaction;
+    (use document).applyPaintInteraction(job.revision, state.focusRevision, state.focus, state.hover, state.active,
+        state.indicator, job.contentRevision);
+}
+
 function readJobDocument(use input: LayoutInputReader, job: PaintJob) -> HtmlDocument {
     const limits = domSnapshotLimits(layoutInputNodeLimit(), 65536, 1048576, layoutInputDomCapacity());
     const document = readHtmlDocumentSnapshot(use input, limits);
-    if (document.styleRevision() !== job.revision || document.layoutContentRevision() !== job.contentRevision) { throw -116; }
+    if (document.styleRevision() !== job.snapshotRevision) { throw -116; }
+    syncJobInteraction(use document, job);
     return give document;
 }
 
 class CatalogPaint {
     key: PaintKey;
-    css: Bytes;
     document: HtmlDocument;
     identity: WorkerLayoutIdentity;
     surface: DemoSurface;
@@ -131,8 +147,7 @@ class CatalogPaint {
         const input = new LayoutInputReader(job.input, frameTimeout(), job.domBytes);
         const document = readJobDocument(use input, job);
         const css = (use input).readCss(job.cssBytes, layoutInputDomCapacity());
-        self.css = css;
-        const generations = (use input).readIdentity(job.identityBytes, job.epoch, job.revision, document.count());
+        const generations = (use input).readIdentity(job.identityBytes, job.epoch, job.snapshotRevision, document.count());
         self.identity = new WorkerLayoutIdentity(job.epoch, job.revision, document.count(), generations);
         const surface = new DemoSurface(css, document.count(), job.width, job.height);
         (use surface).attachFrameFonts(job.fontRequests, job.fontReplies);
@@ -156,26 +171,13 @@ class CatalogPaint {
         self.geometry = Buffer.bytes(geometryCapacity());
     }
 
-    public method checkRetained(use self, key: PaintKey) io {
-        if (!samePaintKey(self.key, key) || !(use self.surface).retainedFontsAreCurrent()) { throw -116; }
-    }
-
-    public method restage(use self, job: PaintJob, key: PaintKey) io {
-        if (!advancesPaintStyle(self.key, key) || !(use self.surface).retainedFontsAreCurrent()) { throw -116; }
-        const input = new LayoutInputReader(job.input, frameTimeout(), job.domBytes);
-        const document = readJobDocument(use input, job);
-        if (document.count() !== self.document.count() || (use input).readCss(job.cssBytes, layoutInputDomCapacity()) !== self.css) {
+    public method checkRetained(use self, job: PaintJob, key: PaintKey) io {
+        if (job.input !== 0 || (!samePaintKey(self.key, key) && !advancesPaintStyle(self.key, key))
+            || !(use self.surface).retainedFontsAreCurrent()) {
             throw -116;
         }
-        const generations = (use input).readIdentity(job.identityBytes, job.epoch, job.revision, document.count());
-        const identity = new WorkerLayoutIdentity(job.epoch, job.revision, document.count(), generations);
-        let slot = 0;
-        while (slot < document.count()) {
-            if (identity.generation(slot) !== self.identity.generation(slot)) { throw -116; }
-            slot = slot + 1;
-        }
-        self.document = give document;
-        self.identity = give identity;
+        syncJobInteraction(use self.document, job);
+        (use self.identity).advanceRevision(job.revision);
         self.key = key;
     }
 
@@ -302,8 +304,7 @@ export function retainedCatalogTask(bootstrap: i64) -> i64 {
             let next = failedPublication(-5);
             try {
                 const nextKey = paintKey(job, readChrome(use packet, received));
-                if (job.input !== 0) { (use paint).restage(job, nextKey); }
-                else { (use paint).checkRetained(nextKey); }
+                (use paint).checkRetained(job, nextKey);
                 next = (use paint).draw(job, use packet);
             } catch (error) { next = failedPublication(error); }
             completePaint(job, next);
@@ -341,6 +342,8 @@ class CatalogFrameWorker {
     epoch: i64;
     revision: i64;
     contentRevision: i64;
+    snapshotRevision: i64;
+    interaction: PaintInteraction;
     width: i64;
     height: i64;
     pixelWidth: i64;
@@ -385,6 +388,8 @@ class CatalogFrameWorker {
         self.epoch = 0;
         self.revision = -1;
         self.contentRevision = 0;
+        self.snapshotRevision = -1;
+        self.interaction = PaintInteraction { focusRevision: 0, focus: -1, hover: -1, active: -1, indicator: true };
         self.width = 0;
         self.height = 0;
         self.pixelWidth = 0;
@@ -471,10 +476,16 @@ class CatalogFrameWorker {
         if (self.disposed) { throw -9; }
         const revision = document.styleRevision();
         const contentRevision = document.layoutContentRevision();
-        // CatalogFrames keeps the same stylesheet for the life of this worker.
-        if (self.epoch === epoch && self.revision === revision && self.contentRevision === contentRevision) { return; }
-        self.revision = -1;
-        (use self.input).stageLive(view document, css, epoch);
+        // Keep the content snapshot available for a cold task or a retry.
+        // Focus, hover and active state travel separately in every request.
+        if (self.snapshotRevision < 0 || self.epoch !== epoch || self.contentRevision !== contentRevision
+            || (contentRevision === 0 && self.revision !== revision)) {
+            self.snapshotRevision = -1;
+            (use self.input).stageLive(view document, css, epoch);
+            self.snapshotRevision = revision;
+        }
+        self.interaction = PaintInteraction { focusRevision: document.focusRevision(), focus: document.focusedElement(),
+            hover: document.hoveredElement(), active: document.activatedElement(), indicator: document.focusIndicatorVisible() };
         self.epoch = epoch;
         self.revision = revision;
         self.contentRevision = contentRevision;
@@ -499,7 +510,7 @@ class CatalogFrameWorker {
         let css = 0;
         let identity = 0;
         if (!reuse) {
-            input = (use self.input).begin(self.revision);
+            input = (use self.input).begin(self.snapshotRevision);
             dom = (use self.input).domLength();
             css = (use self.input).cssLength();
             identity = (use self.input).identityLength();
@@ -525,8 +536,13 @@ class CatalogFrameWorker {
         (view self.binary).writeI64(use self.request, self.fonts.replyId());
         (view self.binary).writeI64(use self.request, self.completion.id());
         (view self.binary).writeI64(use self.request, self.patchBase);
-        (view self.binary).writeI64(use self.request, 0);
-        (view self.binary).writeI64(use self.request, 0);
+        (view self.binary).writeI64(use self.request, self.snapshotRevision);
+        const interaction = self.interaction;
+        (view self.binary).writeI64(use self.request, interaction.focus);
+        (view self.binary).writeI64(use self.request, interaction.hover);
+        (view self.binary).writeI64(use self.request, interaction.active);
+        (view self.binary).writeI64(use self.request, interaction.focusRevision);
+        (view self.binary).writeI64(use self.request, i64(interaction.indicator));
         appendBufferRange(use self.request, use self.surfaceState, 0, catalogSurfaceStateBytes());
         (view self.binary).writeI64(use self.request, self.frameHeight);
         (view self.binary).writeI64(use self.request, self.frameMenu);
@@ -581,7 +597,7 @@ class CatalogFrameWorker {
     }
 
     method drawRetained(use self, id: i64, output: i64, limit: i64, gpu: bool, key: PaintKey) -> i64 io {
-        const reuse = self.retainedFrames > 0 && samePaintKey(self.retainedKey, key);
+        const reuse = self.retainedFrames > 0 && (samePaintKey(self.retainedKey, key) || advancesPaintStyle(self.retainedKey, key));
         (use self).packRequest(id, output, limit, gpu, reuse);
         checkStatus((use self.sendRetained).trySendFrom(use self.request));
         self.retentionBusy = true;
