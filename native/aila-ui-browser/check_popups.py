@@ -9,6 +9,19 @@ def check_popups(page):
     page.click("#open-modeless")
     page.expect("true", attribute("modeless-popup", "data-open"))
     page.expect("popup-open-modal", active)
+    page.expect("Просмотр открыт", "document.querySelector('#modeless-popup [role=status]').textContent")
+    page.expect([189, 255], """
+        (() => {
+            const canvas = document.createElement('canvas').getContext('2d');
+            function alpha(selector) {
+                canvas.clearRect(0, 0, 1, 1);
+                canvas.fillStyle = getComputedStyle(document.querySelector(selector)).backgroundColor;
+                canvas.fillRect(0, 0, 1, 1);
+                return canvas.getImageData(0, 0, 1, 1).data[3];
+            }
+            return [alpha('#modeless-popup'), alpha('#modeless-popup .aila-popup-body')];
+        })()
+    """)
     page.evaluate(f"{name}.scrollIntoView({{block: 'center'}}); {name}.focus(); {name}.select()")
     page.expect("draft-a-name", active)
     page.call("Input.insertText", text="Черновик попапа")
@@ -17,6 +30,7 @@ def check_popups(page):
     page.click("#popup-open-modal")
     page.expect("true", attribute("modeless-popup", "data-open"))
     page.expect("true", attribute("modal-popup", "data-open"))
+    page.expect("rgb(128, 91, 165)", "getComputedStyle(document.getElementById('modal-title')).backgroundColor")
     page.expect("confirm-modal", active)
     page.evaluate(f"{name}.focus()")
     page.expect("confirm-modal", active)
@@ -64,4 +78,4 @@ def check_popups(page):
     page.click("#cancel-modal")
     page.expect("Отменено", status)
     page.expect("open-modal", active)
-    print("PASS Aila browser popups: modeless input, modal focus and overlap, outcomes and live theme")
+    print("PASS Aila browser popups: modeless input, modal focus and overlap, frames, status and live theme")
