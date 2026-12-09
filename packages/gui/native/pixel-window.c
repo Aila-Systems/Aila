@@ -25,7 +25,7 @@ typedef struct PangoAttrList PangoAttrList;
 typedef struct GtkClipboard GtkClipboard;
 typedef struct _cairo_surface cairo_surface_t;
 
-enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9,
+enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9 | 1 << 13,
     KEY_EVENTS = 1 << 10 | 1 << 11, FOCUS_EVENTS = 1 << 14,
     SCROLL_EVENTS = 1 << 21 | 1 << 23 };
 enum { GDK_WHEEL_UP, GDK_WHEEL_DOWN, GDK_WHEEL_LEFT, GDK_WHEEL_RIGHT };
@@ -745,6 +745,15 @@ static int on_pointer(GtkWidget *window, GdkEvent *input, void *data)
     return 0;
 }
 
+static int on_pointer_leave(GtkWidget *window, GdkEvent *input, void *data)
+{
+    (void)window;
+    WindowSession *session = data;
+    const WindowEvent event = { .kind = EVENT_POINTER_LEAVE };
+    if (first_native_event(session, input, &event)) queue_event(session, event);
+    return 0;
+}
+
 static int32_t wheel_pixels(double delta)
 {
     const double pixels = delta * WHEEL_PIXELS_PER_STEP;
@@ -952,6 +961,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
     CONNECT(window, "key-press-event", on_key, bind_signal(session, EVENT_KEY_DOWN));
     CONNECT(window, "key-release-event", on_key, bind_signal(session, EVENT_KEY_UP));
     CONNECT(window, "motion-notify-event", on_pointer, bind_signal(session, EVENT_POINTER_MOVE));
+    CONNECT(window, "leave-notify-event", on_pointer_leave, session);
     CONNECT(window, "button-press-event", on_pointer, bind_signal(session, EVENT_POINTER_DOWN));
     CONNECT(window, "button-release-event", on_pointer, bind_signal(session, EVENT_POINTER_UP));
     CONNECT(window, "scroll-event", on_wheel, session);
