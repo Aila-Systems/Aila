@@ -3,11 +3,34 @@ import { I64List, I64Snapshot } from "std/collections";
 record DomListener {
     subscription: i64;
     target: i64;
+    generation: i64;
     eventType: Bytes;
     callback: i64;
     capture: bool;
     once: bool;
     passive: bool;
+}
+
+export class DomEventSubscription {
+    epoch: i64;
+    documentId: i64;
+    serial: i64;
+
+    init(epoch: i64, documentId: i64, serial: i64) {
+        self.epoch = epoch;
+        self.documentId = documentId;
+        self.serial = serial;
+    }
+
+    public method epoch(view self) -> i64 { return self.epoch; }
+    public method documentId(view self) -> i64 { return self.documentId; }
+    public method serial(view self) -> i64 { return self.serial; }
+}
+
+export protocol AilaDomEventControl {
+    method subscription(view self) -> DomEventSubscription;
+    method remove(use self, view token: DomEventSubscription) -> bool;
+    method reset(use self);
 }
 
 export class DomListenerOptions {
@@ -33,6 +56,11 @@ export class DomEventListeners {
     capacity: i64;
     serial: i64;
     closed: bool;
+    emptyType: Bytes;
+    pendingReleases: I64List;
+    nativeEpoch: i64;
+    nativeDocumentId: i64;
+    currentSubscription: i64;
 
     init(capacity: i64) {
         if (capacity < 0 || capacity > 134217727) { throw -34; }
@@ -42,24 +70,35 @@ export class DomEventListeners {
         self.capacity = capacity;
         self.serial = 0;
         self.closed = false;
+        self.emptyType = Bytes("");
+        self.pendingReleases = new I64List(0, capacity);
+        self.nativeEpoch = 0;
+        self.nativeDocumentId = 0;
+        self.currentSubscription = 0;
     }
 
     public method count(view self) -> i64 { return self.order.length(); }
     public method isClosed(view self) -> bool { return self.closed; }
     public method listener(view self, slot: i64) -> DomListener { return self.entries.at(slot); }
     public method firstSlot(view self) -> i64 { return self.order.at(0); }
+    public method slotAt(view self, index: i64) -> i64 { return self.order.at(index); }
 
-    public method findListener(view self, target: i64, eventType: Bytes, callback: i64, capture: bool) -> i64 {
+    public method findListenerForGeneration(view self, target: i64, generation: i64, eventType: Bytes, callback: i64, capture: bool) -> i64 {
         let index = 0;
         while (index < self.order.length()) {
             const slot = self.order.at(index);
             const item = self.entries.at(slot);
-            if (item.target === target && item.callback === callback && item.capture === capture && item.eventType === eventType) {
+            if (item.target === target && (generation === 0 || item.generation === generation)
+                && item.callback === callback && item.capture === capture && item.eventType === eventType) {
                 return slot;
             }
             index = index + 1;
         }
         return -1;
+    }
+
+    public method findListener(view self, target: i64, eventType: Bytes, callback: i64, capture: bool) -> i64 {
+        return self.findListenerForGeneration(target, 0, eventType, callback, capture);
     }
 
     public method findSubscription(view self, subscription: i64) -> i64 {
@@ -72,11 +111,11 @@ export class DomEventListeners {
         return -1;
     }
 
-    public method add(use self, target: i64, eventType: Bytes, callback: i64, capture: bool, once: bool, passive: bool) -> i64 {
-        if (self.closed || target < 0 || callback < 0) { throw -22; }
+    public method addForGeneration(use self, target: i64, generation: i64, eventType: Bytes, callback: i64, capture: bool, once: bool, passive: bool) -> i64 {
+        if (self.closed || target < 0 || generation < 0 || callback < 0) { throw -22; }
         if (self.order.length() >= self.capacity || self.serial === 9223372036854775807i64) { throw -34; }
         const serial = self.serial + 1;
-        const item = DomListener { subscription: serial, target: target, eventType: eventType, callback: callback,
+        const item = DomListener { subscription: serial, target: target, generation: generation, eventType: eventType, callback: callback,
             capture: capture, once: once, passive: passive };
         let slot = self.entries.length();
         if (self.available.length() > 0) {
@@ -88,13 +127,17 @@ export class DomEventListeners {
         return serial;
     }
 
+    public method add(use self, target: i64, eventType: Bytes, callback: i64, capture: bool, once: bool, passive: bool) -> i64 {
+        return (use self).addForGeneration(target, 0, eventType, callback, capture, once, passive);
+    }
+
     public method retire(use self, slot: i64) {
         const item = self.entries.at(slot);
         if (item.subscription === 0) { return; }
         let index = 0;
         while (self.order.at(index) !== slot) { index = index + 1; }
         (use self.order).remove(index);
-        (use self.entries).set(slot, DomListener { subscription: 0, target: -1, eventType: Bytes(""), callback: -1,
+        (use self.entries).set(slot, DomListener { subscription: 0, target: -1, generation: 0, eventType: self.emptyType, callback: -1,
             capture: false, once: false, passive: false });
         (use self.available).append(slot);
     }
@@ -116,5 +159,47 @@ export class DomEventListeners {
         return give result;
     }
 
+    public method bindNativeDocument(use self, epoch: i64, documentId: i64) {
+        if (epoch <= 0 || documentId <= 0 || self.nativeEpoch !== 0 || self.serial !== 0 || self.closed) { throw -22; }
+        self.nativeEpoch = epoch;
+        self.nativeDocumentId = documentId;
+    }
+
+    public method activeSubscription(view self) -> i64 { return self.currentSubscription; }
+
+    public method setActiveSubscription(use self, serial: i64) { self.currentSubscription = serial; }
+
+    public method subscription(view self) -> DomEventSubscription {
+        return new DomEventSubscription(self.nativeEpoch, self.nativeDocumentId, self.currentSubscription);
+    }
+
+    method queueRelease(use self, slot: i64) {
+        const callback = self.entries.at(slot).callback;
+        (use self.pendingReleases).append(callback);
+        (use self).retire(slot);
+    }
+
+    public method remove(use self, view token: DomEventSubscription) -> bool {
+        if (self.nativeEpoch <= 0 || token.epoch() !== self.nativeEpoch || token.documentId() !== self.nativeDocumentId) { return false; }
+        const slot = self.findSubscription(token.serial());
+        if (slot < 0) { return false; }
+        (use self).queueRelease(slot);
+        return true;
+    }
+
+    public method reset(use self) {
+        if (self.nativeEpoch <= 0) { throw -22; }
+        while (self.count() > 0) {
+            const slot = self.firstSlot();
+            (use self).queueRelease(slot);
+        }
+    }
+
+    public method nextPendingRelease(use self) -> i64 {
+        if (self.pendingReleases.length() === 0) { return -1; }
+        return (use self.pendingReleases).pop();
+    }
+
     public method close(use self) { self.closed = true; }
 }
+impl AilaDomEventControl for DomEventListeners;

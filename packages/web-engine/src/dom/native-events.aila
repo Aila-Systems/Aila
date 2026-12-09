@@ -1,0 +1,271 @@
+import { I64List } from "std/collections";
+import { nextProcessIdentity } from "std/process-identity";
+import { DomNamespace, HtmlDocument } from "./document.aila";
+import { DomEvent } from "./event.aila";
+import { AilaDomEventControl, DomEventListeners, DomEventSubscription, DomListenerOptions } from "./event-listeners.aila";
+import { DomEventCallbacks, addDomEventListener, closeDomEventListeners, dispatchDomEvent,
+    removeDomEventListener, resetDomEventListeners, retireDetachedDomEventTarget } from "./event-dispatch.aila";
+import { parseHtmlInto } from "../html/tree-builder.aila";
+import { querySelector } from "../selectors/match.aila";
+
+export protocol AilaDomEventHandler {
+    method handle(use self, use document: HtmlDocument, use control: AilaDomEventControl, use event: DomEvent) io;
+}
+
+class EmptyDomEventHandler {
+    init() {}
+    public method handle(use self, use document: HtmlDocument, use control: AilaDomEventControl, use event: DomEvent) io { throw -116; }
+}
+impl AilaDomEventHandler for EmptyDomEventHandler;
+
+protocol DomHandlerStorage {
+    method put(use self, index: i64, take handler: AilaDomEventHandler);
+    method invoke(use self, index: i64, use document: HtmlDocument, use control: AilaDomEventControl, use event: DomEvent) io;
+}
+
+class DomHandlerSlot {
+    handler: AilaDomEventHandler;
+
+    init(take empty: AilaDomEventHandler) { self.handler = give empty; }
+
+    public method put(use self, index: i64, take handler: AilaDomEventHandler) { self.handler = give handler; }
+
+    public method invoke(use self, index: i64, use document: HtmlDocument, use control: AilaDomEventControl, use event: DomEvent) io {
+        (use self.handler).handle(use document, use control, use event);
+    }
+}
+impl DomHandlerStorage for DomHandlerSlot;
+
+class DomHandlerBranch {
+    left: DomHandlerStorage;
+    right: DomHandlerStorage;
+    midpoint: i64;
+
+    init(take left: DomHandlerStorage, take right: DomHandlerStorage, midpoint: i64) {
+        self.left = give left;
+        self.right = give right;
+        self.midpoint = midpoint;
+    }
+
+    public method put(use self, index: i64, take handler: AilaDomEventHandler) {
+        if (index < self.midpoint) { (use self.left).put(index, give handler); }
+        else { (use self.right).put(index - self.midpoint, give handler); }
+    }
+
+    public method invoke(use self, index: i64, use document: HtmlDocument, use control: AilaDomEventControl, use event: DomEvent) io {
+        if (index < self.midpoint) { (use self.left).invoke(index, use document, use control, use event); }
+        else { (use self.right).invoke(index - self.midpoint, use document, use control, use event); }
+    }
+}
+impl DomHandlerStorage for DomHandlerBranch;
+
+function domHandlerStorage(count: i64) -> DomHandlerStorage {
+    if (count < 2) {
+        const empty = new EmptyDomEventHandler();
+        const slot = new DomHandlerSlot(give empty);
+        return give slot;
+    }
+    // Callback slots have mutable owners. The balanced tree gives them bounded depth and indexed access.
+    const middle = count / 2;
+    const left = domHandlerStorage(middle);
+    const right = domHandlerStorage(count - middle);
+    const branch = new DomHandlerBranch(give left, give right, middle);
+    return give branch;
+}
+
+class AilaDomCallbacks {
+    bank: DomHandlerStorage;
+    references: I64List;
+    available: I64List;
+    failure: i64;
+
+    init(capacity: i64) {
+        if (capacity < 0 || capacity > 1048576) { throw -34; }
+        self.bank = domHandlerStorage(capacity);
+        const references = new I64List(capacity, capacity);
+        const available = new I64List(capacity, capacity);
+        let index = 0;
+        while (index < capacity) {
+            (use references).append(0);
+            (use available).append(capacity - index - 1);
+            index = index + 1;
+        }
+        self.references = give references;
+        self.available = give available;
+        self.failure = 0;
+    }
+
+    public method begin(use self, take handler: AilaDomEventHandler) -> i64 {
+        if (self.available.length() === 0) { throw -28; }
+        const slot = (use self.available).pop();
+        (use self.bank).put(slot, give handler);
+        (use self.references).set(slot, 1);
+        return slot;
+    }
+
+    public method retain(use self, slot: i64) io {
+        const reference = self.references.at(slot);
+        if (reference <= 0 || reference === 9223372036854775807i64) { throw -116; }
+        (use self.references).set(slot, reference + 1);
+    }
+
+    public method release(use self, slot: i64) io {
+        const reference = self.references.at(slot);
+        if (reference <= 0) { throw -116; }
+        if (reference === 1) {
+            const empty = new EmptyDomEventHandler();
+            (use self.bank).put(slot, give empty);
+            (use self.available).append(slot);
+        }
+        (use self.references).set(slot, reference - 1);
+    }
+
+    method flushReleases(use self, use listeners: DomEventListeners) io {
+        let slot = (use listeners).nextPendingRelease();
+        while (slot >= 0) {
+            (use self).release(slot);
+            slot = (use listeners).nextPendingRelease();
+        }
+    }
+
+    public method invoke(use self, slot: i64, use document: HtmlDocument, use listeners: DomEventListeners, use event: DomEvent) io {
+        try { (use self.bank).invoke(slot, use document, use listeners, use event); }
+        catch (error) {
+            (use self).flushReleases(use listeners);
+            throw error;
+        }
+        (use self).flushReleases(use listeners);
+    }
+
+    public method reportFailure(use self, slot: i64, error: i64) io { self.failure = error; }
+
+    public method takeFailure(use self) -> i64 {
+        const error = self.failure;
+        self.failure = 0;
+        return error;
+    }
+}
+impl DomEventCallbacks for AilaDomCallbacks;
+
+export class AilaDomEventNode {
+    epoch: i64;
+    documentId: i64;
+    slot: i64;
+    generation: i64;
+
+    init(epoch: i64, documentId: i64, slot: i64, generation: i64) {
+        self.epoch = epoch;
+        self.documentId = documentId;
+        self.slot = slot;
+        self.generation = generation;
+    }
+
+    public method epoch(view self) -> i64 { return self.epoch; }
+    public method documentId(view self) -> i64 { return self.documentId; }
+    public method slot(view self) -> i64 { return self.slot; }
+    public method generation(view self) -> i64 { return self.generation; }
+}
+
+export class AilaDomEventDocument {
+    document: HtmlDocument;
+    listeners: DomEventListeners;
+    callbacks: AilaDomCallbacks;
+    epoch: i64;
+    documentId: i64;
+
+    init(epoch: i64, markup: Bytes, nodeCapacity: i64, attributeCapacity: i64, listenerCapacity: i64) {
+        if (epoch <= 0) { throw -22; }
+        const document = new HtmlDocument(nodeCapacity, attributeCapacity);
+        (use document).enableSlotReuse();
+        parseHtmlInto(use document, markup);
+        self.document = give document;
+        const listeners = new DomEventListeners(listenerCapacity);
+        const documentId = nextProcessIdentity();
+        (use listeners).bindNativeDocument(epoch, documentId);
+        self.listeners = give listeners;
+        self.documentId = documentId;
+        self.callbacks = new AilaDomCallbacks(listenerCapacity);
+        self.epoch = epoch;
+    }
+
+    public method valid(view self, view node: AilaDomEventNode) -> bool {
+        return !self.listeners.isClosed() && node.epoch() === self.epoch && node.documentId() === self.documentId && node.generation() > 0
+            && node.generation() === self.document.slotGeneration(node.slot());
+    }
+
+    method checkedNode(view self, view node: AilaDomEventNode) -> i64 {
+        if (!self.valid(view node)) { throw -116; }
+        return node.slot();
+    }
+
+    public method reference(view self, slot: i64) -> AilaDomEventNode {
+        return new AilaDomEventNode(self.epoch, self.documentId, slot, self.document.slotGeneration(slot));
+    }
+
+    public method root(view self) -> AilaDomEventNode { return self.reference(self.document.root()); }
+
+    public method select(view self, selector: Bytes) -> AilaDomEventNode {
+        return self.reference(querySelector(view self.document, self.document.root(), selector));
+    }
+
+    public method attribute(view self, view node: AilaDomEventNode, name: Bytes) -> Option<Bytes> {
+        const slot = self.checkedNode(view node);
+        const attribute = self.document.findAttribute(slot, name);
+        if (attribute < 0) { return Option<Bytes>.None; }
+        return Option<Bytes>.Some(self.document.attributeValue(attribute));
+    }
+
+    public method createElement(use self, namespace: DomNamespace, name: Bytes) -> AilaDomEventNode {
+        if (self.listeners.isClosed()) { throw -22; }
+        const slot = (use self.document).createElement(namespace, name);
+        return self.reference(slot);
+    }
+
+    public method append(use self, view parent: AilaDomEventNode, view child: AilaDomEventNode) {
+        const parentSlot = self.checkedNode(view parent);
+        const childSlot = self.checkedNode(view child);
+        (use self.document).append(parentSlot, childSlot);
+    }
+
+    public method detach(use self, view node: AilaDomEventNode) {
+        const slot = self.checkedNode(view node);
+        (use self.document).detach(slot);
+    }
+
+    public method retireDetached(use self, view node: AilaDomEventNode) -> i64 io {
+        const slot = self.checkedNode(view node);
+        return retireDetachedDomEventTarget(use self.document, use self.listeners, use self.callbacks, slot);
+    }
+
+    public method register(use self, view node: AilaDomEventNode, eventType: Bytes, take handler: AilaDomEventHandler,
+        view options: DomListenerOptions) -> DomEventSubscription io {
+        const target = self.checkedNode(view node);
+        if (self.listeners.isClosed()) { throw -22; }
+        const callback = (use self.callbacks).begin(give handler);
+        let serial = 0;
+        try {
+            serial = addDomEventListener(view self.document, use self.listeners, use self.callbacks, target, eventType, callback, view options);
+        } catch (error) {
+            (use self.callbacks).release(callback);
+            throw error;
+        }
+        (use self.callbacks).release(callback);
+        return new DomEventSubscription(self.epoch, self.documentId, serial);
+    }
+
+    public method remove(use self, view token: DomEventSubscription) -> bool io {
+        if (token.epoch() !== self.epoch || token.documentId() !== self.documentId) { return false; }
+        return removeDomEventListener(use self.listeners, use self.callbacks, token.serial());
+    }
+
+    public method reset(use self) io { resetDomEventListeners(use self.listeners, use self.callbacks); }
+
+    public method close(use self) io { closeDomEventListeners(use self.listeners, use self.callbacks); }
+
+    public method dispatch(use self, view node: AilaDomEventNode, use event: DomEvent) -> bool io {
+        const slot = self.checkedNode(view node);
+        return dispatchDomEvent(use self.document, use self.listeners, use self.callbacks, slot, use event);
+    }
+
+    public method takeCallbackFailure(use self) -> i64 { return (use self.callbacks).takeFailure(); }
+}

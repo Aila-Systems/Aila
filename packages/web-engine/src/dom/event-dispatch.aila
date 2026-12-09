@@ -15,11 +15,12 @@ export protocol DomEventCallbacks {
 export function addDomEventListener(view document: HtmlDocument, use listeners: DomEventListeners, use callbacks: DomEventCallbacks,
     target: i64, eventType: Bytes, callback: i64, view options: DomListenerOptions) -> i64 {
     document.kind(target);
-    if (callback < 0 || listeners.isClosed()) { throw -22; }
-    const previous = listeners.findListener(target, eventType, callback, options.capture());
+    const generation = document.slotGeneration(target);
+    if (callback < 0 || listeners.isClosed() || generation === 0) { throw -22; }
+    const previous = listeners.findListenerForGeneration(target, generation, eventType, callback, options.capture());
     if (previous >= 0) { return listeners.listener(previous).subscription; }
     (use callbacks).retain(callback);
-    try { return (use listeners).add(target, eventType, callback, options.capture(), options.once(), options.passive()); }
+    try { return (use listeners).addForGeneration(target, generation, eventType, callback, options.capture(), options.once(), options.passive()); }
     catch (error) {
         (use callbacks).release(callback);
         throw error;
@@ -36,22 +37,55 @@ export function removeDomEventListener(use listeners: DomEventListeners, use cal
     return true;
 }
 
-export function closeDomEventListeners(use listeners: DomEventListeners, use callbacks: DomEventCallbacks) {
-    (use listeners).close();
+function releaseListener(use listeners: DomEventListeners, use callbacks: DomEventCallbacks, slot: i64) -> i64 {
+    const callback = listeners.listener(slot).callback;
+    (use listeners).retire(slot);
+    try { (use callbacks).release(callback); }
+    catch (error) { return error; }
+    return 0;
+}
+
+export function resetDomEventListeners(use listeners: DomEventListeners, use callbacks: DomEventCallbacks) {
     let failure = 0;
     while (listeners.count() > 0) {
         const slot = listeners.firstSlot();
-        const callback = listeners.listener(slot).callback;
-        (use listeners).retire(slot);
-        try { (use callbacks).release(callback); }
-        catch (error) { if (failure === 0) { failure = error; } }
+        const reason = releaseListener(use listeners, use callbacks, slot);
+        if (failure === 0) { failure = reason; }
     }
     if (failure !== 0) { throw failure; }
 }
 
+export function closeDomEventListeners(use listeners: DomEventListeners, use callbacks: DomEventCallbacks) {
+    (use listeners).close();
+    resetDomEventListeners(use listeners, use callbacks);
+}
+
+export function discardRetiredDomEventTargets(view document: HtmlDocument, use listeners: DomEventListeners,
+    use callbacks: DomEventCallbacks) {
+    let failure = 0;
+    let index = 0;
+    while (index < listeners.count()) {
+        const slot = listeners.slotAt(index);
+        const item = listeners.listener(slot);
+        const generation = document.slotGeneration(item.target);
+        if (generation === 0 || (item.generation > 0 && item.generation !== generation)) {
+            const reason = releaseListener(use listeners, use callbacks, slot);
+            if (failure === 0) { failure = reason; }
+        } else { index = index + 1; }
+    }
+    if (failure !== 0) { throw failure; }
+}
+
+export function retireDetachedDomEventTarget(use document: HtmlDocument, use listeners: DomEventListeners,
+    use callbacks: DomEventCallbacks, root: i64) -> i64 {
+    const count = (use document).reclaimDetached(root);
+    discardRetiredDomEventTargets(view document, use listeners, use callbacks);
+    return count;
+}
+
 function invokeAt(use document: HtmlDocument, use listeners: DomEventListeners, use callbacks: DomEventCallbacks,
-    use event: DomEvent, node: i64, phase: DomEventPhase, capture: bool) {
-    if (event.propagationStopped()) { return; }
+    use event: DomEvent, node: i64, generation: i64, phase: DomEventPhase, capture: bool) {
+    if (event.propagationStopped() || document.slotGeneration(node) !== generation) { return; }
     (use event).setInvocation(node, phase);
     const snapshot = listeners.snapshot(node, event.eventType(), capture);
     let index = 0;
@@ -59,7 +93,8 @@ function invokeAt(use document: HtmlDocument, use listeners: DomEventListeners, 
         const slot = snapshot.at(index);
         const subscription = snapshot.at(index + 1);
         const item = listeners.listener(slot);
-        if (item.subscription === subscription) {
+        if (item.subscription === subscription && (item.generation === 0 || item.generation === generation)
+            && document.slotGeneration(node) === generation) {
             // A running listener keeps its own reference if it removes itself.
             (use callbacks).retain(item.callback);
             try {
@@ -67,9 +102,22 @@ function invokeAt(use document: HtmlDocument, use listeners: DomEventListeners, 
                     (use listeners).retire(slot);
                     (use callbacks).release(item.callback);
                 }
+                const previous = listeners.activeSubscription();
+                (use listeners).setActiveSubscription(subscription);
                 (use event).setPassiveListener(item.passive);
+                const revision = document.styleRevision();
+                let failed: bool = false;
+                let failure = 0;
                 try { (use callbacks).invoke(item.callback, use document, use listeners, use event); }
-                catch (error) { (use callbacks).reportFailure(item.callback, error); }
+                catch (error) {
+                    failed = true;
+                    failure = error;
+                }
+                (use listeners).setActiveSubscription(previous);
+                if (document.styleRevision() !== revision) {
+                    discardRetiredDomEventTargets(view document, use listeners, use callbacks);
+                }
+                if (failed) { (use callbacks).reportFailure(item.callback, failure); }
             } catch (error) {
                 (use event).setPassiveListener(false);
                 (use callbacks).release(item.callback);
@@ -86,26 +134,34 @@ export function dispatchDomEvent(use document: HtmlDocument, use listeners: DomE
     target: i64, use event: DomEvent) -> bool {
     document.kind(target);
     if (listeners.isClosed()) { throw -22; }
-    const path = new I64List(0, document.count());
+    let depth = 1;
+    let ancestor = document.parent(target);
+    while (ancestor >= 0) {
+        depth = depth + 1;
+        ancestor = document.parent(ancestor);
+    }
+    const path = new I64List(depth * 2, depth * 2);
     let node = target;
     while (node >= 0) {
         (use path).append(node);
+        (use path).append(document.slotGeneration(node));
         node = document.parent(node);
     }
-    (use event).beginDispatch(target);
+    (use event).beginDispatchWithGeneration(target, path.at(1));
     try {
-        let index = path.length() - 1;
+        let index = path.length() - 2;
         while (index > 0 && !event.propagationStopped()) {
-            invokeAt(use document, use listeners, use callbacks, use event, path.at(index), DomEventPhase.Capturing, true);
-            index = index - 1;
+            invokeAt(use document, use listeners, use callbacks, use event, path.at(index), path.at(index + 1), DomEventPhase.Capturing, true);
+            index = index - 2;
         }
-        invokeAt(use document, use listeners, use callbacks, use event, target, DomEventPhase.AtTarget, true);
-        invokeAt(use document, use listeners, use callbacks, use event, target, DomEventPhase.AtTarget, false);
+        const generation = path.at(1);
+        invokeAt(use document, use listeners, use callbacks, use event, target, generation, DomEventPhase.AtTarget, true);
+        invokeAt(use document, use listeners, use callbacks, use event, target, generation, DomEventPhase.AtTarget, false);
         if (event.bubbles()) {
-            index = 1;
+            index = 2;
             while (index < path.length() && !event.propagationStopped()) {
-                invokeAt(use document, use listeners, use callbacks, use event, path.at(index), DomEventPhase.Bubbling, false);
-                index = index + 1;
+                invokeAt(use document, use listeners, use callbacks, use event, path.at(index), path.at(index + 1), DomEventPhase.Bubbling, false);
+                index = index + 2;
             }
         }
     } catch (error) {
