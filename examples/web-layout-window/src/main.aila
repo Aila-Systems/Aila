@@ -1,0 +1,271 @@
+import { Arguments } from "std/cli";
+import { appendBytes, byteLength, clearBuffer, close, openRead, writeBytes } from "std/bytes";
+import { Directory, DirectoryContents, TemporaryDirectoryWork } from "std/directory";
+import { EntryName, Path } from "std/path";
+import { FileWriter, StdoutWriter } from "std/stream";
+import { GuiEventKind, PixelWindow, PixelWindowEvent } from "gui";
+import { DomNamespace, DomSnapshotWriter, WebLayoutEventLoop, WebLayoutJobControl,
+    WebLayoutSnapshotReader, WebLayoutStyleInput, WebLayoutWorker, domSnapshotLimits,
+    parseHtml, querySelector } from "web-engine";
+import { LayoutWindowView } from "./view.aila";
+
+class LayoutWindow {
+    window: PixelWindow;
+    event: PixelWindowEvent;
+    viewState: LayoutWindowView;
+    output: StdoutWriter;
+    logLine: Buffer<Byte>;
+    scrollMessage: Bytes;
+    keyEscape: Bytes;
+    keyEdit: Bytes;
+    keyFault: Bytes;
+    keyHome: Bytes;
+    logicalWidth: i64;
+    logicalHeight: i64;
+    request: i64;
+    revision: i64;
+    port: i64;
+    openState: bool;
+    needsLayout: bool;
+    edit: bool;
+    fault: bool;
+
+    init(width: i64, height: i64, title: i64, port: i64, heading: i64, take rows: List<i64>) {
+        self.window = new PixelWindow();
+        self.event = new PixelWindowEvent();
+        self.viewState = new LayoutWindowView(title, port, heading, give rows);
+        self.output = new StdoutWriter();
+        self.logLine = Buffer.bytes(64);
+        self.scrollMessage = Bytes("SCROLLED\n");
+        self.keyEscape = Bytes("Escape");
+        self.keyEdit = Bytes("m");
+        self.keyFault = Bytes("F6");
+        self.keyHome = Bytes("Home");
+        self.logicalWidth = width;
+        self.logicalHeight = height;
+        self.request = 0;
+        self.revision = 0;
+        self.port = port;
+        self.openState = true;
+        self.needsLayout = true;
+        self.edit = false;
+        self.fault = false;
+    }
+
+    public method open(use self, scaleTop: i64, scaleBottom: i64) io {
+        (use self.window).openScaled(self.logicalWidth, self.logicalHeight, Bytes("Aila Web Layout"), scaleTop, scaleBottom);
+    }
+
+    public method close(use self) io { (use self.window).close(); }
+    public method running(view self) -> bool { return self.openState; }
+    public method pending(view self) -> bool { return self.needsLayout; }
+    public method width(view self) -> i64 { return self.logicalWidth; }
+    public method height(view self) -> i64 { return self.logicalHeight; }
+    public method requestId(view self) -> i64 { return self.request; }
+
+    public method takeEdit(use self) -> bool {
+        const edit = self.edit;
+        self.edit = false;
+        return edit;
+    }
+
+    public method takeFault(use self) -> bool {
+        const fault = self.fault;
+        self.fault = false;
+        return fault;
+    }
+
+    public method begin(use self, revision: i64) {
+        self.request = self.request + 1;
+        self.revision = revision;
+        self.needsLayout = false;
+    }
+
+    public method log(use self, line: Bytes) io {
+        clearBuffer(use self.logLine);
+        appendBytes(use self.logLine, line);
+        const size = byteLength(line);
+        if ((use self.output).write(use self.logLine, 0, size) !== size) { throw -5; }
+    }
+
+    public method present(use self, use front: WebLayoutSnapshotReader) io {
+        (use self.viewState).present(use self.window, use front, self.logicalWidth, self.logicalHeight);
+    }
+
+    public method wait(use self, use front: WebLayoutSnapshotReader, timeout: i64) -> bool io {
+        if (!(use self.window).waitEvent(use self.event, timeout)) { return false; }
+        const event = self.event.kind();
+        if (event === GuiEventKind.CloseRequested || event === GuiEventKind.Closed) {
+            self.openState = false;
+        } else if (event === GuiEventKind.Resized) {
+            const width = self.event.width();
+            const height = self.event.height();
+            if (width !== self.logicalWidth || height !== self.logicalHeight) { self.needsLayout = true; }
+            self.logicalWidth = width;
+            self.logicalHeight = height;
+            (use self).present(use front);
+        } else if (event === GuiEventKind.Wheel && front.hasFrame()) {
+            const before = (use front).scrollOffset(self.port, 1);
+            (use front).setScrollOffset(self.port, 0.0, before + f64(self.event.wheelY()));
+            if ((use front).scrollOffset(self.port, 1) !== before) {
+                (use self).present(use front);
+                (use self).log(self.scrollMessage);
+            }
+        } else if (event === GuiEventKind.KeyPressed) {
+            if ((use self.event).keyEquals(self.keyEscape)) { self.openState = false; }
+            if ((use self.event).keyEquals(self.keyEdit)) {
+                self.edit = !self.edit;
+                self.needsLayout = true;
+            }
+            if ((use self.event).keyEquals(self.keyFault)) {
+                self.fault = true;
+                self.needsLayout = true;
+            }
+            if ((use self.event).keyEquals(self.keyHome) && front.hasFrame()) {
+                (use front).setScrollOffset(self.port, 0.0, 0.0);
+                (use self).present(use front);
+            }
+        }
+        return true;
+    }
+
+    public method run(use self, use job: WebLayoutJobControl, use front: WebLayoutSnapshotReader) io {
+        while (self.openState && !job.finished()) {
+            if (self.needsLayout) { (use job).cancel(); }
+            const progress = (use job).poll(8, 8);
+            let delay = 0;
+            if (progress === 0 && !job.finished()) { delay = 1; }
+            (use self).wait(use front, delay);
+        }
+    }
+
+    public method isCurrent(view self, requestId: i64, revision: i64) -> bool {
+        return self.openState && !self.needsLayout && self.request === requestId && self.revision === revision;
+    }
+}
+impl WebLayoutEventLoop for LayoutWindow;
+
+class WindowSession {
+    workspace: Bytes;
+    scaleTop: i64;
+    scaleBottom: i64;
+
+    init(workspace: Bytes, scaleTop: i64, scaleBottom: i64) {
+        self.workspace = workspace;
+        self.scaleTop = scaleTop;
+        self.scaleBottom = scaleBottom;
+    }
+
+    public method run(use self, use directory: DirectoryContents, view name: EntryName) io {
+        const root = new Path(self.workspace);
+        const work = root.join(view name);
+        const domName = new EntryName(Bytes("document.dom"));
+        const cssName = new EntryName(Bytes("page.css"));
+        const domPath = work.join(view domName);
+        const cssPath = work.join(view cssName);
+        const authored = Bytes("html,body{margin:0}main{margin:16px 24px}h1{font:24px/32px sans-serif;margin:0 0 16px} #port{height:calc(100vh - 84px);overflow:auto;font:15px/21px sans-serif} #heading{position:sticky;top:0;height:44px}article{height:44px}@media (max-width:560px){main{margin-left:12px;margin-right:12px}}");
+        const cssFile = (use directory).createFile(view cssName);
+        const written = writeBytes(use cssFile, authored, 0, byteLength(authored));
+        if (close(give cssFile) !== 0 || written !== byteLength(authored)) { throw -5; }
+
+        const document = parseHtml(Bytes("<!doctype html><main><h1>Реестр перевозок</h1><section id=port><div id=heading>Маршрут и статус</div></section></main>"));
+        const title = querySelector(view document, document.root(), Bytes("h1"));
+        const port = querySelector(view document, document.root(), Bytes("#port"));
+        const heading = querySelector(view document, document.root(), Bytes("#heading"));
+        const rows = new List<i64> (32);
+        let changedRow = -1;
+        let row = 0;
+        while (row < 32) {
+            const item = (use document).createElement(DomNamespace.Html, Bytes("article"));
+            (use rows).append(item);
+            (use document).append(port, item);
+            (use document).appendText(item, Bytes("Северный склад · Готов к отправке"));
+            if (row === 0) { changedRow = item; }
+            row = row + 1;
+        }
+        const compact = Bytes("height:44px");
+        const expanded = Bytes("height:92px");
+        const styleName = Bytes("style");
+        (use document).setAttribute(changedRow, styleName, compact);
+        const loop = new LayoutWindow(700, 500, title, port, heading, give rows);
+        const worker = new WebLayoutWorker(262144, 16384, 131072, 10000);
+        (use worker).setSources(domPath.bytes(), cssPath.bytes(), WebLayoutStyleInput.Authored);
+        const front = new WebLayoutSnapshotReader(262144, document.count());
+        const codec = new DomSnapshotWriter();
+        const limits = domSnapshotLimits(512, 512, 65536, 262144);
+        const installed = Bytes("LAYOUT_INSTALLED\n");
+        const rejected = Bytes("LAYOUT_REJECTED\n");
+        const superseded = Bytes("LAYOUT_SUPERSEDED\n");
+        let serializedRevision = -1;
+        let enlarged = false;
+        try {
+            (use loop).open(self.scaleTop, self.scaleBottom);
+            (use loop).present(use front);
+            while (loop.running()) {
+                if (!loop.pending()) {
+                    (use loop).wait(use front, 20);
+                    continue;
+                }
+                if ((use loop).takeEdit()) {
+                    enlarged = !enlarged;
+                    let style = compact;
+                    if (enlarged) { style = expanded; }
+                    (use document).setAttribute(changedRow, styleName, style);
+                }
+                const revision = document.styleRevision();
+                if (serializedRevision !== revision) {
+                    if (serializedRevision >= 0) { (use directory).unlink(view domName); }
+                    const file = (use directory).createFile(view domName);
+                    const target = new FileWriter(give file);
+                    try {
+                        document.writeSnapshot(use target, use codec, limits);
+                    } catch (reason) {
+                        (use target).close();
+                        throw reason;
+                    }
+                    if ((use target).close() !== 0) { throw -5; }
+                    serializedRevision = revision;
+                }
+                let expected = revision;
+                const fault = (use loop).takeFault();
+                if (fault) { expected = revision + 1; }
+                (use loop).begin(expected);
+                const status = (use worker).runPrepared(loop.width(), f64(loop.height()), false,
+                    loop.requestId(), expected, use front, use loop);
+                if (!loop.running()) { break; }
+                if (status > 0) {
+                    (use loop).present(use front);
+                    (use loop).log(installed);
+                } else if ((status === -125 || status === -116) && loop.pending()) {
+                    (use loop).log(superseded);
+                } else if (fault && status === -116) {
+                    (use loop).log(rejected);
+                } else {
+                    throw status;
+                }
+            }
+        } catch (reason) {
+            (use loop).close();
+            (use worker).dispose();
+            throw reason;
+        }
+        (use loop).close();
+        (use worker).dispose();
+    }
+}
+impl TemporaryDirectoryWork for WindowSession;
+
+const arguments = new Arguments();
+const workspace = arguments.get(1);
+if (!workspace.present()) { throw -22; }
+const scale = arguments.get(2);
+let top = 1;
+let bottom = 1;
+if (scale.present() && scale.bytes() === Bytes("--scale-150")) {
+    top = 3;
+    bottom = 2;
+}
+const current = openRead(workspace.bytes());
+const directory = new Directory(give current);
+const session = new WindowSession(workspace.bytes(), top, bottom);
+(use directory).withTemporaryDirectory(use session);
