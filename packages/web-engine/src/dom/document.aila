@@ -1,3 +1,5 @@
+import { Reader, Writer } from "std/stream";
+import { DomSnapshotReader, DomSnapshotWriter } from "./snapshot-stream.aila";
 import { appendBytes, byteLength, freeze } from "std/bytes";
 import { I64List } from "std/collections";
 
@@ -27,7 +29,11 @@ function lastAttributeSlot() -> i64 { return 6; }
 function templateAssociationSlot() -> i64 { return 7; }
 function inputCheckedSlot() -> i64 { return 8; }
 function styleRevisionSlot() -> i64 { return 9; }
-function linkCount() -> i64 { return 10; }
+function imageSizeSlot() -> i64 { return 10; }
+function textControlSlot() -> i64 { return 11; }
+function linkCount() -> i64 { return 12; }
+// The image and edit indexes address process-local dense tables.
+function snapshotLinkCount() -> i64 { return 10; }
 
 function appendEmptyLinks(use links: I64List) {
     let slot = 0;
@@ -37,13 +43,95 @@ function appendEmptyLinks(use links: I64List) {
     }
 }
 
+record DomSnapshotLimits { nodes: i64; attributes: i64; valueBytes: i64; wireBytes: i64; }
+
+function checkDomSnapshotLimits(limits: DomSnapshotLimits) {
+    if (limits.nodes < 1 || limits.nodes > 200000 || limits.attributes < 0 || limits.attributes > 500000
+        || limits.valueBytes < 0 || limits.valueBytes > 8388608 || limits.wireBytes < 120
+        || limits.wireBytes > 67108864) { throw -22; }
+}
+
+export function domSnapshotLimits(nodes: i64, attributes: i64, valueBytes: i64, wireBytes: i64) -> DomSnapshotLimits {
+    const limits = DomSnapshotLimits { nodes: nodes, attributes: attributes, valueBytes: valueBytes, wireBytes: wireBytes };
+    checkDomSnapshotLimits(limits);
+    return limits;
+}
+
+record DomSnapshotHeader {
+    count: i64; capacity: i64; attributes: i64; attributeCapacity: i64; free: i64; quirks: bool; style: i64; focus: i64;
+    focusRevision: i64; indicator: bool; hover: i64; active: i64; hit: i64;
+}
+
+function snapshotKind(value: i64) -> DomKind {
+    if (value === 0) { return DomKind.Document; }
+    if (value === 1) { return DomKind.Element; }
+    if (value === 2) { return DomKind.Text; }
+    if (value === 3) { return DomKind.Comment; }
+    if (value === 4) { return DomKind.Doctype; }
+    if (value === 5) { return DomKind.Fragment; }
+    throw -74;
+}
+
+function snapshotNamespace(value: i64) -> DomNamespace {
+    if (value === 0) { return DomNamespace.None; }
+    if (value === 1) { return DomNamespace.Html; }
+    if (value === 2) { return DomNamespace.Svg; }
+    if (value === 3) { return DomNamespace.MathMl; }
+    throw -74;
+}
+
+function snapshotAttributeNamespace(value: i64) -> DomAttributeNamespace {
+    if (value === 0) { return DomAttributeNamespace.None; }
+    if (value === 1) { return DomAttributeNamespace.XLink; }
+    if (value === 2) { return DomAttributeNamespace.Xml; }
+    if (value === 3) { return DomAttributeNamespace.Xmlns; }
+    throw -74;
+}
+
+function snapshotKindTag(value: DomKind) -> i64 {
+    match value {
+        DomKind.Document { return 0; }
+        DomKind.Element { return 1; }
+        DomKind.Text { return 2; }
+        DomKind.Comment { return 3; }
+        DomKind.Doctype { return 4; }
+        DomKind.Fragment { return 5; }
+    }
+}
+
+function snapshotNamespaceTag(value: DomNamespace) -> i64 {
+    match value {
+        DomNamespace.None { return 0; }
+        DomNamespace.Html { return 1; }
+        DomNamespace.Svg { return 2; }
+        DomNamespace.MathMl { return 3; }
+    }
+}
+
+function snapshotAttributeNamespaceTag(value: DomAttributeNamespace) -> i64 {
+    match value {
+        DomAttributeNamespace.None { return 0; }
+        DomAttributeNamespace.XLink { return 1; }
+        DomAttributeNamespace.Xml { return 2; }
+        DomAttributeNamespace.Xmlns { return 3; }
+    }
+}
+
+function snapshotLink(value: i64, extent: i64) -> bool { return value >= -1 && value < extent; }
+
+function snapshotBool(value: i64) -> bool {
+    if (value !== 0 && value !== 1) { throw -74; }
+    return value === 1;
+}
+
 export class HtmlDocument {
     nodes: List<DomNode>;
     links: I64List;
     attributes: List<DomAttribute>;
-    imageSizes: HashMap<i64, ImageNaturalSize>;
-    textControlValues: HashMap<i64, Bytes>;
+    imageSizes: List<ImageNaturalSize>;
+    textControlValues: List<Bytes>;
     nodeCapacity: i64;
+    attributeCapacity: i64;
     freeAttribute: i64;
     quirks: bool;
     focusNode: i64;
@@ -68,9 +156,10 @@ export class HtmlDocument {
         self.nodes = give nodes;
         self.links = give links;
         self.attributes = new List<DomAttribute>(attributeCapacity);
-        self.imageSizes = new HashMap<i64, ImageNaturalSize>(nodeCapacity);
-        self.textControlValues = new HashMap<i64, Bytes>(nodeCapacity);
+        self.imageSizes = new List<ImageNaturalSize>(nodeCapacity);
+        self.textControlValues = new List<Bytes>(nodeCapacity);
         self.nodeCapacity = nodeCapacity;
+        self.attributeCapacity = attributeCapacity;
         self.freeAttribute = -1;
         self.quirks = false;
         self.focusNode = -1;
@@ -474,14 +563,24 @@ export class HtmlDocument {
     }
 
     public method naturalImageSize(view self, node: i64) -> Option<ImageNaturalSize> {
-        match self.imageSizes.get(node) {
-            Some(size) {
-                const source = self.findAttribute(node, Bytes("src"));
-                if (source >= 0 && self.attributeValue(source) === size.source) { return Option<ImageNaturalSize>.Some(size); }
-            }
-            None {}
+        if (node < 0 || node >= self.count()) { return Option<ImageNaturalSize>.None; }
+        const index = self.readLink(node, imageSizeSlot());
+        if (index >= 0) {
+            const size = self.imageSizes.at(index);
+            const source = self.findAttribute(node, Bytes("src"));
+            if (source >= 0 && self.attributeValue(source) === size.source) { return Option<ImageNaturalSize>.Some(size); }
         }
         return Option<ImageNaturalSize>.None;
+    }
+
+    method storeImageSize(use self, node: i64, size: ImageNaturalSize) {
+        const previous = self.readLink(node, imageSizeSlot());
+        if (previous >= 0) { (use self.imageSizes).set(previous, size); }
+        else {
+            const index = self.imageSizes.length();
+            (use self.imageSizes).append(size);
+            (use self).writeLink(node, imageSizeSlot(), index);
+        }
     }
 
     // The resource producer supplies CSS-pixel dimensions for the requested
@@ -491,13 +590,12 @@ export class HtmlDocument {
             || width < 0.0 || height < 0.0 || width - width !== 0.0 || height - height !== 0.0) { throw -22; }
         const attribute = self.findAttribute(node, Bytes("src"));
         if (attribute < 0 || self.attributeValue(attribute) !== source) { return false; }
-        match self.imageSizes.get(node) {
-            Some(old) {
-                if (old.source === source && old.width === width && old.height === height) { return true; }
-            }
-            None {}
+        const previous = self.readLink(node, imageSizeSlot());
+        if (previous >= 0) {
+            const old = self.imageSizes.at(previous);
+            if (old.source === source && old.width === width && old.height === height) { return true; }
         }
-        (use self.imageSizes).put(node, ImageNaturalSize { source: source, width: width, height: height });
+        (use self).storeImageSize(node, ImageNaturalSize { source: source, width: width, height: height });
         (use self).touchStyle(node);
         return true;
     }
@@ -518,16 +616,29 @@ export class HtmlDocument {
         if (previous !== checked) { (use self).touchStyle(node); }
     }
 
-    public method textControlValue(view self, node: i64) -> Option<Bytes> { return self.textControlValues.get(node); }
+    public method textControlValue(view self, node: i64) -> Option<Bytes> {
+        if (node < 0 || node >= self.count()) { return Option<Bytes>.None; }
+        const index = self.readLink(node, textControlSlot());
+        if (index < 0) { return Option<Bytes>.None; }
+        return Option<Bytes>.Some(self.textControlValues.at(index));
+    }
+
+    method storeTextControlValue(use self, node: i64, value: Bytes) {
+        const previous = self.readLink(node, textControlSlot());
+        if (previous >= 0) { (use self.textControlValues).set(previous, value); }
+        else {
+            const index = self.textControlValues.length();
+            (use self.textControlValues).append(value);
+            (use self).writeLink(node, textControlSlot(), index);
+        }
+    }
 
     public method setTextControlValue(use self, node: i64, value: Bytes) {
         const name = self.name(node);
         if (self.namespace(node) !== DomNamespace.Html || (name !== Bytes("input") && name !== Bytes("textarea"))) { throw -22; }
-        match self.textControlValues.get(node) {
-            Some(previous) { if (previous === value) { return; } }
-            None {}
-        }
-        (use self.textControlValues).put(node, value);
+        const index = self.readLink(node, textControlSlot());
+        if (index >= 0 && self.textControlValues.at(index) === value) { return; }
+        (use self).storeTextControlValue(node, value);
         (use self).touchStyle(node);
     }
 
@@ -601,6 +712,317 @@ export class HtmlDocument {
             (use self).writeAttribute(node, -1, namespace, name, value);
         }
     }
+    public method writeSnapshot(view self, use target: Writer, use wire: DomSnapshotWriter, limits: DomSnapshotLimits) io {
+        const nodeCount = self.count();
+        const attrCount = self.attributes.length();
+        checkDomSnapshotLimits(limits);
+        (use wire).begin(limits.wireBytes);
+        if (nodeCount > limits.nodes || attrCount > limits.attributes
+            || nodeCount * 136 + attrCount * 32 > limits.wireBytes - 120) { throw -27; }
+        // Parsing can reserve by markup bytes. Carry the live counts and
+        // cap the remote reserve without changing node or attribute IDs.
+        let nodeReserve = self.nodeCapacity;
+        if (nodeReserve > limits.nodes) { nodeReserve = limits.nodes; }
+        let attrReserve = self.attributeCapacity;
+        if (attrReserve > limits.attributes) { attrReserve = limits.attributes; }
+        (use wire).word(use target, 1297040449);
+        (use wire).word(use target, 1);
+        (use wire).word(use target, nodeCount);
+        (use wire).word(use target, nodeReserve);
+        (use wire).word(use target, attrCount);
+        (use wire).word(use target, attrReserve);
+        (use wire).word(use target, self.freeAttribute);
+        (use wire).word(use target, i64(self.quirks));
+        (use wire).word(use target, self.styleRevision);
+        (use wire).word(use target, self.focusNode);
+        (use wire).word(use target, self.focusRevision);
+        (use wire).word(use target, i64(self.focusIndicator));
+        (use wire).word(use target, self.hoverNode);
+        (use wire).word(use target, self.activeNode);
+        (use wire).word(use target, self.mouseHitNode);
+        let node = 0;
+        while (node < nodeCount) {
+            const row = self.nodes.at(node);
+            (use wire).word(use target, snapshotKindTag(row.kind));
+            (use wire).word(use target, snapshotNamespaceTag(row.namespace));
+            let slot = 0;
+            while (slot < snapshotLinkCount()) {
+                (use wire).word(use target, self.readLink(node, slot));
+                slot = slot + 1;
+            }
+            (use wire).bytes(use target, row.name, limits.valueBytes);
+            (use wire).bytes(use target, row.text, limits.valueBytes);
+            (use wire).bytes(use target, row.systemId, limits.valueBytes);
+            const edited = self.readLink(node, textControlSlot());
+            if (edited >= 0) {
+                (use wire).word(use target, 1);
+                (use wire).bytes(use target, self.textControlValues.at(edited), limits.valueBytes);
+            } else { (use wire).word(use target, 0); }
+            const image = self.readLink(node, imageSizeSlot());
+            if (image >= 0) {
+                const size = self.imageSizes.at(image);
+                (use wire).word(use target, 1);
+                (use wire).word(use target, f64Bits(size.width));
+                (use wire).word(use target, f64Bits(size.height));
+                (use wire).bytes(use target, size.source, limits.valueBytes);
+            } else { (use wire).word(use target, 0); }
+            node = node + 1;
+        }
+        let index = 0;
+        while (index < attrCount) {
+            const entry = self.attributes.at(index);
+            (use wire).word(use target, snapshotAttributeNamespaceTag(entry.namespace));
+            (use wire).word(use target, entry.next);
+            (use wire).bytes(use target, entry.name, limits.valueBytes);
+            (use wire).bytes(use target, entry.value, limits.valueBytes);
+            index = index + 1;
+        }
+        (use wire).flush(use target);
+    }
+
+    method snapshotAncestor(view self, node: i64) -> i64 {
+        const parent = self.parent(node);
+        if (parent >= 0 || self.kind(node) !== DomKind.Fragment) { return parent; }
+        return self.readLink(node, templateAssociationSlot());
+    }
+
+    method validateSnapshotNode(view self, node: i64) {
+        const entry = self.nodes.at(node);
+        if ((node === 0) !== (entry.kind === DomKind.Document)) { throw -74; }
+        if (entry.kind === DomKind.Element) {
+            if (entry.namespace === DomNamespace.None || entry.name === Bytes("") || entry.text !== Bytes("")
+                || entry.systemId !== Bytes("")) { throw -74; }
+        } else {
+            if (entry.namespace !== DomNamespace.None || self.firstAttribute(node) >= 0) { throw -74; }
+            if (entry.kind !== DomKind.Doctype && (entry.name !== Bytes("") || entry.systemId !== Bytes(""))) { throw -74; }
+            if ((entry.kind === DomKind.Document || entry.kind === DomKind.Fragment) && entry.text !== Bytes("")) { throw -74; }
+        }
+
+        const parent = self.parent(node);
+        if ((entry.kind === DomKind.Fragment || node === 0) && parent >= 0) { throw -74; }
+        if (parent < 0 && (self.previous(node) >= 0 || self.next(node) >= 0)) { throw -74; }
+        if (self.readLink(node, inputCheckedSlot()) >= 0 && (entry.namespace !== DomNamespace.Html
+            || entry.name !== Bytes("input"))) { throw -74; }
+
+        const association = self.readLink(node, templateAssociationSlot());
+        const template = entry.namespace === DomNamespace.Html && entry.name === Bytes("template");
+        if (template) {
+            if (association < 0 || self.kind(association) !== DomKind.Fragment) { throw -74; }
+        } else if (association >= 0) {
+            if (entry.kind !== DomKind.Fragment || self.namespace(association) !== DomNamespace.Html
+                || self.name(association) !== Bytes("template")) { throw -74; }
+        }
+        if (association >= 0 && self.readLink(association, templateAssociationSlot()) !== node) { throw -74; }
+    }
+
+    method validateSnapshotTree(view self) {
+        const count = self.count();
+        const marks = new I64List(count, count);
+        let node = 0;
+        while (node < count) {
+            self.validateSnapshotNode(node);
+            (use marks).append(0);
+            node = node + 1;
+        }
+        node = 0;
+        while (node < count) {
+            let child = self.firstChild(node);
+            let previous = -1;
+            const kind = self.kind(node);
+            if (child >= 0 && kind !== DomKind.Document && kind !== DomKind.Element && kind !== DomKind.Fragment) {
+                throw -74;
+            }
+            let documentElement = false;
+            let doctype = false;
+            while (child >= 0) {
+                if (marks.at(child) !== 0 || self.parent(child) !== node || self.previous(child) !== previous) { throw -74; }
+                (use marks).set(child, 1);
+                const childKind = self.kind(child);
+                if (childKind === DomKind.Fragment || childKind === DomKind.Document) { throw -74; }
+                if (node === 0) {
+                    if (childKind === DomKind.Text) { throw -74; }
+                    if (childKind === DomKind.Element) {
+                        if (documentElement) { throw -74; }
+                        documentElement = true;
+                    }
+                    if (childKind === DomKind.Doctype) {
+                        if (doctype || documentElement) { throw -74; }
+                        doctype = true;
+                    }
+                } else if (childKind === DomKind.Doctype) { throw -74; }
+                previous = child;
+                child = self.next(child);
+            }
+            if (previous !== self.lastChild(node)) { throw -74; }
+            node = node + 1;
+        }
+        node = 0;
+        while (node < count) {
+            if ((marks.at(node) !== 0) !== (self.parent(node) >= 0)) { throw -74; }
+            (use marks).set(node, 0);
+            node = node + 1;
+        }
+
+        // Include the virtual edge from each template fragment to its owner.
+        // Marking the whole ancestry avoids recursion and quadratic depths.
+        node = 0;
+        while (node < count) {
+            let current = node;
+            while (current >= 0 && marks.at(current) === 0) {
+                (use marks).set(current, 1);
+                current = self.snapshotAncestor(current);
+            }
+            if (current >= 0 && marks.at(current) === 1) { throw -74; }
+            current = node;
+            while (current >= 0 && marks.at(current) === 1) {
+                (use marks).set(current, 2);
+                current = self.snapshotAncestor(current);
+            }
+            node = node + 1;
+        }
+    }
+
+    method validateSnapshotAttributes(view self) {
+        const count = self.attributes.length();
+        const marks = new I64List(count, count);
+        const names = new HashMap<Bytes, i64>(count);
+        let index = 0;
+        while (index < count) { (use marks).append(0); index = index + 1; }
+        let node = 0;
+        while (node < self.count()) {
+            index = self.firstAttribute(node);
+            let previous = -1;
+            while (index >= 0) {
+                const name = self.attributeName(index);
+                if (marks.at(index) !== 0 || name === Bytes("")) { throw -74; }
+                match names.get(name) {
+                    Some(owner) { if (owner === node) { throw -74; } }
+                    None {}
+                }
+                (use names).put(name, node);
+                (use marks).set(index, 1);
+                previous = index;
+                index = self.nextAttribute(index);
+            }
+            if (previous !== self.readLink(node, lastAttributeSlot())) { throw -74; }
+            node = node + 1;
+        }
+        index = self.freeAttribute;
+        while (index >= 0) {
+            const entry = self.attributes.at(index);
+            if (marks.at(index) !== 0 || entry.namespace !== DomAttributeNamespace.None || entry.name !== Bytes("")
+                || entry.value !== Bytes("")) { throw -74; }
+            (use marks).set(index, 1);
+            index = entry.next;
+        }
+        index = 0;
+        while (index < count) {
+            if (marks.at(index) === 0) { throw -74; }
+            index = index + 1;
+        }
+    }
+
+    method validateSnapshotTarget(view self, node: i64) {
+        if (node >= 0 && (self.kind(node) !== DomKind.Element || !self.isConnected(node))) { throw -74; }
+    }
+
+    method validateSnapshot(view self) {
+        self.validateSnapshotTree();
+        self.validateSnapshotAttributes();
+        self.validateSnapshotTarget(self.focusNode);
+        self.validateSnapshotTarget(self.hoverNode);
+        self.validateSnapshotTarget(self.activeNode);
+        self.validateSnapshotTarget(self.mouseHitNode);
+    }
+
+    public method decodeSnapshot(take self, use source: Reader, use wire: DomSnapshotReader, header: DomSnapshotHeader, fieldLimit: i64) -> HtmlDocument io {
+        if (self.count() !== 1 || self.attributes.length() !== 0 || self.styleRevision !== 0
+            || self.nodeCapacity !== header.capacity || self.attributeCapacity !== header.attributeCapacity) { throw -74; }
+        let node = 0;
+        while (node < header.count) {
+            if (node !== 0) { (use self).addNode(DomKind.Text, DomNamespace.None, Bytes(""), Bytes(""), Bytes("")); }
+            const kind = snapshotKind((use wire).word(use source));
+            const namespace = snapshotNamespace((use wire).word(use source));
+            let slot = 0;
+            while (slot < snapshotLinkCount()) {
+                const value = (use wire).word(use source);
+                if (slot === firstAttributeSlot() || slot === lastAttributeSlot()) {
+                    if (!snapshotLink(value, header.attributes)) { throw -74; }
+                } else if (slot === inputCheckedSlot()) {
+                    if (!snapshotLink(value, 2)) { throw -74; }
+                } else if (slot === styleRevisionSlot()) {
+                    if (value < -1 || value > header.style) { throw -74; }
+                } else if (!snapshotLink(value, header.count)) { throw -74; }
+                (use self).writeLink(node, slot, value);
+                slot = slot + 1;
+            }
+            const label = (use wire).bytes(use source, fieldLimit);
+            const content = (use wire).bytes(use source, fieldLimit);
+            const systemId = (use wire).bytes(use source, fieldLimit);
+            (use self.nodes).set(node, DomNode { kind: kind, namespace: namespace, name: label, text: content, systemId: systemId });
+            if (snapshotBool((use wire).word(use source))) {
+                if (namespace !== DomNamespace.Html || (label !== Bytes("input") && label !== Bytes("textarea"))) { throw -74; }
+                (use self).storeTextControlValue(node, (use wire).bytes(use source, fieldLimit));
+            }
+            if (snapshotBool((use wire).word(use source))) {
+                if (namespace !== DomNamespace.Html || label !== Bytes("img")) { throw -74; }
+                const width = f64FromBits((use wire).word(use source));
+                const height = f64FromBits((use wire).word(use source));
+                if (width < 0.0 || height < 0.0 || width - width !== 0.0 || height - height !== 0.0) { throw -74; }
+                const imageSource = (use wire).bytes(use source, fieldLimit);
+                (use self).storeImageSize(node, ImageNaturalSize { source: imageSource, width: width, height: height });
+            }
+            node = node + 1;
+        }
+        let index = 0;
+        while (index < header.attributes) {
+            const namespace = snapshotAttributeNamespace((use wire).word(use source));
+            const next = (use wire).word(use source);
+            if (!snapshotLink(next, header.attributes)) { throw -74; }
+            const label = (use wire).bytes(use source, fieldLimit);
+            const content = (use wire).bytes(use source, fieldLimit);
+            (use self.attributes).append(DomAttribute { namespace: namespace, name: label, value: content, next: next });
+            index = index + 1;
+        }
+        self.freeAttribute = header.free;
+        self.quirks = header.quirks;
+        self.styleRevision = header.style;
+        self.focusNode = header.focus;
+        self.focusRevision = header.focusRevision;
+        self.focusIndicator = header.indicator;
+        self.hoverNode = header.hover;
+        self.activeNode = header.active;
+        self.mouseHitNode = header.hit;
+        self.validateSnapshot();
+        (use wire).finish(use source);
+        return give self;
+    }
+}
+
+// The ordinal of every slot is its DOM node ID. The header includes capacity
+// to preserve room for mutations within the receiver's budget.
+export function readHtmlDocumentSnapshot(use source: Reader, limits: DomSnapshotLimits) -> HtmlDocument {
+    checkDomSnapshotLimits(limits);
+    const wire = new DomSnapshotReader(limits.wireBytes);
+    if ((use wire).word(use source) !== 1297040449 || (use wire).word(use source) !== 1) { throw -74; }
+    const header = DomSnapshotHeader {
+        count: (use wire).word(use source), capacity: (use wire).word(use source),
+        attributes: (use wire).word(use source), attributeCapacity: (use wire).word(use source),
+        free: (use wire).word(use source),
+        quirks: snapshotBool((use wire).word(use source)), style: (use wire).word(use source),
+        focus: (use wire).word(use source), focusRevision: (use wire).word(use source),
+        indicator: snapshotBool((use wire).word(use source)), hover: (use wire).word(use source),
+        active: (use wire).word(use source), hit: (use wire).word(use source)
+    };
+    if (header.count < 1 || header.capacity < header.count || header.capacity > limits.nodes
+        || header.attributes < 0 || header.attributeCapacity < header.attributes || header.attributeCapacity > limits.attributes
+        || header.count * 136 + header.attributes * 32 > wire.budget()) { throw -27; }
+    if (!snapshotLink(header.free, header.attributes) || header.style < 0
+        || header.focusRevision < 0 || header.focusRevision > header.style
+        || !snapshotLink(header.focus, header.count) || !snapshotLink(header.hover, header.count)
+        || !snapshotLink(header.active, header.count) || !snapshotLink(header.hit, header.count)) { throw -74; }
+    const doc = new HtmlDocument(header.capacity, header.attributeCapacity);
+    return (give doc).decodeSnapshot(use source, use wire, header, limits.valueBytes);
 }
 
 export function outerSvgElement(view document: HtmlDocument, node: i64) -> bool {
