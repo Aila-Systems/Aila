@@ -10,6 +10,7 @@ import urllib.request
 
 import websocket
 
+from check_catalog_accessibility import check_narrow_catalog
 from check_countries import check_countries
 from check_data import check_data
 from check_mdi import check_mdi
@@ -330,6 +331,7 @@ def run(browser, url, work, demo):
                                   deviceScaleFactor=factor, mobile=False)
                         page.call("Page.navigate", url=url)
                         check_demo(page)
+                        check_narrow_catalog(page, factor)
                         print(f"PASS catalog at {factor * 100:.0f}%")
                 else:
                     page.call("Page.navigate", url=url)

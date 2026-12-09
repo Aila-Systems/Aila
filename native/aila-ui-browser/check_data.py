@@ -49,6 +49,17 @@ def check_data(page):
     page.expect("Операция завершена", "document.getElementById('data-status').textContent")
     page.expect(100, "document.getElementById('data-progress').value")
     page.expect(True, "document.getElementById('data-spinner').hidden")
+    hint = page.evaluate("""
+        (() => {
+            const button = document.getElementById('data-hint');
+            button.scrollIntoView({block: 'center'});
+            const rect = button.getBoundingClientRect();
+            return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+        })()
+    """)
+    page.mouse("mouseMoved", *hint, False)
+    page.expect(True, "getComputedStyle(document.getElementById('data-balloon')).display !== 'none'")
+    page.expect("Операция работает на демонстрационных данных.", "document.getElementById('data-balloon').textContent")
     page.evaluate("document.querySelector('#data summary').click()")
     page.expect(False, "document.querySelector('#data details').open")
-    print("PASS 10,000 rows, sorting, filters, stable selection, both scroll axes and operation indicators")
+    print("PASS 10,000 rows, sorting, filters, stable selection, both scroll axes, operation indicators and tooltip")
