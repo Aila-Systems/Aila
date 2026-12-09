@@ -23,6 +23,8 @@ function chromeOffset() -> i64 { return surfaceOffset() + catalogSurfaceStateByt
 function titleOffset() -> i64 { return chromeOffset() + 24; }
 function bootstrapCapacity() -> i64 { return titleOffset() + titleCapacity(); }
 function completionSize() -> i64 { return 64; }
+// Joining releases temporary allocations used to compose the retained frames.
+function retainedFrameLimit() -> i64 { return 32; }
 function validScroll(value: f64) -> bool { return value >= 0.0 && value <= 9007199254740991.0; }
 
 function checkStatus(status: i64) { if (status < 0) { throw status; } }
@@ -62,68 +64,117 @@ function renderGpu(job: PaintJob, use surface: DemoSurface, use commands: GpuFra
     }
 }
 
-function frameFromInput(job: PaintJob, use packet: Buffer<Byte>, frameHeight: i64, menu: bool, title: Bytes) -> Publication {
-    const limits = domSnapshotLimits(layoutInputNodeLimit(), 65536, 1048576, layoutInputDomCapacity());
-    const input = new LayoutInputReader(job.input, frameTimeout(), job.domBytes);
-    const document = readHtmlDocumentSnapshot(use input, limits);
-    if (document.styleRevision() !== job.revision) { throw -116; }
-    const css = (use input).readCss(job.cssBytes, layoutInputDomCapacity());
-    const generations = (use input).readIdentity(job.identityBytes, job.epoch, job.revision, document.count());
-    const identity = new WorkerLayoutIdentity(job.epoch, job.revision, document.count(), generations);
-    const surface = new DemoSurface(css, document.count(), job.width, job.height);
-    (use surface).attachFrameFonts(job.fontRequests, job.fontReplies);
-    (use surface).unpackFrameState(use packet, surfaceOffset());
-    (use surface).visit(view document);
-    const framed = frameHeight !== 0;
-    const chrome = new WindowFrame(title, job.width, frameHeight);
-    if (framed) {
-        (use chrome).setMenuEnabled(menu);
-        (use chrome).useFontRelay(job.fontRequests, job.fontReplies, fontCapacity(), frameTimeout());
-        if (chrome.contentHeight() !== job.height) { throw -74; }
-    }
-    const output = new WebPaintTransferWriter(job.output, job.outputLimit);
-    let frameBytes = 0;
-    let gpu: bool = false;
-    if (job.gpu) {
-        const commands = new GpuFrameCommands(job.pixelWidth, job.pixelHeight);
-        gpu = renderGpu(job, use surface, use commands, use chrome, framed);
-        if (gpu) {
-            const writer = new WebPaintGpuFrameWriter(hitCapacity());
-            frameBytes = (use surface).writeGpuFrame(use writer, use output, use commands, view identity, job.request);
-        }
-    }
-    if (!gpu) {
-        const frame = new PixelFrame(job.pixelWidth, job.pixelHeight);
-        (use frame).trackRgbaExtent();
-        if (framed) { (use surface).drawFramed(use frame, job.scaleTop, job.scaleBottom, use chrome); }
-        else { (use surface).draw(use frame, job.scaleTop, job.scaleBottom); }
-        const writer = new WebPaintFrameWriter(hitCapacity());
-        frameBytes = (use surface).writeFrame(use writer, use output, use frame, view identity, job.request);
-    }
-    const geometryBytes = surface.writeFrameGeometry(use output, view identity, job.request);
-    const total = (use output).finish();
-    if (total !== frameBytes + geometryBytes) { throw -74; }
-    return Publication { frameBytes: frameBytes, geometryBytes: geometryBytes,
-        scrollY: surface.frameScrollY(), totalBytes: total, gpu: gpu };
+record FrameChrome { height: i64; menu: bool; title: Bytes; }
+
+record PaintKey {
+    epoch: i64; revision: i64; width: i64; height: i64; pixelWidth: i64; pixelHeight: i64;
+    scaleTop: i64; scaleBottom: i64; chrome: FrameChrome;
 }
 
-function paintTask(bootstrap: i64) -> i64 {
-    const receiver = new JobReceiver(bootstrap);
-    const packet = Buffer.bytes(bootstrapCapacity());
-    const received = receiver.tryReceive(use packet);
-    if (received < titleOffset() || received > bootstrapCapacity()) { return -74; }
-    const job = readPaintJob(use packet);
-    let result = Publication { frameBytes: -5, geometryBytes: 0, scrollY: 0.0, totalBytes: 0, gpu: false };
-    try {
-        const frameHeight = bufferI64(use packet, chromeOffset());
-        const menu = bufferI64(use packet, chromeOffset() + 8);
-        const titleLength = bufferI64(use packet, chromeOffset() + 16);
-        if (titleLength !== received - titleOffset() || frameHeight < 0 || menu < 0 || menu > 1
-            || (frameHeight === 0 && (titleLength !== 0 || menu !== 0))
-            || (frameHeight > 0 && titleLength === 0)) { throw -74; }
-        const title = bufferBytes(use packet, titleOffset(), titleLength);
-        result = frameFromInput(job, use packet, frameHeight, menu === 1, title);
-    } catch (error) { result = Publication { frameBytes: error, geometryBytes: 0, scrollY: 0.0, totalBytes: 0, gpu: false }; }
+function readChrome(use packet: Buffer<Byte>, received: i64) -> FrameChrome {
+    const height = bufferI64(use packet, chromeOffset());
+    const menu = bufferI64(use packet, chromeOffset() + 8);
+    const titleLength = bufferI64(use packet, chromeOffset() + 16);
+    if (titleLength !== received - titleOffset() || height < 0 || menu < 0 || menu > 1
+        || (height === 0 && (titleLength !== 0 || menu !== 0))
+        || (height > 0 && titleLength === 0)) { throw -74; }
+    return FrameChrome { height: height, menu: menu === 1, title: bufferBytes(use packet, titleOffset(), titleLength) };
+}
+
+function paintKey(job: PaintJob, chrome: FrameChrome) -> PaintKey {
+    return PaintKey { epoch: job.epoch, revision: job.revision, width: job.width, height: job.height,
+        pixelWidth: job.pixelWidth, pixelHeight: job.pixelHeight, scaleTop: job.scaleTop, scaleBottom: job.scaleBottom,
+        chrome: chrome };
+}
+
+function samePaintKey(left: PaintKey, right: PaintKey) -> bool {
+    return left.epoch === right.epoch && left.revision === right.revision && left.width === right.width
+        && left.height === right.height && left.pixelWidth === right.pixelWidth && left.pixelHeight === right.pixelHeight
+        && left.scaleTop === right.scaleTop && left.scaleBottom === right.scaleBottom
+        && left.chrome.height === right.chrome.height && left.chrome.menu === right.chrome.menu
+        && left.chrome.title === right.chrome.title;
+}
+
+class CatalogPaint {
+    key: PaintKey;
+    document: HtmlDocument;
+    identity: WorkerLayoutIdentity;
+    surface: DemoSurface;
+    chrome: WindowFrame;
+    pixels: PixelFrame;
+    commands: GpuFrameCommands;
+    cpuWriter: WebPaintFrameWriter;
+    gpuWriter: WebPaintGpuFrameWriter;
+    geometry: Buffer<Byte>;
+
+    init(job: PaintJob, chrome: FrameChrome) {
+        const limits = domSnapshotLimits(layoutInputNodeLimit(), 65536, 1048576, layoutInputDomCapacity());
+        const input = new LayoutInputReader(job.input, frameTimeout(), job.domBytes);
+        const document = readHtmlDocumentSnapshot(use input, limits);
+        if (document.styleRevision() !== job.revision) { throw -116; }
+        const css = (use input).readCss(job.cssBytes, layoutInputDomCapacity());
+        const generations = (use input).readIdentity(job.identityBytes, job.epoch, job.revision, document.count());
+        self.identity = new WorkerLayoutIdentity(job.epoch, job.revision, document.count(), generations);
+        const surface = new DemoSurface(css, document.count(), job.width, job.height);
+        (use surface).attachFrameFonts(job.fontRequests, job.fontReplies);
+        self.surface = give surface;
+        self.document = give document;
+        const frame = new WindowFrame(chrome.title, job.width, chrome.height);
+        if (chrome.height !== 0) {
+            (use frame).setMenuEnabled(chrome.menu);
+            (use frame).useFontRelay(job.fontRequests, job.fontReplies, fontCapacity(), frameTimeout());
+            if (frame.contentHeight() !== job.height) { throw -74; }
+        }
+        self.chrome = give frame;
+        self.key = paintKey(job, chrome);
+        self.pixels = new PixelFrame(1, 1);
+        self.commands = new GpuFrameCommands(job.pixelWidth, job.pixelHeight);
+        self.cpuWriter = new WebPaintFrameWriter(hitCapacity());
+        self.gpuWriter = new WebPaintGpuFrameWriter(hitCapacity());
+        self.geometry = Buffer.bytes(geometryCapacity());
+    }
+
+    public method checkRetained(use self, key: PaintKey) io {
+        if (!samePaintKey(self.key, key) || !(use self.surface).retainedFontsAreCurrent()) { throw -116; }
+    }
+
+    public method draw(use self, job: PaintJob, use packet: Buffer<Byte>) -> Publication io {
+        (use self.surface).unpackFrameState(use packet, surfaceOffset());
+        (use self.surface).visit(view self.document);
+        const framed = self.key.chrome.height !== 0;
+        const output = new WebPaintTransferWriter(job.output, job.outputLimit);
+        let frameBytes = 0;
+        let gpu: bool = false;
+        if (job.gpu) {
+            gpu = renderGpu(job, use self.surface, use self.commands, use self.chrome, framed);
+            if (gpu) {
+                frameBytes = (use self.surface).writeGpuFrame(use self.gpuWriter, use output, use self.commands,
+                    view self.identity, job.request);
+            }
+        }
+        if (!gpu) {
+            if (self.pixels.width() !== job.pixelWidth || self.pixels.height() !== job.pixelHeight) {
+                self.pixels = new PixelFrame(job.pixelWidth, job.pixelHeight);
+            }
+            (use self.pixels).trackRgbaExtent();
+            if (framed) { (use self.surface).drawFramed(use self.pixels, job.scaleTop, job.scaleBottom, use self.chrome); }
+            else { (use self.surface).draw(use self.pixels, job.scaleTop, job.scaleBottom); }
+            frameBytes = (use self.surface).writeFrame(use self.cpuWriter, use output, use self.pixels,
+                view self.identity, job.request);
+        }
+        const geometryBytes = self.surface.writeFrameGeometry(use output, use self.geometry, view self.identity, job.request);
+        const total = (use output).finish();
+        if (total !== frameBytes + geometryBytes) { throw -74; }
+        return Publication { frameBytes: frameBytes, geometryBytes: geometryBytes,
+            scrollY: self.surface.frameScrollY(), totalBytes: total, gpu: gpu };
+    }
+}
+
+function failedPublication(error: i64) -> Publication {
+    return Publication { frameBytes: error, geometryBytes: 0, scrollY: 0.0, totalBytes: 0, gpu: false };
+}
+
+function completePaint(job: PaintJob, result: Publication) {
     const done = Buffer.bytes(completionSize());
     const binary = new BinaryWriter(true);
     binary.writeI64(use done, job.request);
@@ -136,7 +187,69 @@ function paintTask(bootstrap: i64) -> i64 {
     binary.writeI64(use done, i64(result.gpu));
     const sender = new JobSender(job.completion, 1);
     checkStatus((use sender).trySendFrom(use done));
+}
+
+function paintTask(bootstrap: i64) -> i64 {
+    const receiver = new JobReceiver(bootstrap);
+    const packet = Buffer.bytes(bootstrapCapacity());
+    const received = receiver.tryReceive(use packet);
+    if (received < titleOffset() || received > bootstrapCapacity()) { return -74; }
+    const job = readPaintJob(use packet);
+    let result = failedPublication(-5);
+    try {
+        const chrome = readChrome(use packet, received);
+        const paint = new CatalogPaint(job, chrome);
+        result = (use paint).draw(job, use packet);
+    } catch (error) { result = failedPublication(error); }
+    completePaint(job, result);
     return result.frameBytes;
+}
+
+function receiveRetainedFrame(view receiver: JobReceiver, use packet: Buffer<Byte>) -> i64 {
+    clearBuffer(use packet);
+    const available = receiver.receive(use packet, -1);
+    if (available === -32) { return 0; }
+    checkStatus(available);
+    if (available < titleOffset() || available > bootstrapCapacity()) { throw -74; }
+    return available;
+}
+
+// This task owns one otherwise immutable DOM and layout. Only scroll and
+// caret state transit on a hit. Closing the queue wakes the idle task.
+export function retainedCatalogTask(bootstrap: i64) -> i64 {
+    const receiver = new JobReceiver(bootstrap);
+    const packet = Buffer.bytes(bootstrapCapacity());
+    let received = receiveRetainedFrame(view receiver, use packet);
+    if (received === 0) { return 0; }
+    const first = readPaintJob(use packet);
+    let completed: bool = false;
+    try {
+        const chrome = readChrome(use packet, received);
+        const paint = new CatalogPaint(first, chrome);
+        const result = (use paint).draw(first, use packet);
+        completePaint(first, result);
+        completed = true;
+        let frames = 1;
+        while (frames < retainedFrameLimit()) {
+            received = receiveRetainedFrame(view receiver, use packet);
+            if (received === 0) { return 0; }
+            const job = readPaintJob(use packet);
+            let next = failedPublication(-5);
+            try {
+                if (job.input !== 0) { throw -74; }
+                (use paint).checkRetained(paintKey(job, readChrome(use packet, received)));
+                next = (use paint).draw(job, use packet);
+            } catch (error) { next = failedPublication(error); }
+            completePaint(job, next);
+            if (next.frameBytes < 0) { return 0; }
+            frames = frames + 1;
+        }
+        return 0;
+    } catch (error) {
+        if (completed) { return error; }
+        completePaint(first, failedPublication(error));
+        return 0;
+    }
 }
 
 class CatalogFrameWorker {
@@ -145,6 +258,14 @@ class CatalogFrameWorker {
     fonts: FontPacketRelay;
     bootstrap: JobQueue;
     completion: JobQueue;
+    retained: JobQueue;
+    sendRetained: JobSender;
+    retentionActive: bool;
+    retentionBusy: bool;
+    retentionRenewal: bool;
+    retryOneShot: bool;
+    retainedFrames: i64;
+    retainedKey: PaintKey;
     sendBootstrap: JobSender;
     receiveCompletion: JobReceiver;
     request: Buffer<Byte>;
@@ -174,14 +295,20 @@ class CatalogFrameWorker {
             try {
                 self.sendBootstrap = new JobSender(bootstrap.id(), 1);
                 self.receiveCompletion = new JobReceiver(completion.id());
-                const input = new LayoutWorkerInput(524288, geometryCapacity());
+                const retained = new JobQueue(1, bootstrapCapacity(), 1, 0);
+                try { self.sendRetained = new JobSender(retained.id(), 1); }
+                catch (error) { disposeQueue(use retained); throw error; }
+                self.retained = give retained;
                 try {
-                    const fonts = new FontPacketRelay(fontCapacity());
-                    try { (use fonts).enableFrameCache(); }
-                    catch (error) { (use fonts).dispose(); throw error; }
-                    self.fonts = give fonts;
-                } catch (error) { (use input).dispose(); throw error; }
-                self.input = give input;
+                    const input = new LayoutWorkerInput(524288, geometryCapacity());
+                    try {
+                        const fonts = new FontPacketRelay(fontCapacity());
+                        try { (use fonts).enableFrameCache(); }
+                        catch (error) { (use fonts).dispose(); throw error; }
+                        self.fonts = give fonts;
+                    } catch (error) { (use input).dispose(); throw error; }
+                    self.input = give input;
+                } catch (error) { disposeQueue(use self.retained); throw error; }
             } catch (error) { disposeQueue(use completion); throw error; }
             self.completion = give completion;
         } catch (error) { disposeQueue(use bootstrap); throw error; }
@@ -198,6 +325,56 @@ class CatalogFrameWorker {
         self.frameMenu = 0;
         self.frameTitle = Bytes("");
         self.disposed = false;
+        self.retentionActive = false;
+        self.retentionBusy = false;
+        self.retentionRenewal = false;
+        self.retryOneShot = false;
+        self.retainedFrames = 0;
+        self.retainedKey = PaintKey { epoch: 0, revision: -1, width: 0, height: 0, pixelWidth: 0, pixelHeight: 0,
+            scaleTop: 1, scaleBottom: 1, chrome: FrameChrome { height: 0, menu: false, title: Bytes("") } };
+    }
+
+    public method retainedQueue(view self) -> i64 { return self.retained.id(); }
+    public method retainedNeedsRenewal(view self) -> bool { return self.retentionRenewal; }
+    public method retainedInFlight(view self) -> bool { return self.retentionBusy; }
+    public method retryAfterRetainedError(view self) -> bool { return self.retryOneShot; }
+
+    public method beginRetained(use self) { self.retentionActive = true; }
+
+    public method endRetained(use self) io {
+        self.retentionActive = false;
+        (use self.retained).close();
+        if (self.retentionBusy) {
+            (use self.input).cancel();
+            (use self.fonts).close();
+        }
+    }
+
+    method reset(use self) io {
+        (use self.input).reset();
+        (use self.fonts).resetAfterJoin();
+        (use self.bootstrap).close();
+        (use self.sendBootstrap).rebindQueue((use self.bootstrap).resetClosed());
+        (use self.completion).close();
+        (use self.receiveCompletion).rebindQueue((use self.completion).resetClosed());
+    }
+
+    public method resetRetainedAfterJoin(use self) io {
+        if (self.retentionBusy) { (use self).reset(); }
+        (use self.sendRetained).rebindQueue((use self.retained).resetClosed());
+        self.retentionBusy = false;
+        self.retentionRenewal = false;
+        self.retainedFrames = 0;
+    }
+
+    public method retireRetained(use self) {
+        if (self.retentionActive && self.retainedFrames > 0) { self.retentionRenewal = true; }
+    }
+
+    method currentKey(view self) -> PaintKey {
+        return PaintKey { epoch: self.epoch, revision: self.revision, width: self.width, height: self.height,
+            pixelWidth: self.pixelWidth, pixelHeight: self.pixelHeight, scaleTop: self.scaleTop, scaleBottom: self.scaleBottom,
+            chrome: FrameChrome { height: self.frameHeight, menu: self.frameMenu === 1, title: self.frameTitle } };
     }
 
     public method setChrome(use self, height: i64, title: Bytes, menu: bool) {
@@ -216,10 +393,13 @@ class CatalogFrameWorker {
 
     public method stage(use self, view document: HtmlDocument, css: Bytes, epoch: i64) io {
         if (self.disposed) { throw -9; }
+        const revision = document.styleRevision();
+        // CatalogFrames keeps the same stylesheet for the life of this worker.
+        if (self.epoch === epoch && self.revision === revision) { return; }
         self.revision = -1;
         (use self.input).stageLive(view document, css, epoch);
         self.epoch = epoch;
-        self.revision = document.styleRevision();
+        self.revision = revision;
     }
 
     public method viewport(use self, width: i64, height: i64, pixelWidth: i64, pixelHeight: i64, top: i64, bottom: i64) {
@@ -232,14 +412,24 @@ class CatalogFrameWorker {
         self.scaleBottom = bottom;
     }
 
-    method packRequest(use self, id: i64, output: i64, limit: i64, gpu: bool) io {
+    method packRequest(use self, id: i64, output: i64, limit: i64, gpu: bool, reuse: bool) io {
         if (id < 0 || self.epoch <= 0 || self.revision < 0 || self.width < 1
             || bufferLength(use self.surfaceState) !== catalogSurfaceStateBytes()) { throw -22; }
         clearBuffer(use self.request);
-        (view self.binary).writeI64(use self.request, (use self.input).begin(self.revision));
-        (view self.binary).writeI64(use self.request, (use self.input).domLength());
-        (view self.binary).writeI64(use self.request, (use self.input).cssLength());
-        (view self.binary).writeI64(use self.request, (use self.input).identityLength());
+        let input = 0;
+        let dom = 0;
+        let css = 0;
+        let identity = 0;
+        if (!reuse) {
+            input = (use self.input).begin(self.revision);
+            dom = (use self.input).domLength();
+            css = (use self.input).cssLength();
+            identity = (use self.input).identityLength();
+        }
+        (view self.binary).writeI64(use self.request, input);
+        (view self.binary).writeI64(use self.request, dom);
+        (view self.binary).writeI64(use self.request, css);
+        (view self.binary).writeI64(use self.request, identity);
         (view self.binary).writeI64(use self.request, self.epoch);
         (view self.binary).writeI64(use self.request, self.revision);
         (view self.binary).writeI64(use self.request, id);
@@ -307,31 +497,63 @@ class CatalogFrameWorker {
         return outcome;
     }
 
-    method reset(use self) io {
-        (use self.input).reset();
-        (use self.fonts).resetAfterJoin();
-        (use self.bootstrap).close();
-        (use self.sendBootstrap).rebindQueue((use self.bootstrap).resetClosed());
-        (use self.completion).close();
-        (use self.receiveCompletion).rebindQueue((use self.completion).resetClosed());
+    method resultMatches(use self, id: i64) -> bool {
+        return bufferI64(use self.result, 0) === id && bufferI64(use self.result, 8) === self.revision
+            && bufferI64(use self.result, 48) === self.epoch;
     }
 
-    public method draw(use self, id: i64, output: i64, limit: i64, gpu: bool) -> i64 io {
-        if (self.disposed) { throw -9; }
+    method drawRetained(use self, id: i64, output: i64, limit: i64, gpu: bool, key: PaintKey) -> i64 io {
+        const reuse = self.retainedFrames > 0;
+        (use self).packRequest(id, output, limit, gpu, reuse);
+        checkStatus((use self.sendRetained).trySendFrom(use self.request));
+        self.retentionBusy = true;
+        (use self).waitForResult();
+        if (!(use self).resultMatches(id)) { throw -74; }
+        // The worker has sealed this request or returned an error. It will
+        // never access its input and output queues again.
+        self.retentionBusy = false;
+        (use self.input).reset();
+        (use self.fonts).resetFrameCache();
+        const frameBytes = bufferI64(use self.result, 16);
+        if (frameBytes < 0) {
+            self.retentionRenewal = true;
+            self.retryOneShot = true;
+            throw frameBytes;
+        }
+        self.retainedKey = key;
+        self.retainedFrames = self.retainedFrames + 1;
+        if (self.retainedFrames >= retainedFrameLimit()) { self.retentionRenewal = true; }
+        return frameBytes;
+    }
+
+    method drawOnce(use self, id: i64, output: i64, limit: i64, gpu: bool) -> i64 io {
         let frameBytes = 0;
         try {
-            clearBuffer(use self.result);
-            (use self).packRequest(id, output, limit, gpu);
+            (use self).packRequest(id, output, limit, gpu, false);
             checkStatus((use self.sendBootstrap).trySendFrom(use self.request));
             frameBytes = (use self).run();
         } catch (error) { (use self).reset(); throw error; }
         (use self).reset();
+        return frameBytes;
+    }
+
+    public method draw(use self, id: i64, output: i64, limit: i64, gpu: bool) -> i64 io {
+        if (self.disposed || self.retentionBusy) { throw -9; }
+        self.retryOneShot = false;
+        clearBuffer(use self.result);
+        const key = (view self).currentKey();
+        if (self.retainedFrames > 0 && !samePaintKey(self.retainedKey, key)) {
+            self.retentionRenewal = true;
+        }
+        let frameBytes = 0;
+        if (self.retentionActive && !self.retentionRenewal) {
+            frameBytes = (use self).drawRetained(id, output, limit, gpu, key);
+        } else { frameBytes = (use self).drawOnce(id, output, limit, gpu); }
         const geometry = bufferI64(use self.result, 24);
         const scroll = f64FromBits(bufferI64(use self.result, 32));
         const total = bufferI64(use self.result, 40);
         const mode = bufferI64(use self.result, 56);
-        if (bufferI64(use self.result, 0) !== id || bufferI64(use self.result, 8) !== self.revision
-            || bufferI64(use self.result, 48) !== self.epoch || bufferI64(use self.result, 16) !== frameBytes
+        if (!(use self).resultMatches(id) || bufferI64(use self.result, 16) !== frameBytes
             || frameBytes <= 0 || geometry <= 0 || geometry > geometryCapacity() || total <= frameBytes || total > limit
             || total - frameBytes !== geometry || !validScroll(scroll) || mode < 0 || mode > i64(gpu)) { throw -74; }
         return frameBytes;
@@ -349,6 +571,7 @@ class CatalogFrameWorker {
         (use self.fonts).dispose();
         disposeQueue(use self.bootstrap);
         disposeQueue(use self.completion);
+        disposeQueue(use self.retained);
     }
 }
 
@@ -386,6 +609,13 @@ export class CatalogFrames {
         self.stagedScrollY = 0.0;
         self.scrollY = 0.0;
     }
+
+    public method retainedQueue(view self) -> i64 { return self.worker.retainedQueue(); }
+    public method retainedNeedsRenewal(view self) -> bool { return self.worker.retainedNeedsRenewal(); }
+    public method beginRetained(use self) { (use self.worker).beginRetained(); }
+    public method endRetained(use self) io { (use self.worker).endRetained(); }
+    public method resetRetainedAfterJoin(use self) io { (use self.worker).resetRetainedAfterJoin(); }
+    public method retireRetained(use self) { (use self.worker).retireRetained(); }
 
     public method setChrome(use self, height: i64, title: Bytes, menu: bool) {
         (use self.worker).setChrome(height, title, menu);
@@ -446,9 +676,16 @@ export class CatalogFrames {
             while (capacity < limit) { capacity = capacity * 2; }
             (use self.wire).reserve(capacity);
         }
-        const output = (use self.wire).begin();
+        let output = (use self.wire).begin();
         try {
-            const frameBytes = (use self.worker).draw(self.request, output, limit, self.wantGpu);
+            let frameBytes = 0;
+            try { frameBytes = (use self.worker).draw(self.request, output, limit, self.wantGpu); }
+            catch (reason) {
+                if (!self.worker.retryAfterRetainedError()) { throw reason; }
+                (use self.wire).resetAfterJoin();
+                output = (use self.wire).begin();
+                frameBytes = (use self.worker).draw(self.request, output, limit, self.wantGpu);
+            }
             (use self.wire).open((use self.worker).publicationLength());
             self.stagedGpu = (use self.worker).publicationUsesGpu();
             if (self.stagedGpu) {
@@ -461,7 +698,7 @@ export class CatalogFrames {
             self.stagedScrollY = (use self.worker).publicationScroll();
         } catch (reason) {
             (use self).discardStaged();
-            (use self.wire).resetAfterJoin();
+            if (!self.worker.retainedInFlight()) { (use self.wire).resetAfterJoin(); }
             throw reason;
         }
         (use self.wire).resetAfterJoin();

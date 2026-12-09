@@ -9,7 +9,7 @@ import { GuiEventKind, PixelWindow, PixelWindowEvent, WindowFrame } from "gui";
 import { AilaDomDocumentVisitor, AilaDomEventControl, AilaDomEventDocument, AilaDomEventHandler,
     DomEvent, DomEventSubscription, DomMouseAction, HtmlDocument, domHandleStride, querySelector } from "web-engine";
 import { toggleDemoCommand } from "./actions.aila";
-import { CatalogFrames } from "./catalog-frame-worker.aila";
+import { CatalogFrames, retainedCatalogTask } from "./catalog-frame-worker.aila";
 import { DemoCountries } from "./countries-native.aila";
 import { withCountryReportMarkup } from "./countries-report.aila";
 import { DemoData } from "./data-native.aila";
@@ -1205,6 +1205,12 @@ class DemoNativeWindow {
     public method theme(view self) -> Bytes { return self.currentTheme; }
     public method preferGpu(use self, gpu: bool) { self.gpuRequested = gpu; }
 
+    public method retainedQueue(view self) -> i64 { return self.worker.retainedQueue(); }
+    public method retainedNeedsRenewal(view self) -> bool { return self.worker.retainedNeedsRenewal(); }
+    public method beginRetained(use self) { (use self.worker).beginRetained(); }
+    public method endRetained(use self) io { (use self.worker).endRetained(); }
+    public method resetRetainedAfterJoin(use self) io { (use self.worker).resetRetainedAfterJoin(); }
+
     method offset(view self) -> i64 {
         if (self.systemFrame) { return 0; }
         return self.chrome.contentOffset();
@@ -1332,6 +1338,7 @@ class DemoNativeWindow {
         if (self.opened) {
             (use self).cancelGpuFrame();
             (use self.window).close();
+            (use self.worker).retireRetained();
             self.opened = false;
             self.wheelFrameAt = 0;
             (use self).clearPointer();
@@ -1606,6 +1613,70 @@ function handleDesktop(command: DesktopDemoCommand, use desktop: DemoDesktop,
     return systemFrame;
 }
 
+function runDesktopRound(use primary: DemoNativeWindow, use secondary: DemoNativeWindow,
+    use desktop: DemoDesktop, opening: bool, frame: bool) -> bool {
+    let systemFrame: bool = frame;
+    if (opening) { (use primary).open(systemFrame); }
+    while (primary.active() && !primary.retainedNeedsRenewal() && !secondary.retainedNeedsRenewal()) {
+        const primaryCommand = (use primary).step(16);
+        if (!primary.active()) { break; }
+        (use primary).notifyCountry(use desktop);
+        systemFrame = handleDesktop(primaryCommand, use desktop, use primary, use secondary, systemFrame);
+        (use secondary).setTheme(primary.theme());
+        const secondaryCommand = (use secondary).step(0);
+        (use secondary).notifyCountry(use desktop);
+        systemFrame = handleDesktop(secondaryCommand, use desktop, use primary, use secondary, systemFrame);
+        (use primary).setTheme(secondary.theme());
+        const trayCommand = (use desktop).poll();
+        systemFrame = handleDesktop(trayCommand, use desktop, use primary, use secondary, systemFrame);
+    }
+    return systemFrame;
+}
+
+function runDesktopWithSecondary(use primary: DemoNativeWindow, use secondary: DemoNativeWindow,
+    use desktop: DemoDesktop, opening: bool, frame: bool) -> bool {
+    let nextFrame: bool = frame;
+    match spawn retainedCatalogTask(secondary.retainedQueue()) {
+        Started(task) {
+            (use secondary).beginRetained();
+            let failure = 0;
+            try { nextFrame = runDesktopRound(use primary, use secondary, use desktop, opening, frame); }
+            catch (reason) { failure = reason; }
+            (use secondary).endRetained();
+            const status = join(give task);
+            (use secondary).resetRetainedAfterJoin();
+            if (failure < 0) { throw failure; }
+            if (status < 0) { throw status; }
+        }
+        NotStarted(error) {
+            nextFrame = runDesktopRound(use primary, use secondary, use desktop, opening, frame);
+        }
+    }
+    return nextFrame;
+}
+
+function runDesktopWithRetention(use primary: DemoNativeWindow, use secondary: DemoNativeWindow,
+    use desktop: DemoDesktop, opening: bool, frame: bool) -> bool {
+    let nextFrame: bool = frame;
+    match spawn retainedCatalogTask(primary.retainedQueue()) {
+        Started(task) {
+            (use primary).beginRetained();
+            let failure = 0;
+            try { nextFrame = runDesktopWithSecondary(use primary, use secondary, use desktop, opening, frame); }
+            catch (reason) { failure = reason; }
+            (use primary).endRetained();
+            const status = join(give task);
+            (use primary).resetRetainedAfterJoin();
+            if (failure < 0) { throw failure; }
+            if (status < 0) { throw status; }
+        }
+        NotStarted(error) {
+            nextFrame = runDesktopWithSecondary(use primary, use secondary, use desktop, opening, frame);
+        }
+    }
+    return nextFrame;
+}
+
 function showWindow(html: Bytes, css: Bytes, scaleTop: i64, scaleBottom: i64, checkFields: bool, gpu: bool) {
     const primary = new DemoNativeWindow(html, css, Bytes("Aila UI"), demoWidth(), demoHeight(), scaleTop, scaleBottom);
     const secondary = new DemoNativeWindow(html, css, Bytes("Aila UI — второе окно"), demoWidth(), 560, scaleTop, scaleBottom);
@@ -1613,20 +1684,11 @@ function showWindow(html: Bytes, css: Bytes, scaleTop: i64, scaleBottom: i64, ch
     (use secondary).preferGpu(gpu);
     const desktop = new DemoDesktop();
     let systemFrame: bool = true;
+    let opening: bool = true;
     try {
-        (use primary).open(systemFrame);
-        while (primary.active()) {
-            const primaryCommand = (use primary).step(16);
-            if (!primary.active()) { break; }
-            (use primary).notifyCountry(use desktop);
-            systemFrame = handleDesktop(primaryCommand, use desktop, use primary, use secondary, systemFrame);
-            (use secondary).setTheme(primary.theme());
-            const secondaryCommand = (use secondary).step(0);
-            (use secondary).notifyCountry(use desktop);
-            systemFrame = handleDesktop(secondaryCommand, use desktop, use primary, use secondary, systemFrame);
-            (use primary).setTheme(secondary.theme());
-            const trayCommand = (use desktop).poll();
-            systemFrame = handleDesktop(trayCommand, use desktop, use primary, use secondary, systemFrame);
+        while (opening || primary.active()) {
+            systemFrame = runDesktopWithRetention(use primary, use secondary, use desktop, opening, systemFrame);
+            opening = false;
         }
         if (checkFields) { primary.checkFields(); }
     } catch (reason) {
