@@ -31,7 +31,7 @@ enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9 | 1 << 13,
     SCROLL_EVENTS = 1 << 21 | 1 << 23 };
 enum { GDK_WHEEL_UP, GDK_WHEEL_DOWN, GDK_WHEEL_LEFT, GDK_WHEEL_RIGHT };
 enum { WHEEL_PIXELS_PER_STEP = 40 };
-enum { GTK_ALIGN_START = 1 };
+enum { CAIRO_ARGB32 = 0 };
 enum { SIGNAL_MATCH_DATA = 1 << 4 };
 
 typedef struct { int x, y, width, height; } WindowRectangle;
@@ -50,9 +50,6 @@ static struct {
     void (*window_unmaximize)(GtkWidget *);
     void (*window_begin_move_drag)(GtkWidget *, int, int, int, uint32_t);
     void (*window_begin_resize_drag)(GtkWidget *, int, int, int, int, uint32_t);
-    GtkWidget *(*image_new)(void);
-    void (*image_set_from_pixbuf)(GtkWidget *, GdkPixbuf *);
-    void (*image_set_from_surface)(GtkWidget *, cairo_surface_t *);
     GtkWidget *(*overlay_new)(void);
     GtkWidget *(*drawing_area_new)(void);
     void (*overlay_add_overlay)(GtkWidget *, GtkWidget *);
@@ -64,9 +61,8 @@ static struct {
     void (*widget_destroy)(GtkWidget *);
     GdkWindow *(*widget_get_window)(GtkWidget *);
     void (*widget_queue_draw)(GtkWidget *);
+    void (*widget_queue_draw_area)(GtkWidget *, int, int, int, int);
     void (*widget_set_can_focus)(GtkWidget *, int);
-    void (*widget_set_halign)(GtkWidget *, int);
-    void (*widget_set_valign)(GtkWidget *, int);
     void (*widget_add_events)(GtkWidget *, int);
     void (*widget_grab_focus)(GtkWidget *);
     int (*widget_get_allocated_width)(GtkWidget *);
@@ -112,14 +108,19 @@ static struct {
     int (*utf8_validate)(const char *, long, const char **);
     void *(*object_ref_sink)(void *);
     void (*object_unref)(void *);
-    GdkPixbuf *(*pixbuf_new_from_data)(const unsigned char *, int, int, int,
-        int, int, int, void (*)(unsigned char *, void *), void *);
     GdkPixbuf *(*pixbuf_get_from_window)(GdkWindow *, int, int, int, int);
-    cairo_surface_t *(*surface_from_pixbuf)(const GdkPixbuf *, int, GdkWindow *);
+    cairo_surface_t *(*surface_create)(int, int, int);
+    unsigned char *(*surface_data)(cairo_surface_t *);
+    int (*surface_stride)(cairo_surface_t *);
+    int (*surface_status)(cairo_surface_t *);
+    void (*surface_set_device_scale)(cairo_surface_t *, double, double);
+    void (*surface_flush)(cairo_surface_t *);
+    void (*surface_mark_dirty_rectangle)(cairo_surface_t *, int, int, int, int);
     void (*surface_destroy)(cairo_surface_t *);
     void (*cairo_save)(cairo_t *);
     void (*cairo_restore)(cairo_t *);
     void (*cairo_set_source_rgb)(cairo_t *, double, double, double);
+    void (*cairo_set_source_surface)(cairo_t *, cairo_surface_t *, double, double);
     void (*cairo_paint)(cairo_t *);
     unsigned char *(*pixbuf_get_pixels)(GdkPixbuf *);
     int (*pixbuf_get_rowstride)(GdkPixbuf *);
@@ -153,6 +154,12 @@ typedef struct {
     int enabled, fresh;
 } WindowGpu;
 
+typedef struct {
+    cairo_surface_t *surface;
+    uint32_t width, height, scale;
+    uint64_t request, last_request;
+} WindowCpu;
+
 static int loaded;
 static int initialized;
 static pthread_t owner_thread;
@@ -170,6 +177,7 @@ struct WindowSession {
     GtkWidget *overlay;
     GtkIMContext *im;
     WindowGpu gpu;
+    WindowCpu cpu;
     EventQueue events;
     GuiTimers timers;
     WindowSignal signals[7];
@@ -253,9 +261,6 @@ static int load_api(void)
     LOAD(window_unmaximize, gtk, "gtk_window_unmaximize");
     LOAD(window_begin_move_drag, gtk, "gtk_window_begin_move_drag");
     LOAD(window_begin_resize_drag, gtk, "gtk_window_begin_resize_drag");
-    LOAD(image_new, gtk, "gtk_image_new");
-    LOAD(image_set_from_pixbuf, gtk, "gtk_image_set_from_pixbuf");
-    LOAD(image_set_from_surface, gtk, "gtk_image_set_from_surface");
     LOAD(overlay_new, gtk, "gtk_overlay_new");
     LOAD(drawing_area_new, gtk, "gtk_drawing_area_new");
     LOAD(overlay_add_overlay, gtk, "gtk_overlay_add_overlay");
@@ -267,9 +272,8 @@ static int load_api(void)
     LOAD(widget_destroy, gtk, "gtk_widget_destroy");
     LOAD(widget_get_window, gtk, "gtk_widget_get_window");
     LOAD(widget_queue_draw, gtk, "gtk_widget_queue_draw");
+    LOAD(widget_queue_draw_area, gtk, "gtk_widget_queue_draw_area");
     LOAD(widget_set_can_focus, gtk, "gtk_widget_set_can_focus");
-    LOAD(widget_set_halign, gtk, "gtk_widget_set_halign");
-    LOAD(widget_set_valign, gtk, "gtk_widget_set_valign");
     LOAD(widget_add_events, gtk, "gtk_widget_add_events");
     LOAD(widget_grab_focus, gtk, "gtk_widget_grab_focus");
     LOAD(widget_get_allocated_width, gtk, "gtk_widget_get_allocated_width");
@@ -315,13 +319,19 @@ static int load_api(void)
     LOAD(utf8_validate, glib, "g_utf8_validate");
     LOAD(object_ref_sink, gobject, "g_object_ref_sink");
     LOAD(object_unref, gobject, "g_object_unref");
-    LOAD(pixbuf_new_from_data, pixbuf, "gdk_pixbuf_new_from_data");
     LOAD(pixbuf_get_from_window, gdk, "gdk_pixbuf_get_from_window");
-    LOAD(surface_from_pixbuf, gdk, "gdk_cairo_surface_create_from_pixbuf");
+    LOAD(surface_create, cairo, "cairo_image_surface_create");
+    LOAD(surface_data, cairo, "cairo_image_surface_get_data");
+    LOAD(surface_stride, cairo, "cairo_image_surface_get_stride");
+    LOAD(surface_status, cairo, "cairo_surface_status");
+    LOAD(surface_set_device_scale, cairo, "cairo_surface_set_device_scale");
+    LOAD(surface_flush, cairo, "cairo_surface_flush");
+    LOAD(surface_mark_dirty_rectangle, cairo, "cairo_surface_mark_dirty_rectangle");
     LOAD(surface_destroy, cairo, "cairo_surface_destroy");
     LOAD(cairo_save, cairo, "cairo_save");
     LOAD(cairo_restore, cairo, "cairo_restore");
     LOAD(cairo_set_source_rgb, cairo, "cairo_set_source_rgb");
+    LOAD(cairo_set_source_surface, cairo, "cairo_set_source_surface");
     LOAD(cairo_paint, cairo, "cairo_paint");
     LOAD(pixbuf_get_pixels, pixbuf, "gdk_pixbuf_get_pixels");
     LOAD(pixbuf_get_rowstride, pixbuf, "gdk_pixbuf_get_rowstride");
@@ -398,6 +408,18 @@ static int draw_resize_background(GtkWidget *canvas, cairo_t *cr, void *data)
     api.cairo_paint(cr);
     api.cairo_restore(cr);
     return 1;
+}
+
+static int draw_cpu_frame(GtkWidget *image, cairo_t *cr, void *data)
+{
+    (void)image;
+    const WindowSession *session = data;
+    if (!session->cpu.surface) return 0;
+    api.cairo_save(cr);
+    api.cairo_set_source_surface(cr, session->cpu.surface, 0, 0);
+    api.cairo_paint(cr);
+    api.cairo_restore(cr);
+    return 0;
 }
 
 static void finish_frame(WindowSession *session, uint32_t background)
@@ -563,6 +585,7 @@ static int64_t present_gpu(WindowSession *session, const uint8_t *packet, size_t
     gpu->height = height;
     gpu->fresh = 1;
     gpu->pending_id = presentation;
+    session->cpu.request = 0;
     if (presentation) {
         session->last_gpu_presentation = presentation;
         gpu->pending_caret[0] = WINDOW_IME_CURSOR;
@@ -635,6 +658,7 @@ static void on_resize(GtkWidget *window, void *allocation, void *data)
     // Updating the image can cause a new size allocation with the same viewport.
     if (session->accept_resize && session->reported_resize && !changed) return;
     if (session->accept_resize && changed) {
+        session->cpu.request = 0;
         WindowGpu *gpu = &session->gpu;
         if (gpu->pending_id) {
             gpu->length = 0;
@@ -939,21 +963,18 @@ static int64_t wait_event(WindowSession *session, uint8_t *output, size_t capaci
     return result;
 }
 
-static void release_pixels(unsigned char *pixels, void *data)
-{
-    (void)data;
-    free(pixels);
-}
 
 static void destroy_window_widgets(WindowSession *session)
 {
     disconnect_data(session->canvas, session);
+    disconnect_data(session->image, session);
     api.widget_destroy(session->window);
     disconnect_data(session->window, session);
     for (unsigned index = 0; index < session->signal_count; ++index)
         disconnect_data(session->window, &session->signals[index]);
     disconnect_data(session->im, session);
     api.object_unref(session->canvas);
+    api.object_unref(session->image);
     api.object_unref(session->window);
     api.object_unref(session->im);
 }
@@ -998,7 +1019,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
     GtkWidget *window = api.window_new(0);
     GtkWidget *overlay = api.overlay_new();
     GtkWidget *canvas = api.drawing_area_new();
-    GtkWidget *image = api.image_new();
+    GtkWidget *image = api.drawing_area_new();
     if (!window || !overlay || !canvas || !image) {
         GtkWidget *widgets[] = { window, overlay, canvas, image };
         for (size_t i = 0; i < sizeof(widgets) / sizeof(*widgets); ++i) {
@@ -1013,6 +1034,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
     }
     api.object_ref_sink(window);
     api.object_ref_sink(canvas);
+    api.object_ref_sink(image);
     api.window_set_title(window, title);
     api.window_set_decorated(window, decorated);
     api.window_set_default_size(window, (int)width, (int)height);
@@ -1022,8 +1044,6 @@ static int64_t open_window(const uint8_t *input, size_t count,
     // GtkOverlay measures only its main child, which has no intrinsic size.
     api.container_add(window, overlay);
     api.container_add(overlay, canvas);
-    api.widget_set_halign(image, GTK_ALIGN_START);
-    api.widget_set_valign(image, GTK_ALIGN_START);
     api.overlay_add_overlay(overlay, image);
     api.overlay_set_overlay_pass_through(overlay, image, 1);
     session->window = window;
@@ -1048,6 +1068,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
     CONNECT(window, "destroy", on_destroy, session);
     CONNECT(window, "size-allocate", on_resize, session);
     CONNECT(canvas, "draw", draw_resize_background, session);
+    CONNECT(image, "draw", draw_cpu_frame, session);
     CONNECT(window, "notify::scale-factor", on_scale_changed, session);
     CONNECT(window, "realize", on_realize, session);
     CONNECT(window, "focus-in-event", on_focus, bind_signal(session, EVENT_FOCUS_ENTERED));
@@ -1090,43 +1111,70 @@ static int64_t open_window(const uint8_t *input, size_t count,
     return report_surface(session, scale, output, capacity);
 }
 
-static int64_t present_window(WindowSession *session, const uint8_t *input, size_t count)
+static uint32_t rgba_word(const uint8_t *pixel)
+{
+    return (uint32_t)pixel[0] << 24 | (uint32_t)pixel[1] << 16 | (uint32_t)pixel[2] << 8 | pixel[3];
+}
+
+static void write_cpu_pixels(cairo_surface_t *surface, const WindowRectangle area, const uint8_t *rgba)
+{
+    api.surface_flush(surface);
+    unsigned char *pixels = api.surface_data(surface);
+    const int stride = api.surface_stride(surface);
+    for (int y = 0; y < area.height; ++y) {
+        uint32_t *target = (uint32_t *)(pixels + (size_t)(area.y + y) * stride) + area.x;
+        for (int x = 0; x < area.width; ++x, rgba += 4) {
+            const uint32_t alpha = rgba[3];
+            const uint32_t red = (rgba[0] * alpha + 127u) / 255u;
+            const uint32_t green = (rgba[1] * alpha + 127u) / 255u;
+            const uint32_t blue = (rgba[2] * alpha + 127u) / 255u;
+            target[x] = alpha << 24 | red << 16 | green << 8 | blue;
+        }
+    }
+    api.surface_mark_dirty_rectangle(surface, area.x, area.y, area.width, area.height);
+}
+
+static int64_t present_window(WindowSession *session, const uint8_t *input, size_t count, int tracked)
 {
     if (!session->window) return -EBADF;
-    if (count < 9) return -EINVAL;
-    const uint32_t width = get_u32(input + 1);
-    const uint32_t height = get_u32(input + 5);
+    const size_t header = tracked ? WINDOW_TRACKED_CPU_HEADER : 9u;
+    if (count < header) return -EINVAL;
+    const uint32_t width = tracked ? get_u16(input + 1) : get_u32(input + 1);
+    const uint32_t height = tracked ? get_u16(input + 3) : get_u32(input + 5);
+    const uint64_t request = tracked ? get_u64(input + 5) : 0;
     const uint64_t pixels = (uint64_t)width * height;
-    if (!width || !height || pixels > 16777216 || count != 9u + pixels * 4u) return -EINVAL;
+    if (!width || !height || pixels > 16777216 || count != header + pixels * 4u) return -EINVAL;
+    WindowCpu *cpu = &session->cpu;
+    if (tracked) {
+        if (!request || request > INT64_MAX) return -EINVAL;
+        if (request <= cpu->last_request) return -WINDOW_STALE_FRAME;
+    }
     if (width != session->width || height != session->height) {
         // GTK has resized the surface before the caller received the new geometry.
-        if (width == session->announced_width && height == session->announced_height) return -WINDOW_STALE_FRAME;
+        if (tracked || (width == session->announced_width && height == session->announced_height))
+            return -WINDOW_STALE_FRAME;
         return -EINVAL;
     }
-    unsigned char *copy = malloc((size_t)pixels * 4u);
-    if (!copy) return -ENOMEM;
-    memcpy(copy, input + 9, (size_t)pixels * 4u);
-    // GDK_COLORSPACE_RGB is zero; the fourth channel is straight alpha.
-    GdkPixbuf *frame = api.pixbuf_new_from_data(copy, 0, 1, 8,
-        (int)width, (int)height, (int)width * 4, release_pixels, NULL);
-    if (!frame) { free(copy); return -ENOMEM; }
-    if (session->device_scale == 1) {
-        api.image_set_from_pixbuf(session->image, frame);
-    } else {
-        // GDK only wraps the Aila pixels for HiDPI presentation. It does not
-        // draw the scene; the surface reference is released after GTK retains it.
-        cairo_surface_t *surface = api.surface_from_pixbuf(frame,
-            (int)session->device_scale, api.widget_get_window(session->window));
-        if (!surface) { api.object_unref(frame); return -ENOMEM; }
-        api.image_set_from_surface(session->image, surface);
-        api.surface_destroy(surface);
+
+    if (!cpu->surface || cpu->width != width || cpu->height != height || cpu->scale != session->device_scale) {
+        cairo_surface_t *surface = api.surface_create(CAIRO_ARGB32, (int)width, (int)height);
+        if (!surface) return -ENOMEM;
+        if (api.surface_status(surface)) {
+            api.surface_destroy(surface);
+            return -ENOMEM;
+        }
+        api.surface_set_device_scale(surface, session->device_scale, session->device_scale);
+        if (cpu->surface) api.surface_destroy(cpu->surface);
+        cpu->surface = surface;
+        cpu->width = width;
+        cpu->height = height;
+        cpu->scale = session->device_scale;
     }
-    api.object_unref(frame);
+    write_cpu_pixels(cpu->surface, (WindowRectangle){ 0, 0, (int)width, (int)height }, input + header);
+    cpu->request = request;
+    if (tracked) cpu->last_request = request;
     if (session->gpu.area) release_gpu(session);
-    // Sample the lower-right edge of the accepted frame for the exposed canvas.
-    const uint8_t *background = input + 9 + (pixels - 1) * 4;
-    finish_frame(session, (uint32_t)background[0] << 24 | (uint32_t)background[1] << 16
-        | (uint32_t)background[2] << 8 | background[3]);
+    finish_frame(session, rgba_word(input + header + (pixels - 1) * 4));
     api.widget_queue_draw(session->image);
     if (session->trace_presentation) {
         fprintf(stderr, "AILA_GUI_CPU_PRESENT %u %u\n", width, height);
@@ -1136,6 +1184,46 @@ static int64_t present_window(WindowSession *session, const uint8_t *input, size
         fprintf(stderr, "AILA_GUI_MEMORY CPU %u %u %zu 0 0 0 0\n", width, height, (size_t)pixels * 4);
     }
     return 0;
+}
+
+static int64_t present_cpu_patch(WindowSession *session, const uint8_t *input, size_t count)
+{
+    if (!session->window || session->destroyed) return -EBADF;
+    if (count < WINDOW_CPU_PATCH_HEADER) return -EINVAL;
+    const uint32_t width = get_u16(input + 1), height = get_u16(input + 3);
+    const uint32_t x = get_u16(input + 5), y = get_u16(input + 7);
+    const uint32_t columns = get_u16(input + 9), rows = get_u16(input + 11);
+    const uint64_t base = get_u64(input + 13), request = get_u64(input + 21);
+    const uint64_t pixels = (uint64_t)columns * rows;
+    const uint32_t right = x + columns, bottom = y + rows;
+    const uint8_t *caret = input + 29;
+    if (!width || !height || !base || request <= base || request > INT64_MAX
+        || right > width || bottom > height || (!pixels && (x || y || columns || rows))
+        || count != WINDOW_CPU_PATCH_HEADER + pixels * 4u
+        || (uint32_t)get_u16(caret) + get_u16(caret + 4) > width
+        || (uint32_t)get_u16(caret + 2) + get_u16(caret + 6) > height) return -EINVAL;
+
+    WindowCpu *cpu = &session->cpu;
+    if (width != session->width || height != session->height || !cpu->surface || cpu->request != base
+        || cpu->width != width || cpu->height != height || cpu->scale != session->device_scale
+        || session->holding_frame) return -WINDOW_STALE_FRAME;
+    if (pixels) {
+        const uint8_t *rgba = input + WINDOW_CPU_PATCH_HEADER;
+        write_cpu_pixels(cpu->surface, (WindowRectangle){ (int)x, (int)y, (int)columns, (int)rows }, rgba);
+        if (right == width && bottom == height) session->resize_background = rgba_word(rgba + (pixels - 1) * 4);
+        const uint32_t scale = cpu->scale;
+        api.widget_queue_draw_area(session->image, (int)(x / scale), (int)(y / scale),
+            (int)((right + scale - 1) / scale - x / scale), (int)((bottom + scale - 1) / scale - y / scale));
+        if (session->trace_presentation) {
+            fprintf(stderr, "AILA_GUI_CPU_PATCH %u %u %u %u %u %u\n", width, height, x, y, columns, rows);
+            fprintf(stderr, "AILA_GUI_PRESENT %u %u\n", width, height);
+        }
+    }
+    cpu->request = request;
+    cpu->last_request = request;
+    uint8_t cursor[9] = { WINDOW_IME_CURSOR };
+    memcpy(cursor + 1, caret, 8);
+    return set_ime_cursor(session, cursor, sizeof(cursor));
 }
 
 static int64_t pump_window(WindowSession *session)
@@ -1264,6 +1352,7 @@ static int64_t close_window(WindowSession *session)
 #endif
     release_gpu(session);
     destroy_window_widgets(session);
+    if (session->cpu.surface) api.surface_destroy(session->cpu.surface);
     GdkDisplay *display = api.display_get_default();
     if (display) api.display_flush(display);
     WindowSession **link = &windows;
@@ -1351,7 +1440,9 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
         const WindowScale scale = window_scale(session->scale_top * session->device_scale, session->scale_bottom);
         return report_surface(session, scale, output, capacity);
     }
-    if (input[0] == WINDOW_PRESENT) return present_window(session, input, count);
+    if (input[0] == WINDOW_PRESENT || input[0] == WINDOW_PRESENT_TRACKED_CPU)
+        return present_window(session, input, count, input[0] == WINDOW_PRESENT_TRACKED_CPU);
+    if (input[0] == WINDOW_PRESENT_CPU_PATCH) return present_cpu_patch(session, input, count);
     if (input[0] == WINDOW_GPU_ENABLE && count == 1) return enable_gpu(session);
     if (input[0] == WINDOW_PRESENT_GPU) return present_gpu(session, input + 1, count - 1, 0, NULL);
     if (input[0] == WINDOW_PRESENT_TRACKED_GPU) {

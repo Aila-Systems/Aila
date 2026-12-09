@@ -1,7 +1,8 @@
 import { BinaryReader, BinaryWriter } from "std/binary";
-import { appendByte, appendBytes, bufferBytes, byteLength, clearBuffer, freeze, setBufferByte } from "std/bytes";
+import { appendByte, appendBytes, bufferBytes, bufferLength, byteLength, clearBuffer, freeze,
+    setBufferByte, setBufferI64 } from "std/bytes";
 import { callBytes, callBufferBytes } from "std/ffi-bytes";
-import { FramePacketConsumer, GpuFrameCommands, GuiRect, PixelFrame } from "graphics";
+import { FramePacketConsumer, GpuFrameCommands, GuiRect, PixelFrame, PixelRegion } from "graphics";
 import { GuiEvent, GuiEventKind } from "../events.aila";
 import { PixelWindowEvent } from "./event-slot.aila";
 import { decodeEvent, readWindowUInt } from "./event-wire.aila";
@@ -54,6 +55,12 @@ function operation(code: u8) -> Bytes {
 }
 
 function eventPacketCapacity() -> i64 { return 8192; }
+export function cpuPatchPrefixBytes() -> i64 { return 37; }
+
+function setWindowU16(use packet: Buffer<Byte>, offset: i64, word: i64) {
+    setBufferByte(use packet, offset, word % 256);
+    setBufferByte(use packet, offset + 1, word / 256);
+}
 
 export enum WindowResizeEdge {
     NorthWest, North, NorthEast, West, East, SouthWest, South, SouthEast
@@ -99,6 +106,7 @@ export class PixelWindow {
     waitRequest: Buffer<Byte>;
     presenter: FramePresenter;
     presentPrefix: Buffer<Byte>;
+    trackedCpuPrefix: Buffer<Byte>;
     prefixWidth: i64;
     prefixHeight: i64;
     identity: i64;
@@ -132,6 +140,7 @@ export class PixelWindow {
         appendByte(use presentPrefix, 2);
         appendBytes(use presentPrefix, Bytes("\0\0\0\0\0\0\0\0"));
         self.presentPrefix = give presentPrefix;
+        self.trackedCpuPrefix = Buffer.bytes(13);
         self.prefixWidth = 0;
         self.prefixHeight = 0;
         self.identity = 0;
@@ -277,6 +286,64 @@ export class PixelWindow {
             const caret = frame.textCaret();
             (use self).publishTextCaret(caretVisible, view caret);
         }
+    }
+
+    // A successful submission is the acknowledged CPU base for a later patch.
+    public method presentCpuTracked(use self, use frame: PixelFrame, request: i64) -> bool io {
+        if (!self.active) { throw -9; }
+        if (!scopedWindowAdapter()) { return false; }
+        if (request <= 0) { throw -22; }
+        if (frame.width() !== self.physicalWidth || frame.height() !== self.physicalHeight) { return false; }
+        clearBuffer(use self.trackedCpuPrefix);
+        const writer = new BinaryWriter(true);
+        writer.writeU8(use self.trackedCpuPrefix, 29u8);
+        writer.writeU16(use self.trackedCpuPrefix, u16(frame.width()));
+        writer.writeU16(use self.trackedCpuPrefix, u16(frame.height()));
+        writer.writeI64(use self.trackedCpuPrefix, request);
+        try { (use frame).deliverBuffer(use self.trackedCpuPrefix, use self.presenter); }
+        catch (reason) { if (reason === -116 || reason === -38) { return false; } throw reason; }
+        self.gpuEnabled = false;
+        const caret = frame.textCaret();
+        (use self).publishTextCaret(frame.hasTextCaret(), view caret);
+        return true;
+    }
+
+    // The caller reserves cpuPatchPrefixBytes() bytes before tightly packed
+    // straight RGBA8 rows. The prefix is overwritten in place before sending.
+    // The empty rectangle acknowledges a frame with only caret or hit changes.
+    public method presentCpuPatch(use self, use patch: Buffer<Byte>, view region: PixelRegion,
+        base: i64, request: i64, view caret: GuiRect) -> bool io {
+        if (!self.active) { throw -9; }
+        if (!scopedWindowAdapter()) { return false; }
+        const left = region.left();
+        const top = region.top();
+        const right = region.right();
+        const bottom = region.bottom();
+        const width = right - left;
+        const height = bottom - top;
+        if (base <= 0 || request <= base || right > self.physicalWidth || bottom > self.physicalHeight
+            || (width * height === 0 && (left !== 0 || top !== 0 || width !== 0 || height !== 0))
+            || bufferLength(use patch) !== cpuPatchPrefixBytes() + width * height * 4
+            || caret.x() < 0 || caret.y() < 0 || caret.w() < 0 || caret.h() < 0
+            || caret.x() > self.physicalWidth || caret.w() > self.physicalWidth - caret.x()
+            || caret.y() > self.physicalHeight || caret.h() > self.physicalHeight - caret.y()) { throw -22; }
+        setBufferByte(use patch, 0, 30);
+        setWindowU16(use patch, 1, self.physicalWidth);
+        setWindowU16(use patch, 3, self.physicalHeight);
+        setWindowU16(use patch, 5, left);
+        setWindowU16(use patch, 7, top);
+        setWindowU16(use patch, 9, width);
+        setWindowU16(use patch, 11, height);
+        setBufferI64(use patch, 13, base);
+        setBufferI64(use patch, 21, request);
+        setWindowU16(use patch, 29, caret.x());
+        setWindowU16(use patch, 31, caret.y());
+        setWindowU16(use patch, 33, caret.w());
+        setWindowU16(use patch, 35, caret.h());
+        try { (use self.presenter).present(use patch, 0, bufferLength(use patch)); }
+        catch (reason) { if (reason === -116 || reason === -38) { return false; } throw reason; }
+        self.hadTextCaret = caret.w() > 0 && caret.h() > 0;
+        return true;
     }
 
     public method enableGpu(use self) -> bool io {
