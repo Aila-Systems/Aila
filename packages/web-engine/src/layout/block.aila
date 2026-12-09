@@ -34,6 +34,8 @@ record LayoutRect { x: f64; y: f64; width: f64; height: f64; }
 record LayoutInterval { start: f64; extent: f64; }
 record ScrollOffset { x: f64; y: f64; }
 record ViewportOverflow { x: WebViewportOverflowMode; y: WebViewportOverflowMode; rtl: bool; reverseY: bool; }
+record OverflowAffine { a: f64; b: f64; c: f64; d: f64; x: f64; y: f64; }
+record BoxOverflowTransform { matrix: OverflowAffine; x: f64; y: f64; valid: bool; }
 record OverflowEdges { left: f64; right: f64; top: f64; bottom: f64; }
 record BoxOverflow {
     x: WebOverflowMode; y: WebOverflowMode; width: f64; height: f64;
@@ -102,7 +104,7 @@ record TableCellSpace {
 record OrthogonalTableCell { run: TableRun; room: TableCellSpace; blockSize: Option<f64>; naturalBlock: bool; measure: bool; shift: f64; }
 record TableCellMeasurement { minimum: f64; content: f64; baseline: f64; descent: f64; }
 record TableRowOrigin { parent: i64; x: f64; y: f64; parentX: f64; parentY: f64; blockExtent: f64; }
-record AnonymousCellLayout { height: f64; baseline: f64; overflow: OverflowEdges; }
+record AnonymousCellLayout { height: f64; baseline: f64; overflow: OverflowEdges; physical: OverflowEdges; }
 record BoxRatio { value: f64; insetX: f64; insetY: f64; }
 record ReplacedFlowSizing {
     preferredWidth: Option<f64>; preferredHeight: Option<f64>;
@@ -471,7 +473,7 @@ function borderOverflow(box: WebLayoutBox) -> OverflowEdges {
     return OverflowEdges { left: left, right: right, top: top, bottom: bottom };
 }
 
-function projectOverflow(view styles: CssComputedStyles, node: i64, box: WebLayoutBox, extent: OverflowEdges, value: Bytes) -> OverflowEdges {
+function boxOverflowTransform(view styles: CssComputedStyles, node: i64, box: WebLayoutBox, value: Bytes) -> BoxOverflowTransform {
     let reference = box.border;
     const transformBox = styles.propertyValue(node, Bytes("transform-box"));
     if (htmlAsciiEqual(transformBox, Bytes("content-box")) || htmlAsciiEqual(transformBox, Bytes("fill-box"))) {
@@ -479,10 +481,18 @@ function projectOverflow(view styles: CssComputedStyles, node: i64, box: WebLayo
     }
     const matrix = parseCssTransform(value, reference.width, reference.height);
     const origin = parseCssTransformOrigin(styles.propertyValue(node, Bytes("transform-origin")), reference.width, reference.height);
-    if (matrix.kind !== CssTransformKind.Affine || origin.kind !== CssTransformKind.Affine) { return extent; }
+    const affine = OverflowAffine { a: matrix.a, b: matrix.b, c: matrix.c, d: matrix.d, x: matrix.x, y: matrix.y };
+    return BoxOverflowTransform { matrix: affine, x: reference.x + origin.x, y: reference.y + origin.y,
+        valid: matrix.kind === CssTransformKind.Affine && origin.kind === CssTransformKind.Affine };
+}
 
-    const x = reference.x + origin.x;
-    const y = reference.y + origin.y;
+function projectOverflow(view styles: CssComputedStyles, node: i64, box: WebLayoutBox, extent: OverflowEdges, value: Bytes) -> OverflowEdges {
+    const transform = boxOverflowTransform(view styles, node, box, value);
+    if (!transform.valid) { return extent; }
+    return projectOverflowEdges(extent, transform.matrix, transform.x, transform.y);
+}
+
+function projectOverflowEdges(extent: OverflowEdges, matrix: OverflowAffine, x: f64, y: f64) -> OverflowEdges {
     const left = extent.left - x;
     const right = extent.right - x;
     const top = extent.top - y;
@@ -2192,7 +2202,7 @@ export class WebBlockLayout {
                 } else { (use self).moveBorder(node, captions.x, top); }
                 const box = self.boxes.at(node);
                 end = top + size + marginPixels(result.after);
-                const extent = tableItemOverflow(box, input.flow, 0.0);
+                const extent = tableItemOverflow(view styles, node, box, input.flow, 0.0);
                 left = minimumLayoutValue(left, extent.left);
                 right = maximumLayoutValue(right, extent.right);
                 bottom = maximumLayoutValue(bottom, extent.bottom);
@@ -6207,9 +6217,10 @@ function layoutAnonymousCell(use layout: WebBlockLayout, view document: HtmlDocu
     const end = maximumLayoutValue(floatBottom, flow.end + marginPixels(flow.pending));
     const natural = end - y + verticalBorders;
     const bottom = maximumLayoutValue(flow.maxY, maximumLayoutValue(end + border.bottom, room.y + layoutPixelsOr(room.height, natural)));
+    const bounds = OverflowEdges { left: minimumLayoutValue(room.x, flow.minX), top: room.y,
+        right: maximumLayoutValue(room.x + room.width, flow.maxX), bottom: bottom };
     return AnonymousCellLayout { height: natural, baseline: layoutPixelsOr(flow.firstBaseline, end) - room.y,
-        overflow: OverflowEdges { left: minimumLayoutValue(room.x, flow.minX), top: room.y,
-            right: maximumLayoutValue(room.x + room.width, flow.maxX), bottom: bottom } };
+        overflow: bounds, physical: bounds };
 }
 
 function layoutVerticalAnonymousCell(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
@@ -6270,7 +6281,8 @@ function layoutVerticalAnonymousCell(use layout: WebBlockLayout, view document: 
     let bottom = bounds.right;
     if (reverse) { bottom = parentBlock - bounds.left; }
     return AnonymousCellLayout { height: natural, baseline: baseline,
-        overflow: OverflowEdges { left: bounds.top, right: bounds.bottom, top: room.y, bottom: bottom } };
+        overflow: OverflowEdges { left: bounds.top, right: bounds.bottom, top: room.y, bottom: bottom },
+        physical: bounds };
 }
 
 function tableCellAlignment(view document: HtmlDocument, view styles: CssComputedStyles, node: i64, row: i64, group: i64) -> Bytes {
@@ -6398,17 +6410,172 @@ function tablePartFrame(logical: LayoutRect, parent: i64, input: TableRun, paren
         sticky: !input.space.measure && sticky, boundary: input.boundary, rtl: rtl };
 }
 
+class TableOverflowTransforms {
+    input: TableRun;
+    matrices: HashMap<i64, OverflowAffine>;
+    row: i64;
+    group: i64;
+    rowTransform: Option<OverflowAffine>;
+    groupTransform: Option<OverflowAffine>;
+    rowBounds: Option<OverflowEdges>;
+    groupBounds: Option<OverflowEdges>;
+    extent: Option<OverflowEdges>;
+
+    init(input: TableRun, capacity: i64) {
+        self.input = input;
+        self.matrices = new HashMap<i64, OverflowAffine>(capacity);
+        self.row = -1;
+        self.group = -1;
+        self.rowTransform = Option<OverflowAffine>.None;
+        self.groupTransform = Option<OverflowAffine>.None;
+        self.rowBounds = Option<OverflowEdges>.None;
+        self.groupBounds = Option<OverflowEdges>.None;
+        self.extent = Option<OverflowEdges>.None;
+    }
+
+    public method run(view self) -> TableRun { return self.input; }
+    public method active(view self) -> bool { return self.matrices.length() > 0; }
+    public method get(view self, node: i64) -> Option<OverflowAffine> { return self.matrices.get(node); }
+    public method put(use self, node: i64, affine: OverflowAffine) { (use self.matrices).put(node, affine); }
+
+    public method collects(view self) -> bool {
+        return self.rowTransform !== Option<OverflowAffine>.None || self.groupTransform !== Option<OverflowAffine>.None;
+    }
+
+    method projectArea(view self, original: OverflowEdges, transform: Option<OverflowAffine>) -> OverflowEdges {
+        match transform {
+            Some(matrix) { return includeOverflow(original, projectOverflowEdges(original, matrix, 0.0, 0.0)); }
+            None { return original; }
+        }
+    }
+
+    method finishRow(use self) {
+        match self.rowBounds {
+            Some(original) {
+                const bounds = self.projectArea(original, self.rowTransform);
+                if (self.groupTransform !== Option<OverflowAffine>.None) {
+                    self.groupBounds = includeOptionalOverflow(self.groupBounds, bounds);
+                } else {
+                    self.extent = includeOptionalOverflow(self.extent, tableLogicalOverflow(bounds, self.input.flow, self.input.outerBlock));
+                }
+            }
+            None {}
+        }
+        self.rowBounds = Option<OverflowEdges>.None;
+    }
+
+    method finishGroup(use self) {
+        match self.groupBounds {
+            Some(original) {
+                const bounds = self.projectArea(original, self.groupTransform);
+                self.extent = includeOptionalOverflow(self.extent, tableLogicalOverflow(bounds, self.input.flow, self.input.outerBlock));
+            }
+            None {}
+        }
+        self.groupBounds = Option<OverflowEdges>.None;
+    }
+
+    public method advance(use self, view layout: WebBlockLayout, parent: i64, group: i64) {
+        // Keep a local rectangle per participating row/group and project it once on exit.
+        (use self).finishRow();
+        if (group !== self.group) {
+            (use self).finishGroup();
+            self.group = group;
+            self.groupTransform = self.get(group);
+            if (self.groupTransform !== Option<OverflowAffine>.None) {
+                self.groupBounds = Option<OverflowEdges>.Some(borderOverflow(layout.box(group)));
+            }
+        }
+        self.row = -1;
+        if (parent !== group && parent !== self.input.node) { self.row = parent; }
+        self.rowTransform = self.get(self.row);
+        if (self.row >= 0 && self.collects()) {
+            const row = layout.box(self.row);
+            const offset = tableParentOffset(view layout, row.relativeTo, self.input.node);
+            self.rowBounds = Option<OverflowEdges>.Some(translateTableBounds(borderOverflow(row), offset));
+        }
+    }
+
+    public method include(use self, original: OverflowEdges, own: Option<OverflowAffine>) {
+        const bounds = self.projectArea(original, own);
+        if (self.row >= 0) { self.rowBounds = includeOptionalOverflow(self.rowBounds, bounds); }
+        else { self.groupBounds = includeOptionalOverflow(self.groupBounds, bounds); }
+    }
+
+    public method finish(use self) -> Option<OverflowEdges> {
+        (use self).finishRow();
+        (use self).finishGroup();
+        return self.extent;
+    }
+}
+
+function includeOptionalOverflow(extent: Option<OverflowEdges>, addition: OverflowEdges) -> Option<OverflowEdges> {
+    match extent {
+        Some(prior) { return Option<OverflowEdges>.Some(includeOverflow(prior, addition)); }
+        None { return Option<OverflowEdges>.Some(addition); }
+    }
+}
+
+function composeOverflowTransforms(left: OverflowAffine, right: OverflowAffine) -> OverflowAffine {
+    return OverflowAffine { a: left.a * right.a + left.c * right.b, b: left.b * right.a + left.d * right.b,
+        c: left.a * right.c + left.c * right.d, d: left.b * right.c + left.d * right.d,
+        x: left.a * right.x + left.c * right.y + left.x, y: left.b * right.x + left.d * right.y + left.y };
+}
+
+function translateTableBounds(extent: OverflowEdges, offset: ScrollOffset) -> OverflowEdges {
+    return OverflowEdges { left: extent.left + offset.x, right: extent.right + offset.x,
+        top: extent.top + offset.y, bottom: extent.bottom + offset.y };
+}
+
+function tableParentOffset(view layout: WebBlockLayout, parent: i64, table: i64) -> ScrollOffset {
+    let x = 0.0;
+    let y = 0.0;
+    let node = parent;
+    while (node >= 0 && node !== table) {
+        const box = layout.box(node);
+        x = x + box.border.x;
+        y = y + box.border.y;
+        node = box.relativeTo;
+    }
+    return ScrollOffset { x: x, y: y };
+}
+
+function explicitTablePartTransform(view styles: CssComputedStyles, node: i64, box: WebLayoutBox,
+    offset: ScrollOffset, value: Bytes) -> Option<OverflowAffine> {
+    const transform = boxOverflowTransform(view styles, node, box, value);
+    if (!transform.valid) { return Option<OverflowAffine>.None; }
+    const matrix = transform.matrix;
+    const x = transform.x + offset.x;
+    const y = transform.y + offset.y;
+    return Option<OverflowAffine>.Some(OverflowAffine { a: matrix.a, b: matrix.b,
+        c: matrix.c, d: matrix.d, x: x + matrix.x - matrix.a * x - matrix.c * y,
+        y: y + matrix.y - matrix.b * x - matrix.d * y });
+}
+
 function storeTableParts(use layout: WebBlockLayout, view styles: CssComputedStyles,
-    view structure: TableStructure, view geometry: TableGeometry, input: TableRun) {
+    view structure: TableStructure, view geometry: TableGeometry, use transforms: TableOverflowTransforms) -> Option<OverflowEdges> {
+    const input = transforms.run();
+    let extent = Option<OverflowEdges>.None;
     const columns = geometry.column(0, structure.columnCount());
     const x = input.x + columns.first;
+    const tableOrigin = ScrollOffset { x: 0.0, y: 0.0 };
     let index = 0;
     while (index < structure.groupCount()) {
         const group = structure.group(index);
         const area = geometry.row(group.start, group.end - group.start);
         const sticky = htmlAsciiEqual(styles.propertyValue(group.node, Bytes("position")), Bytes("sticky"));
-        (use layout).storeLayoutFrame(group.node,
-            tablePartFrame(rect(x, input.y + area.first, columns.size, area.size), input.node, input, input.outerBlock, sticky));
+        const frame = tablePartFrame(rect(x, input.y + area.first, columns.size, area.size), input.node, input, input.outerBlock, sticky);
+        (use layout).storeLayoutFrame(group.node, frame);
+        const value = styles.propertyValue(group.node, Bytes("transform"));
+        if (createsPositioningArea(value)) {
+            match explicitTablePartTransform(view styles, group.node, frame.box, tableOrigin, value) {
+                Some(matrix) {
+                    (use transforms).put(group.node, matrix);
+                    extent = transformedTablePartExtent(extent, borderOverflow(frame.box), matrix, input);
+                }
+                None {}
+            }
+        }
         index = index + 1;
     }
     index = 0;
@@ -6428,10 +6595,43 @@ function storeTableParts(use layout: WebBlockLayout, view styles: CssComputedSty
                 parentBlock = group.size;
             }
             const sticky = htmlAsciiEqual(styles.propertyValue(row.node, Bytes("position")), Bytes("sticky"));
-            (use layout).storeLayoutFrame(row.node, tablePartFrame(rect(left, top, columns.size, area.size), parent, input, parentBlock, sticky));
+            const frame = tablePartFrame(rect(left, top, columns.size, area.size), parent, input, parentBlock, sticky);
+            (use layout).storeLayoutFrame(row.node, frame);
+            const value = styles.propertyValue(row.node, Bytes("transform"));
+            if (createsPositioningArea(value)) {
+                const offset = tableParentOffset(view layout, parent, input.node);
+                match explicitTablePartTransform(view styles, row.node, frame.box, offset, value) {
+                    Some(own) {
+                        let composed = own;
+                        if (row.group >= 0 && transforms.active()) {
+                            match transforms.get(parent) {
+                                Some(matrix) { composed = composeOverflowTransforms(matrix, own); }
+                                None {}
+                            }
+                        }
+                        (use transforms).put(row.node, own);
+                        extent = transformedTablePartExtent(extent, translateTableBounds(borderOverflow(frame.box), offset), composed, input);
+                    }
+                    None {}
+                }
+            }
         }
         index = index + 1;
     }
+    return extent;
+}
+
+function transformedTablePartExtent(prior: Option<OverflowEdges>, original: OverflowEdges, matrix: OverflowAffine,
+    input: TableRun) -> Option<OverflowEdges> {
+    if (original.left >= original.right || original.top >= original.bottom) { return prior; }
+    const projected = projectOverflowEdges(original, matrix, 0.0, 0.0);
+    if (!changesOverflowBounds(original, projected)) { return prior; }
+    let extent = tableLogicalOverflow(projected, input.flow, input.outerBlock);
+    match prior {
+        Some(bounds) { extent = includeOverflow(bounds, extent); }
+        None {}
+    }
+    return Option<OverflowEdges>.Some(extent);
 }
 
 function storeVerticalTableColumns(use layout: WebBlockLayout, view structure: TableStructure,
@@ -6465,12 +6665,23 @@ function tableRowOrigin(view structure: TableStructure, view geometry: TableGeom
         blockExtent: input.outerBlock };
 }
 
-function tableItemOverflow(box: WebLayoutBox, flow: CssFlow, parentBlock: f64) -> OverflowEdges {
-    const physical = borderOverflow(box);
+function tableLogicalOverflow(physical: OverflowEdges, flow: CssFlow, parentBlock: f64) -> OverflowEdges {
     if (!cssFlowVertical(flow)) { return physical; }
     let bottom = physical.right;
     if (cssFlowBlockReversed(flow)) { bottom = parentBlock - physical.left; }
     return OverflowEdges { left: physical.top, right: physical.bottom, top: 0.0, bottom: bottom };
+}
+
+function tableItemOverflow(view styles: CssComputedStyles, node: i64, box: WebLayoutBox,
+    flow: CssFlow, parentBlock: f64) -> OverflowEdges {
+    const original = borderOverflow(box);
+    if (original.left >= original.right || original.top >= original.bottom) {
+        return tableLogicalOverflow(original, flow, parentBlock);
+    }
+    const transform = styles.propertyValue(node, Bytes("transform"));
+    if (!createsPositioningArea(transform)) { return tableLogicalOverflow(original, flow, parentBlock); }
+    const projected = projectOverflow(view styles, node, box, original, transform);
+    return tableLogicalOverflow(includeOverflow(original, projected), flow, parentBlock);
 }
 
 function placeOrthogonalTableCell(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
@@ -6493,12 +6704,16 @@ function placeOrthogonalTableCell(use layout: WebBlockLayout, view document: Htm
 }
 
 function placeTableCells(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
-    use text: WebTextMeasurer, use lines: WebInlineLines, view structure: TableStructure, view geometry: TableGeometry, input: TableRun) -> OverflowEdges {
+    use text: WebTextMeasurer, use lines: WebInlineLines, view structure: TableStructure, view geometry: TableGeometry, use transforms: TableOverflowTransforms) -> OverflowEdges {
+    const input = transforms.run();
     const grid = geometry.column(0, structure.columnCount());
     let left = input.x;
     let right = input.x + grid.first + grid.size;
     let bottom = input.y + geometry.height();
     let index = 0;
+    let transformParent = -1;
+    let transformOffset = ScrollOffset { x: 0.0, y: 0.0 };
+    const transformsActive = transforms.active();
     while (index < structure.cellCount()) {
         const cell = structure.cell(index);
         const column = geometry.column(cell.column, cell.columns);
@@ -6516,8 +6731,19 @@ function placeTableCells(use layout: WebBlockLayout, view document: HtmlDocument
             shift: geometry.verticalOffset(index, cell), first: cell.first, after: cell.after, naturalHeight: false,
             parentBlock: origin.blockExtent };
         let bounds = OverflowEdges { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 };
+        if (transformsActive && origin.parent !== transformParent) {
+            transformParent = origin.parent;
+            (use transforms).advance(view layout, origin.parent, structure.row(cell.row).group);
+            if (transforms.collects()) {
+                transformOffset = tableParentOffset(view layout, origin.parent, input.node);
+            }
+        }
         if (cell.node < 0) {
-            bounds = layoutAnonymousCell(use layout, view document, view styles, use text, use lines, input, room, input.space.measure).overflow;
+            const anonymous = layoutAnonymousCell(use layout, view document, view styles, use text, use lines, input, room, input.space.measure);
+            bounds = anonymous.overflow;
+            if (transformsActive && transforms.collects()) {
+                (use transforms).include(translateTableBounds(anonymous.physical, transformOffset), Option<OverflowAffine>.None);
+            }
         } else {
             const orthogonal = orthogonalTableCell(view styles, cell.node, input.flow);
             let result = unavailable(WebBoxKind.Deferred);
@@ -6538,14 +6764,33 @@ function placeTableCells(use layout: WebBlockLayout, view document: HtmlDocument
             } else if (orthogonal) {
                 (use layout).moveBorder(cell.node, room.x, room.y);
             }
-            bounds = tableItemOverflow(layout.box(cell.node), input.flow, origin.blockExtent);
+            const box = layout.box(cell.node);
+            if (transformsActive && transforms.collects()) {
+                const physical = borderOverflow(box);
+                const original = translateTableBounds(physical, transformOffset);
+                bounds = tableLogicalOverflow(physical, input.flow, origin.blockExtent);
+                const value = styles.propertyValue(cell.node, Bytes("transform"));
+                let own = Option<OverflowAffine>.None;
+                if (createsPositioningArea(value)) {
+                    own = explicitTablePartTransform(view styles, cell.node, box, transformOffset, value);
+                }
+                (use transforms).include(original, own);
+            } else {
+                bounds = tableItemOverflow(view styles, cell.node, box, input.flow, origin.blockExtent);
+            }
         }
         left = minimumLayoutValue(left, origin.parentX + bounds.left);
         right = maximumLayoutValue(right, origin.parentX + bounds.right);
         bottom = maximumLayoutValue(bottom, origin.parentY + bounds.bottom);
         index = index + 1;
     }
-    return OverflowEdges { left: left, right: right, top: 0.0, bottom: bottom };
+    const extentBeforeTransforms = OverflowEdges { left: left, right: right, top: 0.0, bottom: bottom };
+    if (!transformsActive) { return extentBeforeTransforms; }
+    const extent = (use transforms).finish();
+    match extent {
+        Some(projected) { return includeOverflow(extentBeforeTransforms, projected); }
+        None { return extentBeforeTransforms; }
+    }
 }
 
 function writeTableBox(use layout: WebBlockLayout, view styles: CssComputedStyles, input: TableRun, values: BlockMetrics,
@@ -6823,9 +7068,14 @@ function placeTable(use layout: WebBlockLayout, view document: HtmlDocument, vie
     const placed = TableRun { node: input.node, space: input.space, depth: input.depth, x: input.x, y: input.y,
         rtl: input.rtl, collapse: input.collapse, viewport: input.viewport, boundary: boundary, flow: wrapper.flow, outerBlock: outerBlock };
     if (vertical) { scheduleTablePositions(use layout, view styles, view structure, placed, values.contentWidth); }
-    storeTableParts(use layout, view styles, view structure, view geometry, placed);
+    const tableTransforms = new TableOverflowTransforms(placed, structure.rowCount() + structure.groupCount());
+    const partOverflow = storeTableParts(use layout, view styles, view structure, view geometry, use tableTransforms);
     if (vertical) { storeVerticalTableColumns(use layout, view structure, view geometry, placed); }
-    const gridOverflow = placeTableCells(use layout, view document, view styles, use text, use lines, view structure, view geometry, placed);
+    let gridOverflow = placeTableCells(use layout, view document, view styles, use text, use lines, view structure, view geometry, use tableTransforms);
+    match partOverflow {
+        Some(bounds) { gridOverflow = includeOverflow(gridOverflow, bounds); }
+        None {}
+    }
     if (!vertical) {
         below = (use layout).placeTableCaptions(view document, view styles, use text, use lines, view structure, input, tail);
     }
