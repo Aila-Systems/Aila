@@ -79,6 +79,14 @@ class ClipBox {
         self.bottomValue = bottom;
     }
 
+    public method include(use self, left: i64, top: i64, right: i64, bottom: i64) {
+        if (left >= right || top >= bottom) { return; }
+        self.leftValue = minimum(self.leftValue, left);
+        self.topValue = minimum(self.topValue, top);
+        self.rightValue = maximum(self.rightValue, right);
+        self.bottomValue = maximum(self.bottomValue, bottom);
+    }
+
     public method setMapped(use self, transform: Affine, left: i64, top: i64, right: i64, bottom: i64) {
         if (isTranslation(transform)) {
             (use self).set(left + transform.x, top + transform.y, right + transform.x, bottom + transform.y);
@@ -521,6 +529,44 @@ export class PixelRegion {
     public method right(view self) -> i64 { return self.rightEdge; }
     public method bottom(view self) -> i64 { return self.bottomEdge; }
 }
+
+// Reuse the glyph rasterizer's clipping and font fallback to find ink bounds
+// for changed labels. This also covers ink beyond the shaping advance.
+class TextDamage {
+    pixelWidth: i64;
+    pixelHeight: i64;
+    bounds: ClipBox;
+
+    init(width: i64, height: i64) {
+        self.pixelWidth = width;
+        self.pixelHeight = height;
+        self.bounds = new ClipBox();
+        (use self.bounds).set(width, height, 0, 0);
+    }
+
+    public method width(view self) -> i64 { return self.pixelWidth; }
+    public method height(view self) -> i64 { return self.pixelHeight; }
+    public method setTextCaret(use self, left: i64, top: i64, right: i64, bottom: i64) {}
+    public method fillOpaqueRect(use self, left: i64, top: i64, right: i64, bottom: i64, color: i64) {
+        (use self.bounds).include(left, top, right, bottom);
+    }
+    public method clearRect(use self, left: i64, top: i64, right: i64, bottom: i64) {
+        (use self.bounds).include(left, top, right, bottom);
+    }
+    public method blend(use self, x: i64, y: i64, color: i64) {
+        (use self.bounds).include(x, y, x + 1, y + 1);
+    }
+    public method recordsMasks(view self) -> bool { return false; }
+    public method paintMask(use self, left: i64, top: i64, width: i64, height: i64, color: i64,
+        use coverage: Buffer<Byte>, offset: i64) {
+        (use self.bounds).include(left, top, left + width, top + height);
+    }
+
+    public method includeIn(view self, use target: ClipBox) {
+        (use target).include(self.bounds.left(), self.bounds.top(), self.bounds.right(), self.bounds.bottom());
+    }
+}
+impl RasterSurface for TextDamage;
 
 function validPoint(x: i64, y: i64) -> bool {
     const limit = coordinateLimit();
@@ -1589,6 +1635,113 @@ function startsWithBackground(view scene: Scene, width: i64, height: i64) -> boo
         && scene.x(0) + scene.width(0) >= width * 65536 && scene.y(0) + scene.height(0) >= height * 65536;
 }
 
+function sameSceneBounds(view previous: Scene, view scene: Scene, index: i64) -> bool {
+    return previous.x(index) === scene.x(index) && previous.y(index) === scene.y(index)
+        && previous.width(index) === scene.width(index) && previous.height(index) === scene.height(index);
+}
+
+function sameSceneTransform(view previous: Scene, view scene: Scene, command: i64) -> bool {
+    const old = previous.transformIndex(command);
+    const current = scene.transformIndex(command);
+    return previous.transformA(old) === scene.transformA(current)
+        && previous.transformB(old) === scene.transformB(current) && previous.transformC(old) === scene.transformC(current)
+        && previous.transformD(old) === scene.transformD(current) && previous.transformX(old) === scene.transformX(current)
+        && previous.transformY(old) === scene.transformY(current);
+}
+
+function sameScenePaint(view previous: Scene, old: i64, view scene: Scene, current: i64) -> bool {
+    const kind = previous.paintKind(old);
+    if (kind !== scene.paintKind(current)) { return false; }
+    if (kind === PaintKind.Solid) { return previous.paintColor(old) === scene.paintColor(current); }
+    const stops = previous.paintStopCount(old);
+    if (stops !== scene.paintStopCount(current) || previous.paintX0(old) !== scene.paintX0(current)
+        || previous.paintY0(old) !== scene.paintY0(current) || previous.paintX1(old) !== scene.paintX1(current)
+        || previous.paintY1(old) !== scene.paintY1(current) || previous.paintRadius(old) !== scene.paintRadius(current)) {
+        return false;
+    }
+    let stop = 0;
+    while (stop < stops) {
+        if (previous.paintStopOffset(old, stop) !== scene.paintStopOffset(current, stop)
+            || previous.paintStopColor(old, stop) !== scene.paintStopColor(current, stop)) { return false; }
+        stop = stop + 1;
+    }
+    return true;
+}
+
+function sameSceneRun(view previous: Scene, old: i64, view scene: Scene, current: i64) -> bool {
+    const face = previous.runFacePath(old);
+    const count = previous.runGlyphCount(old);
+    if (count !== scene.runGlyphCount(current) || face !== scene.runFacePath(current)
+        || previous.runFaceIndex(old) !== scene.runFaceIndex(current) || previous.runSize(old) !== scene.runSize(current)
+        || !sameScenePaint(view previous, previous.runPaint(old), view scene, scene.runPaint(current))) { return false; }
+    if (byteLength(face) === 0 && (previous.runRequestedFamily(old) !== scene.runRequestedFamily(current)
+        || previous.runWeight(old) !== scene.runWeight(current) || previous.runItalic(old) !== scene.runItalic(current)
+        || previous.runLineHeight(old) !== scene.runLineHeight(current))) { return false; }
+    const oldFirst = previous.runFirstGlyph(old);
+    const currentFirst = scene.runFirstGlyph(current);
+    let offset = 0;
+    while (offset < count) {
+        const oldGlyph = oldFirst + offset;
+        const glyph = currentFirst + offset;
+        if (previous.glyphId(oldGlyph) !== scene.glyphId(glyph) || previous.glyphX(oldGlyph) !== scene.glyphX(glyph)
+            || previous.glyphY(oldGlyph) !== scene.glyphY(glyph)) { return false; }
+        offset = offset + 1;
+    }
+    return true;
+}
+
+// Text pixels depend on the resolved faces, run paints, glyph placements, and
+// line baselines. Storage indices can change when a neighboring label changes.
+function sameSceneText(view previous: Scene, view scene: Scene, command: i64) -> bool {
+    const old = previous.textIndex(command);
+    const current = scene.textIndex(command);
+    const lines = previous.textLineCount(old);
+    const runs = previous.textRunCount(old);
+    if (lines !== scene.textLineCount(current) || runs !== scene.textRunCount(current)) { return false; }
+    const oldFirstLine = previous.textFirstLine(old);
+    const firstLine = scene.textFirstLine(current);
+    const oldFirstGlyph = previous.textFirstGlyph(old);
+    const firstGlyph = scene.textFirstGlyph(current);
+    let offset = 0;
+    while (offset < lines) {
+        const oldLine = oldFirstLine + offset;
+        const line = firstLine + offset;
+        if (previous.lineFirstGlyph(oldLine) - oldFirstGlyph !== scene.lineFirstGlyph(line) - firstGlyph
+            || previous.lineGlyphCount(oldLine) !== scene.lineGlyphCount(line)
+            || previous.lineBaseline(oldLine) !== scene.lineBaseline(line)) { return false; }
+        offset = offset + 1;
+    }
+    const oldFirstRun = previous.textFirstRun(old);
+    const firstRun = scene.textFirstRun(current);
+    offset = 0;
+    while (offset < runs) {
+        const oldRun = oldFirstRun + offset;
+        const run = firstRun + offset;
+        if (previous.runFirstGlyph(oldRun) - oldFirstGlyph !== scene.runFirstGlyph(run) - firstGlyph
+            || !sameSceneRun(view previous, oldRun, view scene, run)) { return false; }
+        offset = offset + 1;
+    }
+    return true;
+}
+
+function sameSceneDrawing(view previous: Scene, view scene: Scene, command: i64, kind: SceneKind) -> bool {
+    if (!sameSceneBounds(view previous, view scene, command)) { return false; }
+    if (kind === SceneKind.DrawText) { return sameSceneText(view previous, view scene, command); }
+    if (!sameScenePaint(view previous, previous.paint(command), view scene, scene.paint(command))) { return false; }
+    if (kind === SceneKind.FillRoundedRect) {
+        return previous.roundedRectRadius(command) === scene.roundedRectRadius(command)
+            && previous.roundedRectInset(command) === scene.roundedRectInset(command);
+    }
+    if (kind === SceneKind.StrokeRect) {
+        const old = previous.strokeIndex(command);
+        const current = scene.strokeIndex(command);
+        return previous.strokeWidth(old) === scene.strokeWidth(current)
+            && previous.strokeJoin(old) === scene.strokeJoin(current)
+            && previous.strokeMiterLimit(old) === scene.strokeMiterLimit(current);
+    }
+    return true;
+}
+
 // Reuse working storage and coverage across frames. The font identity is
 // checked once per active face in each frame.
 export class SceneRasterizer {
@@ -1600,6 +1753,7 @@ export class SceneRasterizer {
     area: RasterArea;
     stroke: StrokeShape;
     caretBounds: ClipBox;
+    changedBounds: ClipBox;
     transforms: List<Affine>;
     transformStack: List<Affine>;
     previousTransforms: List<Affine>;
@@ -1617,6 +1771,7 @@ export class SceneRasterizer {
         self.area = new RasterArea();
         self.stroke = new StrokeShape();
         self.caretBounds = new ClipBox();
+        self.changedBounds = new ClipBox();
         self.transforms = new List<Affine> (maximumSceneCommands());
         self.transformStack = new List<Affine> (maximumSceneCommands());
         self.previousTransforms = new List<Affine> (maximumSceneCommands());
@@ -1777,6 +1932,100 @@ export class SceneRasterizer {
         }
     }
 
+    method includeChangedDrawing(use self, view scene: Scene, index: i64, kind: SceneKind,
+        transform: Affine, scale: RasterScale, view frame: PixelFrame) {
+        let left = self.clipStack.worldLeft();
+        let top = self.clipStack.worldTop();
+        let right = self.clipStack.worldRight();
+        let bottom = self.clipStack.worldBottom();
+        // General transforms change pixel coverage. The enclosing clip
+        // conservatively bounds changes in this case.
+        if (isTranslation(transform)) {
+            let halfStroke = 0;
+            if (kind === SceneKind.StrokeRect) { halfStroke = scene.strokeWidth(scene.strokeIndex(index)) / 2; }
+            const x = scene.x(index) + transform.x;
+            const y = scene.y(index) + transform.y;
+            left = maximum(left, x - halfStroke);
+            top = maximum(top, y - halfStroke);
+            right = minimum(right, x + scene.width(index) + halfStroke);
+            bottom = minimum(bottom, y + scene.height(index) + halfStroke);
+        }
+        left = maximum(0, left);
+        top = maximum(0, top);
+        if (left >= right || top >= bottom) { return; }
+        const unit = scale.bottom * 65536;
+        (use self.changedBounds).include(left * scale.top / unit, top * scale.top / unit,
+            minimum(frame.width(), (right * scale.top + unit - 1) / unit),
+            minimum(frame.height(), (bottom * scale.top + unit - 1) / unit));
+    }
+
+    method pushSceneClip(use self, view scene: Scene, index: i64, transform: Affine, scale: RasterScale) {
+        const left = scene.x(index);
+        const top = scene.y(index);
+        const right = left + scene.width(index);
+        const bottom = top + scene.height(index);
+        (use self.clipStack).push(left, top, right, bottom, transform, scale);
+        if (self.clipStack.isComplex()) {
+            (use self.clips).append(ClipRegion {
+                bounds: ClipBounds { left: left, top: top, right: right, bottom: bottom },
+                transform: transform, determinant: inverseDeterminant(transform)
+            });
+        }
+    }
+
+    method popSceneClip(use self) {
+        if (self.clipStack.isComplex()) {
+            const last = self.clips.length() - 1;
+            (use self.clips).removeAt(last);
+        }
+        (use self.clipStack).pop();
+    }
+
+    method collectChangedBounds(use self, view previous: Scene, view scene: Scene, view frame: PixelFrame,
+        logicalWidth: i64, logicalHeight: i64, scale: RasterScale) -> bool io {
+        if (!previous.ready() || previous.length() !== scene.length()
+            || previous.runCount() > 0 && !(use self).retainedFontsAreCurrent()) { return false; }
+        (use self.clipStack).reset(logicalWidth, logicalHeight);
+        (use self.clips).clear();
+        (use self.changedBounds).set(frame.width(), frame.height(), 0, 0);
+        const text = new TextDamage(frame.width(), frame.height());
+        let textReady = false;
+        const previousCaret = previous.textCaretCommand();
+        const caret = scene.textCaretCommand();
+        let index = 0;
+        while (index < scene.length()) {
+            const kind = scene.kind(index);
+            if (kind !== previous.kind(index)) { return false; }
+            if (kind === SceneKind.PushClip) {
+                if (!sameSceneBounds(view previous, view scene, index)) { return false; }
+                (use self).pushSceneClip(view scene, index, self.transforms.at(index), scale);
+            } else if (kind === SceneKind.PopClip) {
+                (use self).popSceneClip();
+            } else if (kind === SceneKind.PushTransform) {
+                if (!sameSceneTransform(view previous, view scene, index)) { return false; }
+            } else if (kind !== SceneKind.PopTransform && (!sameSceneDrawing(view previous, view scene, index, kind)
+                || previousCaret !== caret && (index === previousCaret || index === caret))) {
+                const transform = self.transforms.at(index);
+                if (kind === SceneKind.DrawText) {
+                    if (!textReady) {
+                        (use self.area).begin(scale.top, scale.bottom, 0, 0, frame.width(), frame.height());
+                        (use self.scratch).beginMasks(scale.top, scale.bottom);
+                        textReady = true;
+                    }
+                    (use self.area).placeText(transform, view self.clipStack, view self.clips);
+                    (use self).drawText(view previous, index, use text);
+                    (use self).drawText(view scene, index, use text);
+                } else {
+                    (use self).includeChangedDrawing(view previous, index, kind, transform, scale, view frame);
+                    (use self).includeChangedDrawing(view scene, index, kind, transform, scale, view frame);
+                }
+            }
+            index = index + 1;
+        }
+        text.includeIn(use self.changedBounds);
+        return true;
+    }
+
     method renderPrepared(use self, view scene: Scene, use frame: RasterSurface,
         logicalWidth: i64, logicalHeight: i64, reset: bool) io {
         const scale = self.area.scale();
@@ -1796,23 +2045,9 @@ export class SceneRasterizer {
             const kind = scene.kind(index);
             const transform = self.transforms.at(index);
             if (kind === SceneKind.PushClip) {
-                const clipLeft = scene.x(index);
-                const clipTop = scene.y(index);
-                const clipRight = clipLeft + scene.width(index);
-                const clipBottom = clipTop + scene.height(index);
-                (use self.clipStack).push(clipLeft, clipTop, clipRight, clipBottom, transform, scale);
-                if (self.clipStack.isComplex()) {
-                    (use self.clips).append(ClipRegion {
-                        bounds: ClipBounds { left: clipLeft, top: clipTop, right: clipRight, bottom: clipBottom },
-                        transform: transform, determinant: inverseDeterminant(transform)
-                    });
-                }
+                (use self).pushSceneClip(view scene, index, transform, scale);
             } else if (kind === SceneKind.PopClip) {
-                if (self.clipStack.isComplex()) {
-                    const last = self.clips.length() - 1;
-                    (use self.clips).removeAt(last);
-                }
-                (use self.clipStack).pop();
+                (use self).popSceneClip();
             } else if (kind === SceneKind.PushTransform || kind === SceneKind.PopTransform) {
                 // The preflight pass already selected the active matrix.
             } else if (kind === SceneKind.DrawText) {
@@ -1898,6 +2133,32 @@ export class SceneRasterizer {
         const reset = !startsWithBackground(view scene, logicalWidth, logicalHeight);
         (use self.area).begin(scaleTop, scaleBottom, left, top, right, bottom);
         (use self).renderPrepared(view scene, use frame, logicalWidth, logicalHeight, reset);
+    }
+
+    // The frame must contain the entire previous scene at this viewport and
+    // scale, drawn by this rasterizer. Return the pixels to publish, which can
+    // be empty. Unmatched scopes and stale fonts force a complete redraw.
+    public method redrawChanged(use self, view previous: Scene, view scene: Scene, use frame: PixelFrame,
+        logicalWidth: i64, logicalHeight: i64, scaleTop: i64, scaleBottom: i64) -> PixelRegion io {
+        const width = frame.width();
+        const height = frame.height();
+        (use self).prepareTransforms(view scene, logicalWidth, logicalHeight, scaleTop, scaleBottom, width, height);
+        const scale = RasterScale { top: scaleTop, bottom: scaleBottom };
+        let left = 0;
+        let top = 0;
+        let right = width;
+        let bottom = height;
+        if ((use self).collectChangedBounds(view previous, view scene, view frame, logicalWidth, logicalHeight, scale)) {
+            left = self.changedBounds.left();
+            top = self.changedBounds.top();
+            right = self.changedBounds.right();
+            bottom = self.changedBounds.bottom();
+            if (left >= right || top >= bottom) { return new PixelRegion(0, 0, 0, 0); }
+        }
+        const reset = !startsWithBackground(view scene, logicalWidth, logicalHeight);
+        (use self.area).begin(scaleTop, scaleBottom, left, top, right, bottom);
+        (use self).renderPrepared(view scene, use frame, logicalWidth, logicalHeight, reset);
+        return new PixelRegion(left, top, right, bottom);
     }
 }
 
