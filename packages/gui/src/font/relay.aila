@@ -1,0 +1,181 @@
+import { BinaryWriter } from "std/binary";
+import { appendBufferRange, bufferI64, bufferLength, clearBuffer, setBufferI64 } from "std/bytes";
+import { callBufferBytes } from "std/ffi-bytes";
+import { JobQueue, JobReceiver, JobSender } from "std/job-queue";
+import { monotonicMillis } from "std/time";
+
+function checkQueueStatus(code: i64) { if (code < 0) { throw code; } }
+
+function relayHeaderBytes() -> i64 { return 16; }
+
+// The request starts with capacity and sequence. The reply starts with result and sequence.
+// This end belongs to the layout task and can wait for the application's reply.
+export function exchangeFontPacket(request: i64, reply: i64, packetLimit: i64, timeoutMs: i64,
+    use input: Buffer<Byte>, use output: Buffer<Byte>, limit: i64, sequence: i64) -> i64 {
+    const length = bufferLength(use input);
+    if (length <= 0 || length > packetLimit || limit < 0 || limit > packetLimit || sequence <= 0) { throw -90; }
+    const sender = new JobSender(request, 1);
+    const receiver = new JobReceiver(reply);
+    const header = relayHeaderBytes();
+    const packet = Buffer.bytes(packetLimit + header);
+    const binary = new BinaryWriter(true);
+    binary.writeI64(use packet, limit);
+    binary.writeI64(use packet, sequence);
+    appendBufferRange(use packet, use input, 0, length);
+    const now = monotonicMillis();
+    checkQueueStatus(now);
+    const deadline = now + timeoutMs;
+    checkQueueStatus((use sender).sendFrom(use packet, deadline));
+    while (true) {
+        const received = receiver.receive(use packet, deadline);
+        checkQueueStatus(received);
+        if (received < header) { throw -74; }
+        const provenance = bufferI64(use packet, 8);
+        if (provenance <= 0 || provenance > sequence) { throw -74; }
+        if (provenance === sequence) {
+            const status = bufferI64(use packet, 0);
+            checkQueueStatus(status);
+            if (status > limit || received !== status + header) { throw -74; }
+            appendBufferRange(use output, use packet, header, status);
+            return status;
+        }
+        clearBuffer(use packet);
+    }
+    throw -5;
+}
+
+function disposeQueue(use queue: JobQueue) {
+    (use queue).close();
+    checkQueueStatus((use queue).dispose());
+}
+
+function openReplyQueue(use requests: JobQueue, capacity: i64) -> JobQueue {
+    try {
+        const replies = new JobQueue(1, capacity, 1, 0);
+        return give replies;
+    } catch (error) {
+        disposeQueue(use requests);
+        throw error;
+    }
+}
+
+// One application thread serves one layout task at a time.
+export class FontPacketRelay {
+    requests: JobQueue;
+    replies: JobQueue;
+    receiver: JobReceiver;
+    sender: JobSender;
+    request: Buffer<Byte>;
+    response: Buffer<Byte>;
+    binary: BinaryWriter;
+    alias: Bytes;
+    packetLimit: i64;
+    timeoutMs: i64;
+    closed: bool;
+    pending: bool;
+
+    init(packetLimit: i64, timeoutMs: i64) {
+        if (packetLimit < 1 || packetLimit > 1048560 || timeoutMs < 1 || timeoutMs > 600000) { throw -22; }
+        const capacity = packetLimit + relayHeaderBytes();
+        self.request = Buffer.bytes(capacity);
+        self.response = Buffer.bytes(capacity);
+        self.binary = new BinaryWriter(true);
+        self.alias = Bytes("font");
+        const requests = new JobQueue(1, capacity, 1, 0);
+        const replies = openReplyQueue(use requests, capacity);
+        try {
+            self.receiver = new JobReceiver(requests.id());
+            self.sender = new JobSender(replies.id(), 2);
+        } catch (error) {
+            disposeQueue(use requests);
+            disposeQueue(use replies);
+            throw error;
+        }
+        self.requests = give requests;
+        self.replies = give replies;
+        self.packetLimit = packetLimit;
+        self.timeoutMs = timeoutMs;
+        self.closed = false;
+        self.pending = false;
+    }
+
+    public method requestId(view self) -> i64 { return self.requests.id(); }
+    public method replyId(view self) -> i64 { return self.replies.id(); }
+    public method packetBytes(view self) -> i64 { return self.packetLimit; }
+    public method deadlineMilliseconds(view self) -> i64 { return self.timeoutMs; }
+
+    method nativeCall(use self, length: i64) -> i64 io {
+        const header = relayHeaderBytes();
+        if (length <= header) { return -74; }
+        const capacity = bufferI64(use self.request, 0);
+        if (capacity < 0 || capacity > self.packetLimit) { return -90; }
+        try { return callBufferBytes(self.alias, use self.request, header, length - header, use self.response, capacity); }
+        catch (error) { return error; }
+    }
+
+    method deliver(use self) -> bool io {
+        const status = (use self.sender).trySendFrom(use self.response);
+        if (status === -11) { return false; }
+        checkQueueStatus(status);
+        self.pending = false;
+        return true;
+    }
+
+    // Poll waits for neither a request nor space in the reply queue.
+    public method poll(use self, budget: i64) -> i64 io {
+        if (budget < 0) { throw -22; }
+        if (self.closed || budget === 0) { return 0; }
+        let count = 0;
+        if (self.pending) {
+            if (!(use self).deliver()) { return 0; }
+            count = 1;
+        }
+        while (count < budget) {
+            clearBuffer(use self.request);
+            const length = self.receiver.tryReceive(use self.request);
+            if (length === -11) { return count; }
+            checkQueueStatus(length);
+            if (length < relayHeaderBytes()) { throw -74; }
+            const sequence = bufferI64(use self.request, 8);
+            if (sequence <= 0) { throw -74; }
+            clearBuffer(use self.response);
+            self.binary.writeI64(use self.response, 0);
+            self.binary.writeI64(use self.response, sequence);
+            const reply = (use self).nativeCall(length);
+            if (reply < 0) {
+                clearBuffer(use self.response);
+                self.binary.writeI64(use self.response, reply);
+                self.binary.writeI64(use self.response, sequence);
+            } else { setBufferI64(use self.response, 0, reply); }
+            self.pending = true;
+            count = count + 1;
+            if (!(use self).deliver()) { return count; }
+        }
+        return count;
+    }
+
+    public method close(use self) io {
+        if (self.closed) { return; }
+        (use self.requests).close();
+        (use self.replies).close();
+        self.closed = true;
+        self.pending = false;
+        clearBuffer(use self.response);
+    }
+
+    // All clients must be joined before reusing the queue IDs.
+    public method resetAfterJoin(use self) io {
+        (use self).close();
+        (use self.receiver).rebindQueue((use self.requests).resetClosed());
+        (use self.sender).rebindQueue((use self.replies).resetClosed());
+        self.closed = false;
+        self.pending = false;
+    }
+
+    // Dispose after the task has been joined.
+    public method dispose(use self) io {
+        (use self).close();
+        checkQueueStatus((use self.requests).dispose());
+        checkQueueStatus((use self.replies).dispose());
+    }
+}

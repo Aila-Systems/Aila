@@ -1,0 +1,474 @@
+import { BinaryReader, BinaryWriter } from "std/binary";
+import { appendBufferRange, bufferI64, bufferLength, clearBuffer, close, fileByteLength, freeze,
+    openRead, readInto } from "std/bytes";
+import { JobQueue, JobReceiver, JobSender } from "std/job-queue";
+import { FileReader, Reader } from "std/stream";
+import { monotonicMillis } from "std/time";
+import { FontPacketRelay } from "gui";
+import { domSnapshotLimits, readHtmlDocumentSnapshot } from "../dom/document.aila";
+import { CssCascadedStyle } from "../style/cascade.aila";
+import { CssComputedStyles } from "../style/computed.aila";
+import { CssSheetStyles, CssStyleTracker } from "../style/restyle.aila";
+import { parseStyleSheet } from "../style/sheet.aila";
+import { WebBlockLayout, WebBoxKind } from "./block.aila";
+import { WebFontMeasurer } from "./fonts.aila";
+import { WebInlineLines } from "./inline.aila";
+import { finiteLayoutValue } from "./lengths.aila";
+import { writeLayoutSnapshot } from "./snapshot.aila";
+import { WebLayoutSnapshotReader } from "./snapshot-reader.aila";
+
+export enum WebLayoutStyleInput { Authored, Computed }
+
+record WebLayoutJobRequest {
+    domPath: Bytes; stylePath: Bytes; input: WebLayoutStyleInput; width: i64; height: f64;
+    reducedMotion: bool; id: i64; revision: i64;
+}
+
+export function webLayoutJobRequest(domPath: Bytes, stylePath: Bytes, input: WebLayoutStyleInput,
+    width: i64, height: f64, reducedMotion: bool, requestId: i64, revision: i64) -> WebLayoutJobRequest {
+    return WebLayoutJobRequest { domPath: domPath, stylePath: stylePath, input: input, width: width, height: height,
+        reducedMotion: reducedMotion, id: requestId, revision: revision };
+}
+
+record LayoutWorkerChannels {
+    fontRequests: i64; fontReplies: i64; fontLimit: i64; frame: i64; done: i64; cancellation: i64;
+    timeoutMs: i64; frameCapacity: i64; cssCapacity: i64;
+}
+
+function chunkBytes() -> i64 { return 16384; }
+function doneBytes() -> i64 { return 24; }
+function bootstrapBytes() -> i64 { return 120; }
+function checkStatus(status: i64) { if (status < 0) { throw status; } }
+
+function readStyles(path: Bytes, capacity: i64) -> Bytes {
+    const file = openRead(path);
+    const size = fileByteLength(use file);
+    if (size > u64(capacity)) { throw -27; }
+    const data = Buffer.bytes(i64(size));
+    let loaded = 0;
+    while (loaded < i64(size)) {
+        const bytes = readInto(use file, use data, i64(size) - loaded);
+        if (bytes <= 0) { throw -61; }
+        loaded = loaded + bytes;
+    }
+    if (fileByteLength(use file) !== size) { throw -116; }
+    checkStatus(close(give file));
+    return freeze(give data);
+}
+
+function allowWork(view watcher: JobReceiver, use scratch: Buffer<Byte>) {
+    const state = watcher.tryReceive(use scratch);
+    if (state === -32) { throw -125; }
+    if (state !== -11) { throw -74; }
+}
+
+function render(request: WebLayoutJobRequest, channels: LayoutWorkerChannels) -> i64 {
+    const watcher = new JobReceiver(channels.cancellation);
+    const signal = Buffer.bytes(0);
+    allowWork(view watcher, use signal);
+    const docFile = openRead(request.domPath);
+    const domSource = new FileReader(give docFile);
+    const limits = domSnapshotLimits(100000, 65536, 1048576, 4194304);
+    const document = readHtmlDocumentSnapshot(use domSource, limits);
+    checkStatus((use domSource).close());
+    if (document.styleRevision() !== request.revision) { throw -116; }
+    allowWork(view watcher, use signal);
+    const css = readStyles(request.stylePath, channels.cssCapacity);
+    const styles = new CssComputedStyles(document.count(), document.count() * 64);
+    if (request.input === WebLayoutStyleInput.Computed) {
+        const cssReader = new BinaryReader(css, true);
+        (use styles).readLayoutSnapshot(view document, use cssReader, request.width, request.reducedMotion);
+    } else {
+        const sheet = parseStyleSheet(css);
+        const sources = new CssSheetStyles(give sheet);
+        const cascade = new CssCascadedStyle(2048);
+        const tracker = new CssStyleTracker();
+        (use tracker).restyle(use styles, use cascade, view document, view sources, request.width, request.reducedMotion);
+    }
+    allowWork(view watcher, use signal);
+    const layout = new WebBlockLayout(document.count());
+    const lines = new WebInlineLines(document.count() * 4);
+    const fonts = new WebFontMeasurer();
+    (use fonts).useFontRelay(channels.fontRequests, channels.fontReplies, channels.fontLimit, channels.timeoutMs);
+    const status = (use layout).reflowWithText(view document, view styles, use fonts, use lines, f64(request.width), request.height);
+    allowWork(view watcher, use signal);
+    if (status !== WebBoxKind.Block && status !== WebBoxKind.None) { throw -95; }
+    const frame = Buffer.bytes(channels.frameCapacity);
+    writeLayoutSnapshot(view layout, view lines, use frame, request.id, channels.frameCapacity, status);
+    const sender = new JobSender(channels.frame, 1);
+    const chunk = Buffer.bytes(chunkBytes());
+    const length = bufferLength(use frame);
+    let offset = 0;
+    while (offset < length) {
+        allowWork(view watcher, use signal);
+        let count = length - offset;
+        if (count > chunkBytes()) { count = chunkBytes(); }
+        appendBufferRange(use chunk, use frame, offset, count);
+        const code = (use sender).sendFrom(use chunk, monotonicMillis() + channels.timeoutMs);
+        if (code === -32) { throw -125; }
+        checkStatus(code);
+        offset = offset + count;
+    }
+    return length;
+}
+
+function layoutTask(domPath: Bytes, stylePath: Bytes, bootstrapId: i64) -> i64 {
+    const receiver = new JobReceiver(bootstrapId);
+    const packet = Buffer.bytes(bootstrapBytes());
+    if (receiver.tryReceive(use packet) !== bootstrapBytes()) { throw -74; }
+    let input = WebLayoutStyleInput.Authored;
+    if (bufferI64(use packet, 0) === 1) { input = WebLayoutStyleInput.Computed; }
+    const request = webLayoutJobRequest(domPath, stylePath, input, bufferI64(use packet, 8),
+        f64FromBits(bufferI64(use packet, 16)), bufferI64(use packet, 24) === 1, bufferI64(use packet, 32), bufferI64(use packet, 40));
+    const channels = LayoutWorkerChannels { fontRequests: bufferI64(use packet, 48), fontReplies: bufferI64(use packet, 56),
+        fontLimit: bufferI64(use packet, 64), frame: bufferI64(use packet, 72), done: bufferI64(use packet, 80),
+        cancellation: bufferI64(use packet, 88), timeoutMs: bufferI64(use packet, 96), frameCapacity: bufferI64(use packet, 104),
+        cssCapacity: bufferI64(use packet, 112) };
+    const result = Buffer.bytes(doneBytes());
+    const binary = new BinaryWriter(true);
+    const sender = new JobSender(channels.done, 1);
+    let outcome = 0;
+    try { outcome = render(request, channels); }
+    catch (error) {
+        outcome = error;
+        if (outcome >= 0) { outcome = -5; }
+    }
+    binary.writeI64(use result, request.id);
+    binary.writeI64(use result, request.revision);
+    binary.writeI64(use result, outcome);
+    checkStatus((use sender).trySendFrom(use result));
+    return outcome;
+}
+
+class LayoutWorkerStage {
+    data: Buffer<Byte>;
+    offset: i64;
+
+    init(capacity: i64) {
+        self.data = Buffer.bytes(capacity);
+        self.offset = 0;
+    }
+
+    public method size(use self) -> i64 { return bufferLength(use self.data); }
+    public method clear(use self) {
+        clearBuffer(use self.data);
+        self.offset = 0;
+    }
+
+    public method receive(use self, view receiver: JobReceiver) -> i64 io {
+        return receiver.tryReceive(use self.data);
+    }
+
+    public method read(use self, use target: Buffer<Byte>, count: i64) -> i64 {
+        let available = (use self).size() - self.offset;
+        if (count < available) { available = count; }
+        appendBufferRange(use target, use self.data, self.offset, available);
+        self.offset = self.offset + available;
+        return available;
+    }
+}
+impl Reader for LayoutWorkerStage;
+
+export protocol WebLayoutJobControl {
+    method finished(view self) -> bool;
+    method poll(use self, fontBudget: i64, frameChunkBudget: i64) -> i64 io;
+    method cancel(use self) io;
+}
+
+export protocol WebLayoutEventLoop {
+    method run(use self, use job: WebLayoutJobControl, use front: WebLayoutSnapshotReader) io;
+    method isCurrent(view self, requestId: i64, revision: i64) -> bool;
+}
+
+function disposeLayoutQueue(use queue: JobQueue) {
+    (use queue).close();
+    checkStatus((use queue).dispose());
+}
+
+class ActiveWebLayoutJob {
+    fonts: FontPacketRelay;
+    frames: JobQueue;
+    completions: JobQueue;
+    cancellation: JobQueue;
+    bootstrap: JobQueue;
+    sendBootstrap: JobSender;
+    metadata: Buffer<Byte>;
+    binary: BinaryWriter;
+    receiveFrames: JobReceiver;
+    receiveCompletion: JobReceiver;
+    stage: LayoutWorkerStage;
+    completion: Buffer<Byte>;
+    frameCapacity: i64;
+    cssCapacity: i64;
+    fontLimit: i64;
+    timeoutMs: i64;
+    deadline: i64;
+    request: i64;
+    revision: i64;
+    status: i64;
+    stopped: bool;
+    done: bool;
+    stageComplete: bool;
+
+    init(frameCapacity: i64, cssCapacity: i64, fontLimit: i64, timeoutMs: i64) {
+        self.stage = new LayoutWorkerStage(frameCapacity);
+        self.completion = Buffer.bytes(doneBytes());
+        self.metadata = Buffer.bytes(bootstrapBytes());
+        self.binary = new BinaryWriter(true);
+        const frames = new JobQueue(1, chunkBytes(), 1, 0);
+        // These registrations need explicit retirement if a later allocation fails.
+        try {
+            const completed = new JobQueue(1, doneBytes(), 1, 0);
+            try {
+                const cancellation = new JobQueue(1, 0, 1, 0);
+                try {
+                    const bootstrap = new JobQueue(1, bootstrapBytes(), 1, 0);
+                    try {
+                        self.receiveFrames = new JobReceiver(frames.id());
+                        self.receiveCompletion = new JobReceiver(completed.id());
+                        self.sendBootstrap = new JobSender(bootstrap.id(), 1);
+                        self.fonts = new FontPacketRelay(fontLimit, timeoutMs);
+                    } catch (error) {
+                        disposeLayoutQueue(use bootstrap);
+                        throw error;
+                    }
+                    self.bootstrap = give bootstrap;
+                } catch (error) {
+                    disposeLayoutQueue(use cancellation);
+                    throw error;
+                }
+                self.cancellation = give cancellation;
+            } catch (error) {
+                disposeLayoutQueue(use completed);
+                throw error;
+            }
+            self.completions = give completed;
+        } catch (error) {
+            disposeLayoutQueue(use frames);
+            throw error;
+        }
+        self.frames = give frames;
+        self.frameCapacity = frameCapacity;
+        self.cssCapacity = cssCapacity;
+        self.fontLimit = fontLimit;
+        self.timeoutMs = timeoutMs;
+        self.deadline = 0;
+        self.request = -1;
+        self.revision = -1;
+        self.status = -11;
+        self.stopped = false;
+        self.done = false;
+        self.stageComplete = false;
+    }
+
+    public method begin(use self, input: WebLayoutStyleInput, width: i64, height: f64, reducedMotion: bool,
+        request: i64, revision: i64) -> i64 io {
+        self.deadline = monotonicMillis() + self.timeoutMs;
+        self.request = request;
+        self.revision = revision;
+        self.status = -11;
+        self.stopped = false;
+        self.done = false;
+        self.stageComplete = false;
+        clearBuffer(use self.metadata);
+        self.binary.writeI64(use self.metadata, input === WebLayoutStyleInput.Computed);
+        self.binary.writeI64(use self.metadata, width);
+        self.binary.writeI64(use self.metadata, f64Bits(height));
+        self.binary.writeI64(use self.metadata, reducedMotion);
+        self.binary.writeI64(use self.metadata, request);
+        self.binary.writeI64(use self.metadata, revision);
+        self.binary.writeI64(use self.metadata, self.fonts.requestId());
+        self.binary.writeI64(use self.metadata, self.fonts.replyId());
+        self.binary.writeI64(use self.metadata, self.fontLimit);
+        self.binary.writeI64(use self.metadata, self.frames.id());
+        self.binary.writeI64(use self.metadata, self.completions.id());
+        self.binary.writeI64(use self.metadata, self.cancellation.id());
+        self.binary.writeI64(use self.metadata, self.timeoutMs);
+        self.binary.writeI64(use self.metadata, self.frameCapacity);
+        self.binary.writeI64(use self.metadata, self.cssCapacity);
+        checkStatus((use self.sendBootstrap).trySendFrom(use self.metadata));
+        return self.bootstrap.id();
+    }
+
+    public method finished(view self) -> bool {
+        return self.done && (self.stopped || self.status <= 0 || self.stageComplete);
+    }
+
+    // Closing the work queues wakes a task waiting for a font reply or frame capacity.
+    // CPU-only layout steps observe cancellation at their next cooperative check.
+    public method cancel(use self) io {
+        if (self.stopped) { return; }
+        (use self.cancellation).close();
+        (use self.fonts).close();
+        (use self.frames).close();
+        self.stopped = true;
+    }
+
+    // Returns the number of font replies, frame chunks and completion messages serviced.
+    public method poll(use self, fontBudget: i64, frameChunkBudget: i64) -> i64 io {
+        if (fontBudget < 0 || frameChunkBudget < 0) { throw -22; }
+        if (self.finished()) { return 0; }
+        let progress = 0;
+        if (!self.stopped) {
+            progress = (use self.fonts).poll(fontBudget);
+            let chunks = 0;
+            while (chunks < frameChunkBudget) {
+                const size = (use self.stage).receive(view self.receiveFrames);
+                if (size === -11) { break; }
+                checkStatus(size);
+                if (size === 0) { throw -74; }
+                chunks = chunks + 1;
+            }
+            progress = progress + chunks;
+        }
+        if (!self.done) {
+            clearBuffer(use self.completion);
+            const length = self.receiveCompletion.tryReceive(use self.completion);
+            if (length !== -11) {
+                checkStatus(length);
+                if (length !== doneBytes() || bufferI64(use self.completion, 0) !== self.request
+                    || bufferI64(use self.completion, 8) !== self.revision) { throw -116; }
+                const status = bufferI64(use self.completion, 16);
+                if (status === 0 || status > self.frameCapacity) { throw -74; }
+                self.status = status;
+                self.done = true;
+                progress = progress + 1;
+            }
+        }
+        if (self.done && self.status > 0) {
+            const size = (use self.stage).size();
+            if (size > self.status) { throw -74; }
+            self.stageComplete = size === self.status;
+        }
+        const now = monotonicMillis();
+        if (progress > 0) { self.deadline = now + self.timeoutMs; }
+        if (!self.finished() && now >= self.deadline) {
+            (use self).cancel();
+            self.status = -110;
+            self.done = true;
+        }
+        return progress;
+    }
+
+    public method publish(use self, outcome: i64, use front: WebLayoutSnapshotReader,
+        view eventLoop: WebLayoutEventLoop) -> i64 io {
+        if (self.stopped) {
+            if (self.status === -110) { return -110; }
+            return -125;
+        }
+        if (!self.finished() || self.status !== outcome) { return -74; }
+        if (outcome < 0) { return outcome; }
+        if (!eventLoop.isCurrent(self.request, self.revision)) { return -116; }
+        if (!(use front).install(use self.stage, outcome, self.request, self.revision)) { return -74; }
+        return outcome;
+    }
+
+    // Called after join. Reset queue slots and the staging cursor without replacing buffers.
+    public method reset(use self) io {
+        (use self.fonts).resetAfterJoin();
+        (use self.frames).close();
+        (use self.cancellation).close();
+        (use self.completions).close();
+        (use self.bootstrap).close();
+        (use self.receiveFrames).rebindQueue((use self.frames).resetClosed());
+        (use self.cancellation).resetClosed();
+        (use self.receiveCompletion).rebindQueue((use self.completions).resetClosed());
+        (use self.sendBootstrap).rebindQueue((use self.bootstrap).resetClosed());
+        (use self.stage).clear();
+    }
+
+    public method dispose(use self) io {
+        (use self.fonts).dispose();
+        disposeLayoutQueue(use self.frames);
+        disposeLayoutQueue(use self.cancellation);
+        disposeLayoutQueue(use self.completions);
+        disposeLayoutQueue(use self.bootstrap);
+    }
+}
+impl WebLayoutJobControl for ActiveWebLayoutJob;
+
+// A reusable dispatcher. Staging and all six queues live until the dispatcher is disposed.
+export class WebLayoutWorker {
+    job: ActiveWebLayoutJob;
+    domPath: Bytes;
+    stylePath: Bytes;
+    input: WebLayoutStyleInput;
+    active: bool;
+    disposed: bool;
+
+    init(frameCapacity: i64, cssCapacity: i64, fontPacketLimit: i64, timeoutMs: i64) {
+        if (frameCapacity < 240 || frameCapacity > 4294967295i64
+            || cssCapacity < 0 || cssCapacity > 4294967295i64
+            || fontPacketLimit < 1 || fontPacketLimit > 1048560 || timeoutMs < 1 || timeoutMs > 600000) { throw -22; }
+        self.job = new ActiveWebLayoutJob(frameCapacity, cssCapacity, fontPacketLimit, timeoutMs);
+        self.domPath = Bytes("");
+        self.stylePath = Bytes("");
+        self.input = WebLayoutStyleInput.Authored;
+        self.active = false;
+        self.disposed = false;
+    }
+
+    public method setSources(use self, domPath: Bytes, stylePath: Bytes, input: WebLayoutStyleInput) {
+        if (self.active || self.disposed) { throw -16; }
+        self.domPath = domPath;
+        self.stylePath = stylePath;
+        self.input = input;
+    }
+
+    method scoped(use self, width: i64, height: f64, reducedMotion: bool, requestId: i64, revision: i64,
+        use front: WebLayoutSnapshotReader, use eventLoop: WebLayoutEventLoop) -> i64 io {
+        const bootstrap = (use self.job).begin(self.input, width, height, reducedMotion, requestId, revision);
+        let outcome = 0;
+        let callbackFailed = false;
+        let callbackError = 0;
+        match spawn layoutTask(self.domPath, self.stylePath, bootstrap) {
+            Started(task) {
+                try { (use eventLoop).run(use self.job, use front); }
+                catch (error) {
+                    callbackFailed = true;
+                    callbackError = error;
+                }
+                if (!self.job.finished() || callbackFailed) { (use self.job).cancel(); }
+                outcome = join(give task);
+                if (!callbackFailed) { outcome = (use self.job).publish(outcome, use front, view eventLoop); }
+            }
+            NotStarted(error) { outcome = error; }
+        }
+        if (callbackFailed) { throw callbackError; }
+        return outcome;
+    }
+
+    // This call owns the lexical Task. The callback runs the application's event loop.
+    // Returning early cancels publication and joins the task before returning to the caller.
+    public method runPrepared(use self, width: i64, height: f64, reducedMotion: bool, requestId: i64, revision: i64,
+        use front: WebLayoutSnapshotReader, use eventLoop: WebLayoutEventLoop) -> i64 io {
+        if (self.active || self.disposed) { return -16; }
+        if (requestId < 0 || revision < 0 || width < 0 || height < 0.0 || !finiteLayoutValue(height)) { return -22; }
+        self.active = true;
+        let outcome = 0;
+        try { outcome = (use self).scoped(width, height, reducedMotion, requestId, revision, use front, use eventLoop); }
+        catch (error) {
+            self.active = false;
+            (use self.job).reset();
+            throw error;
+        }
+        self.active = false;
+        (use self.job).reset();
+        return outcome;
+    }
+
+    public method runWebLayoutJob(use self, request: WebLayoutJobRequest, use front: WebLayoutSnapshotReader,
+        use eventLoop: WebLayoutEventLoop) -> i64 io {
+        if (self.active || self.disposed) { return -16; }
+        (use self).setSources(request.domPath, request.stylePath, request.input);
+        return (use self).runPrepared(request.width, request.height, request.reducedMotion, request.id, request.revision,
+            use front, use eventLoop);
+    }
+
+    public method dispose(use self) io {
+        if (self.active) { throw -16; }
+        if (self.disposed) { return; }
+        (use self.job).dispose();
+        self.disposed = true;
+    }
+}
