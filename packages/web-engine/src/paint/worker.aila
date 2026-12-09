@@ -3,7 +3,7 @@ import { bufferI64, clearBuffer, close } from "std/bytes";
 import { JobQueue, JobReceiver, JobSender } from "std/job-queue";
 import { FileWriter } from "std/stream";
 import { monotonicMillis } from "std/time";
-import { FontPacketRelay, PixelFrame, Scene, SceneRasterizer } from "gui";
+import { FontPacketRelay, GpuFrameCommands, PixelFrame, Scene, SceneRasterizer } from "gui";
 import { DomDocument, HtmlDocument, domSnapshotLimits, readHtmlDocumentSnapshot } from "../dom/document.aila";
 import { WebBlockLayout, WebBoxKind } from "../layout/block.aila";
 import { WebFontMeasurer } from "../layout/fonts.aila";
@@ -15,12 +15,13 @@ import { CssComputedStyles } from "../style/computed.aila";
 import { CssSheetStyles, CssStyleTracker } from "../style/restyle.aila";
 import { parseStyleSheet } from "../style/sheet.aila";
 import { WebPaintFrameWriter } from "./frame-stream.aila";
+import { WebPaintGpuFrameWriter } from "./gpu-frame-stream.aila";
 import { validPaintHitCapacity } from "./hit-map.aila";
 import { WebScenePainter } from "./scene.aila";
 
 function fontCapacity() -> i64 { return 131072; }
 function timeoutMillis() -> i64 { return 10000; }
-function bootstrapSize() -> i64 { return 176; }
+function bootstrapSize() -> i64 { return 184; }
 function completionSize() -> i64 { return 56; }
 
 function checkStatus(status: i64) { if (status < 0) { throw status; } }
@@ -35,7 +36,7 @@ record PaintJob {
     epoch: i64; revision: i64; id: i64;
     width: i64; height: i64; pixelWidth: i64; pixelHeight: i64; scaleTop: i64; scaleBottom: i64;
     scrollNode: i64; scrollY: f64; reveal: i64; heading: i64;
-    fontRequests: i64; fontReplies: i64; completion: i64; fragments: i64; hitCapacity: i64;
+    fontRequests: i64; fontReplies: i64; completion: i64; fragments: i64; hitCapacity: i64; gpu: bool;
 }
 
 record PaintOutcome { bytes: i64; scrollY: f64; layoutMillis: i64; sceneMillis: i64; rasterMillis: i64; }
@@ -84,11 +85,20 @@ function paintDocument(view document: HtmlDocument, css: Bytes, generations: Byt
     const sceneEnd = monotonicMillis();
     const raster = new SceneRasterizer();
     (use raster).useFontRelay(job.fontRequests, job.fontReplies, fontCapacity(), timeoutMillis());
+    const identity = new WorkerLayoutIdentity(job.epoch, job.revision, nodes, generations);
+    if (job.gpu) {
+        const frame = new GpuFrameCommands(job.pixelWidth, job.pixelHeight);
+        if (!(use raster).drawCommands(view scene, use frame, job.width, job.height, job.scaleTop, job.scaleBottom)) { throw -95; }
+        const rasterEnd = monotonicMillis();
+        const writer = new WebPaintGpuFrameWriter(job.hitCapacity);
+        const bytes = (use writer).write(use output, use frame, view painter, view identity, job.id);
+        return PaintOutcome { bytes: bytes, scrollY: scrollY, layoutMillis: layoutEnd - layoutStart,
+            sceneMillis: sceneEnd - layoutEnd, rasterMillis: rasterEnd - sceneEnd };
+    }
     const frame = new PixelFrame(job.pixelWidth, job.pixelHeight);
     (use frame).trackRgbaExtent();
     (use raster).drawInto(view scene, use frame, job.width, job.height, job.scaleTop, job.scaleBottom);
     const rasterEnd = monotonicMillis();
-    const identity = new WorkerLayoutIdentity(job.epoch, job.revision, nodes, generations);
     const writer = new WebPaintFrameWriter(job.hitCapacity);
     const bytes = (use writer).write(use output, use frame, view painter, view identity, job.id);
     return PaintOutcome { bytes: bytes, scrollY: scrollY, layoutMillis: layoutEnd - layoutStart,
@@ -124,7 +134,7 @@ function paintTask(take output: File, bootstrap: i64) -> i64 {
         scaleTop: bufferI64(use input, 88), scaleBottom: bufferI64(use input, 96), scrollNode: bufferI64(use input, 104),
         scrollY: f64FromBits(bufferI64(use input, 112)), reveal: bufferI64(use input, 120), heading: bufferI64(use input, 128),
         fontRequests: bufferI64(use input, 136), fontReplies: bufferI64(use input, 144), completion: bufferI64(use input, 152),
-        fragments: bufferI64(use input, 160), hitCapacity: bufferI64(use input, 168) };
+        fragments: bufferI64(use input, 160), hitCapacity: bufferI64(use input, 168), gpu: bufferI64(use input, 176) === 1 };
     let result = PaintOutcome { bytes: -5, scrollY: 0.0, layoutMillis: 0, sceneMillis: 0, rasterMillis: 0 };
     try { result = paintInput(job, give output); }
     catch (error) { result = PaintOutcome { bytes: error, scrollY: 0.0, layoutMillis: 0, sceneMillis: 0, rasterMillis: 0 }; }
@@ -233,7 +243,7 @@ export class WebPaintWorker {
         self.heading = heading;
     }
 
-    method begin(use self, id: i64) io {
+    method begin(use self, id: i64, gpu: bool) io {
         if (id < 0 || self.epoch <= 0 || self.width < 1) { throw -22; }
         clearBuffer(use self.request);
         clearBuffer(use self.result);
@@ -259,6 +269,9 @@ export class WebPaintWorker {
         (view self.binary).writeI64(use self.request, self.completion.id());
         (view self.binary).writeI64(use self.request, self.fragments);
         (view self.binary).writeI64(use self.request, self.hitCapacity);
+        let mode = 0;
+        if (gpu) { mode = 1; }
+        (view self.binary).writeI64(use self.request, mode);
         checkStatus((use self.sendBootstrap).trySendFrom(use self.request));
     }
 
@@ -308,15 +321,25 @@ export class WebPaintWorker {
         (use self.receiveCompletion).rebindQueue((use self.completion).resetClosed());
     }
 
-    public method writeFrame(use self, take file: File, id: i64) -> i64 io {
+    method writeFile(use self, take file: File, id: i64, gpu: bool) -> i64 io {
         if (self.disposed) { throw -9; }
         let bytes = 0;
         try {
-            (use self).begin(id);
+            (use self).begin(id, gpu);
             bytes = (use self).run(give file, id);
         } catch (error) { (use self).reset(); throw error; }
         (use self).reset();
         return bytes;
+    }
+
+    public method writeFrame(use self, take file: File, id: i64) -> i64 io {
+        return (use self).writeFile(give file, id, false);
+    }
+
+    // A renderer or caller may retry the same staged document with writeFrame
+    // when the GPU target is unsupported or the native context is unavailable.
+    public method writeGpuFrame(use self, take file: File, id: i64) -> i64 io {
+        return (use self).writeFile(give file, id, true);
     }
 
     public method scrollPosition(use self) -> f64 { return f64FromBits(bufferI64(use self.result, 24)); }
