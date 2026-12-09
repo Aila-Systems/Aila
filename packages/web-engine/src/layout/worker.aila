@@ -5,7 +5,7 @@ import { JobQueue, JobReceiver, JobSender } from "std/job-queue";
 import { FileReader, Reader } from "std/stream";
 import { monotonicMillis } from "std/time";
 import { FontPacketRelay } from "gui";
-import { domSnapshotLimits, readHtmlDocumentSnapshot } from "../dom/document.aila";
+import { HtmlDocument, domSnapshotLimits, readHtmlDocumentSnapshot } from "../dom/document.aila";
 import { CssCascadedStyle } from "../style/cascade.aila";
 import { CssComputedStyles } from "../style/computed.aila";
 import { CssSheetStyles, CssStyleTracker } from "../style/restyle.aila";
@@ -16,6 +16,7 @@ import { WebInlineLines } from "./inline.aila";
 import { finiteLayoutValue } from "./lengths.aila";
 import { writeLayoutSnapshot } from "./snapshot.aila";
 import { WebLayoutSnapshotReader } from "./snapshot-reader.aila";
+import { LayoutInputReader, LayoutWorkerInput, layoutInputDomCapacity } from "./worker-input.aila";
 
 export enum WebLayoutStyleInput { Authored, Computed }
 
@@ -33,11 +34,12 @@ export function webLayoutJobRequest(domPath: Bytes, stylePath: Bytes, input: Web
 record LayoutWorkerChannels {
     fontRequests: i64; fontReplies: i64; fontLimit: i64; frame: i64; done: i64; cancellation: i64;
     timeoutMs: i64; frameCapacity: i64; cssCapacity: i64;
+    inputQueue: i64; domBytes: i64; cssBytes: i64;
 }
 
 function chunkBytes() -> i64 { return 16384; }
 function doneBytes() -> i64 { return 24; }
-function bootstrapBytes() -> i64 { return 120; }
+function bootstrapBytes() -> i64 { return 144; }
 function checkStatus(status: i64) { if (status < 0) { throw status; } }
 
 function readStyles(path: Bytes, capacity: i64) -> Bytes {
@@ -62,18 +64,9 @@ function allowWork(view watcher: JobReceiver, use scratch: Buffer<Byte>) {
     if (state !== -11) { throw -74; }
 }
 
-function render(request: WebLayoutJobRequest, channels: LayoutWorkerChannels) -> i64 {
-    const watcher = new JobReceiver(channels.cancellation);
-    const signal = Buffer.bytes(0);
+function renderDocument(view document: HtmlDocument, css: Bytes, request: WebLayoutJobRequest,
+    channels: LayoutWorkerChannels, view watcher: JobReceiver, use signal: Buffer<Byte>) -> i64 {
     allowWork(view watcher, use signal);
-    const docFile = openRead(request.domPath);
-    const domSource = new FileReader(give docFile);
-    const limits = domSnapshotLimits(100000, 65536, 1048576, 4194304);
-    const document = readHtmlDocumentSnapshot(use domSource, limits);
-    checkStatus((use domSource).close());
-    if (document.styleRevision() !== request.revision) { throw -116; }
-    allowWork(view watcher, use signal);
-    const css = readStyles(request.stylePath, channels.cssCapacity);
     const styles = new CssComputedStyles(document.count(), document.count() * 64);
     if (request.input === WebLayoutStyleInput.Computed) {
         const cssReader = new BinaryReader(css, true);
@@ -112,6 +105,30 @@ function render(request: WebLayoutJobRequest, channels: LayoutWorkerChannels) ->
     return length;
 }
 
+function render(request: WebLayoutJobRequest, channels: LayoutWorkerChannels) -> i64 {
+    const watcher = new JobReceiver(channels.cancellation);
+    const signal = Buffer.bytes(0);
+    const limits = domSnapshotLimits(100000, 65536, 1048576, layoutInputDomCapacity());
+    allowWork(view watcher, use signal);
+    if (channels.inputQueue > 0) {
+        const input = new LayoutInputReader(channels.inputQueue, channels.timeoutMs, channels.domBytes);
+        const document = readHtmlDocumentSnapshot(use input, limits);
+        if (document.styleRevision() !== request.revision) { throw -116; }
+        allowWork(view watcher, use signal);
+        const css = (use input).readCss(channels.cssBytes, channels.cssCapacity);
+        return renderDocument(view document, css, request, channels, view watcher, use signal);
+    }
+
+    const docFile = openRead(request.domPath);
+    const domSource = new FileReader(give docFile);
+    const document = readHtmlDocumentSnapshot(use domSource, limits);
+    checkStatus((use domSource).close());
+    if (document.styleRevision() !== request.revision) { throw -116; }
+    allowWork(view watcher, use signal);
+    const css = readStyles(request.stylePath, channels.cssCapacity);
+    return renderDocument(view document, css, request, channels, view watcher, use signal);
+}
+
 function layoutTask(domPath: Bytes, stylePath: Bytes, bootstrapId: i64) -> i64 {
     const receiver = new JobReceiver(bootstrapId);
     const packet = Buffer.bytes(bootstrapBytes());
@@ -123,7 +140,8 @@ function layoutTask(domPath: Bytes, stylePath: Bytes, bootstrapId: i64) -> i64 {
     const channels = LayoutWorkerChannels { fontRequests: bufferI64(use packet, 48), fontReplies: bufferI64(use packet, 56),
         fontLimit: bufferI64(use packet, 64), frame: bufferI64(use packet, 72), done: bufferI64(use packet, 80),
         cancellation: bufferI64(use packet, 88), timeoutMs: bufferI64(use packet, 96), frameCapacity: bufferI64(use packet, 104),
-        cssCapacity: bufferI64(use packet, 112) };
+        cssCapacity: bufferI64(use packet, 112),
+        inputQueue: bufferI64(use packet, 120), domBytes: bufferI64(use packet, 128), cssBytes: bufferI64(use packet, 136) };
     const result = Buffer.bytes(doneBytes());
     const binary = new BinaryWriter(true);
     const sender = new JobSender(channels.done, 1);
@@ -187,6 +205,7 @@ function disposeLayoutQueue(use queue: JobQueue) {
 
 class ActiveWebLayoutJob {
     fonts: FontPacketRelay;
+    memoryInput: LayoutWorkerInput;
     frames: JobQueue;
     completions: JobQueue;
     cancellation: JobQueue;
@@ -227,7 +246,10 @@ class ActiveWebLayoutJob {
                         self.receiveFrames = new JobReceiver(frames.id());
                         self.receiveCompletion = new JobReceiver(completed.id());
                         self.sendBootstrap = new JobSender(bootstrap.id(), 1);
-                        self.fonts = new FontPacketRelay(fontLimit, timeoutMs);
+                        const memoryInput = new LayoutWorkerInput(cssCapacity);
+                        try { self.fonts = new FontPacketRelay(fontLimit, timeoutMs); }
+                        catch (error) { (use memoryInput).dispose(); throw error; }
+                        self.memoryInput = give memoryInput;
                     } catch (error) {
                         disposeLayoutQueue(use bootstrap);
                         throw error;
@@ -261,8 +283,25 @@ class ActiveWebLayoutJob {
         self.stageComplete = false;
     }
 
+    public method stageAuthored(use self, view document: HtmlDocument, css: Bytes) io {
+        (use self.memoryInput).stageAuthored(view document, css);
+    }
+
+    public method stageComputed(use self, view document: HtmlDocument, view styles: CssComputedStyles,
+        view tracker: CssStyleTracker) io {
+        (use self.memoryInput).stageComputed(view document, view styles, view tracker);
+    }
+
     public method begin(use self, input: WebLayoutStyleInput, width: i64, height: f64, reducedMotion: bool,
-        request: i64, revision: i64) -> i64 io {
+        request: i64, revision: i64, memoryInput: bool) -> i64 io {
+        let inputQueue = 0;
+        let domBytes = 0;
+        let cssBytes = 0;
+        if (memoryInput) {
+            inputQueue = (use self.memoryInput).begin(revision);
+            domBytes = (use self.memoryInput).domLength();
+            cssBytes = (use self.memoryInput).cssLength();
+        }
         self.deadline = monotonicMillis() + self.timeoutMs;
         self.request = request;
         self.revision = revision;
@@ -286,6 +325,9 @@ class ActiveWebLayoutJob {
         self.binary.writeI64(use self.metadata, self.timeoutMs);
         self.binary.writeI64(use self.metadata, self.frameCapacity);
         self.binary.writeI64(use self.metadata, self.cssCapacity);
+        self.binary.writeI64(use self.metadata, inputQueue);
+        self.binary.writeI64(use self.metadata, domBytes);
+        self.binary.writeI64(use self.metadata, cssBytes);
         checkStatus((use self.sendBootstrap).trySendFrom(use self.metadata));
         return self.bootstrap.id();
     }
@@ -299,6 +341,7 @@ class ActiveWebLayoutJob {
     public method cancel(use self) io {
         if (self.stopped) { return; }
         (use self.cancellation).close();
+        (use self.memoryInput).cancel();
         (use self.fonts).close();
         (use self.frames).close();
         self.stopped = true;
@@ -335,6 +378,9 @@ class ActiveWebLayoutJob {
                 progress = progress + 1;
             }
         }
+        if (!self.stopped && !self.done && frameChunkBudget > 0) {
+            progress = progress + (use self.memoryInput).poll();
+        }
         if (self.done && self.status > 0) {
             const size = (use self.stage).size();
             if (size > self.status) { throw -74; }
@@ -366,6 +412,7 @@ class ActiveWebLayoutJob {
     // Called after join. Reset queue slots and the staging cursor without replacing buffers.
     public method reset(use self) io {
         (use self.fonts).resetAfterJoin();
+        (use self.memoryInput).reset();
         (use self.frames).close();
         (use self.cancellation).close();
         (use self.completions).close();
@@ -379,6 +426,7 @@ class ActiveWebLayoutJob {
 
     public method dispose(use self) io {
         (use self.fonts).dispose();
+        (use self.memoryInput).dispose();
         disposeLayoutQueue(use self.frames);
         disposeLayoutQueue(use self.cancellation);
         disposeLayoutQueue(use self.completions);
@@ -387,12 +435,14 @@ class ActiveWebLayoutJob {
 }
 impl WebLayoutJobControl for ActiveWebLayoutJob;
 
-// A reusable dispatcher. Staging and all six queues live until the dispatcher is disposed.
+// A reusable dispatcher. Staging and queue storage live until the dispatcher is disposed.
 export class WebLayoutWorker {
     job: ActiveWebLayoutJob;
+    emptyPath: Bytes;
     domPath: Bytes;
     stylePath: Bytes;
     input: WebLayoutStyleInput;
+    memoryInput: bool;
     active: bool;
     disposed: bool;
 
@@ -400,10 +450,13 @@ export class WebLayoutWorker {
         if (frameCapacity < 240 || frameCapacity > 4294967295i64
             || cssCapacity < 0 || cssCapacity > 4294967295i64
             || fontPacketLimit < 1 || fontPacketLimit > 1048560 || timeoutMs < 1 || timeoutMs > 600000) { throw -22; }
+        const emptyPath = Bytes("");
+        self.emptyPath = emptyPath;
+        self.domPath = emptyPath;
+        self.stylePath = emptyPath;
         self.job = new ActiveWebLayoutJob(frameCapacity, cssCapacity, fontPacketLimit, timeoutMs);
-        self.domPath = Bytes("");
-        self.stylePath = Bytes("");
         self.input = WebLayoutStyleInput.Authored;
+        self.memoryInput = false;
         self.active = false;
         self.disposed = false;
     }
@@ -413,11 +466,35 @@ export class WebLayoutWorker {
         self.domPath = domPath;
         self.stylePath = stylePath;
         self.input = input;
+        self.memoryInput = false;
+    }
+
+    // Serialize a live DOM revision and retain it across viewport-only requests.
+    public method setMemorySources(use self, view document: HtmlDocument, css: Bytes) io {
+        if (self.active || self.disposed) { throw -16; }
+        self.memoryInput = true;
+        self.domPath = self.emptyPath;
+        self.stylePath = self.emptyPath;
+        self.input = WebLayoutStyleInput.Authored;
+        (use self.job).stageAuthored(view document, css);
+    }
+
+    // The tracker must have completed its restyle for the requested viewport options.
+    public method setMemoryComputedSources(use self, view document: HtmlDocument, view styles: CssComputedStyles,
+        view tracker: CssStyleTracker) io {
+        if (self.active || self.disposed) { throw -16; }
+        self.memoryInput = true;
+        self.domPath = self.emptyPath;
+        self.stylePath = self.emptyPath;
+        self.input = WebLayoutStyleInput.Computed;
+        (use self.job).stageComputed(view document, view styles, view tracker);
     }
 
     method scoped(use self, width: i64, height: f64, reducedMotion: bool, requestId: i64, revision: i64,
         use front: WebLayoutSnapshotReader, use eventLoop: WebLayoutEventLoop) -> i64 io {
-        const bootstrap = (use self.job).begin(self.input, width, height, reducedMotion, requestId, revision);
+        let bootstrap = 0;
+        try { bootstrap = (use self.job).begin(self.input, width, height, reducedMotion, requestId, revision, self.memoryInput); }
+        catch (error) { if (error === -116) { return error; } throw error; }
         let outcome = 0;
         let callbackFailed = false;
         let callbackError = 0;

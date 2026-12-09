@@ -1,0 +1,200 @@
+import { BinaryWriter } from "std/binary";
+import { appendBufferRange, appendBytes, bufferLength, bufferRemaining, byteLength, clearBuffer, freeze } from "std/bytes";
+import { JobQueue, JobReceiver, JobSender } from "std/job-queue";
+import { Reader, Writer } from "std/stream";
+import { monotonicMillis } from "std/time";
+import { BoundedDomSnapshotEncoder, HtmlDocument } from "../dom/document.aila";
+import { CssComputedStyles } from "../style/computed.aila";
+import { CssStyleTracker } from "../style/restyle.aila";
+
+export function layoutInputDomCapacity() -> i64 { return 4194304; }
+function chunkBytes() -> i64 { return 16384; }
+
+function sendChunk(use source: Buffer<Byte>, use chunk: Buffer<Byte>, use sender: JobSender, offset: i64) -> i64 {
+    let count = bufferLength(use chunk);
+    if (count === 0) {
+        count = bufferLength(use source) - offset;
+        if (count === 0) { return 0; }
+        if (count > chunkBytes()) { count = chunkBytes(); }
+        appendBufferRange(use chunk, use source, offset, count);
+    }
+    const status = (use sender).trySendFrom(use chunk);
+    if (status === -11) { return 0; }
+    if (status !== 0) { throw status; }
+    return count;
+}
+
+class LayoutDomSink {
+    data: Buffer<Byte>;
+    init() { self.data = Buffer.bytes(layoutInputDomCapacity()); }
+
+    public method begin(use self) { clearBuffer(use self.data); }
+
+    public method size(use self) -> i64 { return bufferLength(use self.data); }
+
+    public method write(use self, use source: Buffer<Byte>, offset: i64, count: i64) -> i64 {
+        if (count > bufferRemaining(use self.data)) { throw -27; }
+        appendBufferRange(use self.data, use source, offset, count);
+        return count;
+    }
+
+    public method send(use self, use chunk: Buffer<Byte>, use sender: JobSender, offset: i64) -> i64 io {
+        return sendChunk(use self.data, use chunk, use sender, offset);
+    }
+}
+impl Writer for LayoutDomSink;
+
+export class LayoutWorkerInput {
+    queue: JobQueue;
+    sender: JobSender;
+    chunk: Buffer<Byte>;
+    dom: LayoutDomSink;
+    css: Buffer<Byte>;
+    domWriter: BoundedDomSnapshotEncoder;
+    binary: BinaryWriter;
+    cssCapacity: i64;
+    revision: i64;
+    transmitting: bool;
+    domOffset: i64;
+    cssOffset: i64;
+
+    init(cssCapacity: i64) {
+        self.chunk = Buffer.bytes(chunkBytes());
+        self.dom = new LayoutDomSink();
+        let memoryCss = cssCapacity;
+        if (memoryCss > layoutInputDomCapacity()) { memoryCss = layoutInputDomCapacity(); }
+        self.css = Buffer.bytes(memoryCss);
+        self.domWriter = new BoundedDomSnapshotEncoder(100000, 65536, 1048576, layoutInputDomCapacity());
+        self.binary = new BinaryWriter(true);
+        self.cssCapacity = memoryCss;
+        self.revision = -1;
+        self.transmitting = false;
+        self.domOffset = 0;
+        self.cssOffset = 0;
+        const queue = new JobQueue(1, chunkBytes(), 1, 0);
+        try { self.sender = new JobSender(queue.id(), 1); }
+        catch (error) {
+            (use queue).close();
+            (use queue).dispose();
+            throw error;
+        }
+        self.queue = give queue;
+    }
+
+    public method beginStaging(use self) {
+        self.revision = -1;
+        (use self.dom).begin();
+        clearBuffer(use self.css);
+    }
+
+    public method stageAuthored(use self, view document: HtmlDocument, css: Bytes) io {
+        self.revision = -1;
+        if (byteLength(css) > self.cssCapacity) { throw -27; }
+        (use self).beginStaging();
+        (use self.domWriter).write(view document, use self.dom);
+        appendBytes(use self.css, css);
+        self.revision = document.styleRevision();
+    }
+
+    public method stageComputed(use self, view document: HtmlDocument, view styles: CssComputedStyles,
+        view tracker: CssStyleTracker) io {
+        (use self).beginStaging();
+        (use self.domWriter).write(view document, use self.dom);
+        try { tracker.writeLayoutSnapshot(view styles, view document, view self.binary, use self.css); }
+        catch (error) { if (error === -2101) { throw -27; } throw error; }
+        self.revision = document.styleRevision();
+    }
+
+    public method begin(use self, revision: i64) -> i64 {
+        if (self.revision < 0 || self.revision !== revision) { throw -116; }
+        self.transmitting = true;
+        return self.queue.id();
+    }
+
+    public method domLength(use self) -> i64 { return (use self.dom).size(); }
+    public method cssLength(use self) -> i64 { return bufferLength(use self.css); }
+
+    // One payload message per poll. A retry leaves the original chunk and cursor intact.
+    public method poll(use self) -> i64 io {
+        if (!self.transmitting) { return 0; }
+        if (self.domOffset < (use self.dom).size()) {
+            const size = (use self.dom).send(use self.chunk, use self.sender, self.domOffset);
+            self.domOffset = self.domOffset + size;
+            return size > 0;
+        }
+        if (self.cssOffset < bufferLength(use self.css)) {
+            const size = sendChunk(use self.css, use self.chunk, use self.sender, self.cssOffset);
+            self.cssOffset = self.cssOffset + size;
+            return size > 0;
+        }
+        return 0;
+    }
+
+    public method cancel(use self) io {
+        if (self.transmitting) { (use self.queue).close(); }
+    }
+
+    public method reset(use self) io {
+        if (!self.transmitting) { return; }
+        (use self.queue).close();
+        (use self.sender).rebindQueue((use self.queue).resetClosed());
+        clearBuffer(use self.chunk);
+        self.domOffset = 0;
+        self.cssOffset = 0;
+        self.transmitting = false;
+    }
+
+    public method dispose(use self) io {
+        (use self.queue).close();
+        const discarded = (use self.queue).dispose();
+        if (discarded < 0) { throw discarded; }
+    }
+}
+
+export class LayoutInputReader {
+    receiver: JobReceiver;
+    chunk: Buffer<Byte>;
+    cursor: i64;
+    length: i64;
+    remaining: i64;
+    timeoutMs: i64;
+
+    init(queue: i64, timeoutMs: i64, length: i64) {
+        if (length < 120 || length > layoutInputDomCapacity()) { throw -27; }
+        self.receiver = new JobReceiver(queue);
+        self.chunk = Buffer.bytes(chunkBytes());
+        self.cursor = 0;
+        self.length = 0;
+        self.remaining = length;
+        self.timeoutMs = timeoutMs;
+    }
+
+    public method read(use self, use target: Buffer<Byte>, count: i64) -> i64 io {
+        if (self.remaining === 0 || count === 0) { return 0; }
+        if (self.cursor === self.length) {
+            clearBuffer(use self.chunk);
+            const size = self.receiver.receive(use self.chunk, monotonicMillis() + self.timeoutMs);
+            if (size === -32) { throw -125; }
+            if (size < 0) { throw size; }
+            if (size === 0 || size > self.remaining) { throw -74; }
+            self.length = size;
+            self.cursor = 0;
+        }
+        let take = self.length - self.cursor;
+        if (take > count) { take = count; }
+        appendBufferRange(use target, use self.chunk, self.cursor, take);
+        self.cursor = self.cursor + take;
+        self.remaining = self.remaining - take;
+        return take;
+    }
+
+    public method readCss(use self, length: i64, capacity: i64) -> Bytes io {
+        if (length < 0 || length > capacity) { throw -27; }
+        if (self.remaining !== 0 || self.cursor !== self.length) { throw -74; }
+        self.remaining = length;
+        const body = Buffer.bytes(length);
+        while (self.remaining > 0) { (use self).read(use body, self.remaining); }
+        return freeze(give body);
+    }
+}
+impl Reader for LayoutInputReader;
