@@ -1,22 +1,29 @@
 import { BinaryWriter } from "std/binary";
-import { bufferI64, bufferLength, clearBuffer, setBufferI64 } from "std/bytes";
+import { appendBufferRange, bufferI64, bufferLength, bufferRemaining, clearBuffer, setBufferI64 } from "std/bytes";
 import { checkedAddI64 } from "std/int";
 import { Reader, Writer, readSome, writeAll } from "std/stream";
-import { PixelFrame } from "graphics";
+import { GuiRect, PixelFrame, PixelRegion } from "graphics";
 import { LayoutSnapshotIdentity } from "../layout/snapshot.aila";
 import { WebPaintHitMapReader, validPaintHitCapacity } from "./hit-map.aila";
 import { WebScenePainter } from "./scene.aila";
 
 // Little-endian header, clipped hit map, then straight RGBA8 rows.
 // Version 2 adds an origin-anchored extent and the RGBA word outside it.
+// Version 3 sends one rectangle relative to a confirmed presentation.
 function frameMagic() -> i64 { return 0x454d415246424557i64; } // WEBFRAME
 function headerBytes() -> i64 { return 96; }
 function extentBytes() -> i64 { return 24; }
+function patchBytes() -> i64 { return 40; }
 function hitLengthOffset() -> i64 { return 56; }
+
+function validPatch(left: i64, top: i64, right: i64, bottom: i64, width: i64, height: i64) -> bool {
+    if (left === 0 && top === 0 && right === 0 && bottom === 0) { return true; }
+    return left >= 0 && top >= 0 && right <= width && bottom <= height && left < right && top < bottom;
+}
 
 export function webPaintFrameCapacity(pixelBytes: i64, hitCapacity: i64) -> i64 {
     if (pixelBytes <= 0 || !validPaintHitCapacity(hitCapacity)) { throw -22; }
-    return checkedAddI64(pixelBytes, headerBytes() + extentBytes() + hitCapacity);
+    return checkedAddI64(pixelBytes, headerBytes() + patchBytes() + hitCapacity);
 }
 
 export class WebPaintFrameWriter {
@@ -25,24 +32,13 @@ export class WebPaintFrameWriter {
 
     init(hitCapacity: i64) {
         if (!validPaintHitCapacity(hitCapacity)) { throw -22; }
-        self.prefix = Buffer.bytes(headerBytes() + extentBytes() + hitCapacity);
+        self.prefix = Buffer.bytes(headerBytes() + patchBytes() + hitCapacity);
         self.binary = new BinaryWriter(true);
     }
 
-    public method write(use self, use output: Writer, use frame: PixelFrame,
-        view painter: WebScenePainter, view identity: LayoutSnapshotIdentity, request: i64) -> i64 io {
+    method writeHeader(use self, view frame: PixelFrame, view identity: LayoutSnapshotIdentity, request: i64, version: i64) {
         clearBuffer(use self.prefix);
         const caret = frame.textCaret();
-        let version = 1;
-        let pixels = frame.width() * frame.height() * 4;
-        const extentWidth = frame.rgbaExtentWidth();
-        const extentHeight = frame.rgbaExtentHeight();
-        const background = frame.rgbaBackground();
-        const extentPixels = extentWidth * extentHeight * 4;
-        if (background >= 0 && extentPixels + extentBytes() < pixels) {
-            version = 2;
-            pixels = extentPixels;
-        }
         (view self.binary).writeI64(use self.prefix, frameMagic());
         (view self.binary).writeI64(use self.prefix, version);
         (view self.binary).writeI64(use self.prefix, request);
@@ -55,29 +51,73 @@ export class WebPaintFrameWriter {
         (view self.binary).writeI64(use self.prefix, caret.y());
         (view self.binary).writeI64(use self.prefix, caret.x() + caret.w());
         (view self.binary).writeI64(use self.prefix, caret.y() + caret.h());
-        if (version === 2) {
-            (view self.binary).writeI64(use self.prefix, extentWidth);
-            (view self.binary).writeI64(use self.prefix, extentHeight);
-            (view self.binary).writeI64(use self.prefix, background);
-        }
+    }
+
+    method publishPrefix(use self, use output: Writer, view painter: WebScenePainter,
+        view identity: LayoutSnapshotIdentity, request: i64) -> i64 io {
         const hits = painter.writeHitMap(view identity, use self.prefix, request);
         setBufferI64(use self.prefix, hitLengthOffset(), hits);
         const prefixBytes = bufferLength(use self.prefix);
         const written = writeAll(use output, use self.prefix, 0, prefixBytes);
         if (written.error() !== 0) { throw written.error(); }
+        return prefixBytes;
+    }
+
+    public method write(use self, use output: Writer, use frame: PixelFrame,
+        view painter: WebScenePainter, view identity: LayoutSnapshotIdentity, request: i64) -> i64 io {
+        let version = 1;
+        let pixels = frame.width() * frame.height() * 4;
+        const extentWidth = frame.rgbaExtentWidth();
+        const extentHeight = frame.rgbaExtentHeight();
+        const background = frame.rgbaBackground();
+        const extentPixels = extentWidth * extentHeight * 4;
+        if (background >= 0 && extentPixels + extentBytes() < pixels) {
+            version = 2;
+            pixels = extentPixels;
+        }
+        (use self).writeHeader(view frame, view identity, request, version);
+        if (version === 2) {
+            (view self.binary).writeI64(use self.prefix, extentWidth);
+            (view self.binary).writeI64(use self.prefix, extentHeight);
+            (view self.binary).writeI64(use self.prefix, background);
+        }
+        const prefixBytes = (use self).publishPrefix(use output, view painter, view identity, request);
         if (version === 2) { (use frame).writeRgbaExtent(use output); }
         else { (use frame).writeRgba(use output); }
         return prefixBytes + pixels;
+    }
+
+    public method writePatch(use self, use output: Writer, use frame: PixelFrame,
+        view painter: WebScenePainter, view identity: LayoutSnapshotIdentity, request: i64,
+        base: i64, view region: PixelRegion) -> i64 io {
+        const left = region.left();
+        const top = region.top();
+        const right = region.right();
+        const bottom = region.bottom();
+        if (base < 1 || base >= request || !validPatch(left, top, right, bottom, frame.width(), frame.height())) { throw -22; }
+        (use self).writeHeader(view frame, view identity, request, 3);
+        (view self.binary).writeI64(use self.prefix, base);
+        (view self.binary).writeI64(use self.prefix, left);
+        (view self.binary).writeI64(use self.prefix, top);
+        (view self.binary).writeI64(use self.prefix, right);
+        (view self.binary).writeI64(use self.prefix, bottom);
+        const prefixBytes = (use self).publishPrefix(use output, view painter, view identity, request);
+        (use frame).writeRgbaRegion(use output, left, top, right, bottom);
+        return prefixBytes + (right - left) * (bottom - top) * 4;
     }
 }
 
 export class WebPaintFrameReader {
     header: Buffer<Byte>;
     hits: WebPaintHitMapReader;
+    patch: Buffer<Byte>;
+    patchBase: i64;
 
     init(hitCapacity: i64) {
-        self.header = Buffer.bytes(headerBytes() + extentBytes());
+        self.header = Buffer.bytes(headerBytes() + patchBytes());
         self.hits = new WebPaintHitMapReader(hitCapacity);
+        self.patch = Buffer.bytes(0);
+        self.patchBase = 0;
     }
 
     method readHeader(use self, use source: Reader, length: i64) io {
@@ -89,18 +129,49 @@ export class WebPaintFrameReader {
         }
     }
 
-    // The pixel destination belongs to the caller's staging frame. Commit
-    // hit targets only after the caller has accepted the matching pixels.
-    public method stage(use self, use source: Reader, use frame: PixelFrame,
-        length: i64, request: i64, revision: i64, epoch: i64) io {
+    method readPatchHeader(use self, use source: Reader, width: i64, height: i64,
+        length: i64, request: i64, base: i64) -> i64 io {
+        if (length < headerBytes() + patchBytes()) { throw -74; }
+        (use self).readHeader(use source, patchBytes());
+        const encodedBase = bufferI64(use self.header, headerBytes());
+        const left = bufferI64(use self.header, 104);
+        const top = bufferI64(use self.header, 112);
+        const right = bufferI64(use self.header, 120);
+        const bottom = bufferI64(use self.header, 128);
+        if (encodedBase < 1 || encodedBase >= request || !validPatch(left, top, right, bottom, width, height)) { throw -74; }
+        if (encodedBase !== base) { throw -116; }
+        return (right - left) * (bottom - top) * 4;
+    }
+
+    method readPatchPixels(use self, use source: Reader, length: i64, base: i64) io {
+        if (length > bufferRemaining(use self.patch)) { self.patch = Buffer.bytes(length); }
+        let remaining = length;
+        while (remaining > 0) {
+            const count = readSome(use source, use self.patch, remaining);
+            if (count === 0) { throw -61; }
+            remaining = remaining - count;
+        }
+        self.patchBase = base;
+    }
+
+    public method discardStaged(use self) {
         (use self.hits).discardStaged();
+        clearBuffer(use self.patch);
+        self.patchBase = 0;
+    }
+
+    // The full-frame destination is untouched by a patch. Its pixels remain
+    // staged separately until the presenter accepts the same base request.
+    public method stageForBase(use self, use source: Reader, use frame: PixelFrame,
+        length: i64, request: i64, revision: i64, epoch: i64, base: i64) io {
+        (use self).discardStaged();
         const width = frame.width();
         const height = frame.height();
         if (length < headerBytes() || request < 0 || revision < 0 || epoch <= 0) { throw -22; }
         clearBuffer(use self.header);
         (use self).readHeader(use source, headerBytes());
         const version = bufferI64(use self.header, 8);
-        if (bufferI64(use self.header, 0) !== frameMagic() || (version !== 1 && version !== 2)) { throw -74; }
+        if (bufferI64(use self.header, 0) !== frameMagic() || version < 1 || version > 3) { throw -74; }
         if (bufferI64(use self.header, 16) !== request || bufferI64(use self.header, 24) !== epoch
             || bufferI64(use self.header, 32) !== revision || bufferI64(use self.header, 40) !== width
             || bufferI64(use self.header, 48) !== height) { throw -116; }
@@ -113,6 +184,7 @@ export class WebPaintFrameReader {
         let extentWidth = 0;
         let extentHeight = 0;
         let background = 0;
+        let updateBytes = 0;
         if (version === 2) {
             if (length < headerBytes() + extentBytes()) { throw -74; }
             (use self).readHeader(use source, extentBytes());
@@ -122,23 +194,55 @@ export class WebPaintFrameReader {
             if (extentWidth < 0 || extentWidth > width || extentHeight < 0 || extentHeight > height
                 || (extentWidth === 0) !== (extentHeight === 0) || background < 0 || background > 4294967295i64) { throw -74; }
             fixedBytes = headerBytes() + extentBytes() + extentWidth * extentHeight * 4;
+        } else if (version === 3) {
+            updateBytes = (use self).readPatchHeader(use source, width, height, length, request, base);
+            fixedBytes = headerBytes() + patchBytes() + updateBytes;
         }
         if (hits !== length - fixedBytes || left < 0 || top < 0 || left > right || top > bottom
             || right > width || bottom > height
             || !(use self.hits).stage(use source, hits, request, revision, epoch)) { throw -74; }
         try {
             if (version === 2) { (use frame).readRgbaExtent(use source, extentWidth, extentHeight, background); }
-            else { (use frame).readRgba(use source); }
+            else if (version === 1) { (use frame).readRgba(use source); }
+            else { (use self).readPatchPixels(use source, updateBytes, base); }
         }
-        catch (error) { (use self.hits).discardStaged(); throw error; }
-        (use frame).setTextCaret(left, top, right, bottom);
+        catch (error) { (use self).discardStaged(); throw error; }
+        if (version !== 3) { (use frame).setTextCaret(left, top, right, bottom); }
+    }
+
+    // The pixel destination belongs to the caller's staging frame. Commit
+    // hit targets only after the caller has accepted the matching pixels.
+    public method stage(use self, use source: Reader, use frame: PixelFrame,
+        length: i64, request: i64, revision: i64, epoch: i64) io {
+        (use self).stageForBase(use source, use frame, length, request, revision, epoch, 0);
     }
 
     public method publishStaged(use self, request: i64, revision: i64, epoch: i64) -> bool {
-        return (use self.hits).publishStaged(request, revision, epoch);
+        const published = (use self.hits).publishStaged(request, revision, epoch);
+        if (published) { (use self).discardStaged(); }
+        return published;
     }
 
-    public method discardStaged(use self) { (use self.hits).discardStaged(); }
+    public method stagedPatchBase(view self) -> i64 { return self.patchBase; }
+
+    public method stagedPatchRegion(use self) -> PixelRegion {
+        if (self.patchBase === 0) { throw -9; }
+        return new PixelRegion(bufferI64(use self.header, 104), bufferI64(use self.header, 112),
+            bufferI64(use self.header, 120), bufferI64(use self.header, 128));
+    }
+
+    public method stagedPatchCaret(use self) -> GuiRect {
+        if (self.patchBase === 0) { throw -9; }
+        const left = bufferI64(use self.header, 64);
+        const top = bufferI64(use self.header, 72);
+        return new GuiRect(left, top, bufferI64(use self.header, 80) - left, bufferI64(use self.header, 88) - top);
+    }
+
+    public method copyStagedPatch(use self, use target: Buffer<Byte>) {
+        if (self.patchBase === 0) { throw -9; }
+        appendBufferRange(use target, use self.patch, 0, bufferLength(use self.patch));
+    }
+
     public method requestId(view self) -> i64 { return self.hits.requestId(); }
 
     public method hitTest(use self, epoch: i64, revision: i64, x: f64, y: f64) -> i64 {
