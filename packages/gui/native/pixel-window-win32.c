@@ -493,18 +493,12 @@ static int64_t capture_window(uint8_t *output, size_t capacity)
     return read ? (int64_t)size : -IO_ERROR;
 }
 
-static int64_t next_event(uint8_t *output, size_t capacity)
+static int64_t dequeue_event(uint8_t *output, size_t capacity)
 {
     EventQueue *queue = &session.events;
     for (;;) {
         if (queue->overflow) { queue->overflow = 0; return -WINDOW_NO_BUFFER; }
-        if (!queue->length) {
-            if (session.destroyed) return -CLOSED;
-            MSG message;
-            if (GetMessageW(&message, session.window, 0, 0) <= 0) return -CLOSED;
-            dispatch(&message);
-            continue;
-        }
+        if (!queue->length) return session.destroyed ? -CLOSED : 0;
         const WindowEvent *event = &queue->entries[queue->head];
         if (event->kind != EVENT_RESIZED || (event->surface_width == session.width
             && event->surface_height == session.height && same_window_scale(event->scale, session.surface_scale))) {
@@ -520,6 +514,32 @@ static int64_t next_event(uint8_t *output, size_t capacity)
         queue->head = (queue->head + 1) % 64;
         --queue->length;
     }
+}
+
+static int64_t wait_event(uint8_t *output, size_t capacity, int timeout)
+{
+    int64_t result = dequeue_event(output, capacity);
+    const uint64_t started = GetTickCount64();
+    while (!result) {
+        MSG message;
+        if (timeout < 0) {
+            if (GetMessageW(&message, session.window, 0, 0) <= 0) return -CLOSED;
+            dispatch(&message);
+        } else if (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT) return -CLOSED;
+            dispatch(&message);
+        } else {
+            const uint64_t elapsed = GetTickCount64() - started;
+            if (elapsed >= (uint64_t)timeout) return 0;
+            const DWORD remaining = (DWORD)((uint64_t)timeout - elapsed);
+            const DWORD ready = MsgWaitForMultipleObjectsEx(0, NULL, remaining, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (ready == WAIT_TIMEOUT) return 0;
+            if (ready == WAIT_FAILED) return -IO_ERROR;
+        }
+        result = dequeue_event(output, capacity);
+        if (!result && timeout >= 0 && GetTickCount64() - started >= (uint64_t)timeout) return 0;
+    }
+    return result;
 }
 
 static int64_t start_timer(uint32_t delay, uint8_t *output, size_t capacity)
@@ -637,7 +657,12 @@ __declspec(dllexport) int64_t aila_bytes_v1(const uint8_t *input, size_t count,
         return 0;
     }
     if (!session.window) return -CLOSED;
-    if (input[0] == WINDOW_NEXT && count == 1) return next_event(output, capacity);
+    if (input[0] == WINDOW_NEXT && count == 1) return wait_event(output, capacity, -1);
+    if (input[0] == WINDOW_WAIT_EVENT && count == 5) {
+        const uint32_t timeout = get_u32(input + 1);
+        if (timeout > WINDOW_MAX_WAIT) return -INVALID;
+        return wait_event(output, capacity, (int)timeout);
+    }
     if (session.destroyed) return -CLOSED;
     if ((input[0] == WINDOW_GPU_ENABLE && count == 1) || input[0] == WINDOW_PRESENT_GPU)
         return -WINDOW_GPU_UNAVAILABLE;

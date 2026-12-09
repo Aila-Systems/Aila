@@ -14,6 +14,7 @@
 
 typedef struct GtkWidget GtkWidget;
 typedef struct GdkWindow GdkWindow;
+typedef struct GdkDisplay GdkDisplay;
 typedef struct GdkPixbuf GdkPixbuf;
 typedef struct GdkEvent GdkEvent;
 typedef struct GtkIMContext GtkIMContext;
@@ -68,6 +69,8 @@ static struct {
     GuiTimeoutAdd timeout_add;
     GuiSourceRemove source_remove;
     void (*window_process_updates)(GdkWindow *, int);
+    GdkDisplay *(*display_get_default)(void);
+    void (*display_flush)(GdkDisplay *);
     unsigned long (*wayland_window_get_type)(void);
     void (*wayland_window_announce_csd)(GdkWindow *);
     int (*type_check_instance_is_a)(void *, unsigned long);
@@ -224,6 +227,8 @@ static int load_api(void)
     LOAD(timeout_add, glib, "g_timeout_add");
     LOAD(source_remove, glib, "g_source_remove");
     LOAD(window_process_updates, gdk, "gdk_window_process_updates");
+    LOAD(display_get_default, gdk, "gdk_display_get_default");
+    LOAD(display_flush, gdk, "gdk_display_flush");
     api.wayland_window_get_type = dlsym(gdk, "gdk_wayland_window_get_type");
     api.wayland_window_announce_csd = dlsym(gdk, "gdk_wayland_window_announce_csd");
     LOAD(type_check_instance_is_a, gobject, "g_type_check_instance_is_a");
@@ -679,13 +684,11 @@ static int on_wheel(GtkWidget *window, GdkEvent *input, void *data)
     return 1;
 }
 
-static int64_t next_event(uint8_t *output, size_t capacity)
+static int64_t dequeue_event(uint8_t *output, size_t capacity)
 {
     if (!session.window) return -EBADF;
     EventQueue *queue = &session.events;
     for (;;) {
-        while (!queue->length && !queue->overflow && !session.destroyed)
-            api.main_iteration_do(1);
         if (!queue->length || queue->overflow) break;
         const WindowEvent *front = &queue->entries[queue->head];
         const WindowScale scale = window_scale(session.scale_top * session.device_scale, session.scale_bottom);
@@ -695,7 +698,7 @@ static int64_t next_event(uint8_t *output, size_t capacity)
         --queue->length;
     }
     if (queue->overflow) { queue->overflow = 0; return -ENOBUFS; }
-    if (!queue->length) return -EBADF;
+    if (!queue->length) return session.destroyed ? -EBADF : 0;
     const WindowEvent *event = &queue->entries[queue->head];
     const int64_t length = encode_window_event(event, session.id,
         window_scale(session.scale_top * session.device_scale, session.scale_bottom), output, capacity);
@@ -710,6 +713,31 @@ static int64_t next_event(uint8_t *output, size_t capacity)
     queue->head = (queue->head + 1) % 64;
     --queue->length;
     return length;
+}
+
+static int event_wait_expired(void *data)
+{
+    *(int *)data = 1;
+    return 0;
+}
+
+static int64_t wait_event(uint8_t *output, size_t capacity, int timeout)
+{
+    int64_t result = dequeue_event(output, capacity);
+    if (result) return result;
+    if (!timeout) {
+        api.main_iteration_do(0);
+        return dequeue_event(output, capacity);
+    }
+    int expired = 0;
+    const unsigned source = timeout < 0 ? 0 : api.timeout_add((unsigned)timeout, event_wait_expired, &expired);
+    if (timeout > 0 && !source) return -ENOMEM;
+    while (!result && !expired) {
+        api.main_iteration_do(1);
+        result = dequeue_event(output, capacity);
+    }
+    if (source && !expired) api.source_remove(source);
+    return result;
 }
 
 static void release_pixels(unsigned char *pixels, void *data)
@@ -1004,6 +1032,8 @@ static int64_t close_window(void)
     api.widget_destroy(window);
     api.object_unref(window);
     api.object_unref(im);
+    GdkDisplay *display = api.display_get_default();
+    if (display) api.display_flush(display);
     memset(&session, 0, sizeof(session));
     return 0;
 }
@@ -1052,7 +1082,12 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
     if (input[0] == WINDOW_PUMP && count == 1) return pump_window();
     if (input[0] == WINDOW_CAPTURE && count == 1) return capture_window(output, capacity);
     if (input[0] == WINDOW_CLOSE && count == 1) return close_window();
-    if (input[0] == WINDOW_NEXT && count == 1) return next_event(output, capacity);
+    if (input[0] == WINDOW_NEXT && count == 1) return wait_event(output, capacity, -1);
+    if (input[0] == WINDOW_WAIT_EVENT && count == 5) {
+        const uint32_t timeout = get_u32(input + 1);
+        if (timeout > WINDOW_MAX_WAIT) return -EINVAL;
+        return wait_event(output, capacity, (int)timeout);
+    }
     if (input[0] == WINDOW_REQUEST_CLOSE && count == 1) {
         if (!session.window) return -EBADF;
         api.window_close(session.window);

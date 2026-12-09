@@ -1,10 +1,11 @@
 import { BinaryReader, BinaryWriter } from "std/binary";
-import { appendBytes, bufferBytes, byteLength, clearBuffer, freeze } from "std/bytes";
+import { appendByte, appendBytes, bufferBytes, byteLength, clearBuffer, freeze, setBufferByte } from "std/bytes";
 import { callBytes, callBufferBytes } from "std/ffi-bytes";
 import { FramePacketConsumer, PixelFrame } from "../raster/frame.aila";
 import { GpuFrameCommands } from "../raster/gpu-commands.aila";
 import { GuiRect } from "../geometry.aila";
 import { GuiEvent, GuiEventKind } from "../events.aila";
+import { PixelWindowEvent } from "./event-slot.aila";
 import { decodeEvent } from "./event-wire.aila";
 import { cancelWindowTimer, startWindowTimer } from "./timers.aila";
 
@@ -69,8 +70,9 @@ export class PixelWindow {
     pumpRequest: Bytes;
     eventRequest: Bytes;
     eventResponse: Buffer<Byte>;
+    waitRequest: Buffer<Byte>;
     presenter: FramePresenter;
-    presentPrefix: Bytes;
+    presentPrefix: Buffer<Byte>;
     prefixWidth: i64;
     prefixHeight: i64;
     identity: i64;
@@ -91,8 +93,15 @@ export class PixelWindow {
         self.pumpRequest = operation(3u8);
         self.eventRequest = operation(6u8);
         self.eventResponse = Buffer.bytes(eventPacketCapacity());
+        const waitRequest = Buffer.bytes(5);
+        appendByte(use waitRequest, 22);
+        appendBytes(use waitRequest, Bytes("\0\0\0\0"));
+        self.waitRequest = give waitRequest;
         self.presenter = new FramePresenter(adapter);
-        self.presentPrefix = Bytes("");
+        const presentPrefix = Buffer.bytes(9);
+        appendByte(use presentPrefix, 2);
+        appendBytes(use presentPrefix, Bytes("\0\0\0\0\0\0\0\0"));
+        self.presentPrefix = give presentPrefix;
         self.prefixWidth = 0;
         self.prefixHeight = 0;
         self.identity = 0;
@@ -203,16 +212,14 @@ export class PixelWindow {
         const width = self.physicalWidth;
         const height = self.physicalHeight;
         if (width !== self.prefixWidth || height !== self.prefixHeight) {
-            const writer = new BinaryWriter(true);
-            const packet = Buffer.bytes(9);
-            (view writer).writeU8(use packet, 2u8);
-            (view writer).writeU32(use packet, u32(width));
-            (view writer).writeU32(use packet, u32(height));
-            self.presentPrefix = freeze(give packet);
+            setBufferByte(use self.presentPrefix, 1, width % 256);
+            setBufferByte(use self.presentPrefix, 2, width / 256);
+            setBufferByte(use self.presentPrefix, 5, height % 256);
+            setBufferByte(use self.presentPrefix, 6, height / 256);
             self.prefixWidth = width;
             self.prefixHeight = height;
         }
-        (use frame).deliver(self.presentPrefix, use self.presenter);
+        (use frame).deliverBuffer(use self.presentPrefix, use self.presenter);
         self.gpuEnabled = false;
         const caretVisible = frame.hasTextCaret();
         if (caretVisible || self.hadTextCaret) {
@@ -338,6 +345,16 @@ export class PixelWindow {
         return freeze(give response);
     }
 
+    method applyEvent(use self, kind: GuiEventKind, identity: i64, width: i64, height: i64, top: i64, bottom: i64) io {
+        if (identity !== self.identity) { throw -22; }
+        if (kind === GuiEventKind.Resized) { (use self).setSurface(width, height, top, bottom); }
+        if (kind === GuiEventKind.Closed) {
+            (use self).send(operation(5u8));
+            self.active = false;
+        }
+        if (kind === GuiEventKind.GpuLost || kind === GuiEventKind.Closed) { self.gpuEnabled = false; }
+    }
+
     public method next(use self) -> GuiEvent io {
         if (!self.active) { throw -9; }
         clearBuffer(use self.eventResponse);
@@ -346,18 +363,21 @@ export class PixelWindow {
         if (count < 45 || count > eventPacketCapacity()) { throw -5; }
         // Keep the native reply buffer for the next event and copy only the packet.
         const event = decodeEvent(bufferBytes(use self.eventResponse, 0, count));
-        if (event.windowId() !== self.identity) { throw -22; }
-        if (event.kind() === GuiEventKind.Resized) {
-            (use self).setSurface(event.surfaceWidth(), event.surfaceHeight(), event.scaleTop(), event.scaleBottom());
-        }
-        if (event.kind() === GuiEventKind.Closed) {
-            (use self).send(operation(5u8));
-            self.active = false;
-        }
-        if (event.kind() === GuiEventKind.GpuLost || event.kind() === GuiEventKind.Closed) {
-            self.gpuEnabled = false;
-        }
+        (use self).applyEvent(event.kind(), event.windowId(), event.surfaceWidth(), event.surfaceHeight(),
+            event.scaleTop(), event.scaleBottom());
         return give event;
+    }
+
+    // Zero polls once. A positive timeout bounds how long the native loop can wait.
+    public method waitEvent(use self, use event: PixelWindowEvent, timeoutMillis: i64) -> bool io {
+        if (!self.active) { throw -9; }
+        if (timeoutMillis < 0 || timeoutMillis > 60000) { throw -22; }
+        setBufferByte(use self.waitRequest, 1, timeoutMillis % 256);
+        setBufferByte(use self.waitRequest, 2, timeoutMillis / 256);
+        if (!(use event).receive(self.adapter, use self.waitRequest)) { return false; }
+        (use self).applyEvent(event.kind(), event.windowId(), event.surfaceWidth(), event.surfaceHeight(),
+            event.scaleTop(), event.scaleBottom());
+        return true;
     }
 
     // Diagnostic readback from the actual GDK window. The returned bytes use
