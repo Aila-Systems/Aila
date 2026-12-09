@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import runpy
 import statistics
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -24,6 +25,28 @@ CASES = ("normal-100", "normal-150", "4k-100", "4k-150")
 FIELDS = ("input", "width", "height", "total_ms", "restyle_layout_ms", "scene_ms", "raster_ms", "present_ms",
           "rgba_bytes", "glyph_mask_capacity")
 TIMERS = FIELDS[3:8]
+# Linux runtime layout.aila places the arena metadata after the scalar slots,
+# stdout and error output fields, ioScratch, and stack boundary.
+RECORD_ARENA_OFFSET = 616
+ARENA_FIELDS = struct.Struct("<3Q")
+
+
+def native_arena_address(program):
+    data = program.read_bytes()
+    if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01" or struct.unpack_from("<HH", data, 16) != (2, 62):
+        raise ValueError("Arena sampling requires an Aila Linux x86-64 executable")
+    headers = struct.unpack_from("<Q", data, 32)[0]
+    entry_size, count = struct.unpack_from("<HH", data, 54)
+    if entry_size != 56 or headers + entry_size * count > len(data):
+        raise ValueError("Invalid ELF program headers for arena sampling")
+    states = []
+    for index in range(count):
+        kind, flags, _, address, _, files, memory, _ = struct.unpack_from("<II6Q", data, headers + index * entry_size)
+        if kind == 1 and flags == 6 and memory - files >= RECORD_ARENA_OFFSET + ARENA_FIELDS.size:
+            states.append(address + files)
+    if len(states) != 1:
+        raise ValueError("Could not identify the Aila writable runtime state")
+    return states[0] + RECORD_ARENA_OFFSET
 
 
 def command(*args):
@@ -87,10 +110,11 @@ def profile(line):
 
 
 class Benchmark:
-    def __init__(self, process, log, x11, output, scale, normal, window_for):
+    def __init__(self, process, log, x11, output, scale, normal, window_for, arena_address=None):
         self.process, self.log, self.x11 = process, log, x11
         self.output, self.scale, self.size = output, scale, normal
         self.window_for = window_for
+        self.arena_address = arena_address
         self.window = None
         self.windows = set()
         self.phase, self.cycle = "startup", 0
@@ -197,6 +221,15 @@ class Benchmark:
                 if key in keys:
                     memory[key] = int(value.split()[0])
         memory["fds"] = sum(1 for _ in self.proc("fd").iterdir())
+        if self.arena_address is not None:
+            with self.proc("mem").open("rb", buffering=0) as address_space:
+                raw = os.pread(address_space.fileno(), ARENA_FIELDS.size, self.arena_address)
+            if len(raw) != ARENA_FIELDS.size:
+                raise RuntimeError("Short read of the child record-arena metadata")
+            base, used, capacity = ARENA_FIELDS.unpack(raw)
+            if base == 0 or base % os.sysconf("SC_PAGE_SIZE") or used % 8 or not 0 < used <= capacity:
+                raise RuntimeError("Invalid record-arena metadata at the sampled address")
+            memory.update(arena_bytes=used, arena_capacity=capacity)
         width, height = self.size
         self.memory_rows.append({"phase": self.phase, "cycle": self.cycle, "stage": stage,
                                  "width": width, "height": height, "xid": self.window, **memory})
@@ -213,7 +246,7 @@ class Benchmark:
         self.write_csv("events.csv", self.events, ("phase", "cycle", "action", "marker", "width", "height", "changed"))
         self.write_csv("memory.csv", self.memory_rows,
                        ("phase", "cycle", "stage", "width", "height", "xid", "VmRSS", "VmHWM", "Threads",
-                        "Rss", "Anonymous", "fds"))
+                        "Rss", "Anonymous", "fds", "arena_bytes", "arena_capacity"))
         groups = defaultdict(list)
         for row in self.profile_rows:
             if row["phase"] == "measured":
@@ -260,13 +293,14 @@ def run_case(args):
     alternate = (3648, 2052) if physical_4k else (normal[0] + 120, normal[1] + 60)
     output = args.output / case
     output.mkdir()
+    arena_address = native_arena_address(args.program) if args.arena else None
     x11 = X11()
     try:
         log_path = output / "stdout.log"
         with log_path.open("wb") as stdout, (output / "stderr.log").open("wb") as stderr:
             command = [args.program, args.html, args.css, "--benchmark-input", str(scale)]
             with sp.Popen(command, stdout=stdout, stderr=stderr, stdin=sp.DEVNULL) as process, log_path.open("rb") as log:
-                runner = Benchmark(process, log, x11, output, scale, normal, checker["window_for"])
+                runner = Benchmark(process, log, x11, output, scale, normal, checker["window_for"], arena_address)
                 failure = None
                 try:
                     runner.wait("READY", "ready", "open")
@@ -327,6 +361,7 @@ def main():
     parser.add_argument("--reopen-every", type=int, default=4, help="Cycles between F9 reopens, or zero to disable")
     parser.add_argument("--capture", action="store_true", help="Capture X11 frames after warmup and at the end")
     parser.add_argument("--smaps", action="store_true", help="Save process memory mappings after warmup and before Escape")
+    parser.add_argument("--arena", action="store_true", help="Record the Aila Linux x86-64 record-arena cursor")
     parser.add_argument("--inside-xvfb", choices=CASES, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.cycles < 1 or min(args.warmup, args.resize_every, args.reopen_every) < 0:
@@ -351,7 +386,7 @@ def main():
     cases = tuple(dict.fromkeys(args.case or CASES))
     (run / "inputs.json").write_text(json.dumps({
         "cases": cases, "focus": args.focus, "cycles": args.cycles, "warmup": args.warmup,
-        "resize_every": args.resize_every, "reopen_every": args.reopen_every,
+        "resize_every": args.resize_every, "reopen_every": args.reopen_every, "arena": args.arena,
         "inputs": {name: {"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest()}
                    for name, path in (("program", args.program), ("html", args.html), ("css", args.css))},
     }, indent=2) + "\n")
@@ -359,7 +394,7 @@ def main():
     statuses = {}
     env = dict(os.environ, GDK_BACKEND="x11", GDK_SCALE="1", GDK_DPI_SCALE="1")
     env[PRIVATE_RUN] = "1"
-    flags = (["--capture"] if args.capture else []) + (["--smaps"] if args.smaps else [])
+    flags = [name for name, enabled in (("--capture", args.capture), ("--smaps", args.smaps), ("--arena", args.arena)) if enabled]
     try:
         display_help = command("xvfb-run", "--help")
     except FileNotFoundError:
