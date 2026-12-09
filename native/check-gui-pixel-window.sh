@@ -8,6 +8,8 @@ work=$(mktemp -d "$PWD/target/check-gui-pixel-window.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cc -std=c11 -Wall -Wextra -Werror native/fixtures/gui-window-queue.c -o "$work/window-queue"
 "$work/window-queue"
+cc -std=c11 -Wall -Wextra -Werror native/fixtures/gui-pointer-crossing.c -o "$work/pointer-crossing" -ldl -pthread -lm
+"$work/pointer-crossing"
 native/aila build --manifest-path packages/gui/aila.toml --target-dir "$work/build"
 program="$work/build/debug/gui"
 export program

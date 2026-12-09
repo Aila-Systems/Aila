@@ -30,6 +30,7 @@ enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9 | 1 << 13,
     KEY_EVENTS = 1 << 10 | 1 << 11, FOCUS_EVENTS = 1 << 14,
     SCROLL_EVENTS = 1 << 21 | 1 << 23 };
 enum { GDK_WHEEL_UP, GDK_WHEEL_DOWN, GDK_WHEEL_LEFT, GDK_WHEEL_RIGHT };
+enum { GDK_LEAVE_NOTIFY = 11, GDK_CROSSING_UNGRAB = 2, GDK_NOTIFY_INFERIOR = 2 };
 enum { WHEEL_PIXELS_PER_STEP = 40 };
 enum { CAIRO_ARGB32 = 0 };
 enum { SIGNAL_MATCH_DATA = 1 << 4 };
@@ -74,6 +75,7 @@ static struct {
     void (*window_process_updates)(GdkWindow *, int);
     GdkDisplay *(*display_get_default)(void);
     void (*display_flush)(GdkDisplay *);
+    unsigned long (*x11_window_get_type)(void);
     unsigned long (*wayland_window_get_type)(void);
     void (*wayland_window_announce_csd)(GdkWindow *);
     void (*wayland_window_announce_ssd)(GdkWindow *);
@@ -285,6 +287,7 @@ static int load_api(void)
     LOAD(window_process_updates, gdk, "gdk_window_process_updates");
     LOAD(display_get_default, gdk, "gdk_display_get_default");
     LOAD(display_flush, gdk, "gdk_display_flush");
+    api.x11_window_get_type = dlsym(gdk, "gdk_x11_window_get_type");
     api.wayland_window_get_type = dlsym(gdk, "gdk_wayland_window_get_type");
     api.wayland_window_announce_csd = dlsym(gdk, "gdk_wayland_window_announce_csd");
     api.wayland_window_announce_ssd = dlsym(gdk, "gdk_wayland_window_announce_ssd");
@@ -847,9 +850,37 @@ static int on_pointer(GtkWidget *window, GdkEvent *input, void *data)
     return 0;
 }
 
+// Public GTK3 GdkEventCrossing prefix. The adapter loads GTK at runtime.
+typedef struct {
+    int type;
+    GdkWindow *window;
+    int8_t send_event;
+    GdkWindow *subwindow;
+    uint32_t time;
+    double x, y, x_root, y_root;
+    int mode, detail;
+} GdkCrossingEvent;
+
+static int is_x11_ungrab_to_child(GtkWidget *window, const GdkEvent *input)
+{
+    GdkWindow *native = api.widget_get_window(window);
+    if (!native || !api.x11_window_get_type
+        || !api.type_check_instance_is_a(native, api.x11_window_get_type())
+        || api.event_get_event_type(input) != GDK_LEAVE_NOTIFY) return 0;
+
+    GdkCrossingEvent crossing;
+    memcpy(&crossing, input, sizeof(crossing));
+    // Releasing an implicit click grab can cross into a child while the
+    // pointer stays inside the same client. Keep its current hover state.
+    return crossing.window == native && !crossing.send_event
+        && crossing.mode == GDK_CROSSING_UNGRAB && crossing.detail == GDK_NOTIFY_INFERIOR
+        && crossing.x >= 0 && crossing.x < api.widget_get_allocated_width(window)
+        && crossing.y >= 0 && crossing.y < api.widget_get_allocated_height(window);
+}
+
 static int on_pointer_leave(GtkWidget *window, GdkEvent *input, void *data)
 {
-    (void)window;
+    if (is_x11_ungrab_to_child(window, input)) return 0;
     WindowSession *session = data;
     const WindowEvent event = { .kind = EVENT_POINTER_LEAVE };
     if (first_native_event(session, input, &event)) queue_event(session, event);
