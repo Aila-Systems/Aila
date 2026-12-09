@@ -13,7 +13,7 @@ import { InlineAlignment, InlineBreakKind, InlineWhitespace, InlineWordBreaks, O
     WebTextMeasurer, WordBreak, allowsWordBreak, collapsesInlineSpaces,
     inlineAlignment, inlineAlignmentForDirection, inlineBoxFragment, inlineEmergencyBreakAllowed, inlineParagraphBreak,
     inlineShapedRun, inlineSibling, inlineSpace, inlineTextSlice, inlineWhitespace, leftToRightShapingRange, noShapingRange, overflowWrap,
-    needsStyledInlineLayout, paragraphBidiMode, preservesInlineBreaks, preservesInlineSpaces, supportsInlineText, usesTextIndent,
+    needsStyledInlineLayout, paragraphBidiMode, preservesInlineBreaks, preservesInlineSpaces, sharedShapingCapacity, supportsInlineText, usesTextIndent,
     wordBreak, wrapsInlineSpaces } from "./inline.aila";
 import { anonymousTableEnd } from "./table.aila";
 import { activeTextTransform, appendRenderedText } from "./text-transform.aila";
@@ -82,6 +82,8 @@ record LineMetrics {
 record InlineLineProbe { range: InlineRange; metrics: LineMetrics; left: f64; right: f64; nextFloat: Option<f64>; }
 record InlineProbeInput { range: InlineRange; space: StyledLineRoom; y: f64; indent: f64; }
 record InlinePointRange { first: i64; last: i64; }
+record InlineClusterBreak { first: i64; atStyleBoundary: bool; }
+record InlineClusterWindow { first: i64; last: i64; usableUntil: i64; }
 record BidiEncodingSpan { start: i64; end: i64; includeEnd: bool; }
 record InlineCandidate { first: bool; continuation: bool; }
 record LineBounds { left: f64; right: f64; bottom: f64; }
@@ -166,6 +168,82 @@ function inlinePointIndex(view points: List<i64>, offset: i64) -> i64 {
         else { last = index; }
     }
     return first;
+}
+
+function unprotectedBreak() -> InlineClusterBreak {
+    return InlineClusterBreak { first: -1, atStyleBoundary: false };
+}
+
+function clusterWindow(range: InlineRange, view points: List<i64>, focus: i64) -> InlineClusterWindow {
+    const limit = sharedShapingCapacity();
+    if (range.last - range.first <= limit) {
+        return InlineClusterWindow { first: range.first, last: range.last, usableUntil: range.last };
+    }
+    let first = range.first;
+    let last = range.last;
+    const radius = limit / 2;
+    if (focus - radius > first) { first = points.at(inlinePointIndex(view points, focus - radius)); }
+    if (focus + radius < last) { last = points.at(inlinePointIndex(view points, focus + radius + 1) - 1); }
+    // Keep using this shape while there is context past the attempted line break.
+    let usableUntil = last;
+    if (last < range.last && last - focus > radius / 2) { usableUntil = last - radius / 2; }
+    return InlineClusterWindow { first: first, last: last, usableUntil: usableUntil };
+}
+
+class InlineClusterBreaks {
+    breaks: List<InlineClusterBreak>;
+    capacity: i64;
+    first: i64;
+    sourceEnd: i64;
+    usableFrom: i64;
+    usableUntil: i64;
+
+    init(capacity: i64) {
+        self.breaks = new List<InlineClusterBreak>(capacity);
+        self.capacity = capacity;
+        self.first = 0;
+        self.sourceEnd = -1;
+        self.usableFrom = -1;
+        self.usableUntil = -1;
+    }
+
+    public method covers(view self, sourceEnd: i64, offset: i64) -> bool {
+        return self.sourceEnd === sourceEnd && offset > self.usableFrom && offset < self.usableUntil;
+    }
+
+    public method invalidate(use self) { self.sourceEnd = -1; }
+
+    public method begin(use self, view points: List<i64>, sourceEnd: i64, window: InlineClusterWindow) {
+        (use self.breaks).clear();
+        self.first = inlinePointIndex(view points, window.first + 1);
+        const last = inlinePointIndex(view points, window.last);
+        let index = self.first;
+        const unprotected = unprotectedBreak();
+        while (index < last) { (use self.breaks).append(unprotected); index = index + 1; }
+        self.sourceEnd = sourceEnd;
+        self.usableFrom = window.first;
+        self.usableUntil = window.usableUntil;
+    }
+
+    public method protect(use self, view points: List<i64>, first: i64, last: i64, styleBoundary: i64) {
+        let index = inlinePointIndex(view points, first + 1);
+        const past = self.first + self.breaks.length();
+        while (index < past && points.at(index) < last) {
+            const slot = index - self.first;
+            const prior = self.breaks.at(slot);
+            const atStyleBoundary = prior.atStyleBoundary || points.at(index) === styleBoundary;
+            (use self.breaks).set(slot, InlineClusterBreak { first: first, atStyleBoundary: atStyleBoundary });
+            index = index + 1;
+        }
+    }
+
+    public method enabled(view self) -> bool { return self.capacity > 0; }
+
+    public method at(view self, index: i64) -> InlineClusterBreak {
+        const slot = index - self.first;
+        if (slot < 0 || slot >= self.breaks.length()) { return unprotectedBreak(); }
+        return self.breaks.at(slot);
+    }
 }
 
 function inlineOrientation(view styles: CssComputedStyles, node: i64, writing: Bytes) -> InlineOrientation {
@@ -2538,8 +2616,71 @@ export class StyledInlineParagraph {
             InlineProbeInput { range: range, space: input.space, y: input.y, indent: input.indent });
     }
 
+    method classifyClusterBreaks(view self, use text: WebTextMeasurer, view styles: CssComputedStyles,
+        range: InlineRange, view points: List<i64>, use clusters: InlineClusterBreaks, focus: i64) io {
+        if (!clusters.enabled()) { return; }
+        if (clusters.covers(range.last, focus)) {
+            const start = inlinePointIndex(view points, range.first);
+            // A previous line may have reshaped a suffix of a split cluster.
+            if (start >= points.length() || points.at(start) !== range.first || clusters.at(start).first < 0) { return; }
+        }
+        const window = clusterWindow(range, view points, focus);
+        if (window.first >= focus || window.last <= focus) { (use clusters).invalidate(); return; }
+        (use clusters).begin(view points, range.last, window);
+        let shapedRange = range;
+        if (window.first !== range.first || window.last !== range.last) {
+            shapedRange = InlineRange { start: window.first, next: window.last, first: window.first,
+                last: window.last, forced: true, firstPiece: range.firstPiece };
+        }
+        const parts = self.visualParts(shapedRange);
+        const measure = new WebTextMeasurement();
+        let index = 0;
+        while (index < parts.length()) {
+            const part = parts.at(index);
+            if (part.first < part.last && part.last < parts.item(index).last) {
+                const piece = self.pieces.at(part.piece);
+                const content = self.bidi.textForPart(use measure, self.text, view parts, index, shapedRange.last, shapedRange.forced);
+                (use measure).requestCrossingCluster();
+                if ((use text).measure(use measure, view styles, self.scopes.at(piece.scope).node, content)) {
+                    const crossing = measure.shapingCrossingCluster();
+                    match crossing {
+                        Some(cluster) { (use clusters).protect(view points, cluster.first, cluster.last, part.last); }
+                        None {}
+                    }
+                }
+            }
+            index = index + 1;
+        }
+    }
+
+    method clusterBreak(view self, view points: List<i64>, view clusters: InlineClusterBreaks,
+        range: InlineRange, first: i64, chosen: i64) -> i64 {
+        if (!clusters.covers(range.last, points.at(chosen))) { return chosen; }
+        const cluster = clusters.at(chosen);
+        if (cluster.first < 0) { return chosen; }
+        // A cluster that belongs to multiple styled pieces stays together if the preceding text fits.
+        if (cluster.first > range.first) {
+            let before = inlinePointIndex(view points, cluster.first + 1) - 1;
+            while (before >= first) {
+                const earlier = clusters.at(before);
+                if (earlier.first < 0) { return before; }
+                before = inlinePointIndex(view points, earlier.first + 1) - 1;
+            }
+            return chosen;
+        }
+        // If the whole cluster will not fit on an empty line, reshape its pieces separately.
+        let index = first;
+        while (index < chosen) {
+            const boundary = clusters.at(index);
+            if (boundary.first === cluster.first && boundary.atStyleBoundary) { return index; }
+            index = index + 1;
+        }
+        return chosen;
+    }
+
     method emergencyLine(use self, use text: WebTextMeasurer, view styles: CssComputedStyles,
-        view floats: BlockFloats, input: InlineProbeInput, view points: List<i64>, span: InlinePointRange) -> InlineLineProbe io {
+        view floats: BlockFloats, input: InlineProbeInput, view points: List<i64>, span: InlinePointRange,
+        use clusters: InlineClusterBreaks) -> InlineLineProbe io {
         let best = (use self).probeEmergencyPoint(use text, view styles, view floats, input, points.at(span.first));
         if (!best.metrics.valid || !inlineProbeFits(best)) { return best; }
         let low = span.first;
@@ -2562,11 +2703,20 @@ export class StyledInlineParagraph {
             if (!inlineProbeFits(tested)) { high = middle; }
             else { low = middle; best = tested; }
         }
+        if (self.shapingGroups.length() > 0) {
+            self.classifyClusterBreaks(use text, view styles, input.range, view points, use clusters, points.at(low));
+            const preferred = self.clusterBreak(view points, view clusters, input.range, span.first, low);
+            if (preferred !== low) {
+                const intact = (use self).probeEmergencyPoint(use text, view styles, view floats, input, points.at(preferred));
+                if (intact.metrics.valid && inlineProbeFits(intact)) { return intact; }
+            }
+        }
         return best;
     }
 
     method candidateLine(use self, use text: WebTextMeasurer, view styles: CssComputedStyles,
-        view floats: BlockFloats, input: InlineProbeInput, view points: List<i64>, candidate: InlineCandidate) -> InlineLineProbe io {
+        view floats: BlockFloats, input: InlineProbeInput, view points: List<i64>, candidate: InlineCandidate,
+        use clusters: InlineClusterBreaks) -> InlineLineProbe io {
         if (!candidate.first || points.length() === 0) { return (use self).probeLine(use text, view styles, view floats, input); }
         const first = inlinePointIndex(view points, input.range.start + 1);
         const measureEnd = input.range.first + inlineMeasurementLimit();
@@ -2576,7 +2726,7 @@ export class StyledInlineParagraph {
         if (first >= last) { return (use self).probeLine(use text, view styles, view floats, input); }
         const span = InlinePointRange { first: first, last: last };
         if (candidate.continuation) {
-            const emergency = (use self).emergencyLine(use text, view styles, view floats, input, view points, span);
+            const emergency = (use self).emergencyLine(use text, view styles, view floats, input, view points, span, use clusters);
             if (oversized || !emergency.metrics.valid || !inlineProbeFits(emergency) || emergency.range.next < points.at(last - 1)) {
                 return emergency;
             }
@@ -2584,10 +2734,10 @@ export class StyledInlineParagraph {
             if (!regular.metrics.valid || inlineProbeFits(regular)) { return regular; }
             return emergency;
         }
-        if (oversized) { return (use self).emergencyLine(use text, view styles, view floats, input, view points, span); }
+        if (oversized) { return (use self).emergencyLine(use text, view styles, view floats, input, view points, span, use clusters); }
         const regular = (use self).probeLine(use text, view styles, view floats, input);
         if (!regular.metrics.valid || inlineProbeFits(regular)) { return regular; }
-        return (use self).emergencyLine(use text, view styles, view floats, input, view points, span);
+        return (use self).emergencyLine(use text, view styles, view floats, input, view points, span, use clusters);
     }
 
     method nowrapLineStartedBeforeFloat(view self, range: InlineRange) -> bool {
@@ -2604,6 +2754,12 @@ export class StyledInlineParagraph {
         const breaks = self.breaks();
         const decoded = decodeUtf8(self.text);
         const points = self.emergencyPoints(view decoded, false);
+        let clusterCapacity = 0;
+        if (self.shapingGroups.length() > 0) {
+            clusterCapacity = points.length();
+            if (clusterCapacity > sharedShapingCapacity()) { clusterCapacity = sharedShapingCapacity(); }
+        }
+        const clusters = new InlineClusterBreaks(clusterCapacity);
         let first = Option<f64>.None;
         let last = Option<f64>.None;
         let xMin = area.x;
@@ -2651,7 +2807,7 @@ export class StyledInlineParagraph {
                         if (selected >= 0 && self.emergency && proposal.last - proposal.first > inlineMeasurementLimit()) { break; }
                         const probe = (use self).candidateLine(use text, view styles, view floats,
                             InlineProbeInput { range: proposal, space: space, y: y, indent: indent }, view points,
-                            InlineCandidate { first: selected < 0, continuation: continuation });
+                            InlineCandidate { first: selected < 0, continuation: continuation }, use clusters);
                         if (!probe.metrics.valid) { return failed; }
                         if (selected >= 0 && !inlineProbeFits(probe)) { break; }
                         selected = candidate;
