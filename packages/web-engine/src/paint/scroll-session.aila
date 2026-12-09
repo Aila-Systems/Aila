@@ -1,0 +1,515 @@
+import { BinaryWriter } from "std/binary";
+import { bufferI64, clearBuffer, openCreate } from "std/bytes";
+import { DirectoryContents } from "std/directory";
+import { JobQueue, JobReceiver, JobSender } from "std/job-queue";
+import { EntryName, Path } from "std/path";
+import { FileWriter } from "std/stream";
+import { monotonicMillis } from "std/time";
+import { FontPacketRelay, PixelFrame, Scene, SceneRasterizer } from "gui";
+import { DomDocument, HtmlDocument, domSnapshotLimits, readHtmlDocumentSnapshot } from "../dom/document.aila";
+import { WebBlockLayout, WebBoxKind } from "../layout/block.aila";
+import { WebFontMeasurer } from "../layout/fonts.aila";
+import { WebInlineLines } from "../layout/inline.aila";
+import { finiteLayoutValue } from "../layout/lengths.aila";
+import { LayoutInputReader, LayoutWorkerInput, WorkerLayoutIdentity, layoutInputDomCapacity } from "../layout/worker-input.aila";
+import { CssCascadedStyle } from "../style/cascade.aila";
+import { CssComputedStyles } from "../style/computed.aila";
+import { CssSheetStyles, CssStyleTracker } from "../style/restyle.aila";
+import { parseStyleSheet } from "../style/sheet.aila";
+import { WebPaintFrameWriter } from "./frame-stream.aila";
+import { validPaintHitCapacity } from "./hit-map.aila";
+import { WebScenePainter } from "./scene.aila";
+
+function timeoutMillis() -> i64 { return 10000; }
+function frameLimit() -> i64 { return 12; }
+function fontCapacity() -> i64 { return 131072; }
+function bootstrapSize() -> i64 { return 144; }
+function commandSize() -> i64 { return 32; }
+function completionSize() -> i64 { return 64; }
+function checkStatus(status: i64) { if (status < 0) { throw status; } }
+
+record WebScrollViewport {
+    width: i64; height: i64; pixelWidth: i64; pixelHeight: i64; scaleTop: i64; scaleBottom: i64;
+}
+
+// The caller advances fontRevision when its font environment changes. CSS
+// bytes belong to one stage call and can change only between sessions.
+record ScrollKeyData {
+    epoch: i64; revision: i64; fontRevision: i64; viewport: WebScrollViewport;
+}
+
+export function webScrollViewport(width: i64, height: i64, pixelWidth: i64, pixelHeight: i64,
+    scaleTop: i64, scaleBottom: i64) -> WebScrollViewport {
+    return WebScrollViewport { width: width, height: height, pixelWidth: pixelWidth, pixelHeight: pixelHeight,
+        scaleTop: scaleTop, scaleBottom: scaleBottom };
+}
+
+export class WebScrollPaintKey {
+    data: ScrollKeyData;
+
+    init(epoch: i64, revision: i64, fontRevision: i64, viewport: WebScrollViewport) {
+        self.data = ScrollKeyData { epoch: epoch, revision: revision, fontRevision: fontRevision, viewport: viewport };
+    }
+
+    public method data(view self) -> ScrollKeyData { return self.data; }
+}
+
+export protocol WebScrollPaintControl {
+    method remaining(view self) -> i64;
+    method render(use self, view key: WebScrollPaintKey, id: i64, node: i64, x: f64, y: f64) -> i64 io;
+    method scrollX(use self) -> f64;
+    method scrollY(use self) -> f64;
+    method layoutTime(use self) -> i64;
+    method sceneTime(use self) -> i64;
+    method rasterTime(use self) -> i64;
+}
+
+export protocol WebScrollPaintLoop {
+    method run(use self, use frames: WebScrollPaintControl, use workspace: DirectoryContents) -> i64 io;
+}
+
+function sameKey(first: ScrollKeyData, second: ScrollKeyData) -> bool {
+    return first.epoch === second.epoch && first.revision === second.revision && first.fontRevision === second.fontRevision
+        && first.viewport.width === second.viewport.width && first.viewport.height === second.viewport.height
+        && first.viewport.pixelWidth === second.viewport.pixelWidth && first.viewport.pixelHeight === second.viewport.pixelHeight
+        && first.viewport.scaleTop === second.viewport.scaleTop && first.viewport.scaleBottom === second.viewport.scaleBottom;
+}
+
+record ScrollJob {
+    command: i64; done: i64; input: i64; domBytes: i64; cssBytes: i64; identityBytes: i64;
+    epoch: i64; revision: i64; requests: i64; replies: i64;
+    viewport: WebScrollViewport; fragments: i64; hitCapacity: i64;
+}
+
+record ScrollPosition { x: f64; y: f64; }
+
+class ScrollSurface {
+    styles: CssComputedStyles;
+    layout: WebBlockLayout;
+    lines: WebInlineLines;
+    fonts: WebFontMeasurer;
+    painter: WebScenePainter;
+    scene: Scene;
+    rasterizer: SceneRasterizer;
+    frame: PixelFrame;
+    writer: WebPaintFrameWriter;
+    viewport: WebScrollViewport;
+    fragments: i64;
+    painted: bool;
+    sceneMillis: i64;
+    rasterMillis: i64;
+
+    init(view document: HtmlDocument, css: Bytes, job: ScrollJob) {
+        const nodes = document.count();
+        const styles = new CssComputedStyles(nodes, nodes * 48);
+        const sheet = parseStyleSheet(css);
+        const sources = new CssSheetStyles(give sheet);
+        const tracker = new CssStyleTracker();
+        const cascade = new CssCascadedStyle(2048);
+        (use tracker).restyleSheet(use styles, use cascade, view document, view sources, job.viewport.width, false);
+        const layout = new WebBlockLayout(nodes);
+        const lines = new WebInlineLines(job.fragments);
+        const fonts = new WebFontMeasurer();
+        (use fonts).useFontRelay(job.requests, job.replies, fontCapacity(), timeoutMillis());
+        const kind = (use layout).reflowWithText(view document, view styles, use fonts, use lines,
+            f64(job.viewport.width), f64(job.viewport.height));
+        if (kind !== WebBoxKind.Block && kind !== WebBoxKind.None) { throw -95; }
+        const rasterizer = new SceneRasterizer();
+        (use rasterizer).useFontRelay(job.requests, job.replies, fontCapacity(), timeoutMillis());
+        self.styles = give styles;
+        self.layout = give layout;
+        self.lines = give lines;
+        self.fonts = give fonts;
+        self.painter = new WebScenePainter(nodes, job.fragments);
+        self.scene = new Scene(1024, 1024, 0, job.fragments, 4096, job.fragments);
+        self.rasterizer = give rasterizer;
+        self.frame = new PixelFrame(job.viewport.pixelWidth, job.viewport.pixelHeight);
+        self.writer = new WebPaintFrameWriter(job.hitCapacity);
+        self.viewport = job.viewport;
+        self.fragments = job.fragments;
+        self.painted = false;
+        self.sceneMillis = 0;
+        self.rasterMillis = 0;
+    }
+
+    public method draw(use self, view document: HtmlDocument, view identity: WorkerLayoutIdentity,
+        use output: FileWriter, id: i64, node: i64, x: f64, y: f64) -> i64 io {
+        if (self.painted && !(use self.rasterizer).retainedFontsAreCurrent()) { throw -116; }
+        if (node === -1) { (use self.layout).setViewportScrollOffset(x, y); }
+        else { (use self.layout).setScrollOffset(node, x, y); }
+        const sceneStart = monotonicMillis();
+        (use self.scene).reset(1024, 1024, 0, self.fragments, 4096, self.fragments);
+        (use self.painter).compose(use self.scene, use self.fonts, view document, view self.styles, view self.layout, view self.lines);
+        const rasterStart = monotonicMillis();
+        self.sceneMillis = rasterStart - sceneStart;
+        const viewport = self.viewport;
+        (use self.frame).trackRgbaExtent();
+        (use self.rasterizer).drawInto(view self.scene, use self.frame, viewport.width, viewport.height, viewport.scaleTop, viewport.scaleBottom);
+        self.rasterMillis = monotonicMillis() - rasterStart;
+        self.painted = true;
+        return (use self.writer).write(use output, use self.frame, view self.painter, view identity, id);
+    }
+
+    public method sceneTime(view self) -> i64 { return self.sceneMillis; }
+    public method rasterTime(view self) -> i64 { return self.rasterMillis; }
+
+    public method scroll(view self, node: i64) -> ScrollPosition {
+        if (node === -1) {
+            const offset = self.layout.viewportScrollOffset();
+            return ScrollPosition { x: offset.x, y: offset.y };
+        }
+        const offset = self.layout.scrollOffset(node);
+        return ScrollPosition { x: offset.x, y: offset.y };
+    }
+}
+
+function writeFrame(use surface: ScrollSurface, view document: HtmlDocument, view identity: WorkerLayoutIdentity,
+    path: Bytes, use request: Buffer<Byte>) -> i64 {
+    const file = openCreate(path);
+    const output = new FileWriter(give file);
+    try {
+        const bytes = (use surface).draw(view document, view identity, use output, bufferI64(use request, 0),
+            bufferI64(use request, 8), f64FromBits(bufferI64(use request, 16)), f64FromBits(bufferI64(use request, 24)));
+        checkStatus((use output).close());
+        return bytes;
+    } catch (error) {
+        (use output).close();
+        throw error;
+    }
+}
+
+record ScrollCompletion {
+    id: i64; revision: i64; bytes: i64; scrollX: f64; scrollY: f64;
+    layoutMillis: i64; sceneMillis: i64; rasterMillis: i64;
+}
+
+function sendCompletion(use sender: JobSender, use packet: Buffer<Byte>, frame: ScrollCompletion) {
+    const binary = new BinaryWriter(true);
+    (view binary).writeI64(use packet, frame.id);
+    (view binary).writeI64(use packet, frame.revision);
+    (view binary).writeI64(use packet, frame.bytes);
+    (view binary).writeI64(use packet, f64Bits(frame.scrollX));
+    (view binary).writeI64(use packet, f64Bits(frame.scrollY));
+    (view binary).writeI64(use packet, frame.layoutMillis);
+    (view binary).writeI64(use packet, frame.sceneMillis);
+    (view binary).writeI64(use packet, frame.rasterMillis);
+    checkStatus((use sender).sendFrom(use packet, monotonicMillis() + timeoutMillis()));
+}
+
+function paintScrolls(path: Bytes, job: ScrollJob, use done: JobSender, use result: Buffer<Byte>) -> i64 {
+    const source = new LayoutInputReader(job.input, timeoutMillis(), job.domBytes);
+    const limits = domSnapshotLimits(100000, 65536, 1048576, layoutInputDomCapacity());
+    const document = readHtmlDocumentSnapshot(use source, limits);
+    if (document.styleRevision() !== job.revision) { throw -116; }
+    const css = (use source).readCss(job.cssBytes, layoutInputDomCapacity());
+    const identityBytes = (use source).readIdentity(job.identityBytes, job.epoch, job.revision, document.count());
+    const identity = new WorkerLayoutIdentity(job.epoch, job.revision, document.count(), identityBytes);
+    const layoutStart = monotonicMillis();
+    const surface = new ScrollSurface(view document, css, job);
+    const layoutMillis = monotonicMillis() - layoutStart;
+    const commands = new JobReceiver(job.command);
+    const request = Buffer.bytes(commandSize());
+    let completed = 0;
+    let previous = -1;
+    while (completed < frameLimit()) {
+        clearBuffer(use request);
+        // A window can stay idle with an open session. Only an active frame has a deadline.
+        const length = commands.receive(use request, -1);
+        if (length === -32) { return 0; }
+        checkStatus(length);
+        if (length !== commandSize()) { throw -74; }
+        const id = bufferI64(use request, 0);
+        const node = bufferI64(use request, 8);
+        if (id <= previous || node < -1 || node >= document.count()) { throw -22; }
+        const bytes = writeFrame(use surface, view document, view identity, path, use request);
+        const scroll = surface.scroll(node);
+        let layout = 0;
+        if (completed === 0) { layout = layoutMillis; }
+        sendCompletion(use done, use result, ScrollCompletion { id: id, revision: job.revision, bytes: bytes,
+            scrollX: scroll.x, scrollY: scroll.y, layoutMillis: layout,
+            sceneMillis: surface.sceneTime(), rasterMillis: surface.rasterTime() });
+        previous = id;
+        completed = completed + 1;
+    }
+    return 0;
+}
+
+function scrollTask(path: Bytes, bootstrapId: i64) -> i64 {
+    const bootstrap = new JobReceiver(bootstrapId);
+    const data = Buffer.bytes(bootstrapSize());
+    if (bootstrap.tryReceive(use data) !== bootstrapSize()) { return -74; }
+    const viewport = WebScrollViewport { width: bufferI64(use data, 80), height: bufferI64(use data, 88),
+        pixelWidth: bufferI64(use data, 96), pixelHeight: bufferI64(use data, 104),
+        scaleTop: bufferI64(use data, 112), scaleBottom: bufferI64(use data, 120) };
+    const job = ScrollJob { command: bufferI64(use data, 0), done: bufferI64(use data, 8), input: bufferI64(use data, 16),
+        domBytes: bufferI64(use data, 24), cssBytes: bufferI64(use data, 32), identityBytes: bufferI64(use data, 40),
+        epoch: bufferI64(use data, 48), revision: bufferI64(use data, 56), requests: bufferI64(use data, 64),
+        replies: bufferI64(use data, 72), viewport: viewport,
+        fragments: bufferI64(use data, 128), hitCapacity: bufferI64(use data, 136) };
+    const done = new JobSender(job.done, 1);
+    const result = Buffer.bytes(completionSize());
+    try { return paintScrolls(path, job, use done, use result); }
+    catch (error) {
+        if (error === -32) { return 0; }
+        sendCompletion(use done, use result, ScrollCompletion { id: -1, revision: job.revision, bytes: error,
+            scrollX: 0.0, scrollY: 0.0, layoutMillis: 0, sceneMillis: 0, rasterMillis: 0 });
+        return error;
+    }
+}
+
+function releaseQueue(use queue: JobQueue) {
+    (use queue).close();
+    checkStatus((use queue).dispose());
+}
+
+class ScrollChannels {
+    boot: JobQueue;
+    commands: JobQueue;
+    done: JobQueue;
+    bootSender: JobSender;
+    commandSender: JobSender;
+    receiver: JobReceiver;
+
+    init() {
+        const boot = new JobQueue(1, bootstrapSize(), 1, 0);
+        try {
+            const commands = new JobQueue(1, commandSize(), 1, 0);
+            try {
+                const done = new JobQueue(1, completionSize(), 1, 0);
+                try {
+                    self.bootSender = new JobSender(boot.id(), 1);
+                    self.commandSender = new JobSender(commands.id(), 1);
+                    self.receiver = new JobReceiver(done.id());
+                } catch (error) { releaseQueue(use done); throw error; }
+                self.done = give done;
+            } catch (error) { releaseQueue(use commands); throw error; }
+            self.commands = give commands;
+        } catch (error) { releaseQueue(use boot); throw error; }
+        self.boot = give boot;
+    }
+
+    public method completion(view self) -> i64 { return self.done.id(); }
+    public method commandId(view self) -> i64 { return self.commands.id(); }
+    public method bootId(view self) -> i64 { return self.boot.id(); }
+    public method boot(use self, use data: Buffer<Byte>) io {
+        checkStatus((use self.bootSender).trySendFrom(use data));
+    }
+    public method command(use self, use data: Buffer<Byte>) io {
+        checkStatus((use self.commandSender).trySendFrom(use data));
+    }
+    public method poll(view self, use data: Buffer<Byte>) -> i64 io { return self.receiver.tryReceive(use data); }
+    public method stop(use self) io { (use self.commands).close(); }
+    public method cancel(use self) io { (use self.commands).close(); (use self.done).close(); }
+    public method reset(use self) io {
+        (use self.boot).close();
+        (use self.commands).close();
+        (use self.done).close();
+        (use self.bootSender).rebindQueue((use self.boot).resetClosed());
+        (use self.commandSender).rebindQueue((use self.commands).resetClosed());
+        (use self.receiver).rebindQueue((use self.done).resetClosed());
+    }
+    public method dispose(use self) io {
+        releaseQueue(use self.boot);
+        releaseQueue(use self.commands);
+        releaseQueue(use self.done);
+    }
+}
+
+class ScrollClient {
+    source: LayoutWorkerInput;
+    relay: FontPacketRelay;
+    channels: ScrollChannels;
+    metadata: Buffer<Byte>;
+    request: Buffer<Byte>;
+    result: Buffer<Byte>;
+    binary: BinaryWriter;
+    key: ScrollKeyData;
+    fragments: i64;
+    hitCapacity: i64;
+    budget: i64;
+    previous: i64;
+
+    init(cssCapacity: i64, fragments: i64, hitCapacity: i64) {
+        if (cssCapacity < 1 || cssCapacity > layoutInputDomCapacity() || fragments < 1 || fragments > 8192
+            || !validPaintHitCapacity(hitCapacity)) { throw -22; }
+        self.metadata = Buffer.bytes(bootstrapSize());
+        self.request = Buffer.bytes(commandSize());
+        self.result = Buffer.bytes(completionSize());
+        self.binary = new BinaryWriter(true);
+        const empty = WebScrollViewport { width: 0, height: 0, pixelWidth: 0, pixelHeight: 0, scaleTop: 1, scaleBottom: 1 };
+        self.key = ScrollKeyData { epoch: 0, revision: -1, fontRevision: -1, viewport: empty };
+        self.fragments = fragments;
+        self.hitCapacity = hitCapacity;
+        self.budget = 0;
+        self.previous = -1;
+        const source = new LayoutWorkerInput(cssCapacity, 1048576);
+        try {
+            const relay = new FontPacketRelay(fontCapacity(), timeoutMillis());
+            try { self.channels = new ScrollChannels(); }
+            catch (error) { (use relay).dispose(); throw error; }
+            self.relay = give relay;
+        } catch (error) { (use source).dispose(); throw error; }
+        self.source = give source;
+    }
+
+    public method stage(use self, view document: DomDocument, css: Bytes, view config: WebScrollPaintKey) io {
+        const key = config.data();
+        if (key.revision !== document.styleRevision()) { throw -116; }
+        const viewport = key.viewport;
+        if (key.epoch <= 0 || key.fontRevision < 0 || viewport.width < 1 || viewport.height < 1
+            || viewport.pixelWidth < 1 || viewport.pixelHeight < 1 || viewport.scaleTop < 1 || viewport.scaleBottom < 1) { throw -22; }
+        (use self.source).stageLive(view document, css, key.epoch);
+        self.key = key;
+    }
+
+    public method begin(use self) -> i64 io {
+        if (self.key.epoch <= 0) { throw -22; }
+        clearBuffer(use self.metadata);
+        clearBuffer(use self.request);
+        clearBuffer(use self.result);
+        const key = self.key;
+        const viewport = key.viewport;
+        (view self.binary).writeI64(use self.metadata, self.channels.commandId());
+        (view self.binary).writeI64(use self.metadata, self.channels.completion());
+        (view self.binary).writeI64(use self.metadata, (use self.source).begin(key.revision));
+        (view self.binary).writeI64(use self.metadata, (use self.source).domLength());
+        (view self.binary).writeI64(use self.metadata, (use self.source).cssLength());
+        (view self.binary).writeI64(use self.metadata, (use self.source).identityLength());
+        (view self.binary).writeI64(use self.metadata, key.epoch);
+        (view self.binary).writeI64(use self.metadata, key.revision);
+        (view self.binary).writeI64(use self.metadata, self.relay.requestId());
+        (view self.binary).writeI64(use self.metadata, self.relay.replyId());
+        (view self.binary).writeI64(use self.metadata, viewport.width);
+        (view self.binary).writeI64(use self.metadata, viewport.height);
+        (view self.binary).writeI64(use self.metadata, viewport.pixelWidth);
+        (view self.binary).writeI64(use self.metadata, viewport.pixelHeight);
+        (view self.binary).writeI64(use self.metadata, viewport.scaleTop);
+        (view self.binary).writeI64(use self.metadata, viewport.scaleBottom);
+        (view self.binary).writeI64(use self.metadata, self.fragments);
+        (view self.binary).writeI64(use self.metadata, self.hitCapacity);
+        (use self.channels).boot(use self.metadata);
+        self.budget = frameLimit();
+        self.previous = -1;
+        return self.channels.bootId();
+    }
+
+    method waitForFrame(use self, id: i64) -> i64 io {
+        const deadline = monotonicMillis() + timeoutMillis();
+        while (true) {
+            const incoming = self.channels.poll(use self.result);
+            if (incoming === completionSize()) {
+                const bytes = bufferI64(use self.result, 16);
+                checkStatus(bytes);
+                if (bufferI64(use self.result, 0) !== id || bufferI64(use self.result, 8) !== self.key.revision || bytes === 0) {
+                    throw -74;
+                }
+                return bytes;
+            }
+            if (incoming !== -11) { checkStatus(incoming); throw -74; }
+            (use self.source).poll();
+            (use self.relay).poll(8);
+            if (monotonicMillis() >= deadline) { throw -110; }
+        }
+        return 0;
+    }
+
+    public method remaining(view self) -> i64 { return self.budget; }
+    public method scrollX(use self) -> f64 { return f64FromBits(bufferI64(use self.result, 24)); }
+    public method scrollY(use self) -> f64 { return f64FromBits(bufferI64(use self.result, 32)); }
+    public method layoutTime(use self) -> i64 { return bufferI64(use self.result, 40); }
+    public method sceneTime(use self) -> i64 { return bufferI64(use self.result, 48); }
+    public method rasterTime(use self) -> i64 { return bufferI64(use self.result, 56); }
+
+    public method render(use self, view key: WebScrollPaintKey, id: i64, node: i64, x: f64, y: f64) -> i64 io {
+        if (!sameKey(key.data(), self.key)) { self.budget = 0; throw -116; }
+        if (self.budget <= 0) { throw -28; }
+        if (id <= self.previous || node < -1 || !finiteLayoutValue(x) || !finiteLayoutValue(y)) { throw -22; }
+        clearBuffer(use self.request);
+        clearBuffer(use self.result);
+        (view self.binary).writeI64(use self.request, id);
+        (view self.binary).writeI64(use self.request, node);
+        (view self.binary).writeI64(use self.request, f64Bits(x));
+        (view self.binary).writeI64(use self.request, f64Bits(y));
+        try {
+            (use self.channels).command(use self.request);
+            const bytes = (use self).waitForFrame(id);
+            self.budget = self.budget - 1;
+            self.previous = id;
+            return bytes;
+        } catch (error) { self.budget = 0; throw error; }
+    }
+
+    public method stop(use self) io { (use self.channels).stop(); }
+    public method cancel(use self) io {
+        (use self.channels).cancel();
+        (use self.source).cancel();
+        (use self.relay).close();
+    }
+    public method reset(use self) io {
+        self.budget = 0;
+        (use self.source).reset();
+        (use self.relay).resetAfterJoin();
+        (use self.channels).reset();
+    }
+    public method dispose(use self) io {
+        (use self.channels).dispose();
+        (use self.relay).dispose();
+        (use self.source).dispose();
+    }
+}
+impl WebScrollPaintControl for ScrollClient;
+
+function requireVacant(use workspace: DirectoryContents, view name: EntryName) {
+    try { const existing = (use workspace).metadataAt(view name); }
+    catch (error) { if (error === -2) { return; } throw error; }
+    throw -17;
+}
+
+function removeFrame(use workspace: DirectoryContents, view name: EntryName) {
+    try { (use workspace).unlink(view name); }
+    catch (error) { if (error !== -2) { throw error; } }
+}
+
+// The caller supplies both views of the same private Directory scope. There
+// is at most one frame on disk. A successful callback consumes and unlinks it
+// before requesting another frame. The lease removes a leftover at teardown.
+export class WebScrollPaintWorker {
+    client: ScrollClient;
+
+    init(cssCapacity: i64, fragments: i64, hitCapacity: i64) {
+        self.client = new ScrollClient(cssCapacity, fragments, hitCapacity);
+    }
+
+    public method stage(use self, view document: DomDocument, css: Bytes, view key: WebScrollPaintKey) io {
+        (use self.client).stage(view document, css, view key);
+    }
+
+    public method withPrepared(use self, use workspace: DirectoryContents, view path: Path,
+        view name: EntryName, use loop: WebScrollPaintLoop) -> i64 io {
+        requireVacant(use workspace, view name);
+        const target = path.join(view name);
+        let answer = 0;
+        let failure = 0;
+        try {
+            const bootstrap = (use self.client).begin();
+            match spawn scrollTask(target.bytes(), bootstrap) {
+                Started(task) {
+                    try { answer = (use loop).run(use self.client, use workspace); }
+                    catch (error) { failure = error; (use self.client).cancel(); }
+                    (use self.client).stop();
+                    const outcome = join(give task);
+                    if (failure === 0) { checkStatus(outcome); }
+                }
+                NotStarted(error) { failure = error; }
+            }
+        } catch (error) { if (failure === 0) { failure = error; } }
+        try {
+            (use self.client).reset();
+            removeFrame(use workspace, view name);
+        } catch (cleanup) { if (failure === 0) { failure = cleanup; } }
+        if (failure !== 0) { throw failure; }
+        return answer;
+    }
+
+    public method dispose(use self) io { (use self.client).dispose(); }
+}

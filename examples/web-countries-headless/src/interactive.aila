@@ -4,7 +4,8 @@ import { EntryName, Path } from "std/path";
 import { StdoutWriter } from "std/stream";
 import { StringBuilder, decodeUtf8 } from "std/string";
 import { GuiEvent, GuiEventKind, PixelFrame, PixelWindow, glyphCoverageCapacity, keyEvent, pointerEvent, writePngFrame } from "gui";
-import { CountryScreen, CountryWorkerSurface, DirectCountryScreen, InputResult, countryHeight, countryWidth, frameClock } from "./screen.aila";
+import { WebScrollPaintControl, WebScrollPaintKey, WebScrollPaintLoop, webScrollViewport } from "web-engine";
+import { CountryScreen, CountryScrollSource, CountryWorkerSurface, DirectCountryScreen, InputResult, countryHeight, countryWidth, frameClock } from "./screen.aila";
 
 record Zoom { top: i64; bottom: i64; }
 
@@ -101,16 +102,8 @@ class CountryWindowFrame {
         return self.pixels.width() === width && self.pixels.height() === height;
     }
 
-    public method present(use self, view screen: CountryScreen, use surface: CountryWorkerSurface,
-        use directory: DirectoryContents, use window: PixelWindow, checking: bool, timing: bool) io {
-        if (!self.matches(window.surfaceWidth(), window.surfaceHeight())) {
-            try { (use self.pixels).resize(window.surfaceWidth(), window.surfaceHeight()); }
-            catch (reason) {
-                if (reason !== -28) { throw reason; }
-                self.pixels = new PixelFrame(window.surfaceWidth(), window.surfaceHeight());
-            }
-        }
-        screen.stage(use surface, use directory, use self.pixels, window.scaleTop(), window.scaleBottom());
+    public method show(use self, use surface: CountryWorkerSurface, use window: PixelWindow,
+        checking: bool, timing: bool) io {
         const rasterized = frameClock(timing);
         (use window).present(use self.pixels);
         (use surface).publish();
@@ -123,6 +116,24 @@ class CountryWindowFrame {
             const expected = (use self.pixels).snapshot();
             if ((use window).capture() !== expected) { throw -5; }
         }
+    }
+
+    public method present(use self, view screen: CountryScreen, use surface: CountryWorkerSurface,
+        use directory: DirectoryContents, use window: PixelWindow, checking: bool, timing: bool) io {
+        if (!self.matches(window.surfaceWidth(), window.surfaceHeight())) {
+            try { (use self.pixels).resize(window.surfaceWidth(), window.surfaceHeight()); }
+            catch (reason) {
+                if (reason !== -28) { throw reason; }
+                self.pixels = new PixelFrame(window.surfaceWidth(), window.surfaceHeight());
+            }
+        }
+        screen.stage(use surface, use directory, use self.pixels, window.scaleTop(), window.scaleBottom());
+        (use self).show(use surface, use window, checking, timing);
+    }
+
+    public method stageRetained(use self, use surface: CountryWorkerSurface, use frames: WebScrollPaintControl,
+        view key: WebScrollPaintKey, path: Bytes) io {
+        (use surface).stageRetained(use frames, view key, use self.pixels, path);
     }
 
     public method rasterTime(view self) -> i64 { return self.rasterMillis; }
@@ -175,73 +186,170 @@ function profile(view surface: CountryWorkerSurface, view window: PixelWindow, v
     marker(Bytes("PROFILE "), text.toBytes(), Bytes(""));
 }
 
-function runWindow(use screen: CountryScreen, use window: PixelWindow, use frame: CountryWindowFrame,
-    use surface: CountryWorkerSurface, use directory: DirectoryContents, checking: bool, timing: bool, started: i64) -> bool {
-    (use frame).present(view screen, use surface, use directory, use window, checking, timing);
-    if (timing) { profile(view surface, view window, view frame, Bytes("ready"), started); }
-    const reports = checking || timing;
-    if (reports) { marker(Bytes("READY"), Bytes(""), Bytes("")); }
-    let width = countryWidth();
-    let height = countryHeight();
-    let scaleTop = window.scaleTop();
-    let scaleBottom = window.scaleBottom();
-    while (true) {
-        const event = (use window).next();
-        const kind = event.kind();
-        if (kind === GuiEventKind.CloseRequested || kind === GuiEventKind.Closed) { return false; }
-        if (kind === GuiEventKind.KeyPressed) {
-            if (event.key() === Bytes("Escape")) { return false; }
-            if (event.key() === Bytes("F9")) { return true; }
-        }
-        if (kind === GuiEventKind.Resized) {
-            const dimensionsChanged = !frame.matches(window.surfaceWidth(), window.surfaceHeight());
-            if (dimensionsChanged || width !== event.width() || height !== event.height()
-                || scaleTop !== window.scaleTop() || scaleBottom !== window.scaleBottom()) {
-                width = event.width();
-                height = event.height();
-                scaleTop = window.scaleTop();
-                scaleBottom = window.scaleBottom();
-                (use screen).resize(width, height);
-                (use frame).present(view screen, use surface, use directory, use window, checking, timing);
-                if (timing) { profile(view surface, view window, view frame, Bytes("resize"), event.atMillis()); }
-                if (reports) { marker(Bytes("RESIZED"), Bytes(""), Bytes("")); }
-            }
-        } else {
-            const revision = surface.revision();
-            const scroll = surface.scrollY();
-            const result = (use screen).input(use surface, view event);
-            const changed = surface.revision() !== revision || surface.scrollY() !== scroll;
-            if (changed || (checking && result !== InputResult.Ignored)) {
-                (use frame).present(view screen, use surface, use directory, use window, checking, timing);
-                if (timing) { profile(view surface, view window, view frame, inputName(view event), event.atMillis()); }
-            }
-            if (reports && result !== InputResult.Ignored) { inputMarker(view event, result); }
-        }
-    }
-    return false;
-}
-
+enum WindowStep { Continue, Changed, Wheel, Reopen, Exit }
 record WindowSettings { html: Bytes; zoom: Zoom; checking: bool; timing: bool; }
 
-function windowSession(settings: WindowSettings, use frame: CountryWindowFrame,
-    use surface: CountryWorkerSurface, use directory: DirectoryContents) -> bool {
-    const started = frameClock(settings.timing);
-    const screen = new CountryScreen(settings.html);
-    const window = new PixelWindow();
-    let reopen: bool = false;
-    try {
-        (use screen).open(use surface);
-        (use window).openScaled(countryWidth(), countryHeight(), Bytes("Aila · Страны"), settings.zoom.top, settings.zoom.bottom);
-        reopen = runWindow(use screen, use window, use frame, use surface, use directory, settings.checking, settings.timing, started);
-    } catch (reason) {
-        (use window).close();
-        (use screen).close();
-        throw reason;
+class CountryWindowMount {
+    settings: WindowSettings;
+    screen: CountryScreen;
+    window: PixelWindow;
+    frame: CountryWindowFrame;
+    surface: CountryWorkerSurface;
+    scrollKey: WebScrollPaintKey;
+    scrollName: EntryName;
+    scrollPath: Bytes;
+    width: i64;
+    height: i64;
+    scaleTop: i64;
+    scaleBottom: i64;
+    wheelAt: i64;
+    awaiting: bool;
+    next: WindowStep;
+
+    init(settings: WindowSettings, css: Bytes, view directory: Path) {
+        self.settings = settings;
+        self.screen = new CountryScreen(settings.html);
+        self.window = new PixelWindow();
+        const zoom = settings.zoom;
+        self.frame = new CountryWindowFrame(pixels(countryWidth(), zoom), pixels(countryHeight(), zoom));
+        self.surface = new CountryWorkerSurface(css, view directory);
+        self.scrollKey = new WebScrollPaintKey(0, -1, 0, webScrollViewport(1, 1, 1, 1, 1, 1));
+        const name = new EntryName(Bytes("scroll.paint"));
+        const path = directory.join(view name);
+        self.scrollName = give name;
+        self.scrollPath = path.bytes();
+        self.width = countryWidth();
+        self.height = countryHeight();
+        self.scaleTop = zoom.top;
+        self.scaleBottom = zoom.bottom;
+        self.wheelAt = 0;
+        self.awaiting = false;
+        self.next = WindowStep.Continue;
     }
-    (use window).close();
-    (use screen).close();
-    return reopen;
+
+    method fresh(use self, use directory: DirectoryContents) io {
+        (use self.frame).present(view self.screen, use self.surface, use directory, use self.window,
+            self.settings.checking, self.settings.timing);
+    }
+
+    public method open(use self, use directory: DirectoryContents, reopen: bool) io {
+        const started = frameClock(self.settings.timing);
+        if (reopen) {
+            self.screen = new CountryScreen(self.settings.html);
+            self.window = new PixelWindow();
+        }
+        self.width = countryWidth();
+        self.height = countryHeight();
+        self.awaiting = false;
+        (use self.screen).open(use self.surface);
+        const zoom = self.settings.zoom;
+        (use self.window).openScaled(self.width, self.height, Bytes("Aila · Страны"), zoom.top, zoom.bottom);
+        self.scaleTop = self.window.scaleTop();
+        self.scaleBottom = self.window.scaleBottom();
+        (use self).fresh(use directory);
+        if (self.settings.timing) { profile(view self.surface, view self.window, view self.frame, Bytes("ready"), started); }
+        if (self.settings.checking || self.settings.timing) { marker(Bytes("READY"), Bytes(""), Bytes("")); }
+    }
+
+    public method close(use self) io {
+        (use self.window).close();
+        (use self.screen).close();
+    }
+
+    method resize(use self, use directory: DirectoryContents, view event: GuiEvent) -> WindowStep io {
+        if (self.frame.matches(self.window.surfaceWidth(), self.window.surfaceHeight())
+            && self.width === event.width() && self.height === event.height()
+            && self.scaleTop === self.window.scaleTop() && self.scaleBottom === self.window.scaleBottom()) { return WindowStep.Continue; }
+        self.width = event.width();
+        self.height = event.height();
+        self.scaleTop = self.window.scaleTop();
+        self.scaleBottom = self.window.scaleBottom();
+        (use self.screen).resize(self.width, self.height);
+        (use self).fresh(use directory);
+        if (self.settings.timing) { profile(view self.surface, view self.window, view self.frame, Bytes("resize"), event.atMillis()); }
+        if (self.settings.checking || self.settings.timing) { marker(Bytes("RESIZED"), Bytes(""), Bytes("")); }
+        return WindowStep.Changed;
+    }
+
+    method step(use self, use directory: DirectoryContents) -> WindowStep io {
+        const event = (use self.window).next();
+        const kind = event.kind();
+        if (kind === GuiEventKind.CloseRequested || kind === GuiEventKind.Closed) { return WindowStep.Exit; }
+        if (kind === GuiEventKind.KeyPressed) {
+            if (event.key() === Bytes("Escape")) { return WindowStep.Exit; }
+            if (event.key() === Bytes("F9")) { return WindowStep.Reopen; }
+        }
+        if (kind === GuiEventKind.Resized) { return (use self).resize(use directory, view event); }
+        if (kind === GuiEventKind.GpuLost) { (use self).fresh(use directory); return WindowStep.Changed; }
+        const revision = self.surface.revision();
+        const scroll = self.surface.scrollY();
+        const result = (use self.screen).input(use self.surface, view event);
+        const revisionChanged = self.surface.revision() !== revision;
+        const changed = revisionChanged || self.surface.scrollY() !== scroll;
+        if (kind === GuiEventKind.Wheel && result === InputResult.DefaultAction && !revisionChanged
+            && changed && !self.window.hasGpu()) {
+            self.wheelAt = event.atMillis();
+            self.awaiting = true;
+            return WindowStep.Wheel;
+        }
+        if (changed || (self.settings.checking && result !== InputResult.Ignored)) {
+            (use self).fresh(use directory);
+            if (self.settings.timing) { profile(view self.surface, view self.window, view self.frame, inputName(view event), event.atMillis()); }
+        }
+        if ((self.settings.checking || self.settings.timing) && result !== InputResult.Ignored) { inputMarker(view event, result); }
+        if (changed) { return WindowStep.Changed; }
+        return WindowStep.Continue;
+    }
+
+    method reportWheel(view self) io {
+        if (self.settings.timing) { profile(view self.surface, view self.window, view self.frame, Bytes("wheel"), self.wheelAt); }
+        if (self.settings.checking || self.settings.timing) { marker(Bytes("EVENT wheel default"), Bytes(""), Bytes("")); }
+    }
+
+    public method fallbackWheel(use self, use directory: DirectoryContents) io {
+        (use self).fresh(use directory);
+        self.awaiting = false;
+        self.reportWheel();
+        self.next = WindowStep.Continue;
+    }
+
+    public method pendingWheel(view self) -> bool { return self.awaiting; }
+    public method nextStep(view self) -> WindowStep { return self.next; }
+
+    public method walk(use self, use directory: DirectoryContents) io {
+        while (true) {
+            self.next = (use self).step(use directory);
+            if (self.next === WindowStep.Wheel || self.next === WindowStep.Reopen || self.next === WindowStep.Exit) { return; }
+        }
+    }
+
+    public method prepareScroll(use self, use source: CountryScrollSource) io {
+        const viewport = webScrollViewport(self.width, self.height, self.window.surfaceWidth(), self.window.surfaceHeight(),
+            self.scaleTop, self.scaleBottom);
+        self.scrollKey = new WebScrollPaintKey(self.screen.identity(), self.surface.revision(), 1, viewport);
+        self.screen.prepareScroll(use source, view self.scrollKey);
+    }
+
+    public method run(use self, use frames: WebScrollPaintControl, use directory: DirectoryContents) -> i64 io {
+        while (frames.remaining() > 0) {
+            if (self.window.hasGpu() || !self.frame.matches(self.window.surfaceWidth(), self.window.surfaceHeight())
+                || self.window.scaleTop() !== self.scaleTop || self.window.scaleBottom() !== self.scaleBottom) { return 0; }
+            (use self.frame).stageRetained(use self.surface, use frames, view self.scrollKey, self.scrollPath);
+            (use directory).unlink(view self.scrollName);
+            self.awaiting = false;
+            (use self.frame).show(use self.surface, use self.window, self.settings.checking, self.settings.timing);
+            self.reportWheel();
+            self.next = WindowStep.Continue;
+            if (frames.remaining() === 0) { return 0; }
+            while (self.next === WindowStep.Continue) { self.next = (use self).step(use directory); }
+            if (self.next !== WindowStep.Wheel) { return 0; }
+        }
+        return 0;
+    }
+
+    public method dispose(use self) io { (use self.surface).dispose(); }
 }
+impl WebScrollPaintLoop for CountryWindowMount;
 
 class CountryWindowRun {
     settings: WindowSettings;
@@ -252,16 +360,36 @@ class CountryWindowRun {
     public method run(use self, use directory: DirectoryContents, view name: EntryName) io {
         const root = new Path(Bytes("/tmp"));
         const workspace = root.join(view name);
-        const surface = new CountryWorkerSurface(self.css, view workspace);
-        const zoom = self.settings.zoom;
-        const frame = new CountryWindowFrame(pixels(countryWidth(), zoom), pixels(countryHeight(), zoom));
+        const scrollName = new EntryName(Bytes("scroll.paint"));
+        const mount = new CountryWindowMount(self.settings, self.css, view workspace);
+        const scroll = new CountryScrollSource(self.css);
+        let reopen: bool = false;
         try {
-            while (windowSession(self.settings, use frame, use surface, use directory)) {}
+            while (true) {
+                (use mount).open(use directory, reopen);
+                (use mount).walk(use directory);
+                while (mount.nextStep() === WindowStep.Wheel) {
+                    try {
+                        (use mount).prepareScroll(use scroll);
+                        (use scroll).withPrepared(use directory, view workspace, view scrollName, use mount);
+                    } catch (reason) { if (!mount.pendingWheel()) { throw reason; } }
+                    if (mount.pendingWheel()) { (use mount).fallbackWheel(use directory); }
+                    if (mount.nextStep() !== WindowStep.Exit && mount.nextStep() !== WindowStep.Reopen) {
+                        (use mount).walk(use directory);
+                    }
+                }
+                (use mount).close();
+                if (mount.nextStep() === WindowStep.Exit) { break; }
+                reopen = true;
+            }
         } catch (reason) {
-            (use surface).dispose();
+            (use mount).close();
+            (use mount).dispose();
+            (use scroll).dispose();
             throw reason;
         }
-        (use surface).dispose();
+        (use mount).dispose();
+        (use scroll).dispose();
     }
 }
 impl TemporaryDirectoryWork for CountryWindowRun;
