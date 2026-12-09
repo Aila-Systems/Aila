@@ -133,6 +133,8 @@ if (typeof document !== "undefined" && document.documentElement.dataset.ailaModu
     const closeNavigation = navigation?.attachAilaNavigation(root, exports);
     const data = root.dataset.ailaDataModule ? await import(root.dataset.ailaDataModule) : null;
     const closeData = data?.attachAilaData(root, exports);
+    const mdi = root.dataset.ailaMdiModule ? await import(root.dataset.ailaMdiModule) : null;
+    const closeMdi = mdi?.attachAilaMdi(root, exports);
     const popups = root.dataset.ailaPopupModule ? await import(root.dataset.ailaPopupModule) : null;
     const closePopups = popups?.attachAilaPopups(root, exports);
     window.addEventListener("pagehide", (event) => {
@@ -142,6 +144,7 @@ if (typeof document !== "undefined" && document.documentElement.dataset.ailaModu
         closeForms();
         closeNavigation?.();
         closeData?.();
+        closeMdi?.();
         closePopups?.();
     });
     root.dataset.ailaReady = "true";

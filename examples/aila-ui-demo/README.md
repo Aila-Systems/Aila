@@ -21,7 +21,7 @@ target/aila-ui-demo/release/aila-ui-demo --window-150
 
 ```sh
 mkdir -p target/aila-ui-demo
-sh native/aila compile examples/aila-ui-demo/src/actions.aila \
+sh native/aila compile examples/aila-ui-demo/src/browser-actions.aila \
     target/aila-ui-demo/demo.wasm --target wasm32-unknown-unknown
 target/aila-ui-demo/release/aila-ui-demo --web target/aila-ui-demo/demo.wasm
 ```

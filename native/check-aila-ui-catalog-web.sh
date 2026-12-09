@@ -8,7 +8,7 @@ mkdir -p target/aila-ui-work
 work=$(mktemp -d "$PWD/target/aila-ui-work/catalog.XXXXXXXX")
 printf 'Aila UI catalog evidence: %s\n' "$work"
 
-native/aila compile examples/aila-ui-demo/src/actions.aila "$work/demo.wasm" --target wasm32-unknown-unknown
+native/aila compile examples/aila-ui-demo/src/browser-actions.aila "$work/demo.wasm" --target wasm32-unknown-unknown
 native/aila build --manifest-path examples/aila-ui-demo/aila.toml --release --target-dir "$work/build"
 program="$work/build/release/aila-ui-demo"
 "$program" --check > "$work/headless.log"

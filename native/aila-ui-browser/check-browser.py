@@ -11,6 +11,7 @@ import urllib.request
 import websocket
 
 from check_data import check_data
+from check_mdi import check_mdi
 from check_navigation import check_navigation
 from check_popups import check_popups
 
@@ -152,12 +153,30 @@ def check_demo(page):
         page.mouse("mouseReleased", *location, False)
         page.expect(expected, output)
     print("PASS Aila UI catalog command, disabled control and offline update")
+    check_notification(page)
     check_themes(page)
     check_forms(page)
     check_navigation(page)
     check_popups(page)
     if page.evaluate("document.documentElement.hasAttribute('data-aila-data-module')"):
         check_data(page)
+    if page.evaluate("document.documentElement.hasAttribute('data-aila-mdi-module')"):
+        check_mdi(page)
+
+
+def check_notification(page):
+    result = "document.getElementById('system-result')"
+    page.expect("polite", result + ".getAttribute('aria-live')")
+    page.expect("Уведомления готовы", result + ".textContent")
+    page.evaluate("document.getElementById('notify-system').scrollIntoView({block: 'center'})")
+    page.click("#notify-system")
+    page.expect("1", result + ".dataset.ailaState")
+    page.expect("Уведомление Aila UI", result + ".textContent")
+    page.click("#notify-system")
+    page.expect("0", result + ".dataset.ailaState")
+    page.expect("Уведомления готовы", result + ".textContent")
+    page.evaluate("window.scrollTo(0, 0)")
+    print("PASS Aila UI notification updates exactly once per offline browser click")
 
 
 def check_themes(page):
