@@ -1874,7 +1874,7 @@ def check_lowered(profile, work, catalog, compiler):
         (("bytes_length", 0, 1, 1), b"invalid operands"),
         (("bytes_at", 0, 1, 64), b"invalid operands"),
         (("buffer_call", 0, 1, -1), b"invalid operands"),
-        (("buffer_call", 0, 1, 28), b"invalid operands"),
+        (("buffer_call", 0, 1, 2**31 - 1), b"invalid operands"),
         (("buffer_call", 0, 59, 25), b"invalid operands"),
         (("buffer_call", 0, 59, 26), b"invalid operands"),
         (("buffer_call", 0, 61, 11), b"invalid operands"),
@@ -5409,7 +5409,27 @@ catch (reason) { if (reason !== 80) { fail(); } write(receiver.read()); }
             witness = b"note: resource transferred at " + prefix + f"{line}:{position}".encode()
             assert witness in old.stderr.splitlines() and witness in new.stderr.splitlines(), (marked, old.stderr, new.stderr)
         assert binary.read_bytes() == previous
-    print(f"{profile}: {len(cases)} differential object ownership programs and {len(errors)} diagnostics PASS", flush=True)
+    replacement_rejections = (
+        ("use self, use proposed: Readable", "give proposed", "OWN003"),
+        ("use self, view proposed: Readable", "proposed", "OWN001"),
+        ("take self", "give self", "OWN004"),
+    )
+    for parameters, value, code in replacement_rejections:
+        source.write_text(model + f"""
+class Replaceable {{
+    held: Readable;
+    init(take first: Readable) {{ self.held = give first; }}
+    public method read(view self) -> i64 {{ return self.held.read(); }}
+    public method replace({parameters}) {{ self.held = {value}; }}
+}}
+impl Readable for Replaceable;
+""")
+        new = run(compiler, "source", "compile", source, binary, *flags)
+        assert new.returncode == 2 and new.stdout == b"", new
+        assert f": {code} ".encode() in new.stderr.splitlines()[0], new.stderr
+        assert binary.read_bytes() == previous
+    print(f"{profile}: {len(cases)} differential object ownership programs, {len(errors)} differential diagnostics "
+          f"and {len(replacement_rejections)} field replacement diagnostics PASS", flush=True)
 
 
 def check_byte_sources(profile, work, compiler, flags, *, target=(), runner=()):
