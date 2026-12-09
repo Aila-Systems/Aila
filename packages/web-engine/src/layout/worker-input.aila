@@ -1,7 +1,7 @@
 import { BinaryWriter, readI64LeAt } from "std/binary";
 import { appendBufferRange, appendBytes, bufferLength, bufferRemaining, byteLength, clearBuffer, freeze } from "std/bytes";
 import { JobQueue, JobReceiver, JobSender } from "std/job-queue";
-import { Reader, Writer } from "std/stream";
+import { Reader, Writer, readSome } from "std/stream";
 import { monotonicMillis } from "std/time";
 import { BoundedDomSnapshotEncoder, DomDocument, HtmlDocument } from "../dom/document.aila";
 import { CssComputedStyles } from "../style/computed.aila";
@@ -9,12 +9,24 @@ import { CssStyleTracker } from "../style/restyle.aila";
 import { LayoutSnapshotIdentity, identifiedLayoutSlotLimit } from "./snapshot.aila";
 
 export function layoutInputDomCapacity() -> i64 { return 4194304; }
+export function minimumLayoutDomSnapshotBytes() -> i64 { return 120; }
 export function layoutInputNodeLimit() -> i64 { return 100000; }
 function identityBytes(slots: i64) -> i64 { return (3 + slots) * 8; }
 export function layoutInputGeneration(packet: Bytes, slot: i64) -> i64 {
     return readI64LeAt(packet, identityBytes(slot));
 }
 function chunkBytes() -> i64 { return 16384; }
+
+function readInputSegment(use source: Reader, use target: Buffer<Byte>, length: i64) {
+    let remaining = length;
+    while (remaining > 0) {
+        let count = remaining;
+        if (count > chunkBytes()) { count = chunkBytes(); }
+        const received = readSome(use source, use target, count);
+        if (received === 0) { throw -61; }
+        remaining = remaining - received;
+    }
+}
 
 function sendChunk(use source: Buffer<Byte>, use chunk: Buffer<Byte>, use sender: JobSender, offset: i64) -> i64 {
     let count = bufferLength(use chunk);
@@ -37,6 +49,10 @@ class LayoutDomSink {
     public method begin(use self) { clearBuffer(use self.data); }
 
     public method size(use self) -> i64 { return bufferLength(use self.data); }
+
+    public method readFrom(use self, use source: Reader, length: i64) io {
+        readInputSegment(use source, use self.data, length);
+    }
 
     public method write(use self, use source: Buffer<Byte>, offset: i64, count: i64) -> i64 {
         if (count > bufferRemaining(use self.data)) { throw -27; }
@@ -150,6 +166,24 @@ export class LayoutWorkerInput {
         (use self).writeAuthored(view document, css);
         self.revision = revision;
         return epoch;
+    }
+
+    // Validate the envelope before touching a sealed request. A partial read leaves the input unsealed.
+    public method stageDocumentSnapshot(use self, use source: Reader, use css: Buffer<Byte>,
+        revision: i64, domBytes: i64, sidecarBytes: i64) io {
+        if (self.transmitting) { throw -16; }
+        if (revision < 0 || domBytes < minimumLayoutDomSnapshotBytes()
+            || sidecarBytes < identityBytes(1) || sidecarBytes % 8 !== 0) { throw -22; }
+        const cssBytes = bufferLength(use css);
+        if (domBytes > layoutInputDomCapacity() || cssBytes > self.cssCapacity
+            || sidecarBytes > identityBytes(layoutInputNodeLimit())) { throw -27; }
+        if (sidecarBytes > bufferLength(use self.identity) + bufferRemaining(use self.identity)) { throw -28; }
+
+        (use self).clearPrepared();
+        (use self.dom).readFrom(use source, domBytes);
+        readInputSegment(use source, use self.identity, sidecarBytes);
+        appendBufferRange(use self.css, use css, 0, cssBytes);
+        self.revision = revision;
     }
 
     public method stageComputed(use self, view document: HtmlDocument, view styles: CssComputedStyles,

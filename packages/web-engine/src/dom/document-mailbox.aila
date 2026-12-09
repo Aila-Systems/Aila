@@ -1,0 +1,140 @@
+import { BinaryWriter } from "std/binary";
+import { appendBufferRange, bufferI64, bufferLength, clearBuffer } from "std/bytes";
+import { JobReceiver, JobSender } from "std/job-queue";
+import { Reader } from "std/stream";
+import { monotonicMillis } from "std/time";
+
+export function documentChunkBytes() -> i64 { return 16384; }
+function headerBytes() -> i64 { return 32; }
+
+export class DocumentSender {
+    sender: JobSender;
+    buffer: Buffer<Byte>;
+    binary: BinaryWriter;
+    timeout: i64;
+    sentHeader: bool;
+
+    init(queue: i64, timeout: i64) {
+        self.sender = new JobSender(queue, 1);
+        self.buffer = Buffer.bytes(documentChunkBytes());
+        self.binary = new BinaryWriter(true);
+        self.timeout = timeout;
+        self.sentHeader = false;
+    }
+
+    public method rebind(use self, queue: i64) {
+        clearBuffer(use self.buffer);
+        (use self.sender).rebindQueue(queue);
+        self.sentHeader = false;
+    }
+
+    public method hasSentHeader(view self) -> bool { return self.sentHeader; }
+
+    method send(use self, deadline: i64) io {
+        const status = (use self.sender).sendFrom(use self.buffer, deadline);
+        if (status < 0) { throw status; }
+    }
+
+    public method header(use self, first: i64, second: i64, third: i64, fourth: i64) io {
+        clearBuffer(use self.buffer);
+        self.binary.writeI64(use self.buffer, first);
+        self.binary.writeI64(use self.buffer, second);
+        self.binary.writeI64(use self.buffer, third);
+        self.binary.writeI64(use self.buffer, fourth);
+        (use self).send(monotonicMillis() + self.timeout);
+        self.sentHeader = true;
+    }
+
+    public method body(use self, use source: Buffer<Byte>) io {
+        const length = bufferLength(use source);
+        let offset = 0;
+        const deadline = monotonicMillis() + self.timeout;
+        while (offset < length) {
+            let count = length - offset;
+            if (count > documentChunkBytes()) { count = documentChunkBytes(); }
+            appendBufferRange(use self.buffer, use source, offset, count);
+            (use self).send(deadline);
+            offset = offset + count;
+        }
+    }
+}
+
+export class DocumentReader {
+    receiver: JobReceiver;
+    chunk: Buffer<Byte>;
+    timeout: i64;
+    deadline: i64;
+    remaining: i64;
+    offset: i64;
+    length: i64;
+
+    init(queue: i64, timeout: i64) {
+        self.receiver = new JobReceiver(queue);
+        self.chunk = Buffer.bytes(documentChunkBytes());
+        self.timeout = timeout;
+        self.deadline = 0;
+        self.remaining = 0;
+        self.offset = 0;
+        self.length = 0;
+    }
+
+    public method rebind(use self, queue: i64) {
+        (use self.receiver).rebindQueue(queue);
+        self.remaining = 0;
+        self.offset = 0;
+        self.length = 0;
+        clearBuffer(use self.chunk);
+    }
+
+    // An idle owner waits until a command arrives or the host closes the queue.
+    public method receiveHeader(use self, idle: bool) -> bool io {
+        if (self.remaining !== 0) { throw -74; }
+        clearBuffer(use self.chunk);
+        let deadline = -1;
+        if (!idle) { deadline = monotonicMillis() + self.timeout; }
+        const received = self.receiver.receive(use self.chunk, deadline);
+        if (received === -32 && idle) { return false; }
+        if (received < 0) { throw received; }
+        if (received !== headerBytes()) { throw -74; }
+        return true;
+    }
+
+    public method word(use self, index: i64) -> i64 { return bufferI64(use self.chunk, index * 8); }
+
+    public method expectBody(use self, bytes: i64) io {
+        if (self.remaining !== 0 || bytes < 0) { throw -74; }
+        self.remaining = bytes;
+        self.offset = 0;
+        self.length = 0;
+        self.deadline = monotonicMillis() + self.timeout;
+    }
+
+    method nextChunk(use self) io {
+        clearBuffer(use self.chunk);
+        const size = self.receiver.receive(use self.chunk, self.deadline);
+        if (size < 0) { throw size; }
+        if (size === 0 || size > self.remaining) { throw -74; }
+        self.offset = 0;
+        self.length = size;
+    }
+
+    public method read(use self, use target: Buffer<Byte>, count: i64) -> i64 io {
+        if (self.remaining === 0 || count === 0) { return 0; }
+        if (self.offset === self.length) { (use self).nextChunk(); }
+        let length = self.length - self.offset;
+        if (length > count) { length = count; }
+        appendBufferRange(use target, use self.chunk, self.offset, length);
+        self.offset = self.offset + length;
+        self.remaining = self.remaining - length;
+        return length;
+    }
+
+    public method discard(use self) io {
+        while (self.remaining > 0) {
+            if (self.offset === self.length) { (use self).nextChunk(); }
+            self.remaining = self.remaining - (self.length - self.offset);
+            self.offset = self.length;
+        }
+    }
+}
+impl Reader for DocumentReader;

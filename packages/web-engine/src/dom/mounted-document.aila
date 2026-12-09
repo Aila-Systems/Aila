@@ -1,0 +1,358 @@
+import { BinaryWriter } from "std/binary";
+import { appendBufferRange, bufferLength, bufferRemaining, clearBuffer, freeze } from "std/bytes";
+import { JobQueue } from "std/job-queue";
+import { Writer } from "std/stream";
+import { BoundedDomSnapshotEncoder } from "./document.aila";
+import { DocumentReader, DocumentSender, documentChunkBytes } from "./document-mailbox.aila";
+import { DynamicDomSession } from "./session.aila";
+import { WebLayoutWorker } from "../layout/worker.aila";
+import { layoutInputDomCapacity, layoutInputNodeLimit } from "../layout/worker-input.aila";
+
+function hitCommand() -> i64 { return 1; }
+function firstChildCommand() -> i64 { return 2; }
+function setTextCommand() -> i64 { return 3; }
+function setStyleCommand() -> i64 { return 4; }
+function createTextCommand() -> i64 { return 5; }
+function appendCommand() -> i64 { return 6; }
+function detachCommand() -> i64 { return 7; }
+function retireCommand() -> i64 { return 8; }
+function snapshotCommand() -> i64 { return 9; }
+
+class DocumentSnapshotBuffer {
+    bytes: Buffer<Byte>;
+
+    init() { self.bytes = Buffer.bytes(layoutInputDomCapacity()); }
+
+    public method clear(use self) { clearBuffer(use self.bytes); }
+    public method size(use self) -> i64 { return bufferLength(use self.bytes); }
+
+    public method write(use self, use source: Buffer<Byte>, offset: i64, count: i64) -> i64 {
+        if (count > bufferRemaining(use self.bytes)) { throw -27; }
+        appendBufferRange(use self.bytes, use source, offset, count);
+        return count;
+    }
+
+    public method send(use self, use sender: DocumentSender) io {
+        (use sender).body(use self.bytes);
+    }
+}
+impl Writer for DocumentSnapshotBuffer;
+
+function prepareDocumentSnapshot(view document: DynamicDomSession, use encoder: BoundedDomSnapshotEncoder,
+    use snapshot: DocumentSnapshotBuffer, use identity: Buffer<Byte>, view binary: BinaryWriter) {
+    (use snapshot).clear();
+    document.writeDom(use encoder, use snapshot);
+    clearBuffer(use identity);
+    const count = document.slotCount();
+    binary.writeI64(use identity, document.epoch());
+    binary.writeI64(use identity, document.revision());
+    binary.writeI64(use identity, count);
+    let node = 0;
+    while (node < count) {
+        binary.writeI64(use identity, document.generation(node));
+        node = node + 1;
+    }
+}
+
+function processDocumentCommand(use document: DynamicDomSession, op: i64, first: i64, second: i64,
+    use payload: Buffer<Byte>, length: i64, style: Bytes) -> i64 {
+    const epoch = document.epoch();
+    if (op === hitCommand()) { return document.handleForHit(epoch, first, second); }
+    if (op === firstChildCommand()) { return document.firstChild(epoch, first); }
+    if (op === setTextCommand()) { (use document).setTextFrom(epoch, first, use payload, 0, length); }
+    else if (op === setStyleCommand()) { (use document).setAttributeFrom(epoch, first, style, use payload, 0, length); }
+    else if (op === createTextCommand()) { return (use document).createTextFrom(use payload, 0, length); }
+    else if (op === appendCommand()) { (use document).append(epoch, first, second); }
+    else if (op === detachCommand()) { (use document).detach(epoch, first); }
+    else if (op === retireCommand()) { return (use document).retireDetached(epoch, first); }
+    else { throw -74; }
+    return 0;
+}
+
+function serveDocument(use document: DynamicDomSession, use input: DocumentReader, use output: DocumentSender,
+    nodes: i64, attributes: i64, payloadCapacity: i64) {
+    const encoder = new BoundedDomSnapshotEncoder(nodes, attributes, 1048576, layoutInputDomCapacity());
+    const snapshot = new DocumentSnapshotBuffer();
+    const identity = Buffer.bytes((3 + nodes) * 8);
+    const payload = Buffer.bytes(payloadCapacity);
+    const binary = new BinaryWriter(true);
+    const style = Bytes("style");
+    (use output).header(0, document.revision(), 0, 0);
+    while ((use input).receiveHeader(true)) {
+        const op = (use input).word(0);
+        const first = (use input).word(1);
+        const second = (use input).word(2);
+        const length = (use input).word(3);
+        if (length < 0 || length > payloadCapacity) { throw -74; }
+        clearBuffer(use payload);
+        (use input).expectBody(length);
+        while (bufferLength(use payload) < length) {
+            (use input).read(use payload, length - bufferLength(use payload));
+        }
+        let status = 0;
+        let result = 0;
+        if (op === snapshotCommand()) {
+            try { prepareDocumentSnapshot(view document, use encoder, use snapshot, use identity, view binary); }
+            catch (error) { status = error; }
+            if (status === 0) {
+                (use output).header(0, document.revision(), (use snapshot).size(), bufferLength(use identity));
+                (use snapshot).send(use output);
+                (use output).body(use identity);
+                continue;
+            }
+        } else {
+            try { result = processDocumentCommand(use document, op, first, second, use payload, length, style); }
+            catch (error) { status = error; }
+        }
+        (use output).header(status, document.revision(), result, 0);
+    }
+}
+
+function serveMountedDocument(commands: i64, replies: i64, timeout: i64, epoch: i64, markupLength: i64,
+    nodes: i64, attributes: i64, payloadCapacity: i64) -> i64 {
+    const output = new DocumentSender(replies, timeout);
+    try {
+        const input = new DocumentReader(commands, timeout);
+        const markup = Buffer.bytes(markupLength);
+        (use input).expectBody(markupLength);
+        while (bufferLength(use markup) < markupLength) {
+            (use input).read(use markup, markupLength - bufferLength(use markup));
+        }
+        const document = new DynamicDomSession(epoch, nodes, attributes, payloadCapacity);
+        (use document).loadInitialMarkup(freeze(give markup));
+        serveDocument(use document, use input, use output, nodes, attributes, payloadCapacity);
+    } catch (error) {
+        if (error === -32) { return 0; }
+        if (!output.hasSentHeader()) {
+            try { (use output).header(error, 0, 0, 0); }
+            catch (notificationError) {}
+        }
+        return error;
+    }
+    return 0;
+}
+
+export protocol MountedWebDocument {
+    method epoch(view self) -> i64;
+    method revision(view self) -> i64;
+    method handleForHit(use self, epoch: i64, slot: i64, generation: i64) -> i64 io;
+    method firstChild(use self, epoch: i64, node: i64) -> i64 io;
+    method setText(use self, epoch: i64, node: i64, use value: Buffer<Byte>) io;
+    method setInlineStyle(use self, epoch: i64, node: i64, use value: Buffer<Byte>) io;
+    method createText(use self, use value: Buffer<Byte>) -> i64 io;
+    method append(use self, epoch: i64, parent: i64, child: i64) io;
+    method detach(use self, epoch: i64, node: i64) io;
+    method retireDetached(use self, epoch: i64, node: i64) -> i64 io;
+    method prepareLayout(use self, use worker: WebLayoutWorker, use css: Buffer<Byte>) io;
+}
+
+class MountedDocumentClient {
+    outgoing: DocumentSender;
+    incoming: DocumentReader;
+    documentEpoch: i64;
+    documentRevision: i64;
+    payloadCapacity: i64;
+    healthy: bool;
+
+    init(commands: i64, replies: i64, timeout: i64) {
+        self.outgoing = new DocumentSender(commands, timeout);
+        self.incoming = new DocumentReader(replies, timeout);
+        self.documentEpoch = 0;
+        self.documentRevision = 0;
+        self.payloadCapacity = 0;
+        self.healthy = false;
+    }
+
+    method receiveReply(use self) -> i64 io {
+        try { (use self.incoming).receiveHeader(false); }
+        catch (error) { self.healthy = false; throw error; }
+        const status = (use self.incoming).word(0);
+        if (status < 0) { throw status; }
+        const revision = (use self.incoming).word(1);
+        if (status !== 0 || revision < self.documentRevision) { self.healthy = false; throw -74; }
+        self.documentRevision = revision;
+        return (use self.incoming).word(2);
+    }
+
+    public method begin(use self, epoch: i64, payloadCapacity: i64, use markup: Buffer<Byte>) io {
+        (use self.outgoing).body(use markup);
+        (use self).receiveReply();
+        self.documentEpoch = epoch;
+        self.payloadCapacity = payloadCapacity;
+        self.healthy = true;
+    }
+
+    public method rebind(use self, commands: i64, replies: i64) {
+        (use self.outgoing).rebind(commands);
+        (use self.incoming).rebind(replies);
+        self.documentEpoch = 0;
+        self.documentRevision = 0;
+        self.payloadCapacity = 0;
+        self.healthy = false;
+    }
+
+    public method epoch(view self) -> i64 { return self.documentEpoch; }
+    public method revision(view self) -> i64 { return self.documentRevision; }
+
+    method checkEpoch(view self, epoch: i64) {
+        if (epoch <= 0 || epoch !== self.documentEpoch) { throw -116; }
+        if (!self.healthy) { throw -32; }
+    }
+
+    method command(use self, op: i64, first: i64, second: i64) -> i64 io {
+        try { (use self.outgoing).header(op, first, second, 0); }
+        catch (error) { self.healthy = false; throw error; }
+        return (use self).receiveReply();
+    }
+
+    method sendValue(use self, op: i64, handle: i64, use value: Buffer<Byte>) -> i64 io {
+        const length = bufferLength(use value);
+        if (length > self.payloadCapacity) { throw -28; }
+        try {
+            (use self.outgoing).header(op, handle, 0, length);
+            (use self.outgoing).body(use value);
+        } catch (error) { self.healthy = false; throw error; }
+        return (use self).receiveReply();
+    }
+
+    public method handleForHit(use self, epoch: i64, slot: i64, generation: i64) -> i64 io {
+        if (epoch <= 0 || epoch !== self.documentEpoch) { return -1; }
+        self.checkEpoch(epoch);
+        return (use self).command(hitCommand(), slot, generation);
+    }
+
+    public method firstChild(use self, epoch: i64, node: i64) -> i64 io {
+        self.checkEpoch(epoch);
+        return (use self).command(firstChildCommand(), node, 0);
+    }
+
+    public method setText(use self, epoch: i64, node: i64, use value: Buffer<Byte>) io {
+        self.checkEpoch(epoch);
+        (use self).sendValue(setTextCommand(), node, use value);
+    }
+
+    public method setInlineStyle(use self, epoch: i64, node: i64, use value: Buffer<Byte>) io {
+        self.checkEpoch(epoch);
+        (use self).sendValue(setStyleCommand(), node, use value);
+    }
+
+    public method createText(use self, use value: Buffer<Byte>) -> i64 io {
+        self.checkEpoch(self.documentEpoch);
+        return (use self).sendValue(createTextCommand(), 0, use value);
+    }
+
+    public method append(use self, epoch: i64, parent: i64, child: i64) io {
+        self.checkEpoch(epoch);
+        (use self).command(appendCommand(), parent, child);
+    }
+
+    public method detach(use self, epoch: i64, node: i64) io {
+        self.checkEpoch(epoch);
+        (use self).command(detachCommand(), node, 0);
+    }
+
+    public method retireDetached(use self, epoch: i64, node: i64) -> i64 io {
+        self.checkEpoch(epoch);
+        return (use self).command(retireCommand(), node, 0);
+    }
+
+    public method prepareLayout(use self, use worker: WebLayoutWorker, use css: Buffer<Byte>) io {
+        self.checkEpoch(self.documentEpoch);
+        const domBytes = (use self).command(snapshotCommand(), 0, 0);
+        const identityBytes = (use self.incoming).word(3);
+        (use self.incoming).expectBody(domBytes + identityBytes);
+        try {
+            (use worker).setMemoryDocumentSnapshot(use self.incoming, use css, self.documentEpoch,
+                self.documentRevision, domBytes, identityBytes);
+        } catch (error) {
+            try { (use self.incoming).discard(); }
+            catch (discardError) { self.healthy = false; }
+            throw error;
+        }
+    }
+}
+impl MountedWebDocument for MountedDocumentClient;
+
+export protocol MountedWebDocumentLoop {
+    method run(use self, use document: MountedWebDocument) -> i64 io;
+}
+
+export class WebDocumentHost {
+    commands: JobQueue;
+    replies: JobQueue;
+    client: MountedDocumentClient;
+    timeout: i64;
+    lastEpoch: i64;
+    active: bool;
+    disposed: bool;
+
+    init(timeout: i64) {
+        if (timeout < 1 || timeout > 600000) { throw -22; }
+        const commands = new JobQueue(1, documentChunkBytes(), 1, 0);
+        try {
+            const replies = new JobQueue(1, documentChunkBytes(), 1, 0);
+            try { self.client = new MountedDocumentClient(commands.id(), replies.id(), timeout); }
+            catch (error) {
+                (use replies).close();
+                (use replies).dispose();
+                throw error;
+            }
+            self.replies = give replies;
+        } catch (error) {
+            (use commands).close();
+            (use commands).dispose();
+            throw error;
+        }
+        self.commands = give commands;
+        self.timeout = timeout;
+        self.lastEpoch = 0;
+        self.active = false;
+        self.disposed = false;
+    }
+
+    public method withDocument(use self, use markup: Buffer<Byte>, epoch: i64, nodeCapacity: i64,
+        attributeCapacity: i64, payloadCapacity: i64, use loop: MountedWebDocumentLoop) -> i64 io {
+        if (self.active || self.disposed) { throw -16; }
+        const length = bufferLength(use markup);
+        if (epoch <= self.lastEpoch || nodeCapacity < 4 || attributeCapacity < 0 || payloadCapacity < 0) { throw -22; }
+        if (nodeCapacity > layoutInputNodeLimit() || attributeCapacity > 65536 || payloadCapacity > layoutInputDomCapacity()
+            || length > layoutInputDomCapacity()) { throw -27; }
+        self.active = true;
+        let callbackStatus = 0;
+        let problem = 0;
+        let failed = false;
+        let workerStatus = 0;
+        let joinFailed = false;
+        match spawn serveMountedDocument(self.commands.id(), self.replies.id(), self.timeout, epoch, length,
+            nodeCapacity, attributeCapacity, payloadCapacity) {
+            Started(task) {
+                self.lastEpoch = epoch;
+                try {
+                    (use self.client).begin(epoch, payloadCapacity, use markup);
+                    callbackStatus = (use loop).run(use self.client);
+                } catch (error) { failed = true; problem = error; }
+                (use self.commands).close();
+                (use self.replies).close();
+                try { workerStatus = join(give task); }
+                catch (error) { joinFailed = true; workerStatus = error; }
+                (use self.client).rebind((use self.commands).resetClosed(), (use self.replies).resetClosed());
+            }
+            NotStarted(error) { failed = true; problem = error; }
+        }
+        self.active = false;
+        if (failed && problem !== -110) { throw problem; }
+        if (joinFailed || workerStatus < 0) { throw workerStatus; }
+        if (failed) { throw problem; }
+        return callbackStatus;
+    }
+
+    public method dispose(use self) io {
+        if (self.active) { throw -16; }
+        if (self.disposed) { return; }
+        (use self.commands).close();
+        (use self.replies).close();
+        (use self.commands).dispose();
+        (use self.replies).dispose();
+        self.disposed = true;
+    }
+}
