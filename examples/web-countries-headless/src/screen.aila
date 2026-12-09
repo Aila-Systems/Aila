@@ -1,8 +1,12 @@
+import { fileByteLength, openRead } from "std/bytes";
+import { DirectoryContents } from "std/directory";
+import { EntryName, Path } from "std/path";
+import { FileReader } from "std/stream";
 import { GuiEvent, GuiEventKind, PixelFrame, Scene, SceneRasterizer } from "gui";
 import { monotonicMillis } from "std/time";
 import { AilaDomDocumentVisitor, AilaDomEventDocument, CssCascadedStyle, CssComputedStyles, CssSheetStyles,
     CssStyleTracker, DomEvent, HtmlDocument, WebBlockLayout, WebBoxKind, WebFontMeasurer, WebInlineLines,
-    WebScenePainter, closestSelector, parseStyleSheet, querySelector } from "web-engine";
+    WebPaintFrameReader, WebPaintWorker, WebScenePainter, closestSelector, domHandleStride, parseStyleSheet, querySelector } from "web-engine";
 import { bindCountryEvents, countryAttributes, countryNodes, selectedCountry } from "./country-events.aila";
 
 export function countryWidth() -> i64 { return 568; }
@@ -36,9 +40,6 @@ class CountrySurface {
     pendingLayout: bool;
     pendingScroll: bool;
     reveal: bool;
-    timing: bool;
-    layoutMillis: i64;
-    sceneMillis: i64;
 
     init(css: Bytes) {
         const nodes = countryNodes();
@@ -65,9 +66,6 @@ class CountrySurface {
         self.pendingLayout = true;
         self.pendingScroll = true;
         self.reveal = false;
-        self.timing = false;
-        self.layoutMillis = 0;
-        self.sceneMillis = 0;
     }
 
     method reflow(use self, view document: HtmlDocument) io {
@@ -94,11 +92,7 @@ class CountrySurface {
 
     public method visit(use self, view document: HtmlDocument) io {
         const changed = self.pendingLayout || self.layout.documentRevision() !== document.styleRevision();
-        if (changed) {
-            const started = frameClock(self.timing);
-            (use self).reflow(view document);
-            if (self.timing) { self.layoutMillis = frameClock(true) - started; }
-        }
+        if (changed) { (use self).reflow(view document); }
         if (changed || self.pendingScroll) {
             const port = querySelector(view document, document.root(), Bytes(".country-list"));
             const row = querySelector(view document, document.root(), selectedCountry());
@@ -109,10 +103,8 @@ class CountrySurface {
             (use self.layout).setScrollOffset(port, 0.0, self.yOffset);
             if (self.reveal && changed) { (use self).revealChoice(view document, port, row); }
             self.yOffset = self.layout.scrollOffset(port).y;
-            const started = frameClock(self.timing);
             (use self.scene).reset(1024, 1024, 0, 256, 4096, 256);
             (use self.painter).compose(use self.scene, use self.fonts, view document, view self.styles, view self.layout, view self.lines);
-            if (self.timing) { self.sceneMillis = frameClock(true) - started; }
             self.pendingLayout = false;
             self.pendingScroll = false;
         }
@@ -153,15 +145,6 @@ class CountrySurface {
         (use self.rasterizer).drawInto(view self.scene, use frame, self.width, self.height, top, bottom);
     }
 
-    public method startTiming(use self, active: bool) {
-        self.timing = active;
-        self.layoutMillis = 0;
-        self.sceneMillis = 0;
-    }
-
-    public method layoutTime(view self) -> i64 { return self.layoutMillis; }
-    public method sceneTime(view self) -> i64 { return self.sceneMillis; }
-
     public method listUnderPointer(view self) -> bool { return self.listHit; }
     public method selected(view self) -> Bytes { return self.choice; }
     public method editorName(view self) -> Bytes { return self.editor; }
@@ -178,15 +161,66 @@ function webKey(name: Bytes) -> Bytes {
     return name;
 }
 
-export class CountryScreen {
+function pointerInput(view input: GuiEvent) -> bool {
+    return (input.kind() === GuiEventKind.PointerPressed && input.detail() === 1) || input.kind() === GuiEventKind.Wheel;
+}
+
+class CountryDocument {
     document: AilaDomEventDocument;
+
+    init(html: Bytes) { self.document = new AilaDomEventDocument(1, html, countryNodes(), countryAttributes(), 4); }
+
+    public method open(use self) io { bindCountryEvents(use self.document); }
+    public method close(use self) io { (use self.document).close(); }
+    public method epoch(view self) -> i64 { return self.document.jsonEpoch(); }
+
+    public method visit(view self, use visitor: AilaDomDocumentVisitor) io {
+        self.document.visitDocument(use visitor);
+    }
+
+    method dispatch(use self, target: i64, use event: DomEvent) -> InputResult io {
+        const node = self.document.reference(target);
+        const allowed = (use self.document).dispatch(view node, use event);
+        const failure = (use self.document).takeCallbackFailure();
+        if (failure !== 0) { throw failure; }
+        if (!allowed) { return InputResult.Canceled; }
+        return InputResult.DefaultAction;
+    }
+
+    public method input(use self, view input: GuiEvent, hit: i64, listHit: bool) -> InputResult io {
+        if (input.kind() === GuiEventKind.PointerPressed && input.detail() === 1 && hit >= 0) {
+            const event = new DomEvent(Bytes("click"), true, true);
+            return (use self).dispatch(hit, use event);
+        }
+        if (input.kind() === GuiEventKind.KeyPressed && !input.handledByIme()) {
+            const target = self.document.select(Bytes(".country-list"));
+            const event = new DomEvent(Bytes("keydown"), true, true);
+            (use event).setKey(webKey(input.key()));
+            return (use self).dispatch(target.slot(), use event);
+        }
+        if (input.kind() === GuiEventKind.Wheel && listHit) { return InputResult.DefaultAction; }
+        return InputResult.Ignored;
+    }
+}
+
+function defaultScroll(view input: GuiEvent) -> f64 {
+    if (input.kind() === GuiEventKind.Wheel) { return f64(input.wheelY()); }
+    if (input.kind() !== GuiEventKind.KeyPressed) { return 0.0; }
+    const key = webKey(input.key());
+    if (key === Bytes("ArrowDown")) { return 30.0; }
+    if (key === Bytes("ArrowUp")) { return -30.0; }
+    return 0.0;
+}
+
+// Direct rendering is the oracle for the isolated window path.
+export class DirectCountryScreen {
+    document: CountryDocument;
     surface: CountrySurface;
     width: i64;
     height: i64;
 
     init(html: Bytes, css: Bytes) {
-        const document = new AilaDomEventDocument(1, html, countryNodes(), countryAttributes(), 4);
-        self.document = give document;
+        self.document = new CountryDocument(html);
         self.surface = new CountrySurface(css);
         self.width = countryWidth();
         self.height = countryHeight();
@@ -194,22 +228,11 @@ export class CountryScreen {
 
     method prepare(use self, reveal: bool) io {
         (use self.surface).setViewport(self.width, self.height, reveal);
-        self.document.visitDocument(use self.surface);
-    }
-
-    method probe(use self, x: i64, y: i64) -> i64 io {
-        (use self.surface).setProbe(x, y);
-        self.document.visitDocument(use self.surface);
-        return (use self.surface).finishProbe();
-    }
-
-    method scroll(use self, delta: f64) io {
-        (use self.surface).scroll(delta);
-        self.document.visitDocument(use self.surface);
+        self.document.visit(use self.surface);
     }
 
     public method open(use self) io {
-        bindCountryEvents(use self.document);
+        (use self.document).open();
         (use self).prepare(false);
     }
 
@@ -221,54 +244,206 @@ export class CountryScreen {
         (use self).prepare(false);
     }
 
-    method dispatch(use self, target: i64, use event: DomEvent) -> bool io {
-        const node = self.document.reference(target);
-        const allowed = (use self.document).dispatch(view node, use event);
-        const failure = (use self.document).takeCallbackFailure();
-        if (failure !== 0) { throw failure; }
-        (use self).prepare(!allowed);
-        return allowed;
-    }
-
     public method input(use self, view input: GuiEvent) -> InputResult io {
-        if (input.kind() === GuiEventKind.PointerPressed && input.detail() === 1) {
-            const hit = (use self).probe(input.x(), input.y());
-            if (hit < 0) { return InputResult.Ignored; }
-            const event = new DomEvent(Bytes("click"), true, true);
-            if (!(use self).dispatch(hit, use event)) { return InputResult.Canceled; }
-        } else if (input.kind() === GuiEventKind.KeyPressed && !input.handledByIme()) {
-            const key = webKey(input.key());
-            const target = self.document.select(Bytes(".country-list"));
-            const event = new DomEvent(Bytes("keydown"), true, true);
-            (use event).setKey(key);
-            if (!(use self).dispatch(target.slot(), use event)) { return InputResult.Canceled; }
-            if (key === Bytes("ArrowDown") || key === Bytes("ArrowUp")) {
-                let delta = 30.0;
-                if (key === Bytes("ArrowUp")) { delta = -30.0; }
-                (use self).scroll(delta);
-                return InputResult.DefaultAction;
-            }
-        } else if (input.kind() === GuiEventKind.Wheel) {
-            (use self).probe(input.x(), input.y());
-            if (self.surface.listUnderPointer()) {
-                (use self).scroll(f64(input.wheelY()));
-                return InputResult.DefaultAction;
-            }
+        let hit = -1;
+        if (pointerInput(view input)) {
+            (use self.surface).setProbe(input.x(), input.y());
+            self.document.visit(use self.surface);
+            hit = (use self.surface).finishProbe();
         }
-        return InputResult.Ignored;
+        const result = (use self.document).input(view input, hit, self.surface.listUnderPointer());
+        if (result === InputResult.Ignored) { return result; }
+        if (result === InputResult.DefaultAction) { (use self.surface).scroll(defaultScroll(view input)); }
+        (use self).prepare(result === InputResult.Canceled);
+        return result;
     }
 
     public method draw(use self, use frame: PixelFrame, top: i64, bottom: i64) io {
         (use self.surface).draw(use frame, top, bottom);
     }
 
-    public method startTiming(use self, active: bool) { (use self.surface).startTiming(active); }
-    public method layoutTime(view self) -> i64 { return self.surface.layoutTime(); }
-    public method sceneTime(view self) -> i64 { return self.surface.sceneTime(); }
-
     public method selected(view self) -> Bytes { return self.surface.selected(); }
     public method editorName(view self) -> Bytes { return self.surface.editorName(); }
     public method scrollY(view self) -> f64 { return self.surface.scrollY(); }
     public method revision(view self) -> i64 { return self.surface.revision(); }
-    public method identity(view self) -> i64 { return self.document.jsonEpoch(); }
+    public method identity(view self) -> i64 { return self.document.epoch(); }
+}
+
+function paintHitBytes() -> i64 { return 65536; }
+
+export class CountryWorkerSurface {
+    css: Bytes;
+    worker: WebPaintWorker;
+    hits: WebPaintFrameReader;
+    filename: EntryName;
+    path: Bytes;
+    epoch: i64;
+    revision: i64;
+    request: i64;
+    scroller: i64;
+    selected: i64;
+    heading: i64;
+    reveal: bool;
+    yOffset: f64;
+    probing: bool;
+    x: f64;
+    y: f64;
+    hit: i64;
+    listHit: bool;
+    layoutMillis: i64;
+    sceneMillis: i64;
+    rasterMillis: i64;
+
+    init(css: Bytes, view directory: Path) {
+        const name = new EntryName(Bytes("pixels.paint"));
+        const path = directory.join(view name);
+        self.css = css;
+        self.worker = new WebPaintWorker(65536, 256, paintHitBytes());
+        self.hits = new WebPaintFrameReader(paintHitBytes());
+        self.filename = give name;
+        self.path = path.bytes();
+        self.epoch = 0;
+        self.revision = -1;
+        self.request = 0;
+        self.scroller = -1;
+        self.selected = -1;
+        self.heading = -1;
+        self.reveal = false;
+        self.yOffset = 31.0;
+        self.probing = false;
+        self.x = -1.0;
+        self.y = -1.0;
+        self.hit = -1;
+        self.listHit = false;
+        self.layoutMillis = 0;
+        self.sceneMillis = 0;
+        self.rasterMillis = 0;
+    }
+
+    public method mount(use self, epoch: i64) {
+        self.epoch = epoch;
+        self.revision = -1;
+        self.yOffset = 31.0;
+        self.reveal = false;
+        self.probing = false;
+    }
+
+    method probeDocument(use self, view document: HtmlDocument) {
+        self.hit = -1;
+        self.listHit = false;
+        if (self.hits.requestId() !== self.request) { return; }
+        const handle = (use self.hits).hitTest(self.epoch, document.styleRevision(), self.x, self.y);
+        const stride = domHandleStride();
+        if (handle < stride) { return; }
+        const slot = handle % stride;
+        if (document.slotGeneration(slot) !== handle / stride || !document.isConnected(slot)) { return; }
+        self.hit = slot;
+        self.listHit = closestSelector(view document, slot, Bytes(".country-list")) >= 0;
+    }
+
+    public method visit(use self, view document: HtmlDocument) io {
+        if (self.probing) { (use self).probeDocument(view document); return; }
+        if (document.styleRevision() === self.revision) { return; }
+        const port = querySelector(view document, document.root(), Bytes(".country-list"));
+        const selected = querySelector(view document, document.root(), selectedCountry());
+        if (port < 0 || selected < 0) { throw -22; }
+        self.heading = querySelector(view document, port, Bytes(".column-title"));
+        self.scroller = port;
+        self.selected = selected;
+        (use self.worker).stage(view document, self.css, self.epoch);
+        self.revision = document.styleRevision();
+    }
+
+    public method startProbe(use self, x: i64, y: i64) {
+        self.probing = true;
+        self.x = f64(x);
+        self.y = f64(y);
+    }
+
+    public method finishProbe(use self) -> i64 { self.probing = false; return self.hit; }
+    public method listUnderPointer(view self) -> bool { return self.listHit; }
+    public method revision(view self) -> i64 { return self.revision; }
+    public method scrollY(view self) -> f64 { return self.yOffset; }
+    public method layoutTime(view self) -> i64 { return self.layoutMillis; }
+    public method sceneTime(view self) -> i64 { return self.sceneMillis; }
+    public method rasterTime(view self) -> i64 { return self.rasterMillis; }
+
+    public method afterInput(use self, previousRevision: i64, result: InputResult, scroll: f64) {
+        self.reveal = result === InputResult.Canceled && previousRevision !== self.revision;
+        self.yOffset = self.yOffset + scroll;
+    }
+
+    public method stage(use self, use directory: DirectoryContents, use frame: PixelFrame,
+        width: i64, height: i64, top: i64, bottom: i64) io {
+        (use self.worker).viewport(width, height, frame.width(), frame.height(), top, bottom);
+        let reveal = -1;
+        if (self.reveal) { reveal = self.selected; }
+        (use self.worker).scroll(self.scroller, self.yOffset, reveal, self.heading);
+        self.request = self.request + 1;
+        const output = (use directory).createFile(view self.filename);
+        const bytes = (use self.worker).writeFrame(give output, self.request);
+        const file = openRead(self.path);
+        if (fileByteLength(use file) !== u64(bytes)) { throw -74; }
+        const source = new FileReader(give file);
+        (use self.hits).stage(use source, use frame, bytes, self.request, self.revision, self.epoch);
+        const closed = (use source).close();
+        if (closed !== 0) { throw closed; }
+        (use directory).unlink(view self.filename);
+        self.yOffset = (use self.worker).scrollPosition();
+        self.reveal = false;
+        self.layoutMillis = (use self.worker).layoutTime();
+        self.sceneMillis = (use self.worker).sceneTime();
+        self.rasterMillis = (use self.worker).rasterTime();
+    }
+
+    public method publish(use self) {
+        if (!(use self.hits).publishStaged(self.request, self.revision, self.epoch)) { throw -74; }
+    }
+
+    public method dispose(use self) io { (use self.worker).dispose(); }
+}
+impl AilaDomDocumentVisitor for CountryWorkerSurface;
+
+export class CountryScreen {
+    document: CountryDocument;
+    width: i64;
+    height: i64;
+
+    init(html: Bytes) {
+        self.document = new CountryDocument(html);
+        self.width = countryWidth();
+        self.height = countryHeight();
+    }
+
+    public method open(use self, use surface: CountryWorkerSurface) io {
+        (use self.document).open();
+        (use surface).mount(self.document.epoch());
+        self.document.visit(use surface);
+    }
+
+    public method close(use self) io { (use self.document).close(); }
+
+    public method resize(use self, width: i64, height: i64) { self.width = width; self.height = height; }
+
+    public method input(use self, use surface: CountryWorkerSurface, view input: GuiEvent) -> InputResult io {
+        let hit = -1;
+        if (pointerInput(view input)) {
+            (use surface).startProbe(input.x(), input.y());
+            self.document.visit(use surface);
+            hit = (use surface).finishProbe();
+        }
+        const previous = surface.revision();
+        const result = (use self.document).input(view input, hit, surface.listUnderPointer());
+        if (result === InputResult.Ignored) { return result; }
+        self.document.visit(use surface);
+        let scroll = 0.0;
+        if (result === InputResult.DefaultAction) { scroll = defaultScroll(view input); }
+        (use surface).afterInput(previous, result, scroll);
+        return result;
+    }
+
+    public method stage(view self, use surface: CountryWorkerSurface, use directory: DirectoryContents,
+        use frame: PixelFrame, top: i64, bottom: i64) io {
+        (use surface).stage(use directory, use frame, self.width, self.height, top, bottom);
+    }
 }
