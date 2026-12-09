@@ -40,6 +40,7 @@ record PositionedGridEdges { columns: PositionedEdges; rows: PositionedEdges; }
 record GridContribution { minimum: f64; minContent: f64; maxContent: f64; }
 record GridBaselineContribution { shift: f64; sizeFactor: f64; measured: f64; }
 record TrackContribution { first: i64; count: i64; size: GridContribution; }
+record GridSpanEntry { contribution: i64; next: i64; }
 record GridInterval { first: i64; end: i64; next: i64; }
 record GridStripe { primary: GridSpan; secondary: GridSpan; }
 
@@ -693,6 +694,16 @@ function spanningTrackLimit(spec: GridTrack, sizing: GridSpanSizing, flexible: b
     return trackGrowthLimit(spec);
 }
 
+function growsTrackLimits(sizing: GridSpanSizing) -> bool {
+    return sizing === GridSpanSizing.IntrinsicGrowth || sizing === GridSpanSizing.MaxContentGrowth;
+}
+
+function spannedSize(sizing: GridSpanSizing, size: GridContribution) -> f64 {
+    if (sizing === GridSpanSizing.Minimum) { return size.minimum; }
+    if (sizing === GridSpanSizing.ContentMinimum || sizing === GridSpanSizing.IntrinsicGrowth) { return size.minContent; }
+    return size.maxContent;
+}
+
 function trackSize(base: f64, limit: f64, offset: f64) -> GridTrackSize {
     return GridTrackSize { base: base, limit: maximumLayoutValue(base, limit), offset: offset };
 }
@@ -738,6 +749,77 @@ function occupiedFitTracks(view plan: GridPlan, fit: GridBounds, columns: bool) 
         index = index + 1;
     }
     return give marks;
+}
+
+class GridSpanGrowth {
+    heads: I64List;
+    entries: List<GridSpanEntry>;
+    incurred: List<f64>;
+    planned: List<f64>;
+    changed: I64List;
+
+    init(tracks: i64, groups: i64, items: i64) {
+        self.heads = new I64List(0, groups);
+        self.entries = new List<GridSpanEntry>(items);
+        self.incurred = new List<f64>(tracks);
+        self.planned = new List<f64>(tracks);
+        self.changed = new I64List(0, tracks);
+        let index = 0;
+        while (index < groups) { (use self.heads).append(-1); index = index + 1; }
+        index = 0;
+        while (index < tracks) {
+            (use self.incurred).append(0.0);
+            (use self.planned).append(0.0);
+            index = index + 1;
+        }
+    }
+
+    public method add(use self, group: i64, contribution: i64) {
+        const index = self.entries.length();
+        (use self.entries).append(GridSpanEntry { contribution: contribution, next: self.heads.at(group) });
+        (use self.heads).set(group, index);
+    }
+
+    public method head(view self, group: i64) -> i64 { return self.heads.at(group); }
+    public method entry(view self, index: i64) -> GridSpanEntry { return self.entries.at(index); }
+
+    public method beginItem(use self, first: i64, end: i64) {
+        let index = first;
+        while (index < end) { (use self.incurred).set(index, 0.0); index = index + 1; }
+    }
+
+    public method increase(view self, index: i64) -> f64 { return self.incurred.at(index); }
+
+    public method grow(use self, index: i64, amount: f64) {
+        (use self.incurred).set(index, self.incurred.at(index) + amount);
+    }
+
+    public method mergeItem(use self, first: i64, end: i64) {
+        let index = first;
+        while (index < end) {
+            const increase = self.incurred.at(index);
+            const planned = self.planned.at(index);
+            if (increase > planned) {
+                if (planned === 0.0) { (use self.changed).append(index); }
+                (use self.planned).set(index, increase);
+            }
+            index = index + 1;
+        }
+    }
+
+    public method apply(use self, use sizes: List<GridTrackSize>, limits: bool) {
+        let index = 0;
+        while (index < self.changed.length()) {
+            const track = self.changed.at(index);
+            const prior = sizes.at(track);
+            const increase = self.planned.at(track);
+            if (limits) { (use sizes).set(track, trackSize(prior.base, prior.limit + increase, 0.0)); }
+            else { (use sizes).set(track, trackSize(prior.base + increase, prior.limit, 0.0)); }
+            (use self.planned).set(track, 0.0);
+            index = index + 1;
+        }
+        (use self.changed).clear();
+    }
 }
 
 export class GridAxis {
@@ -900,28 +982,22 @@ export class GridAxis {
         (use self.sizes).set(item.first, trackSize(base, limit, 0.0));
     }
 
-    method distribute(use self, item: TrackContribution, sizing: GridSpanSizing, target: f64,
-        flexible: bool, beyondFixed: bool) -> f64 {
+    method distribute(view self, use increases: GridSpanGrowth, item: TrackContribution,
+        sizing: GridSpanSizing, flexible: bool, remaining: f64, beyondFixed: bool) -> f64 {
         const end = item.first + item.count;
-        const growth = sizing === GridSpanSizing.IntrinsicGrowth || sizing === GridSpanSizing.MaxContentGrowth;
-        let remaining = target - self.gap * f64(item.count - 1);
-        let index = item.first;
-        while (index < end) {
-            const prior = self.sizes.at(index);
-            if (growth) { remaining = remaining - prior.limit; }
-            else { remaining = remaining - prior.base; }
-            index = index + 1;
-        }
+        const growth = growsTrackLimits(sizing);
+        let space = remaining;
 
         // Grow tracks with room first, then recompute the equal share.
-        while (remaining > 0.0) {
+        while (space > 0.0) {
             let weight = 0.0;
-            index = item.first;
+            let index = item.first;
             while (index < end) {
                 const spec = self.specs.at(index);
                 const prior = self.sizes.at(index);
                 let size = prior.base;
                 if (growth) { size = prior.limit; }
+                size = size + increases.increase(index);
                 if (size < spanningTrackLimit(spec, sizing, flexible, beyondFixed)) {
                     if (flexible) { weight = weight + spec.maximum.value; }
                     else { weight = weight + 1.0; }
@@ -929,7 +1005,7 @@ export class GridAxis {
                 index = index + 1;
             }
             if (weight <= 0.0) { break; }
-            const share = remaining / weight;
+            const share = space / weight;
             let used = 0.0;
             index = item.first;
             while (index < end) {
@@ -937,32 +1013,54 @@ export class GridAxis {
                 const prior = self.sizes.at(index);
                 let size = prior.base;
                 if (growth) { size = prior.limit; }
+                size = size + increases.increase(index);
                 const limit = spanningTrackLimit(spec, sizing, flexible, beyondFixed);
                 if (size < limit) {
                     let part = share;
                     if (flexible) { part = part * spec.maximum.value; }
                     const increase = minimumLayoutValue(part, limit - size);
-                    if (growth) {
-                        (use self.sizes).set(index, trackSize(prior.base, prior.limit + increase, 0.0));
-                    } else {
-                        (use self.sizes).set(index, trackSize(prior.base + increase, prior.limit, 0.0));
-                    }
+                    (use increases).grow(index, increase);
                     used = used + increase;
                 }
                 index = index + 1;
             }
-            const rest = remaining - used;
-            if (rest >= remaining) { break; }
-            remaining = rest;
+            const rest = space - used;
+            if (rest >= space) { break; }
+            space = rest;
         }
-        return remaining;
+        return space;
     }
 
-    method distributeContentMinimum(use self, item: TrackContribution, sizing: GridSpanSizing, target: f64) {
-        if ((use self).distribute(item, sizing, target, false, false) > 0.0) {
-            // A fixed maximum cannot suppress the track's intrinsic minimum.
-            (use self).distribute(item, sizing, target, false, true);
+    method planSpanningItem(view self, use increases: GridSpanGrowth, item: TrackContribution,
+        sizing: GridSpanSizing, flexible: bool) {
+        const end = item.first + item.count;
+        let space = spannedSize(sizing, item.size) - self.gap * f64(item.count - 1);
+        let index = item.first;
+        while (index < end) {
+            const prior = self.sizes.at(index);
+            if (growsTrackLimits(sizing)) { space = space - prior.limit; }
+            else { space = space - prior.base; }
+            index = index + 1;
         }
+        if (space <= 0.0) { return; }
+        (use increases).beginItem(item.first, end);
+        const remaining = self.distribute(use increases, item, sizing, flexible, space, false);
+        if (remaining > 0.0 && (sizing === GridSpanSizing.ContentMinimum || sizing === GridSpanSizing.MaxContentMinimum)) {
+            // A fixed maximum cannot suppress the track's intrinsic minimum.
+            self.distribute(use increases, item, sizing, flexible, remaining, true);
+        }
+        (use increases).mergeItem(item.first, end);
+    }
+
+    method growSpanningGroup(use self, use increases: GridSpanGrowth, group: i64, sizing: GridSpanSizing) {
+        let index = increases.head(group);
+        while (index >= 0) {
+            const entry = increases.entry(index);
+            self.planSpanningItem(use increases, self.contributions.at(entry.contribution), sizing, group === 0);
+            index = entry.next;
+        }
+        // Every item observes the same sizes; each track takes the largest requested increase.
+        (use increases).apply(use self.sizes, growsTrackLimits(sizing));
     }
 
     method fraction(view self, start: i64, count: i64, active: i64, available: f64) -> f64 {
@@ -1065,43 +1163,34 @@ export class GridAxis {
             widest = maxIndex(widest, item.count);
             index = index + 1;
         }
-        let span = 2;
-        while (span <= widest) {
+        if (widest >= 2) {
+            const increases = new GridSpanGrowth(self.sizes.length(), widest + 1, self.contributions.length());
             index = 0;
             while (index < self.contributions.length()) {
                 const item = self.contributions.at(index);
-                if (item.count === span) {
-                    let flexible: bool = false;
-                    let contentMinimum: bool = false;
-                    let maxContentMinimum: bool = false;
-                    let minContentLimit: bool = false;
-                    let j = item.first;
-                    while (j < item.first + item.count) {
-                        const spec = self.specs.at(j);
-                        flexible = flexible || spec.maximum.kind === GridBreadthKind.Fraction;
-                        contentMinimum = contentMinimum || spec.minimum.kind === GridBreadthKind.MinContent
-                            || spec.minimum.kind === GridBreadthKind.MaxContent;
-                        maxContentMinimum = maxContentMinimum || spec.minimum.kind === GridBreadthKind.MaxContent;
-                        minContentLimit = minContentLimit || spec.maximum.kind === GridBreadthKind.MinContent;
-                        j = j + 1;
+                if (item.count > 1) {
+                    let group = item.count;
+                    let track = item.first;
+                    while (track < item.first + item.count) {
+                        if (self.specs.at(track).maximum.kind === GridBreadthKind.Fraction) { group = 0; break; }
+                        track = track + 1;
                     }
-                    (use self).distribute(item, GridSpanSizing.Minimum, item.size.minimum, flexible, false);
-                    if (!flexible) {
-                        if (contentMinimum) {
-                            (use self).distributeContentMinimum(item, GridSpanSizing.ContentMinimum, item.size.minContent);
-                        }
-                        if (maxContentMinimum) {
-                            (use self).distributeContentMinimum(item, GridSpanSizing.MaxContentMinimum, item.size.maxContent);
-                        }
-                        if (minContentLimit) {
-                            (use self).distribute(item, GridSpanSizing.IntrinsicGrowth, item.size.minContent, false, false);
-                        }
-                        (use self).distribute(item, GridSpanSizing.MaxContentGrowth, item.size.maxContent, false, false);
-                    }
+                    (use increases).add(group, index);
                 }
                 index = index + 1;
             }
-            span = span + 1;
+            let span = 2;
+            while (span <= widest) {
+                if (increases.head(span) >= 0) {
+                    (use self).growSpanningGroup(use increases, span, GridSpanSizing.Minimum);
+                    (use self).growSpanningGroup(use increases, span, GridSpanSizing.ContentMinimum);
+                    (use self).growSpanningGroup(use increases, span, GridSpanSizing.MaxContentMinimum);
+                    (use self).growSpanningGroup(use increases, span, GridSpanSizing.IntrinsicGrowth);
+                    (use self).growSpanningGroup(use increases, span, GridSpanSizing.MaxContentGrowth);
+                }
+                span = span + 1;
+            }
+            (use self).growSpanningGroup(use increases, 0, GridSpanSizing.Minimum);
         }
         self.minimumExtent = self.total();
     }
