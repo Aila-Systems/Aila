@@ -31,6 +31,7 @@ enum { POINTER_EVENTS = 1 << 2 | 1 << 8 | 1 << 9,
 enum { GDK_WHEEL_UP, GDK_WHEEL_DOWN, GDK_WHEEL_LEFT, GDK_WHEEL_RIGHT };
 enum { WHEEL_PIXELS_PER_STEP = 40 };
 enum { GTK_ALIGN_START = 1 };
+enum { SIGNAL_MATCH_DATA = 1 << 4 };
 
 typedef struct { int x, y, width, height; } WindowRectangle;
 
@@ -57,6 +58,8 @@ static struct {
     void (*overlay_set_overlay_pass_through)(GtkWidget *, GtkWidget *, int);
     void (*container_add)(GtkWidget *, GtkWidget *);
     void (*widget_show_all)(GtkWidget *);
+    void (*widget_show)(GtkWidget *);
+    void (*widget_hide)(GtkWidget *);
     void (*widget_destroy)(GtkWidget *);
     GdkWindow *(*widget_get_window)(GtkWidget *);
     void (*widget_queue_draw)(GtkWidget *);
@@ -76,9 +79,11 @@ static struct {
     void (*display_flush)(GdkDisplay *);
     unsigned long (*wayland_window_get_type)(void);
     void (*wayland_window_announce_csd)(GdkWindow *);
+    void (*wayland_window_announce_ssd)(GdkWindow *);
     int (*type_check_instance_is_a)(void *, unsigned long);
     int (*window_get_state)(GdkWindow *);
     unsigned long (*signal_connect_data)(void *, const char *, void (*)(void), void *, void *, int);
+    unsigned (*signal_disconnect_matched)(void *, unsigned, unsigned, unsigned, void *, void *, void *);
     int (*event_get_coords)(const GdkEvent *, double *, double *);
     int (*event_get_event_type)(const GdkEvent *);
     int (*event_get_root_coords)(const GdkEvent *, double *, double *);
@@ -146,13 +151,23 @@ typedef struct {
 static int loaded;
 static int initialized;
 static pthread_t owner_thread;
-static struct {
+typedef struct WindowSession WindowSession;
+typedef struct {
+    WindowSession *session;
+    uint8_t kind;
+} WindowSignal;
+
+struct WindowSession {
+    WindowSession *next;
     GtkWidget *window;
     GtkWidget *image;
     GtkWidget *overlay;
     GtkIMContext *im;
     WindowGpu gpu;
     EventQueue events;
+    GuiTimers timers;
+    WindowSignal signals[7];
+    unsigned signal_count;
     uint32_t width, height, id;
     uint16_t scale_top, scale_bottom;
     uint32_t device_scale;
@@ -175,9 +190,28 @@ static struct {
     int ime_focused;
     int caret_driven_ime;
     int caret_visible;
-} session;
+    int decorated;
+};
+
+static WindowSession *windows;
+static WindowSession *legacy_window;
+static WindowSession *selected_window;
 static uint32_t next_window_id;
-static GuiTimers timers;
+static uint32_t last_timer_id;
+
+static WindowSession *window_by_id(uint32_t id)
+{
+    for (WindowSession *window = windows; window; window = window->next)
+        if (window->id == id) return window;
+    return NULL;
+}
+
+static WindowSignal *bind_signal(WindowSession *session, uint8_t kind)
+{
+    WindowSignal *signal = &session->signals[session->signal_count++];
+    *signal = (WindowSignal){session, kind};
+    return signal;
+}
 
 static int load_api(void)
 {
@@ -218,6 +252,8 @@ static int load_api(void)
     LOAD(overlay_set_overlay_pass_through, gtk, "gtk_overlay_set_overlay_pass_through");
     LOAD(container_add, gtk, "gtk_container_add");
     LOAD(widget_show_all, gtk, "gtk_widget_show_all");
+    LOAD(widget_show, gtk, "gtk_widget_show");
+    LOAD(widget_hide, gtk, "gtk_widget_hide");
     LOAD(widget_destroy, gtk, "gtk_widget_destroy");
     LOAD(widget_get_window, gtk, "gtk_widget_get_window");
     LOAD(widget_queue_draw, gtk, "gtk_widget_queue_draw");
@@ -237,9 +273,11 @@ static int load_api(void)
     LOAD(display_flush, gdk, "gdk_display_flush");
     api.wayland_window_get_type = dlsym(gdk, "gdk_wayland_window_get_type");
     api.wayland_window_announce_csd = dlsym(gdk, "gdk_wayland_window_announce_csd");
+    api.wayland_window_announce_ssd = dlsym(gdk, "gdk_wayland_window_announce_ssd");
     LOAD(type_check_instance_is_a, gobject, "g_type_check_instance_is_a");
     LOAD(window_get_state, gdk, "gdk_window_get_state");
     LOAD(signal_connect_data, gobject, "g_signal_connect_data");
+    LOAD(signal_disconnect_matched, gobject, "g_signal_handlers_disconnect_matched");
     LOAD(event_get_coords, gdk, "gdk_event_get_coords");
     LOAD(event_get_event_type, gdk, "gdk_event_get_event_type");
     LOAD(event_get_root_coords, gdk, "gdk_event_get_root_coords");
@@ -288,10 +326,15 @@ static uint64_t now_millis(void)
     return (uint64_t)time.tv_sec * 1000 + (uint64_t)time.tv_nsec / 1000000;
 }
 
-static WindowEvent *queue_event(WindowEvent event)
+static WindowEvent *queue_event(WindowSession *session, WindowEvent event)
 {
     event.at_millis = now_millis();
-    return queue_window_event(&session.events, event);
+    return queue_window_event(&session->events, event);
+}
+
+static void disconnect_data(void *instance, void *data)
+{
+    api.signal_disconnect_matched(instance, SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, data);
 }
 
 static int load_gpu_api(void)
@@ -327,49 +370,49 @@ static int load_gpu_api(void)
     return 0;
 }
 
-static int64_t set_ime_cursor(const uint8_t *input, size_t count);
+static int64_t set_ime_cursor(WindowSession *session, const uint8_t *input, size_t count);
 
-static void lose_gpu(void)
+static void lose_gpu(WindowSession *session)
 {
-    if (!session.gpu.enabled) return;
-    session.gpu.enabled = 0;
-    session.gpu.pending_id = 0;
-    session.gpu.drawn_id = 0;
-    if (!session.destroyed) {
-        if (session.trace_presentation) fprintf(stderr, "AILA_GUI_GPU_LOST\n");
-        queue_event((WindowEvent){ .kind = EVENT_GPU_LOST });
+    if (!session->gpu.enabled) return;
+    session->gpu.enabled = 0;
+    session->gpu.pending_id = 0;
+    session->gpu.drawn_id = 0;
+    if (!session->destroyed) {
+        if (session->trace_presentation) fprintf(stderr, "AILA_GUI_GPU_LOST\n");
+        queue_event(session, (WindowEvent){ .kind = EVENT_GPU_LOST });
     }
 }
 
 static int render_gpu(GtkWidget *area, void *context, void *data)
 {
     (void)context;
-    (void)data;
-    WindowGpu *gpu = &session.gpu;
+    WindowSession *session = data;
+    WindowGpu *gpu = &session->gpu;
     if (!gpu->enabled || !gpu->length) return 1;
-    if (gpu_api.get_error(area)) { lose_gpu(); return 1; }
+    if (gpu_api.get_error(area)) { lose_gpu(session); return 1; }
     const uint32_t device_scale = (uint32_t)api.widget_get_scale_factor(area);
     const uint32_t width = (uint32_t)api.widget_get_allocated_width(area) * device_scale;
     const uint32_t height = (uint32_t)api.widget_get_allocated_height(area) * device_scale;
     if (gpu->width != width || gpu->height != height) return 1;
     GuiGpuAtlasStats stats;
     const int result = gui_gpu_atlas_draw(gpu->atlas, gpu->packet, gpu->length, width, height,
-        session.trace_memory ? &stats : NULL);
-    if (result != 0) { lose_gpu(); return 1; }
-    if (gpu->fresh && session.trace_presentation) {
+        session->trace_memory ? &stats : NULL);
+    if (result != 0) { lose_gpu(session); return 1; }
+    if (gpu->fresh && session->trace_presentation) {
         fprintf(stderr, "AILA_GUI_GPU_PRESENT %u %u\n", width, height);
         fprintf(stderr, "AILA_GUI_PRESENT %u %u\n", width, height);
     }
-    if (gpu->fresh && session.trace_memory) {
+    if (gpu->fresh && session->trace_memory) {
         fprintf(stderr, "AILA_GUI_MEMORY GPU %u %u %zu %zu %zu %zu %zu\n", width, height, gpu->capacity,
             stats.texture_bytes, stats.texture_upload_bytes, stats.vertex_bytes, stats.vertex_capacity_bytes);
     }
     const uint64_t presentation = gpu->pending_id;
     if (gpu->fresh) gpu->drawn_id = presentation;
     if (gpu->fresh && presentation) {
-        queue_event((WindowEvent){ .kind = EVENT_GPU_PRESENTED,
+        queue_event(session, (WindowEvent){ .kind = EVENT_GPU_PRESENTED,
             .detail = (uint32_t)presentation, .modifiers = (uint32_t)(presentation >> 32) });
-        set_ime_cursor(gpu->pending_caret, sizeof(gpu->pending_caret));
+        set_ime_cursor(session, gpu->pending_caret, sizeof(gpu->pending_caret));
     }
     gpu->pending_id = 0;
     gpu->fresh = 0;
@@ -378,21 +421,21 @@ static int render_gpu(GtkWidget *area, void *context, void *data)
 
 static void unrealize_gpu(GtkWidget *area, void *data)
 {
-    (void)data;
-    WindowGpu *gpu = &session.gpu;
+    WindowSession *session = data;
+    WindowGpu *gpu = &session->gpu;
     if (gpu->atlas) {
         gpu_api.make_current(area);
         gui_gpu_atlas_destroy(gpu->atlas, gpu_api.get_error(area) == NULL);
         gpu->atlas = NULL;
         gpu_api.clear_current();
     }
-    lose_gpu();
+    lose_gpu(session);
 }
 
-static int64_t enable_gpu(void)
+static int64_t enable_gpu(WindowSession *session)
 {
-    if (!session.window || session.destroyed) return -EBADF;
-    WindowGpu *gpu = &session.gpu;
+    if (!session->window || session->destroyed) return -EBADF;
+    WindowGpu *gpu = &session->gpu;
     if (gpu->enabled) return 0;
     if (gpu->area || !load_gpu_api()) return -WINDOW_GPU_UNAVAILABLE;
     GtkWidget *area = gpu_api.new_area();
@@ -401,20 +444,21 @@ static int64_t enable_gpu(void)
     gpu_api.set_use_es(area, 1);
     gpu_api.set_required_version(area, 2, 0);
     gpu_api.set_auto_render(area, 0);
-    api.overlay_add_overlay(session.overlay, area);
-    api.overlay_set_overlay_pass_through(session.overlay, area, 1);
-    api.signal_connect_data(area, "render", (void (*)(void))render_gpu, NULL, NULL, 0);
-    api.signal_connect_data(area, "unrealize", (void (*)(void))unrealize_gpu, NULL, NULL, 0);
+    api.overlay_add_overlay(session->overlay, area);
+    api.overlay_set_overlay_pass_through(session->overlay, area, 1);
+    api.signal_connect_data(area, "render", (void (*)(void))render_gpu, session, NULL, 0);
+    api.signal_connect_data(area, "unrealize", (void (*)(void))unrealize_gpu, session, NULL, 0);
     gpu_api.show(area);
     gpu_api.realize(area);
     gpu_api.make_current(area);
     const int result = gpu_api.get_error(area) ? -WINDOW_GPU_UNAVAILABLE : gui_gpu_atlas_create(&gpu->atlas);
     gpu_api.clear_current();
     if (result != 0) {
-        if (session.trace_presentation) {
+        if (session->trace_presentation) {
             fprintf(stderr, "AILA_GUI_GPU_UNAVAILABLE %d\n", result);
         }
         api.widget_destroy(area);
+        disconnect_data(area, session);
         api.object_unref(area);
         return -WINDOW_GPU_UNAVAILABLE;
     }
@@ -424,17 +468,17 @@ static int64_t enable_gpu(void)
     return 0;
 }
 
-static int64_t present_gpu(const uint8_t *packet, size_t length,
+static int64_t present_gpu(WindowSession *session, const uint8_t *packet, size_t length,
     uint64_t presentation, const uint8_t *caret)
 {
-    if (!session.window || session.destroyed) return -EBADF;
-    WindowGpu *gpu = &session.gpu;
+    if (!session->window || session->destroyed) return -EBADF;
+    WindowGpu *gpu = &session->gpu;
     if (!gpu->enabled || !gpu->area) return -WINDOW_GPU_UNAVAILABLE;
     if (length < 8 || length > 16u * 1024u * 1024u) return -EINVAL;
     const uint32_t width = get_u32(packet), height = get_u32(packet + 4);
-    if (width != session.width || height != session.height) return presentation ? -ESTALE : -EINVAL;
+    if (width != session->width || height != session->height) return presentation ? -ESTALE : -EINVAL;
     if (presentation) {
-        if (presentation > INT64_MAX || presentation <= session.last_gpu_presentation
+        if (presentation > INT64_MAX || presentation <= session->last_gpu_presentation
             || (uint32_t)get_u16(caret) + get_u16(caret + 4) > width
             || (uint32_t)get_u16(caret + 2) + get_u16(caret + 6) > height) return -EINVAL;
     }
@@ -453,7 +497,7 @@ static int64_t present_gpu(const uint8_t *packet, size_t length,
     gpu->fresh = 1;
     gpu->pending_id = presentation;
     if (presentation) {
-        session.last_gpu_presentation = presentation;
+        session->last_gpu_presentation = presentation;
         gpu->pending_caret[0] = WINDOW_IME_CURSOR;
         memcpy(gpu->pending_caret + 1, caret, 8);
     }
@@ -462,12 +506,13 @@ static int64_t present_gpu(const uint8_t *packet, size_t length,
     return 0;
 }
 
-static void release_gpu(void)
+static void release_gpu(WindowSession *session)
 {
-    WindowGpu *gpu = &session.gpu;
+    WindowGpu *gpu = &session->gpu;
     gpu->enabled = 0;
     if (gpu->area) {
         api.widget_destroy(gpu->area);
+        disconnect_data(gpu->area, session);
         api.object_unref(gpu->area);
     }
     gui_gpu_atlas_destroy(gpu->atlas, 0);
@@ -477,50 +522,50 @@ static void release_gpu(void)
 
 // GTK can route one GdkEvent through the same toplevel signal twice when a
 // windowless child is present. A duplicate must not activate a control twice.
-static int first_native_event(const GdkEvent *input, const WindowEvent *event)
+static int first_native_event(WindowSession *session, const GdkEvent *input, const WindowEvent *event)
 {
     if (!input) return 1;
     const uint32_t time = api.event_get_time(input);
-    if (session.last_native_event == input && session.last_native_time == time
-        && session.last_native_kind == event->kind
-        && session.last_native_detail == event->detail
-        && session.last_native_modifiers == event->modifiers
-        && session.last_native_x == event->x && session.last_native_y == event->y
-        && session.last_native_root_x == event->root_x
-        && session.last_native_root_y == event->root_y) return 0;
-    session.last_native_event = input;
-    session.last_native_time = time;
-    session.last_native_kind = event->kind;
-    session.last_native_detail = event->detail;
-    session.last_native_modifiers = event->modifiers;
-    session.last_native_x = event->x;
-    session.last_native_y = event->y;
-    session.last_native_root_x = event->root_x;
-    session.last_native_root_y = event->root_y;
+    if (session->last_native_event == input && session->last_native_time == time
+        && session->last_native_kind == event->kind
+        && session->last_native_detail == event->detail
+        && session->last_native_modifiers == event->modifiers
+        && session->last_native_x == event->x && session->last_native_y == event->y
+        && session->last_native_root_x == event->root_x
+        && session->last_native_root_y == event->root_y) return 0;
+    session->last_native_event = input;
+    session->last_native_time = time;
+    session->last_native_kind = event->kind;
+    session->last_native_detail = event->detail;
+    session->last_native_modifiers = event->modifiers;
+    session->last_native_x = event->x;
+    session->last_native_y = event->y;
+    session->last_native_root_x = event->root_x;
+    session->last_native_root_y = event->root_y;
     return 1;
 }
 
 static void on_resize(GtkWidget *window, void *allocation, void *data)
 {
     (void)allocation;
-    (void)data;
-    if (session.destroyed) return;
+    WindowSession *session = data;
+    if (session->destroyed) return;
     const uint32_t width = (uint32_t)api.widget_get_allocated_width(window);
     const uint32_t height = (uint32_t)api.widget_get_allocated_height(window);
     const int device_scale = api.widget_get_scale_factor(window);
-    const WindowScale scale = window_scale(session.scale_top * (uint32_t)device_scale, session.scale_bottom);
+    const WindowScale scale = window_scale(session->scale_top * (uint32_t)device_scale, session->scale_bottom);
     if (device_scale < 1 || device_scale > 8 || !width || !height
         || !scale.top
         || (uint64_t)width * device_scale > 10000
         || (uint64_t)height * device_scale > 10000
         || (uint64_t)width * height * device_scale * device_scale > 16777216) {
-        session.events.overflow = 1;
+        session->events.overflow = 1;
         return;
     }
-    if (session.accept_resize && (session.width != width * (uint32_t)device_scale
-        || session.height != height * (uint32_t)device_scale
-        || session.device_scale != (uint32_t)device_scale)) {
-        WindowGpu *gpu = &session.gpu;
+    if (session->accept_resize && (session->width != width * (uint32_t)device_scale
+        || session->height != height * (uint32_t)device_scale
+        || session->device_scale != (uint32_t)device_scale)) {
+        WindowGpu *gpu = &session->gpu;
         if (gpu->pending_id) {
             gpu->length = 0;
             gpu->fresh = 0;
@@ -528,16 +573,16 @@ static void on_resize(GtkWidget *window, void *allocation, void *data)
         }
         gpu->drawn_id = 0;
     }
-    session.device_scale = (uint32_t)device_scale;
-    if (session.accept_resize) {
-        session.width = width * session.device_scale;
-        session.height = height * session.device_scale;
+    session->device_scale = (uint32_t)device_scale;
+    if (session->accept_resize) {
+        session->width = width * session->device_scale;
+        session->height = height * session->device_scale;
     }
-    queue_event((WindowEvent){ .kind = EVENT_RESIZED,
-        .width = (uint32_t)(((uint64_t)width * session.scale_bottom + session.scale_top - 1) / session.scale_top),
-        .height = (uint32_t)(((uint64_t)height * session.scale_bottom + session.scale_top - 1) / session.scale_top),
-        .surface_width = width * session.device_scale,
-        .surface_height = height * session.device_scale,
+    queue_event(session, (WindowEvent){ .kind = EVENT_RESIZED,
+        .width = (uint32_t)(((uint64_t)width * session->scale_bottom + session->scale_top - 1) / session->scale_top),
+        .height = (uint32_t)(((uint64_t)height * session->scale_bottom + session->scale_top - 1) / session->scale_top),
+        .surface_width = width * session->device_scale,
+        .surface_height = height * session->device_scale,
         .scale = scale });
 }
 
@@ -550,43 +595,46 @@ static void on_scale_changed(GtkWidget *window, void *property, void *data)
 static int on_delete(GtkWidget *window, GdkEvent *event, void *data)
 {
     (void)window;
-    (void)data;
+    WindowSession *session = data;
     const WindowEvent request = { .kind = EVENT_CLOSE_REQUESTED };
-    if (!first_native_event(event, &request)) return 1;
-    queue_event(request);
+    if (!first_native_event(session, event, &request)) return 1;
+    queue_event(session, request);
     return 1;
 }
 
 static void on_destroy(GtkWidget *window, void *data)
 {
     (void)window;
-    (void)data;
-    session.destroyed = 1;
-    gui_timers_clear(&timers, api.source_remove);
-    queue_event((WindowEvent){ .kind = EVENT_CLOSED });
+    WindowSession *session = data;
+    session->destroyed = 1;
+    gui_timers_clear(&session->timers, api.source_remove);
+    queue_event(session, (WindowEvent){ .kind = EVENT_CLOSED });
 }
 
-static void emit_timer(uint32_t id)
+static void emit_timer(void *context, uint32_t id)
 {
-    queue_event((WindowEvent){ .kind = EVENT_TIMER_FIRED, .detail = id });
+    WindowSession *session = context;
+    queue_event(session, (WindowEvent){ .kind = EVENT_TIMER_FIRED, .detail = id });
 }
 
 static int on_key(GtkWidget *window, GdkEvent *input, void *data)
 {
     (void)window;
-    const uint8_t kind = (uint8_t)(uintptr_t)data;
+    const WindowSignal *signal = data;
+    WindowSession *session = signal->session;
+    const uint8_t kind = signal->kind;
     unsigned keyval = 0, modifiers = 0;
     if (!api.event_get_keyval(input, &keyval)) return 0;
     api.event_get_state(input, &modifiers);
     WindowEvent event = { .kind = kind,
         .detail = keyval, .modifiers = modifiers };
-    if (!first_native_event(input, &event)) return 0;
+    if (!first_native_event(session, input, &event)) return 0;
     const char *name = api.keyval_name(keyval);
     if (name && strlen(name) < sizeof(event.key)) strcpy(event.key, name);
     if (!event.key[0]) snprintf(event.key, sizeof(event.key), "Key_0x%08x", keyval);
-    WindowEvent *queued = queue_event(event);
-    const int handled = session.im && (!session.caret_driven_ime || session.caret_visible)
-        && api.im_filter_keypress(session.im, input);
+    WindowEvent *queued = queue_event(session, event);
+    const int handled = session->im && (!session->caret_driven_ime || session->caret_visible)
+        && api.im_filter_keypress(session->im, input);
     // Keep the key before any preedit/commit events queued by the filter.
     if (queued) queued->x = handled;
     return handled;
@@ -595,30 +643,30 @@ static int on_key(GtkWidget *window, GdkEvent *input, void *data)
 static void on_commit(GtkIMContext *im, const char *content, void *data)
 {
     (void)im;
-    (void)data;
-    if (session.resetting_ime || !content || !*content) return;
+    WindowSession *session = data;
+    if (session->resetting_ime || !content || !*content) return;
     const size_t length = strlen(content);
-    if (length >= sizeof(((WindowEvent *)0)->text)) { session.events.overflow = 1; return; }
+    if (length >= sizeof(((WindowEvent *)0)->text)) { session->events.overflow = 1; return; }
     WindowEvent event = { .kind = EVENT_TEXT_COMMITTED };
     memcpy(event.text, content, length + 1);
-    queue_event(event);
+    queue_event(session, event);
 }
 
 static void on_preedit_changed(GtkIMContext *im, void *data)
 {
-    (void)data;
-    if (session.resetting_ime) return;
+    WindowSession *session = data;
+    if (session->resetting_ime) return;
     char *content = NULL;
     PangoAttrList *attributes = NULL;
     int cursor = 0;
     api.im_get_preedit(im, &content, &attributes, &cursor);
     if (content) {
         const size_t length = strlen(content);
-        if (length >= sizeof(((WindowEvent *)0)->text)) session.events.overflow = 1;
+        if (length >= sizeof(((WindowEvent *)0)->text)) session->events.overflow = 1;
         else {
             WindowEvent event = { .kind = EVENT_COMPOSITION_CHANGED, .detail = (uint32_t)cursor };
             memcpy(event.text, content, length + 1);
-            queue_event(event);
+            queue_event(session, event);
         }
     }
     if (attributes) api.pango_attr_unref(attributes);
@@ -628,45 +676,55 @@ static void on_preedit_changed(GtkIMContext *im, void *data)
 static void on_preedit_end(GtkIMContext *im, void *data)
 {
     (void)im;
-    (void)data;
-    if (!session.resetting_ime) queue_event((WindowEvent){ .kind = EVENT_COMPOSITION_ENDED });
+    WindowSession *session = data;
+    if (!session->resetting_ime) queue_event(session, (WindowEvent){ .kind = EVENT_COMPOSITION_ENDED });
+}
+
+static void announce_window_frame(WindowSession *session, GdkWindow *native)
+{
+    if (!native || !api.wayland_window_get_type
+        || !api.type_check_instance_is_a(native, api.wayland_window_get_type())) return;
+    void (*announce)(GdkWindow *) = session->decorated
+        ? api.wayland_window_announce_ssd : api.wayland_window_announce_csd;
+    if (announce) announce(native);
 }
 
 static void on_realize(GtkWidget *window, void *data)
 {
-    (void)data;
+    WindowSession *session = data;
     GdkWindow *native = api.widget_get_window(window);
-    if (session.im) api.im_set_client_window(session.im, native);
-    if (native && api.wayland_window_get_type && api.wayland_window_announce_csd
-        && api.type_check_instance_is_a(native, api.wayland_window_get_type())) {
-        api.wayland_window_announce_csd(native);
-    }
+    if (session->im) api.im_set_client_window(session->im, native);
+    announce_window_frame(session, native);
 }
 
-static void set_ime_focus(int focused)
+static void set_ime_focus(WindowSession *session, int focused)
 {
-    if (session.ime_focused == focused) return;
-    session.ime_focused = focused;
-    if (focused) api.im_focus_in(session.im);
-    else api.im_focus_out(session.im);
+    if (session->ime_focused == focused) return;
+    session->ime_focused = focused;
+    if (focused) api.im_focus_in(session->im);
+    else api.im_focus_out(session->im);
 }
 
 static int on_focus(GtkWidget *window, GdkEvent *event, void *data)
 {
     (void)window;
-    const uint8_t kind = (uint8_t)(uintptr_t)data;
+    const WindowSignal *signal = data;
+    WindowSession *session = signal->session;
+    const uint8_t kind = signal->kind;
     const WindowEvent focus = { .kind = kind };
-    if (!first_native_event(event, &focus)) return 0;
-    session.focused = kind == EVENT_FOCUS_ENTERED;
-    set_ime_focus(session.focused && (!session.caret_driven_ime || session.caret_visible));
-    queue_event(focus);
+    if (!first_native_event(session, event, &focus)) return 0;
+    session->focused = kind == EVENT_FOCUS_ENTERED;
+    set_ime_focus(session, session->focused && (!session->caret_driven_ime || session->caret_visible));
+    queue_event(session, focus);
     return 0;
 }
 
 static int on_pointer(GtkWidget *window, GdkEvent *input, void *data)
 {
     (void)window;
-    const uint8_t kind = (uint8_t)(uintptr_t)data;
+    const WindowSignal *signal = data;
+    WindowSession *session = signal->session;
+    const uint8_t kind = signal->kind;
     if (kind == EVENT_POINTER_DOWN
         && api.event_get_event_type(input) != 4) return 0;
     double x = 0, y = 0;
@@ -677,13 +735,13 @@ static int on_pointer(GtkWidget *window, GdkEvent *input, void *data)
     api.event_get_button(input, &button);
     api.event_get_state(input, &modifiers);
     const WindowEvent event = { .kind = kind,
-        .x = (int32_t)(x * session.scale_bottom / session.scale_top),
-        .y = (int32_t)(y * session.scale_bottom / session.scale_top),
+        .x = (int32_t)(x * session->scale_bottom / session->scale_top),
+        .y = (int32_t)(y * session->scale_bottom / session->scale_top),
         .detail = button, .modifiers = modifiers,
         .root_x = (int32_t)root_x, .root_y = (int32_t)root_y,
         .native_time = api.event_get_time(input) };
-    if (!first_native_event(input, &event)) return 0;
-    queue_event(event);
+    if (!first_native_event(session, input, &event)) return 0;
+    queue_event(session, event);
     return 0;
 }
 
@@ -699,7 +757,7 @@ static int32_t wheel_pixels(double delta)
 static int on_wheel(GtkWidget *window, GdkEvent *input, void *data)
 {
     (void)window;
-    (void)data;
+    WindowSession *session = data;
     double x = 0, y = 0, dx = 0, dy = 0;
     if (!api.event_get_coords(input, &x, &y)) return 0;
     if (!api.event_get_scroll_deltas(input, &dx, &dy)) {
@@ -717,41 +775,41 @@ static int on_wheel(GtkWidget *window, GdkEvent *input, void *data)
     if (!wheel_x && !wheel_y) return 1;
     unsigned modifiers = 0;
     api.event_get_state(input, &modifiers);
-    queue_event((WindowEvent){ .kind = EVENT_WHEEL,
-        .x = (int32_t)(x * session.scale_bottom / session.scale_top),
-        .y = (int32_t)(y * session.scale_bottom / session.scale_top),
+    queue_event(session, (WindowEvent){ .kind = EVENT_WHEEL,
+        .x = (int32_t)(x * session->scale_bottom / session->scale_top),
+        .y = (int32_t)(y * session->scale_bottom / session->scale_top),
         .wheel_x = wheel_x, .wheel_y = wheel_y, .modifiers = modifiers });
     return 1;
 }
 
-static int64_t dequeue_event(uint8_t *output, size_t capacity)
+static int64_t dequeue_event(WindowSession *session, uint8_t *output, size_t capacity)
 {
-    if (!session.window) return -EBADF;
-    EventQueue *queue = &session.events;
+    if (!session->window) return -EBADF;
+    EventQueue *queue = &session->events;
     for (;;) {
         if (!queue->length || queue->overflow) break;
         const WindowEvent *front = &queue->entries[queue->head];
-        const WindowScale scale = window_scale(session.scale_top * session.device_scale, session.scale_bottom);
-        const int stale_resize = front->kind == EVENT_RESIZED && (front->surface_width != session.width
-            || front->surface_height != session.height || !same_window_scale(front->scale, scale));
-        const int stale_gpu = front->kind == EVENT_GPU_PRESENTED && (session.destroyed || !session.gpu.enabled
-            || (front->detail | (uint64_t)front->modifiers << 32) != session.gpu.drawn_id);
+        const WindowScale scale = window_scale(session->scale_top * session->device_scale, session->scale_bottom);
+        const int stale_resize = front->kind == EVENT_RESIZED && (front->surface_width != session->width
+            || front->surface_height != session->height || !same_window_scale(front->scale, scale));
+        const int stale_gpu = front->kind == EVENT_GPU_PRESENTED && (session->destroyed || !session->gpu.enabled
+            || (front->detail | (uint64_t)front->modifiers << 32) != session->gpu.drawn_id);
         if (!stale_resize && !stale_gpu) break;
         queue->head = (queue->head + 1) % 64;
         --queue->length;
     }
     if (queue->overflow) { queue->overflow = 0; return -ENOBUFS; }
-    if (!queue->length) return session.destroyed ? -EBADF : 0;
+    if (!queue->length) return session->destroyed ? -EBADF : 0;
     const WindowEvent *event = &queue->entries[queue->head];
-    const int64_t length = encode_window_event(event, session.id,
-        window_scale(session.scale_top * session.device_scale, session.scale_bottom), output, capacity);
+    const int64_t length = encode_window_event(event, session->id,
+        window_scale(session->scale_top * session->device_scale, session->scale_bottom), output, capacity);
     if (length < 0) return length;
-    session.press_ready = event->kind == EVENT_POINTER_DOWN && event->detail != 0;
-    if (session.press_ready) {
-        session.press_root_x = event->root_x;
-        session.press_root_y = event->root_y;
-        session.press_button = event->detail;
-        session.press_time = event->native_time;
+    session->press_ready = event->kind == EVENT_POINTER_DOWN && event->detail != 0;
+    if (session->press_ready) {
+        session->press_root_x = event->root_x;
+        session->press_root_y = event->root_y;
+        session->press_button = event->detail;
+        session->press_time = event->native_time;
     }
     queue->head = (queue->head + 1) % 64;
     --queue->length;
@@ -764,20 +822,20 @@ static int event_wait_expired(void *data)
     return 0;
 }
 
-static int64_t wait_event(uint8_t *output, size_t capacity, int timeout)
+static int64_t wait_event(WindowSession *session, uint8_t *output, size_t capacity, int timeout)
 {
-    int64_t result = dequeue_event(output, capacity);
+    int64_t result = dequeue_event(session, output, capacity);
     if (result) return result;
     if (!timeout) {
         api.main_iteration_do(0);
-        return dequeue_event(output, capacity);
+        return dequeue_event(session, output, capacity);
     }
     int expired = 0;
     const unsigned source = timeout < 0 ? 0 : api.timeout_add((unsigned)timeout, event_wait_expired, &expired);
     if (timeout > 0 && !source) return -ENOMEM;
     while (!result && !expired) {
         api.main_iteration_do(1);
-        result = dequeue_event(output, capacity);
+        result = dequeue_event(session, output, capacity);
     }
     if (source && !expired) api.source_remove(source);
     return result;
@@ -789,11 +847,23 @@ static void release_pixels(unsigned char *pixels, void *data)
     free(pixels);
 }
 
+static void destroy_window_widgets(WindowSession *session)
+{
+    api.widget_destroy(session->window);
+    disconnect_data(session->window, session);
+    for (unsigned index = 0; index < session->signal_count; ++index)
+        disconnect_data(session->window, &session->signals[index]);
+    disconnect_data(session->im, session);
+    api.object_unref(session->window);
+    api.object_unref(session->im);
+}
+
 static int64_t open_window(const uint8_t *input, size_t count,
     uint8_t *output, size_t capacity)
 {
-    if (session.window) return -EBUSY;
-    if (count < 15 || capacity < WINDOW_OPEN_REPLY) return -EINVAL;
+    const int legacy = input[0] == WINDOW_OPEN;
+    if (legacy && legacy_window) return -EBUSY;
+    if (count < 15 || !output || capacity < WINDOW_OPEN_REPLY) return -EINVAL;
     const uint32_t logical_width = get_u32(input + 1);
     const uint32_t logical_height = get_u32(input + 5);
     const uint16_t scale_top = get_u16(input + 9);
@@ -802,8 +872,10 @@ static int64_t open_window(const uint8_t *input, size_t count,
     if (!logical_width || !logical_height || logical_width > 10000
         || logical_height > 10000 || !scale_top || scale_top > 1024
         || !scale_bottom || scale_bottom > 1024 || !title_length
-        || title_length > 256 || count != 15u + title_length
+        || title_length > 256 || count != 15u + title_length + !legacy
         || memchr(input + 15, 0, title_length)) return -EINVAL;
+    const unsigned decorated = legacy ? 0u : input[15 + title_length];
+    if (decorated > 1) return -EINVAL;
     const uint64_t width = ((uint64_t)logical_width * scale_top + scale_bottom - 1) / scale_bottom;
     const uint64_t height = ((uint64_t)logical_height * scale_top + scale_bottom - 1) / scale_bottom;
     if (!width || !height || width > 10000 || height > 10000
@@ -818,8 +890,11 @@ static int64_t open_window(const uint8_t *input, size_t count,
     char title[257];
     memcpy(title, input + 15, title_length);
     title[title_length] = 0;
+    if (next_window_id == UINT32_MAX) return -EOVERFLOW;
+    WindowSession *session = calloc(1, sizeof(*session));
+    if (!session) return -ENOMEM;
     GtkIMContext *im = api.im_multicontext_new();
-    if (!im) return -ENOMEM;
+    if (!im) { free(session); return -ENOMEM; }
     GtkWidget *window = api.window_new(0);
     GtkWidget *overlay = api.overlay_new();
     GtkWidget *canvas = api.drawing_area_new();
@@ -833,12 +908,12 @@ static int64_t open_window(const uint8_t *input, size_t count,
             api.object_unref(widgets[i]);
         }
         api.object_unref(im);
+        free(session);
         return -ENOMEM;
     }
     api.object_ref_sink(window);
-    memset(&session, 0, sizeof(session));
     api.window_set_title(window, title);
-    api.window_set_decorated(window, 0);
+    api.window_set_decorated(window, decorated);
     api.window_set_default_size(window, (int)width, (int)height);
     api.widget_set_can_focus(window, 1);
     api.widget_add_events(window, POINTER_EVENTS | KEY_EVENTS | FOCUS_EVENTS | SCROLL_EVENTS);
@@ -850,40 +925,41 @@ static int64_t open_window(const uint8_t *input, size_t count,
     api.widget_set_valign(image, GTK_ALIGN_START);
     api.overlay_add_overlay(overlay, image);
     api.overlay_set_overlay_pass_through(overlay, image, 1);
-    session.window = window;
-    session.image = image;
-    session.overlay = overlay;
-    session.im = im;
-    session.width = (uint32_t)width;
-    session.height = (uint32_t)height;
-    session.scale_top = scale_top;
-    session.scale_bottom = scale_bottom;
-    session.device_scale = 1;
+    session->window = window;
+    session->image = image;
+    session->overlay = overlay;
+    session->im = im;
+    session->decorated = decorated;
+    session->width = (uint32_t)width;
+    session->height = (uint32_t)height;
+    session->scale_top = scale_top;
+    session->scale_bottom = scale_bottom;
+    session->device_scale = 1;
     const char *trace_presentation = getenv("AILA_GUI_TRACE_PRESENT");
-    session.trace_presentation = trace_presentation && strcmp(trace_presentation, "1") == 0;
+    session->trace_presentation = trace_presentation && strcmp(trace_presentation, "1") == 0;
     const char *trace_memory = getenv("AILA_GUI_TRACE_MEMORY");
-    session.trace_memory = trace_memory && strcmp(trace_memory, "1") == 0;
-    session.id = ++next_window_id;
+    session->trace_memory = trace_memory && strcmp(trace_memory, "1") == 0;
+    session->id = ++next_window_id;
 #define CONNECT(instance, signal, callback, user) \
     api.signal_connect_data(instance, signal, (void (*)(void))callback, user, NULL, 0)
-    CONNECT(window, "delete-event", on_delete, NULL);
-    CONNECT(window, "destroy", on_destroy, NULL);
-    CONNECT(window, "size-allocate", on_resize, NULL);
-    CONNECT(window, "notify::scale-factor", on_scale_changed, NULL);
-    CONNECT(window, "realize", on_realize, NULL);
-    CONNECT(window, "focus-in-event", on_focus, (void *)(uintptr_t)EVENT_FOCUS_ENTERED);
-    CONNECT(window, "focus-out-event", on_focus, (void *)(uintptr_t)EVENT_FOCUS_LEFT);
-    CONNECT(window, "key-press-event", on_key, (void *)(uintptr_t)EVENT_KEY_DOWN);
-    CONNECT(window, "key-release-event", on_key, (void *)(uintptr_t)EVENT_KEY_UP);
-    CONNECT(window, "motion-notify-event", on_pointer, (void *)(uintptr_t)EVENT_POINTER_MOVE);
-    CONNECT(window, "button-press-event", on_pointer, (void *)(uintptr_t)EVENT_POINTER_DOWN);
-    CONNECT(window, "button-release-event", on_pointer, (void *)(uintptr_t)EVENT_POINTER_UP);
-    CONNECT(window, "scroll-event", on_wheel, NULL);
-    CONNECT(im, "commit", on_commit, NULL);
-    CONNECT(im, "preedit-changed", on_preedit_changed, NULL);
-    CONNECT(im, "preedit-end", on_preedit_end, NULL);
+    CONNECT(window, "delete-event", on_delete, session);
+    CONNECT(window, "destroy", on_destroy, session);
+    CONNECT(window, "size-allocate", on_resize, session);
+    CONNECT(window, "notify::scale-factor", on_scale_changed, session);
+    CONNECT(window, "realize", on_realize, session);
+    CONNECT(window, "focus-in-event", on_focus, bind_signal(session, EVENT_FOCUS_ENTERED));
+    CONNECT(window, "focus-out-event", on_focus, bind_signal(session, EVENT_FOCUS_LEFT));
+    CONNECT(window, "key-press-event", on_key, bind_signal(session, EVENT_KEY_DOWN));
+    CONNECT(window, "key-release-event", on_key, bind_signal(session, EVENT_KEY_UP));
+    CONNECT(window, "motion-notify-event", on_pointer, bind_signal(session, EVENT_POINTER_MOVE));
+    CONNECT(window, "button-press-event", on_pointer, bind_signal(session, EVENT_POINTER_DOWN));
+    CONNECT(window, "button-release-event", on_pointer, bind_signal(session, EVENT_POINTER_UP));
+    CONNECT(window, "scroll-event", on_wheel, session);
+    CONNECT(im, "commit", on_commit, session);
+    CONNECT(im, "preedit-changed", on_preedit_changed, session);
+    CONNECT(im, "preedit-end", on_preedit_end, session);
 #undef CONNECT
-    queue_event((WindowEvent){ .kind = EVENT_OPENED });
+    queue_event(session, (WindowEvent){ .kind = EVENT_OPENED });
     api.widget_show_all(window);
     api.window_present(window);
     api.widget_grab_focus(window);
@@ -894,29 +970,30 @@ static int64_t open_window(const uint8_t *input, size_t count,
         || width * (uint64_t)device_scale > 10000
         || height * (uint64_t)device_scale > 10000
         || width * height * (uint64_t)device_scale * device_scale > 16777216) {
-        session.destroyed = 1;
-        api.widget_destroy(window);
-        api.object_unref(window);
-        api.object_unref(im);
-        memset(&session, 0, sizeof(session));
+        session->destroyed = 1;
+        destroy_window_widgets(session);
+        free(session);
         return -EINVAL;
     }
-    session.device_scale = (uint32_t)device_scale;
-    session.width = (uint32_t)(width * session.device_scale);
-    session.height = (uint32_t)(height * session.device_scale);
+    session->device_scale = (uint32_t)device_scale;
+    session->width = (uint32_t)(width * session->device_scale);
+    session->height = (uint32_t)(height * session->device_scale);
     // Ignore GTK bootstrap allocations, but accept a real resize before the first frame.
-    session.accept_resize = 1;
-    return encode_window_open(output, capacity, session.id, session.device_scale, session.width, session.height, scale);
+    session->accept_resize = 1;
+    session->next = windows;
+    windows = session;
+    if (legacy) legacy_window = session;
+    return encode_window_open(output, capacity, session->id, session->device_scale, session->width, session->height, scale);
 }
 
-static int64_t present_window(const uint8_t *input, size_t count)
+static int64_t present_window(WindowSession *session, const uint8_t *input, size_t count)
 {
-    if (!session.window) return -EBADF;
+    if (!session->window) return -EBADF;
     if (count < 9) return -EINVAL;
     const uint32_t width = get_u32(input + 1);
     const uint32_t height = get_u32(input + 5);
     const uint64_t pixels = (uint64_t)width * height;
-    if (width != session.width || height != session.height
+    if (width != session->width || height != session->height
         || pixels > 16777216 || count != 9u + pixels * 4u) return -EINVAL;
     unsigned char *copy = malloc((size_t)pixels * 4u);
     if (!copy) return -ENOMEM;
@@ -925,69 +1002,69 @@ static int64_t present_window(const uint8_t *input, size_t count)
     GdkPixbuf *frame = api.pixbuf_new_from_data(copy, 0, 1, 8,
         (int)width, (int)height, (int)width * 4, release_pixels, NULL);
     if (!frame) { free(copy); return -ENOMEM; }
-    if (session.device_scale == 1) {
-        api.image_set_from_pixbuf(session.image, frame);
+    if (session->device_scale == 1) {
+        api.image_set_from_pixbuf(session->image, frame);
     } else {
         // GDK only wraps the Aila pixels for HiDPI presentation. It does not
         // draw the scene; the surface reference is released after GTK retains it.
         cairo_surface_t *surface = api.surface_from_pixbuf(frame,
-            (int)session.device_scale, api.widget_get_window(session.window));
+            (int)session->device_scale, api.widget_get_window(session->window));
         if (!surface) { api.object_unref(frame); return -ENOMEM; }
-        api.image_set_from_surface(session.image, surface);
+        api.image_set_from_surface(session->image, surface);
         api.surface_destroy(surface);
     }
     api.object_unref(frame);
-    if (session.gpu.area) release_gpu();
-    api.widget_queue_draw(session.image);
-    if (session.trace_presentation) {
+    if (session->gpu.area) release_gpu(session);
+    api.widget_queue_draw(session->image);
+    if (session->trace_presentation) {
         fprintf(stderr, "AILA_GUI_CPU_PRESENT %u %u\n", width, height);
         fprintf(stderr, "AILA_GUI_PRESENT %u %u\n", width, height);
     }
-    if (session.trace_memory) {
+    if (session->trace_memory) {
         fprintf(stderr, "AILA_GUI_MEMORY CPU %u %u %zu 0 0 0 0\n", width, height, (size_t)pixels * 4);
     }
     return 0;
 }
 
-static int64_t pump_window(void)
+static int64_t pump_window(WindowSession *session)
 {
-    if (!session.window) return -EBADF;
+    if (!session->window) return -EBADF;
     for (unsigned iterations = 0; iterations < 32; ++iterations) {
         api.main_iteration_do(0);
     }
-    GdkWindow *window = api.widget_get_window(session.window);
+    GdkWindow *window = api.widget_get_window(session->window);
     if (window) api.window_process_updates(window, 1);
     return 0;
 }
 
-static int64_t capture_window(uint8_t *output, size_t capacity)
+static int64_t capture_window(WindowSession *session, uint8_t *output, size_t capacity)
 {
-    if (!session.window) return -EBADF;
-    const size_t required = (size_t)session.width * session.height * 4u;
+    if (!session->window) return -EBADF;
+    const size_t required = (size_t)session->width * session->height * 4u;
     if (capacity < required) return -ENOBUFS;
-    if (pump_window() < 0) return -EAGAIN;
-    GdkWindow *window = api.widget_get_window(session.window);
+    if (pump_window(session) < 0) return -EAGAIN;
+    GdkWindow *window = api.widget_get_window(session->window);
     if (!window) return -EIO;
     GdkPixbuf *capture = api.pixbuf_get_from_window(window, 0, 0,
-        (int)(session.width / session.device_scale),
-        (int)(session.height / session.device_scale));
+        (int)(session->width / session->device_scale),
+        (int)(session->height / session->device_scale));
     if (!capture) return -EIO;
     const int width = api.pixbuf_get_width(capture);
     const int height = api.pixbuf_get_height(capture);
     const int channels = api.pixbuf_get_n_channels(capture);
     const int stride = api.pixbuf_get_rowstride(capture);
     unsigned char *pixels = api.pixbuf_get_pixels(capture);
-    if (width != (int)session.width || height != (int)session.height
+    if (width != (int)session->width || height != (int)session->height
         || (channels != 3 && channels != 4) || stride < width * channels || !pixels) {
         api.object_unref(capture);
         return -EIO;
     }
     // The returned GDK pixels are already at the physical surface scale.
-    for (uint32_t y = 0; y < session.height; ++y) {
-        for (uint32_t x = 0; x < session.width; ++x) {
+    for (uint32_t y = 0; y < session->height; ++y) {
+        for (uint32_t x = 0; x < session->width; ++x) {
             const unsigned char *source = pixels + (size_t)y * (size_t)stride
                 + (size_t)x * channels;
-            unsigned char *destination = output + ((size_t)y * session.width + x) * 4u;
+            unsigned char *destination = output + ((size_t)y * session->width + x) * 4u;
             destination[0] = source[0];
             destination[1] = source[1];
             destination[2] = source[2];
@@ -1003,9 +1080,9 @@ static GtkClipboard *clipboard(void)
     return api.clipboard_get(api.atom_intern_static_string("CLIPBOARD"));
 }
 
-static int64_t set_clipboard(const uint8_t *input, size_t count)
+static int64_t set_clipboard(WindowSession *session, const uint8_t *input, size_t count)
 {
-    if (!session.window) return -EBADF;
+    if (!session->window) return -EBADF;
     if (count < 3) return -EINVAL;
     const uint16_t length = get_u16(input + 1);
     if (count != 3u + length || memchr(input + 3, 0, length)
@@ -1016,9 +1093,9 @@ static int64_t set_clipboard(const uint8_t *input, size_t count)
     return 0;
 }
 
-static int64_t get_clipboard(uint8_t *output, size_t capacity)
+static int64_t get_clipboard(WindowSession *session, uint8_t *output, size_t capacity)
 {
-    if (!session.window) return -EBADF;
+    if (!session->window) return -EBADF;
     GtkClipboard *board = clipboard();
     if (!board) return -ENODEV;
     char *content = api.clipboard_wait_for_text(board);
@@ -1033,55 +1110,56 @@ static int64_t get_clipboard(uint8_t *output, size_t capacity)
     return (int64_t)length;
 }
 
-static int64_t window_action(const uint8_t *input, size_t count)
+static int64_t window_action(WindowSession *session, const uint8_t *input, size_t count)
 {
-    if (!session.window) return -EBADF;
+    if (!session->window || session->destroyed) return -EBADF;
     const uint8_t action = input[0];
     if (action == WINDOW_MINIMIZE && count == 1) {
-        api.window_iconify(session.window);
+        api.window_iconify(session->window);
         return 0;
     }
     if (action == WINDOW_MAXIMIZE && count == 1) {
-        api.window_maximize(session.window);
+        api.window_maximize(session->window);
         return 0;
     }
     if (action == WINDOW_RESTORE && count == 1) {
-        api.window_unmaximize(session.window);
-        api.window_deiconify(session.window);
+        api.window_unmaximize(session->window);
+        api.window_deiconify(session->window);
         return 0;
     }
-    if (!session.press_ready || session.press_button > 5) return -EINVAL;
+    if (!session->press_ready || session->press_button > 5) return -EINVAL;
     if (action == WINDOW_BEGIN_MOVE && count == 1) {
-        api.window_begin_move_drag(session.window, (int)session.press_button,
-            session.press_root_x, session.press_root_y, session.press_time);
-        session.press_ready = 0;
+        api.window_begin_move_drag(session->window, (int)session->press_button,
+            session->press_root_x, session->press_root_y, session->press_time);
+        session->press_ready = 0;
         return 0;
     }
     if (action == WINDOW_BEGIN_RESIZE && count == 2 && input[1] < 8) {
-        api.window_begin_resize_drag(session.window, input[1],
-            (int)session.press_button, session.press_root_x, session.press_root_y,
-            session.press_time);
-        session.press_ready = 0;
+        api.window_begin_resize_drag(session->window, input[1],
+            (int)session->press_button, session->press_root_x, session->press_root_y,
+            session->press_time);
+        session->press_ready = 0;
         return 0;
     }
     return -EINVAL;
 }
 
-static int64_t close_window(void)
+static int64_t close_window(WindowSession *session)
 {
-    if (!session.window) return 0;
-    GtkWidget *window = session.window;
-    GtkIMContext *im = session.im;
+    if (!session->window) return 0;
 #if defined(__GLIBC__)
-    const int had_gpu = session.gpu.area != NULL || session.last_gpu_presentation != 0;
+    const int had_gpu = session->gpu.area != NULL || session->last_gpu_presentation != 0;
 #endif
-    release_gpu();
-    api.widget_destroy(window);
-    api.object_unref(window);
-    api.object_unref(im);
+    release_gpu(session);
+    destroy_window_widgets(session);
     GdkDisplay *display = api.display_get_default();
     if (display) api.display_flush(display);
-    memset(&session, 0, sizeof(session));
+    WindowSession **link = &windows;
+    while (*link != session) link = &(*link)->next;
+    *link = session->next;
+    if (legacy_window == session) legacy_window = NULL;
+    if (selected_window == session) selected_window = NULL;
+    free(session);
 #if defined(__GLIBC__)
     // Mesa may leave sizeable unused heap pages after destroying a GL context.
     if (had_gpu) malloc_trim(0);
@@ -1089,16 +1167,16 @@ static int64_t close_window(void)
     return 0;
 }
 
-static int64_t set_ime_cursor(const uint8_t *input, size_t count)
+static int64_t set_ime_cursor(WindowSession *session, const uint8_t *input, size_t count)
 {
-    if (!session.window || session.destroyed) return -EBADF;
+    if (!session->window || session->destroyed) return -EBADF;
     if (count != 9) return -EINVAL;
     const uint32_t left = get_u16(input + 1);
     const uint32_t top = get_u16(input + 3);
     const uint32_t right = left + get_u16(input + 5);
     const uint32_t bottom = top + get_u16(input + 7);
-    if (right > session.width || bottom > session.height) return -EINVAL;
-    const uint32_t scale = session.device_scale;
+    if (right > session->width || bottom > session->height) return -EINVAL;
+    const uint32_t scale = session->device_scale;
     const int x = (int)(left / scale);
     const int y = (int)(top / scale);
     const WindowRectangle area = {
@@ -1107,17 +1185,17 @@ static int64_t set_ime_cursor(const uint8_t *input, size_t count)
         bottom > top ? (int)((bottom + scale - 1) / scale) - y : 0
     };
     const int visible = area.width > 0 && area.height > 0;
-    if (!session.caret_driven_ime || !visible) {
+    if (!session->caret_driven_ime || !visible) {
         /* Leaving the raw context or changing fields must not commit an
            unfinished composition into the next control. */
-        session.resetting_ime = 1;
-        set_ime_focus(0);
-        session.resetting_ime = 0;
+        session->resetting_ime = 1;
+        set_ime_focus(session, 0);
+        session->resetting_ime = 0;
     }
-    session.caret_driven_ime = 1;
-    session.caret_visible = visible;
-    api.im_set_cursor_location(session.im, &area);
-    set_ime_focus(session.focused && visible);
+    session->caret_driven_ime = 1;
+    session->caret_visible = visible;
+    api.im_set_cursor_location(session->im, &area);
+    set_ime_focus(session, session->focused && visible);
     return 0;
 }
 
@@ -1126,37 +1204,69 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
 {
     if (!input || count < 1) return -EINVAL;
     if (initialized && !pthread_equal(owner_thread, pthread_self())) return -EPERM;
-    if (input[0] == WINDOW_OPEN) return open_window(input, count, output, capacity);
-    if (input[0] == WINDOW_PRESENT) return present_window(input, count);
-    if (input[0] == WINDOW_GPU_ENABLE && count == 1) return enable_gpu();
-    if (input[0] == WINDOW_PRESENT_GPU) return present_gpu(input + 1, count - 1, 0, NULL);
+    // The following operation consumes the selection on the GTK owner thread.
+    // Existing raw clients keep their window from the legacy open packet.
+    WindowSession *session = selected_window ? selected_window : legacy_window;
+    selected_window = NULL;
+    if (input[0] == WINDOW_SELECT) {
+        if (count != 5) return -EINVAL;
+        selected_window = window_by_id(get_u32(input + 1));
+        return selected_window ? 0 : -EBADF;
+    }
+    if (input[0] == WINDOW_OPEN || input[0] == WINDOW_OPEN_SESSION)
+        return open_window(input, count, output, capacity);
+    if (!session) return input[0] == WINDOW_CLOSE && count == 1 ? 0 : -EBADF;
+    if (session->destroyed && input[0] != WINDOW_CLOSE
+        && input[0] != WINDOW_NEXT && input[0] != WINDOW_WAIT_EVENT) return -EBADF;
+    if (input[0] == WINDOW_HIDE && count == 1) {
+        api.widget_hide(session->window);
+        return 0;
+    }
+    if (input[0] == WINDOW_SHOW && count == 1) {
+        api.window_deiconify(session->window);
+        api.widget_show(session->window);
+        api.window_present(session->window);
+        return 0;
+    }
+    if (input[0] == WINDOW_SYSTEM_FRAME && count == 2) {
+        if (input[1] > 1) return -EINVAL;
+        if (session->decorated != input[1]) {
+            session->decorated = input[1];
+            api.window_set_decorated(session->window, session->decorated);
+            announce_window_frame(session, api.widget_get_window(session->window));
+        }
+        return 0;
+    }
+    if (input[0] == WINDOW_PRESENT) return present_window(session, input, count);
+    if (input[0] == WINDOW_GPU_ENABLE && count == 1) return enable_gpu(session);
+    if (input[0] == WINDOW_PRESENT_GPU) return present_gpu(session, input + 1, count - 1, 0, NULL);
     if (input[0] == WINDOW_PRESENT_TRACKED_GPU) {
         if (count < 17 || !get_u64(input + 1)) return -EINVAL;
-        return present_gpu(input + 17, count - 17, get_u64(input + 1), input + 9);
+        return present_gpu(session, input + 17, count - 17, get_u64(input + 1), input + 9);
     }
-    if (input[0] == WINDOW_PUMP && count == 1) return pump_window();
-    if (input[0] == WINDOW_CAPTURE && count == 1) return capture_window(output, capacity);
-    if (input[0] == WINDOW_CLOSE && count == 1) return close_window();
-    if (input[0] == WINDOW_NEXT && count == 1) return wait_event(output, capacity, -1);
+    if (input[0] == WINDOW_PUMP && count == 1) return pump_window(session);
+    if (input[0] == WINDOW_CAPTURE && count == 1) return capture_window(session, output, capacity);
+    if (input[0] == WINDOW_CLOSE && count == 1) return close_window(session);
+    if (input[0] == WINDOW_NEXT && count == 1) return wait_event(session, output, capacity, -1);
     if (input[0] == WINDOW_WAIT_EVENT && count == 5) {
         const uint32_t timeout = get_u32(input + 1);
         if (timeout > WINDOW_MAX_WAIT) return -EINVAL;
-        return wait_event(output, capacity, (int)timeout);
+        return wait_event(session, output, capacity, (int)timeout);
     }
     if (input[0] == WINDOW_REQUEST_CLOSE && count == 1) {
-        if (!session.window) return -EBADF;
-        api.window_close(session.window);
+        if (!session->window) return -EBADF;
+        api.window_close(session->window);
         return 0;
     }
-    if (input[0] == WINDOW_CLIPBOARD_SET) return set_clipboard(input, count);
+    if (input[0] == WINDOW_CLIPBOARD_SET) return set_clipboard(session, input, count);
     if (input[0] == WINDOW_CLIPBOARD_GET && count == 1)
-        return get_clipboard(output, capacity);
+        return get_clipboard(session, output, capacity);
     if (input[0] >= WINDOW_MINIMIZE && input[0] <= WINDOW_BEGIN_RESIZE)
-        return window_action(input, count);
+        return window_action(session, input, count);
     if (input[0] == WINDOW_STATE && count == 1) {
-        if (!session.window) return -EBADF;
+        if (!session->window) return -EBADF;
         if (capacity < 2) return -ENOBUFS;
-        GdkWindow *window = api.widget_get_window(session.window);
+        GdkWindow *window = api.widget_get_window(session->window);
         if (!window) return -EIO;
         const int flags = api.window_get_state(window);
         output[0] = !!(flags & (1 << 1));
@@ -1164,24 +1274,26 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
         return 2;
     }
     if (input[0] == WINDOW_START_TIMER && count == 5) {
-        if (!session.window || session.destroyed) return -EBADF;
+        if (!session->window || session->destroyed) return -EBADF;
         if (capacity < 4) return -EINVAL;
-        const int64_t id = gui_timer_start(&timers, get_u32(input + 1), api.timeout_add, emit_timer);
+        session->timers.last_id = last_timer_id;
+        const int64_t id = gui_timer_start(&session->timers, get_u32(input + 1), api.timeout_add, emit_timer, session);
+        last_timer_id = session->timers.last_id;
         if (id < 0) return id;
         put_u32(output, (uint32_t)id);
         return 4;
     }
     if (input[0] == WINDOW_CANCEL_TIMER && count == 5) {
-        if (!session.window) return -EBADF;
-        return gui_timer_cancel(&timers, get_u32(input + 1), api.source_remove);
+        if (!session->window) return -EBADF;
+        return gui_timer_cancel(&session->timers, get_u32(input + 1), api.source_remove);
     }
     if (input[0] == WINDOW_RESET_IME && count == 1) {
-        if (!session.window || session.destroyed) return -EBADF;
-        session.resetting_ime = 1;
-        api.im_reset(session.im);
-        session.resetting_ime = 0;
+        if (!session->window || session->destroyed) return -EBADF;
+        session->resetting_ime = 1;
+        api.im_reset(session->im);
+        session->resetting_ime = 0;
         return 0;
     }
-    if (input[0] == WINDOW_IME_CURSOR) return set_ime_cursor(input, count);
+    if (input[0] == WINDOW_IME_CURSOR) return set_ime_cursor(session, input, count);
     return -EINVAL;
 }

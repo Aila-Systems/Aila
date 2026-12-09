@@ -7,16 +7,40 @@ import { PixelWindowEvent } from "./event-slot.aila";
 import { decodeEvent, readWindowUInt } from "./event-wire.aila";
 import { cancelWindowTimer, startWindowTimer } from "./timers.aila";
 
+function scopedWindowAdapter() -> bool {
+    #[if target=linux]
+        return true;
+    #[else]
+        return false;
+    #[endif]
+}
+
 class FramePresenter {
     adapter: Bytes;
     response: Buffer<Byte>;
+    selection: Buffer<Byte>;
 
     init(adapter: Bytes) {
         self.adapter = adapter;
         self.response = Buffer.bytes(0);
+        self.selection = Buffer.bytes(5);
+    }
+
+    public method attach(use self, identity: i64) {
+        const writer = new BinaryWriter(true);
+        clearBuffer(use self.selection);
+        (view writer).writeU8(use self.selection, 25u8);
+        (view writer).writeU32(use self.selection, u32(identity));
+    }
+
+    public method select(use self) io {
+        if (scopedWindowAdapter()) {
+            callBufferBytes(self.adapter, use self.selection, 0, 5, use self.response, 0);
+        }
     }
 
     public method present(use self, use packet: Buffer<Byte>, offset: i64, length: i64) io {
+        (use self).select();
         callBufferBytes(self.adapter, use packet, offset, length, use self.response, 0);
     }
 }
@@ -59,7 +83,7 @@ export class PixelWindowState {
     public method isMaximized(view self) -> bool { return self.maximized; }
 }
 
-// The platform owns the native undecorated window and presentation surface.
+// The platform owns the native window and presentation surface.
 // PixelFrame and all scene drawing remain Aila-owned.
 export class PixelWindow {
     active: bool;
@@ -92,7 +116,7 @@ export class PixelWindow {
         const adapter = Bytes("pixel-window");
         self.adapter = adapter;
         self.commandResponse = Buffer.bytes(0);
-        self.openRequest = Buffer.bytes(15 + 256);
+        self.openRequest = Buffer.bytes(16 + 256);
         self.openResponse = Buffer.bytes(16);
         self.closeRequest = operation(5u8);
         self.enableGpuRequest = operation(20u8);
@@ -122,6 +146,7 @@ export class PixelWindow {
     }
 
     method send(use self, request: Bytes) io {
+        (use self.presenter).select();
         callBytes(self.adapter, request, 0, byteLength(request), use self.commandResponse, 0);
     }
 
@@ -134,9 +159,10 @@ export class PixelWindow {
         self.scaleDenominator = bottom;
     }
 
-    public method openScaled(use self, width: i64, height: i64, title: Bytes,
-        scaleTop: i64, scaleBottom: i64) io {
+    public method openScaledFramed(use self, width: i64, height: i64, title: Bytes,
+        scaleTop: i64, scaleBottom: i64, systemFrame: bool) io {
         if (self.active) { throw -16; }
+        if (systemFrame && !scopedWindowAdapter()) { throw -38; }
         const titleLength = byteLength(title);
         if (width < 1 || height < 1 || width > 10000 || height > 10000
             || titleLength < 1 || titleLength > 256
@@ -148,18 +174,29 @@ export class PixelWindow {
         const writer = new BinaryWriter(true);
         clearBuffer(use self.openRequest);
         clearBuffer(use self.openResponse);
-        (view writer).writeU8(use self.openRequest, 1u8);
+        let openCode = 1u8;
+        if (scopedWindowAdapter()) { openCode = 24u8; }
+        (view writer).writeU8(use self.openRequest, openCode);
         (view writer).writeU32(use self.openRequest, u32(width));
         (view writer).writeU32(use self.openRequest, u32(height));
         (view writer).writeU16(use self.openRequest, u16(scaleTop));
         (view writer).writeU16(use self.openRequest, u16(scaleBottom));
         (view writer).writeU16(use self.openRequest, u16(titleLength));
         appendBytes(use self.openRequest, title);
+        let requestLength = 15 + titleLength;
+        if (scopedWindowAdapter()) {
+            if (systemFrame) { (view writer).writeU8(use self.openRequest, 1u8); }
+            else { (view writer).writeU8(use self.openRequest, 0u8); }
+            requestLength = requestLength + 1;
+        }
         const count = callBufferBytes(self.adapter, use self.openRequest, 0,
-            15 + titleLength, use self.openResponse, 16);
+            requestLength, use self.openResponse, 16);
+        if (count < 4) { throw -5; }
+        self.identity = readWindowUInt(use self.openResponse, 0, 4);
+        (use self.presenter).attach(self.identity);
         try {
             if (count !== 8 && count !== 16) { throw -5; }
-            self.identity = readWindowUInt(use self.openResponse, 0, 4);
+            if (self.identity < 1) { throw -5; }
             if (count === 16) {
                 const surfaceWidth = readWindowUInt(use self.openResponse, 4, 4);
                 const surfaceHeight = readWindowUInt(use self.openResponse, 8, 4);
@@ -180,6 +217,11 @@ export class PixelWindow {
         self.hadTextCaret = false;
         self.gpuEnabled = false;
         self.active = true;
+    }
+
+    public method openScaled(use self, width: i64, height: i64, title: Bytes,
+        scaleTop: i64, scaleBottom: i64) io {
+        (use self).openScaledFramed(width, height, title, scaleTop, scaleBottom, false);
     }
 
     public method open(use self, width: i64, height: i64, title: Bytes) io {
@@ -286,11 +328,13 @@ export class PixelWindow {
 
     public method startTimer(use self, delayMillis: i64) -> i64 io {
         if (!self.active) { throw -9; }
+        (use self.presenter).select();
         return startWindowTimer(self.adapter, 16u8, delayMillis);
     }
 
     public method cancelTimer(use self, timerId: i64) io {
         if (!self.active) { throw -9; }
+        (use self.presenter).select();
         cancelWindowTimer(self.adapter, 17u8, timerId);
     }
 
@@ -319,10 +363,33 @@ export class PixelWindow {
         (use self).send(operation(12u8));
     }
 
+    public method hide(use self) io {
+        if (!self.active) { throw -9; }
+        if (!scopedWindowAdapter()) { throw -38; }
+        (use self).send(operation(26u8));
+    }
+
+    public method show(use self) io {
+        if (!self.active) { throw -9; }
+        if (!scopedWindowAdapter()) { throw -38; }
+        (use self).send(operation(27u8));
+    }
+
+    public method setSystemFrame(use self, systemFrame: bool) io {
+        if (!self.active) { throw -9; }
+        if (!scopedWindowAdapter()) { throw -38; }
+        const request = Buffer.bytes(2);
+        appendByte(use request, 28);
+        if (systemFrame) { appendByte(use request, 1); }
+        else { appendByte(use request, 0); }
+        (use self).send(freeze(give request));
+    }
+
     public method state(use self) -> PixelWindowState io {
         if (!self.active) { throw -9; }
         const request = operation(15u8);
         const response = Buffer.bytes(2);
+        (use self.presenter).select();
         const count = callBytes(self.adapter, request, 0, 1, use response, 2);
         if (count !== 2) { throw -5; }
         const reader = new BinaryReader(freeze(give response), true);
@@ -363,6 +430,7 @@ export class PixelWindow {
         if (!self.active) { throw -9; }
         const request = operation(9u8);
         const response = Buffer.bytes(65535);
+        (use self.presenter).select();
         callBytes(self.adapter, request, 0, 1, use response, 65535);
         return freeze(give response);
     }
@@ -380,6 +448,7 @@ export class PixelWindow {
     public method next(use self) -> GuiEvent io {
         if (!self.active) { throw -9; }
         clearBuffer(use self.eventResponse);
+        (use self.presenter).select();
         const count = callBytes(self.adapter, self.eventRequest, 0, 1,
             use self.eventResponse, eventPacketCapacity());
         if (count < 45 || count > eventPacketCapacity()) { throw -5; }
@@ -396,6 +465,7 @@ export class PixelWindow {
         if (timeoutMillis < 0 || timeoutMillis > 60000) { throw -22; }
         setBufferByte(use self.waitRequest, 1, timeoutMillis % 256);
         setBufferByte(use self.waitRequest, 2, timeoutMillis / 256);
+        (use self.presenter).select();
         if (!(use event).receive(self.adapter, use self.waitRequest)) { return false; }
         (use self).applyEvent(event.kind(), event.windowId(), event.surfaceWidth(), event.surfaceHeight(),
             event.scaleTop(), event.scaleBottom());
@@ -409,6 +479,7 @@ export class PixelWindow {
         const expected = self.physicalWidth * self.physicalHeight * 4;
         const response = Buffer.bytes(expected);
         const request = operation(4u8);
+        (use self.presenter).select();
         const count = callBytes(self.adapter, request, 0, 1,
             use response, expected);
         if (count !== expected) { throw -5; }
