@@ -1,0 +1,368 @@
+import { byteAt, byteLength } from "std/bytes";
+import { GraphemeBoundaries } from "std/grapheme";
+import { decodeUtf8 } from "std/string";
+import { clusterCaretX } from "./caret.aila";
+import { TextLayout, newPaintedRunFromStyle } from "./layout.aila";
+import { fontTextSlice } from "./shaping.aila";
+
+// Positions are 16.16 pen coordinates in the original shaped line. Byte and
+// glyph bounds cover whole clusters, including any cluster split by the range.
+record TextRangePart {
+    left: i64; right: i64; run: i64;
+    firstByte: i64; lastByte: i64; firstGlyph: i64; glyphCount: i64;
+    ownedFirstGlyph: i64; ownedGlyphCount: i64;
+    clipLeft: bool; clipRight: bool;
+}
+
+record RangeRun { firstByte: i64; lastByte: i64; first: i64; end: i64; rtl: bool; }
+record RangeCluster { firstByte: i64; lastByte: i64; left: i64; advance: i64; firstGlyph: i64; endGlyph: i64; }
+record RangeIndices { first: i64; end: i64; }
+
+function smaller(first: i64, second: i64) -> i64 {
+    if (first < second) { return first; }
+    return second;
+}
+
+function larger(first: i64, second: i64) -> i64 {
+    if (first > second) { return first; }
+    return second;
+}
+
+function scalarBoundary(source: Bytes, offset: i64) -> bool {
+    if (offset === byteLength(source)) { return true; }
+    const byte = byteAt(source, offset);
+    return byte < 128 || byte >= 192;
+}
+
+function appendPaintedRange(use target: TextLayout, view layout: TextLayout, part: TextRangePart,
+    origin: i64, byteOrigin: i64, paint: i64, owned: bool) {
+    let firstGlyph = part.firstGlyph;
+    let count = part.glyphCount;
+    if (owned) { firstGlyph = part.ownedFirstGlyph; count = part.ownedGlyphCount; }
+    if (count === 0) { return; }
+    const firstByte = larger(part.firstByte - byteOrigin, 0);
+    const lastByte = smaller(part.lastByte - byteOrigin, byteLength(target.content()));
+    const run = newPaintedRunFromStyle(view layout, part.run, firstByte, lastByte, count, paint);
+    (use run).setPenX(part.left - origin);
+    let index = firstGlyph;
+    while (index < firstGlyph + count) {
+        (use run).addGlyph(layout.glyphId(index), layout.glyphCluster(index) - byteOrigin,
+            layout.glyphX(index) - origin, layout.glyphY(index), layout.glyphAdvanceX(index), layout.glyphAdvanceY(index));
+        index = index + 1;
+    }
+    (use target).addRun(view run);
+}
+
+function paintedRangeLayout(view layout: TextLayout, part: TextRangePart, paint: i64, owned: bool) -> TextLayout {
+    if (!layout.ready() || layout.lineCount() !== 1 || part.run < 0 || part.run >= layout.runCount() || paint < 0) { throw -22; }
+    const width = part.right - part.left;
+    const first = layout.runFirstGlyph(part.run);
+    const end = first + layout.runGlyphCount(part.run);
+    if (part.firstGlyph < first || part.glyphCount < 0 || part.glyphCount > end - part.firstGlyph
+        || part.ownedFirstGlyph < part.firstGlyph || part.ownedGlyphCount < 0
+        || part.ownedGlyphCount > part.firstGlyph + part.glyphCount - part.ownedFirstGlyph
+        || part.firstByte < layout.runByteStart(part.run) || part.lastByte > layout.runByteEnd(part.run)
+        || part.firstByte > part.lastByte || width < 0) { throw -22; }
+    const result = new TextLayout(layout.content(), 1, part.glyphCount, 1);
+    appendPaintedRange(use result, view layout, part, part.left, 0, paint, owned);
+    (use result).addLine(part.firstByte, part.lastByte, 0, result.glyphCount(), layout.lineBaseline(0), width);
+    (use result).finish(width, layout.height());
+    return give result;
+}
+
+// Draw at the original line's origin plus part.left. Apply the requested
+// clip planes from part when a cluster belongs to more than one painted span.
+export function textRangeLayout(view layout: TextLayout, part: TextRangePart, paint: i64) -> TextLayout {
+    return paintedRangeLayout(view layout, part, paint, false);
+}
+
+export function ownedTextRangeLayout(view layout: TextLayout, part: TextRangePart, paint: i64) -> TextLayout {
+    return paintedRangeLayout(view layout, part, paint, true);
+}
+
+function appendIndexedRun(view layout: TextLayout, use clusters: List<RangeCluster>, run: i64) -> RangeRun {
+    const first = layout.runFirstGlyph(run);
+    const end = first + layout.runGlyphCount(run);
+    const lastByte = layout.runByteEnd(run);
+    const rtl = layout.runRightToLeft(run) || (first < end && layout.glyphCluster(first) > layout.glyphCluster(end - 1));
+    const firstCluster = clusters.length();
+    let glyph = first;
+    let step = 1;
+    let pen = layout.runPenX(run);
+    if (rtl) {
+        while (glyph < end) { pen = pen + layout.glyphAdvanceX(glyph); glyph = glyph + 1; }
+        glyph = end - 1;
+        step = -1;
+    }
+    while (glyph >= first && glyph < end) {
+        const firstByte = layout.glyphCluster(glyph);
+        let glyphFirst = glyph;
+        let glyphEnd = glyph + 1;
+        let advance = 0;
+        while (glyph >= first && glyph < end && layout.glyphCluster(glyph) === firstByte) {
+            if (layout.glyphAdvanceY(glyph) !== 0) { throw -22; }
+            advance = advance + layout.glyphAdvanceX(glyph);
+            glyphFirst = smaller(glyphFirst, glyph);
+            glyphEnd = larger(glyphEnd, glyph + 1);
+            glyph = glyph + step;
+        }
+        let nextByte = lastByte;
+        if (glyph >= first && glyph < end) { nextByte = layout.glyphCluster(glyph); }
+        if (nextByte <= firstByte || advance < 0) { throw -22; }
+        let left = pen;
+        if (rtl) { pen = pen - advance; left = pen; }
+        else { pen = pen + advance; }
+        (use clusters).append(RangeCluster { firstByte: firstByte, lastByte: nextByte, left: left,
+            advance: advance, firstGlyph: glyphFirst, endGlyph: glyphEnd });
+    }
+    return RangeRun { firstByte: layout.runByteStart(run), lastByte: lastByte,
+        first: firstCluster, end: clusters.length(), rtl: rtl };
+}
+
+function appendGraphemeStops(source: Bytes, use target: List<i64>) {
+    const decoded = decodeUtf8(source);
+    const boundaries = new GraphemeBoundaries(view decoded);
+    let index = 0;
+    while (index <= boundaries.count()) {
+        (use target).append(boundaries.at(index));
+        index = index + 1;
+    }
+}
+
+function appendIndexedRuns(view layout: TextLayout, use runs: List<RangeRun>, use clusters: List<RangeCluster>) {
+    let index = 0;
+    while (index < layout.runCount()) {
+        const run = appendIndexedRun(view layout, use clusters, index);
+        (use runs).append(run);
+        index = index + 1;
+    }
+}
+
+// Cache the logical cluster index of one finalized horizontal shaping result.
+// A different physical line or shaping result needs its own index.
+export class TextRangeMap {
+    source: Bytes;
+    graphemes: List<i64>;
+    runs: List<RangeRun>;
+    clusters: List<RangeCluster>;
+    byteLimit: i64;
+    runLimit: i64;
+    glyphLimit: i64;
+
+    init(view layout: TextLayout) {
+        if (layout.lineCount() !== 1) { throw -22; }
+        self.source = layout.content();
+        self.runLimit = layout.runCapacity();
+        self.glyphLimit = layout.glyphCapacity();
+        self.byteLimit = larger(byteLength(self.source), self.glyphLimit);
+        self.graphemes = new List<i64>(self.byteLimit + 1);
+        self.runs = new List<RangeRun>(self.runLimit);
+        self.clusters = new List<RangeCluster>(self.glyphLimit);
+        appendGraphemeStops(self.source, use self.graphemes);
+        appendIndexedRuns(view layout, use self.runs, use self.clusters);
+    }
+
+    public method reset(use self, view layout: TextLayout) -> bool {
+        const source = layout.content();
+        if (layout.lineCount() !== 1 || byteLength(source) > self.byteLimit
+            || layout.runCount() > self.runLimit || layout.glyphCount() > self.glyphLimit) { return false; }
+        (use self.graphemes).clear();
+        (use self.runs).clear();
+        (use self.clusters).clear();
+        try {
+            appendGraphemeStops(source, use self.graphemes);
+            appendIndexedRuns(view layout, use self.runs, use self.clusters);
+        } catch (error) {
+            (use self.graphemes).clear();
+            (use self.graphemes).append(0);
+            (use self.runs).clear();
+            (use self.clusters).clear();
+            self.source = Bytes("");
+            throw error;
+        }
+        self.source = source;
+        return true;
+    }
+
+    method graphemeAtOrAfter(view self, offset: i64) -> i64 {
+        let first = 0;
+        let last = self.graphemes.length() - 1;
+        while (first < last) {
+            const middle = first + (last - first) / 2;
+            if (self.graphemes.at(middle) < offset) { first = middle + 1; }
+            else { last = middle; }
+        }
+        return first;
+    }
+
+    method checkRange(view self, first: i64, last: i64) {
+        if (first < 0 || last < first || last > byteLength(self.source)
+            || !scalarBoundary(self.source, first) || !scalarBoundary(self.source, last)) { throw -22; }
+    }
+
+    method runAtOrAfter(view self, offset: i64, starts: bool) -> i64 {
+        let first = 0;
+        let end = self.runs.length();
+        while (first < end) {
+            const middle = first + (end - first) / 2;
+            const run = self.runs.at(middle);
+            let before = run.lastByte <= offset;
+            if (starts) { before = run.firstByte < offset; }
+            if (before) { first = middle + 1; }
+            else { end = middle; }
+        }
+        return first;
+    }
+
+    method clusterAtOrAfter(view self, run: RangeRun, offset: i64, starts: bool) -> i64 {
+        let first = run.first;
+        let end = run.end;
+        while (first < end) {
+            const middle = first + (end - first) / 2;
+            const cluster = self.clusters.at(middle);
+            let before = cluster.lastByte <= offset;
+            if (starts) { before = cluster.firstByte < offset; }
+            if (before) { first = middle + 1; }
+            else { end = middle; }
+        }
+        return first;
+    }
+
+    method edge(view self, cluster: RangeCluster, offset: i64, rtl: bool) -> i64 {
+        if (offset <= cluster.firstByte) {
+            if (rtl) { return cluster.left + cluster.advance; }
+            return cluster.left;
+        }
+        if (offset >= cluster.lastByte) {
+            if (!rtl) { return cluster.left + cluster.advance; }
+            return cluster.left;
+        }
+        const first = self.graphemeAtOrAfter(cluster.firstByte);
+        const last = self.graphemeAtOrAfter(cluster.lastByte);
+        return clusterCaretX(cluster.left, cluster.advance, first, last, self.graphemeAtOrAfter(offset), rtl);
+    }
+
+    method rangePart(view self, runIndex: i64, selected: RangeIndices, first: i64, last: i64) -> TextRangePart {
+        const run = self.runs.at(runIndex);
+        const head = self.clusters.at(selected.first);
+        const tail = self.clusters.at(selected.end - 1);
+        const leading = self.edge(head, first, run.rtl);
+        const trailing = self.edge(tail, last, run.rtl);
+        const glyphFirst = smaller(head.firstGlyph, tail.firstGlyph);
+        const glyphEnd = larger(head.endGlyph, tail.endGlyph);
+        let ownedFirst = glyphFirst;
+        let ownedEnd = glyphEnd;
+        const cutsFirst = first > head.firstByte;
+        const cutsLast = last < tail.lastByte;
+        if (cutsFirst) {
+            if (run.rtl) { ownedEnd = head.firstGlyph; }
+            else { ownedFirst = head.endGlyph; }
+        }
+        return TextRangePart { left: smaller(leading, trailing), right: larger(leading, trailing), run: runIndex,
+            firstByte: head.firstByte, lastByte: tail.lastByte, firstGlyph: glyphFirst, glyphCount: glyphEnd - glyphFirst,
+            ownedFirstGlyph: ownedFirst, ownedGlyphCount: ownedEnd - ownedFirst,
+            clipLeft: (cutsFirst && !run.rtl) || (cutsLast && run.rtl),
+            clipRight: (cutsLast && !run.rtl) || (cutsFirst && run.rtl) };
+    }
+
+    method partsFor(view self, first: i64, last: i64, owned: bool) -> List<TextRangePart> {
+        const firstRun = self.runAtOrAfter(first, false);
+        const endRun = self.runAtOrAfter(last, true);
+        const parts = new List<TextRangePart>(larger(0, endRun - firstRun));
+        if (first === last) { return give parts; }
+        let index = firstRun;
+        while (index < endRun) {
+            const run = self.runs.at(index);
+            const start = self.clusterAtOrAfter(run, first, owned);
+            const end = self.clusterAtOrAfter(run, last, true);
+            if (start < end) {
+                let left = first;
+                let right = last;
+                if (owned) {
+                    left = self.clusters.at(start).firstByte;
+                    right = self.clusters.at(end - 1).lastByte;
+                }
+                const part = self.rangePart(index, RangeIndices { first: start, end: end }, left, right);
+                (use parts).append(part);
+            }
+            index = index + 1;
+        }
+        return give parts;
+    }
+
+    // Caret widths divide a shared ligature at grapheme boundaries. A range
+    // may occupy several separate intervals in visual order.
+    public method parts(view self, first: i64, last: i64) -> List<TextRangePart> {
+        self.checkRange(first, last);
+        const start = self.graphemes.at(self.graphemeAtOrAfter(first));
+        const end = self.graphemes.at(self.graphemeAtOrAfter(last));
+        return self.partsFor(start, end, false);
+    }
+
+    method widthFor(view self, first: i64, last: i64, owned: bool) -> i64 {
+        if (first === last) { return 0; }
+        let index = self.runAtOrAfter(first, false);
+        const endRun = self.runAtOrAfter(last, true);
+        let width = 0;
+        while (index < endRun) {
+            const run = self.runs.at(index);
+            const start = self.clusterAtOrAfter(run, first, owned);
+            const end = self.clusterAtOrAfter(run, last, true);
+            if (start < end) {
+                const head = self.clusters.at(start);
+                const tail = self.clusters.at(end - 1);
+                let leading = first;
+                let trailing = last;
+                if (owned) { leading = head.firstByte; trailing = tail.lastByte; }
+                const from = self.edge(head, leading, run.rtl);
+                const to = self.edge(tail, trailing, run.rtl);
+                width = width + larger(from, to) - smaller(from, to);
+            }
+            index = index + 1;
+        }
+        return width;
+    }
+
+    public method width(view self, first: i64, last: i64) -> i64 {
+        self.checkRange(first, last);
+        const start = self.graphemes.at(self.graphemeAtOrAfter(first));
+        const end = self.graphemes.at(self.graphemeAtOrAfter(last));
+        return self.widthFor(start, end, false);
+    }
+
+    // CSS spans can give each glyph cluster a single owner at its first byte.
+    public method ownedWidth(view self, first: i64, last: i64) -> i64 {
+        self.checkRange(first, last);
+        return self.widthFor(first, last, true);
+    }
+
+    // The source is the corresponding shaped line. Glyph offsets are relative
+    // to the selected bytes and the leftmost occupied visual pen position.
+    public method ownedLayout(view self, view layout: TextLayout, first: i64, last: i64, paint: i64) -> TextLayout {
+        self.checkRange(first, last);
+        if (!layout.ready() || paint < 0 || layout.content() !== self.source
+            || layout.lineCount() !== 1 || layout.runCount() !== self.runs.length()) { throw -22; }
+        const parts = self.partsFor(first, last, true);
+        let origin = 0;
+        let count = 0;
+        let width = 0;
+        let index = 0;
+        if (parts.length() > 0) { origin = parts.at(0).left; }
+        while (index < parts.length()) {
+            const part = parts.at(index);
+            origin = smaller(origin, part.left);
+            count = count + part.glyphCount;
+            width = width + part.right - part.left;
+            index = index + 1;
+        }
+        const result = new TextLayout(fontTextSlice(self.source, first, last), parts.length(), count, 1);
+        index = 0;
+        while (index < parts.length()) {
+            appendPaintedRange(use result, view layout, parts.at(index), origin, first, paint, true);
+            index = index + 1;
+        }
+        (use result).addLine(0, last - first, 0, result.glyphCount(), layout.lineBaseline(0), width);
+        (use result).finish(width, layout.height());
+        return give result;
+    }
+}
