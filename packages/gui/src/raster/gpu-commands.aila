@@ -1,8 +1,9 @@
-import { appendByte, appendBufferRange, bufferByteAt, bufferBytes, bufferLength, clearBuffer, setBufferByte } from "std/bytes";
+import { appendByte, appendBufferRange, bufferByteAt, bufferBytes, bufferLength, clearBuffer, setBufferByte, setBufferI64 } from "std/bytes";
 import { Reader, Writer, readSome, writeAll } from "std/stream";
 import { GuiRect } from "../geometry.aila";
 import { FramePacketConsumer, RasterSurface, validFrameSize } from "./frame.aila";
 
+function localPrefix() -> i64 { return 17; }
 function commandLimit() -> i64 { return 65536; }
 function packetLimit() -> i64 { return 16 * 1024 * 1024; }
 function atlasMaskEdge() -> i64 { return 1024; }
@@ -14,6 +15,19 @@ function appendWord(use packet: Buffer<Byte>, value: i64) {
     appendByte(use packet, value / 256 % 256);
     appendByte(use packet, value / 65536 % 256);
     appendByte(use packet, value / 16777216);
+}
+
+function appendLocalPrefix(use packet: Buffer<Byte>) {
+    appendWord(use packet, 0);
+    appendWord(use packet, 0);
+    appendWord(use packet, 0);
+    appendWord(use packet, 0);
+    appendByte(use packet, 0);
+}
+
+function putShort(use packet: Buffer<Byte>, offset: i64, value: i64) {
+    setBufferByte(use packet, offset, value % 256);
+    setBufferByte(use packet, offset + 1, value / 256);
 }
 
 function packetWord(use packet: Buffer<Byte>, offset: i64) -> i64 {
@@ -42,7 +56,7 @@ export class GpuFrameCommands {
         if (!validFrameSize(width, height)) { throw -22; }
         self.pixelWidth = width;
         self.pixelHeight = height;
-        self.packet = Buffer.bytes(packetLimit() + 1);
+        self.packet = Buffer.bytes(packetLimit() + localPrefix());
         self.count = 0;
         self.complete = false;
         self.runLeft = 0;
@@ -65,7 +79,7 @@ export class GpuFrameCommands {
         self.runLeft = 0;
         self.runRight = 0;
         clearBuffer(use self.packet);
-        appendByte(use self.packet, 0);
+        appendLocalPrefix(use self.packet);
         appendWord(use self.packet, self.pixelWidth);
         appendWord(use self.packet, self.pixelHeight);
     }
@@ -112,7 +126,7 @@ export class GpuFrameCommands {
             || color < 0 || color > 4294967295) { throw -22; }
         if (self.count === 0 && (kind !== solidCommand() || x !== 0 || y !== 0 || width !== self.pixelWidth
             || height !== self.pixelHeight || color % 256 !== 255)) { throw -38; }
-        if (self.count >= commandLimit() || 24 + samples > packetLimit() + 1 - bufferLength(use self.packet)) { throw -28; }
+        if (self.count >= commandLimit() || 24 + samples > packetLimit() + localPrefix() - bufferLength(use self.packet)) { throw -28; }
         appendWord(use self.packet, kind);
         appendWord(use self.packet, x);
         appendWord(use self.packet, y);
@@ -171,20 +185,22 @@ export class GpuFrameCommands {
 
     public method packetBytes(use self) -> i64 {
         if (!self.complete) { throw -22; }
-        return bufferLength(use self.packet) - 1;
+        return bufferLength(use self.packet) - localPrefix();
     }
 
-    // The operation byte belongs to the window adapter and is not on the wire.
+    // The window request prefix is local. Worker files carry the GPU commands only.
     public method writePacket(use self, use output: Writer) -> i64 io {
         const bytes = (use self).packetBytes();
-        const written = writeAll(use output, use self.packet, 1, bytes);
+        const written = writeAll(use output, use self.packet, localPrefix(), bytes);
         if (written.error() !== 0) { throw written.error(); }
         return bytes;
     }
 
     method validatePacket(use self, end: i64) {
-        if (packetWord(use self.packet, 1) !== self.pixelWidth || packetWord(use self.packet, 5) !== self.pixelHeight) { throw -74; }
-        let offset = 9;
+        const prefix = localPrefix();
+        if (packetWord(use self.packet, prefix) !== self.pixelWidth
+            || packetWord(use self.packet, prefix + 4) !== self.pixelHeight) { throw -74; }
+        let offset = prefix + 8;
         let count = 0;
         while (offset < end) {
             if (end - offset < 24 || count >= commandLimit()) { throw -74; }
@@ -220,7 +236,7 @@ export class GpuFrameCommands {
         (use self).discard();
         (use self).setTextCaret(0, 0, 0, 0);
         if (length < 32 || length > packetLimit()) { throw -74; }
-        appendByte(use self.packet, 0);
+        appendLocalPrefix(use self.packet);
         try {
             let remaining = length;
             while (remaining > 0) {
@@ -228,7 +244,7 @@ export class GpuFrameCommands {
                 if (count === 0) { throw -61; }
                 remaining = remaining - count;
             }
-            (use self).validatePacket(length + 1);
+            (use self).validatePacket(length + localPrefix());
             self.complete = true;
         } catch (reason) {
             (use self).discard();
@@ -238,14 +254,25 @@ export class GpuFrameCommands {
 
     public method snapshot(use self) -> Bytes {
         if (!self.complete) { throw -22; }
-        return bufferBytes(use self.packet, 1, bufferLength(use self.packet) - 1);
+        return bufferBytes(use self.packet, localPrefix(), bufferLength(use self.packet) - localPrefix());
     }
 
     public method deliver(use self, command: u8, use target: FramePacketConsumer) io {
         if (!self.complete) { throw -22; }
-        const length = bufferLength(use self.packet);
+        const start = localPrefix() - 1;
+        setBufferByte(use self.packet, start, i64(command));
+        (use target).present(use self.packet, start, bufferLength(use self.packet) - start);
+    }
+
+    public method deliverTracked(use self, command: u8, presentation: i64, use target: FramePacketConsumer) io {
+        if (!self.complete || presentation <= 0) { throw -22; }
         setBufferByte(use self.packet, 0, i64(command));
-        (use target).present(use self.packet, 0, length);
+        setBufferI64(use self.packet, 1, presentation);
+        putShort(use self.packet, 9, self.caretLeft);
+        putShort(use self.packet, 11, self.caretTop);
+        putShort(use self.packet, 13, self.caretRight - self.caretLeft);
+        putShort(use self.packet, 15, self.caretBottom - self.caretTop);
+        (use target).present(use self.packet, 0, bufferLength(use self.packet));
     }
 }
 impl RasterSurface for GpuFrameCommands;

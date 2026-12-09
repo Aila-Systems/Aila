@@ -13,14 +13,15 @@ enum { WINDOW_OPEN = 1, WINDOW_PRESENT = 2, WINDOW_PUMP = 3,
     WINDOW_BEGIN_MOVE = 13, WINDOW_BEGIN_RESIZE = 14,
     WINDOW_STATE = 15, WINDOW_START_TIMER = 16, WINDOW_CANCEL_TIMER = 17,
     WINDOW_RESET_IME = 18, WINDOW_IME_CURSOR = 19,
-    WINDOW_GPU_ENABLE = 20, WINDOW_PRESENT_GPU = 21, WINDOW_WAIT_EVENT = 22 };
+    WINDOW_GPU_ENABLE = 20, WINDOW_PRESENT_GPU = 21, WINDOW_WAIT_EVENT = 22,
+    WINDOW_PRESENT_TRACKED_GPU = 23 };
 enum { EVENT_OPENED = 1, EVENT_RESIZED = 2, EVENT_POINTER_MOVE = 3,
     EVENT_POINTER_DOWN = 4, EVENT_POINTER_UP = 5, EVENT_KEY_DOWN = 6,
     EVENT_KEY_UP = 7, EVENT_TEXT_COMMITTED = 8, EVENT_CLOSE_REQUESTED = 9,
     EVENT_CLOSED = 10, EVENT_COMPOSITION_CHANGED = 11,
     EVENT_COMPOSITION_ENDED = 12, EVENT_FOCUS_ENTERED = 13,
     EVENT_FOCUS_LEFT = 14, EVENT_TIMER_FIRED = 15, EVENT_WHEEL = 16,
-    EVENT_GPU_LOST = 17 };
+    EVENT_GPU_LOST = 17, EVENT_GPU_PRESENTED = 18 };
 
 /* Error codes on the byte protocol are independent of the host CRT. */
 enum { WINDOW_NO_BUFFER = 105, WINDOW_GPU_UNAVAILABLE = 38 };
@@ -56,6 +57,11 @@ static inline uint32_t get_u32(const uint8_t *input)
 {
     return (uint32_t)input[0] | (uint32_t)input[1] << 8
         | (uint32_t)input[2] << 16 | (uint32_t)input[3] << 24;
+}
+
+static inline uint64_t get_u64(const uint8_t *input)
+{
+    return get_u32(input) | (uint64_t)get_u32(input + 4) << 32;
 }
 
 static inline void put_u32(uint8_t *output, uint32_t value)

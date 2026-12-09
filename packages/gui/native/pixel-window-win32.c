@@ -664,7 +664,8 @@ __declspec(dllexport) int64_t aila_bytes_v1(const uint8_t *input, size_t count,
         return wait_event(output, capacity, (int)timeout);
     }
     if (session.destroyed) return -CLOSED;
-    if ((input[0] == WINDOW_GPU_ENABLE && count == 1) || input[0] == WINDOW_PRESENT_GPU)
+    if ((input[0] == WINDOW_GPU_ENABLE && count == 1) || input[0] == WINDOW_PRESENT_GPU
+        || input[0] == WINDOW_PRESENT_TRACKED_GPU)
         return -WINDOW_GPU_UNAVAILABLE;
     if (input[0] == WINDOW_PRESENT) return present_window(input, count);
     if (input[0] == WINDOW_PUMP && count == 1) return pump_window();

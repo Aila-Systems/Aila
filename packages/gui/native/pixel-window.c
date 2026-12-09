@@ -135,6 +135,8 @@ typedef struct {
     uint8_t *packet;
     size_t capacity, length;
     uint32_t width, height;
+    uint64_t pending_id, drawn_id;
+    uint8_t pending_caret[9];
     int enabled, fresh;
 } WindowGpu;
 
@@ -152,6 +154,7 @@ static struct {
     uint16_t scale_top, scale_bottom;
     uint32_t device_scale;
     int accept_resize;
+    uint64_t last_gpu_presentation;
     int trace_presentation;
     int trace_memory;
     int32_t press_root_x, press_root_y;
@@ -321,10 +324,14 @@ static int load_gpu_api(void)
     return 0;
 }
 
+static int64_t set_ime_cursor(const uint8_t *input, size_t count);
+
 static void lose_gpu(void)
 {
     if (!session.gpu.enabled) return;
     session.gpu.enabled = 0;
+    session.gpu.pending_id = 0;
+    session.gpu.drawn_id = 0;
     if (!session.destroyed) {
         if (session.trace_presentation) fprintf(stderr, "AILA_GUI_GPU_LOST\n");
         queue_event((WindowEvent){ .kind = EVENT_GPU_LOST });
@@ -354,6 +361,14 @@ static int render_gpu(GtkWidget *area, void *context, void *data)
         fprintf(stderr, "AILA_GUI_MEMORY GPU %u %u %zu %zu %zu %zu %zu\n", width, height, gpu->capacity,
             stats.texture_bytes, stats.texture_upload_bytes, stats.vertex_bytes, stats.vertex_capacity_bytes);
     }
+    const uint64_t presentation = gpu->pending_id;
+    if (gpu->fresh) gpu->drawn_id = presentation;
+    if (gpu->fresh && presentation) {
+        queue_event((WindowEvent){ .kind = EVENT_GPU_PRESENTED,
+            .detail = (uint32_t)presentation, .modifiers = (uint32_t)(presentation >> 32) });
+        set_ime_cursor(gpu->pending_caret, sizeof(gpu->pending_caret));
+    }
+    gpu->pending_id = 0;
     gpu->fresh = 0;
     return 1;
 }
@@ -406,14 +421,20 @@ static int64_t enable_gpu(void)
     return 0;
 }
 
-static int64_t present_gpu(const uint8_t *packet, size_t length)
+static int64_t present_gpu(const uint8_t *packet, size_t length,
+    uint64_t presentation, const uint8_t *caret)
 {
     if (!session.window || session.destroyed) return -EBADF;
     WindowGpu *gpu = &session.gpu;
     if (!gpu->enabled || !gpu->area) return -WINDOW_GPU_UNAVAILABLE;
     if (length < 8 || length > 16u * 1024u * 1024u) return -EINVAL;
     const uint32_t width = get_u32(packet), height = get_u32(packet + 4);
-    if (width != session.width || height != session.height) return -EINVAL;
+    if (width != session.width || height != session.height) return presentation ? -ESTALE : -EINVAL;
+    if (presentation) {
+        if (presentation > INT64_MAX || presentation <= session.last_gpu_presentation
+            || (uint32_t)get_u16(caret) + get_u16(caret + 4) > width
+            || (uint32_t)get_u16(caret + 2) + get_u16(caret + 6) > height) return -EINVAL;
+    }
     if (length > gpu->capacity) {
         size_t capacity = gpu->capacity ? gpu->capacity : 4096;
         while (capacity < length) capacity *= 2;
@@ -427,6 +448,12 @@ static int64_t present_gpu(const uint8_t *packet, size_t length)
     gpu->width = width;
     gpu->height = height;
     gpu->fresh = 1;
+    gpu->pending_id = presentation;
+    if (presentation) {
+        session.last_gpu_presentation = presentation;
+        gpu->pending_caret[0] = WINDOW_IME_CURSOR;
+        memcpy(gpu->pending_caret + 1, caret, 8);
+    }
     gpu_api.show(gpu->area);
     gpu_api.queue_render(gpu->area);
     return 0;
@@ -486,6 +513,17 @@ static void on_resize(GtkWidget *window, void *allocation, void *data)
         || (uint64_t)width * height * device_scale * device_scale > 16777216) {
         session.events.overflow = 1;
         return;
+    }
+    if (session.accept_resize && (session.width != width * (uint32_t)device_scale
+        || session.height != height * (uint32_t)device_scale
+        || session.device_scale != (uint32_t)device_scale)) {
+        WindowGpu *gpu = &session.gpu;
+        if (gpu->pending_id) {
+            gpu->length = 0;
+            gpu->fresh = 0;
+            gpu->pending_id = 0;
+        }
+        gpu->drawn_id = 0;
     }
     session.device_scale = (uint32_t)device_scale;
     if (session.accept_resize) {
@@ -691,8 +729,11 @@ static int64_t dequeue_event(uint8_t *output, size_t capacity)
         if (!queue->length || queue->overflow) break;
         const WindowEvent *front = &queue->entries[queue->head];
         const WindowScale scale = window_scale(session.scale_top * session.device_scale, session.scale_bottom);
-        if (front->kind != EVENT_RESIZED || (front->surface_width == session.width
-            && front->surface_height == session.height && same_window_scale(front->scale, scale))) break;
+        const int stale_resize = front->kind == EVENT_RESIZED && (front->surface_width != session.width
+            || front->surface_height != session.height || !same_window_scale(front->scale, scale));
+        const int stale_gpu = front->kind == EVENT_GPU_PRESENTED && (session.destroyed || !session.gpu.enabled
+            || (front->detail | (uint64_t)front->modifiers << 32) != session.gpu.drawn_id);
+        if (!stale_resize && !stale_gpu) break;
         queue->head = (queue->head + 1) % 64;
         --queue->length;
     }
@@ -1078,7 +1119,11 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
     if (input[0] == WINDOW_OPEN) return open_window(input, count, output, capacity);
     if (input[0] == WINDOW_PRESENT) return present_window(input, count);
     if (input[0] == WINDOW_GPU_ENABLE && count == 1) return enable_gpu();
-    if (input[0] == WINDOW_PRESENT_GPU) return present_gpu(input + 1, count - 1);
+    if (input[0] == WINDOW_PRESENT_GPU) return present_gpu(input + 1, count - 1, 0, NULL);
+    if (input[0] == WINDOW_PRESENT_TRACKED_GPU) {
+        if (count < 17 || !get_u64(input + 1)) return -EINVAL;
+        return present_gpu(input + 17, count - 17, get_u64(input + 1), input + 9);
+    }
     if (input[0] == WINDOW_PUMP && count == 1) return pump_window();
     if (input[0] == WINDOW_CAPTURE && count == 1) return capture_window(output, capacity);
     if (input[0] == WINDOW_CLOSE && count == 1) return close_window();
