@@ -131,12 +131,15 @@ if (typeof document !== "undefined" && document.documentElement.dataset.ailaModu
     const closeForms = attachAilaForms(root, exports);
     const navigation = root.dataset.ailaNavigationModule ? await import(root.dataset.ailaNavigationModule) : null;
     const closeNavigation = navigation?.attachAilaNavigation(root, exports);
+    const data = root.dataset.ailaDataModule ? await import(root.dataset.ailaDataModule) : null;
+    const closeData = data?.attachAilaData(root, exports);
     window.addEventListener("pagehide", (event) => {
         if (event.persisted) return;
         closeActions();
         closeThemes();
         closeForms();
         closeNavigation?.();
+        closeData?.();
     });
     root.dataset.ailaReady = "true";
 }

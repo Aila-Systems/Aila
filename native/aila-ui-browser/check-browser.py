@@ -10,6 +10,7 @@ import urllib.request
 
 import websocket
 
+from check_data import check_data
 from check_navigation import check_navigation
 
 
@@ -153,6 +154,8 @@ def check_demo(page):
     check_themes(page)
     check_forms(page)
     check_navigation(page)
+    if page.evaluate("document.documentElement.hasAttribute('data-aila-data-module')"):
+        check_data(page)
 
 
 def check_themes(page):
