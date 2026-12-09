@@ -7,18 +7,42 @@ import select
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 from PIL import Image, ImageChops
 
 
+class Theme(NamedTuple):
+    name: str
+    header_x: int
+    modal_choice: tuple[int, int]
+    surface: str
+    panel: str
+    selection: str
+    focus: str
+
+
 THEMES = (
-    ("w7", 40, "f0f0f0"), ("w10-light", 113, "f0f0f0"),
-    ("w10-dark", 220, "1d1d1d"), ("w11-light", 319, "edf2fb"),
-    ("w11-dark", 431, "232836"), ("halo-light", 531, "e7ebf2"),
-    ("halo-dark", 630, "252831"), ("blue", 723, "eaf1f6"),
-    ("gtk4", 789, "f3f4f4"), ("kde", 849, "eaf0f4"), ("macos", 905, "f0f1f3"),
+    Theme("w7", 40, (889, 194), "f0f0f0", "ffffff", "c3e3fb", "3c7fb1"),
+    Theme("w10-light", 113, (958, 194), "f0f0f0", "ffffff", "cee7fb", "005ba1"),
+    Theme("w10-dark", 220, (1080, 194), "1d1d1d", "272727", "244e78", "86c3ff"),
+    Theme("w11-light", 319, (1175, 194), "edf2fb", "fcfdff", "d9e8ff", "235bc2"),
+    Theme("w11-dark", 431, (910, 220), "232836", "303647", "465e91", "86c3ff"),
+    Theme("halo-light", 531, (1010, 220), "e7ebf2", "ffffff", "d7e3f5", "3b5998"),
+    Theme("halo-dark", 630, (1126, 220), "252831", "303542", "435781", "86c3ff"),
+    Theme("blue", 723, (1210, 220), "eaf1f6", "ffffff", "dbe8f3", "245c94"),
+    Theme("gtk4", 789, (898, 249), "f3f4f4", "ffffff", "dceaff", "285dbb"),
+    Theme("kde", 849, (955, 249), "eaf0f4", "ffffff", "cceaf8", "12618f"),
+    Theme("macos", 905, (1022, 249), "f0f1f3", "fdfdfd", "d7e8ff", "135cbe"),
 )
 CLIPBOARD = Path(__file__).with_name("check-gui-clipboard.py")
+EXTRA_HEIGHT = 100
+CLIPBOARD_SENTINEL = "Unrelated clipboard"
+
+
+def tint(rgb):
+    return bytes(round(.52 * color + .48 * overlay) for color, overlay in
+                 zip(bytes.fromhex(rgb), (15, 23, 42))).hex()
 
 
 class GtkCatalog:
@@ -64,14 +88,43 @@ class GtkCatalog:
         self.key("ctrl+a")
         self.key(*(letter if letter != " " else "space" for letter in value))
 
+    def wait_field_focus(self):
+        bounds = (28, 252, 300, 275)
+        self.xdo("mousemove", 2193, 1492)
+        self.xdo("windowfocus", "--sync", self.window)
+        self.click(66, 264)
+        for _ in range(10):
+            image = self.capture("ordinary-focus")
+            if self.has_color(image, "3c7fb1", bounds):
+                return
+            time.sleep(.25)
+        for _ in range(8):
+            self.key("Tab")
+            for _ in range(3):
+                image = self.capture("ordinary-focus")
+                if self.has_color(image, "3c7fb1", bounds):
+                    return
+                time.sleep(.25)
+        raise AssertionError("name field never received keyboard focus")
+
     def expect_clipboard(self, expected):
-        with subprocess.Popen([sys.executable, "-B", str(CLIPBOARD), "--own", "Unrelated clipboard"],
-                              stdout=subprocess.PIPE, text=True) as owner:
+        environment = dict(os.environ, GDK_BACKEND="x11")
+        with subprocess.Popen([sys.executable, "-B", str(CLIPBOARD), "--own", CLIPBOARD_SENTINEL],
+                              stdout=subprocess.PIPE, text=True, env=environment) as owner:
             try:
                 ready, _, _ = select.select([owner.stdout], [], [], 5)
                 assert ready and owner.stdout.readline().strip() == "READY", "standalone clipboard owner"
                 self.key("ctrl+c")
-                subprocess.run([sys.executable, "-B", str(CLIPBOARD), expected], check=True, timeout=8)
+                deadline = time.monotonic() + 10
+                while True:
+                    actual = subprocess.check_output(
+                        [sys.executable, "-B", str(CLIPBOARD), "--read"], text=True, timeout=8, env=environment
+                    ).removesuffix("\n")
+                    if actual != CLIPBOARD_SENTINEL:
+                        assert actual == expected, (actual, expected)
+                        return
+                    assert time.monotonic() < deadline, ("clipboard stayed with test owner", expected)
+                    time.sleep(.20)
             finally:
                 owner.terminate()
 
@@ -102,6 +155,18 @@ class GtkCatalog:
     def crop(self, image, *edges):
         return image.crop(tuple(map(self.px, edges)))
 
+    def has_color(self, image, rgb, edges, tolerance=0):
+        crop = self.crop(image, *edges)
+        colors = crop.getcolors(crop.width * crop.height)
+        expected = tuple(bytes.fromhex(rgb))
+        return any(count >= self.px(7) and max(abs(a - b) for a, b in zip(actual, expected)) <= tolerance
+                   for count, actual in colors)
+
+    def has_error_border(self, image):
+        crop = self.crop(image, 665, 210, 1240, 465)
+        return any(count >= self.px(20) and red - green > 35 and red - blue > 35
+                   for count, (red, green, blue) in crop.getcolors(crop.width * crop.height))
+
     def wait_region(self, phase, expected, *edges, changed=False):
         baseline = self.crop(expected, *edges)
         deadline = time.monotonic() + 8
@@ -123,62 +188,92 @@ class GtkCatalog:
 
     def cycle(self):
         reference = self.wait_color("ready", 8, 151, "f0f0f0")
-        for theme, x, rgb in THEMES:
-            self.click(x, 82)
+        for theme in THEMES:
+            self.click(theme.header_x, 82)
             self.move(960, 104)
-            appearance = self.wait_color(theme, 8, 151, rgb, None if theme == "w7" else reference)
-            if theme != "w7":
+            appearance = self.wait_color(theme.name, 8, 151, theme.surface,
+                                         None if theme.name == "w7" else reference)
+            self.check_catalog_colors(theme, appearance)
+            if theme.name != "w7":
                 self.click(38, 82)
-                self.wait_color(f"{theme}-restored", 8, 151, "f0f0f0", appearance)
-            print(f"PASS GTK {self.scale}% {theme} with modeless popup and unsaved MDI card", flush=True)
+                self.wait_color(f"{theme.name}-restored", 8, 151, "f0f0f0", appearance)
+            print(f"PASS GTK {self.scale}% {theme.name} table selection, disabled control, validation and modeless popup",
+                  flush=True)
 
-    def check(self):
-        self.xdo("windowsize", "--sync", self.window, self.px(1300), self.px(880))
+    def check_catalog_colors(self, theme, image):
+        disabled = "f4f4f4" if theme.name == "w7" else theme.surface
+        assert self.has_error_border(image), (theme.name, "invalid field")
+        assert self.has_color(image, disabled, (212, 145, 275, 198)), (theme.name, "disabled button")
+        assert self.has_color(image, theme.selection, (310, 805, 730, 967)), (theme.name, "selected table row")
+        assert self.has_color(image, theme.selection, (34, 610, 415, 790)), (theme.name, "navigation selection")
+        assert self.color(image, 1277, 147) == tuple(bytes.fromhex(theme.panel)), (theme.name, "modeless panel")
+
+    def modal_cycle(self, original):
+        for theme in THEMES:
+            self.click(*theme.modal_choice)
+            self.move(960, 56)
+            image = self.wait_color(f"modal-{theme.name}", 8, 151, tint(theme.surface),
+                                    None if theme.name == "w7" else original)
+            assert self.has_color(image, theme.focus, (945, 151, 1100, 191)), (theme.name, "modal focus")
+            assert self.has_color(image, tint(theme.focus), (94, 411 + EXTRA_HEIGHT, 360, 663 + EXTRA_HEIGHT), 2), (
+                theme.name, "active MDI card behind modal"
+            )
+            assert self.color(image, 1264, 145) == tuple(bytes.fromhex(theme.panel)), (theme.name, "modal panel")
+            if theme.name != "w7":
+                self.click(889, 203)
+                self.move(960, 56)
+                self.wait_region(f"modal-{theme.name}-restored", original, 856, 92, 1276, 249)
+            print(f"PASS GTK {self.scale}% {theme.name} modal selector, focused action and visible MDI", flush=True)
+
+    def check(self, phase):
+        self.xdo("windowsize", "--sync", self.window, self.px(1300), self.px(880 + EXTRA_HEIGHT))
         self.xdo("windowfocus", "--sync", self.window)
         subprocess.run(["xset", "r", "off"], check=True, timeout=5)
         time.sleep(2)
         self.wait_color("startup", 8, 151, "f0f0f0")
-        self.draft(66, 264, "Ordinary draft")
+        self.wait_field_focus()
+        self.key("ctrl+a", *"Ordinary", "space", *"draft")
         self.key("ctrl+a")
         self.capture("ordinary-draft")
         self.expect_clipboard("Ordinary draft")
+        self.click(712, 264)
+        self.key("ctrl+a", "BackSpace")
+        self.click(690, 462)
+        self.click(650, 850)
         self.scroll_page(5)
         time.sleep(2)
-        self.click(87, 320)
-        self.drag(90, 430, 140, 452)
-        self.drag(401, 668, 351, 623)
-        self.click(141, 570)
-        self.draft(140, 502, "MDI draft")
+        self.click(87, 320 + EXTRA_HEIGHT)
+        self.drag(90, 430 + EXTRA_HEIGHT, 140, 452 + EXTRA_HEIGHT)
+        self.drag(401, 668 + EXTRA_HEIGHT, 351, 623 + EXTRA_HEIGHT)
+        self.click(141, 570 + EXTRA_HEIGHT)
+        self.draft(140, 502 + EXTRA_HEIGHT, "MDI draft")
         self.key("End", "shift+Left", "shift+Left", "shift+Left", "shift+Left", "shift+Left")
+        self.capture("mdi-edited")
         self.expect_clipboard("draft")
-        self.move(152, 590)
+        unscrolled = self.capture("workspace-unscrolled")
+        self.move(152, 590 + EXTRA_HEIGHT)
         self.xdo("click", 5)
-        time.sleep(.65)
         self.move(960, 104)
-        before = self.capture("workspace-before")
+        before = self.wait_region("workspace-before", unscrolled,
+                                  130, 570 + EXTRA_HEIGHT, 336, 617 + EXTRA_HEIGHT, changed=True)
         self.go_top()
-        self.cycle()
+        if phase == "main":
+            self.cycle()
         self.expect_clipboard("draft")
 
         self.scroll_page(5)
         self.move(960, 104)
-        self.wait_region("workspace-after", before, 28, 401, 539, 719)
-        self.click(1070, 137)
-        self.wait_color("modal-open", 8, 151, "848891")
-        self.key("Tab")
-        self.move(960, 56)
-        initial = self.wait_color("modal-w7-before", 1008, 160, "3c7fb1")
-        self.click(1090, 197)
-        self.move(960, 56)
-        dark = self.wait_color("modal-dark", 8, 151, "161a23")
-        assert self.color(initial, 1264, 97) != self.color(dark, 1264, 97)
-        self.click(888, 197)
-        self.move(960, 56)
-        self.wait_color("modal-w7-after", 8, 151, "848891")
-        self.wait_region("modal-w7-verified", initial, 856, 92, 1276, 249)
-        self.key("space")
-        self.move(960, 56)
-        self.wait_color("after-modal-cancel", 8, 151, "f0f0f0")
+        self.wait_region("workspace-after", before, 28, 401 + EXTRA_HEIGHT, 539, 719 + EXTRA_HEIGHT)
+        if phase == "modal":
+            self.click(1070, 137)
+            self.wait_color("modal-open", 8, 151, "848891")
+            self.key("Tab")
+            self.move(960, 56)
+            initial = self.wait_color("modal-w7-before", 1008, 160, "3c7fb1")
+            self.modal_cycle(initial)
+            self.key("space")
+            self.move(960, 56)
+            self.wait_color("after-modal-cancel", 8, 151, "f0f0f0")
         self.go_top()
         self.click(66, 264)
         self.key("ctrl+a")
@@ -196,7 +291,8 @@ class GtkCatalog:
 
 
 def main():
-    program, directory, factor = sys.argv[1:]
+    program, directory, factor, phase = sys.argv[1:]
+    assert phase in ("main", "modal"), phase
     work = Path(directory)
     work.mkdir()
     mode = "--window" if factor == "100" else "--window-150"
@@ -210,7 +306,7 @@ def main():
                 timeout=12, text=True,
             ).splitlines()
             assert len(window) == 1, window
-            GtkCatalog(process, window[0], work, int(factor)).check()
+            GtkCatalog(process, window[0], work, int(factor)).check(phase)
             assert process.wait(timeout=8) == 0
         finally:
             if process.poll() is None:

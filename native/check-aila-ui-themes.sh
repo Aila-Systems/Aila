@@ -15,6 +15,9 @@ else
     set -- -a
 fi
 for scale in 100 150; do
-    timeout 180s native/xvfb-gui.sh "$@" -s '-screen 0 2200x1500x24' \
-        python3 -B native/check-aila-ui-themes.py "$work/build/release/aila-ui-demo" "$work/$scale" "$scale"
+    for phase in main modal; do
+        timeout 240s native/xvfb-gui.sh "$@" -s '-screen 0 2200x1500x24' \
+            python3 -B native/check-aila-ui-themes.py "$work/build/release/aila-ui-demo" \
+            "$work/$scale-$phase" "$scale" "$phase"
+    done
 done
