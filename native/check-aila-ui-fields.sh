@@ -6,9 +6,12 @@ if [ "${1:-}" = --x11 ]; then
     program=$2
     work=$3
     scale=$4
+    layout=${5:-wide}
     mode=--check-window-fields
     if [ "$scale" = 150 ]; then mode=--check-window-fields-150; fi
-    resize_width=$((1300 * scale / 100))
+    width=1300
+    if [ "$layout" = narrow ]; then width=460; fi
+    resize_width=$((width * scale / 100))
     resize_height=$((880 * scale / 100))
 
     export GDK_BACKEND=x11 GDK_SCALE=1 LC_ALL=C.UTF-8
@@ -73,17 +76,17 @@ finally:
     x11.XCloseDisplay(display)
 PY
     }
-    click 66 264
+    if [ "$layout" = narrow ]; then keys Tab Tab; else click 66 264; fi
     keys ctrl+a
     mapped_keys 201 202 203 204 205 206 200
     keys e
     keys ctrl+a ctrl+c
-    click 65 313
+    if [ "$layout" = narrow ]; then keys Tab; else click 65 313; fi
     keys ctrl+v Return
     keys Tab
     sleep 2
     mapped_keys 207 208 209 202 210 211
-    keys Tab shift+Tab Tab space
+    keys Tab shift+Tab Tab space Tab Right Tab Right
     sleep 2
     import -window "$window" "$work/fields.png"
     keys Escape
@@ -102,9 +105,11 @@ mkdir -p target/aila-ui-work
 work=$(mktemp -d "$PWD/target/aila-ui-work/native-fields.XXXXXXXX")
 printf 'Aila UI native field evidence: %s\n' "$work"
 native/aila build --manifest-path examples/aila-ui-demo/aila.toml --release --target-dir "$work/build"
-for scale in 100 150; do
-    mkdir "$work/$scale"
-    printf 'GTK %s%%\n' "$scale"
-    native/xvfb-gui.sh -a -s '-screen 0 2200x1500x24' sh "$0" --x11 \
-        "$work/build/release/aila-ui-demo" "$work/$scale" "$scale"
+for layout in wide narrow; do
+    for scale in 100 150; do
+        mkdir "$work/$layout-$scale"
+        printf 'GTK %s%% %s\n' "$scale" "$layout"
+        native/xvfb-gui.sh -a -s '-screen 0 2200x1500x24' sh "$0" --x11 \
+            "$work/build/release/aila-ui-demo" "$work/$layout-$scale" "$scale" "$layout"
+    done
 done
