@@ -3,7 +3,8 @@ import { Directory, DirectoryContents, TemporaryDirectoryWork } from "std/direct
 import { EntryName, Path } from "std/path";
 import { CountryWindowLog } from "./window-log.aila";
 import { GpuFrameCommands, GuiEventKind, PixelFrame, PixelWindow, PixelWindowEvent, glyphCoverageCapacity, keyEvent, pointerEvent, writePngFrame } from "gui";
-import { WebScrollPaintControl, WebScrollPaintKey, WebScrollPaintLoop, webScrollViewport } from "web-engine";
+import { WebRetainedGpuControl, WebRetainedGpuKey, WebRetainedGpuLoop, WebRetainedGpuWorker,
+    WebScrollPaintControl, WebScrollPaintKey, WebScrollPaintLoop, webScrollViewport } from "web-engine";
 import { CountryScreen, CountryScrollSource, CountryWorkerSurface, DirectCountryScreen, InputResult, countryHeight, countryWidth, frameClock } from "./screen.aila";
 
 record Zoom { top: i64; bottom: i64; }
@@ -203,6 +204,9 @@ class CountryWindowMount {
     clickName: Bytes;
     frame: CountryWindowFrame;
     surface: CountryWorkerSurface;
+    paintKey: WebRetainedGpuKey;
+    paintFile: EntryName;
+    paintPath: Bytes;
     scrollKey: WebScrollPaintKey;
     scrollName: EntryName;
     scrollPath: Bytes;
@@ -245,6 +249,11 @@ class CountryWindowMount {
         const zoom = settings.zoom;
         self.frame = new CountryWindowFrame(pixels(countryWidth(), zoom), pixels(countryHeight(), zoom));
         self.surface = new CountryWorkerSurface(css, view directory);
+        self.paintKey = new WebRetainedGpuKey(0, 1);
+        const paint = new EntryName(Bytes("update.paint"));
+        const paintPath = directory.join(view paint);
+        self.paintFile = give paint;
+        self.paintPath = paintPath.bytes();
         self.scrollKey = new WebScrollPaintKey(0, -1, 0, webScrollViewport(1, 1, 1, 1, 1, 1));
         const name = new EntryName(Bytes("scroll.paint"));
         const path = directory.join(view name);
@@ -309,19 +318,28 @@ class CountryWindowMount {
         (use self).discardGpu();
     }
 
-    method fresh(use self, use directory: DirectoryContents, name: Bytes, started: i64, status: Bytes, input: InputResult) io {
-        (use self).supersedeGpu();
-        if (self.gpuEnabled && (use self).enqueueGpu(use directory)) {
-            self.pendingName = name;
-            self.pendingStarted = started;
-            self.pendingStatus = status;
-            self.pendingInput = input;
-            return;
-        }
-        if (self.settings.gpu) { (use self).discardGpu(); }
+    method rememberGpu(use self, name: Bytes, started: i64, status: Bytes, input: InputResult, retained: bool) {
+        self.pendingName = name;
+        self.pendingStarted = started;
+        self.pendingStatus = status;
+        self.pendingInput = input;
+        self.pendingRetained = retained;
+    }
+
+    method showCpu(use self, use directory: DirectoryContents, name: Bytes, started: i64, status: Bytes, input: InputResult) io {
         (use self.frame).present(view self.screen, use self.surface, use directory, use self.window,
             self.settings.checking, self.settings.timing);
         (use self).reportFresh(name, started, status, input);
+    }
+
+    method fresh(use self, use directory: DirectoryContents, name: Bytes, started: i64, status: Bytes, input: InputResult) io {
+        (use self).supersedeGpu();
+        if (self.gpuEnabled && (use self).enqueueGpu(use directory)) {
+            (use self).rememberGpu(name, started, status, input, false);
+            return;
+        }
+        if (self.settings.gpu) { (use self).discardGpu(); }
+        (use self).showCpu(use directory, name, started, status, input);
     }
 
     method acceptGpu(use self, request: i64) -> WindowStep io {
@@ -357,7 +375,11 @@ class CountryWindowMount {
         self.pixelWidth = self.window.surfaceWidth();
         self.pixelHeight = self.window.surfaceHeight();
         self.gpuEnabled = self.settings.gpu;
-        (use self).fresh(use directory, Bytes("ready"), started, Bytes("READY"), InputResult.Ignored);
+        if (reopen && self.gpuEnabled) {
+            (use self).showCpu(use directory, Bytes("ready"), started, Bytes("READY"), InputResult.Ignored);
+        } else {
+            (use self).fresh(use directory, Bytes("ready"), started, Bytes("READY"), InputResult.Ignored);
+        }
     }
 
     public method close(use self) io {
@@ -465,7 +487,52 @@ class CountryWindowMount {
 
     public method drawInput(use self, use directory: DirectoryContents) io {
         (use self).fresh(use directory, self.paintName, self.paintAt, Bytes(""), self.paintInput);
+        self.awaiting = false;
         self.next = WindowStep.Continue;
+    }
+
+    public method prepareUpdates(use self, use key: WebRetainedGpuKey) {
+        (use self.paintKey).setDocument(self.screen.identity(), 1);
+        (use self.paintKey).setViewport(self.width, self.height, self.pixelWidth, self.pixelHeight,
+            self.scaleTop, self.scaleBottom);
+        (use key).copyFrom(view self.paintKey);
+    }
+
+    method queueUpdate(use self, use frames: WebRetainedGpuControl, use directory: DirectoryContents) -> bool io {
+        (use self).supersedeGpu();
+        (use self.gpuCommands).resize(self.pixelWidth, self.pixelHeight);
+        let request = 0;
+        try {
+            (use self.surface).prepareFrame(self.width, self.height, self.pixelWidth, self.pixelHeight,
+                self.scaleTop, self.scaleBottom);
+            request = (use self.surface).stageUpdatedGpu(use frames, view self.paintKey, use self.gpuCommands, self.paintPath);
+            (use directory).unlink(view self.paintFile);
+        } catch (reason) { (use self).discardGpu(); return false; }
+        if (!(use self).queueGpu(request)) {
+            (use self).discardGpu();
+            self.gpuEnabled = false;
+            return false;
+        }
+        (use self).rememberGpu(self.paintName, self.paintAt, Bytes(""), self.paintInput, true);
+        self.awaiting = false;
+        self.next = WindowStep.Continue;
+        return true;
+    }
+
+    public method runRetained(use self, use frames: WebRetainedGpuControl, use directory: DirectoryContents) -> i64 io {
+        while (frames.remaining() > 0) {
+            if (self.next === WindowStep.Wheel) {
+                self.paintName = self.wheelName;
+                self.paintAt = self.wheelAt;
+                self.paintInput = InputResult.DefaultAction;
+                self.next = WindowStep.Draw;
+            }
+            if (self.next !== WindowStep.Draw || !(use self).queueUpdate(use frames, use directory)) { return 0; }
+            if (frames.remaining() === 0) { return 0; }
+            const deadline = frameClock(true) + scrollIdleMillis();
+            while (self.next === WindowStep.Continue) { self.next = (use self).step(use directory, deadline); }
+        }
+        return 0;
     }
 
     method reportWheel(use self) io {
@@ -505,11 +572,7 @@ class CountryWindowMount {
             const request = (use self.surface).readRetainedGpu(use self.gpuCommands, self.scrollPath, bytes);
             (use directory).unlink(view self.scrollName);
             if ((use self).queueGpu(request)) {
-                self.pendingRetained = true;
-                self.pendingName = self.wheelName;
-                self.pendingStarted = self.wheelAt;
-                self.pendingStatus = Bytes("");
-                self.pendingInput = InputResult.DefaultAction;
+                (use self).rememberGpu(self.wheelName, self.wheelAt, Bytes(""), InputResult.DefaultAction, true);
                 self.awaiting = false;
                 return;
             }
@@ -541,6 +604,7 @@ class CountryWindowMount {
     public method dispose(use self) io { (use self.surface).dispose(); }
 }
 impl WebScrollPaintLoop for CountryWindowMount;
+impl WebRetainedGpuLoop for CountryWindowMount;
 
 class CountryWindowRun {
     settings: WindowSettings;
@@ -553,8 +617,11 @@ class CountryWindowRun {
         const workspace = root.join(view name);
         const scrollName = new EntryName(Bytes("scroll.paint"));
         const scrollCache = new EntryName(Bytes("scroll.styles"));
+        const paintName = new EntryName(Bytes("update.paint"));
         const mount = new CountryWindowMount(self.settings, self.css, view workspace);
         const scroll = new CountryScrollSource(self.css);
+        const paint = new WebRetainedGpuWorker();
+        const paintKey = new WebRetainedGpuKey(0, 1);
         let reopen: bool = false;
         try {
             while (true) {
@@ -562,7 +629,12 @@ class CountryWindowRun {
                 (use mount).walk(use directory);
                 while (mount.nextStep() !== WindowStep.Exit && mount.nextStep() !== WindowStep.Reopen) {
                     if (mount.nextStep() === WindowStep.Draw) {
-                        (use mount).drawInput(use directory);
+                        if (mount.wantsGpu()) {
+                            (use mount).prepareUpdates(use paintKey);
+                            try { (use paint).withPrepared(use directory, view workspace, view paintName, view paintKey, use mount); }
+                            catch (reason) { if (mount.nextStep() !== WindowStep.Draw) { throw reason; } }
+                        }
+                        if (mount.nextStep() === WindowStep.Draw) { (use mount).drawInput(use directory); }
                     } else if (mount.nextStep() === WindowStep.Wheel) {
                         try {
                             (use mount).prepareScroll(use scroll);
@@ -582,10 +654,12 @@ class CountryWindowRun {
             (use mount).close();
             (use mount).dispose();
             (use scroll).dispose();
+            (use paint).dispose();
             throw reason;
         }
         (use mount).dispose();
         (use scroll).dispose();
+        (use paint).dispose();
     }
 }
 impl TemporaryDirectoryWork for CountryWindowRun;

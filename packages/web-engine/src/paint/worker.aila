@@ -1,11 +1,14 @@
 import { BinaryWriter } from "std/binary";
-import { bufferI64, clearBuffer, close } from "std/bytes";
+import { bufferI64, clearBuffer, close, openRead } from "std/bytes";
+import { Directory, DirectoryContents } from "std/directory";
 import { JobQueue, JobReceiver, JobSender } from "std/job-queue";
+import { EntryName, Path } from "std/path";
 import { FileWriter } from "std/stream";
 import { monotonicMillis } from "std/time";
-import { FontPacketRelay, GpuFrameCommands, PixelFrame } from "gui";
+import { FontPacketRelay, GpuFrameCommands, PixelFrame, Scene, SceneRasterizer } from "gui";
 import { DomDocument, HtmlDocument, domSnapshotLimits, readHtmlDocumentSnapshot } from "../dom/document.aila";
 import { WebBlockLayout } from "../layout/block.aila";
+import { WebFontMeasurer } from "../layout/fonts.aila";
 import { WebInlineLines } from "../layout/inline.aila";
 import { finiteLayoutValue } from "../layout/lengths.aila";
 import { LayoutInputReader, LayoutWorkerInput, WorkerLayoutIdentity, layoutInputDomCapacity, layoutInputNodeLimit } from "../layout/worker-input.aila";
@@ -57,13 +60,60 @@ function placeScroll(use layout: WebBlockLayout, view document: HtmlDocument, jo
     return layout.scrollOffset(job.scrollNode).y;
 }
 
+protocol PaintTarget {
+    method rasterize(use self, use raster: SceneRasterizer, view scene: Scene, job: PaintJob) io;
+    method seal(use self, use output: FileWriter, view painter: WebScenePainter,
+        view identity: WorkerLayoutIdentity, request: i64) -> i64 io;
+}
+
+class CpuPaintTarget {
+    frame: PixelFrame;
+    writer: WebPaintFrameWriter;
+
+    init(job: PaintJob) {
+        self.frame = new PixelFrame(job.pixelWidth, job.pixelHeight);
+        self.writer = new WebPaintFrameWriter(job.hitCapacity);
+    }
+
+    public method rasterize(use self, use raster: SceneRasterizer, view scene: Scene, job: PaintJob) io {
+        (use self.frame).trackRgbaExtent();
+        (use raster).drawInto(view scene, use self.frame, job.width, job.height, job.scaleTop, job.scaleBottom);
+    }
+
+    public method seal(use self, use output: FileWriter, view painter: WebScenePainter,
+        view identity: WorkerLayoutIdentity, request: i64) -> i64 io {
+        return (use self.writer).write(use output, use self.frame, view painter, view identity, request);
+    }
+}
+impl PaintTarget for CpuPaintTarget;
+
+class GpuPaintTarget {
+    frame: GpuFrameCommands;
+    writer: WebPaintGpuFrameWriter;
+
+    init(job: PaintJob) {
+        self.frame = new GpuFrameCommands(job.pixelWidth, job.pixelHeight);
+        self.writer = new WebPaintGpuFrameWriter(job.hitCapacity);
+    }
+
+    public method rasterize(use self, use raster: SceneRasterizer, view scene: Scene, job: PaintJob) io {
+        if (!(use raster).drawCommands(view scene, use self.frame, job.width, job.height, job.scaleTop, job.scaleBottom)) { throw -95; }
+    }
+
+    public method seal(use self, use output: FileWriter, view painter: WebScenePainter,
+        view identity: WorkerLayoutIdentity, request: i64) -> i64 io {
+        return (use self.writer).write(use output, use self.frame, view painter, view identity, request);
+    }
+}
+impl PaintTarget for GpuPaintTarget;
+
 function paintDocument(view document: HtmlDocument, css: Bytes, generations: Bytes,
-    job: PaintJob, use output: FileWriter) -> PaintOutcome {
+    job: PaintJob, use output: FileWriter, use fonts: WebFontMeasurer, use raster: SceneRasterizer,
+    use target: PaintTarget) -> PaintOutcome {
     const layoutStart = monotonicMillis();
     const nodes = document.count();
     const layout = new WebBlockLayout(nodes);
     const lines = new WebInlineLines(job.fragments);
-    const fonts = newPaintMeasurer(job.fontRequests, job.fontReplies);
     const styles = preparePaintLayout(view document, css, job.width, job.height, use layout, use lines, use fonts);
     const scrollY = placeScroll(use layout, view document, job);
     const layoutEnd = monotonicMillis();
@@ -71,28 +121,16 @@ function paintDocument(view document: HtmlDocument, css: Bytes, generations: Byt
     const scene = newPaintScene(job.fragments);
     (use painter).compose(use scene, use fonts, view document, view styles, view layout, view lines);
     const sceneEnd = monotonicMillis();
-    const raster = newPaintRasterizer(job.fontRequests, job.fontReplies);
     const identity = new WorkerLayoutIdentity(job.epoch, job.revision, nodes, generations);
-    if (job.gpu) {
-        const frame = new GpuFrameCommands(job.pixelWidth, job.pixelHeight);
-        if (!(use raster).drawCommands(view scene, use frame, job.width, job.height, job.scaleTop, job.scaleBottom)) { throw -95; }
-        const rasterEnd = monotonicMillis();
-        const writer = new WebPaintGpuFrameWriter(job.hitCapacity);
-        const bytes = (use writer).write(use output, use frame, view painter, view identity, job.id);
-        return PaintOutcome { bytes: bytes, scrollY: scrollY, layoutMillis: layoutEnd - layoutStart,
-            sceneMillis: sceneEnd - layoutEnd, rasterMillis: rasterEnd - sceneEnd };
-    }
-    const frame = new PixelFrame(job.pixelWidth, job.pixelHeight);
-    (use frame).trackRgbaExtent();
-    (use raster).drawInto(view scene, use frame, job.width, job.height, job.scaleTop, job.scaleBottom);
+    (use target).rasterize(use raster, view scene, job);
     const rasterEnd = monotonicMillis();
-    const writer = new WebPaintFrameWriter(job.hitCapacity);
-    const bytes = (use writer).write(use output, use frame, view painter, view identity, job.id);
+    const bytes = (use target).seal(use output, view painter, view identity, job.id);
     return PaintOutcome { bytes: bytes, scrollY: scrollY, layoutMillis: layoutEnd - layoutStart,
         sceneMillis: sceneEnd - layoutEnd, rasterMillis: rasterEnd - sceneEnd };
 }
 
-function paintInput(job: PaintJob, take file: File) -> PaintOutcome {
+function paintInput(job: PaintJob, take file: File, use fonts: WebFontMeasurer, use raster: SceneRasterizer,
+    use target: PaintTarget) -> PaintOutcome {
     const output = new FileWriter(give file);
     try {
         const limits = domSnapshotLimits(layoutInputNodeLimit(), 65536, 1048576, layoutInputDomCapacity());
@@ -101,7 +139,7 @@ function paintInput(job: PaintJob, take file: File) -> PaintOutcome {
         if (document.styleRevision() !== job.revision) { throw -116; }
         const css = (use input).readCss(job.cssBytes, layoutInputDomCapacity());
         const generations = (use input).readIdentity(job.identityBytes, job.epoch, job.revision, document.count());
-        const outcome = paintDocument(view document, css, generations, job, use output);
+        const outcome = paintDocument(view document, css, generations, job, use output, use fonts, use raster, use target);
         checkStatus((use output).close());
         return outcome;
     } catch (error) {
@@ -110,11 +148,8 @@ function paintInput(job: PaintJob, take file: File) -> PaintOutcome {
     }
 }
 
-function paintTask(take output: File, bootstrap: i64) -> i64 {
-    const receiver = new JobReceiver(bootstrap);
-    const input = Buffer.bytes(bootstrapSize());
-    if (receiver.tryReceive(use input) !== bootstrapSize()) { return -74; }
-    const job = PaintJob { queue: bufferI64(use input, 0), domBytes: bufferI64(use input, 8),
+function readPaintJob(use input: Buffer<Byte>) -> PaintJob {
+    return PaintJob { queue: bufferI64(use input, 0), domBytes: bufferI64(use input, 8),
         cssBytes: bufferI64(use input, 16), identityBytes: bufferI64(use input, 24), epoch: bufferI64(use input, 32),
         revision: bufferI64(use input, 40), id: bufferI64(use input, 48), width: bufferI64(use input, 56),
         height: bufferI64(use input, 64), pixelWidth: bufferI64(use input, 72), pixelHeight: bufferI64(use input, 80),
@@ -122,10 +157,14 @@ function paintTask(take output: File, bootstrap: i64) -> i64 {
         scrollY: f64FromBits(bufferI64(use input, 112)), reveal: bufferI64(use input, 120), heading: bufferI64(use input, 128),
         fontRequests: bufferI64(use input, 136), fontReplies: bufferI64(use input, 144), completion: bufferI64(use input, 152),
         fragments: bufferI64(use input, 160), hitCapacity: bufferI64(use input, 168), gpu: bufferI64(use input, 176) === 1 };
-    let result = PaintOutcome { bytes: -5, scrollY: 0.0, layoutMillis: 0, sceneMillis: 0, rasterMillis: 0 };
-    try { result = paintInput(job, give output); }
-    catch (error) { result = PaintOutcome { bytes: error, scrollY: 0.0, layoutMillis: 0, sceneMillis: 0, rasterMillis: 0 }; }
-    const done = Buffer.bytes(completionSize());
+}
+
+function failedPaint(reason: i64) -> PaintOutcome {
+    return PaintOutcome { bytes: reason, scrollY: 0.0, layoutMillis: 0, sceneMillis: 0, rasterMillis: 0 };
+}
+
+function sendPaintResult(job: PaintJob, result: PaintOutcome, use done: Buffer<Byte>) {
+    clearBuffer(use done);
     const binary = new BinaryWriter(true);
     (view binary).writeI64(use done, job.id);
     (view binary).writeI64(use done, job.revision);
@@ -136,7 +175,96 @@ function paintTask(take output: File, bootstrap: i64) -> i64 {
     (view binary).writeI64(use done, result.rasterMillis);
     const sender = new JobSender(job.completion, 1);
     checkStatus((use sender).trySendFrom(use done));
+}
+
+function paintSingle(job: PaintJob, take output: File) -> PaintOutcome {
+    const fonts = newPaintMeasurer(job.fontRequests, job.fontReplies);
+    const raster = newPaintRasterizer(job.fontRequests, job.fontReplies);
+    if (job.gpu) {
+        const target = new GpuPaintTarget(job);
+        return paintInput(job, give output, use fonts, use raster, use target);
+    }
+    const target = new CpuPaintTarget(job);
+    return paintInput(job, give output, use fonts, use raster, use target);
+}
+
+function paintTask(take output: File, bootstrap: i64) -> i64 {
+    const receiver = new JobReceiver(bootstrap);
+    const input = Buffer.bytes(bootstrapSize());
+    if (receiver.tryReceive(use input) !== bootstrapSize()) { return -74; }
+    const job = readPaintJob(use input);
+    let result = failedPaint(-5);
+    try { result = paintSingle(job, give output); }
+    catch (error) { result = failedPaint(error); }
+    const done = Buffer.bytes(completionSize());
+    sendPaintResult(job, result, use done);
     return result.bytes;
+}
+
+// Document revisions may advance inside the lease. A document replacement,
+// viewport change, or font environment change requires a new lease.
+export class WebRetainedGpuKey {
+    documentEpoch: i64;
+    fontRevision: i64;
+    width: i64;
+    height: i64;
+    pixelWidth: i64;
+    pixelHeight: i64;
+    scaleTop: i64;
+    scaleBottom: i64;
+
+    init(epoch: i64, fontRevision: i64) {
+        self.documentEpoch = epoch;
+        self.fontRevision = fontRevision;
+        self.width = 0;
+        self.height = 0;
+        self.pixelWidth = 0;
+        self.pixelHeight = 0;
+        self.scaleTop = 1;
+        self.scaleBottom = 1;
+    }
+
+    public method setDocument(use self, epoch: i64, fontRevision: i64) {
+        self.documentEpoch = epoch;
+        self.fontRevision = fontRevision;
+    }
+
+    public method setViewport(use self, width: i64, height: i64, pixelWidth: i64, pixelHeight: i64, top: i64, bottom: i64) {
+        self.width = width;
+        self.height = height;
+        self.pixelWidth = pixelWidth;
+        self.pixelHeight = pixelHeight;
+        self.scaleTop = top;
+        self.scaleBottom = bottom;
+    }
+
+    public method epoch(view self) -> i64 { return self.documentEpoch; }
+    public method valid(view self) -> bool {
+        return self.documentEpoch > 0 && self.fontRevision >= 0 && self.width > 0 && self.height > 0
+            && self.pixelWidth > 0 && self.pixelHeight > 0 && self.scaleTop > 0 && self.scaleBottom > 0;
+    }
+
+    public method matchesViewport(view self, width: i64, height: i64, pixelWidth: i64, pixelHeight: i64,
+        top: i64, bottom: i64) -> bool {
+        return self.width === width && self.height === height && self.pixelWidth === pixelWidth
+            && self.pixelHeight === pixelHeight && self.scaleTop === top && self.scaleBottom === bottom;
+    }
+
+    public method matches(view self, view other: WebRetainedGpuKey) -> bool {
+        return self.documentEpoch === other.documentEpoch && self.fontRevision === other.fontRevision
+            && (view self).matchesViewport(other.width, other.height, other.pixelWidth, other.pixelHeight,
+                other.scaleTop, other.scaleBottom);
+    }
+
+    public method copyFrom(use self, view other: WebRetainedGpuKey) {
+        (use self).setDocument(other.documentEpoch, other.fontRevision);
+        (use self).setViewport(other.width, other.height, other.pixelWidth, other.pixelHeight, other.scaleTop, other.scaleBottom);
+    }
+}
+
+protocol RetainedPaintExchange {
+    method send(use self, use request: Buffer<Byte>) io;
+    method waitForFrame(use self, use input: LayoutWorkerInput, id: i64, revision: i64) -> i64 io;
 }
 
 // Reuse transport storage in the owner. CSS, layout, and paint working
@@ -165,6 +293,7 @@ export class WebPaintWorker {
     heading: i64;
     fragments: i64;
     hitCapacity: i64;
+    stagedNodes: i64;
     disposed: bool;
 
     init(cssCapacity: i64, fragments: i64, hitCapacity: i64) {
@@ -205,6 +334,7 @@ export class WebPaintWorker {
         self.heading = -1;
         self.fragments = fragments;
         self.hitCapacity = hitCapacity;
+        self.stagedNodes = 0;
         self.disposed = false;
     }
 
@@ -214,6 +344,7 @@ export class WebPaintWorker {
         (use self.input).stageLive(view document, css, epoch);
         self.epoch = epoch;
         self.revision = document.styleRevision();
+        self.stagedNodes = document.count();
     }
 
     public method viewport(use self, width: i64, height: i64, pixelWidth: i64, pixelHeight: i64, top: i64, bottom: i64) {
@@ -234,10 +365,9 @@ export class WebPaintWorker {
         self.heading = heading;
     }
 
-    method begin(use self, id: i64, gpu: bool) io {
+    method packRequest(use self, id: i64, gpu: bool, requests: i64, replies: i64, completion: i64) io {
         if (id < 0 || self.epoch <= 0 || self.width < 1) { throw -22; }
         clearBuffer(use self.request);
-        clearBuffer(use self.result);
         (view self.binary).writeI64(use self.request, (use self.input).begin(self.revision));
         (view self.binary).writeI64(use self.request, (use self.input).domLength());
         (view self.binary).writeI64(use self.request, (use self.input).cssLength());
@@ -255,15 +385,36 @@ export class WebPaintWorker {
         (view self.binary).writeI64(use self.request, f64Bits(self.scrollY));
         (view self.binary).writeI64(use self.request, self.reveal);
         (view self.binary).writeI64(use self.request, self.heading);
-        (view self.binary).writeI64(use self.request, self.fonts.requestId());
-        (view self.binary).writeI64(use self.request, self.fonts.replyId());
-        (view self.binary).writeI64(use self.request, self.completion.id());
+        (view self.binary).writeI64(use self.request, requests);
+        (view self.binary).writeI64(use self.request, replies);
+        (view self.binary).writeI64(use self.request, completion);
         (view self.binary).writeI64(use self.request, self.fragments);
         (view self.binary).writeI64(use self.request, self.hitCapacity);
         let mode = 0;
         if (gpu) { mode = 1; }
         (view self.binary).writeI64(use self.request, mode);
+    }
+
+    method begin(use self, id: i64, gpu: bool) io {
+        clearBuffer(use self.result);
+        (use self).packRequest(id, gpu, self.fonts.requestId(), self.fonts.replyId(), self.completion.id());
         checkStatus((use self.sendBootstrap).trySendFrom(use self.request));
+    }
+
+    public method exchangeRetained(use self, use exchange: RetainedPaintExchange,
+        id: i64, requests: i64, replies: i64, completion: i64) -> i64 io {
+        let bytes = 0;
+        try {
+            (use self).packRequest(id, true, requests, replies, completion);
+            (use exchange).send(use self.request);
+            bytes = (use exchange).waitForFrame(use self.input, id, self.revision);
+        } catch (reason) {
+            (use self.input).cancel();
+            (use self.input).reset();
+            throw reason;
+        }
+        (use self.input).reset();
+        return bytes;
     }
 
     method waitForResult(use self) io {
@@ -338,12 +489,391 @@ export class WebPaintWorker {
     public method sceneTime(use self) -> i64 { return bufferI64(use self.result, 40); }
     public method rasterTime(use self) -> i64 { return bufferI64(use self.result, 48); }
 
+    // Retention accumulates per-frame layout allocations until the task joins.
+    // Limit it to desktop frames and modest documents. Larger pages can use a
+    // one-shot worker, which releases those allocations after each frame.
+    public method fitsRetainedInput(use self) -> bool {
+        return self.stagedNodes <= 2048 && self.fragments <= 1024 && self.hitCapacity <= 1048576
+            && self.pixelWidth <= 3840 && self.pixelHeight <= 2160
+            && (use self.input).domLength() <= 524288 && (use self.input).cssLength() <= 524288;
+    }
+
+    public method retainedRevision(view self) -> i64 { return self.revision; }
+    public method retainedHitCapacity(view self) -> i64 { return self.hitCapacity; }
+    public method retainedFragments(view self) -> i64 { return self.fragments; }
+
+    public method matchesRetainedKey(view self, view key: WebRetainedGpuKey) -> bool {
+        return !self.disposed && self.epoch === key.epoch()
+            && key.matchesViewport(self.width, self.height, self.pixelWidth, self.pixelHeight, self.scaleTop, self.scaleBottom);
+    }
+
     public method dispose(use self) io {
         if (self.disposed) { return; }
         (use self.input).dispose();
         (use self.fonts).dispose();
         disposeQueue(use self.bootstrap);
         disposeQueue(use self.completion);
+        self.disposed = true;
+    }
+}
+
+function retainedFrameLimit() -> i64 { return 12; }
+
+export protocol WebRetainedGpuControl {
+    method remaining(view self) -> i64;
+    method render(use self, use prepared: WebPaintWorker, view key: WebRetainedGpuKey, id: i64) -> i64 io;
+    method scrollPosition(use self) -> f64;
+    method layoutTime(use self) -> i64;
+    method sceneTime(use self) -> i64;
+    method rasterTime(use self) -> i64;
+}
+
+export protocol WebRetainedGpuLoop {
+    method runRetained(use self, use frames: WebRetainedGpuControl, use workspace: DirectoryContents) -> i64 io;
+}
+
+function samePaintConfiguration(first: PaintJob, next: PaintJob) -> bool {
+    return next.gpu && first.epoch === next.epoch && first.width === next.width && first.height === next.height
+        && first.pixelWidth === next.pixelWidth && first.pixelHeight === next.pixelHeight
+        && first.scaleTop === next.scaleTop && first.scaleBottom === next.scaleBottom && first.fragments === next.fragments
+        && first.hitCapacity === next.hitCapacity && first.fontRequests === next.fontRequests
+        && first.fontReplies === next.fontReplies && first.completion === next.completion;
+}
+
+function createRetainedFrame(path: Bytes, device: i64, inode: i64, view entry: EntryName) -> File {
+    const fd = openRead(path);
+    const folder = new Directory(give fd);
+    const identity = (use folder).metadata();
+    if (identity.device() !== device || identity.inode() !== inode) { throw -116; }
+    const frame = (use folder).createFile(view entry);
+    return give frame;
+}
+
+function retainedGpuFrames(first: PaintJob, view receiver: JobReceiver, use command: Buffer<Byte>, use done: Buffer<Byte>,
+    path: Bytes, device: i64, inode: i64, view entry: EntryName) -> i64 {
+    const fonts = newPaintMeasurer(first.fontRequests, first.fontReplies);
+    const raster = newPaintRasterizer(first.fontRequests, first.fontReplies);
+    const target = new GpuPaintTarget(first);
+    let job = first;
+    let frames = 0;
+    let previous = -1;
+    let revision = -1;
+    while (frames < retainedFrameLimit()) {
+        let result = failedPaint(-5);
+        try {
+            if (!samePaintConfiguration(first, job) || job.id <= previous || job.revision < revision) { throw -116; }
+            if (frames > 0 && !(use raster).retainedFontsAreCurrent()) { throw -116; }
+            const file = createRetainedFrame(path, device, inode, view entry);
+            result = paintInput(job, give file, use fonts, use raster, use target);
+        } catch (reason) { result = failedPaint(reason); }
+        sendPaintResult(job, result, use done);
+        if (result.bytes < 0) { return result.bytes; }
+        previous = job.id;
+        revision = job.revision;
+        frames = frames + 1;
+        if (frames < retainedFrameLimit()) {
+            clearBuffer(use command);
+            const length = (view receiver).receive(use command, -1);
+            if (length === -32) { return 0; }
+            if (length !== bootstrapSize()) { return -74; }
+            job = readPaintJob(use command);
+        }
+    }
+    return 0;
+}
+
+function retainedGpuTask(path: Bytes, filename: Bytes, device: i64, inode: i64, bootstrap: i64) -> i64 {
+    const command = Buffer.bytes(bootstrapSize());
+    const receiver = new JobReceiver(bootstrap);
+    const length = receiver.receive(use command, -1);
+    if (length === -32) { return 0; }
+    if (length !== bootstrapSize()) { return -74; }
+    const first = readPaintJob(use command);
+    const done = Buffer.bytes(completionSize());
+    try {
+        const entry = new EntryName(filename);
+        return retainedGpuFrames(first, view receiver, use command, use done, path, device, inode, view entry);
+    } catch (reason) {
+        if (reason === -32) { return 0; }
+        sendPaintResult(first, failedPaint(reason), use done);
+        return reason;
+    }
+}
+
+class RetainedGpuTransport {
+    fonts: FontPacketRelay;
+    bootstrap: JobQueue;
+    completion: JobQueue;
+    sender: JobSender;
+    receiver: JobReceiver;
+    result: Buffer<Byte>;
+
+    init() {
+        self.result = Buffer.bytes(completionSize());
+        const bootstrap = new JobQueue(1, bootstrapSize(), 1, 0);
+        try {
+            const completion = new JobQueue(1, completionSize(), 1, 0);
+            try {
+                self.sender = new JobSender(bootstrap.id(), 1);
+                self.receiver = new JobReceiver(completion.id());
+                const fonts = new FontPacketRelay(paintFontCapacity(), paintTimeoutMillis());
+                try { (use fonts).enableFrameCache(); }
+                catch (reason) { (use fonts).dispose(); throw reason; }
+                self.fonts = give fonts;
+            } catch (reason) { disposeQueue(use completion); throw reason; }
+            self.completion = give completion;
+        } catch (reason) { disposeQueue(use bootstrap); throw reason; }
+        self.bootstrap = give bootstrap;
+    }
+
+    public method send(use self, use request: Buffer<Byte>) io {
+        checkStatus((use self.sender).trySendFrom(use request));
+    }
+
+    public method waitForFrame(use self, use input: LayoutWorkerInput, id: i64, revision: i64) -> i64 io {
+        const deadline = monotonicMillis() + paintTimeoutMillis();
+        while (true) {
+            const available = self.receiver.tryReceive(use self.result);
+            if (available === completionSize()) {
+                if (bufferI64(use self.result, 0) !== id || bufferI64(use self.result, 8) !== revision) { throw -74; }
+                const bytes = bufferI64(use self.result, 16);
+                checkStatus(bytes);
+                if (bytes === 0) { throw -74; }
+                (use self.fonts).resetFrameCache();
+                return bytes;
+            }
+            if (available !== -11) { checkStatus(available); throw -74; }
+            (use input).poll();
+            (use self.fonts).poll(8);
+            if (monotonicMillis() >= deadline) { throw -110; }
+        }
+        return 0;
+    }
+
+    public method scrollPosition(use self) -> f64 { return f64FromBits(bufferI64(use self.result, 24)); }
+    public method layoutTime(use self) -> i64 { return bufferI64(use self.result, 32); }
+    public method sceneTime(use self) -> i64 { return bufferI64(use self.result, 40); }
+    public method rasterTime(use self) -> i64 { return bufferI64(use self.result, 48); }
+
+    public method stop(use self, canceled: bool) io {
+        (use self.bootstrap).close();
+        if (canceled) { (use self.completion).close(); (use self.fonts).close(); }
+    }
+
+    public method bootstrapId(view self) -> i64 { return self.bootstrap.id(); }
+    public method fontRequests(view self) -> i64 { return self.fonts.requestId(); }
+    public method fontReplies(view self) -> i64 { return self.fonts.replyId(); }
+    public method completionId(view self) -> i64 { return self.completion.id(); }
+    public method prepareResult(use self) { clearBuffer(use self.result); }
+
+    public method reset(use self) io {
+        (use self.fonts).resetAfterJoin();
+        (use self.bootstrap).close();
+        (use self.sender).rebindQueue((use self.bootstrap).resetClosed());
+        (use self.completion).close();
+        (use self.receiver).rebindQueue((use self.completion).resetClosed());
+    }
+
+    public method dispose(use self) io {
+        (use self.fonts).dispose();
+        disposeQueue(use self.bootstrap);
+        disposeQueue(use self.completion);
+    }
+}
+impl RetainedPaintExchange for RetainedGpuTransport;
+
+class RetainedGpuClient {
+    key: WebRetainedGpuKey;
+    transport: RetainedGpuTransport;
+    remainingFrames: i64;
+    failedFrame: bool;
+    previous: i64;
+    revision: i64;
+    hitCapacity: i64;
+    fragments: i64;
+
+    init() {
+        self.key = new WebRetainedGpuKey(0, 0);
+        self.transport = new RetainedGpuTransport();
+        self.failedFrame = false;
+        self.remainingFrames = 0;
+        self.previous = -1;
+        self.revision = -1;
+        self.hitCapacity = 0;
+        self.fragments = 0;
+    }
+
+    public method begin(use self, view key: WebRetainedGpuKey) -> i64 {
+        (use self.key).copyFrom(view key);
+        self.remainingFrames = retainedFrameLimit();
+        self.failedFrame = false;
+        self.previous = -1;
+        self.revision = -1;
+        self.hitCapacity = 0;
+        self.fragments = 0;
+        return self.transport.bootstrapId();
+    }
+
+    public method render(use self, use prepared: WebPaintWorker, view key: WebRetainedGpuKey, id: i64) -> i64 io {
+        if (self.remainingFrames <= 0) { throw -28; }
+        if (id <= self.previous) { throw -22; }
+        if (!self.key.matches(view key) || !prepared.matchesRetainedKey(view key) || prepared.retainedRevision() < self.revision) {
+            self.remainingFrames = 0;
+            throw -116;
+        }
+        if (!(use prepared).fitsRetainedInput()) {
+            self.remainingFrames = 0;
+            throw -95;
+        }
+        (use self.transport).prepareResult();
+        let bytes = 0;
+        const revision = prepared.retainedRevision();
+        const hitCapacity = prepared.retainedHitCapacity();
+        const fragments = prepared.retainedFragments();
+        try {
+            if (self.previous >= 0 && (hitCapacity !== self.hitCapacity || fragments !== self.fragments)) { throw -116; }
+            const requests = self.transport.fontRequests();
+            const replies = self.transport.fontReplies();
+            const completion = self.transport.completionId();
+            self.failedFrame = true;
+            bytes = (use prepared).exchangeRetained(use self.transport, id, requests, replies, completion);
+            self.failedFrame = false;
+            self.revision = revision;
+            self.hitCapacity = hitCapacity;
+            self.fragments = fragments;
+        } catch (reason) {
+            self.remainingFrames = 0;
+            if (self.failedFrame) {
+                try { (use self.transport).stop(true); }
+                catch (cleanup) {}
+            }
+            throw reason;
+        }
+        self.previous = id;
+        self.remainingFrames = self.remainingFrames - 1;
+        return bytes;
+    }
+
+    public method remaining(view self) -> i64 { return self.remainingFrames; }
+    public method scrollPosition(use self) -> f64 { return (use self.transport).scrollPosition(); }
+    public method layoutTime(use self) -> i64 { return (use self.transport).layoutTime(); }
+    public method sceneTime(use self) -> i64 { return (use self.transport).sceneTime(); }
+    public method rasterTime(use self) -> i64 { return (use self.transport).rasterTime(); }
+
+    public method admittedFailure(view self) -> bool { return self.failedFrame; }
+
+    public method stop(use self, canceled: bool) io {
+        (use self.transport).stop(canceled || self.failedFrame);
+    }
+
+    public method reset(use self) io {
+        self.remainingFrames = 0;
+        (use self.transport).reset();
+    }
+
+    public method dispose(use self) io { (use self.transport).dispose(); }
+}
+impl WebRetainedGpuControl for RetainedGpuClient;
+
+function requireVacantGpuFrame(use workspace: DirectoryContents, view name: EntryName) {
+    try { const entry = (use workspace).metadataAt(view name); }
+    catch (reason) { if (reason === -2) { return; } throw reason; }
+    throw -17;
+}
+
+function removeRetainedFile(use workspace: DirectoryContents, view name: EntryName) {
+    try { (use workspace).unlink(view name); }
+    catch (reason) { if (reason !== -2) { throw reason; } }
+}
+
+// One retained paint scope owns its private workspace lock. Each render seals
+// one file, which the callback consumes and unlinks before the next render.
+export class WebRetainedGpuWorker {
+    client: RetainedGpuClient;
+    lockName: EntryName;
+    active: bool;
+    disposed: bool;
+    workspaceHandle: i64;
+    workspacePath: Bytes;
+    device: i64;
+    inode: i64;
+
+    init() {
+        self.client = new RetainedGpuClient();
+        self.lockName = new EntryName(Bytes(".aila-gpu-paint-lock"));
+        self.active = false;
+        self.disposed = false;
+        self.workspaceHandle = 0;
+        self.workspacePath = Bytes("");
+        self.device = 0;
+        self.inode = 0;
+    }
+
+    method identifyWorkspace(use self, use workspace: DirectoryContents, path: Bytes) io {
+        const handle = (use workspace).handleIdentity();
+        if (self.workspaceHandle === handle && self.workspacePath === path) { return; }
+        const identity = (use workspace).metadata();
+        self.workspaceHandle = handle;
+        self.workspacePath = path;
+        self.device = identity.device();
+        self.inode = identity.inode();
+    }
+
+    method runScope(use self, use workspace: DirectoryContents, view key: WebRetainedGpuKey,
+        filename: Bytes, use loop: WebRetainedGpuLoop) -> i64 io {
+        const bootstrap = (use self.client).begin(view key);
+        let failure = 0;
+        let answer = 0;
+        try {
+            match spawn retainedGpuTask(self.workspacePath, filename, self.device, self.inode, bootstrap) {
+                Started(task) {
+                    try { answer = (use loop).runRetained(use self.client, use workspace); }
+                    catch (reason) { failure = reason; }
+                    (use self.client).stop(failure !== 0);
+                    const result = join(give task);
+                    if (failure === 0 && result < 0 && !self.client.admittedFailure()) { failure = result; }
+                }
+                NotStarted(reason) { failure = reason; }
+            }
+        } catch (reason) { if (failure === 0) { failure = reason; } }
+        try { (use self.client).reset(); }
+        catch (reason) { if (failure === 0) { failure = reason; } }
+        if (failure !== 0) { throw failure; }
+        return answer;
+    }
+
+    public method withPrepared(use self, use workspace: DirectoryContents, view folder: Path,
+        view name: EntryName, view key: WebRetainedGpuKey, use loop: WebRetainedGpuLoop) -> i64 io {
+        if (self.disposed) { throw -9; }
+        if (self.active) { throw -16; }
+        if (!key.valid() || name.bytes() === self.lockName.bytes()) { throw -22; }
+        (use self).identifyWorkspace(use workspace, folder.bytes());
+        const lock = (use workspace).createFile(view self.lockName);
+        self.active = true;
+        let ownsFrame = false;
+        let answer = 0;
+        let failure = 0;
+        try {
+            checkStatus(close(give lock));
+            requireVacantGpuFrame(use workspace, view name);
+            ownsFrame = true;
+            answer = (use self).runScope(use workspace, view key, name.bytes(), use loop);
+        } catch (reason) { failure = reason; }
+        if (ownsFrame) {
+            try { removeRetainedFile(use workspace, view name); }
+            catch (reason) { if (failure === 0) { failure = reason; } }
+        }
+        try { removeRetainedFile(use workspace, view self.lockName); }
+        catch (reason) { if (failure === 0) { failure = reason; } }
+        self.active = false;
+        if (failure !== 0) { throw failure; }
+        return answer;
+    }
+
+    public method dispose(use self) io {
+        if (self.active) { throw -16; }
+        if (self.disposed) { return; }
+        (use self.client).dispose();
         self.disposed = true;
     }
 }
