@@ -14,6 +14,7 @@ from check_data import check_data
 from check_mdi import check_mdi
 from check_navigation import check_navigation
 from check_popups import check_popups
+from check_themes_state import check_theme_state
 
 
 class DevTools:
@@ -162,6 +163,7 @@ def check_demo(page):
         check_data(page)
     if page.evaluate("document.documentElement.hasAttribute('data-aila-mdi-module')"):
         check_mdi(page)
+        check_theme_state(page)
 
 
 def check_notification(page):
