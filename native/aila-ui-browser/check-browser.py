@@ -37,6 +37,23 @@ class DevTools:
             params.update(button="left", clickCount=1)
         self.call("Input.dispatchMouseEvent", **params)
 
+    def click(self, selector):
+        js_selector = json.dumps(selector)
+        location = self.evaluate(f"""
+            (() => {{ const r = document.querySelector({js_selector}).getBoundingClientRect();
+                     return [r.left + r.width / 2, r.top + r.height / 2]; }})()
+        """)
+        self.mouse("mouseMoved", *location, False)
+        self.mouse("mousePressed", *location, True)
+        self.mouse("mouseReleased", *location, False)
+
+    def key(self, key, code, number, modifiers=0, character=None):
+        params = dict(key=key, code=code, windowsVirtualKeyCode=number, modifiers=modifiers)
+        self.call("Input.dispatchKeyEvent", type="rawKeyDown", **params)
+        if character is not None:
+            self.call("Input.dispatchKeyEvent", type="char", text=character, **params)
+        self.call("Input.dispatchKeyEvent", type="keyUp", **params)
+
     def evaluate(self, expression):
         result = self.call(
             "Runtime.evaluate", expression=expression, returnByValue=True,
@@ -132,6 +149,7 @@ def check_demo(page):
         page.expect(expected, output)
     print("PASS Aila UI catalog command, disabled control and offline update")
     check_themes(page)
+    check_forms(page)
 
 
 def check_themes(page):
@@ -173,6 +191,82 @@ def check_themes(page):
         """))
     assert len(set(states)) == 11 and states[0] == states[-1], states
     print("PASS 11 offline themes, live style refresh and draft/focus round trip")
+
+
+def check_forms(page):
+    a = "document.getElementById('draft-a-name')"
+    b = "document.getElementById('draft-b-name')"
+    status = "document.getElementById('draft-a-status').textContent"
+    page.evaluate(f"{a}.focus()")
+    page.key("Tab", "Tab", 9)
+    page.expect("draft-a-notes", "document.activeElement.id")
+    page.key("Tab", "Tab", 9, modifiers=8)
+    page.expect("draft-a-name", "document.activeElement.id")
+    page.evaluate(f"{a}.select()")
+    page.call("Input.insertText", text="\u3000\u00a0")
+    page.click("#draft-a-save")
+    page.expect("Укажите название", status)
+    page.expect("true", f"{a}.getAttribute('aria-invalid')")
+    page.expect("draft-a-name", "document.activeElement.id")
+
+    page.evaluate(f"{a}.select(); window.testComposition = [];")
+    for kind in ("compositionstart", "compositionupdate", "compositionend"):
+        page.evaluate(f"{a}.addEventListener('{kind}', (event) => testComposition.push(event.type))")
+    page.call("Input.imeSetComposition", text="е", selectionStart=1, selectionEnd=1)
+    page.expect("е", f"{a}.value")
+    page.evaluate("document.getElementById('draft-a').requestSubmit()")
+    page.expect("Укажите название", status)
+    page.call("Input.insertText", text="ё")
+    page.expect("ё", f"{a}.value")
+    composition = page.evaluate("testComposition")
+    assert composition[0] == "compositionstart" and composition[-1] == "compositionend", composition
+
+    notes = "document.getElementById('draft-a-notes')"
+    search = "document.getElementById('draft-a-search')"
+    page.evaluate(f"{a}.select()")
+    page.expect([0, 1], f"[{a}.selectionStart, {a}.selectionEnd]")
+    page.key("c", "KeyC", 67, modifiers=2)
+    page.evaluate(f"{notes}.focus()")
+    page.key("v", "KeyV", 86, modifiers=2)
+    page.expect("ё", f"{notes}.value")
+    page.call("Input.insertText", text="\nВторая строка")
+    page.expect("ё\nВторая строка", f"{notes}.value")
+    page.evaluate(f"{search}.focus()")
+    page.call("Input.insertText", text="поиск")
+    page.expect("поиск", f"{search}.value")
+
+    radio = "document.getElementById('draft-a-strict')"
+    page.evaluate("document.getElementById('draft-a-normal').focus()")
+    page.key("ArrowRight", "ArrowRight", 39)
+    page.expect(True, f"{radio}.checked")
+    slider = "document.getElementById('draft-a-priority')"
+    page.evaluate(f"{slider}.focus()")
+    page.key("ArrowRight", "ArrowRight", 39)
+    page.expect("6", f"{slider}.value")
+
+    box = "document.getElementById('draft-a-notify')"
+    page.evaluate(f"{box}.focus()")
+    page.key(" ", "Space", 32)
+    page.expect(True, f"{box}.checked")
+    page.evaluate(f"{a}.focus()")
+    page.key("Enter", "Enter", 13, character="\r")
+    page.expect("Сохранено", status)
+    page.expect("false", f"{a}.getAttribute('aria-invalid')")
+    page.evaluate(f"{a}.focus(); {a}.select()")
+    page.call("Input.insertText", text="Запад")
+    page.click("#draft-a-notify")
+    page.click("#draft-a-normal")
+    page.evaluate(f"{slider}.focus()")
+    page.key("ArrowLeft", "ArrowLeft", 37)
+    page.click("#draft-a-cancel")
+    page.expect("Изменения отменены", status)
+    page.expect("ё", f"{a}.value")
+    page.expect("ё\nВторая строка", f"{notes}.value")
+    page.expect(True, "document.getElementById('draft-a-notify').checked")
+    page.expect(True, f"{radio}.checked")
+    page.expect("6", f"{slider}.value")
+    page.expect("Восток", f"{b}.value")
+    print("PASS Aila browser forms: keyboard, selection, clipboard, IME, Unicode validation, save and cancel")
 
 
 def run(browser, url, work, demo):

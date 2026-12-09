@@ -63,15 +63,77 @@ export function attachAilaThemes(root, exports) {
     return () => listeners.abort();
 }
 
+export function attachAilaForms(root, exports) {
+    const listeners = new AbortController();
+    const options = { signal: listeners.signal };
+    for (const form of root.querySelectorAll("form[data-aila-form]")) {
+        const dispatch = exports[form.dataset.ailaForm];
+        const scan = exports[form.dataset.ailaFormScan];
+        const required = form.querySelector("input[required]");
+        const status = form.querySelector("output[data-aila-form-states]");
+        const cancel = form.querySelector("button[data-aila-cancel]");
+        if (typeof dispatch !== "function" || typeof scan !== "function" || !required || !status || !cancel) {
+            throw new Error(`Incomplete Aila form binding on ${form.id}`);
+        }
+        const labels = JSON.parse(status.dataset.ailaFormStates);
+        const controls = Array.from(form.elements).filter((element) =>
+            element.matches("textarea, select, input:not([type=file])")
+        );
+        const capture = () => controls.map((control) => ({
+            value: control.value,
+            checked: control.matches("input[type=checkbox], input[type=radio]") ? control.checked : null,
+        }));
+        let saved = capture();
+        let composing = false;
+
+        function execute(command) {
+            let present = 0n;
+            if (command === 1n) {
+                for (const scalar of required.value) present = scan(present, BigInt(scalar.codePointAt(0)));
+            }
+            const outcome = Number(dispatch(command, present, composing ? 1n : 0n));
+            if (outcome === -1) return;
+            if (outcome === 0) {
+                required.setAttribute("aria-invalid", "true");
+                required.focus();
+            } else {
+                required.setAttribute("aria-invalid", "false");
+                if (outcome === 1) saved = capture();
+                else if (outcome === 2) {
+                    for (const [index, control] of controls.entries()) {
+                        const state = saved[index];
+                        control.value = state.value;
+                        if (state.checked !== null) control.checked = state.checked;
+                    }
+                } else {
+                    throw new Error(`Aila form returned an invalid outcome on ${form.id}`);
+                }
+            }
+            status.textContent = labels[outcome];
+        }
+
+        form.addEventListener("compositionstart", () => { composing = true; }, options);
+        form.addEventListener("compositionend", () => { composing = false; }, options);
+        form.addEventListener("submit", (event) => {
+            event.preventDefault();
+            execute(1n);
+        }, options);
+        cancel.addEventListener("click", () => execute(2n), options);
+    }
+    return () => listeners.abort();
+}
+
 if (typeof document !== "undefined" && document.documentElement.dataset.ailaModule) {
     const root = document.documentElement;
     const exports = await loadAilaModule(root.dataset.ailaModule);
     const closeActions = attachAilaActions(root, exports);
     const closeThemes = attachAilaThemes(root, exports);
+    const closeForms = attachAilaForms(root, exports);
     window.addEventListener("pagehide", (event) => {
         if (event.persisted) return;
         closeActions();
         closeThemes();
+        closeForms();
     });
     root.dataset.ailaReady = "true";
 }
