@@ -120,22 +120,26 @@ class CountryWindowFrame {
         }
     }
 
+    method ensurePixels(use self, width: i64, height: i64) {
+        if (self.matches(width, height)) { return; }
+        try { (use self.pixels).resize(width, height); }
+        catch (reason) {
+            if (reason !== -28) { throw reason; }
+            self.pixels = new PixelFrame(width, height);
+        }
+    }
+
     public method present(use self, view screen: CountryScreen, use surface: CountryWorkerSurface,
         use directory: DirectoryContents, use window: PixelWindow, checking: bool, timing: bool) io {
-        if (!self.matches(window.surfaceWidth(), window.surfaceHeight())) {
-            try { (use self.pixels).resize(window.surfaceWidth(), window.surfaceHeight()); }
-            catch (reason) {
-                if (reason !== -28) { throw reason; }
-                self.pixels = new PixelFrame(window.surfaceWidth(), window.surfaceHeight());
-            }
-        }
+        (use self).ensurePixels(window.surfaceWidth(), window.surfaceHeight());
         screen.stage(use surface, use directory, use self.pixels, window.scaleTop(), window.scaleBottom());
         (use self).show(use surface, use window, checking, timing);
     }
 
-    public method stageRetained(use self, use surface: CountryWorkerSurface, use frames: WebScrollPaintControl,
-        view key: WebScrollPaintKey, path: Bytes) io {
-        (use surface).stageRetained(use frames, view key, use self.pixels, path);
+    public method stageRetained(use self, use surface: CountryWorkerSurface, path: Bytes, bytes: i64,
+        width: i64, height: i64) io {
+        (use self).ensurePixels(width, height);
+        (use surface).readRetainedCpu(use self.pixels, path, bytes);
     }
 
     public method gpuTimings(use self, raster: i64, queuedAt: i64, timing: bool) io {
@@ -182,6 +186,7 @@ class CountryWindowMount {
     gpuCommands: GpuFrameCommands;
     gpuEnabled: bool;
     pendingGpu: i64;
+    pendingRetained: bool;
     pendingName: Bytes;
     pendingStarted: i64;
     pendingStatus: Bytes;
@@ -219,6 +224,7 @@ class CountryWindowMount {
         self.gpuCommands = new GpuFrameCommands(1, 1);
         self.gpuEnabled = settings.gpu;
         self.pendingGpu = 0;
+        self.pendingRetained = false;
         self.pendingName = Bytes("");
         self.pendingStarted = 0;
         self.pendingStatus = Bytes("");
@@ -263,17 +269,11 @@ class CountryWindowMount {
 
     method discardGpu(use self) {
         self.pendingGpu = 0;
+        self.pendingRetained = false;
         (use self.surface).discardGpu();
     }
 
-    method enqueueGpu(use self, use directory: DirectoryContents) -> bool io {
-        (use self.gpuCommands).resize(self.pixelWidth, self.pixelHeight);
-        let request = 0;
-        // Validation and unsupported scene commands leave the live hit map unchanged.
-        try {
-            request = (use self.surface).stageGpu(use directory, use self.gpuCommands, self.width, self.height,
-                self.scaleTop, self.scaleBottom);
-        } catch (reason) { return false; }
+    method queueGpu(use self, request: i64) -> bool io {
         if (!self.window.hasGpu() && !(use self.window).enableGpu()) {
             self.gpuEnabled = false;
             return false;
@@ -284,13 +284,27 @@ class CountryWindowMount {
         return true;
     }
 
-    method fresh(use self, use directory: DirectoryContents, name: Bytes, started: i64, status: Bytes, input: InputResult) io {
-        if (self.pendingGpu > 0) {
-            if (self.settings.timing && self.pendingInput !== InputResult.Ignored) {
-                inputMarker(use self.log, self.pendingName, self.pendingInput);
-            }
-            (use self).discardGpu();
+    method enqueueGpu(use self, use directory: DirectoryContents) -> bool io {
+        (use self.gpuCommands).resize(self.pixelWidth, self.pixelHeight);
+        let request = 0;
+        // Validation and unsupported scene commands leave the live hit map unchanged.
+        try {
+            request = (use self.surface).stageGpu(use directory, use self.gpuCommands, self.width, self.height,
+                self.scaleTop, self.scaleBottom);
+        } catch (reason) { return false; }
+        return (use self).queueGpu(request);
+    }
+
+    method supersedeGpu(use self) io {
+        if (self.pendingGpu <= 0) { return; }
+        if (self.settings.timing && self.pendingInput !== InputResult.Ignored) {
+            inputMarker(use self.log, self.pendingName, self.pendingInput);
         }
+        (use self).discardGpu();
+    }
+
+    method fresh(use self, use directory: DirectoryContents, name: Bytes, started: i64, status: Bytes, input: InputResult) io {
+        (use self).supersedeGpu();
         if (self.gpuEnabled && (use self).enqueueGpu(use directory)) {
             self.pendingName = name;
             self.pendingStarted = started;
@@ -316,6 +330,10 @@ class CountryWindowMount {
         const status = self.pendingStatus;
         const input = self.pendingInput;
         (use self).reportFresh(name, started, status, input);
+        if (self.pendingRetained) {
+            self.pendingRetained = false;
+            return WindowStep.Continue;
+        }
         return WindowStep.Changed;
     }
 
@@ -423,7 +441,7 @@ class CountryWindowMount {
         const revisionChanged = self.surface.revision() !== revision;
         const changed = revisionChanged || self.surface.scrollY() !== scroll;
         if (kind === GuiEventKind.Wheel && result === InputResult.DefaultAction && !revisionChanged
-            && changed && !self.gpuEnabled) {
+            && changed) {
             self.wheelAt = atMillis;
             self.awaiting = true;
             return WindowStep.Wheel;
@@ -450,6 +468,7 @@ class CountryWindowMount {
 
     public method pendingWheel(view self) -> bool { return self.awaiting; }
     public method nextStep(view self) -> WindowStep { return self.next; }
+    public method wantsGpu(view self) -> bool { return self.gpuEnabled; }
 
     public method walk(use self, use directory: DirectoryContents) io {
         while (true) {
@@ -464,15 +483,38 @@ class CountryWindowMount {
         self.screen.prepareScroll(use source, view self.scrollKey);
     }
 
+    method presentWheel(use self, use frames: WebScrollPaintControl, use directory: DirectoryContents) io {
+        (use self).supersedeGpu();
+        let bytes = (use self.surface).renderRetained(use frames, view self.scrollKey, false);
+        if (frames.frameUsesGpu()) {
+            (use self.gpuCommands).resize(self.pixelWidth, self.pixelHeight);
+            const request = (use self.surface).readRetainedGpu(use self.gpuCommands, self.scrollPath, bytes);
+            (use directory).unlink(view self.scrollName);
+            if ((use self).queueGpu(request)) {
+                self.pendingRetained = true;
+                self.pendingName = self.wheelName;
+                self.pendingStarted = self.wheelAt;
+                self.pendingStatus = Bytes("");
+                self.pendingInput = InputResult.DefaultAction;
+                self.awaiting = false;
+                return;
+            }
+            (use self).discardGpu();
+            self.gpuEnabled = false;
+            bytes = (use self.surface).renderRetained(use frames, view self.scrollKey, true);
+        }
+        (use self.frame).stageRetained(use self.surface, self.scrollPath, bytes, self.pixelWidth, self.pixelHeight);
+        (use directory).unlink(view self.scrollName);
+        self.awaiting = false;
+        (use self.frame).show(use self.surface, use self.window, self.settings.checking, self.settings.timing);
+        (use self).reportWheel();
+    }
+
     public method run(use self, use frames: WebScrollPaintControl, use directory: DirectoryContents) -> i64 io {
         while (frames.remaining() > 0) {
-            if (self.gpuEnabled || !self.frame.matches(self.window.surfaceWidth(), self.window.surfaceHeight())
+            if (self.pixelWidth !== self.window.surfaceWidth() || self.pixelHeight !== self.window.surfaceHeight()
                 || self.window.scaleTop() !== self.scaleTop || self.window.scaleBottom() !== self.scaleBottom) { return 0; }
-            (use self.frame).stageRetained(use self.surface, use frames, view self.scrollKey, self.scrollPath);
-            (use directory).unlink(view self.scrollName);
-            self.awaiting = false;
-            (use self.frame).show(use self.surface, use self.window, self.settings.checking, self.settings.timing);
-            (use self).reportWheel();
+            (use self).presentWheel(use frames, use directory);
             self.next = WindowStep.Continue;
             if (frames.remaining() === 0) { return 0; }
             const deadline = frameClock(true) + scrollIdleMillis();
@@ -496,6 +538,7 @@ class CountryWindowRun {
         const root = new Path(Bytes("/tmp"));
         const workspace = root.join(view name);
         const scrollName = new EntryName(Bytes("scroll.paint"));
+        const scrollCache = new EntryName(Bytes("scroll.styles"));
         const mount = new CountryWindowMount(self.settings, self.css, view workspace);
         const scroll = new CountryScrollSource(self.css);
         let reopen: bool = false;
@@ -506,7 +549,8 @@ class CountryWindowRun {
                 while (mount.nextStep() === WindowStep.Wheel) {
                     try {
                         (use mount).prepareScroll(use scroll);
-                        (use scroll).withPrepared(use directory, view workspace, view scrollName, use mount);
+                        (use scroll).withPrepared(use directory, view workspace, view scrollName, view scrollCache,
+                            use mount, mount.wantsGpu());
                     } catch (reason) { if (!mount.pendingWheel()) { throw reason; } }
                     if (mount.pendingWheel()) { (use mount).fallbackWheel(use directory); }
                     if (mount.nextStep() !== WindowStep.Exit && mount.nextStep() !== WindowStep.Reopen) {

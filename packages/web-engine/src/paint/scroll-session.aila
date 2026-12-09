@@ -5,7 +5,7 @@ import { JobQueue, JobReceiver, JobSender } from "std/job-queue";
 import { EntryName, Path } from "std/path";
 import { FileWriter } from "std/stream";
 import { monotonicMillis } from "std/time";
-import { FontPacketRelay, PixelFrame, Scene, SceneRasterizer } from "gui";
+import { FontPacketRelay, GpuFrameCommands, PixelFrame, Scene, SceneRasterizer } from "gui";
 import { DomDocument, HtmlDocument, domSnapshotLimits, readHtmlDocumentSnapshot } from "../dom/document.aila";
 import { WebBlockLayout } from "../layout/block.aila";
 import { WebFontMeasurer } from "../layout/fonts.aila";
@@ -14,7 +14,8 @@ import { finiteLayoutValue } from "../layout/lengths.aila";
 import { LayoutInputReader, LayoutWorkerInput, WorkerLayoutIdentity, layoutInputDomCapacity } from "../layout/worker-input.aila";
 import { CssComputedStyles } from "../style/computed.aila";
 import { WebPaintFrameWriter } from "./frame-stream.aila";
-import { validPaintHitCapacity } from "./hit-map.aila";
+import { WebPaintGpuFrameWriter } from "./gpu-frame-stream.aila";
+import { paintHitMapLength, validPaintHitCapacity } from "./hit-map.aila";
 import { WebScenePainter } from "./scene.aila";
 import { ScrollStyleCache } from "./scroll-style.aila";
 
@@ -22,9 +23,9 @@ import { newPaintMeasurer, newPaintRasterizer, newPaintScene, paintFontCapacity,
     preparePaintStyles, reflowPaintStyles, resetPaintScene } from "./surface.aila";
 
 function frameLimit() -> i64 { return 12; }
-function bootstrapSize() -> i64 { return 184; }
-function commandSize() -> i64 { return 32; }
-function completionSize() -> i64 { return 64; }
+function bootstrapSize() -> i64 { return 192; }
+function commandSize() -> i64 { return 40; }
+function completionSize() -> i64 { return 72; }
 function checkStatus(status: i64) { if (status < 0) { throw status; } }
 
 record WebScrollViewport {
@@ -117,6 +118,8 @@ export class WebScrollPaintKey {
 export protocol WebScrollPaintControl {
     method remaining(view self) -> i64;
     method render(use self, view key: WebScrollPaintKey, id: i64, node: i64, x: f64, y: f64) -> i64 io;
+    method renderCpu(use self, view key: WebScrollPaintKey, id: i64, node: i64, x: f64, y: f64) -> i64 io;
+    method frameUsesGpu(view self) -> bool;
     method scrollX(use self) -> f64;
     method scrollY(use self) -> f64;
     method layoutTime(use self) -> i64;
@@ -132,10 +135,18 @@ record ScrollJob {
     command: i64; done: i64; input: i64; domBytes: i64; cssBytes: i64; identityBytes: i64;
     epoch: i64; revision: i64; requests: i64; replies: i64;
     viewport: WebScrollViewport; fragments: i64; hitCapacity: i64;
-    frames: i64; stageGeneration: i64; fontRevision: i64;
+    frames: i64; stageGeneration: i64; fontRevision: i64; allowGpu: bool;
 }
 
 record ScrollPosition { x: f64; y: f64; }
+record ScrollRequest { id: i64; node: i64; x: f64; y: f64; gpu: bool; }
+
+function scrollRequest(use packet: Buffer<Byte>, allowGpu: bool) -> ScrollRequest {
+    const gpu = bufferI64(use packet, 32);
+    if (gpu !== 0 && (gpu !== 1 || !allowGpu)) { throw -74; }
+    return ScrollRequest { id: bufferI64(use packet, 0), node: bufferI64(use packet, 8),
+        x: f64FromBits(bufferI64(use packet, 16)), y: f64FromBits(bufferI64(use packet, 24)), gpu: gpu === 1 };
+}
 
 function scrollStyles(view document: HtmlDocument, css: Bytes, viewport: WebScrollViewport, view cache: ScrollStyleCache,
     compiled: bool) -> CssComputedStyles {
@@ -157,6 +168,9 @@ class ScrollSurface {
     rasterizer: SceneRasterizer;
     frame: PixelFrame;
     writer: WebPaintFrameWriter;
+    commands: GpuFrameCommands;
+    gpuWriter: WebPaintGpuFrameWriter;
+    gpuDrawn: bool;
     viewport: WebScrollViewport;
     fragments: i64;
     painted: bool;
@@ -179,6 +193,11 @@ class ScrollSurface {
         self.rasterizer = give rasterizer;
         self.frame = new PixelFrame(job.viewport.pixelWidth, job.viewport.pixelHeight);
         self.writer = new WebPaintFrameWriter(job.hitCapacity);
+        self.commands = new GpuFrameCommands(job.viewport.pixelWidth, job.viewport.pixelHeight);
+        let gpuHits = paintHitMapLength(0);
+        if (job.allowGpu) { gpuHits = job.hitCapacity; }
+        self.gpuWriter = new WebPaintGpuFrameWriter(gpuHits);
+        self.gpuDrawn = false;
         self.viewport = job.viewport;
         self.fragments = job.fragments;
         self.painted = false;
@@ -187,23 +206,31 @@ class ScrollSurface {
     }
 
     public method draw(use self, view document: HtmlDocument, view identity: WorkerLayoutIdentity,
-        use output: FileWriter, id: i64, node: i64, x: f64, y: f64) -> i64 io {
+        use output: FileWriter, request: ScrollRequest) -> i64 io {
         if (self.painted && !(use self.rasterizer).retainedFontsAreCurrent()) { throw -116; }
-        if (node === -1) { (use self.layout).setViewportScrollOffset(x, y); }
-        else { (use self.layout).setScrollOffset(node, x, y); }
+        if (request.node === -1) { (use self.layout).setViewportScrollOffset(request.x, request.y); }
+        else { (use self.layout).setScrollOffset(request.node, request.x, request.y); }
         const sceneStart = monotonicMillis();
         resetPaintScene(use self.scene, self.fragments);
         (use self.painter).compose(use self.scene, use self.fonts, view document, view self.styles, view self.layout, view self.lines);
         const rasterStart = monotonicMillis();
         self.sceneMillis = rasterStart - sceneStart;
         const viewport = self.viewport;
+        self.gpuDrawn = request.gpu && (use self.rasterizer).drawCommands(view self.scene, use self.commands,
+            viewport.width, viewport.height, viewport.scaleTop, viewport.scaleBottom);
+        if (self.gpuDrawn) {
+            self.rasterMillis = monotonicMillis() - rasterStart;
+            self.painted = true;
+            return (use self.gpuWriter).write(use output, use self.commands, view self.painter, view identity, request.id);
+        }
         (use self.frame).trackRgbaExtent();
         (use self.rasterizer).drawInto(view self.scene, use self.frame, viewport.width, viewport.height, viewport.scaleTop, viewport.scaleBottom);
         self.rasterMillis = monotonicMillis() - rasterStart;
         self.painted = true;
-        return (use self.writer).write(use output, use self.frame, view self.painter, view identity, id);
+        return (use self.writer).write(use output, use self.frame, view self.painter, view identity, request.id);
     }
 
+    public method frameUsesGpu(view self) -> bool { return self.gpuDrawn; }
     public method sceneTime(view self) -> i64 { return self.sceneMillis; }
     public method rasterTime(view self) -> i64 { return self.rasterMillis; }
 
@@ -218,12 +245,11 @@ class ScrollSurface {
 }
 
 function writeFrame(use surface: ScrollSurface, view document: HtmlDocument, view identity: WorkerLayoutIdentity,
-    path: Bytes, use request: Buffer<Byte>) -> i64 {
+    path: Bytes, request: ScrollRequest) -> i64 {
     const file = openCreate(path);
     const output = new FileWriter(give file);
     try {
-        const bytes = (use surface).draw(view document, view identity, use output, bufferI64(use request, 0),
-            bufferI64(use request, 8), f64FromBits(bufferI64(use request, 16)), f64FromBits(bufferI64(use request, 24)));
+        const bytes = (use surface).draw(view document, view identity, use output, request);
         checkStatus((use output).close());
         return bytes;
     } catch (error) {
@@ -234,7 +260,7 @@ function writeFrame(use surface: ScrollSurface, view document: HtmlDocument, vie
 
 record ScrollCompletion {
     id: i64; revision: i64; bytes: i64; scrollX: f64; scrollY: f64;
-    layoutMillis: i64; sceneMillis: i64; rasterMillis: i64;
+    layoutMillis: i64; sceneMillis: i64; rasterMillis: i64; gpu: bool;
 }
 
 function sendCompletion(use sender: JobSender, use packet: Buffer<Byte>, frame: ScrollCompletion) {
@@ -247,6 +273,7 @@ function sendCompletion(use sender: JobSender, use packet: Buffer<Byte>, frame: 
     (view binary).writeI64(use packet, frame.layoutMillis);
     (view binary).writeI64(use packet, frame.sceneMillis);
     (view binary).writeI64(use packet, frame.rasterMillis);
+    (view binary).writeI64(use packet, i64(frame.gpu));
     checkStatus((use sender).sendFrom(use packet, monotonicMillis() + paintTimeoutMillis()));
 }
 
@@ -274,17 +301,16 @@ function paintScrolls(path: Bytes, view cache: ScrollStyleCache, job: ScrollJob,
         if (length === -32) { return 0; }
         checkStatus(length);
         if (length !== commandSize()) { throw -74; }
-        const id = bufferI64(use request, 0);
-        const node = bufferI64(use request, 8);
-        if (id <= previous || node < -1 || node >= document.count()) { throw -22; }
-        const bytes = writeFrame(use surface, view document, view identity, path, use request);
-        const scroll = surface.scroll(node);
+        const frame = scrollRequest(use request, job.allowGpu);
+        if (frame.id <= previous || frame.node < -1 || frame.node >= document.count()) { throw -22; }
+        const bytes = writeFrame(use surface, view document, view identity, path, frame);
+        const scroll = surface.scroll(frame.node);
         let layout = 0;
         if (completed === 0) { layout = layoutMillis; }
-        sendCompletion(use done, use result, ScrollCompletion { id: id, revision: job.revision, bytes: bytes,
+        sendCompletion(use done, use result, ScrollCompletion { id: frame.id, revision: job.revision, bytes: bytes,
             scrollX: scroll.x, scrollY: scroll.y, layoutMillis: layout,
-            sceneMillis: surface.sceneTime(), rasterMillis: surface.rasterTime() });
-        previous = id;
+            sceneMillis: surface.sceneTime(), rasterMillis: surface.rasterTime(), gpu: surface.frameUsesGpu() });
+        previous = frame.id;
         completed = completed + 1;
     }
     return 0;
@@ -302,7 +328,8 @@ function scrollTask(path: Bytes, folder: Bytes, entry: Bytes, cache: Bytes, boot
         epoch: bufferI64(use data, 48), revision: bufferI64(use data, 56), requests: bufferI64(use data, 64),
         replies: bufferI64(use data, 72), viewport: viewport,
         fragments: bufferI64(use data, 128), hitCapacity: bufferI64(use data, 136), frames: bufferI64(use data, 144),
-        stageGeneration: bufferI64(use data, 152), fontRevision: bufferI64(use data, 160) };
+        stageGeneration: bufferI64(use data, 152), fontRevision: bufferI64(use data, 160),
+        allowGpu: bufferI64(use data, 184) === 1 };
     const styleCache = new ScrollStyleCache(folder, entry, cache, job.stageGeneration, job.epoch, job.revision, job.fontRevision);
     (use styleCache).bindDirectory(bufferI64(use data, 168), bufferI64(use data, 176));
     const done = new JobSender(job.done, 1);
@@ -311,7 +338,7 @@ function scrollTask(path: Bytes, folder: Bytes, entry: Bytes, cache: Bytes, boot
     catch (error) {
         if (error === -32) { return 0; }
         sendCompletion(use done, use result, ScrollCompletion { id: -1, revision: job.revision, bytes: error,
-            scrollX: 0.0, scrollY: 0.0, layoutMillis: 0, sceneMillis: 0, rasterMillis: 0 });
+            scrollX: 0.0, scrollY: 0.0, layoutMillis: 0, sceneMillis: 0, rasterMillis: 0, gpu: false });
         return error;
     }
 }
@@ -389,6 +416,8 @@ class ScrollClient {
     previous: i64;
     stages: i64;
     nodes: i64;
+    allowGpu: bool;
+    gpuFrame: bool;
 
     init(cssCapacity: i64, fragments: i64, hitCapacity: i64) {
         if (cssCapacity < 1 || cssCapacity > layoutInputDomCapacity() || fragments < 1 || fragments > 8192
@@ -405,6 +434,8 @@ class ScrollClient {
         self.previous = -1;
         self.stages = 0;
         self.nodes = 0;
+        self.allowGpu = false;
+        self.gpuFrame = false;
         const source = new LayoutWorkerInput(cssCapacity, 1048576);
         try {
             const relay = new FontPacketRelay(paintFontCapacity(), paintTimeoutMillis());
@@ -425,7 +456,9 @@ class ScrollClient {
         (use self.key).copyFrom(view config);
     }
 
-    public method begin(use self, compiled: bool, device: i64, inode: i64) -> i64 io {
+    public method begin(use self, compiled: bool, gpu: bool, device: i64, inode: i64) -> i64 io {
+        self.allowGpu = gpu;
+        self.gpuFrame = false;
         if (self.key.epoch() <= 0) { throw -22; }
         clearBuffer(use self.metadata);
         clearBuffer(use self.request);
@@ -453,12 +486,13 @@ class ScrollClient {
         (view self.binary).writeI64(use self.metadata, self.key.fontGeneration());
         (view self.binary).writeI64(use self.metadata, device);
         (view self.binary).writeI64(use self.metadata, inode);
+        (view self.binary).writeI64(use self.metadata, i64(gpu));
         (use self.channels).boot(use self.metadata);
         self.previous = -1;
         return self.channels.bootId();
     }
 
-    method waitForFrame(use self, id: i64) -> i64 io {
+    method waitForFrame(use self, id: i64, gpu: bool) -> i64 io {
         const deadline = monotonicMillis() + paintTimeoutMillis();
         while (true) {
             const incoming = self.channels.poll(use self.result);
@@ -468,6 +502,9 @@ class ScrollClient {
                 if (bufferI64(use self.result, 0) !== id || bufferI64(use self.result, 8) !== self.key.revision() || bytes === 0) {
                     throw -74;
                 }
+                const mode = bufferI64(use self.result, 64);
+                if (mode !== 0 && (mode !== 1 || !gpu)) { throw -74; }
+                self.gpuFrame = mode === 1;
                 return bytes;
             }
             if (incoming !== -11) { checkStatus(incoming); throw -74; }
@@ -478,6 +515,7 @@ class ScrollClient {
         return 0;
     }
 
+    public method frameUsesGpu(view self) -> bool { return self.gpuFrame; }
     public method remaining(view self) -> i64 { return self.budget; }
     public method scrollX(use self) -> f64 { return f64FromBits(bufferI64(use self.result, 24)); }
     public method scrollY(use self) -> f64 { return f64FromBits(bufferI64(use self.result, 32)); }
@@ -485,7 +523,8 @@ class ScrollClient {
     public method sceneTime(use self) -> i64 { return bufferI64(use self.result, 48); }
     public method rasterTime(use self) -> i64 { return bufferI64(use self.result, 56); }
 
-    public method render(use self, view key: WebScrollPaintKey, id: i64, node: i64, x: f64, y: f64) -> i64 io {
+    method renderMode(use self, view key: WebScrollPaintKey, id: i64, node: i64, x: f64, y: f64, gpu: bool) -> i64 io {
+        self.gpuFrame = false;
         if (!key.matches(view self.key)) { self.budget = 0; throw -116; }
         if (self.budget <= 0) { throw -28; }
         if (id <= self.previous || node < -1 || !finiteLayoutValue(x) || !finiteLayoutValue(y)) { throw -22; }
@@ -495,13 +534,22 @@ class ScrollClient {
         (view self.binary).writeI64(use self.request, node);
         (view self.binary).writeI64(use self.request, f64Bits(x));
         (view self.binary).writeI64(use self.request, f64Bits(y));
+        (view self.binary).writeI64(use self.request, i64(gpu));
         try {
             (use self.channels).command(use self.request);
-            const bytes = (use self).waitForFrame(id);
+            const bytes = (use self).waitForFrame(id, gpu);
             self.budget = self.budget - 1;
             self.previous = id;
             return bytes;
         } catch (error) { self.budget = 0; throw error; }
+    }
+
+    public method render(use self, view key: WebScrollPaintKey, id: i64, node: i64, x: f64, y: f64) -> i64 io {
+        return (use self).renderMode(view key, id, node, x, y, self.allowGpu);
+    }
+
+    public method renderCpu(use self, view key: WebScrollPaintKey, id: i64, node: i64, x: f64, y: f64) -> i64 io {
+        return (use self).renderMode(view key, id, node, x, y, false);
     }
 
     public method stop(use self) io { (use self.channels).stop(); }
@@ -512,6 +560,7 @@ class ScrollClient {
     }
     public method reset(use self) io {
         self.budget = 0;
+        self.gpuFrame = false;
         (use self.source).reset();
         (use self.relay).resetAfterJoin();
         (use self.channels).reset();
@@ -548,6 +597,7 @@ export class WebScrollPaintWorker {
     cachePath: Bytes;
     cacheDevice: i64;
     cacheInode: i64;
+    cacheHandle: i64;
 
     init(cssCapacity: i64, fragments: i64, hitCapacity: i64) {
         self.client = new ScrollClient(cssCapacity, fragments, hitCapacity);
@@ -559,6 +609,7 @@ export class WebScrollPaintWorker {
         self.cachePath = Bytes("");
         self.cacheDevice = 0;
         self.cacheInode = 0;
+        self.cacheHandle = 0;
     }
 
     public method stage(use self, view document: DomDocument, css: Bytes, view key: WebScrollPaintKey) io {
@@ -566,7 +617,7 @@ export class WebScrollPaintWorker {
     }
 
     method runPrepared(use self, use workspace: DirectoryContents, view path: Path,
-        view name: EntryName, use loop: WebScrollPaintLoop, compiled: bool) -> i64 io {
+        view name: EntryName, use loop: WebScrollPaintLoop, compiled: bool, gpu: bool) -> i64 io {
         requireVacant(use workspace, view name);
         const folder = path.bytes();
         const entry = name.bytes();
@@ -582,7 +633,7 @@ export class WebScrollPaintWorker {
         let answer = 0;
         let failure = 0;
         try {
-            const bootstrap = (use self.client).begin(compiled, self.cacheDevice, self.cacheInode);
+            const bootstrap = (use self.client).begin(compiled, gpu, self.cacheDevice, self.cacheInode);
             match spawn scrollTask(target, self.cacheFolder, self.cacheEntry, cache, bootstrap) {
                 Started(task) {
                     try { answer = (use loop).run(use self.client, use workspace); }
@@ -604,29 +655,50 @@ export class WebScrollPaintWorker {
 
     public method withPrepared(use self, use workspace: DirectoryContents, view path: Path,
         view name: EntryName, use loop: WebScrollPaintLoop) -> i64 io {
-        return (use self).runPrepared(use workspace, view path, view name, use loop, false);
+        return (use self).runPrepared(use workspace, view path, view name, use loop, false, false);
     }
 
     // One worker owns a previously vacant cache entry in the supplied private
     // directory. The scope removes it alongside its other temporary files.
     // Rotations of the same prepared input deliberately do not call stage.
-    public method withPreparedCompiled(use self, use workspace: DirectoryContents, view path: Path,
-        view name: EntryName, view cacheName: EntryName, use loop: WebScrollPaintLoop) -> i64 io {
+    method bindCache(use self, use workspace: DirectoryContents, view path: Path,
+        view name: EntryName, view cacheName: EntryName) io {
         const folder = path.bytes();
         const entry = cacheName.bytes();
         if (entry === name.bytes()) { throw -22; }
-        const scope = (use workspace).metadata();
+        const handle = (use workspace).handleIdentity();
         if (self.cachePath === Bytes("")) {
             requireVacant(use workspace, view cacheName);
+            const scope = (use workspace).metadata();
             const joined = path.join(view cacheName);
             self.cacheFolder = folder;
             self.cacheEntry = entry;
             self.cachePath = joined.bytes();
             self.cacheDevice = scope.device();
             self.cacheInode = scope.inode();
-        } else if (folder !== self.cacheFolder || entry !== self.cacheEntry
-            || scope.device() !== self.cacheDevice || scope.inode() !== self.cacheInode) { throw -116; }
-        return (use self).runPrepared(use workspace, view path, view name, use loop, true);
+        } else {
+            if (folder !== self.cacheFolder || entry !== self.cacheEntry) { throw -116; }
+            if (handle !== self.cacheHandle) {
+                const scope = (use workspace).metadata();
+                if (scope.device() !== self.cacheDevice || scope.inode() !== self.cacheInode) { throw -116; }
+            }
+        }
+        self.cacheHandle = handle;
+    }
+
+    public method withPreparedCompiled(use self, use workspace: DirectoryContents, view path: Path,
+        view name: EntryName, view cacheName: EntryName, use loop: WebScrollPaintLoop) -> i64 io {
+        (use self).bindCache(use workspace, view path, view name, view cacheName);
+        return (use self).runPrepared(use workspace, view path, view name, use loop, true, false);
+    }
+
+    // GPU requests use the same validated frame and hit-map formats as fresh
+    // paint. If commands cannot represent the scene, render returns a CPU frame.
+    // The consumer commits GPU hit targets only after the presentation ACK.
+    public method withPreparedGpu(use self, use workspace: DirectoryContents, view path: Path,
+        view name: EntryName, view cacheName: EntryName, use loop: WebScrollPaintLoop) -> i64 io {
+        (use self).bindCache(use workspace, view path, view name, view cacheName);
+        return (use self).runPrepared(use workspace, view path, view name, use loop, true, true);
     }
 
     public method dispose(use self) io { (use self.client).dispose(); }
