@@ -169,6 +169,7 @@ struct WindowSession {
     WindowSignal signals[7];
     unsigned signal_count;
     uint32_t width, height, id;
+    uint32_t announced_width, announced_height;
     uint16_t scale_top, scale_bottom;
     uint32_t device_scale;
     int accept_resize;
@@ -796,6 +797,13 @@ static int on_wheel(GtkWidget *window, GdkEvent *input, void *data)
     return 1;
 }
 
+static int64_t report_surface(WindowSession *session, WindowScale scale, uint8_t *output, size_t capacity)
+{
+    session->announced_width = session->width;
+    session->announced_height = session->height;
+    return encode_window_open(output, capacity, session->id, session->device_scale, session->width, session->height, scale);
+}
+
 static int64_t dequeue_event(WindowSession *session, uint8_t *output, size_t capacity)
 {
     if (!session->window) return -EBADF;
@@ -818,6 +826,10 @@ static int64_t dequeue_event(WindowSession *session, uint8_t *output, size_t cap
     const int64_t length = encode_window_event(event, session->id,
         window_scale(session->scale_top * session->device_scale, session->scale_bottom), output, capacity);
     if (length < 0) return length;
+    if (event->kind == EVENT_RESIZED) {
+        session->announced_width = event->surface_width;
+        session->announced_height = event->surface_height;
+    }
     session->press_ready = event->kind == EVENT_POINTER_DOWN && event->detail != 0;
     if (session->press_ready) {
         session->press_root_x = event->root_x;
@@ -998,7 +1010,7 @@ static int64_t open_window(const uint8_t *input, size_t count,
     session->next = windows;
     windows = session;
     if (legacy) legacy_window = session;
-    return encode_window_open(output, capacity, session->id, session->device_scale, session->width, session->height, scale);
+    return report_surface(session, scale, output, capacity);
 }
 
 static int64_t present_window(WindowSession *session, const uint8_t *input, size_t count)
@@ -1008,8 +1020,12 @@ static int64_t present_window(WindowSession *session, const uint8_t *input, size
     const uint32_t width = get_u32(input + 1);
     const uint32_t height = get_u32(input + 5);
     const uint64_t pixels = (uint64_t)width * height;
-    if (width != session->width || height != session->height
-        || pixels > 16777216 || count != 9u + pixels * 4u) return -EINVAL;
+    if (!width || !height || pixels > 16777216 || count != 9u + pixels * 4u) return -EINVAL;
+    if (width != session->width || height != session->height) {
+        // GTK has resized the surface before the caller received the new geometry.
+        if (width == session->announced_width && height == session->announced_height) return -WINDOW_STALE_FRAME;
+        return -EINVAL;
+    }
     unsigned char *copy = malloc((size_t)pixels * 4u);
     if (!copy) return -ENOMEM;
     memcpy(copy, input + 9, (size_t)pixels * 4u);
@@ -1250,7 +1266,9 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
             api.window_set_decorated(session->window, session->decorated);
             announce_window_frame(session, api.widget_get_window(session->window));
         }
-        return 0;
+        if (capacity < WINDOW_OPEN_SURFACE_REPLY) return 0;
+        const WindowScale scale = window_scale(session->scale_top * session->device_scale, session->scale_bottom);
+        return report_surface(session, scale, output, capacity);
     }
     if (input[0] == WINDOW_PRESENT) return present_window(session, input, count);
     if (input[0] == WINDOW_GPU_ENABLE && count == 1) return enable_gpu(session);
