@@ -1,0 +1,161 @@
+import { BinaryWriter } from "std/binary";
+import { appendBufferRange, appendBytes, bufferByteAt, bufferLength, byteLength, clearBuffer } from "std/bytes";
+import { callBufferBytes } from "std/ffi-bytes";
+import { readWindowUInt } from "../window/event-wire.aila";
+
+function commandFits(command: i64) -> bool {
+    return command >= 0 && command <= 4294967295i64;
+}
+
+function appendText(view writer: BinaryWriter, use packet: Buffer<Byte>, text: Bytes, limit: i64) {
+    const length = byteLength(text);
+    if (length > limit) { throw -22; }
+    (view writer).writeU16(use packet, u16(length));
+    appendBytes(use packet, text);
+}
+
+export class DesktopTrayMenu {
+    entries: Buffer<Byte>;
+    count: i64;
+
+    init() {
+        self.entries = Buffer.bytes(16 * (4 + 2 + 96));
+        self.count = 0;
+    }
+
+    public method add(use self, command: i64, label: Bytes) {
+        if (!commandFits(command) || command === 0 || byteLength(label) < 1 || byteLength(label) > 96) {
+            throw -22;
+        }
+        if (self.count === 16) { throw -105; }
+        const writer = new BinaryWriter(true);
+        (view writer).writeU32(use self.entries, u32(command));
+        appendText(view writer, use self.entries, label, 96);
+        self.count = self.count + 1;
+    }
+
+    public method encode(use self, view writer: BinaryWriter, use packet: Buffer<Byte>) {
+        if (self.count === 0) { throw -22; }
+        (view writer).writeU8(use packet, u8(self.count));
+        const count = bufferLength(use self.entries);
+        appendBufferRange(use packet, use self.entries, 0, count);
+    }
+}
+
+export enum DesktopActionSource { Tray, Notification }
+
+// Reuse the slot when polling the desktop connection. Read it after a successful poll.
+export class DesktopAction {
+    origin: DesktopActionSource;
+    identifier: i64;
+    notice: i64;
+
+    init() {
+        self.origin = DesktopActionSource.Tray;
+        self.identifier = 0;
+        self.notice = 0;
+    }
+
+    public method source(view self) -> DesktopActionSource { return self.origin; }
+    public method command(view self) -> i64 { return self.identifier; }
+    public method notificationId(view self) -> i64 { return self.notice; }
+
+    public method receive(use self, use response: Buffer<Byte>) {
+        const source = bufferByteAt(use response, 0);
+        const command = readWindowUInt(use response, 1, 4);
+        const notice = readWindowUInt(use response, 5, 4);
+        if (command === 0) { throw -5; }
+        if (source === 1 && notice === 0) {
+            self.origin = DesktopActionSource.Tray;
+        } else if (source === 2 && notice > 0) {
+            self.origin = DesktopActionSource.Notification;
+        } else { throw -5; }
+        self.identifier = command;
+        self.notice = notice;
+    }
+}
+
+// One desktop connection serves the application, including when its last window is hidden.
+// Open, poll and close it on the GUI thread.
+export class DesktopIntegration {
+    active: bool;
+    writer: BinaryWriter;
+    request: Buffer<Byte>;
+    response: Buffer<Byte>;
+
+    init() {
+        self.active = false;
+        self.writer = new BinaryWriter(true);
+        self.request = Buffer.bytes(1 + 5 * 2 + 256 + 128 + 512 + 4096 + 128 + 8);
+        self.response = Buffer.bytes(9);
+    }
+
+    method begin(use self, operation: u8) {
+        clearBuffer(use self.request);
+        (view self.writer).writeU8(use self.request, operation);
+    }
+
+    method send(use self, capacity: i64) -> i64 io {
+        const count = bufferLength(use self.request);
+        clearBuffer(use self.response);
+        return callBufferBytes(Bytes("desktop-integration"), use self.request, 0, count, use self.response, capacity);
+    }
+
+    public method open(use self) io {
+        if (self.active) { throw -16; }
+        (use self).begin(1u8);
+        (use self).send(0);
+        self.active = true;
+    }
+
+    public method installTray(use self, id: Bytes, title: Bytes, icon: Bytes, primaryCommand: i64,
+        use menu: DesktopTrayMenu) io {
+        if (!self.active) { throw -9; }
+        if (!commandFits(primaryCommand) || byteLength(id) < 1 || byteLength(title) < 1 || byteLength(icon) < 1) {
+            throw -22;
+        }
+        (use self).begin(2u8);
+        appendText(view self.writer, use self.request, id, 128);
+        appendText(view self.writer, use self.request, title, 256);
+        appendText(view self.writer, use self.request, icon, 128);
+        (view self.writer).writeU32(use self.request, u32(primaryCommand));
+        (use menu).encode(view self.writer, use self.request);
+        (use self).send(0);
+    }
+
+    public method notify(use self, app: Bytes, icon: Bytes, title: Bytes, body: Bytes,
+        timeoutMillis: i64, action: i64, actionLabel: Bytes) -> i64 io {
+        if (!self.active) { throw -9; }
+        if (timeoutMillis < -1 || timeoutMillis > 2147483647 || !commandFits(action)
+            || (action === 0) !== (byteLength(actionLabel) === 0)
+            || byteLength(app) < 1 || byteLength(title) < 1) { throw -22; }
+        (use self).begin(3u8);
+        appendText(view self.writer, use self.request, app, 256);
+        appendText(view self.writer, use self.request, icon, 128);
+        appendText(view self.writer, use self.request, title, 512);
+        appendText(view self.writer, use self.request, body, 4096);
+        (view self.writer).writeI32(use self.request, i32(timeoutMillis));
+        (view self.writer).writeU32(use self.request, u32(action));
+        appendText(view self.writer, use self.request, actionLabel, 128);
+        if ((use self).send(4) !== 4) { throw -5; }
+        return readWindowUInt(use self.response, 0, 4);
+    }
+
+    public method poll(use self, use action: DesktopAction) -> bool io {
+        if (!self.active) { throw -9; }
+        (use self).begin(4u8);
+        const count = (use self).send(9);
+        if (count === 0) { return false; }
+        if (count !== 9) { throw -5; }
+        (use action).receive(use self.response);
+        return true;
+    }
+
+    public method close(use self) io {
+        if (self.active) {
+            (use self).begin(5u8);
+            (use self).send(0);
+            self.active = false;
+        }
+    }
+}
