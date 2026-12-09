@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include "window-timers.h"
 #include "window-wire.h"
 // The native adapter toolchain compiles one translation unit per library.
@@ -1069,6 +1072,9 @@ static int64_t close_window(void)
     if (!session.window) return 0;
     GtkWidget *window = session.window;
     GtkIMContext *im = session.im;
+#if defined(__GLIBC__)
+    const int had_gpu = session.gpu.area != NULL || session.last_gpu_presentation != 0;
+#endif
     release_gpu();
     api.widget_destroy(window);
     api.object_unref(window);
@@ -1076,6 +1082,10 @@ static int64_t close_window(void)
     GdkDisplay *display = api.display_get_default();
     if (display) api.display_flush(display);
     memset(&session, 0, sizeof(session));
+#if defined(__GLIBC__)
+    // Mesa may leave sizeable unused heap pages after destroying a GL context.
+    if (had_gpu) malloc_trim(0);
+#endif
     return 0;
 }
 
