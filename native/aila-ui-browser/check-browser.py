@@ -37,18 +37,16 @@ class DevTools:
             params.update(button="left", clickCount=1)
         self.call("Input.dispatchMouseEvent", **params)
 
-    def state(self):
+    def evaluate(self, expression):
         result = self.call(
-            "Runtime.evaluate",
-            expression="document.querySelector('main')?.dataset.state",
-            returnByValue=True,
+            "Runtime.evaluate", expression=expression, returnByValue=True,
         )
         return result["result"].get("value")
 
-    def expect(self, expected):
+    def expect(self, expected, expression="document.querySelector('main')?.dataset.state"):
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
-            state = self.state()
+            state = self.evaluate(expression)
             if state == expected:
                 return state
             if self.exceptions:
@@ -88,8 +86,56 @@ def debug_socket(profile):
     raise RuntimeError("Chromium failed to expose a DevTools page")
 
 
-def run(browser, url, work):
-    verify_http(url)
+def check_drag(page):
+    page.expect("2 0 20 20 90 60")
+    page.call("Network.emulateNetworkConditions", offline=True,
+              latency=0, downloadThroughput=0, uploadThroughput=0)
+
+    page.mouse("mouseMoved", 35, 31, False)
+    page.mouse("mousePressed", 35, 31, True)
+    page.expect("1 1 20 20 90 60")
+    page.mouse("mouseMoved", 60, 48, True)
+    page.mouse("mouseMoved", 128, 82, True)
+    page.expect("1 1 113 71 90 60")
+    page.mouse("mouseReleased", 128, 82, False)
+    print(page.expect("1 0 113 71 90 60"))
+
+    page.mouse("mouseMoved", 95, 68, False)
+    page.mouse("mousePressed", 95, 68, True)
+    page.mouse("mouseMoved", 117, 92, True)
+    page.expect("2 2 113 71 112 84")
+    page.call("Input.dispatchKeyEvent", type="keyDown", key="Escape", code="Escape")
+    page.call("Input.dispatchKeyEvent", type="keyUp", key="Escape", code="Escape")
+    page.mouse("mouseMoved", 190, 150, True)
+    page.mouse("mouseReleased", 190, 150, False)
+    print(page.expect("2 0 113 71 112 84"))
+
+
+def check_demo(page):
+    page.expect("true", "document.documentElement.dataset.ailaReady")
+    active = page.evaluate("""
+        (() => { const r = document.querySelector('#run-command').getBoundingClientRect();
+                 return [r.left + r.width / 2, r.top + r.height / 2]; })()
+    """)
+    disabled = page.evaluate("""
+        (() => { const r = document.querySelector('#disabled-command').getBoundingClientRect();
+                 return [r.left + r.width / 2, r.top + r.height / 2]; })()
+    """)
+    output = "document.querySelector('#command-result').textContent"
+    page.expect("Готово к запуску", output)
+    page.call("Network.emulateNetworkConditions", offline=True,
+              latency=0, downloadThroughput=0, uploadThroughput=0)
+    for location, expected in ((active, "Команда выполнена"), (disabled, "Команда выполнена"),
+                               (active, "Готово к запуску")):
+        page.mouse("mousePressed", *location, True)
+        page.mouse("mouseReleased", *location, False)
+        page.expect(expected, output)
+    print("PASS Aila UI catalog command, disabled control and offline update")
+
+
+def run(browser, url, work, demo):
+    if not demo:
+        verify_http(url)
     profile = work / "profile"
     with (work / "chromium.log").open("wb") as log:
         process = subprocess.Popen(
@@ -109,28 +155,10 @@ def run(browser, url, work):
                 page.call("Page.enable")
                 page.call("Network.enable")
                 page.call("Page.navigate", url=url)
-                page.expect("2 0 20 20 90 60")
-                page.call("Network.emulateNetworkConditions", offline=True,
-                          latency=0, downloadThroughput=0, uploadThroughput=0)
-
-                page.mouse("mouseMoved", 35, 31, False)
-                page.mouse("mousePressed", 35, 31, True)
-                page.expect("1 1 20 20 90 60")
-                page.mouse("mouseMoved", 60, 48, True)
-                page.mouse("mouseMoved", 128, 82, True)
-                page.expect("1 1 113 71 90 60")
-                page.mouse("mouseReleased", 128, 82, False)
-                print(page.expect("1 0 113 71 90 60"))
-
-                page.mouse("mouseMoved", 95, 68, False)
-                page.mouse("mousePressed", 95, 68, True)
-                page.mouse("mouseMoved", 117, 92, True)
-                page.expect("2 2 113 71 112 84")
-                page.call("Input.dispatchKeyEvent", type="keyDown", key="Escape", code="Escape")
-                page.call("Input.dispatchKeyEvent", type="keyUp", key="Escape", code="Escape")
-                page.mouse("mouseMoved", 190, 150, True)
-                page.mouse("mouseReleased", 190, 150, False)
-                print(page.expect("2 0 113 71 112 84"))
+                if demo:
+                    check_demo(page)
+                else:
+                    check_drag(page)
         finally:
             process.terminate()
             try:
@@ -145,8 +173,9 @@ def main():
     parser.add_argument("browser")
     parser.add_argument("url")
     parser.add_argument("work", type=Path)
+    parser.add_argument("--demo", action="store_true")
     args = parser.parse_args()
-    run(args.browser, args.url, args.work)
+    run(args.browser, args.url, args.work, args.demo)
 
 
 if __name__ == "__main__":

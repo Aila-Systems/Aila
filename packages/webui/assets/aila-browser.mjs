@@ -7,6 +7,48 @@ export async function loadAilaModule(url, imports = {}) {
     return instance.exports;
 }
 
+export function attachAilaActions(root, exports) {
+    const listeners = new AbortController();
+    const outputs = new Map();
+    for (const output of root.querySelectorAll("output[id][data-aila-states]")) {
+        const values = JSON.parse(output.dataset.ailaStates);
+        const index = Number(output.dataset.ailaState);
+        if (!Array.isArray(values) || !values.every((value) => typeof value === "string")
+            || !Number.isInteger(index) || index < 0 || index >= values.length) {
+            throw new Error(`Invalid state declaration for ${output.id}`);
+        }
+        outputs.set(output.id, { output, values, index });
+    }
+    root.addEventListener("click", (event) => {
+        const button = event.target.closest("button[data-aila-action][data-aila-output]");
+        if (!button || !root.contains(button) || button.matches(":disabled")) return;
+        const result = outputs.get(button.dataset.ailaOutput);
+        const action = exports[button.dataset.ailaAction];
+        if (!result || typeof action !== "function") {
+            throw new Error(`Unbound Aila action on ${button.id}`);
+        }
+        const next = Number(action(BigInt(result.index)));
+        if (!Number.isInteger(next) || next < 0 || next >= result.values.length) {
+            throw new Error(`Aila action returned an invalid state on ${button.id}`);
+        }
+        result.index = next;
+        result.output.dataset.ailaState = String(next);
+        result.output.textContent = result.values[next];
+        event.preventDefault();
+    }, { signal: listeners.signal });
+    return () => listeners.abort();
+}
+
+if (typeof document !== "undefined" && document.documentElement.dataset.ailaModule) {
+    const root = document.documentElement;
+    const exports = await loadAilaModule(root.dataset.ailaModule);
+    const close = attachAilaActions(root, exports);
+    window.addEventListener("pagehide", (event) => {
+        if (!event.persisted) close();
+    });
+    root.dataset.ailaReady = "true";
+}
+
 export const PointerKind = Object.freeze({ Down: 1, Move: 2, Up: 3, Cancel: 4 });
 
 export function attachAilaPointer(surface, dispatch) {
