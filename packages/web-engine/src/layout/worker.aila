@@ -6,6 +6,7 @@ import { FileReader, Reader } from "std/stream";
 import { monotonicMillis } from "std/time";
 import { FontPacketRelay } from "gui";
 import { DomDocument, HtmlDocument, domSnapshotLimits, readHtmlDocumentSnapshot } from "../dom/document.aila";
+import { parseHtmlBounded } from "../html/tree-builder.aila";
 import { CssCascadedStyle } from "../style/cascade.aila";
 import { CssComputedStyles } from "../style/computed.aila";
 import { CssSheetStyles, CssStyleTracker } from "../style/restyle.aila";
@@ -14,11 +15,12 @@ import { WebBlockLayout, WebBoxKind } from "./block.aila";
 import { WebFontMeasurer } from "./fonts.aila";
 import { WebInlineLines } from "./inline.aila";
 import { finiteLayoutValue } from "./lengths.aila";
-import { LayoutSnapshotIdentity, writeIdentifiedLayoutSnapshot, writeLayoutSnapshot } from "./snapshot.aila";
+import { LayoutSnapshotIdentity, identifiedLayoutSlotLimit, writeIdentifiedLayoutPublication, writeLayoutSnapshot } from "./snapshot.aila";
 import { WebLayoutSnapshotReader } from "./snapshot-reader.aila";
 import { LayoutInputReader, LayoutWorkerInput, layoutInputDomCapacity, layoutInputGeneration, layoutInputNodeLimit } from "./worker-input.aila";
 
 export enum WebLayoutStyleInput { Authored, Computed }
+enum WebLayoutSource { SnapshotFile, SnapshotMemory, HtmlMemory }
 
 record WebLayoutJobRequest {
     domPath: Bytes; stylePath: Bytes; input: WebLayoutStyleInput; width: i64; height: f64;
@@ -34,7 +36,7 @@ export function webLayoutJobRequest(domPath: Bytes, stylePath: Bytes, input: Web
 record LayoutWorkerChannels {
     fontRequests: i64; fontReplies: i64; fontLimit: i64; frame: i64; done: i64; cancellation: i64;
     timeoutMs: i64; frameCapacity: i64; cssCapacity: i64;
-    inputQueue: i64; domBytes: i64; cssBytes: i64; documentEpoch: i64; identityBytes: i64;
+    inputQueue: i64; domBytes: i64; cssBytes: i64; documentEpoch: i64; identityBytes: i64; markup: bool;
 }
 
 // An empty sidecar denotes the dense document epoch API.
@@ -65,7 +67,7 @@ impl LayoutSnapshotIdentity for WorkerLayoutIdentity;
 
 function chunkBytes() -> i64 { return 16384; }
 function doneBytes() -> i64 { return 24; }
-function bootstrapBytes() -> i64 { return 160; }
+function bootstrapBytes() -> i64 { return 168; }
 function checkStatus(status: i64) { if (status < 0) { throw status; } }
 
 function readStyles(path: Bytes, capacity: i64) -> Bytes {
@@ -115,7 +117,8 @@ function renderDocument(view document: HtmlDocument, css: Bytes, request: WebLay
     const frame = Buffer.bytes(channels.frameCapacity);
     if (channels.documentEpoch > 0) {
         const identity = new WorkerLayoutIdentity(channels.documentEpoch, document.styleRevision(), document.count(), generations);
-        writeIdentifiedLayoutSnapshot(view layout, view lines, use frame, request.id, channels.frameCapacity, status, view identity);
+        writeIdentifiedLayoutPublication(view layout, view lines, use frame, request.id, request.revision,
+            channels.frameCapacity, status, view identity);
     } else {
         writeLayoutSnapshot(view layout, view lines, use frame, request.id, channels.frameCapacity, status);
     }
@@ -136,12 +139,27 @@ function renderDocument(view document: HtmlDocument, css: Bytes, request: WebLay
     return length;
 }
 
+function renderMarkup(request: WebLayoutJobRequest, channels: LayoutWorkerChannels,
+    view watcher: JobReceiver, use signal: Buffer<Byte>) -> i64 {
+    if (channels.inputQueue <= 0 || channels.documentEpoch <= 0 || channels.identityBytes !== 0
+        || request.input !== WebLayoutStyleInput.Authored) { throw -74; }
+    const input = new LayoutInputReader(channels.inputQueue, channels.timeoutMs, channels.domBytes);
+    const markup = (use input).readMarkup();
+    const css = (use input).readCss(channels.cssBytes, channels.cssCapacity);
+    allowWork(view watcher, use signal);
+    const document = parseHtmlBounded(markup, layoutInputNodeLimit(), 65536);
+    if (document.count() > identifiedLayoutSlotLimit(channels.frameCapacity)) { throw -28; }
+    return renderDocument(view document, css, request, channels, view watcher, use signal, Bytes(""));
+}
+
 function render(request: WebLayoutJobRequest, channels: LayoutWorkerChannels) -> i64 {
     const watcher = new JobReceiver(channels.cancellation);
     const signal = Buffer.bytes(0);
-    const limits = domSnapshotLimits(layoutInputNodeLimit(), 65536, 1048576, layoutInputDomCapacity());
     allowWork(view watcher, use signal);
+    if (channels.markup) { return renderMarkup(request, channels, view watcher, use signal); }
+    const limits = domSnapshotLimits(layoutInputNodeLimit(), 65536, 1048576, layoutInputDomCapacity());
     if (channels.inputQueue > 0) {
+        if (channels.domBytes < 120) { throw -27; }
         const input = new LayoutInputReader(channels.inputQueue, channels.timeoutMs, channels.domBytes);
         const document = readHtmlDocumentSnapshot(use input, limits);
         if (document.styleRevision() !== request.revision) { throw -116; }
@@ -181,7 +199,7 @@ function layoutTask(domPath: Bytes, stylePath: Bytes, bootstrapId: i64) -> i64 {
         cancellation: bufferI64(use packet, 88), timeoutMs: bufferI64(use packet, 96), frameCapacity: bufferI64(use packet, 104),
         cssCapacity: bufferI64(use packet, 112),
         inputQueue: bufferI64(use packet, 120), domBytes: bufferI64(use packet, 128), cssBytes: bufferI64(use packet, 136),
-        documentEpoch: bufferI64(use packet, 144), identityBytes: bufferI64(use packet, 152) };
+        documentEpoch: bufferI64(use packet, 144), identityBytes: bufferI64(use packet, 152), markup: bufferI64(use packet, 160) === 1 };
     const result = Buffer.bytes(doneBytes());
     const binary = new BinaryWriter(true);
     const sender = new JobSender(channels.done, 1);
@@ -339,15 +357,21 @@ class ActiveWebLayoutJob {
         (use self.memoryInput).stageComputed(view document, view styles, view tracker);
     }
 
+    public method stageMarkup(use self, use markup: Buffer<Byte>, use css: Buffer<Byte>, revision: i64) io {
+        (use self.memoryInput).stageMarkup(use markup, use css, revision);
+    }
+
+    public method clearPrepared(use self) { (use self.memoryInput).clearPrepared(); }
+
     public method setDocumentEpoch(use self, epoch: i64) { self.documentEpoch = epoch; }
 
     public method begin(use self, input: WebLayoutStyleInput, width: i64, height: f64, reducedMotion: bool,
-        request: i64, revision: i64, memoryInput: bool) -> i64 io {
+        request: i64, revision: i64, source: WebLayoutSource) -> i64 io {
         let inputQueue = 0;
         let domBytes = 0;
         let cssBytes = 0;
         let identityBytes = 0;
-        if (memoryInput) {
+        if (source !== WebLayoutSource.SnapshotFile) {
             inputQueue = (use self.memoryInput).begin(revision);
             domBytes = (use self.memoryInput).domLength();
             cssBytes = (use self.memoryInput).cssLength();
@@ -381,6 +405,7 @@ class ActiveWebLayoutJob {
         self.binary.writeI64(use self.metadata, cssBytes);
         self.binary.writeI64(use self.metadata, self.documentEpoch);
         self.binary.writeI64(use self.metadata, identityBytes);
+        self.binary.writeI64(use self.metadata, source === WebLayoutSource.HtmlMemory);
         checkStatus((use self.sendBootstrap).trySendFrom(use self.metadata));
         return self.bootstrap.id();
     }
@@ -497,7 +522,7 @@ export class WebLayoutWorker {
     domPath: Bytes;
     stylePath: Bytes;
     input: WebLayoutStyleInput;
-    memoryInput: bool;
+    source: WebLayoutSource;
     documentEpoch: i64;
     active: bool;
     disposed: bool;
@@ -512,33 +537,37 @@ export class WebLayoutWorker {
         self.stylePath = emptyPath;
         self.job = new ActiveWebLayoutJob(frameCapacity, cssCapacity, fontPacketLimit, timeoutMs);
         self.input = WebLayoutStyleInput.Authored;
-        self.memoryInput = false;
+        self.source = WebLayoutSource.SnapshotFile;
         self.documentEpoch = 0;
         self.active = false;
         self.disposed = false;
     }
 
-    public method setSources(use self, domPath: Bytes, stylePath: Bytes, input: WebLayoutStyleInput) {
+    method requireIdle(view self) {
         if (self.active || self.disposed) { throw -16; }
+    }
+
+    public method setSources(use self, domPath: Bytes, stylePath: Bytes, input: WebLayoutStyleInput) {
+        self.requireIdle();
         self.domPath = domPath;
         self.stylePath = stylePath;
         self.input = input;
-        self.memoryInput = false;
+        self.source = WebLayoutSource.SnapshotFile;
         self.documentEpoch = 0;
     }
 
-    method prepareAuthoredMemory(use self) {
-        if (self.active || self.disposed) { throw -16; }
-        self.memoryInput = true;
-        self.documentEpoch = 0;
+    method selectMemorySource(use self, source: WebLayoutSource, input: WebLayoutStyleInput, epoch: i64) {
+        self.source = source;
+        self.documentEpoch = epoch;
         self.domPath = self.emptyPath;
         self.stylePath = self.emptyPath;
-        self.input = WebLayoutStyleInput.Authored;
+        self.input = input;
     }
 
     // Serialize a live DOM revision and retain it across viewport-only requests.
     public method setMemorySources(use self, view document: HtmlDocument, css: Bytes) io {
-        (use self).prepareAuthoredMemory();
+        self.requireIdle();
+        (use self).selectMemorySource(WebLayoutSource.SnapshotMemory, WebLayoutStyleInput.Authored, 0);
         (use self.job).stageAuthored(view document, css);
     }
 
@@ -552,19 +581,32 @@ export class WebLayoutWorker {
     // Seal slot generations together with the same DOM revision and authored stylesheet.
     public method setMemorySourcesWithIdentity(use self, view document: DomDocument, css: Bytes,
         view identity: LayoutSnapshotIdentity) io {
-        (use self).prepareAuthoredMemory();
+        self.requireIdle();
+        (use self).selectMemorySource(WebLayoutSource.SnapshotMemory, WebLayoutStyleInput.Authored, 0);
         self.documentEpoch = (use self.job).stageIdentified(view document, css, view identity);
+    }
+
+    // The epoch identifies this markup's node slots. Mount changed markup with a fresh epoch.
+    // The application supplies the revision of the HTML/CSS pair used for publication.
+    public method setMemoryMarkup(use self, use markup: Buffer<Byte>, use css: Buffer<Byte>, epoch: i64, sourceRevision: i64) io {
+        self.requireIdle();
+        if (epoch <= 0 || sourceRevision < 0) { throw -22; }
+        (use self.job).stageMarkup(use markup, use css, sourceRevision);
+        (use self).selectMemorySource(WebLayoutSource.HtmlMemory, WebLayoutStyleInput.Authored, epoch);
+    }
+
+    // Forget the source and retain transport capacity for the next document.
+    public method clearPreparedSource(use self) {
+        self.requireIdle();
+        (use self.job).clearPrepared();
+        (use self).selectMemorySource(WebLayoutSource.SnapshotMemory, WebLayoutStyleInput.Authored, 0);
     }
 
     // The tracker must have completed its restyle for the requested viewport options.
     public method setMemoryComputedSources(use self, view document: HtmlDocument, view styles: CssComputedStyles,
         view tracker: CssStyleTracker) io {
-        if (self.active || self.disposed) { throw -16; }
-        self.memoryInput = true;
-        self.documentEpoch = 0;
-        self.domPath = self.emptyPath;
-        self.stylePath = self.emptyPath;
-        self.input = WebLayoutStyleInput.Computed;
+        self.requireIdle();
+        (use self).selectMemorySource(WebLayoutSource.SnapshotMemory, WebLayoutStyleInput.Computed, 0);
         (use self.job).stageComputed(view document, view styles, view tracker);
     }
 
@@ -572,7 +614,7 @@ export class WebLayoutWorker {
         use front: WebLayoutSnapshotReader, use eventLoop: WebLayoutEventLoop) -> i64 io {
         let bootstrap = 0;
         (use self.job).setDocumentEpoch(self.documentEpoch);
-        try { bootstrap = (use self.job).begin(self.input, width, height, reducedMotion, requestId, revision, self.memoryInput); }
+        try { bootstrap = (use self.job).begin(self.input, width, height, reducedMotion, requestId, revision, self.source); }
         catch (error) { if (error === -116) { return error; } throw error; }
         let outcome = 0;
         let callbackFailed = false;
