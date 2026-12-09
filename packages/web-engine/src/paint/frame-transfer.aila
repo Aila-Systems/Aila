@@ -1,0 +1,187 @@
+import { appendBufferRange, bufferLength, bufferRemaining, clearBuffer } from "std/bytes";
+import { JobQueue, JobReceiver, JobSender } from "std/job-queue";
+import { Reader, Writer } from "std/stream";
+
+function chunkBytes() -> i64 { return 65536; }
+
+function dataSlots(limit: i64) -> i64 {
+    if (limit <= 0) { throw -22; }
+    const slots = (limit - 1) / chunkBytes() + 1;
+    if (slots >= 65536) { throw -22; }
+    return slots;
+}
+
+// One worker publishes one frame and its geometry. A separate completion
+// message carries the existing wire lengths and generation. No send waits
+// for the owner: the queue has room for one complete publication and a seal.
+export class WebPaintTransferWriter {
+    sender: JobSender;
+    chunk: Buffer<Byte>;
+    limit: i64;
+    length: i64;
+    finished: bool;
+
+    init(queue: i64, limit: i64) {
+        dataSlots(limit);
+        self.sender = new JobSender(queue, 1);
+        self.chunk = Buffer.bytes(chunkBytes());
+        self.limit = limit;
+        self.length = 0;
+        self.finished = false;
+    }
+
+    method send(use self) io {
+        const status = (use self.sender).trySendFrom(use self.chunk);
+        if (status === -11) { throw -28; }
+        if (status < 0) { throw status; }
+    }
+
+    public method write(use self, use source: Buffer<Byte>, offset: i64, count: i64) -> i64 io {
+        const available = bufferLength(use source);
+        if (offset < 0 || count < 0 || offset > available || count > available - offset) { throw -2101; }
+        if (self.finished) { throw -9; }
+        if (count > self.limit - self.length) { throw -27; }
+        let copied = count;
+        const room = bufferRemaining(use self.chunk);
+        if (copied > room) { copied = room; }
+        if (copied === 0) { return 0; }
+        appendBufferRange(use self.chunk, use source, offset, copied);
+        self.length = self.length + copied;
+        if (copied === room) { (use self).send(); }
+        return copied;
+    }
+
+    public method finish(use self) -> i64 io {
+        if (self.finished || self.length === 0) { throw -9; }
+        if (bufferLength(use self.chunk) !== 0) { (use self).send(); }
+        (use self).send();
+        self.finished = true;
+        return self.length;
+    }
+}
+impl Writer for WebPaintTransferWriter;
+
+// The owner starts reading only after the joined worker reports success.
+// The final read validates the seal before delivering its bytes, so a layout
+// reader cannot install a partial publication. Reset retires the session ID.
+export class WebPaintTransfer {
+    queue: JobQueue;
+    receiver: JobReceiver;
+    chunk: Buffer<Byte>;
+    seal: Buffer<Byte>;
+    limit: i64;
+    remaining: i64;
+    offset: i64;
+    state: i64;
+
+    init(limit: i64) {
+        const slots = dataSlots(limit);
+        self.chunk = Buffer.bytes(chunkBytes());
+        self.seal = Buffer.bytes(0);
+        const queue = new JobQueue(slots + 1, chunkBytes(), 1, 0);
+        try { self.receiver = new JobReceiver(queue.id()); }
+        catch (error) { (use queue).close(); (use queue).dispose(); throw error; }
+        self.queue = give queue;
+        self.limit = limit;
+        self.remaining = 0;
+        self.offset = 0;
+        self.state = 0;
+    }
+
+    public method limit(view self) -> i64 { return self.limit; }
+
+    public method reserve(use self, limit: i64) io {
+        if (self.state !== 0) { throw -16; }
+        const slots = dataSlots(limit);
+        if (limit <= self.limit) { return; }
+        const replacement = new JobQueue(slots + 1, chunkBytes(), 1, 0);
+        try {
+            (use self.queue).close();
+            const status = (use self.queue).dispose();
+            if (status < 0) { throw status; }
+        } catch (error) {
+            (use replacement).close();
+            (use replacement).dispose();
+            throw error;
+        }
+        (use self.receiver).rebindQueue(replacement.id());
+        self.queue = give replacement;
+        self.limit = limit;
+    }
+
+    public method begin(use self) -> i64 {
+        if (self.state !== 0) { throw -16; }
+        self.state = 1;
+        return self.queue.id();
+    }
+
+    public method open(use self, length: i64) {
+        if (self.state !== 1) { throw -9; }
+        if (length <= 0 || length > self.limit) { throw -74; }
+        self.remaining = length;
+        self.state = 2;
+    }
+
+    method verifySeal(use self) io {
+        const status = self.receiver.tryReceive(use self.seal);
+        if (status === -11 || status === -32) { throw -61; }
+        if (status !== 0 || self.queue.pending() !== 0) { throw -74; }
+    }
+
+    public method read(use self, use target: Buffer<Byte>, count: i64) -> i64 io {
+        if (self.state !== 2) { throw -9; }
+        if (count < 0 || count > bufferRemaining(use target)) { throw -2101; }
+        if (count === 0 || self.remaining === 0) { return 0; }
+        if (self.offset === bufferLength(use self.chunk)) {
+            // A whole intermediate packet fits directly in the caller's staging
+            // buffer. Use scratch for partial reads and the seal-checked tail.
+            if (count >= chunkBytes() && self.remaining > chunkBytes()) {
+                const length = self.receiver.tryReceive(use target);
+                if (length === -11 || length === -32 || length === 0) { throw -61; }
+                if (length < 0) { throw length; }
+                if (length !== chunkBytes()) { throw -74; }
+                self.remaining = self.remaining - length;
+                return length;
+            }
+            clearBuffer(use self.chunk);
+            self.offset = 0;
+            const length = self.receiver.tryReceive(use self.chunk);
+            if (length === -11 || length === -32 || length === 0) { throw -61; }
+            if (length < 0) { throw length; }
+            if (length > self.remaining) { throw -74; }
+        }
+        let available = bufferLength(use self.chunk) - self.offset;
+        if (count < available) { available = count; }
+        if (available === self.remaining) { (use self).verifySeal(); }
+        appendBufferRange(use target, use self.chunk, self.offset, available);
+        self.offset = self.offset + available;
+        self.remaining = self.remaining - available;
+        return available;
+    }
+
+    public method finish(use self) {
+        if (self.state !== 2) { throw -9; }
+        if (self.remaining !== 0) { throw -61; }
+        self.state = 3;
+    }
+
+    public method resetAfterJoin(use self) io {
+        if (self.state === 0 || self.state === 4) { return; }
+        (use self.queue).close();
+        const id = (use self.queue).resetClosed();
+        (use self.receiver).rebindQueue(id);
+        clearBuffer(use self.chunk);
+        self.remaining = 0;
+        self.offset = 0;
+        self.state = 0;
+    }
+
+    public method dispose(use self) io {
+        if (self.state === 4) { return; }
+        (use self.queue).close();
+        const status = (use self.queue).dispose();
+        if (status < 0) { throw status; }
+        self.state = 4;
+    }
+}
+impl Reader for WebPaintTransfer;

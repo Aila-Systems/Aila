@@ -1,0 +1,453 @@
+import { BinaryWriter } from "std/binary";
+import { appendBufferRange, appendBytes, bufferBytes, bufferI64, bufferLength, byteLength, clearBuffer } from "std/bytes";
+import { checkedAddI64 } from "std/int";
+import { JobQueue, JobReceiver, JobSender } from "std/job-queue";
+import { monotonicMillis } from "std/time";
+import { FontPacketRelay, PixelFrame } from "graphics";
+import { WindowFrame } from "gui";
+import { AilaDomDocumentVisitor, HtmlDocument, LayoutInputReader, LayoutSnapshotSection, LayoutWorkerInput, WebLayoutSnapshotReader,
+    WebPaintFrameReader, WebPaintFrameWriter, WebPaintTransfer, WebPaintTransferWriter, WorkerLayoutIdentity,
+    domHandleStride, domSnapshotLimits, layoutInputDomCapacity, layoutInputNodeLimit, readHtmlDocumentSnapshot,
+    webPaintFrameCapacity } from "web-engine";
+import { fixedFormCoordinate } from "./form-view.aila";
+import { DemoSurface, catalogSurfaceStateBytes } from "./surface.aila";
+
+function fontCapacity() -> i64 { return 131072; }
+function frameTimeout() -> i64 { return 15000; }
+function hitCapacity() -> i64 { return 262144; }
+function geometryCapacity() -> i64 { return 1048576; }
+function titleCapacity() -> i64 { return 256; }
+function surfaceOffset() -> i64 { return 184; }
+function chromeOffset() -> i64 { return surfaceOffset() + catalogSurfaceStateBytes(); }
+function titleOffset() -> i64 { return chromeOffset() + 24; }
+function bootstrapCapacity() -> i64 { return titleOffset() + titleCapacity(); }
+function completionSize() -> i64 { return 56; }
+function validScroll(value: f64) -> bool { return value >= 0.0 && value <= 9007199254740991.0; }
+
+function checkStatus(status: i64) { if (status < 0) { throw status; } }
+
+function disposeQueue(use queue: JobQueue) {
+    (use queue).close();
+    checkStatus((use queue).dispose());
+}
+
+record PaintJob {
+    input: i64; domBytes: i64; cssBytes: i64; identityBytes: i64;
+    epoch: i64; revision: i64; request: i64;
+    width: i64; height: i64; pixelWidth: i64; pixelHeight: i64; scaleTop: i64; scaleBottom: i64;
+    output: i64; outputLimit: i64; fontRequests: i64; fontReplies: i64; completion: i64;
+}
+
+function readPaintJob(use packet: Buffer<Byte>) -> PaintJob {
+    return PaintJob { input: bufferI64(use packet, 0), domBytes: bufferI64(use packet, 8),
+        cssBytes: bufferI64(use packet, 16), identityBytes: bufferI64(use packet, 24), epoch: bufferI64(use packet, 32),
+        revision: bufferI64(use packet, 40), request: bufferI64(use packet, 48), width: bufferI64(use packet, 56),
+        height: bufferI64(use packet, 64), pixelWidth: bufferI64(use packet, 72), pixelHeight: bufferI64(use packet, 80),
+        scaleTop: bufferI64(use packet, 88), scaleBottom: bufferI64(use packet, 96), output: bufferI64(use packet, 104),
+        outputLimit: bufferI64(use packet, 112), fontRequests: bufferI64(use packet, 136),
+        fontReplies: bufferI64(use packet, 144), completion: bufferI64(use packet, 152) };
+}
+
+record Publication { frameBytes: i64; geometryBytes: i64; scrollY: f64; totalBytes: i64; }
+
+function frameFromInput(job: PaintJob, use packet: Buffer<Byte>, frameHeight: i64, menu: bool, title: Bytes) -> Publication {
+    const limits = domSnapshotLimits(layoutInputNodeLimit(), 65536, 1048576, layoutInputDomCapacity());
+    const input = new LayoutInputReader(job.input, frameTimeout(), job.domBytes);
+    const document = readHtmlDocumentSnapshot(use input, limits);
+    if (document.styleRevision() !== job.revision) { throw -116; }
+    const css = (use input).readCss(job.cssBytes, layoutInputDomCapacity());
+    const generations = (use input).readIdentity(job.identityBytes, job.epoch, job.revision, document.count());
+    const identity = new WorkerLayoutIdentity(job.epoch, job.revision, document.count(), generations);
+    const surface = new DemoSurface(css, document.count(), job.width, job.height);
+    (use surface).attachFrameFonts(job.fontRequests, job.fontReplies);
+    (use surface).unpackFrameState(use packet, surfaceOffset());
+    (use surface).visit(view document);
+    const frame = new PixelFrame(job.pixelWidth, job.pixelHeight);
+    (use frame).trackRgbaExtent();
+    if (frameHeight === 0) {
+        (use surface).draw(use frame, job.scaleTop, job.scaleBottom);
+    } else {
+        const chrome = new WindowFrame(title, job.width, frameHeight);
+        (use chrome).setMenuEnabled(menu);
+        (use chrome).useFontRelay(job.fontRequests, job.fontReplies, fontCapacity(), frameTimeout());
+        if (chrome.contentHeight() !== job.height) { throw -74; }
+        (use surface).drawFramed(use frame, job.scaleTop, job.scaleBottom, use chrome);
+    }
+    const output = new WebPaintTransferWriter(job.output, job.outputLimit);
+    const writer = new WebPaintFrameWriter(hitCapacity());
+    const frameBytes = (use surface).writeFrame(use writer, use output, use frame, view identity, job.request);
+    const geometryBytes = surface.writeFrameGeometry(use output, view identity, job.request);
+    const total = (use output).finish();
+    if (total !== frameBytes + geometryBytes) { throw -74; }
+    return Publication { frameBytes: frameBytes, geometryBytes: geometryBytes, scrollY: surface.frameScrollY(), totalBytes: total };
+}
+
+function paintTask(bootstrap: i64) -> i64 {
+    const receiver = new JobReceiver(bootstrap);
+    const packet = Buffer.bytes(bootstrapCapacity());
+    const received = receiver.tryReceive(use packet);
+    if (received < titleOffset() || received > bootstrapCapacity()) { return -74; }
+    const job = readPaintJob(use packet);
+    let result = Publication { frameBytes: -5, geometryBytes: 0, scrollY: 0.0, totalBytes: 0 };
+    try {
+        const frameHeight = bufferI64(use packet, chromeOffset());
+        const menu = bufferI64(use packet, chromeOffset() + 8);
+        const titleLength = bufferI64(use packet, chromeOffset() + 16);
+        if (titleLength !== received - titleOffset() || frameHeight < 0 || menu < 0 || menu > 1
+            || (frameHeight === 0 && (titleLength !== 0 || menu !== 0))
+            || (frameHeight > 0 && titleLength === 0)) { throw -74; }
+        const title = bufferBytes(use packet, titleOffset(), titleLength);
+        result = frameFromInput(job, use packet, frameHeight, menu === 1, title);
+    } catch (error) { result = Publication { frameBytes: error, geometryBytes: 0, scrollY: 0.0, totalBytes: 0 }; }
+    const done = Buffer.bytes(completionSize());
+    const binary = new BinaryWriter(true);
+    binary.writeI64(use done, job.request);
+    binary.writeI64(use done, job.revision);
+    binary.writeI64(use done, result.frameBytes);
+    binary.writeI64(use done, result.geometryBytes);
+    binary.writeI64(use done, f64Bits(result.scrollY));
+    binary.writeI64(use done, result.totalBytes);
+    binary.writeI64(use done, job.epoch);
+    const sender = new JobSender(job.completion, 1);
+    checkStatus((use sender).trySendFrom(use done));
+    return result.frameBytes;
+}
+
+class CatalogFrameWorker {
+    input: LayoutWorkerInput;
+    surfaceState: Buffer<Byte>;
+    fonts: FontPacketRelay;
+    bootstrap: JobQueue;
+    completion: JobQueue;
+    sendBootstrap: JobSender;
+    receiveCompletion: JobReceiver;
+    request: Buffer<Byte>;
+    result: Buffer<Byte>;
+    binary: BinaryWriter;
+    epoch: i64;
+    revision: i64;
+    width: i64;
+    height: i64;
+    pixelWidth: i64;
+    pixelHeight: i64;
+    scaleTop: i64;
+    scaleBottom: i64;
+    frameHeight: i64;
+    frameMenu: i64;
+    frameTitle: Bytes;
+    disposed: bool;
+
+    init() {
+        self.request = Buffer.bytes(bootstrapCapacity());
+        self.surfaceState = Buffer.bytes(catalogSurfaceStateBytes());
+        self.result = Buffer.bytes(completionSize());
+        self.binary = new BinaryWriter(true);
+        const bootstrap = new JobQueue(1, bootstrapCapacity(), 1, 0);
+        try {
+            const completion = new JobQueue(1, completionSize(), 1, 0);
+            try {
+                self.sendBootstrap = new JobSender(bootstrap.id(), 1);
+                self.receiveCompletion = new JobReceiver(completion.id());
+                const input = new LayoutWorkerInput(524288, geometryCapacity());
+                try {
+                    const fonts = new FontPacketRelay(fontCapacity());
+                    try { (use fonts).enableFrameCache(); }
+                    catch (error) { (use fonts).dispose(); throw error; }
+                    self.fonts = give fonts;
+                } catch (error) { (use input).dispose(); throw error; }
+                self.input = give input;
+            } catch (error) { disposeQueue(use completion); throw error; }
+            self.completion = give completion;
+        } catch (error) { disposeQueue(use bootstrap); throw error; }
+        self.bootstrap = give bootstrap;
+        self.epoch = 0;
+        self.revision = -1;
+        self.width = 0;
+        self.height = 0;
+        self.pixelWidth = 0;
+        self.pixelHeight = 0;
+        self.scaleTop = 1;
+        self.scaleBottom = 1;
+        self.frameHeight = 0;
+        self.frameMenu = 0;
+        self.frameTitle = Bytes("");
+        self.disposed = false;
+    }
+
+    public method setChrome(use self, height: i64, title: Bytes, menu: bool) {
+        if (height < 0 || (height === 0 && (byteLength(title) !== 0 || menu))
+            || (height > 0 && (byteLength(title) === 0 || byteLength(title) > titleCapacity()))) { throw -22; }
+        self.frameHeight = height;
+        self.frameTitle = title;
+        self.frameMenu = i64(menu);
+    }
+
+    public method setSurfaceState(use self, view surface: DemoSurface) {
+        clearBuffer(use self.surfaceState);
+        surface.packFrameState(use self.surfaceState, view self.binary);
+        if (bufferLength(use self.surfaceState) !== catalogSurfaceStateBytes()) { throw -74; }
+    }
+
+    public method stage(use self, view document: HtmlDocument, css: Bytes, epoch: i64) io {
+        if (self.disposed) { throw -9; }
+        self.revision = -1;
+        (use self.input).stageLive(view document, css, epoch);
+        self.epoch = epoch;
+        self.revision = document.styleRevision();
+    }
+
+    public method viewport(use self, width: i64, height: i64, pixelWidth: i64, pixelHeight: i64, top: i64, bottom: i64) {
+        if (width < 1 || height < 1 || pixelWidth < 1 || pixelHeight < 1 || top < 1 || bottom < 1) { throw -22; }
+        self.width = width;
+        self.height = height;
+        self.pixelWidth = pixelWidth;
+        self.pixelHeight = pixelHeight;
+        self.scaleTop = top;
+        self.scaleBottom = bottom;
+    }
+
+    method packRequest(use self, id: i64, output: i64, limit: i64) io {
+        if (id < 0 || self.epoch <= 0 || self.revision < 0 || self.width < 1
+            || bufferLength(use self.surfaceState) !== catalogSurfaceStateBytes()) { throw -22; }
+        clearBuffer(use self.request);
+        (view self.binary).writeI64(use self.request, (use self.input).begin(self.revision));
+        (view self.binary).writeI64(use self.request, (use self.input).domLength());
+        (view self.binary).writeI64(use self.request, (use self.input).cssLength());
+        (view self.binary).writeI64(use self.request, (use self.input).identityLength());
+        (view self.binary).writeI64(use self.request, self.epoch);
+        (view self.binary).writeI64(use self.request, self.revision);
+        (view self.binary).writeI64(use self.request, id);
+        (view self.binary).writeI64(use self.request, self.width);
+        (view self.binary).writeI64(use self.request, self.height);
+        (view self.binary).writeI64(use self.request, self.pixelWidth);
+        (view self.binary).writeI64(use self.request, self.pixelHeight);
+        (view self.binary).writeI64(use self.request, self.scaleTop);
+        (view self.binary).writeI64(use self.request, self.scaleBottom);
+        (view self.binary).writeI64(use self.request, output);
+        (view self.binary).writeI64(use self.request, limit);
+        (view self.binary).writeI64(use self.request, 0);
+        (view self.binary).writeI64(use self.request, 0);
+        (view self.binary).writeI64(use self.request, self.fonts.requestId());
+        (view self.binary).writeI64(use self.request, self.fonts.replyId());
+        (view self.binary).writeI64(use self.request, self.completion.id());
+        (view self.binary).writeI64(use self.request, 0);
+        (view self.binary).writeI64(use self.request, 0);
+        (view self.binary).writeI64(use self.request, 0);
+        appendBufferRange(use self.request, use self.surfaceState, 0, catalogSurfaceStateBytes());
+        (view self.binary).writeI64(use self.request, self.frameHeight);
+        (view self.binary).writeI64(use self.request, self.frameMenu);
+        (view self.binary).writeI64(use self.request, byteLength(self.frameTitle));
+        appendBytes(use self.request, self.frameTitle);
+    }
+
+    method waitForResult(use self) io {
+        const started = monotonicMillis();
+        checkStatus(started);
+        const deadline = checkedAddI64(started, frameTimeout());
+        while (true) {
+            const available = self.receiveCompletion.tryReceive(use self.result);
+            if (available === completionSize()) { return; }
+            if (available !== -11) { checkStatus(available); throw -74; }
+            (use self.input).poll();
+            (use self.fonts).poll(8);
+            const now = monotonicMillis();
+            checkStatus(now);
+            if (now >= deadline) { throw -110; }
+        }
+    }
+
+    method run(use self) -> i64 io {
+        let failure = 0;
+        let outcome = -5;
+        match spawn paintTask(self.bootstrap.id()) {
+            Started(task) {
+                try { (use self).waitForResult(); }
+                catch (error) {
+                    failure = error;
+                    (use self.input).cancel();
+                    (use self.fonts).close();
+                }
+                outcome = join(give task);
+            }
+            NotStarted(error) { failure = error; }
+        }
+        checkStatus(failure);
+        checkStatus(outcome);
+        return outcome;
+    }
+
+    method reset(use self) io {
+        (use self.input).reset();
+        (use self.fonts).resetAfterJoin();
+        (use self.bootstrap).close();
+        (use self.sendBootstrap).rebindQueue((use self.bootstrap).resetClosed());
+        (use self.completion).close();
+        (use self.receiveCompletion).rebindQueue((use self.completion).resetClosed());
+    }
+
+    public method draw(use self, id: i64, output: i64, limit: i64) -> i64 io {
+        if (self.disposed) { throw -9; }
+        let frameBytes = 0;
+        try {
+            clearBuffer(use self.result);
+            (use self).packRequest(id, output, limit);
+            checkStatus((use self.sendBootstrap).trySendFrom(use self.request));
+            frameBytes = (use self).run();
+        } catch (error) { (use self).reset(); throw error; }
+        (use self).reset();
+        const geometry = bufferI64(use self.result, 24);
+        const scroll = f64FromBits(bufferI64(use self.result, 32));
+        const total = bufferI64(use self.result, 40);
+        if (bufferI64(use self.result, 0) !== id || bufferI64(use self.result, 8) !== self.revision
+            || bufferI64(use self.result, 48) !== self.epoch || bufferI64(use self.result, 16) !== frameBytes
+            || frameBytes <= 0 || geometry <= 0 || geometry > geometryCapacity() || total <= frameBytes || total > limit
+            || total - frameBytes !== geometry || !validScroll(scroll)) { throw -74; }
+        return frameBytes;
+    }
+
+    public method geometryBytes(use self) -> i64 { return bufferI64(use self.result, 24); }
+    public method publicationScroll(use self) -> f64 { return f64FromBits(bufferI64(use self.result, 32)); }
+    public method publicationLength(use self) -> i64 { return bufferI64(use self.result, 40); }
+
+    public method dispose(use self) io {
+        if (self.disposed) { return; }
+        self.disposed = true;
+        (use self.input).dispose();
+        (use self.fonts).dispose();
+        disposeQueue(use self.bootstrap);
+        disposeQueue(use self.completion);
+    }
+}
+
+export class CatalogFrames {
+    worker: CatalogFrameWorker;
+    wire: WebPaintTransfer;
+    reader: WebPaintFrameReader;
+    layout: WebLayoutSnapshotReader;
+    css: Bytes;
+    request: i64;
+    nextRevision: i64;
+    publishedRevision: i64;
+    scrollY: f64;
+
+    init(css: Bytes) {
+        self.wire = new WebPaintTransfer(1);
+        try {
+            self.reader = new WebPaintFrameReader(hitCapacity());
+            self.layout = new WebLayoutSnapshotReader(geometryCapacity(), 2048);
+            self.worker = new CatalogFrameWorker();
+        } catch (error) { (use self.wire).dispose(); throw error; }
+        self.css = css;
+        self.request = 0;
+        self.nextRevision = -1;
+        self.publishedRevision = -1;
+        self.scrollY = 0.0;
+    }
+
+    public method setChrome(use self, height: i64, title: Bytes, menu: bool) {
+        (use self.worker).setChrome(height, title, menu);
+    }
+
+    public method prepare(use self, view surface: DemoSurface, width: i64, height: i64, view pixels: PixelFrame,
+        top: i64, bottom: i64) {
+        (use self.worker).setSurfaceState(view surface);
+        (use self.worker).viewport(width, height, pixels.width(), pixels.height(), top, bottom);
+    }
+
+    public method visit(use self, view document: HtmlDocument) io {
+        self.nextRevision = -1;
+        (use self.worker).stage(view document, self.css, 1);
+        self.nextRevision = document.styleRevision();
+    }
+
+    // The pixel destination is the caller's staging frame. Commit the geometry
+    // and hit targets only after the combined publication has been received.
+    public method draw(use self, use frame: PixelFrame) io {
+        self.request = checkedAddI64(self.request, 1);
+        const limit = webPaintFrameCapacity(frame.width() * frame.height() * 4, hitCapacity()) + geometryCapacity();
+        if (limit > self.wire.limit()) {
+            let capacity = self.wire.limit();
+            if (capacity < 1048576) { capacity = 1048576; }
+            while (capacity < limit) { capacity = capacity * 2; }
+            (use self.wire).reserve(capacity);
+        }
+        const output = (use self.wire).begin();
+        try {
+            const frameBytes = (use self.worker).draw(self.request, output, limit);
+            (use self.wire).open((use self.worker).publicationLength());
+            (use self.reader).stage(use self.wire, use frame, frameBytes, self.request, self.nextRevision, 1);
+            if (!(use self.layout).installForDocument(use self.wire, (use self.worker).geometryBytes(), self.request,
+                self.nextRevision, 1)) { throw -74; }
+            (use self.wire).finish();
+            const scroll = (use self.worker).publicationScroll();
+            (use self.layout).setScrollOffset(-1, 0.0, scroll);
+            if (!(use self.reader).publishStaged(self.request, self.nextRevision, 1)) { throw -74; }
+            self.publishedRevision = self.nextRevision;
+            self.scrollY = scroll;
+        } catch (reason) {
+            (use self.reader).discardStaged();
+            (use self.wire).resetAfterJoin();
+            throw reason;
+        }
+        (use self.wire).resetAfterJoin();
+    }
+
+    public method hitHandle(use self, x: i64, y: i64) -> i64 {
+        if (self.publishedRevision < 0) { return -1; }
+        return (use self.reader).hitTest(1, self.publishedRevision, f64(x), f64(y));
+    }
+
+    public method hit(use self, x: i64, y: i64) -> i64 {
+        const handle = (use self).hitHandle(x, y);
+        if (handle < 0) { return -1; }
+        return handle % domHandleStride();
+    }
+
+    public method boxField(use self, slot: i64, column: i64) -> f64 {
+        return f64FromBits((use self.layout).field(LayoutSnapshotSection.Box, slot, column));
+    }
+
+    public method viewportY(use self) -> f64 { return self.scrollY; }
+
+    public method publishSurface(use self, use surface: DemoSurface) {
+        if (self.publishedRevision < 0) { return; }
+        const bottom = f64FromBits((use self.layout).field(LayoutSnapshotSection.Header, 0, 20))
+            + f64FromBits((use self.layout).field(LayoutSnapshotSection.Header, 0, 22));
+        const height = f64FromBits((use self.layout).field(LayoutSnapshotSection.Header, 0, 16));
+        let maxY = bottom - height;
+        if (maxY < 0.0) { maxY = 0.0; }
+        (use surface).publishExternalFrame(self.scrollY, maxY);
+    }
+
+    public method publishBox(use self, use surface: DemoSurface, slot: i64) {
+        if (self.publishedRevision < 0 || slot < 0 || slot >= (use self.layout).count(LayoutSnapshotSection.Box)) { return; }
+        const width = (use self).boxField(slot, 22);
+        const height = (use self).boxField(slot, 23);
+        let overflowX = (use self).boxField(slot, 20) - width;
+        let overflowY = (use self).boxField(slot, 21) - height;
+        if (overflowX < 0.0) { overflowX = 0.0; }
+        if (overflowY < 0.0) { overflowY = 0.0; }
+        (use self.layout).setScrollOffset(slot, (use self).boxField(slot, 32), (use self).boxField(slot, 33));
+        (use surface).publishExternalBox(slot, fixedFormCoordinate(width) / 65536, fixedFormCoordinate(height) / 65536,
+            fixedFormCoordinate(overflowX) / 65536, fixedFormCoordinate(overflowY) / 65536);
+    }
+
+    public method publishHit(use self, use surface: DemoSurface, slot: i64, x: i64, y: i64) {
+        if (self.publishedRevision < 0 || slot < 0 || (use self.layout).field(LayoutSnapshotSection.Box, slot, 0) !== 1) {
+            (use surface).externalHit(x, y, slot, 0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        (use self.layout).viewportBox(slot);
+        const left = (use self.layout).viewportCoordinate(0);
+        const top = (use self.layout).viewportCoordinate(1);
+        const width = (use self.layout).viewportCoordinate(2);
+        const height = (use self.layout).viewportCoordinate(3);
+        (use surface).externalHit(x, y, slot, left, top, width, height);
+    }
+
+    public method dispose(use self) io {
+        (use self.wire).dispose();
+        (use self.worker).dispose();
+    }
+}
+impl AilaDomDocumentVisitor for CatalogFrames;
