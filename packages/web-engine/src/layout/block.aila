@@ -34,6 +34,7 @@ record LayoutRect { x: f64; y: f64; width: f64; height: f64; }
 record LayoutInterval { start: f64; extent: f64; }
 record ScrollOffset { x: f64; y: f64; }
 record ViewportOverflow { x: WebViewportOverflowMode; y: WebViewportOverflowMode; rtl: bool; reverseY: bool; }
+record FlowOverflowModes { x: WebOverflowMode; y: WebOverflowMode; }
 record LayoutSnapshotPage {
     root: i64; width: f64; height: f64; scroll: ScrollOffset; area: LayoutRect;
     overflow: ViewportOverflow; overflowNode: i64; flow: CssFlow;
@@ -66,7 +67,10 @@ record InlineContainingFragments {
     owner: i64; firstLine: f64; lastLine: f64; first: LayoutRect; last: LayoutRect;
 }
 record PositioningReference { owner: i64; area: LayoutRect; flow: CssFlow; rtl: bool; }
-record AssignedSize { width: Option<f64>; height: Option<f64>; naturalHeight: bool; definiteHeight: bool; x: f64; y: f64; contentShift: f64; }
+record AssignedSize {
+    width: Option<f64>; height: Option<f64>; naturalHeight: bool; definiteHeight: bool;
+    tableSetsInlineSize: bool; x: f64; y: f64; contentShift: f64;
+}
 record BlockEdges {
     left: f64; right: f64; top: f64; bottom: f64;
     autoLeft: bool; autoRight: bool; autoTop: bool; autoBottom: bool; valid: bool;
@@ -427,10 +431,38 @@ function resolvedEdges(view units: CssLayoutLengths, basis: f64, left: Bytes, ri
             && t.kind !== LayoutLengthKind.Deferred && b.kind !== LayoutLengthKind.Deferred };
 }
 
+function resolvedBoxPadding(view styles: CssComputedStyles, view units: CssLayoutLengths, node: i64, basis: f64) -> BlockEdges {
+    return resolvedEdges(view units, basis, styles.propertyValue(node, Bytes("padding-left")),
+        styles.propertyValue(node, Bytes("padding-right")), styles.propertyValue(node, Bytes("padding-top")),
+        styles.propertyValue(node, Bytes("padding-bottom")), false);
+}
+
+function resolvedBoxBorders(view styles: CssComputedStyles, view units: CssLayoutLengths, node: i64, basis: f64) -> BlockEdges {
+    return resolvedEdges(view units, basis, styles.propertyValue(node, Bytes("border-left-width")),
+        styles.propertyValue(node, Bytes("border-right-width")), styles.propertyValue(node, Bytes("border-top-width")),
+        styles.propertyValue(node, Bytes("border-bottom-width")), false);
+}
+
+function flowBorder(view styles: CssComputedStyles, view units: CssLayoutLengths, node: i64,
+    basis: f64, flow: CssFlow, override: Option<BlockEdges>) -> BlockEdges {
+    match override {
+        Some(border) { return border; }
+        None { return orientEdges(resolvedBoxBorders(view styles, view units, node, basis), flow); }
+    }
+}
+
 function cssOverflow(value: Bytes) -> WebOverflowMode {
     if (htmlAsciiEqual(value, Bytes("visible"))) { return WebOverflowMode.Visible; }
     if (htmlAsciiEqual(value, Bytes("clip"))) { return WebOverflowMode.Clip; }
     return WebOverflowMode.Scrollable;
+}
+
+function flowOverflowModes(view styles: CssComputedStyles, node: i64, rootOverflowNode: i64, vertical: bool) -> FlowOverflowModes {
+    if (node === rootOverflowNode) { return FlowOverflowModes { x: WebOverflowMode.Visible, y: WebOverflowMode.Visible }; }
+    const x = cssOverflow(styles.propertyValue(node, Bytes("overflow-x")));
+    const y = cssOverflow(styles.propertyValue(node, Bytes("overflow-y")));
+    if (vertical) { return FlowOverflowModes { x: y, y: x }; }
+    return FlowOverflowModes { x: x, y: y };
 }
 
 function viewportOverflowMode(value: Bytes) -> WebViewportOverflowMode {
@@ -581,6 +613,16 @@ function boundedSize(amount: f64, lower: f64, upper: Option<f64>) -> f64 {
         None {}
     }
     return maximumLayoutValue(value, lower);
+}
+
+function usedFlowInlineSize(assigned: Option<AssignedSize>, size: f64, minimum: f64, maximum: Option<f64>) -> f64 {
+    match assigned {
+        Some(room) {
+            if (room.tableSetsInlineSize) { return maximumLayoutValue(0.0, size); }
+        }
+        None {}
+    }
+    return boundedSize(size, minimum, maximum);
 }
 
 function contentLimit(kind: LayoutLengthKind, amount: f64, inset: f64) -> Option<f64> {
@@ -1076,6 +1118,15 @@ function flowReplacedSize(view document: HtmlDocument, view styles: CssComputedS
     return ReplacedFlowSize { width: width, height: height, ratio: ratio, baseline: baseline };
 }
 
+function establishesFlowContext(view styles: CssComputedStyles, node: i64, space: BlockSpace,
+    independent: bool, overflowX: WebOverflowMode, overflowY: WebOverflowMode) -> bool {
+    if (independent || space.root || space.anchor !== Option<PositionAnchor>.None || space.assigned !== Option<AssignedSize>.None
+        || overflowX === WebOverflowMode.Scrollable || overflowY === WebOverflowMode.Scrollable) { return true; }
+    const display = styles.propertyValue(node, Bytes("display"));
+    return flexContainer(display) || gridContainer(display) || htmlAsciiEqual(display, Bytes("table-caption"))
+        || htmlAsciiEqual(display, Bytes("flow-root"));
+}
+
 function makeFlowMetrics(view document: HtmlDocument, view styles: CssComputedStyles, use text: WebTextMeasurer,
     view units: CssLayoutLengths, node: i64, input: BlockMetricInput, axes: BlockMetricFlow) -> BlockMetrics {
     const space = input.space;
@@ -1085,21 +1136,11 @@ function makeFlowMetrics(view document: HtmlDocument, view styles: CssComputedSt
     const replaced = replacedElement(view document, node);
     const button = document.name(node) === Bytes("button");
     const table = tableContainer(styles.propertyValue(node, Bytes("display")));
-    let padding = resolvedEdges(view units, axes.edgeBasis, styles.propertyValue(node, Bytes("padding-left")),
-        styles.propertyValue(node, Bytes("padding-right")), styles.propertyValue(node, Bytes("padding-top")),
-        styles.propertyValue(node, Bytes("padding-bottom")), false);
-    padding = orientEdges(padding, axes.flow);
+    let padding = orientEdges(resolvedBoxPadding(view styles, view units, node, axes.edgeBasis), axes.flow);
     if (table && htmlAsciiEqual(styles.propertyValue(node, Bytes("border-collapse")), Bytes("collapse"))) {
         padding = fixedBlockEdges(0.0, 0.0, 0.0, 0.0);
     }
-    let border = resolvedEdges(view units, axes.edgeBasis, styles.propertyValue(node, Bytes("border-left-width")),
-        styles.propertyValue(node, Bytes("border-right-width")), styles.propertyValue(node, Bytes("border-top-width")),
-        styles.propertyValue(node, Bytes("border-bottom-width")), false);
-    border = orientEdges(border, axes.flow);
-    match space.borderOverride {
-        Some(chosen) { border = chosen; }
-        None {}
-    }
+    const border = flowBorder(view styles, view units, node, axes.edgeBasis, axes.flow, space.borderOverride);
     const margins = orientEdges(resolvedEdges(view units, axes.edgeBasis, styles.propertyValue(node, Bytes("margin-left")),
         styles.propertyValue(node, Bytes("margin-right")), styles.propertyValue(node, Bytes("margin-top")),
         styles.propertyValue(node, Bytes("margin-bottom")), true), axes.flow);
@@ -1125,7 +1166,6 @@ function makeFlowMetrics(view document: HtmlDocument, view styles: CssComputedSt
     const sizes = flowInlineSizes(view units, view styles, node, input, axes, desiredWidth, sizeInsetX);
     const width = sizes.preferred;
     const minWidth = sizes.minimum;
-    const maxWidth = sizes.maximum;
     if (width.kind === LayoutLengthKind.Pixels) { desiredWidth = width.value; }
     else if (space.anchor !== Option<PositionAnchor>.None) {
         if (stretchesBetweenInsets(insets.left, insets.right, insets.justify)) {
@@ -1147,20 +1187,10 @@ function makeFlowMetrics(view document: HtmlDocument, view styles: CssComputedSt
         None {}
     }
     let minimumWidth = maximumLayoutValue(0.0, minWidth.value);
-    let maximumWidth = contentLimit(maxWidth.kind, maxWidth.value, 0.0);
+    let maximumWidth = contentLimit(sizes.maximum.kind, sizes.maximum.value, 0.0);
     const minimumHeight = maximumLayoutValue(0.0, minHeight.value - sizeInsetY);
     const maximumHeight = contentLimit(maxHeight.kind, maxHeight.value, sizeInsetY);
-    let xOverflow = WebOverflowMode.Visible;
-    let yOverflow = WebOverflowMode.Visible;
-    if (node !== input.overflowNode) {
-        xOverflow = cssOverflow(styles.propertyValue(node, Bytes("overflow-x")));
-        yOverflow = cssOverflow(styles.propertyValue(node, Bytes("overflow-y")));
-        if (vertical) {
-            const physicalX = xOverflow;
-            xOverflow = yOverflow;
-            yOverflow = physicalX;
-        }
-    }
+    const overflow = flowOverflowModes(view styles, node, input.overflowNode, vertical);
     const auto = Option<f64>.None;
     let definiteHeight = auto;
     const anchored = space.anchor !== Option<PositionAnchor>.None;
@@ -1181,7 +1211,7 @@ function makeFlowMetrics(view document: HtmlDocument, view styles: CssComputedSt
         if (definiteHeight !== auto && insets.justify !== FlexAlignment.Stretch) {
             desiredWidth = widthFromRatio(ratio, layoutPixelsOr(definiteHeight, 0.0));
             ratioWidth = true;
-            if (minWidth.kind === LayoutLengthKind.Auto && xOverflow !== WebOverflowMode.Scrollable) {
+            if (minWidth.kind === LayoutLengthKind.Auto && overflow.x !== WebOverflowMode.Scrollable) {
                 match intrinsic {
                     Some(widths) { desiredWidth = maximumLayoutValue(desiredWidth, widths.minimum); }
                     None {}
@@ -1203,22 +1233,22 @@ function makeFlowMetrics(view document: HtmlDocument, view styles: CssComputedSt
             }
         }
     }
-    let contentWidth = boundedSize(desiredWidth, minimumWidth, maximumWidth);
+    let contentWidth = usedFlowInlineSize(space.assigned, desiredWidth, minimumWidth, maximumWidth);
     let ratioMinHeight: bool = false;
     if (!replaced && ratio.value > 0.0 && definiteHeight === auto) {
         const transferred = transferRatioSize(1.0 / ratio.value, contentWidth, ratio.insetX, ratio.insetY);
         definiteHeight = Option<f64>.Some(boundedSize(transferred, minimumHeight, maximumHeight));
-        ratioMinHeight = minHeight.kind === LayoutLengthKind.Auto && yOverflow !== WebOverflowMode.Scrollable;
+        ratioMinHeight = minHeight.kind === LayoutLengthKind.Auto && overflow.y !== WebOverflowMode.Scrollable;
     }
     let textBaseline = auto;
     if (replaced) {
-        const used = flowReplacedSize(view document, view styles, use text, view units, node, input, axes.flow,
-            ReplacedFlowSizing { preferredWidth: contentLimit(width.kind, width.value, 0.0),
-                preferredHeight: contentLimit(height.kind, height.value, sizeInsetY),
-                minWidth: minimumWidth, maxWidth: maximumWidth, minHeight: minimumHeight, maxHeight: maximumHeight,
-                ratio: ratio, naturalFirst: aspect.naturalFirst, desiredWidth: desiredWidth, insetHeight: insetHeight,
-                extraX: extraX, extraY: extraY, leftMargin: margins.left, rightMargin: margins.right,
-                blockStartInset: border.top + padding.top });
+        const sizing = ReplacedFlowSizing { preferredWidth: contentLimit(width.kind, width.value, 0.0),
+            preferredHeight: contentLimit(height.kind, height.value, sizeInsetY),
+            minWidth: minimumWidth, maxWidth: maximumWidth, minHeight: minimumHeight, maxHeight: maximumHeight,
+            ratio: ratio, naturalFirst: aspect.naturalFirst, desiredWidth: desiredWidth, insetHeight: insetHeight,
+            extraX: extraX, extraY: extraY, leftMargin: margins.left, rightMargin: margins.right,
+            blockStartInset: border.top + padding.top };
+        const used = flowReplacedSize(view document, view styles, use text, view units, node, input, axes.flow, sizing);
         contentWidth = used.width;
         definiteHeight = Option<f64>.Some(used.height);
         ratio = used.ratio;
@@ -1248,6 +1278,7 @@ function makeFlowMetrics(view document: HtmlDocument, view styles: CssComputedSt
         && finiteLayoutValue(extraX) && finiteLayoutValue(extraY) && finiteLayoutValue(contentWidth) && finiteLayoutValue(leftMargin)
         && inlineSizesValid(sizes)
         && height.kind !== LayoutLengthKind.Deferred && minHeight.kind !== LayoutLengthKind.Deferred && maxHeight.kind !== LayoutLengthKind.Deferred;
+    const establishesContext = establishesFlowContext(view styles, node, space, table || replaced || button, overflow.x, overflow.y);
     return BlockMetrics {
         valid: valid, contentWidth: contentWidth, leftMargin: leftMargin,
         topMargin: margins.top, bottomMargin: margins.bottom, padding: padding, border: border,
@@ -1258,13 +1289,8 @@ function makeFlowMetrics(view document: HtmlDocument, view styles: CssComputedSt
         ratio: ratio, ratioMinHeight: ratioMinHeight, blockKeywords: blockSizes.keywords,
         dx: layoutPixelsOr(offsets.x, 0.0), dy: layoutPixelsOr(offsets.y, 0.0),
         replaced: replaced, textBaseline: textBaseline,
-        overflowX: xOverflow, overflowY: yOverflow, rtl: rtl,
-        establishesContext: space.root || space.anchor !== Option<PositionAnchor>.None
-            || space.assigned !== Option<AssignedSize>.None || flexContainer(styles.propertyValue(node, Bytes("display")))
-            || gridContainer(styles.propertyValue(node, Bytes("display"))) || table
-            || htmlAsciiEqual(styles.propertyValue(node, Bytes("display")), Bytes("table-caption")) || replaced || button
-            || xOverflow === WebOverflowMode.Scrollable || yOverflow === WebOverflowMode.Scrollable
-            || htmlAsciiEqual(styles.propertyValue(node, Bytes("display")), Bytes("flow-root"))
+        overflowX: overflow.x, overflowY: overflow.y, rtl: rtl,
+        establishesContext: establishesContext
     };
 }
 
@@ -4590,12 +4616,13 @@ function placeBlockChild(use layout: WebBlockLayout, view document: HtmlDocument
 }
 
 function assignedBorderSize(width: Option<f64>, height: Option<f64>, naturalHeight: bool, definiteHeight: bool, x: f64, y: f64) -> AssignedSize {
-    return AssignedSize { width: width, height: height, naturalHeight: naturalHeight, definiteHeight: definiteHeight, x: x, y: y, contentShift: 0.0 };
+    return AssignedSize { width: width, height: height, naturalHeight: naturalHeight, definiteHeight: definiteHeight,
+        tableSetsInlineSize: false, x: x, y: y, contentShift: 0.0 };
 }
 
 function transposeAssignment(size: AssignedSize, definiteHeight: bool) -> AssignedSize {
     return AssignedSize { width: size.height, height: size.width, naturalHeight: size.naturalHeight,
-        definiteHeight: definiteHeight, x: 0.0, y: 0.0, contentShift: size.contentShift };
+        definiteHeight: definiteHeight, tableSetsInlineSize: size.tableSetsInlineSize, x: 0.0, y: 0.0, contentShift: size.contentShift };
 }
 
 function measureInlineAtom(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
@@ -6019,7 +6046,8 @@ function layoutGridContents(use layout: WebBlockLayout, view document: HtmlDocum
 
 function tableCellBlockSpace(input: TableRun, room: TableCellSpace, measure: bool) -> BlockSpace {
     const assigned = AssignedSize { width: Option<f64>.Some(room.width), height: room.height,
-        naturalHeight: room.naturalHeight, definiteHeight: false, x: room.x, y: room.y, contentShift: room.shift };
+        naturalHeight: room.naturalHeight, definiteHeight: false, tableSetsInlineSize: false,
+        x: room.x, y: room.y, contentShift: room.shift };
     return BlockSpace { width: room.width, height: input.space.height, relativeTo: room.row, root: false,
         rtl: input.rtl, viewportFixed: false, quirksFill: Option<f64>.None, anchor: Option<PositionAnchor>.None,
         assigned: Option<AssignedSize>.Some(assigned), borderOverride: room.border, measure: measure, floats: outsideFloatContext(), floated: false, orthogonalInlineLimit: Option<f64>.None };
@@ -6073,7 +6101,8 @@ function reflowOrthogonalTableCell(use layout: WebBlockLayout, view document: Ht
         inlineSize = Option<f64>.Some(orthogonalTableCellInlineSize(use layout, view document, view styles, use text, node, run, room));
     }
     const assigned = AssignedSize { width: inlineSize, height: request.blockSize, naturalHeight: request.naturalBlock,
-        definiteHeight: request.blockSize !== Option<f64>.None, x: 0.0, y: 0.0, contentShift: request.shift };
+        definiteHeight: request.blockSize !== Option<f64>.None, tableSetsInlineSize: room.height !== Option<f64>.None,
+        x: 0.0, y: 0.0, contentShift: request.shift };
     let physical = assigned;
     let width = layoutPixelsOr(inlineSize, 0.0);
     let height = request.blockSize;
@@ -6410,14 +6439,44 @@ function tableCellBlockExtent(box: WebLayoutBox, flow: CssFlow) -> f64 {
     return box.border.height;
 }
 
+function orthogonalCellSpecifiedRowSize(view document: HtmlDocument, view styles: CssComputedStyles,
+    node: i64, input: TableRun, room: TableCellSpace) -> f64 {
+    const preferred = styles.propertyValue(node, flowDimension(cssFlowVertical(input.flow), 0));
+    if (preferred === Bytes("") || htmlAsciiEqual(preferred, Bytes("auto"))) { return 0.0; }
+    const font = styles.fontMetrics(node);
+    const units = new CssLayoutLengths(input.viewport.width, input.viewport.height,
+        font.sizePx, font.rootSizePx, styles.lineHeightPixels(node));
+    const size = units.nonnegative(preferred, Option<f64>.None);
+    if (size.kind !== LayoutLengthKind.Pixels) { return 0.0; }
+
+    const childFlow = styles.flow(node);
+    // The row considers the declared size with the cell's logical decorations separately from its measured size.
+    const padding = orientEdges(resolvedBoxPadding(view styles, view units, node, room.width), childFlow);
+    let decorations = padding.top + padding.bottom;
+    match room.border {
+        Some(collapsed) { decorations = decorations + collapsed.top + collapsed.bottom; }
+        None {
+            const border = orientEdges(resolvedBoxBorders(view styles, view units, node, room.width), childFlow);
+            decorations = decorations + border.top + border.bottom;
+        }
+    }
+    if (document.quirksMode() || htmlAsciiEqual(styles.propertyValue(node, Bytes("box-sizing")), Bytes("border-box"))) {
+        return maximumLayoutValue(size.value, decorations);
+    }
+    return size.value + decorations;
+}
+
 function measureTableCell(use layout: WebBlockLayout, view document: HtmlDocument, view styles: CssComputedStyles,
     use text: WebTextMeasurer, use lines: WebInlineLines, node: i64, input: TableRun, room: TableCellSpace) -> TableCellMeasurement {
     const result = reflowTableCell(use layout, view document, view styles, use text, use lines, node, input, room);
     if (result.kind !== WebBoxKind.Block) { throw -95; }
     const flow = input.flow;
     let box = layout.box(node);
-    const specifiedMinimum = tableCellBlockExtent(box, flow);
-    if (document.firstChild(node) >= 0 && !orthogonalTableCell(view styles, node, flow)) {
+    let specifiedMinimum = tableCellBlockExtent(box, flow);
+    if (orthogonalTableCell(view styles, node, flow)) {
+        specifiedMinimum = maximumLayoutValue(specifiedMinimum,
+            orthogonalCellSpecifiedRowSize(view document, view styles, node, input, room));
+    } else if (document.firstChild(node) >= 0) {
         const font = styles.fontMetrics(node);
         const units = new CssLayoutLengths(input.viewport.width, input.viewport.height,
             font.sizePx, font.rootSizePx, styles.lineHeightPixels(node));
