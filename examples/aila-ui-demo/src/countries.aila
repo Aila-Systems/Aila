@@ -1,0 +1,167 @@
+import { byteAt, byteLength } from "std/bytes";
+import { I64List } from "std/collections";
+import { JsonReader } from "std/json/reader";
+import { MemoryReader } from "std/stream";
+import { String, StringBuilder, decodeUtf8, utf8ErrorOffset } from "std/string";
+import { CountrySaveResult, countryCapacity, countryFoldScalar, countryNameLimit, countryNameStep,
+    countryNextRevision, countrySaveDecision } from "./countries-policy.aila";
+
+record CountryRow {
+    id: i64; name: Bytes; iso: Bytes; region: Bytes; revision: i64;
+    nameKey: Bytes; isoKey: Bytes; regionKey: Bytes;
+}
+
+function scalarBytes(scalar: i64) -> i64 {
+    if (scalar < 128) { return 1; }
+    if (scalar < 2048) { return 2; }
+    if (scalar < 65536) { return 3; }
+    return 4;
+}
+
+function fold(view value: String) -> Bytes {
+    const output = new StringBuilder(value.byteLength());
+    let offset = 0;
+    while (offset < value.byteLength()) {
+        const scalar = value.scalarAt(offset);
+        (use output).appendScalar(countryFoldScalar(scalar));
+        offset = offset + scalarBytes(scalar);
+    }
+    const key = (give output).finish();
+    return key.toBytes();
+}
+
+function nameStatus(view value: String) -> i64 {
+    let state = 0;
+    let length = 0;
+    let offset = 0;
+    while (offset < value.byteLength()) {
+        const scalar = value.scalarAt(offset);
+        state = countryNameStep(state, scalar);
+        length = length + 1;
+        if (state < 0 || length > countryNameLimit()) { return -1; }
+        offset = offset + scalarBytes(scalar);
+    }
+    return state;
+}
+
+function isoCode(code: Bytes) -> bool {
+    if (byteLength(code) !== 2) { return false; }
+    const first = byteAt(code, 0);
+    const second = byteAt(code, 1);
+    return first >= 65 && first <= 90 && second >= 65 && second <= 90;
+}
+
+function searchKey(value: Bytes) -> Bytes {
+    const text = decodeUtf8(value);
+    return fold(view text);
+}
+
+function readRow(use reader: JsonReader) -> CountryRow {
+    let id = 0;
+    let name = Bytes("");
+    let iso = Bytes("");
+    let region = Bytes("");
+    while ((use reader).next() && !reader.isObjectEnd()) {
+        if (!reader.isName()) { throw -22; }
+        if (reader.tokenEquals(Bytes("id"))) {
+            if (id !== 0 || !(use reader).next() || !reader.isNumber()) { throw -22; }
+            id = reader.integer();
+            if (id < 1 || id > 2147483647) { throw -22; }
+        } else {
+            const field = reader.text();
+            const key = field.toBytes();
+            if (!(use reader).next() || !reader.isString()) { throw -22; }
+            const text = reader.text();
+            if (nameStatus(view text) !== 1) { throw -22; }
+            const value = text.toBytes();
+            if (key === Bytes("name") && name === Bytes("")) { name = value; }
+            else if (key === Bytes("iso") && iso === Bytes("")) { iso = value; }
+            else if (key === Bytes("region") && region === Bytes("")) { region = value; }
+            else { throw -22; }
+        }
+    }
+    if (!reader.isObjectEnd() || id === 0 || name === Bytes("") || region === Bytes("") || !isoCode(iso)) { throw -22; }
+    return CountryRow { id: id, name: name, iso: iso, region: region, revision: 1,
+        nameKey: searchKey(name), isoKey: searchKey(iso), regionKey: searchKey(region) };
+}
+
+function readCountries(seed: Bytes) -> List<CountryRow> {
+    const source = new MemoryReader(seed, 512);
+    const reader = new JsonReader(give source, 512, 512, 4);
+    const rows = new List<CountryRow>(countryCapacity());
+    const ids = new HashSet<i64>(countryCapacity());
+    const codes = new HashSet<Bytes>(countryCapacity());
+    if (!(use reader).next() || !reader.isArrayStart()) { throw -22; }
+    while ((use reader).next() && !reader.isArrayEnd()) {
+        if (!reader.isObjectStart() || rows.length() >= countryCapacity()) { throw -22; }
+        const row = readRow(use reader);
+        if (!(use ids).add(row.id) || !(use codes).add(row.iso)) { throw -17; }
+        (use rows).append(row);
+    }
+    if (!reader.isArrayEnd() || (use reader).next()) { throw -22; }
+    return give rows;
+}
+
+function containsKey(value: Bytes, view query: String) -> bool {
+    const key = decodeUtf8(value);
+    return key.find(view query, 0) >= 0;
+}
+
+export class CountryDirectory {
+    rows: List<CountryRow>;
+
+    init(seed: Bytes) { self.rows = readCountries(seed); }
+
+    public method count(view self) -> i64 { return self.rows.length(); }
+    public method idAt(view self, index: i64) -> i64 { return self.rows.at(index).id; }
+    public method nameAt(view self, index: i64) -> Bytes { return self.rows.at(index).name; }
+    public method isoAt(view self, index: i64) -> Bytes { return self.rows.at(index).iso; }
+    public method regionAt(view self, index: i64) -> Bytes { return self.rows.at(index).region; }
+    public method revisionAt(view self, index: i64) -> i64 { return self.rows.at(index).revision; }
+
+    public method indexOf(view self, id: i64) -> i64 {
+        let index = 0;
+        while (index < self.count()) {
+            if (self.idAt(index) === id) { return index; }
+            index = index + 1;
+        }
+        return -1;
+    }
+
+    public method filteredIds(view self, query: Bytes) -> I64List {
+        const ids = new I64List(self.count(), self.count());
+        if (utf8ErrorOffset(query) >= 0) { return give ids; }
+        const raw = decodeUtf8(query);
+        const trimmed = raw.trim();
+        const key = decodeUtf8(fold(view trimmed));
+        let index = 0;
+        while (index < self.count()) {
+            const row = self.rows.at(index);
+            if (key.byteLength() === 0 || containsKey(row.nameKey, view key)
+                || containsKey(row.isoKey, view key) || containsKey(row.regionKey, view key)) {
+                (use ids).append(row.id);
+            }
+            index = index + 1;
+        }
+        return give ids;
+    }
+
+    public method save(use self, id: i64, revision: i64, draft: Bytes, confirmed: bool) -> CountrySaveResult {
+        if (!confirmed) { return CountrySaveResult.Cancelled; }
+        const index = self.indexOf(id);
+        if (index < 0) { return CountrySaveResult.Missing; }
+        const row = self.rows.at(index);
+        if (row.revision !== revision) { return CountrySaveResult.Conflict; }
+        if (utf8ErrorOffset(draft) >= 0) { return CountrySaveResult.InvalidName; }
+        const text = decodeUtf8(draft);
+        const trimmed = text.trim();
+        const name = trimmed.toBytes();
+        const decision = countrySaveDecision(1, 1, 1, nameStatus(view text), i64(name === row.name));
+        if (decision !== CountrySaveResult.Saved) { return decision; }
+        const next = countryNextRevision(row.revision);
+        if (next === 0) { throw -34; }
+        (use self.rows).set(index, CountryRow { id: row.id, name: name, iso: row.iso, region: row.region, revision: next,
+            nameKey: fold(view trimmed), isoKey: row.isoKey, regionKey: row.regionKey });
+        return CountrySaveResult.Saved;
+    }
+}
