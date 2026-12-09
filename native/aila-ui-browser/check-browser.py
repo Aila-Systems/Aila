@@ -12,6 +12,7 @@ import websocket
 
 from check_data import check_data
 from check_navigation import check_navigation
+from check_popups import check_popups
 
 
 class DevTools:
@@ -154,6 +155,7 @@ def check_demo(page):
     check_themes(page)
     check_forms(page)
     check_navigation(page)
+    check_popups(page)
     if page.evaluate("document.documentElement.hasAttribute('data-aila-data-module')"):
         check_data(page)
 

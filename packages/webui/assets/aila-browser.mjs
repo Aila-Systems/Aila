@@ -55,8 +55,8 @@ export function attachAilaThemes(root, exports) {
             const index = Number(button.dataset.ailaThemeChoice);
             if (!Number.isSafeInteger(index) || index < 0 || select(BigInt(index)) !== BigInt(index)) return;
             root.dataset.ailaTheme = button.dataset.ailaThemeId;
-            for (const choice of menu.querySelectorAll(selector)) {
-                choice.setAttribute("aria-pressed", String(choice === button));
+            for (const choice of root.querySelectorAll(selector)) {
+                choice.setAttribute("aria-pressed", String(choice.dataset.ailaThemeId === button.dataset.ailaThemeId));
             }
         }, options);
     }
@@ -133,6 +133,8 @@ if (typeof document !== "undefined" && document.documentElement.dataset.ailaModu
     const closeNavigation = navigation?.attachAilaNavigation(root, exports);
     const data = root.dataset.ailaDataModule ? await import(root.dataset.ailaDataModule) : null;
     const closeData = data?.attachAilaData(root, exports);
+    const popups = root.dataset.ailaPopupModule ? await import(root.dataset.ailaPopupModule) : null;
+    const closePopups = popups?.attachAilaPopups(root, exports);
     window.addEventListener("pagehide", (event) => {
         if (event.persisted) return;
         closeActions();
@@ -140,6 +142,7 @@ if (typeof document !== "undefined" && document.documentElement.dataset.ailaModu
         closeForms();
         closeNavigation?.();
         closeData?.();
+        closePopups?.();
     });
     root.dataset.ailaReady = "true";
 }
