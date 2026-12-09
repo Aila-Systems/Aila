@@ -85,7 +85,7 @@ TOML
 cat > "$work/probe/src/main.aila" <<'AILA'
 import { Arguments } from "std/cli";
 import { PixelFrame } from "graphics";
-import { GuiEventKind, PixelWindow } from "gui";
+import { GuiEventKind, PixelWindow, PixelWindowEvent } from "gui";
 
 function expectTimer(use window: PixelWindow, id: i64) {
     let waiting = true;
@@ -127,25 +127,49 @@ function checkTimers() {
     write("PIXEL TIMER PASS\n");
 }
 
-function checkComposition() {
+function checkComposition(reuseEvent: bool) {
     const window = new PixelWindow();
     (use window).open(120, 60, Bytes("Aila composition probe"));
+    const slot = new PixelWindowEvent();
     let preedit = Bytes("");
     let ended = false;
+    let shifted = false;
     let done = false;
     while (!done) {
-        const event = (use window).next();
-        if (event.kind() === GuiEventKind.CompositionChanged) {
-            if (event.text() === Bytes("´") && event.compositionCursor() === 1) {
-                preedit = event.text();
-            } else if (event.text() !== Bytes("") || event.compositionCursor() !== 0) {
+        let kind = GuiEventKind.Opened;
+        let text = Bytes("");
+        let key = Bytes("");
+        let modifiers = 0;
+        let cursor = 0;
+        if (reuseEvent) {
+            if (!(use window).waitEvent(use slot, 1000)) { continue; }
+            kind = slot.kind();
+            text = (use slot).text();
+            key = (use slot).key();
+            modifiers = slot.modifiers();
+            if (kind === GuiEventKind.CompositionChanged) { cursor = slot.compositionCursor(); }
+        } else {
+            const event = (use window).next();
+            kind = event.kind();
+            text = event.text();
+            key = event.key();
+            modifiers = event.modifiers();
+            if (kind === GuiEventKind.CompositionChanged) { cursor = event.compositionCursor(); }
+        }
+        if (kind === GuiEventKind.KeyPressed && key === Bytes("F8") && modifiers % 2 === 1) {
+            shifted = true;
+        }
+        if (kind === GuiEventKind.CompositionChanged) {
+            if (text === Bytes("´") && cursor === 1) {
+                preedit = text;
+            } else if (text !== Bytes("") || cursor !== 0) {
                 fail();
             }
-        } else if (event.kind() === GuiEventKind.CompositionEnded) {
+        } else if (kind === GuiEventKind.CompositionEnded) {
             if (preedit !== Bytes("´")) { fail(); }
             ended = true;
-        } else if (event.kind() === GuiEventKind.TextCommitted) {
-            if (!ended || event.text() !== Bytes("é") || preedit !== Bytes("´")) { fail(); }
+        } else if (kind === GuiEventKind.TextCommitted) {
+            if (!shifted || !ended || text !== Bytes("é") || preedit !== Bytes("´")) { fail(); }
             done = true;
         }
     }
@@ -175,7 +199,8 @@ function checkWheel(scaleTop: i64, scaleBottom: i64) {
 
 const args = new Arguments();
 const mode = args.get(1);
-if (mode.present() && mode.bytes() === Bytes("compose")) { checkComposition(); }
+if (mode.present() && mode.bytes() === Bytes("compose")) { checkComposition(false); }
+else if (mode.present() && mode.bytes() === Bytes("compose-slot")) { checkComposition(true); }
 else if (mode.present() && mode.bytes() === Bytes("wheel")) { checkWheel(1, 1); }
 else if (mode.present() && mode.bytes() === Bytes("wheel-150")) { checkWheel(3, 2); }
 else { checkTimers(); }
@@ -189,21 +214,23 @@ grep -Fxq 'PIXEL TIMER PASS' "$work/timer.out"
 printf 'PASS GUI pixel window timers: one shot, cancel, close and reopen\n'
 
 printf '<dead_acute> <e> : "é"\n' > "$work/compose"
-env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-simple \
+for mode in compose compose-slot; do
+    env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 GTK_IM_MODULE=gtk-im-context-simple \
     LC_ALL=C.UTF-8 XCOMPOSEFILE="$work/compose" timeout 20s native/xvfb-gui.sh -a sh -c '
     set -eu
-    "$2" compose > "$1/ime.out" 2> "$1/ime.err" &
+    "$2" "$3" > "$1/ime.out" 2> "$1/ime.err" &
     process=$!
     trap '\''kill "$process" 2>/dev/null || :; wait "$process" 2>/dev/null || :'\'' EXIT
     window=$(timeout 8s xdotool search --sync --onlyvisible --name "^Aila composition probe$")
     xmodmap -e "keycode 200 = dead_acute"
-    xdotool windowfocus --sync "$window" key --delay 100 dead_acute e
+    xdotool windowfocus --sync "$window" key --delay 100 shift+F8 dead_acute e
     wait "$process"
     trap - EXIT
-' sh "$work" "$probe"
-[ ! -s "$work/ime.err" ]
-grep -Fxq 'PIXEL COMPOSITION PASS' "$work/ime.out"
-printf 'PASS GUI pixel window composition: dead key, retained preedit, end, UTF-8 commit\n'
+' sh "$work" "$probe" "$mode"
+    [ ! -s "$work/ime.err" ]
+    grep -Fxq 'PIXEL COMPOSITION PASS' "$work/ime.out"
+    printf 'PASS GUI pixel window %s: Shift modifier, preedit, end, UTF-8 commit\n' "$mode"
+done
 
 for scale in 100 150; do
     mode=wheel
