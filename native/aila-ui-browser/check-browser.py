@@ -10,6 +10,7 @@ import urllib.request
 
 import websocket
 
+from check_countries import check_countries
 from check_data import check_data
 from check_mdi import check_mdi
 from check_navigation import check_navigation
@@ -164,6 +165,8 @@ def check_demo(page):
     if page.evaluate("document.documentElement.hasAttribute('data-aila-mdi-module')"):
         check_mdi(page)
         check_theme_state(page)
+    if page.evaluate("document.documentElement.hasAttribute('data-aila-countries-module')"):
+        check_countries(page)
 
 
 def check_notification(page):

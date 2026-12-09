@@ -134,9 +134,11 @@ if (typeof document !== "undefined" && document.documentElement.dataset.ailaModu
     const data = root.dataset.ailaDataModule ? await import(root.dataset.ailaDataModule) : null;
     const closeData = data?.attachAilaData(root, exports);
     const mdi = root.dataset.ailaMdiModule ? await import(root.dataset.ailaMdiModule) : null;
-    const closeMdi = mdi?.attachAilaMdi(root, exports);
+    const mdiController = mdi?.attachAilaMdi(root, exports);
     const popups = root.dataset.ailaPopupModule ? await import(root.dataset.ailaPopupModule) : null;
-    const closePopups = popups?.attachAilaPopups(root, exports);
+    const popupController = popups?.attachAilaPopups(root, exports);
+    const countries = root.dataset.ailaCountriesModule ? await import(root.dataset.ailaCountriesModule) : null;
+    const closeCountries = await countries?.attachAilaCountries(root, exports, mdiController, popupController);
     window.addEventListener("pagehide", (event) => {
         if (event.persisted) return;
         closeActions();
@@ -144,8 +146,9 @@ if (typeof document !== "undefined" && document.documentElement.dataset.ailaModu
         closeForms();
         closeNavigation?.();
         closeData?.();
-        closeMdi?.();
-        closePopups?.();
+        closeCountries?.();
+        mdiController?.close();
+        popupController?.close();
     });
     root.dataset.ailaReady = "true";
 }

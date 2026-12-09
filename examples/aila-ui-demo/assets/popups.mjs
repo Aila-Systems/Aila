@@ -45,12 +45,13 @@ export function attachAilaPopups(root, actions) {
             if (modeless.contains(focused) || focused === root.ownerDocument.body) modelessOpener?.focus(focusOptions);
             modelessOpener = null;
         }
+        root.dispatchEvent(new CustomEvent("aila:popup-transition", { detail: { state, action } }));
         return true;
     }
 
     root.addEventListener("click", (event) => {
         const button = event.target.closest("button[data-popup-action]");
-        if (!button || button.disabled) return;
+        if (!button || button.disabled || root.dataset.ailaMdiModal === "true") return;
         if (state >= 2 && !modal.contains(button)) return;
         if (state % 2 === 0 && modeless.contains(button)) return;
         if (state < 2 && modal.contains(button)) return;
@@ -72,9 +73,20 @@ export function attachAilaPopups(root, actions) {
         event.stopImmediatePropagation();
     }, { ...options, capture: true });
 
-    return () => {
-        listeners.abort();
-        state = 0;
-        render();
-    };
+    return Object.freeze({
+        show(action, opener) {
+            if (root.dataset.ailaMdiModal === "true") return false;
+            if (action === 1 && state === 1) {
+                modelessOpener = opener;
+                (stops(modeless)[0] ?? modeless).focus(focusOptions);
+                return true;
+            }
+            return run(action, opener);
+        },
+        close() {
+            listeners.abort();
+            state = 0;
+            render();
+        },
+    });
 }

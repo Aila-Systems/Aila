@@ -15,8 +15,10 @@ export function attachAilaMdi(root, actions) {
         const id = Number(element.dataset.mdiCard);
         const preferred = element.dataset.mdiBounds.split(" ").map(Number);
         return [id, {
-            id, element, draft, preferred, initial: preferred.slice(), saved: draft.value, open: true, mode: 0,
+            id, element, draft, preferred, initial: preferred.slice(), saved: draft.value,
+            open: element.dataset.mdiState !== "closed", mode: 0,
             body: element.querySelector(".mdi-card-body"), focus: draft, scroll: [0, 0],
+            opener: root.querySelector(`[data-mdi-open="${id}"]`), lifecycle: null,
         }];
     }));
     const order = Array.from(cards.values());
@@ -85,7 +87,7 @@ export function attachAilaMdi(root, actions) {
         } else {
             const current = active();
             if (current) focus(current);
-            else root.querySelector(`[data-mdi-open="${card.id}"]`).focus(focusOptions);
+            else card.opener?.focus(focusOptions);
         }
     }
 
@@ -113,9 +115,10 @@ export function attachAilaMdi(root, actions) {
         card.draft.value = card.saved;
         card.open = false;
         paintOrder();
+        card.lifecycle?.closed();
         const current = active();
         if (current) focus(current);
-        else root.querySelector(`[data-mdi-open="${card.id}"]`).focus(focusOptions);
+        else card.opener?.focus(focusOptions);
     }
 
     function paintModal(open) {
@@ -151,7 +154,13 @@ export function attachAilaMdi(root, actions) {
             card.draft.focus(focusOptions);
             return;
         }
-        if (decision === "save") card.saved = card.draft.value;
+        if (decision === "save") {
+            if (card.lifecycle && !card.lifecycle.save()) {
+                card.draft.focus(focusOptions);
+                return;
+            }
+            card.saved = card.draft.value;
+        }
         closeCard(card);
     }
 
@@ -265,10 +274,26 @@ export function attachAilaMdi(root, actions) {
     });
     observer.observe(workspace);
     paintOrder();
-    return () => {
-        observer.disconnect();
-        if (gesture) endGesture();
-        if (pendingClose) resolveClose("continue");
-        listeners.abort();
-    };
+    return Object.freeze({
+        register(id, lifecycle) { cards.get(id).lifecycle = lifecycle; },
+        open(id, opener) {
+            if (!available()) return false;
+            const card = cards.get(id);
+            card.opener = opener;
+            open(card);
+            card.element.scrollIntoView({ block: "nearest" });
+            return true;
+        },
+        setSaved(id, value) {
+            const card = cards.get(id);
+            card.saved = value;
+            card.draft.value = value;
+        },
+        close() {
+            observer.disconnect();
+            if (gesture) endGesture();
+            if (pendingClose) resolveClose("continue");
+            listeners.abort();
+        },
+    });
 }
