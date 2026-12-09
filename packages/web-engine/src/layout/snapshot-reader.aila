@@ -1,0 +1,578 @@
+import { appendByte, bufferByteAt, bufferI64, bufferLength, clearBuffer, setBufferByte, setBufferI64 } from "std/bytes";
+import { Reader } from "std/stream";
+import { finiteLayoutValue, maximumLayoutValue, minimumLayoutValue } from "./lengths.aila";
+
+export enum LayoutSnapshotSection { Header, Box, Sticky, Line, Inline, Marker }
+
+function containsIndex(index: i64, count: i64) -> bool { return index >= 0 && index < count; }
+function acceptsIndex(index: i64, count: i64) -> bool { return index === -1 || containsIndex(index, count); }
+function flag(value: i64) -> bool { return value === 0 || value === 1; }
+function word(use packet: Buffer<Byte>, offset: i64) -> i64 { return bufferI64(use packet, offset); }
+function finite(use packet: Buffer<Byte>, offset: i64, count: i64) -> bool {
+    let index = 0;
+    while (index < count) {
+        if (!finiteLayoutValue(f64FromBits(word(use packet, offset + index * 8)))) { return false; }
+        index = index + 1;
+    }
+    return true;
+}
+function optionalNumber(use packet: Buffer<Byte>, offset: i64) -> bool {
+    const present = word(use packet, offset);
+    if (present === 0) { return word(use packet, offset + 8) === 0; }
+    return present === 1 && finite(use packet, offset + 8, 1);
+}
+function sectionEnd(first: i64, count: i64, stride: i64, total: i64) -> i64 {
+    if (first < 240 || first > total || count < 0 || count > (total - first) / stride) { return -1; }
+    return first + count * stride;
+}
+function boxOffset(node: i64) -> i64 { return 240 + node * 272; }
+function indexed(use packet: Buffer<Byte>, offset: i64, count: i64) -> bool {
+    return containsIndex(word(use packet, offset), count);
+}
+
+function utf8Continuation(byte: i64) -> bool { return byte >= 128 && byte <= 191; }
+function utf8Boundary(use packet: Buffer<Byte>, at: i64, size: i64, index: i64) -> bool {
+    if (index < 0 || index > size) { return false; }
+    return index === 0 || index === size || !utf8Continuation(bufferByteAt(use packet, at + index));
+}
+function validText(use packet: Buffer<Byte>, at: i64, size: i64) -> bool {
+    const end = at + size;
+    let cursor = at;
+    while (cursor < end) {
+        const first = bufferByteAt(use packet, cursor);
+        cursor = cursor + 1;
+        if (first >= 128) {
+            if (first < 194 || first > 244 || cursor === end) { return false; }
+            const second = bufferByteAt(use packet, cursor);
+            cursor = cursor + 1;
+            if (!utf8Continuation(second) || (first === 224 && second < 160) || (first === 237 && second > 159)
+                || (first === 240 && second < 144) || (first === 244 && second > 143)) { return false; }
+            if (first >= 224) {
+                if (cursor === end || !utf8Continuation(bufferByteAt(use packet, cursor))) { return false; }
+                cursor = cursor + 1;
+            }
+            if (first >= 240) {
+                if (cursor === end || !utf8Continuation(bufferByteAt(use packet, cursor))) { return false; }
+                cursor = cursor + 1;
+            }
+        }
+    }
+    return true;
+}
+// A newly written span always starts at the next byte, including empty spans.
+function textEnd(use packet: Buffer<Byte>, span: i64, next: i64, total: i64) -> i64 {
+    const at = word(use packet, span);
+    const size = word(use packet, span + 8);
+    if (at !== next || size < 0 || size > total - next || !validText(use packet, at, size)) { return -1; }
+    return at + size;
+}
+
+function validateBoxes(use packet: Buffer<Byte>, nodes: i64, stickyCount: i64, stickyAt: i64, empty: bool) -> bool {
+    let node = 0;
+    while (node < nodes) {
+        const offset = boxOffset(node);
+        const kind = word(use packet, offset);
+        const parent = word(use packet, offset + 8);
+        const sticky = word(use packet, offset + 24);
+        if (!containsIndex(kind, 4) || (empty && kind !== 0) || !acceptsIndex(parent, nodes) || parent === node
+            || !flag(word(use packet, offset + 16)) || !acceptsIndex(sticky, stickyCount) || !finite(use packet, offset + 32, 12)
+            || !indexed(use packet, offset + 128, 3) || !indexed(use packet, offset + 136, 3)
+            || !flag(word(use packet, offset + 144)) || !flag(word(use packet, offset + 152))
+            || !finite(use packet, offset + 160, 8) || !optionalNumber(use packet, offset + 224)
+            || !optionalNumber(use packet, offset + 240) || !finite(use packet, offset + 256, 2)) { return false; }
+        if (parent >= 0 && word(use packet, boxOffset(parent)) !== 1) { return false; }
+        if (sticky >= 0 && (kind !== 1 || word(use packet, stickyAt + sticky * 176) !== node)) { return false; }
+        node = node + 1;
+    }
+    let offset = stickyAt;
+    let sticky = 0;
+    while (sticky < stickyCount) {
+        const node = word(use packet, offset);
+        const boundary = word(use packet, offset + 24);
+        if (!containsIndex(node, nodes) || word(use packet, boxOffset(node) + 24) !== sticky
+            || !flag(word(use packet, offset + 8)) || !flag(word(use packet, offset + 16))
+            || !acceptsIndex(boundary, nodes) || !finite(use packet, offset + 32, 4)
+            || !flag(word(use packet, offset + 64)) || !finite(use packet, offset + 72, 4)
+            || !optionalNumber(use packet, offset + 104) || !optionalNumber(use packet, offset + 120)
+            || !optionalNumber(use packet, offset + 136) || !optionalNumber(use packet, offset + 152)
+            || word(use packet, offset + 168) !== 1) { return false; }
+        if (boundary >= 0 && word(use packet, boxOffset(boundary)) !== 1) { return false; }
+        sticky = sticky + 1;
+        offset = offset + 176;
+    }
+    return true;
+}
+
+// Each frame completes its parent edge before its sticky boundary edge.
+// Tables and anonymous formatting can add geometry edges beyond the layout recursion depth.
+function validateBoxGraph(use packet: Buffer<Byte>, use work: Buffer<Byte>, visitedAt: i64, nodes: i64) -> bool {
+    const stack = visitedAt + nodes;
+    const stickyAt = word(use packet, 80);
+    let root = 0;
+    while (root < nodes) { setBufferByte(use work, visitedAt + root, 0); root = root + 1; }
+    root = 0;
+    while (root < nodes) {
+        if (bufferByteAt(use work, visitedAt + root) === 0) {
+            let depth = 1;
+            setBufferI64(use work, stack, root);
+            while (depth > 0) {
+                const node = word(use work, stack + (depth - 1) * 8);
+                const markAt = visitedAt + node;
+                const mark = bufferByteAt(use work, markAt);
+                if (mark === 2) {
+                    setBufferByte(use work, markAt, 3);
+                    depth = depth - 1;
+                } else {
+                    setBufferByte(use work, markAt, mark + 1);
+                    const box = boxOffset(node);
+                    let next = -1;
+                    if (mark === 0) { next = word(use packet, box + 8); }
+                    else {
+                        const sticky = word(use packet, box + 24);
+                        if (sticky >= 0) { next = word(use packet, stickyAt + sticky * 176 + 24); }
+                    }
+                    if (next >= 0) {
+                        const nextMark = bufferByteAt(use work, visitedAt + next);
+                        if (nextMark === 1 || nextMark === 2) { return false; }
+                        if (nextMark === 0) {
+                            setBufferI64(use work, stack + depth * 8, next);
+                            depth = depth + 1;
+                        }
+                    }
+                }
+            }
+        }
+        root = root + 1;
+    }
+    return true;
+}
+
+function validateShaping(use packet: Buffer<Byte>, line: i64) -> bool {
+    const from = word(use packet, line + 96);
+    const to = word(use packet, line + 104);
+    const resolved = word(use packet, line + 120);
+    const contextFrom = word(use packet, line + 128);
+    const contextTo = word(use packet, line + 136);
+    const source = word(use packet, line + 144);
+    const size = word(use packet, line + 152);
+    return indexed(use packet, line + 88, 3) && flag(word(use packet, line + 112)) && flag(resolved)
+        && from <= to && contextFrom <= contextTo && (resolved === 0 || (contextFrom <= from && to <= contextTo))
+        && utf8Boundary(use packet, source, size, from) && utf8Boundary(use packet, source, size, to)
+        && utf8Boundary(use packet, source, size, contextFrom) && utf8Boundary(use packet, source, size, contextTo);
+}
+
+function validatePayload(use packet: Buffer<Byte>, total: i64, nodes: i64, lineAt: i64, inlineAt: i64,
+    markerAt: i64, textAt: i64) -> bool {
+    const sharedShaping = word(use packet, 8) === 2;
+    let lastSource = -1;
+    let lastSize = 0;
+    let text = textAt;
+    let offset = lineAt;
+    while (offset < inlineAt) {
+        if (!indexed(use packet, offset, nodes) || !indexed(use packet, offset + 8, nodes)
+            || !indexed(use packet, offset + 16, 4) || !flag(word(use packet, offset + 24))
+            || !finite(use packet, offset + 32, 5)) { return false; }
+        text = textEnd(use packet, offset + 72, text, total);
+        if (text < 0) { return false; }
+        const source = word(use packet, offset + 144);
+        const size = word(use packet, offset + 152);
+        if (!sharedShaping || size === 0 || source !== lastSource || size !== lastSize) {
+            text = textEnd(use packet, offset + 144, text, total);
+            if (text < 0) { return false; }
+            if (size > 0) { lastSource = source; lastSize = size; }
+        }
+        if (!validateShaping(use packet, offset)) { return false; }
+        offset = offset + 160;
+    }
+    while (offset < markerAt) {
+        if (!indexed(use packet, offset, nodes) || !indexed(use packet, offset + 8, nodes)
+            || !flag(word(use packet, offset + 16)) || !flag(word(use packet, offset + 24))
+            || !flag(word(use packet, offset + 32)) || !finite(use packet, offset + 40, 4)) { return false; }
+        offset = offset + 72;
+    }
+    while (offset < textAt) {
+        if (!indexed(use packet, offset, nodes) || !indexed(use packet, offset + 8, 4)
+            || !indexed(use packet, offset + 16, 4) || !finite(use packet, offset + 24, 5)) { return false; }
+        text = textEnd(use packet, offset + 64, text, total);
+        if (text < 0) { return false; }
+        offset = offset + 80;
+    }
+    return text === total;
+}
+
+function validPacket(use packet: Buffer<Byte>, use work: Buffer<Byte>, visitedAt: i64, maxNodes: i64,
+    expectedRequest: i64, expectedRevision: i64) -> bool {
+    const total = bufferLength(use packet);
+    if (total < 240 || word(use packet, 0) !== 25123068696086849i64 || word(use packet, 16) !== total
+        || word(use packet, 24) !== expectedRequest || word(use packet, 32) !== expectedRevision) { return false; }
+    const version = word(use packet, 8);
+    if (version !== 1 && version !== 2) { return false; }
+    const nodes = word(use packet, 40);
+    const stickyCount = word(use packet, 48);
+    const stickyAt = word(use packet, 80);
+    const lineAt = word(use packet, 88);
+    const inlineAt = word(use packet, 96);
+    const markerAt = word(use packet, 104);
+    const textAt = word(use packet, 112);
+    if (nodes < 0 || nodes > maxNodes || stickyAt < 0 || lineAt < 0 || inlineAt < 0 || markerAt < 0 || textAt < 0
+        || sectionEnd(240, nodes, 272, total) !== stickyAt || sectionEnd(stickyAt, stickyCount, 176, total) !== lineAt
+        || sectionEnd(lineAt, word(use packet, 56), 160, total) !== inlineAt
+        || sectionEnd(inlineAt, word(use packet, 64), 72, total) !== markerAt
+        || sectionEnd(markerAt, word(use packet, 72), 80, total) !== textAt || !finite(use packet, 120, 8)
+        || f64FromBits(word(use packet, 120)) < 0.0 || f64FromBits(word(use packet, 128)) < 0.0
+        || !indexed(use packet, 184, 3) || !indexed(use packet, 192, 3) || !flag(word(use packet, 200))
+        || !flag(word(use packet, 208)) || !acceptsIndex(word(use packet, 216), nodes)
+        || !acceptsIndex(word(use packet, 224), nodes) || !indexed(use packet, 232, 6)) { return false; }
+    const empty = word(use packet, 224) === -1;
+    if (empty && (stickyCount !== 0 || lineAt !== textAt || word(use packet, 216) !== -1)) { return false; }
+    if (!validateBoxes(use packet, nodes, stickyCount, stickyAt, empty)) { return false; }
+    return validateBoxGraph(use packet, use work, visitedAt, nodes)
+        && validatePayload(use packet, total, nodes, lineAt, inlineAt, markerAt, textAt);
+}
+
+function receivePacket(use target: Buffer<Byte>, use source: Reader, byteLength: i64) -> bool {
+    clearBuffer(use target);
+    let received = 0;
+    while (received < byteLength) {
+        let length = 0;
+        try { length = (use source).read(use target, byteLength - received); }
+        catch (error) { return false; }
+        if (length <= 0 || length > byteLength - received || bufferLength(use target) !== received + length) { return false; }
+        received = received + length;
+    }
+    return true;
+}
+
+function clamp(reverse: bool, extent: f64, requested: f64) -> f64 {
+    if (reverse) { return maximumLayoutValue(0.0 - extent, minimumLayoutValue(0.0, requested)); }
+    return maximumLayoutValue(0.0, minimumLayoutValue(extent, requested));
+}
+function stickyShift(startInset: f64, endInset: f64, portStart: f64, portEnd: f64,
+    limitStart: f64, limitEnd: f64, flags: i64) -> f64 {
+    let start = startInset;
+    let end = endInset;
+    const shortage = maximumLayoutValue(0.0, start + end + portStart - portEnd);
+    if (flags / 4 === 1) { start = start - shortage; } else { end = end - shortage; }
+    const forward = portStart + start;
+    if (flags % 2 === 1 && forward > 0.0) { return minimumLayoutValue(forward, maximumLayoutValue(0.0, limitEnd)); }
+    const backward = portEnd - end;
+    if (flags / 2 % 2 === 1 && backward < 0.0) { return maximumLayoutValue(backward, minimumLayoutValue(0.0, limitStart)); }
+    return 0.0;
+}
+
+// Owns two wire buffers. The sidecar holds both generations of scroll state,
+// validation marks, and six scalar words used by viewport traversal.
+export class WebLayoutSnapshotReader {
+    first: Buffer<Byte>;
+    second: Buffer<Byte>;
+    work: Buffer<Byte>;
+    capacity: i64;
+    maxNodes: i64;
+    scrollStride: i64;
+    ready: bool;
+    active: bool;
+    viewportReady: bool;
+
+    init(packetCapacity: i64, nodeCapacity: i64) {
+        if (packetCapacity < 240 || packetCapacity > 4294967295i64 || nodeCapacity < 0
+            || nodeCapacity > (packetCapacity - 240) / 272) { throw -22; }
+        self.first = Buffer.bytes(packetCapacity);
+        self.second = Buffer.bytes(packetCapacity);
+        self.capacity = packetCapacity;
+        self.maxNodes = nodeCapacity;
+        self.scrollStride = (nodeCapacity + 1) * 16;
+        const storage = 48 + 2 * self.scrollStride + nodeCapacity * 9;
+        self.work = Buffer.bytes(storage);
+        let count = 0;
+        while (count < storage) { appendByte(use self.work, 0); count = count + 1; }
+        self.ready = false;
+        self.active = false;
+        self.viewportReady = false;
+    }
+
+    method slotWord(use self, slot: bool, offset: i64) -> i64 {
+        if (slot) { return word(use self.second, offset); }
+        return word(use self.first, offset);
+    }
+    method at(use self, offset: i64) -> i64 { return (use self).slotWord(self.active, offset); }
+    method requireFrame(view self) { if (!self.ready) { throw -22; } }
+    method header(use self, field: i64) -> i64 { return (use self).at(field * 8); }
+    method nodeWord(use self, node: i64, field: i64) -> i64 { return (use self).at(boxOffset(node) + field * 8); }
+    method nodeNumber(use self, node: i64, field: i64) -> f64 { return f64FromBits((use self).nodeWord(node, field)); }
+    method number(use self, offset: i64) -> f64 { return f64FromBits((use self).at(offset)); }
+    method overlayAt(view self, slot: bool, node: i64) -> i64 {
+        let offset = 48 + (node + 1) * 16;
+        if (slot) { offset = offset + self.scrollStride; }
+        return offset;
+    }
+    method readOverlay(use self, slot: bool, node: i64, axis: i64) -> f64 {
+        return f64FromBits(word(use self.work, self.overlayAt(slot, node) + axis * 8));
+    }
+    method overlay(use self, node: i64, axis: i64) -> f64 { return (use self).readOverlay(self.active, node, axis); }
+    method putScroll(use self, slot: bool, node: i64, x: f64, y: f64) {
+        let nx = 0.0;
+        let ny = 0.0;
+        if (node < 0) {
+            const width = f64FromBits((use self).slotWord(slot, 168)) - f64FromBits((use self).slotWord(slot, 120));
+            const height = f64FromBits((use self).slotWord(slot, 176)) - f64FromBits((use self).slotWord(slot, 128));
+            nx = clamp((use self).slotWord(slot, 200) === 1, width, x);
+            ny = clamp((use self).slotWord(slot, 208) === 1, height, y);
+        } else {
+            const box = boxOffset(node);
+            if ((use self).slotWord(slot, box) === 1) {
+                if ((use self).slotWord(slot, box + 128) === 2) {
+                    const extent = f64FromBits((use self).slotWord(slot, box + 160)) - f64FromBits((use self).slotWord(slot, box + 176));
+                    nx = clamp((use self).slotWord(slot, box + 144) === 1, extent, x);
+                }
+                if ((use self).slotWord(slot, box + 136) === 2) {
+                    const extent = f64FromBits((use self).slotWord(slot, box + 168)) - f64FromBits((use self).slotWord(slot, box + 184));
+                    ny = clamp((use self).slotWord(slot, box + 152) === 1, extent, y);
+                }
+            }
+        }
+        const offset = self.overlayAt(slot, node);
+        setBufferI64(use self.work, offset, f64Bits(nx));
+        setBufferI64(use self.work, offset + 8, f64Bits(ny));
+    }
+
+    // Call once the producer has completed successfully. A failed read or validation keeps the active frame.
+    public method install(use self, use source: Reader, byteLength: i64, request: i64, revision: i64) -> bool io {
+        if (byteLength < 240 || byteLength > self.capacity || request < 0 || revision < 0) { return false; }
+        const candidate = !self.active;
+        const visitedAt = 48 + 2 * self.scrollStride;
+        if (candidate) {
+            if (!receivePacket(use self.second, use source, byteLength)
+                || !validPacket(use self.second, use self.work, visitedAt, self.maxNodes, request, revision)) { return false; }
+        } else {
+            if (!receivePacket(use self.first, use source, byteLength)
+                || !validPacket(use self.first, use self.work, visitedAt, self.maxNodes, request, revision)) { return false; }
+        }
+        let pageX = f64FromBits((use self).slotWord(candidate, 136));
+        let pageY = f64FromBits((use self).slotWord(candidate, 144));
+        let oldCount = 0;
+        if (self.ready) {
+            oldCount = (use self).header(5);
+            pageX = (use self).overlay(-1, 0);
+            pageY = (use self).overlay(-1, 1);
+        }
+        (use self).putScroll(candidate, -1, pageX, pageY);
+        const count = (use self).slotWord(candidate, 40);
+        let node = 0;
+        while (node < count) {
+            let x = f64FromBits((use self).slotWord(candidate, boxOffset(node) + 256));
+            let y = f64FromBits((use self).slotWord(candidate, boxOffset(node) + 264));
+            if (node < oldCount) {
+                x = (use self).overlay(node, 0);
+                y = (use self).overlay(node, 1);
+            }
+            (use self).putScroll(candidate, node, x, y);
+            node = node + 1;
+        }
+        self.active = candidate;
+        self.ready = true;
+        self.viewportReady = false;
+        return true;
+    }
+
+    public method reset(use self) {
+        self.ready = false;
+        self.viewportReady = false;
+    }
+    public method hasFrame(view self) -> bool { return self.ready; }
+    public method requestId(use self) -> i64 { self.requireFrame(); return (use self).header(3); }
+    public method documentRevision(use self) -> i64 { self.requireFrame(); return (use self).header(4); }
+
+    public method count(use self, section: LayoutSnapshotSection) -> i64 {
+        self.requireFrame();
+        match section {
+            LayoutSnapshotSection.Header { return 1; }
+            LayoutSnapshotSection.Box { return (use self).header(5); }
+            LayoutSnapshotSection.Sticky { return (use self).header(6); }
+            LayoutSnapshotSection.Line { return (use self).header(7); }
+            LayoutSnapshotSection.Inline { return (use self).header(8); }
+            LayoutSnapshotSection.Marker { return (use self).header(9); }
+        }
+    }
+
+    public method field(use self, section: LayoutSnapshotSection, index: i64, column: i64) -> i64 {
+        if (!containsIndex(index, (use self).count(section))) { throw -22; }
+        let offset = 0;
+        let width = 30;
+        match section {
+            LayoutSnapshotSection.Header {}
+            LayoutSnapshotSection.Box { offset = 240; width = 34; }
+            LayoutSnapshotSection.Sticky { offset = (use self).header(10); width = 22; }
+            LayoutSnapshotSection.Line { offset = (use self).header(11); width = 20; }
+            LayoutSnapshotSection.Inline { offset = (use self).header(12); width = 9; }
+            LayoutSnapshotSection.Marker { offset = (use self).header(13); width = 10; }
+        }
+        if (!containsIndex(column, width)) { throw -22; }
+        return (use self).at(offset + (index * width + column) * 8);
+    }
+
+    public method lineTextOffset(use self, line: i64, shapingContext: bool) -> i64 {
+        if (shapingContext) { return (use self).field(LayoutSnapshotSection.Line, line, 18); }
+        return (use self).field(LayoutSnapshotSection.Line, line, 9);
+    }
+    public method lineTextLength(use self, line: i64, shapingContext: bool) -> i64 {
+        if (shapingContext) { return (use self).field(LayoutSnapshotSection.Line, line, 19); }
+        return (use self).field(LayoutSnapshotSection.Line, line, 10);
+    }
+    public method markerTextOffset(use self, marker: i64) -> i64 {
+        return (use self).field(LayoutSnapshotSection.Marker, marker, 8);
+    }
+    public method markerTextLength(use self, marker: i64) -> i64 {
+        return (use self).field(LayoutSnapshotSection.Marker, marker, 9);
+    }
+
+    // Text spans refer to the current publication until the next successful install or reset.
+    public method textByte(use self, offset: i64, length: i64, index: i64) -> i64 {
+        self.requireFrame();
+        const total = (use self).header(2);
+        if (offset < (use self).header(14) || offset > total || length < 0 || length > total - offset
+            || !containsIndex(index, length)) { throw -22; }
+        if (self.active) { return bufferByteAt(use self.second, offset + index); }
+        return bufferByteAt(use self.first, offset + index);
+    }
+
+    // The viewport uses node=-1. Content scroll remains writable independently of the wire.
+    public method setScrollOffset(use self, node: i64, x: f64, y: f64) {
+        self.requireFrame();
+        if (!acceptsIndex(node, (use self).header(5)) || !finiteLayoutValue(x) || !finiteLayoutValue(y)) { throw -22; }
+        (use self).putScroll(self.active, node, x, y);
+        self.viewportReady = false;
+    }
+    public method scrollOffset(use self, node: i64, axis: i64) -> f64 {
+        self.requireFrame();
+        if (!acceptsIndex(node, (use self).header(5)) || !containsIndex(axis, 2)) { throw -22; }
+        return (use self).overlay(node, axis);
+    }
+
+    method writeFrame(use self, x: f64, y: f64, portX: f64, portY: f64, portWidth: f64, portHeight: f64) {
+        setBufferI64(use self.work, 0, f64Bits(x));
+        setBufferI64(use self.work, 8, f64Bits(y));
+        setBufferI64(use self.work, 16, f64Bits(portX));
+        setBufferI64(use self.work, 24, f64Bits(portY));
+        setBufferI64(use self.work, 32, f64Bits(portWidth));
+        setBufferI64(use self.work, 40, f64Bits(portHeight));
+    }
+    method frameNumber(use self, field: i64) -> f64 { return f64FromBits(bufferI64(use self.work, field * 8)); }
+    method stickyFlags(use self, sticky: i64, start: i64, end: i64, reversed: i64) -> i64 {
+        return (use self).at(sticky + start) + 2 * (use self).at(sticky + end) + 4 * (use self).at(sticky + reversed);
+    }
+
+    method viewportFrame(use self, node: i64) {
+        if (node < 0 || node >= (use self).header(5) || (use self).nodeWord(node, 0) !== 1) { fail(); }
+        const parent = (use self).nodeWord(node, 1);
+        let parentX = 0.0;
+        let parentY = 0.0;
+        let portX = 0.0;
+        let portY = 0.0;
+        let portW = f64FromBits((use self).header(15));
+        let portH = f64FromBits((use self).header(16));
+        if (parent >= 0) {
+            (use self).viewportFrame(parent);
+            parentX = (use self).frameNumber(0) - (use self).overlay(parent, 0);
+            parentY = (use self).frameNumber(1) - (use self).overlay(parent, 1);
+            portX = (use self).frameNumber(2);
+            portY = (use self).frameNumber(3);
+            portW = (use self).frameNumber(4);
+            portH = (use self).frameNumber(5);
+        } else if ((use self).nodeWord(node, 2) === 0) {
+            parentX = 0.0 - (use self).overlay(-1, 0);
+            parentY = 0.0 - (use self).overlay(-1, 1);
+        }
+        let x = (use self).nodeNumber(node, 4);
+        let y = (use self).nodeNumber(node, 5);
+        const stickyIndex = (use self).nodeWord(node, 3);
+        if (stickyIndex >= 0) {
+            if (stickyIndex >= (use self).header(6)) { fail(); }
+            const base = (use self).header(10) + stickyIndex * 176;
+            if ((use self).at(base + 168) !== 1) { fail(); }
+            let limitX = (use self).number(base + 32);
+            let limitY = (use self).number(base + 40);
+            const boundary = (use self).at(base + 24);
+            if (boundary >= 0) {
+                (use self).viewportFrame(boundary);
+                let offsetX = (use self).frameNumber(0) - parentX;
+                let offsetY = (use self).frameNumber(1) - parentY;
+                if ((use self).at(base + 64) === 1) {
+                    offsetX = offsetX - (use self).overlay(boundary, 0);
+                    offsetY = offsetY - (use self).overlay(boundary, 1);
+                }
+                limitX = limitX + offsetX;
+                limitY = limitY + offsetY;
+            }
+            const width = (use self).nodeNumber(node, 6);
+            const height = (use self).nodeNumber(node, 7);
+            const px = portX - parentX;
+            const py = portY - parentY;
+            x = x + stickyShift((use self).number(base + 112), (use self).number(base + 128), px - x,
+                px + portW - x - width, limitX - x, limitX + (use self).number(base + 48) - x - width,
+                (use self).stickyFlags(base, 104, 120, 8));
+            y = y + stickyShift((use self).number(base + 144), (use self).number(base + 160), py - y,
+                py + portH - y - height, limitY - y, limitY + (use self).number(base + 56) - y - height,
+                (use self).stickyFlags(base, 136, 152, 16));
+        }
+        x = parentX + x;
+        y = parentY + y;
+        if ((use self).nodeWord(node, 16) === 2 || (use self).nodeWord(node, 17) === 2) {
+            portX = x + (use self).nodeNumber(node, 12);
+            portY = y + (use self).nodeNumber(node, 13);
+            portW = (use self).nodeNumber(node, 14);
+            portH = (use self).nodeNumber(node, 15);
+        }
+        (use self).writeFrame(x, y, portX, portY, portW, portH);
+    }
+
+    method queryViewportBox(use self, node: i64) {
+        if (!containsIndex(node, (use self).header(5))) { throw -22; }
+        const kind = (use self).nodeWord(node, 0);
+        let x = (use self).nodeNumber(node, 4);
+        let y = (use self).nodeNumber(node, 5);
+        const width = (use self).nodeNumber(node, 6);
+        const height = (use self).nodeNumber(node, 7);
+        if (kind === 0) { (use self).writeFrame(x, y, width, height, 0.0, 0.0); return; }
+        if (kind !== 1 && kind !== 3) { throw -95; }
+        if ((use self).nodeWord(node, 3) >= 0) {
+            (use self).viewportFrame(node);
+            x = (use self).frameNumber(0);
+            y = (use self).frameNumber(1);
+        } else {
+            let fixed = (use self).nodeWord(node, 2);
+            let parent = (use self).nodeWord(node, 1);
+            while (parent >= 0) {
+                if (parent >= (use self).header(5) || (use self).nodeWord(parent, 0) !== 1) { fail(); }
+                const scrollX = (use self).overlay(parent, 0);
+                const scrollY = (use self).overlay(parent, 1);
+                if ((use self).nodeWord(parent, 3) >= 0) {
+                    (use self).viewportFrame(parent);
+                    (use self).writeFrame(x + (use self).frameNumber(0) - scrollX, y + (use self).frameNumber(1) - scrollY, width, height, 0.0, 0.0);
+                    return;
+                }
+                x = x + (use self).nodeNumber(parent, 4) - scrollX;
+                y = y + (use self).nodeNumber(parent, 5) - scrollY;
+                fixed = (use self).nodeWord(parent, 2);
+                parent = (use self).nodeWord(parent, 1);
+            }
+            if (fixed === 0) {
+                x = x - (use self).overlay(-1, 0);
+                y = y - (use self).overlay(-1, 1);
+            }
+        }
+        (use self).writeFrame(x, y, width, height, 0.0, 0.0);
+    }
+
+    // A successful box query fills four coordinates until scroll or publication changes.
+    public method viewportBox(use self, node: i64) {
+        self.requireFrame();
+        self.viewportReady = false;
+        (use self).queryViewportBox(node);
+        self.viewportReady = true;
+    }
+
+    public method viewportCoordinate(use self, axis: i64) -> f64 {
+        if (!self.viewportReady || !containsIndex(axis, 4)) { throw -22; }
+        return (use self).frameNumber(axis);
+    }
+}
