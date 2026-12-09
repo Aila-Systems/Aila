@@ -2,11 +2,11 @@ import { fileByteLength, openRead } from "std/bytes";
 import { DirectoryContents } from "std/directory";
 import { EntryName, Path } from "std/path";
 import { FileReader } from "std/stream";
-import { GuiEvent, GuiEventKind, PixelFrame, PixelWindowEvent, Scene, SceneRasterizer } from "gui";
+import { GpuFrameCommands, GuiEvent, GuiEventKind, PixelFrame, PixelWindowEvent, Scene, SceneRasterizer } from "gui";
 import { monotonicMillis } from "std/time";
 import { AilaDomDocumentVisitor, AilaDomEventDocument, AilaDomEventNode, CssCascadedStyle, CssComputedStyles, CssSheetStyles,
     CssStyleTracker, DomEvent, HtmlDocument, SelectorProgram, WebBlockLayout, WebBoxKind, WebFontMeasurer, WebInlineLines,
-    WebPaintFrameReader, WebPaintWorker, WebScenePainter, WebScrollPaintControl, WebScrollPaintKey,
+    WebPaintFrameReader, WebPaintGpuFrameReader, WebPaintWorker, WebScenePainter, WebScrollPaintControl, WebScrollPaintKey,
     WebScrollPaintLoop, WebScrollPaintWorker, webScrollViewport, closestCompiledSelector, closestSelector,
     compileSelector, domHandleStride, parseStyleSheet, queryCompiledSelector, querySelector } from "web-engine";
 import { bindCountryEvents, countryAttributes, countryNodes, selectedCountry } from "./country-events.aila";
@@ -285,6 +285,10 @@ export class CountryWorkerSurface {
     headingSelector: SelectorProgram;
     worker: WebPaintWorker;
     hits: WebPaintFrameReader;
+    gpuHits: WebPaintGpuFrameReader;
+    activeRequest: i64;
+    activeGpu: bool;
+    stagedScroll: f64;
     filename: EntryName;
     path: Bytes;
     epoch: i64;
@@ -313,6 +317,10 @@ export class CountryWorkerSurface {
         self.headingSelector = compileSelector(Bytes(".column-title"));
         self.worker = new WebPaintWorker(65536, 256, paintHitBytes());
         self.hits = new WebPaintFrameReader(paintHitBytes());
+        self.gpuHits = new WebPaintGpuFrameReader(paintHitBytes());
+        self.activeRequest = 0;
+        self.activeGpu = false;
+        self.stagedScroll = 0.0;
         self.filename = give name;
         self.path = path.bytes();
         self.epoch = 0;
@@ -336,6 +344,9 @@ export class CountryWorkerSurface {
     public method mount(use self, epoch: i64) {
         self.epoch = epoch;
         self.revision = -1;
+        self.activeRequest = 0;
+        self.activeGpu = false;
+        (use self.gpuHits).discardStaged();
         self.yOffset = 31.0;
         self.reveal = false;
         self.probing = false;
@@ -344,8 +355,15 @@ export class CountryWorkerSurface {
     method probeDocument(use self, view document: HtmlDocument) {
         self.hit = -1;
         self.listHit = false;
-        if (self.hits.requestId() !== self.request) { return; }
-        const handle = (use self.hits).hitTest(self.epoch, document.styleRevision(), self.x, self.y);
+        if (self.activeRequest <= 0) { return; }
+        let handle = -1;
+        if (self.activeGpu) {
+            if (self.gpuHits.requestId() !== self.activeRequest) { return; }
+            handle = (use self.gpuHits).hitTest(self.epoch, document.styleRevision(), self.x, self.y);
+        } else {
+            if (self.hits.requestId() !== self.activeRequest) { return; }
+            handle = (use self.hits).hitTest(self.epoch, document.styleRevision(), self.x, self.y);
+        }
         const stride = domHandleStride();
         if (handle < stride) { return; }
         const slot = handle % stride;
@@ -395,22 +413,69 @@ export class CountryWorkerSurface {
         if (closed !== 0) { throw closed; }
     }
 
-    public method stage(use self, use directory: DirectoryContents, use frame: PixelFrame,
-        width: i64, height: i64, top: i64, bottom: i64) io {
-        (use self.worker).viewport(width, height, frame.width(), frame.height(), top, bottom);
+    method prepareFrame(use self, width: i64, height: i64, pixelWidth: i64, pixelHeight: i64,
+        top: i64, bottom: i64) {
+        (use self.worker).viewport(width, height, pixelWidth, pixelHeight, top, bottom);
         let reveal = -1;
         if (self.reveal) { reveal = self.selected; }
         (use self.worker).scroll(self.scroller, self.yOffset, reveal, self.heading);
         self.request = self.request + 1;
+    }
+
+    method recordWorkerTimings(use self) {
+        self.layoutMillis = (use self.worker).layoutTime();
+        self.sceneMillis = (use self.worker).sceneTime();
+        self.rasterMillis = (use self.worker).rasterTime();
+    }
+
+    public method stage(use self, use directory: DirectoryContents, use frame: PixelFrame,
+        width: i64, height: i64, top: i64, bottom: i64) io {
+        (use self).prepareFrame(width, height, frame.width(), frame.height(), top, bottom);
         const output = (use directory).createFile(view self.filename);
         const bytes = (use self.worker).writeFrame(give output, self.request);
         (use self).readFrame(use frame, self.path, bytes);
         (use directory).unlink(view self.filename);
         self.yOffset = (use self.worker).scrollPosition();
         self.reveal = false;
-        self.layoutMillis = (use self.worker).layoutTime();
-        self.sceneMillis = (use self.worker).sceneTime();
-        self.rasterMillis = (use self.worker).rasterTime();
+        (use self).recordWorkerTimings();
+    }
+
+    method readGpuFrame(use self, use frame: GpuFrameCommands, bytes: i64) io {
+        const file = openRead(self.path);
+        if (fileByteLength(use file) !== u64(bytes)) { throw -74; }
+        const source = new FileReader(give file);
+        try { (use self.gpuHits).stage(use source, use frame, bytes, self.request, self.revision, self.epoch); }
+        catch (reason) { (use source).close(); throw reason; }
+        if ((use source).close() !== 0) { throw -5; }
+    }
+
+    public method stageGpu(use self, use directory: DirectoryContents, use frame: GpuFrameCommands,
+        width: i64, height: i64, top: i64, bottom: i64) -> i64 io {
+        (use self).prepareFrame(width, height, frame.width(), frame.height(), top, bottom);
+        const output = (use directory).createFile(view self.filename);
+        try {
+            const bytes = (use self.worker).writeGpuFrame(give output, self.request);
+            (use self).readGpuFrame(use frame, bytes);
+        } catch (reason) {
+            (use directory).unlink(view self.filename);
+            (use self.gpuHits).discardStaged();
+            throw reason;
+        }
+        (use directory).unlink(view self.filename);
+        self.stagedScroll = (use self.worker).scrollPosition();
+        (use self).recordWorkerTimings();
+        return self.request;
+    }
+
+    public method discardGpu(use self) { (use self.gpuHits).discardStaged(); }
+
+    public method publishGpu(use self, request: i64) -> bool {
+        if (request !== self.request || !(use self.gpuHits).publishStaged(request, self.revision, self.epoch)) { return false; }
+        self.activeRequest = request;
+        self.activeGpu = true;
+        self.yOffset = self.stagedScroll;
+        self.reveal = false;
+        return true;
     }
 
     public method stageRetained(use self, use frames: WebScrollPaintControl, view key: WebScrollPaintKey,
@@ -427,6 +492,8 @@ export class CountryWorkerSurface {
 
     public method publish(use self) {
         if (!(use self.hits).publishStaged(self.request, self.revision, self.epoch)) { throw -74; }
+        self.activeRequest = self.request;
+        self.activeGpu = false;
     }
 
     public method dispose(use self) io { (use self.worker).dispose(); }

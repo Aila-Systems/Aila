@@ -298,7 +298,8 @@ def run_case(args):
     try:
         log_path = output / "stdout.log"
         with log_path.open("wb") as stdout, (output / "stderr.log").open("wb") as stderr:
-            command = [args.program, args.html, args.css, "--benchmark-input", str(scale)]
+            mode = "--benchmark-input-gpu" if args.gpu else "--benchmark-input"
+            command = [args.program, args.html, args.css, mode, str(scale)]
             with sp.Popen(command, stdout=stdout, stderr=stderr, stdin=sp.DEVNULL) as process, log_path.open("rb") as log:
                 runner = Benchmark(process, log, x11, output, scale, normal, checker["window_for"], arena_address)
                 failure = None
@@ -362,6 +363,7 @@ def main():
     parser.add_argument("--capture", action="store_true", help="Capture X11 frames after warmup and at the end")
     parser.add_argument("--smaps", action="store_true", help="Save process memory mappings after warmup and before Escape")
     parser.add_argument("--arena", action="store_true", help="Record the Aila Linux x86-64 record-arena cursor")
+    parser.add_argument("--gpu", action="store_true", help="Request tracked GPU presentation and allow CPU recovery")
     parser.add_argument("--inside-xvfb", choices=CASES, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.cycles < 1 or min(args.warmup, args.resize_every, args.reopen_every) < 0:
@@ -386,7 +388,7 @@ def main():
     cases = tuple(dict.fromkeys(args.case or CASES))
     (run / "inputs.json").write_text(json.dumps({
         "cases": cases, "focus": args.focus, "cycles": args.cycles, "warmup": args.warmup,
-        "resize_every": args.resize_every, "reopen_every": args.reopen_every, "arena": args.arena,
+        "resize_every": args.resize_every, "reopen_every": args.reopen_every, "arena": args.arena, "gpu_requested": args.gpu,
         "inputs": {name: {"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest()}
                    for name, path in (("program", args.program), ("html", args.html), ("css", args.css))},
     }, indent=2) + "\n")
@@ -394,7 +396,8 @@ def main():
     statuses = {}
     env = dict(os.environ, GDK_BACKEND="x11", GDK_SCALE="1", GDK_DPI_SCALE="1")
     env[PRIVATE_RUN] = "1"
-    flags = [name for name, enabled in (("--capture", args.capture), ("--smaps", args.smaps), ("--arena", args.arena)) if enabled]
+    flags = [name for name, enabled in (("--capture", args.capture), ("--smaps", args.smaps), ("--arena", args.arena),
+                                        ("--gpu", args.gpu)) if enabled]
     try:
         display_help = command("xvfb-run", "--help")
     except FileNotFoundError:

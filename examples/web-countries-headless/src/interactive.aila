@@ -1,9 +1,8 @@
 import { appendBytes, byteLength, freeze, openRead } from "std/bytes";
 import { Directory, DirectoryContents, TemporaryDirectoryWork } from "std/directory";
 import { EntryName, Path } from "std/path";
-import { StdoutWriter } from "std/stream";
-import { StringBuilder, decodeUtf8 } from "std/string";
-import { GuiEventKind, PixelFrame, PixelWindow, PixelWindowEvent, glyphCoverageCapacity, keyEvent, pointerEvent, writePngFrame } from "gui";
+import { CountryWindowLog } from "./window-log.aila";
+import { GpuFrameCommands, GuiEventKind, PixelFrame, PixelWindow, PixelWindowEvent, glyphCoverageCapacity, keyEvent, pointerEvent, writePngFrame } from "gui";
 import { WebScrollPaintControl, WebScrollPaintKey, WebScrollPaintLoop, webScrollViewport } from "web-engine";
 import { CountryScreen, CountryScrollSource, CountryWorkerSurface, DirectCountryScreen, InputResult, countryHeight, countryWidth, frameClock } from "./screen.aila";
 
@@ -136,58 +135,57 @@ class CountryWindowFrame {
         (use surface).stageRetained(use frames, view key, use self.pixels, path);
     }
 
+    public method gpuTimings(use self, raster: i64, queuedAt: i64, timing: bool) io {
+        if (!timing) { return; }
+        self.rasterMillis = raster;
+        self.presentMillis = frameClock(true) - queuedAt;
+    }
+
     public method rasterTime(view self) -> i64 { return self.rasterMillis; }
     public method presentTime(view self) -> i64 { return self.presentMillis; }
 }
 
-function marker(prefix: Bytes, name: Bytes, suffix: Bytes) {
-    const line = Buffer.bytes(byteLength(prefix) + byteLength(name) + byteLength(suffix) + 1);
-    appendBytes(use line, prefix);
-    appendBytes(use line, name);
-    appendBytes(use line, suffix);
-    appendBytes(use line, Bytes("\n"));
-    const length = byteLength(prefix) + byteLength(name) + byteLength(suffix) + 1;
-    const stdout = new StdoutWriter();
-    if ((use stdout).write(use line, 0, length) !== length) { throw -5; }
-}
-
-function inputMarker(name: Bytes, outcome: InputResult) {
+function inputMarker(use log: CountryWindowLog, name: Bytes, outcome: InputResult) {
     let result = Bytes(" default");
     if (outcome === InputResult.Canceled) { result = Bytes(" canceled"); }
-    marker(Bytes("EVENT "), name, result);
+    (use log).marker(Bytes("EVENT "), name, result);
 }
 
-function profileNumber(use output: StringBuilder, value: i64) {
-    (use output).appendScalar(32);
-    (use output).appendI64(value);
-}
-
-function profile(view surface: CountryWorkerSurface, view window: PixelWindow, view frame: CountryWindowFrame, name: Bytes, started: i64) {
+function profile(view surface: CountryWorkerSurface, view window: PixelWindow, view frame: CountryWindowFrame,
+    name: Bytes, started: i64, use log: CountryWindowLog) {
     const total = frameClock(true) - started;
-    const line = new StringBuilder(160);
-    const input = decodeUtf8(name);
-    (use line).append(view input);
-    profileNumber(use line, window.surfaceWidth());
-    profileNumber(use line, window.surfaceHeight());
-    profileNumber(use line, total);
-    profileNumber(use line, surface.layoutTime());
-    profileNumber(use line, surface.sceneTime());
-    profileNumber(use line, frame.rasterTime());
-    profileNumber(use line, frame.presentTime());
-    profileNumber(use line, window.surfaceWidth() * window.surfaceHeight() * 4);
-    profileNumber(use line, glyphCoverageCapacity());
-    const text = (give line).finish();
-    marker(Bytes("PROFILE "), text.toBytes(), Bytes(""));
+    (use log).startProfile(name);
+    (use log).number(window.surfaceWidth());
+    (use log).number(window.surfaceHeight());
+    (use log).number(total);
+    (use log).number(surface.layoutTime());
+    (use log).number(surface.sceneTime());
+    (use log).number(frame.rasterTime());
+    (use log).number(frame.presentTime());
+    (use log).number(window.surfaceWidth() * window.surfaceHeight() * 4);
+    (use log).number(glyphCoverageCapacity());
+    (use log).finishProfile();
 }
 
 enum WindowStep { Continue, Changed, Wheel, Reopen, Exit }
-record WindowSettings { html: Bytes; zoom: Zoom; checking: bool; timing: bool; }
+record WindowSettings { html: Bytes; zoom: Zoom; checking: bool; timing: bool; gpu: bool; }
 
 class CountryWindowMount {
     settings: WindowSettings;
     screen: CountryScreen;
     window: PixelWindow;
     event: PixelWindowEvent;
+    log: CountryWindowLog;
+    gpuCommands: GpuFrameCommands;
+    gpuEnabled: bool;
+    pendingGpu: i64;
+    pendingName: Bytes;
+    pendingStarted: i64;
+    pendingStatus: Bytes;
+    pendingInput: InputResult;
+    queuedAt: i64;
+    pixelWidth: i64;
+    pixelHeight: i64;
     keyEscape: Bytes;
     keyReopen: Bytes;
     keyDown: Bytes;
@@ -213,6 +211,17 @@ class CountryWindowMount {
         self.screen = new CountryScreen(settings.html);
         self.window = new PixelWindow();
         self.event = new PixelWindowEvent();
+        self.log = new CountryWindowLog();
+        self.gpuCommands = new GpuFrameCommands(1, 1);
+        self.gpuEnabled = settings.gpu;
+        self.pendingGpu = 0;
+        self.pendingName = Bytes("");
+        self.pendingStarted = 0;
+        self.pendingStatus = Bytes("");
+        self.pendingInput = InputResult.Ignored;
+        self.queuedAt = 0;
+        self.pixelWidth = 0;
+        self.pixelHeight = 0;
         self.keyEscape = Bytes("Escape");
         self.keyReopen = Bytes("F9");
         self.keyDown = Bytes("Down");
@@ -237,9 +246,72 @@ class CountryWindowMount {
         self.next = WindowStep.Continue;
     }
 
-    method fresh(use self, use directory: DirectoryContents) io {
+    method reportFresh(use self, name: Bytes, started: i64, status: Bytes, input: InputResult) io {
+        if (self.settings.timing) { profile(view self.surface, view self.window, view self.frame, name, started, use self.log); }
+        if ((self.settings.checking || self.settings.timing) && byteLength(status) > 0) {
+            (use self.log).marker(status, Bytes(""), Bytes(""));
+        }
+        if ((self.settings.checking || self.settings.timing) && input !== InputResult.Ignored) {
+            inputMarker(use self.log, name, input);
+        }
+    }
+
+    method discardGpu(use self) {
+        self.pendingGpu = 0;
+        (use self.surface).discardGpu();
+    }
+
+    method enqueueGpu(use self, use directory: DirectoryContents) -> bool io {
+        (use self.gpuCommands).resize(self.pixelWidth, self.pixelHeight);
+        let request = 0;
+        // Validation and unsupported scene commands leave the live hit map unchanged.
+        try {
+            request = (use self.surface).stageGpu(use directory, use self.gpuCommands, self.width, self.height,
+                self.scaleTop, self.scaleBottom);
+        } catch (reason) { return false; }
+        if (!self.window.hasGpu() && !(use self.window).enableGpu()) {
+            self.gpuEnabled = false;
+            return false;
+        }
+        self.queuedAt = frameClock(self.settings.timing);
+        if (!(use self.window).presentGpuTracked(use self.gpuCommands, request)) { return false; }
+        self.pendingGpu = request;
+        return true;
+    }
+
+    method fresh(use self, use directory: DirectoryContents, name: Bytes, started: i64, status: Bytes, input: InputResult) io {
+        if (self.pendingGpu > 0) {
+            if (self.settings.timing && self.pendingInput !== InputResult.Ignored) {
+                inputMarker(use self.log, self.pendingName, self.pendingInput);
+            }
+            (use self).discardGpu();
+        }
+        if (self.gpuEnabled && (use self).enqueueGpu(use directory)) {
+            self.pendingName = name;
+            self.pendingStarted = started;
+            self.pendingStatus = status;
+            self.pendingInput = input;
+            return;
+        }
+        if (self.settings.gpu) { (use self).discardGpu(); }
         (use self.frame).present(view self.screen, use self.surface, use directory, use self.window,
             self.settings.checking, self.settings.timing);
+        (use self).reportFresh(name, started, status, input);
+    }
+
+    method acceptGpu(use self, request: i64) -> WindowStep io {
+        if (request !== self.pendingGpu || self.pixelWidth !== self.window.surfaceWidth()
+            || self.pixelHeight !== self.window.surfaceHeight() || self.scaleTop !== self.window.scaleTop()
+            || self.scaleBottom !== self.window.scaleBottom()) { return WindowStep.Continue; }
+        if (!(use self.surface).publishGpu(request)) { return WindowStep.Continue; }
+        self.pendingGpu = 0;
+        (use self.frame).gpuTimings(self.surface.rasterTime(), self.queuedAt, self.settings.timing);
+        const name = self.pendingName;
+        const started = self.pendingStarted;
+        const status = self.pendingStatus;
+        const input = self.pendingInput;
+        (use self).reportFresh(name, started, status, input);
+        return WindowStep.Changed;
     }
 
     public method open(use self, use directory: DirectoryContents, reopen: bool) io {
@@ -255,12 +327,14 @@ class CountryWindowMount {
         (use self.window).openScaled(self.width, self.height, Bytes("Aila · Страны"), zoom.top, zoom.bottom);
         self.scaleTop = self.window.scaleTop();
         self.scaleBottom = self.window.scaleBottom();
-        (use self).fresh(use directory);
-        if (self.settings.timing) { profile(view self.surface, view self.window, view self.frame, Bytes("ready"), started); }
-        if (self.settings.checking || self.settings.timing) { marker(Bytes("READY"), Bytes(""), Bytes("")); }
+        self.pixelWidth = self.window.surfaceWidth();
+        self.pixelHeight = self.window.surfaceHeight();
+        self.gpuEnabled = self.settings.gpu;
+        (use self).fresh(use directory, Bytes("ready"), started, Bytes("READY"), InputResult.Ignored);
     }
 
     public method close(use self) io {
+        (use self).discardGpu();
         (use self.window).close();
         (use self.screen).close();
     }
@@ -268,17 +342,17 @@ class CountryWindowMount {
     method resize(use self, use directory: DirectoryContents) -> WindowStep io {
         const width = self.event.width();
         const height = self.event.height();
-        if (self.frame.matches(self.window.surfaceWidth(), self.window.surfaceHeight())
+        if (self.pixelWidth === self.window.surfaceWidth() && self.pixelHeight === self.window.surfaceHeight()
             && self.width === width && self.height === height
             && self.scaleTop === self.window.scaleTop() && self.scaleBottom === self.window.scaleBottom()) { return WindowStep.Continue; }
         self.width = width;
         self.height = height;
         self.scaleTop = self.window.scaleTop();
         self.scaleBottom = self.window.scaleBottom();
+        self.pixelWidth = self.window.surfaceWidth();
+        self.pixelHeight = self.window.surfaceHeight();
         (use self.screen).resize(self.width, self.height);
-        (use self).fresh(use directory);
-        if (self.settings.timing) { profile(view self.surface, view self.window, view self.frame, Bytes("resize"), self.event.atMillis()); }
-        if (self.settings.checking || self.settings.timing) { marker(Bytes("RESIZED"), Bytes(""), Bytes("")); }
+        (use self).fresh(use directory, Bytes("resize"), self.event.atMillis(), Bytes("RESIZED"), InputResult.Ignored);
         return WindowStep.Changed;
     }
 
@@ -300,7 +374,19 @@ class CountryWindowMount {
             if ((use self.event).keyEquals(self.keyReopen)) { return WindowStep.Reopen; }
         }
         if (kind === GuiEventKind.Resized) { return (use self).resize(use directory); }
-        if (kind === GuiEventKind.GpuLost) { (use self).fresh(use directory); return WindowStep.Changed; }
+        if (kind === GuiEventKind.GpuPresented) { return (use self).acceptGpu(self.event.gpuPresentationId()); }
+        if (kind === GuiEventKind.GpuLost) {
+            const name = self.pendingName;
+            const started = self.pendingStarted;
+            const status = self.pendingStatus;
+            const input = self.pendingInput;
+            const missed = self.pendingGpu > 0;
+            (use self).discardGpu();
+            self.gpuEnabled = false;
+            if (missed) { (use self).fresh(use directory, name, started, status, input); }
+            else { (use self).fresh(use directory, Bytes("gpu-fallback"), self.event.atMillis(), Bytes(""), InputResult.Ignored); }
+            return WindowStep.Changed;
+        }
         if (kind !== GuiEventKind.KeyPressed && kind !== GuiEventKind.Wheel && kind !== GuiEventKind.PointerPressed) { return WindowStep.Continue; }
         const name = (use self).inputName(kind);
         const atMillis = self.event.atMillis();
@@ -310,29 +396,28 @@ class CountryWindowMount {
         const revisionChanged = self.surface.revision() !== revision;
         const changed = revisionChanged || self.surface.scrollY() !== scroll;
         if (kind === GuiEventKind.Wheel && result === InputResult.DefaultAction && !revisionChanged
-            && changed && !self.window.hasGpu()) {
+            && changed && !self.gpuEnabled) {
             self.wheelAt = atMillis;
             self.awaiting = true;
             return WindowStep.Wheel;
         }
         if (changed || (self.settings.checking && result !== InputResult.Ignored)) {
-            (use self).fresh(use directory);
-            if (self.settings.timing) { profile(view self.surface, view self.window, view self.frame, name, atMillis); }
+            (use self).fresh(use directory, name, atMillis, Bytes(""), result);
+        } else if ((self.settings.checking || self.settings.timing) && result !== InputResult.Ignored) {
+            inputMarker(use self.log, name, result);
         }
-        if ((self.settings.checking || self.settings.timing) && result !== InputResult.Ignored) { inputMarker(name, result); }
         if (changed) { return WindowStep.Changed; }
         return WindowStep.Continue;
     }
 
-    method reportWheel(view self) io {
-        if (self.settings.timing) { profile(view self.surface, view self.window, view self.frame, Bytes("wheel"), self.wheelAt); }
-        if (self.settings.checking || self.settings.timing) { marker(Bytes("EVENT wheel default"), Bytes(""), Bytes("")); }
+    method reportWheel(use self) io {
+        if (self.settings.timing) { profile(view self.surface, view self.window, view self.frame, self.wheelName, self.wheelAt, use self.log); }
+        if (self.settings.checking || self.settings.timing) { (use self.log).marker(Bytes("EVENT wheel default"), Bytes(""), Bytes("")); }
     }
 
     public method fallbackWheel(use self, use directory: DirectoryContents) io {
-        (use self).fresh(use directory);
+        (use self).fresh(use directory, Bytes("wheel"), self.wheelAt, Bytes(""), InputResult.DefaultAction);
         self.awaiting = false;
-        self.reportWheel();
         self.next = WindowStep.Continue;
     }
 
@@ -355,13 +440,13 @@ class CountryWindowMount {
 
     public method run(use self, use frames: WebScrollPaintControl, use directory: DirectoryContents) -> i64 io {
         while (frames.remaining() > 0) {
-            if (self.window.hasGpu() || !self.frame.matches(self.window.surfaceWidth(), self.window.surfaceHeight())
+            if (self.gpuEnabled || !self.frame.matches(self.window.surfaceWidth(), self.window.surfaceHeight())
                 || self.window.scaleTop() !== self.scaleTop || self.window.scaleBottom() !== self.scaleBottom) { return 0; }
             (use self.frame).stageRetained(use self.surface, use frames, view self.scrollKey, self.scrollPath);
             (use directory).unlink(view self.scrollName);
             self.awaiting = false;
             (use self.frame).show(use self.surface, use self.window, self.settings.checking, self.settings.timing);
-            self.reportWheel();
+            (use self).reportWheel();
             self.next = WindowStep.Continue;
             if (frames.remaining() === 0) { return 0; }
             while (self.next === WindowStep.Continue) { self.next = (use self).step(use directory); }
@@ -417,10 +502,10 @@ class CountryWindowRun {
 }
 impl TemporaryDirectoryWork for CountryWindowRun;
 
-export function runCountryWindow(html: Bytes, css: Bytes, scale: Bytes, checking: bool, timing: bool) {
+export function runCountryWindow(html: Bytes, css: Bytes, scale: Bytes, checking: bool, timing: bool, gpu: bool) {
     const zoom = requestedZoom(scale);
     const current = openRead(Bytes("/tmp"));
     const root = new Directory(give current);
-    const session = new CountryWindowRun(WindowSettings { html: html, zoom: zoom, checking: checking, timing: timing }, css);
+    const session = new CountryWindowRun(WindowSettings { html: html, zoom: zoom, checking: checking, timing: timing, gpu: gpu }, css);
     (use root).withTemporaryDirectory(use session);
 }
