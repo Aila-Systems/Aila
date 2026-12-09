@@ -10,6 +10,8 @@ import urllib.request
 
 import websocket
 
+from check_navigation import check_navigation
+
 
 class DevTools:
     def __init__(self, socket):
@@ -150,6 +152,7 @@ def check_demo(page):
     print("PASS Aila UI catalog command, disabled control and offline update")
     check_themes(page)
     check_forms(page)
+    check_navigation(page)
 
 
 def check_themes(page):
