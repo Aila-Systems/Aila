@@ -1,0 +1,228 @@
+import { bufferByteAt, bufferLength, freeze } from "std/bytes";
+import { ByteStorage } from "std/byte-storage";
+import { I64List } from "std/collections";
+
+// A free slot stores the next free slot in its offset word and has length -1.
+function slotWords() -> i64 { return 3; }
+function offsetWord(slot: i64) -> i64 { return slot * slotWords(); }
+function lengthWord(slot: i64) -> i64 { return offsetWord(slot) + 1; }
+function generationWord(slot: i64) -> i64 { return offsetWord(slot) + 2; }
+
+function checkInput(use source: Buffer<Byte>, start: i64, count: i64) {
+    const size = bufferLength(use source);
+    if (start < 0 || count < 0 || start > size || count > size - start) { throw -2101; }
+}
+
+function writeInput(use storage: ByteStorage, offset: i64, use source: Buffer<Byte>, start: i64, count: i64) {
+    const overwrite = storage.length() - offset;
+    let index = 0;
+    while (index < count && index < overwrite) {
+        (use storage).set(offset + index, bufferByteAt(use source, start + index));
+        index = index + 1;
+    }
+    while (index < count) {
+        (use storage).append(bufferByteAt(use source, start + index));
+        index = index + 1;
+    }
+}
+
+function copyLiveSpans(view from: ByteStorage, use to: ByteStorage, view slots: I64List, exclude: i64) {
+    (use to).truncate(0);
+    let slot = 0;
+    while (offsetWord(slot) < slots.length()) {
+        const count = slots.at(lengthWord(slot));
+        if (slot !== exclude && count > 0) {
+            const first = slots.at(offsetWord(slot));
+            let index = first;
+            while (index < first + count) {
+                (use to).append(from.byteAt(index));
+                index = index + 1;
+            }
+        }
+        slot = slot + 1;
+    }
+}
+
+// IDs refer to slots rather than offsets, so callers can retain them across edits and compaction.
+export class DomPayloadStorage {
+    first: ByteStorage;
+    second: ByteStorage;
+    slots: I64List;
+    firstActive: bool;
+    payloadLimit: i64;
+    slotLimit: i64;
+    lastGeneration: i64;
+    freeSlot: i64;
+    used: i64;
+
+    init(payloadLimit: i64, slotLimit: i64) {
+        if (payloadLimit < 0 || slotLimit < 1 || slotLimit > 536870911 / slotWords()) { throw -2101; }
+        self.first = new ByteStorage(payloadLimit);
+        self.second = new ByteStorage(payloadLimit);
+        self.slots = new I64List(0, slotLimit * slotWords());
+        self.firstActive = true;
+        self.payloadLimit = payloadLimit;
+        self.slotLimit = slotLimit;
+        self.lastGeneration = (9223372036854775807i64 - (slotLimit - 1)) / slotLimit;
+        self.freeSlot = -1;
+        self.used = 0;
+    }
+
+    public method usedBytes(view self) -> i64 { return self.used; }
+
+    method slotFor(view self, id: i64) -> i64 {
+        if (id < self.slotLimit) { throw -34; }
+        const slot = id % self.slotLimit;
+        if (offsetWord(slot) >= self.slots.length() || self.slots.at(lengthWord(slot)) < 0
+            || self.slots.at(generationWord(slot)) !== id / self.slotLimit) { throw -34; }
+        return slot;
+    }
+
+    method tail(view self) -> i64 {
+        if (self.firstActive) { return self.first.length(); }
+        return self.second.length();
+    }
+
+    method writeAt(use self, offset: i64, use source: Buffer<Byte>, start: i64, count: i64) {
+        if (self.firstActive) { writeInput(use self.first, offset, use source, start, count); }
+        else { writeInput(use self.second, offset, use source, start, count); }
+    }
+
+    method shorten(use self, offset: i64) {
+        if (self.firstActive) { (use self.first).truncate(offset); }
+        else { (use self.second).truncate(offset); }
+    }
+
+    method publishOffsets(use self, exclude: i64) {
+        let position = 0;
+        let slot = 0;
+        while (offsetWord(slot) < self.slots.length()) {
+            const count = self.slots.at(lengthWord(slot));
+            if (slot !== exclude && count > 0) {
+                (use self.slots).set(offsetWord(slot), position);
+                position = position + count;
+            }
+            slot = slot + 1;
+        }
+        self.firstActive = !self.firstActive;
+    }
+
+    method compactWith(use self, exclude: i64, use source: Buffer<Byte>, start: i64, count: i64) -> i64 {
+        let first = 0;
+        if (self.firstActive) {
+            copyLiveSpans(view self.first, use self.second, view self.slots, exclude);
+            first = self.second.length();
+            writeInput(use self.second, first, use source, start, count);
+        } else {
+            copyLiveSpans(view self.second, use self.first, view self.slots, exclude);
+            first = self.first.length();
+            writeInput(use self.first, first, use source, start, count);
+        }
+        (use self).publishOffsets(exclude);
+        return first;
+    }
+
+    method storeSpan(use self, slot: i64, use source: Buffer<Byte>, start: i64, count: i64) -> i64 {
+        let oldLength = 0;
+        let oldOffset = 0;
+        if (slot >= 0) {
+            oldLength = self.slots.at(lengthWord(slot));
+            oldOffset = self.slots.at(offsetWord(slot));
+        }
+        const afterRemoval = self.used - oldLength;
+        if (count > self.payloadLimit - afterRemoval) { throw -28; }
+        const tail = self.tail();
+        const trailing = oldLength > 0 && oldOffset + oldLength === tail;
+        let offset = 0;
+        if (count === 0) {
+            if (trailing) { (use self).shorten(oldOffset); }
+        } else if (count <= oldLength || (trailing && count - oldLength <= self.payloadLimit - tail)) {
+            offset = oldOffset;
+            (use self).writeAt(offset, use source, start, count);
+            if (trailing && count < oldLength) { (use self).shorten(offset + count); }
+        } else if (count <= self.payloadLimit - tail) {
+            offset = tail;
+            (use self).writeAt(offset, use source, start, count);
+        } else {
+            offset = (use self).compactWith(slot, use source, start, count);
+        }
+        self.used = afterRemoval + count;
+        return offset;
+    }
+
+    public method addFrom(use self, use source: Buffer<Byte>, start: i64, count: i64) -> i64 {
+        checkInput(use source, start, count);
+        const free = self.freeSlot;
+        let slot = free;
+        if (free < 0) {
+            slot = self.slots.length() / slotWords();
+            if (slot >= self.slotLimit) { throw -28; }
+        }
+        const offset = (use self).storeSpan(-1, use source, start, count);
+        let generation = 1;
+        if (free < 0) {
+            (use self.slots).append(offset);
+            (use self.slots).append(count);
+            (use self.slots).append(generation);
+        } else {
+            self.freeSlot = self.slots.at(offsetWord(slot));
+            generation = self.slots.at(generationWord(slot));
+            (use self.slots).set(offsetWord(slot), offset);
+            (use self.slots).set(lengthWord(slot), count);
+        }
+        return generation * self.slotLimit + slot;
+    }
+
+    public method replaceFrom(use self, id: i64, use source: Buffer<Byte>, start: i64, count: i64) {
+        const slot = self.slotFor(id);
+        checkInput(use source, start, count);
+        const offset = (use self).storeSpan(slot, use source, start, count);
+        (use self.slots).set(offsetWord(slot), offset);
+        (use self.slots).set(lengthWord(slot), count);
+    }
+
+    public method release(use self, id: i64) {
+        const slot = self.slotFor(id);
+        const count = self.slots.at(lengthWord(slot));
+        const offset = self.slots.at(offsetWord(slot));
+        if (count > 0 && offset + count === self.tail()) { (use self).shorten(offset); }
+        self.used = self.used - count;
+        const generation = self.slots.at(generationWord(slot));
+        (use self.slots).set(lengthWord(slot), -1);
+        if (generation < self.lastGeneration) {
+            (use self.slots).set(generationWord(slot), generation + 1);
+            (use self.slots).set(offsetWord(slot), self.freeSlot);
+            self.freeSlot = slot;
+        }
+    }
+
+    public method length(view self, id: i64) -> i64 {
+        return self.slots.at(lengthWord(self.slotFor(id)));
+    }
+
+    public method byteAt(view self, id: i64, index: i64) -> i64 {
+        const slot = self.slotFor(id);
+        if (index < 0 || index >= self.slots.at(lengthWord(slot))) { throw -2101; }
+        const offset = self.slots.at(offsetWord(slot)) + index;
+        if (self.firstActive) { return self.first.byteAt(offset); }
+        return self.second.byteAt(offset);
+    }
+
+    public method appendTo(view self, id: i64, use target: Buffer<Byte>, start: i64, count: i64) {
+        const slot = self.slotFor(id);
+        const length = self.slots.at(lengthWord(slot));
+        if (start < 0 || count < 0 || start > length || count > length - start) { throw -2101; }
+        const offset = self.slots.at(offsetWord(slot)) + start;
+        if (self.firstActive) { self.first.appendTo(use target, offset, count); }
+        else { self.second.appendTo(use target, offset, count); }
+    }
+
+    // Compatibility callers own this immutable snapshot independently of subsequent DOM writes.
+    public method copyBytes(view self, id: i64) -> Bytes {
+        const count = self.length(id);
+        if (count === 0) { return Bytes(""); }
+        const result = Buffer.bytes(count);
+        self.appendTo(id, use result, 0, count);
+        return freeze(give result);
+    }
+}

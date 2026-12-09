@@ -1,6 +1,7 @@
 import { Reader, Writer } from "std/stream";
 import { DomSnapshotReader, DomSnapshotWriter } from "./snapshot-stream.aila";
-import { appendBytes, byteLength, freeze } from "std/bytes";
+import { appendBytes, byteAt, byteLength, freeze } from "std/bytes";
+import { DomPayloadStorage } from "./payload-storage.aila";
 import { I64List } from "std/collections";
 
 export enum DomKind { Document, Element, Text, Comment, Doctype, Fragment }
@@ -13,6 +14,34 @@ record ImageNaturalSize { source: Bytes; width: f64; height: f64; }
 function maximumReusableSlots() -> i64 { return 1048576; }
 function maximumSlotGeneration() -> i64 { return 8796093022207i64; }
 function generationStride() -> i64 { return 32; }
+
+function payloadAt(view bindings: I64List, index: i64) -> i64 {
+    if (index < 0 || index >= bindings.length()) { return -1; }
+    return bindings.at(index);
+}
+
+function bindPayload(use bindings: I64List, index: i64, id: i64) {
+    while (bindings.length() <= index) { (use bindings).append(-1); }
+    (use bindings).set(index, id);
+}
+
+function releasePayload(use storage: DomPayloadStorage, use bindings: I64List, index: i64) {
+    const id = payloadAt(view bindings, index);
+    if (id < 0) { return; }
+    (use storage).release(id);
+    (use bindings).set(index, -1);
+}
+
+function updatePayload(use storage: DomPayloadStorage, use bindings: I64List, index: i64,
+    use source: Buffer<Byte>, offset: i64, length: i64) {
+    const id = payloadAt(view bindings, index);
+    if (id < 0) {
+        const fresh = (use storage).addFrom(use source, offset, length);
+        bindPayload(use bindings, index, fresh);
+    } else {
+        (use storage).replaceFrom(id, use source, offset, length);
+    }
+}
 
 // Mutating a row leaves its storage in place. The Bytes values can be shared
 // with callers, and row metadata never requires an immutable record.
@@ -134,9 +163,15 @@ class DomAttributeRows {
         (use self).setValue(row, value);
     }
 
+    public method reserveNext(use self) {
+        const rows = self.length() + 1;
+        (use self.links).reserve(rows);
+        while (self.values.length() < rows * 2) { (use self.values).append(self.empty); }
+    }
+
     public method append(use self, namespace: DomAttributeNamespace, name: Bytes, value: Bytes, next: i64) {
         const row = self.length();
-        while (self.values.length() < (row + 1) * 2) { (use self.values).append(self.empty); }
+        (use self).reserveNext();
         (use self.values).set(row * 2, name);
         (use self).setValue(row, value);
         (use self.links).append((next + 1) * 4 + snapshotAttributeNamespaceTag(namespace));
@@ -248,12 +283,16 @@ function snapshotBool(value: i64) -> bool {
     return value === 1;
 }
 
-export class HtmlDocument {
+export open class DomDocument {
     nodes: DomNodeRows;
     links: I64List;
     attributes: DomAttributeRows;
     imageSizes: List<ImageNaturalSize>;
     textControlValues: List<Bytes>;
+    payloads: DomPayloadStorage;
+    nodeTextPayloads: I64List;
+    attributePayloads: I64List;
+    dynamicPayloads: bool;
     nodeCapacity: i64;
     attributeCapacity: i64;
     freeAttribute: i64;
@@ -278,7 +317,7 @@ export class HtmlDocument {
     templateElement: Bytes;
     selectElement: Bytes;
 
-    init(nodeCapacity: i64, attributeCapacity: i64) {
+    init(nodeCapacity: i64, attributeCapacity: i64, payloadCapacity: i64) {
         if (nodeCapacity < 1 || nodeCapacity > 4294967295 / (linkCount() * 8) || attributeCapacity < 0) {
             throw -34;
         }
@@ -292,6 +331,16 @@ export class HtmlDocument {
         self.attributes = new DomAttributeRows(attributeCapacity, empty);
         self.imageSizes = new List<ImageNaturalSize>(nodeCapacity);
         self.textControlValues = new List<Bytes>(nodeCapacity);
+        if (payloadCapacity >= 0) {
+            self.payloads = new DomPayloadStorage(payloadCapacity, nodeCapacity + attributeCapacity);
+            self.nodeTextPayloads = new I64List(0, nodeCapacity);
+            self.attributePayloads = new I64List(0, attributeCapacity);
+        } else {
+            self.payloads = new DomPayloadStorage(0, 1);
+            self.nodeTextPayloads = new I64List(0, 0);
+            self.attributePayloads = new I64List(0, 0);
+        }
+        self.dynamicPayloads = payloadCapacity >= 0;
         self.empty = empty;
         self.emptyImage = ImageNaturalSize { source: empty, width: 0.0, height: 0.0 };
         self.selectedAttribute = Bytes("selected");
@@ -330,10 +379,17 @@ export class HtmlDocument {
         if (self.count() !== 1 || self.styleRevision !== 0 || self.nodeCapacity > maximumReusableSlots()) { throw -22; }
         self.reuseSlots = true;
     }
+
+    public method payloadBytes(view self) -> i64 { return self.payloads.usedBytes(); }
+
     public method kind(view self, node: i64) -> DomKind { return self.nodes.kind(node); }
     public method namespace(view self, node: i64) -> DomNamespace { return self.nodes.namespace(node); }
     public method name(view self, node: i64) -> Bytes { return self.nodes.name(node); }
-    public method text(view self, node: i64) -> Bytes { return self.nodes.text(node); }
+    public method text(view self, node: i64) -> Bytes {
+        const stored = payloadAt(view self.nodeTextPayloads, node);
+        if (stored >= 0) { return self.payloads.copyBytes(stored); }
+        return self.nodes.text(node);
+    }
     public method systemId(view self, node: i64) -> Bytes { return self.nodes.systemId(node); }
     public method quirksMode(view self) -> bool { return self.quirks; }
 
@@ -561,6 +617,17 @@ export class HtmlDocument {
         return (use self).addNode(DomKind.Text, DomNamespace.None, self.empty, value, self.empty);
     }
 
+    public method createTextFrom(use self, use source: Buffer<Byte>, offset: i64, length: i64) -> i64 {
+        if (!self.dynamicPayloads) { throw -95; }
+        let next = self.freeNode;
+        if (next < 0) {
+            next = self.count();
+            (use self.nodes).reserve(1);
+        }
+        updatePayload(use self.payloads, use self.nodeTextPayloads, next, use source, offset, length);
+        return (use self).createText(self.empty);
+    }
+
     public method createComment(use self, value: Bytes) -> i64 {
         return (use self).addNode(DomKind.Comment, DomNamespace.None, self.empty, value, self.empty);
     }
@@ -587,6 +654,16 @@ export class HtmlDocument {
     method touchTreeStyle(use self, parent: i64) {
         (use self).touchStyle(parent);
         (use self).touchSelectOwner(parent);
+    }
+
+    public method setTextFrom(use self, node: i64, use source: Buffer<Byte>, offset: i64, length: i64) {
+        if (!self.dynamicPayloads) { throw -95; }
+        if (self.kind(node) !== DomKind.Text) { throw -22; }
+        updatePayload(use self.payloads, use self.nodeTextPayloads, node, use source, offset, length);
+        (use self.nodes).setText(node, self.empty);
+        (use self).touchStyle(node);
+        const parent = self.parent(node);
+        if (parent >= 0) { (use self).touchTreeStyle(parent); }
     }
 
     public method detach(use self, node: i64) {
@@ -707,6 +784,7 @@ export class HtmlDocument {
             appendBytes(use joined, text);
             appendBytes(use joined, value);
             const snapshot = freeze(give joined);
+            releasePayload(use self.payloads, use self.nodeTextPayloads, previous);
             (use self.nodes).setText(previous, snapshot);
             (use self).touchStyle(parent);
         } else {
@@ -723,7 +801,24 @@ export class HtmlDocument {
     public method nextAttribute(view self, index: i64) -> i64 { return self.attributes.next(index); }
     public method attributeNamespace(view self, index: i64) -> DomAttributeNamespace { return self.attributes.namespace(index); }
     public method attributeName(view self, index: i64) -> Bytes { return self.attributes.name(index); }
-    public method attributeValue(view self, index: i64) -> Bytes { return self.attributes.value(index); }
+    public method attributeValue(view self, index: i64) -> Bytes {
+        const stored = payloadAt(view self.attributePayloads, index);
+        if (stored >= 0) { return self.payloads.copyBytes(stored); }
+        return self.attributes.value(index);
+    }
+
+    method attributeValueEquals(view self, index: i64, value: Bytes) -> bool {
+        const stored = payloadAt(view self.attributePayloads, index);
+        if (stored < 0) { return self.attributes.value(index) === value; }
+        const length = byteLength(value);
+        if (self.payloads.length(stored) !== length) { return false; }
+        let offset = 0;
+        while (offset < length) {
+            if (self.payloads.byteAt(stored, offset) !== byteAt(value, offset)) { return false; }
+            offset = offset + 1;
+        }
+        return true;
+    }
 
     public method findAttribute(view self, node: i64, name: Bytes) -> i64 {
         let index = self.firstAttribute(node);
@@ -740,7 +835,7 @@ export class HtmlDocument {
         if (index >= 0) {
             const size = self.imageSizes.at(index);
             const source = self.findAttribute(node, Bytes("src"));
-            if (source >= 0 && self.attributeValue(source) === size.source) { return Option<ImageNaturalSize>.Some(size); }
+            if (source >= 0 && self.attributeValueEquals(source, size.source)) { return Option<ImageNaturalSize>.Some(size); }
         }
         return Option<ImageNaturalSize>.None;
     }
@@ -766,7 +861,7 @@ export class HtmlDocument {
         if (self.namespace(node) !== DomNamespace.Html || self.name(node) !== Bytes("img")
             || width < 0.0 || height < 0.0 || width - width !== 0.0 || height - height !== 0.0) { throw -22; }
         const attribute = self.findAttribute(node, Bytes("src"));
-        if (attribute < 0 || self.attributeValue(attribute) !== source) { return false; }
+        if (attribute < 0 || !self.attributeValueEquals(attribute, source)) { return false; }
         const previous = self.readLink(node, imageSizeSlot());
         if (previous >= 0) {
             const old = self.imageSizes.at(previous);
@@ -832,16 +927,7 @@ export class HtmlDocument {
         if (element === self.optionElement || element === self.optgroupElement) { (use self).touchSelectOwner(node); }
     }
 
-    method writeAttribute(use self, node: i64, existing: i64, namespace: DomAttributeNamespace, name: Bytes, value: Bytes) {
-        if (self.kind(node) !== DomKind.Element || byteLength(name) === 0) { throw -22; }
-        if (existing >= 0) {
-            if (self.attributeNamespace(existing) !== namespace) {
-                (use self.attributes).setNamespace(existing, namespace);
-            } else if (self.attributeValue(existing) === value) { return; }
-            (use self.attributes).setValue(existing, value);
-            (use self).touchAttributeStyle(node, name);
-            return;
-        }
+    method appendAttribute(use self, node: i64, namespace: DomAttributeNamespace, name: Bytes, value: Bytes) {
         let index = self.attributes.length();
         if (self.freeAttribute >= 0) {
             index = self.freeAttribute;
@@ -857,11 +943,46 @@ export class HtmlDocument {
         (use self).touchAttributeStyle(node, name);
     }
 
+    method writeAttribute(use self, node: i64, existing: i64, namespace: DomAttributeNamespace, name: Bytes, value: Bytes) {
+        if (self.kind(node) !== DomKind.Element || byteLength(name) === 0) { throw -22; }
+        if (existing < 0) {
+            (use self).appendAttribute(node, namespace, name, value);
+            return;
+        }
+        const sameNamespace = self.attributeNamespace(existing) === namespace;
+        const stored = payloadAt(view self.attributePayloads, existing);
+        const changed = !sameNamespace || !self.attributeValueEquals(existing, value);
+        if (!changed && stored < 0) { return; }
+        if (stored >= 0) { releasePayload(use self.payloads, use self.attributePayloads, existing); }
+        (use self.attributes).setValue(existing, value);
+        if (!sameNamespace) { (use self.attributes).setNamespace(existing, namespace); }
+        if (changed) { (use self).touchAttributeStyle(node, name); }
+    }
+
     public method setAttribute(use self, node: i64, name: Bytes, value: Bytes) {
         const existing = self.findAttribute(node, name);
         let namespace = DomAttributeNamespace.None;
         if (existing >= 0) { namespace = self.attributeNamespace(existing); }
         (use self).writeAttribute(node, existing, namespace, name, value);
+    }
+
+    public method setAttributeFrom(use self, node: i64, name: Bytes, use source: Buffer<Byte>, offset: i64, length: i64) {
+        if (!self.dynamicPayloads) { throw -95; }
+        if (self.kind(node) !== DomKind.Element || byteLength(name) === 0) { throw -22; }
+        const existing = self.findAttribute(node, name);
+        if (existing >= 0) {
+            updatePayload(use self.payloads, use self.attributePayloads, existing, use source, offset, length);
+            (use self.attributes).setValue(existing, self.empty);
+            (use self).touchAttributeStyle(node, name);
+            return;
+        }
+        let index = self.freeAttribute;
+        if (index < 0) {
+            index = self.attributes.length();
+            (use self.attributes).reserveNext();
+        }
+        updatePayload(use self.payloads, use self.attributePayloads, index, use source, offset, length);
+        (use self).appendAttribute(node, DomAttributeNamespace.None, name, self.empty);
     }
 
     public method removeAttribute(use self, node: i64, name: Bytes) -> bool {
@@ -877,6 +998,7 @@ export class HtmlDocument {
         if (previous < 0) { (use self).writeLink(node, firstAttributeSlot(), next); }
         else { (use self.attributes).setNext(previous, next); }
         if (next < 0) { (use self).writeLink(node, lastAttributeSlot(), previous); }
+        releasePayload(use self.payloads, use self.attributePayloads, index);
         (use self.attributes).replace(index, DomAttributeNamespace.None, self.empty, self.empty, self.freeAttribute);
         self.freeAttribute = index;
         (use self).touchAttributeStyle(node, name);
@@ -893,6 +1015,7 @@ export class HtmlDocument {
         let attribute = self.firstAttribute(node);
         while (attribute >= 0) {
             const next = self.nextAttribute(attribute);
+            releasePayload(use self.payloads, use self.attributePayloads, attribute);
             (use self.attributes).replace(attribute, DomAttributeNamespace.None, self.empty, self.empty, self.freeAttribute);
             self.freeAttribute = attribute;
             attribute = next;
@@ -902,6 +1025,7 @@ export class HtmlDocument {
         const edited = self.readLink(node, textControlSlot());
         if (edited >= 0) { (use self.textControlValues).set(edited, self.empty); }
         const generation = self.nodes.generation(node);
+        releasePayload(use self.payloads, use self.nodeTextPayloads, node);
         (use self).clearLinks(node);
         (use self.nodes).release(node);
         if (generation < maximumSlotGeneration()) {
@@ -998,7 +1122,9 @@ export class HtmlDocument {
                 slot = slot + 1;
             }
             (use wire).bytes(use target, self.name(node), limits.valueBytes);
-            (use wire).bytes(use target, self.text(node), limits.valueBytes);
+            const text = payloadAt(view self.nodeTextPayloads, node);
+            if (text >= 0) { (use wire).payload(use target, view self.payloads, text, limits.valueBytes); }
+            else { (use wire).bytes(use target, self.nodes.text(node), limits.valueBytes); }
             (use wire).bytes(use target, self.systemId(node), limits.valueBytes);
             const edited = self.readLink(node, textControlSlot());
             if (edited >= 0) {
@@ -1020,7 +1146,9 @@ export class HtmlDocument {
             (use wire).word(use target, snapshotAttributeNamespaceTag(self.attributeNamespace(index)));
             (use wire).word(use target, self.nextAttribute(index));
             (use wire).bytes(use target, self.attributeName(index), limits.valueBytes);
-            (use wire).bytes(use target, self.attributeValue(index), limits.valueBytes);
+            const value = payloadAt(view self.attributePayloads, index);
+            if (value >= 0) { (use wire).payload(use target, view self.payloads, value, limits.valueBytes); }
+            else { (use wire).bytes(use target, self.attributes.value(index), limits.valueBytes); }
             index = index + 1;
         }
         (use wire).flush(use target);
@@ -1184,7 +1312,7 @@ export class HtmlDocument {
         self.validateSnapshotTarget(self.mouseHitNode);
     }
 
-    public method decodeSnapshot(take self, use source: Reader, use wire: DomSnapshotReader, header: DomSnapshotHeader, fieldLimit: i64) -> HtmlDocument io {
+    public method decodeSnapshotInto(use self, use source: Reader, use wire: DomSnapshotReader, header: DomSnapshotHeader, fieldLimit: i64) io {
         if (self.count() !== 1 || self.attributes.length() !== 0 || self.styleRevision !== 0
             || self.nodeCapacity !== header.capacity || self.attributeCapacity !== header.attributeCapacity) { throw -74; }
         let node = 0;
@@ -1244,6 +1372,14 @@ export class HtmlDocument {
         self.mouseHitNode = header.hit;
         self.validateSnapshot();
         (use wire).finish(use source);
+    }
+}
+
+export class HtmlDocument extends DomDocument {
+    init(nodeCapacity: i64, attributeCapacity: i64) { super.init(nodeCapacity, attributeCapacity, -1); }
+
+    public method decodeSnapshot(take self, use source: Reader, use wire: DomSnapshotReader, header: DomSnapshotHeader, fieldLimit: i64) -> HtmlDocument io {
+        (use self).decodeSnapshotInto(use source, use wire, header, fieldLimit);
         return give self;
     }
 }
@@ -1289,7 +1425,7 @@ export class BoundedDomSnapshotEncoder {
         self.limits = domSnapshotLimits(nodes, attributes, valueBytes, wireBytes);
     }
 
-    public method write(use self, view document: HtmlDocument, use target: Writer) io {
+    public method write(use self, view document: DomDocument, use target: Writer) io {
         document.writeSnapshot(use target, use self.writer, self.limits);
     }
 }
