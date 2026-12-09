@@ -1,4 +1,4 @@
-import { BinaryWriter } from "std/binary";
+import { BinaryWriter, readI64LeAt } from "std/binary";
 import { appendBufferRange, appendBytes, bufferLength, bufferRemaining, byteLength, clearBuffer, freeze } from "std/bytes";
 import { JobQueue, JobReceiver, JobSender } from "std/job-queue";
 import { Reader, Writer } from "std/stream";
@@ -6,8 +6,14 @@ import { monotonicMillis } from "std/time";
 import { BoundedDomSnapshotEncoder, HtmlDocument } from "../dom/document.aila";
 import { CssComputedStyles } from "../style/computed.aila";
 import { CssStyleTracker } from "../style/restyle.aila";
+import { LayoutSnapshotIdentity, identifiedLayoutSlotLimit } from "./snapshot.aila";
 
 export function layoutInputDomCapacity() -> i64 { return 4194304; }
+export function layoutInputNodeLimit() -> i64 { return 100000; }
+function identityBytes(slots: i64) -> i64 { return (3 + slots) * 8; }
+export function layoutInputGeneration(packet: Bytes, slot: i64) -> i64 {
+    return readI64LeAt(packet, identityBytes(slot));
+}
 function chunkBytes() -> i64 { return 16384; }
 
 function sendChunk(use source: Buffer<Byte>, use chunk: Buffer<Byte>, use sender: JobSender, offset: i64) -> i64 {
@@ -50,6 +56,7 @@ export class LayoutWorkerInput {
     chunk: Buffer<Byte>;
     dom: LayoutDomSink;
     css: Buffer<Byte>;
+    identity: Buffer<Byte>;
     domWriter: BoundedDomSnapshotEncoder;
     binary: BinaryWriter;
     cssCapacity: i64;
@@ -57,20 +64,25 @@ export class LayoutWorkerInput {
     transmitting: bool;
     domOffset: i64;
     cssOffset: i64;
+    identityOffset: i64;
 
-    init(cssCapacity: i64) {
+    init(cssCapacity: i64, frameCapacity: i64) {
         self.chunk = Buffer.bytes(chunkBytes());
         self.dom = new LayoutDomSink();
         let memoryCss = cssCapacity;
         if (memoryCss > layoutInputDomCapacity()) { memoryCss = layoutInputDomCapacity(); }
         self.css = Buffer.bytes(memoryCss);
-        self.domWriter = new BoundedDomSnapshotEncoder(100000, 65536, 1048576, layoutInputDomCapacity());
+        let slots = identifiedLayoutSlotLimit(frameCapacity);
+        if (slots > layoutInputNodeLimit()) { slots = layoutInputNodeLimit(); }
+        self.identity = Buffer.bytes(identityBytes(slots));
+        self.domWriter = new BoundedDomSnapshotEncoder(layoutInputNodeLimit(), 65536, 1048576, layoutInputDomCapacity());
         self.binary = new BinaryWriter(true);
         self.cssCapacity = memoryCss;
         self.revision = -1;
         self.transmitting = false;
         self.domOffset = 0;
         self.cssOffset = 0;
+        self.identityOffset = 0;
         const queue = new JobQueue(1, chunkBytes(), 1, 0);
         try { self.sender = new JobSender(queue.id(), 1); }
         catch (error) {
@@ -85,15 +97,44 @@ export class LayoutWorkerInput {
         self.revision = -1;
         (use self.dom).begin();
         clearBuffer(use self.css);
+        clearBuffer(use self.identity);
+    }
+
+    method writeAuthored(use self, view document: HtmlDocument, css: Bytes) io {
+        if (byteLength(css) > self.cssCapacity) { throw -27; }
+        (use self.domWriter).write(view document, use self.dom);
+        appendBytes(use self.css, css);
     }
 
     public method stageAuthored(use self, view document: HtmlDocument, css: Bytes) io {
-        self.revision = -1;
-        if (byteLength(css) > self.cssCapacity) { throw -27; }
         (use self).beginStaging();
-        (use self.domWriter).write(view document, use self.dom);
-        appendBytes(use self.css, css);
+        (use self).writeAuthored(view document, css);
         self.revision = document.styleRevision();
+    }
+
+    public method stageIdentified(use self, view document: HtmlDocument, css: Bytes,
+        view identity: LayoutSnapshotIdentity) -> i64 io {
+        (use self).beginStaging();
+        const epoch = identity.epoch();
+        const revision = document.styleRevision();
+        const count = document.count();
+        if (epoch <= 0 || count < 1 || identity.slotCount() !== count) { throw -22; }
+        if (identity.revision() !== revision) { throw -116; }
+        if (count > layoutInputNodeLimit()) { throw -27; }
+        if (identityBytes(count) > bufferRemaining(use self.identity)) { throw -28; }
+        self.binary.writeI64(use self.identity, epoch);
+        self.binary.writeI64(use self.identity, revision);
+        self.binary.writeI64(use self.identity, count);
+        let slot = 0;
+        while (slot < count) {
+            const generation = identity.generation(slot);
+            if (generation < 0 || (slot === document.root() && generation === 0)) { throw -22; }
+            self.binary.writeI64(use self.identity, generation);
+            slot = slot + 1;
+        }
+        (use self).writeAuthored(view document, css);
+        self.revision = revision;
+        return epoch;
     }
 
     public method stageComputed(use self, view document: HtmlDocument, view styles: CssComputedStyles,
@@ -113,6 +154,7 @@ export class LayoutWorkerInput {
 
     public method domLength(use self) -> i64 { return (use self.dom).size(); }
     public method cssLength(use self) -> i64 { return bufferLength(use self.css); }
+    public method identityLength(use self) -> i64 { return bufferLength(use self.identity); }
 
     // One payload message per poll. A retry leaves the original chunk and cursor intact.
     public method poll(use self) -> i64 io {
@@ -125,6 +167,11 @@ export class LayoutWorkerInput {
         if (self.cssOffset < bufferLength(use self.css)) {
             const size = sendChunk(use self.css, use self.chunk, use self.sender, self.cssOffset);
             self.cssOffset = self.cssOffset + size;
+            return size > 0;
+        }
+        if (self.identityOffset < bufferLength(use self.identity)) {
+            const size = sendChunk(use self.identity, use self.chunk, use self.sender, self.identityOffset);
+            self.identityOffset = self.identityOffset + size;
             return size > 0;
         }
         return 0;
@@ -141,6 +188,7 @@ export class LayoutWorkerInput {
         clearBuffer(use self.chunk);
         self.domOffset = 0;
         self.cssOffset = 0;
+        self.identityOffset = 0;
         self.transmitting = false;
     }
 
@@ -188,13 +236,27 @@ export class LayoutInputReader {
         return take;
     }
 
-    public method readCss(use self, length: i64, capacity: i64) -> Bytes io {
-        if (length < 0 || length > capacity) { throw -27; }
+    method readSegment(use self, length: i64) -> Bytes io {
         if (self.remaining !== 0 || self.cursor !== self.length) { throw -74; }
         self.remaining = length;
         const body = Buffer.bytes(length);
         while (self.remaining > 0) { (use self).read(use body, self.remaining); }
         return freeze(give body);
+    }
+
+    public method readCss(use self, length: i64, capacity: i64) -> Bytes io {
+        if (length < 0 || length > capacity) { throw -27; }
+        return (use self).readSegment(length);
+    }
+
+    public method readIdentity(use self, length: i64, epoch: i64, revision: i64, count: i64) -> Bytes io {
+        if (epoch <= 0 || count < 1 || count > layoutInputNodeLimit() || length !== identityBytes(count)) { throw -74; }
+        const packet = (use self).readSegment(length);
+        if (readI64LeAt(packet, 0) !== epoch || readI64LeAt(packet, 8) !== revision || readI64LeAt(packet, 16) !== count) {
+            throw -116;
+        }
+        if (layoutInputGeneration(packet, 0) <= 0) { throw -74; }
+        return packet;
     }
 }
 impl Reader for LayoutInputReader;

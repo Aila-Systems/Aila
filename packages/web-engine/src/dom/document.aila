@@ -10,6 +10,10 @@ export enum DomMouseAction { Move, Press, Release, Leave, Cancel }
 
 record ImageNaturalSize { source: Bytes; width: f64; height: f64; }
 
+function maximumReusableSlots() -> i64 { return 1048576; }
+function maximumSlotGeneration() -> i64 { return 8796093022207i64; }
+function generationStride() -> i64 { return 32; }
+
 // Mutating a row leaves its storage in place. The Bytes values can be shared
 // with callers, and row metadata never requires an immutable record.
 class DomNodeRows {
@@ -30,14 +34,28 @@ class DomNodeRows {
         return row;
     }
 
-    public method kind(view self, row: i64) -> DomKind { return snapshotKind(self.tags.at(self.published(row)) / 4); }
-    public method namespace(view self, row: i64) -> DomNamespace { return snapshotNamespace(self.tags.at(self.published(row)) % 4); }
+    // A negative tag retains the last generation of a vacant slot. The
+    // dense snapshot serializes that slot as an empty detached text node.
+    method tag(view self, row: i64) -> i64 {
+        const stored = self.tags.at(self.published(row));
+        if (stored < 0) { return 8; }
+        return stored % generationStride();
+    }
+
+    public method kind(view self, row: i64) -> DomKind { return snapshotKind(self.tag(row) / 4); }
+    public method namespace(view self, row: i64) -> DomNamespace { return snapshotNamespace(self.tag(row) % 4); }
     public method name(view self, row: i64) -> Bytes { return self.values.at(self.published(row) * 3); }
     public method text(view self, row: i64) -> Bytes { return self.values.at(self.published(row) * 3 + 1); }
     public method systemId(view self, row: i64) -> Bytes { return self.values.at(self.published(row) * 3 + 2); }
 
     public method setText(use self, row: i64, value: Bytes) {
         (use self.values).set(row * 3 + 1, value);
+    }
+
+    public method generation(view self, row: i64) -> i64 {
+        const stored = self.tags.at(self.published(row));
+        if (stored < 0) { return 0; }
+        return stored / generationStride();
     }
 
     method writeValues(use self, row: i64, name: Bytes, text: Bytes, systemId: Bytes) {
@@ -47,8 +65,19 @@ class DomNodeRows {
     }
 
     public method write(use self, row: i64, kind: DomKind, namespace: DomNamespace, name: Bytes, text: Bytes, systemId: Bytes) {
-        (use self.tags).set(row, snapshotKindTag(kind) * 4 + snapshotNamespaceTag(namespace));
+        (use self.tags).set(row, self.generation(row) * generationStride() + snapshotKindTag(kind) * 4 + snapshotNamespaceTag(namespace));
         (use self).writeValues(row, name, text, systemId);
+    }
+
+    public method release(use self, row: i64) {
+        (use self.tags).set(row, 0 - self.generation(row));
+        (use self).writeValues(row, self.empty, self.empty, self.empty);
+    }
+
+    public method reuse(use self, row: i64, kind: DomKind, namespace: DomNamespace, name: Bytes, text: Bytes, systemId: Bytes) {
+        const generation = 1 - self.tags.at(row);
+        (use self).writeValues(row, name, text, systemId);
+        (use self.tags).set(row, generation * generationStride() + snapshotKindTag(kind) * 4 + snapshotNamespaceTag(namespace));
     }
 
     public method reserve(use self, rows: i64) {
@@ -61,7 +90,7 @@ class DomNodeRows {
         const row = self.length();
         (use self).reserve(1);
         (use self).writeValues(row, name, text, systemId);
-        (use self.tags).append(snapshotKindTag(kind) * 4 + snapshotNamespaceTag(namespace));
+        (use self.tags).append(generationStride() + snapshotKindTag(kind) * 4 + snapshotNamespaceTag(namespace));
     }
 }
 
@@ -228,6 +257,9 @@ export class HtmlDocument {
     nodeCapacity: i64;
     attributeCapacity: i64;
     freeAttribute: i64;
+    freeNode: i64;
+    freeNodeCount: i64;
+    reuseSlots: bool;
     quirks: bool;
     focusNode: i64;
     focusRevision: i64;
@@ -237,6 +269,7 @@ export class HtmlDocument {
     mouseHitNode: i64;
     styleRevision: i64;
     empty: Bytes;
+    emptyImage: ImageNaturalSize;
     selectedAttribute: Bytes;
     disabledAttribute: Bytes;
     labelAttribute: Bytes;
@@ -260,6 +293,7 @@ export class HtmlDocument {
         self.imageSizes = new List<ImageNaturalSize>(nodeCapacity);
         self.textControlValues = new List<Bytes>(nodeCapacity);
         self.empty = empty;
+        self.emptyImage = ImageNaturalSize { source: empty, width: 0.0, height: 0.0 };
         self.selectedAttribute = Bytes("selected");
         self.disabledAttribute = Bytes("disabled");
         self.labelAttribute = Bytes("label");
@@ -270,6 +304,9 @@ export class HtmlDocument {
         self.nodeCapacity = nodeCapacity;
         self.attributeCapacity = attributeCapacity;
         self.freeAttribute = -1;
+        self.freeNode = -1;
+        self.freeNodeCount = 0;
+        self.reuseSlots = false;
         self.quirks = false;
         self.focusNode = -1;
         self.focusRevision = 0;
@@ -282,6 +319,17 @@ export class HtmlDocument {
 
     public method root(view self) -> i64 { return 0; }
     public method count(view self) -> i64 { return self.nodes.length(); }
+
+    public method slotGeneration(view self, node: i64) -> i64 {
+        if (node < 0 || node >= self.count()) { return 0; }
+        return self.nodes.generation(node);
+    }
+
+    // Only the owning session exposes node references in this mode.
+    public method enableSlotReuse(use self) {
+        if (self.count() !== 1 || self.styleRevision !== 0 || self.nodeCapacity > maximumReusableSlots()) { throw -22; }
+        self.reuseSlots = true;
+    }
     public method kind(view self, node: i64) -> DomKind { return self.nodes.kind(node); }
     public method namespace(view self, node: i64) -> DomNamespace { return self.nodes.namespace(node); }
     public method name(view self, node: i64) -> Bytes { return self.nodes.name(node); }
@@ -296,6 +344,14 @@ export class HtmlDocument {
 
     method writeLink(use self, node: i64, slot: i64, value: i64) {
         (use self.links).set(node * linkCount() + slot, value);
+    }
+
+    method clearLinks(use self, node: i64) {
+        let slot = 0;
+        while (slot < linkCount()) {
+            (use self).writeLink(node, slot, -1);
+            slot = slot + 1;
+        }
     }
 
     public method styleRevision(view self) -> i64 { return self.styleRevision; }
@@ -470,6 +526,14 @@ export class HtmlDocument {
     }
 
     method addNode(use self, kind: DomKind, namespace: DomNamespace, name: Bytes, text: Bytes, systemId: Bytes) -> i64 {
+        if (self.freeNode >= 0) {
+            const node = self.freeNode;
+            self.freeNode = self.readLink(node, imageSizeSlot());
+            self.freeNodeCount = self.freeNodeCount - 1;
+            (use self).clearLinks(node);
+            (use self.nodes).reuse(node, kind, namespace, name, text, systemId);
+            return node;
+        }
         const index = self.nodes.length();
         (use self.nodes).append(kind, namespace, name, text, systemId);
         appendEmptyLinks(use self.links);
@@ -480,8 +544,9 @@ export class HtmlDocument {
         if (namespace === DomNamespace.None || byteLength(name) === 0) { throw -22; }
         const template = namespace === DomNamespace.Html && name === self.templateElement;
         if (template) {
-            if (self.nodeCapacity - self.nodes.length() < 2) { throw -34; }
-            (use self.nodes).reserve(2);
+            const needed = 2 - self.freeNodeCount;
+            if (needed > self.nodeCapacity - self.count()) { throw -34; }
+            if (needed > 0) { (use self.nodes).reserve(needed); }
         }
         const node = (use self).addNode(DomKind.Element, namespace, name, self.empty, self.empty);
         if (template) {
@@ -670,7 +735,7 @@ export class HtmlDocument {
     }
 
     public method naturalImageSize(view self, node: i64) -> Option<ImageNaturalSize> {
-        if (node < 0 || node >= self.count()) { return Option<ImageNaturalSize>.None; }
+        if (self.slotGeneration(node) === 0) { return Option<ImageNaturalSize>.None; }
         const index = self.readLink(node, imageSizeSlot());
         if (index >= 0) {
             const size = self.imageSizes.at(index);
@@ -683,6 +748,11 @@ export class HtmlDocument {
     method storeImageSize(use self, node: i64, size: ImageNaturalSize) {
         const previous = self.readLink(node, imageSizeSlot());
         if (previous >= 0) { (use self.imageSizes).set(previous, size); }
+        else if (self.reuseSlots) {
+            while (self.imageSizes.length() <= node) { (use self.imageSizes).append(self.emptyImage); }
+            (use self.imageSizes).set(node, size);
+            (use self).writeLink(node, imageSizeSlot(), node);
+        }
         else {
             const index = self.imageSizes.length();
             (use self.imageSizes).append(size);
@@ -724,7 +794,7 @@ export class HtmlDocument {
     }
 
     public method textControlValue(view self, node: i64) -> Option<Bytes> {
-        if (node < 0 || node >= self.count()) { return Option<Bytes>.None; }
+        if (self.slotGeneration(node) === 0) { return Option<Bytes>.None; }
         const index = self.readLink(node, textControlSlot());
         if (index < 0) { return Option<Bytes>.None; }
         return Option<Bytes>.Some(self.textControlValues.at(index));
@@ -733,6 +803,11 @@ export class HtmlDocument {
     method storeTextControlValue(use self, node: i64, value: Bytes) {
         const previous = self.readLink(node, textControlSlot());
         if (previous >= 0) { (use self.textControlValues).set(previous, value); }
+        else if (self.reuseSlots) {
+            while (self.textControlValues.length() <= node) { (use self.textControlValues).append(self.empty); }
+            (use self.textControlValues).set(node, value);
+            (use self).writeLink(node, textControlSlot(), node);
+        }
         else {
             const index = self.textControlValues.length();
             (use self.textControlValues).append(value);
@@ -813,6 +888,78 @@ export class HtmlDocument {
             (use self).writeAttribute(node, -1, namespace, name, value);
         }
     }
+
+    method releaseOwnedSlot(use self, node: i64) {
+        let attribute = self.firstAttribute(node);
+        while (attribute >= 0) {
+            const next = self.nextAttribute(attribute);
+            (use self.attributes).replace(attribute, DomAttributeNamespace.None, self.empty, self.empty, self.freeAttribute);
+            self.freeAttribute = attribute;
+            attribute = next;
+        }
+        const image = self.readLink(node, imageSizeSlot());
+        if (image >= 0) { (use self.imageSizes).set(image, self.emptyImage); }
+        const edited = self.readLink(node, textControlSlot());
+        if (edited >= 0) { (use self.textControlValues).set(edited, self.empty); }
+        const generation = self.nodes.generation(node);
+        (use self).clearLinks(node);
+        (use self.nodes).release(node);
+        if (generation < maximumSlotGeneration()) {
+            // An unused image index carries the free-list link. The wire
+            // omits image data for vacant slots.
+            (use self).writeLink(node, imageSizeSlot(), self.freeNode);
+            self.freeNode = node;
+            self.freeNodeCount = self.freeNodeCount + 1;
+        }
+    }
+
+    // The session has revoked the host's ownership of the detached tree.
+    // Walk physical children and template content in postorder without a stack.
+    public method reclaimDetached(use self, root: i64) -> i64 {
+        if (!self.reuseSlots) { throw -95; }
+        if (root <= 0 || self.slotGeneration(root) === 0 || self.parent(root) >= 0
+            || (self.kind(root) === DomKind.Fragment && self.readLink(root, templateAssociationSlot()) >= 0)) { throw -22; }
+        let node = root;
+        let enter = true;
+        let released = 0;
+        while (true) {
+            if (enter) {
+                let child = self.firstChild(node);
+                if (child < 0) { child = self.templateContent(node); }
+                if (child >= 0) {
+                    node = child;
+                    continue;
+                }
+            }
+            const parent = self.parent(node);
+            const sibling = self.next(node);
+            let owner = -1;
+            if (parent < 0 && node !== root) { owner = self.readLink(node, templateAssociationSlot()); }
+            (use self).releaseOwnedSlot(node);
+            released = released + 1;
+            if (node === root) { break; }
+
+            if (sibling >= 0) {
+                node = sibling;
+                enter = true;
+            } else if (parent >= 0) {
+                const content = self.templateContent(parent);
+                if (content >= 0) {
+                    node = content;
+                    enter = true;
+                } else {
+                    node = parent;
+                    enter = false;
+                }
+            } else {
+                node = owner;
+                enter = false;
+            }
+        }
+        self.styleRevision = self.styleRevision + 1;
+        return released;
+    }
+
     public method writeSnapshot(view self, use target: Writer, use wire: DomSnapshotWriter, limits: DomSnapshotLimits) io {
         const nodeCount = self.count();
         const attrCount = self.attributes.length();
@@ -859,7 +1006,7 @@ export class HtmlDocument {
                 (use wire).bytes(use target, self.textControlValues.at(edited), limits.valueBytes);
             } else { (use wire).word(use target, 0); }
             const image = self.readLink(node, imageSizeSlot());
-            if (image >= 0) {
+            if (image >= 0 && self.nodes.generation(node) > 0) {
                 const size = self.imageSizes.at(image);
                 (use wire).word(use target, 1);
                 (use wire).word(use target, f64Bits(size.width));
