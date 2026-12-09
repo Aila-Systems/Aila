@@ -1,0 +1,585 @@
+import { appendBytes, byteLength, clearBuffer } from "std/bytes";
+import { I64List } from "std/collections";
+import { JsonReader } from "std/json/reader";
+import { JsonWriter } from "std/json/writer";
+import { MemoryReader } from "std/stream";
+import { String, StringBuilder, decodeUtf8 } from "std/string";
+import { DomAttributeNamespace, DomDocument, DomKind, DomNamespace, domHandleStride } from "./document.aila";
+
+export enum DomJsonStatus { Applied, Malformed, InvalidCommand, StaleDocument, StaleNode, Cycle, Capacity, Mutation }
+export class DomJsonResult {
+    status: DomJsonStatus;
+    command: i64;
+    byte: i64;
+    code: i64;
+    revision: i64;
+    cleanupCode: i64;
+
+    init(status: DomJsonStatus, revision: i64, command: i64, byte: i64, code: i64) {
+        self.status = status;
+        self.command = command;
+        self.byte = byte;
+        self.code = code;
+        self.revision = revision;
+        self.cleanupCode = 0;
+    }
+
+    public method status(view self) -> DomJsonStatus { return self.status; }
+    public method command(view self) -> i64 { return self.command; }
+    public method byte(view self) -> i64 { return self.byte; }
+    public method code(view self) -> i64 { return self.code; }
+    public method revision(view self) -> i64 { return self.revision; }
+    public method cleanupCode(view self) -> i64 { return self.cleanupCode; }
+
+    // The owner records failures from cleanup after successful publication.
+    public method recordCleanup(use self, code: i64) {
+        if (self.status === DomJsonStatus.Applied && self.cleanupCode === 0) { self.cleanupCode = code; }
+    }
+}
+enum DomJsonOp { Insert, Move, Remove, SetText, SetAttribute, RemoveAttribute }
+record DomJsonCommand {
+    op: DomJsonOp; byte: i64; node: i64; parent: i64; before: i64;
+    kind: Bytes; space: Bytes; name: Bytes; value: Bytes; publicId: Bytes; systemId: Bytes;
+}
+
+export function domJsonHandle(view document: DomDocument, node: i64) -> i64 {
+    const generation = document.slotGeneration(node);
+    if (generation === 0 || node < 0 || node >= domHandleStride()) { throw -116; }
+    return generation * domHandleStride() + node;
+}
+
+function jsonSlot(view document: DomDocument, handle: i64) -> i64 {
+    if (handle < domHandleStride()) { throw -116; }
+    const node = handle % domHandleStride();
+    if (document.slotGeneration(node) !== handle / domHandleStride()) { throw -116; }
+    return node;
+}
+
+function nodeKind(value: DomKind) -> Bytes {
+    if (value === DomKind.Document) { return Bytes("document"); }
+    if (value === DomKind.Element) { return Bytes("element"); }
+    if (value === DomKind.Text) { return Bytes("text"); }
+    if (value === DomKind.Comment) { return Bytes("comment"); }
+    if (value === DomKind.Doctype) { return Bytes("doctype"); }
+    return Bytes("fragment");
+}
+
+function namespaceName(space: DomNamespace) -> Bytes {
+    if (space === DomNamespace.Html) { return Bytes("html"); }
+    if (space === DomNamespace.Svg) { return Bytes("svg"); }
+    if (space === DomNamespace.MathMl) { return Bytes("mathml"); }
+    return Bytes("");
+}
+
+function attributeNamespaceName(space: DomAttributeNamespace) -> Bytes {
+    if (space === DomAttributeNamespace.XLink) { return Bytes("xlink"); }
+    if (space === DomAttributeNamespace.Xml) { return Bytes("xml"); }
+    if (space === DomAttributeNamespace.Xmlns) { return Bytes("xmlns"); }
+    return Bytes("");
+}
+
+function writeName(use writer: JsonWriter, name: Bytes) {
+    const key = decodeUtf8(name);
+    (use writer).name(view key);
+}
+
+function writeString(use writer: JsonWriter, name: Bytes, value: Bytes) {
+    writeName(use writer, name);
+    const text = decodeUtf8(value);
+    (use writer).string(view text);
+}
+
+function writeId(use writer: JsonWriter, name: Bytes, value: i64) {
+    writeName(use writer, name);
+    const digits = new StringBuilder(20);
+    (use digits).appendI64(value);
+    const text = (give digits).finish();
+    (use writer).string(view text);
+}
+
+function openNode(use writer: JsonWriter, view document: DomDocument, node: i64) {
+    (use writer).beginObject();
+    writeId(use writer, Bytes("id"), domJsonHandle(view document, node));
+    const kind = document.kind(node);
+    writeString(use writer, Bytes("kind"), nodeKind(kind));
+    writeString(use writer, Bytes("namespace"), namespaceName(document.namespace(node)));
+    writeString(use writer, Bytes("name"), document.name(node));
+    writeString(use writer, Bytes("text"), document.text(node));
+    if (kind === DomKind.Doctype) { writeString(use writer, Bytes("systemId"), document.systemId(node)); }
+    writeName(use writer, Bytes("attributes"));
+    (use writer).beginArray();
+    let attribute = document.firstAttribute(node);
+    while (attribute >= 0) {
+        (use writer).beginObject();
+        writeString(use writer, Bytes("namespace"), attributeNamespaceName(document.attributeNamespace(attribute)));
+        writeString(use writer, Bytes("name"), document.attributeName(attribute));
+        writeString(use writer, Bytes("value"), document.attributeValue(attribute));
+        (use writer).endObject();
+        attribute = document.nextAttribute(attribute);
+    }
+    (use writer).endArray();
+    writeName(use writer, Bytes("children"));
+    (use writer).beginArray();
+}
+
+// A writer can stream a bounded tree or subtree. IDs, epoch and revision are exact decimal strings.
+export function writeDomJsonSnapshot(use writer: JsonWriter, view document: DomDocument, epoch: i64, rootHandle: i64) {
+    if (epoch <= 0 || document.count() > domHandleStride()) { throw -22; }
+    const root = jsonSlot(view document, rootHandle);
+    const nodes = new I64List(0, document.count());
+    const pending = new I64List(0, document.count());
+    (use writer).beginObject();
+    writeId(use writer, Bytes("epoch"), epoch);
+    writeId(use writer, Bytes("revision"), document.styleRevision());
+    writeName(use writer, Bytes("root"));
+    openNode(use writer, view document, root);
+    (use nodes).append(root);
+    (use pending).append(document.firstChild(root));
+    while (nodes.length() > 0) {
+        const last = nodes.length() - 1;
+        const node = nodes.at(last);
+        const child = pending.at(last);
+        let enter = -1;
+        if (child >= 0) {
+            (use pending).set(last, document.next(child));
+            enter = child;
+        } else if (child === -1) {
+            (use writer).endArray();
+            (use pending).set(last, -2);
+            enter = document.templateContent(node);
+            if (enter >= 0) { writeName(use writer, Bytes("templateContent")); }
+        } else {
+            (use writer).endObject();
+            (use pending).pop();
+            (use nodes).pop();
+        }
+        if (enter >= 0) {
+            openNode(use writer, view document, enter);
+            (use nodes).append(enter);
+            (use pending).append(document.firstChild(enter));
+        }
+    }
+    (use writer).endObject();
+}
+
+function strictDecimal(view text: String, start: i64) -> i64 {
+    const end = text.byteLength();
+    if (start >= end || (end - start > 1 && text.byteAt(start) === 48)) { throw -22; }
+    // Accumulate negatively so the upper signed i64 boundary is exact.
+    let value = 0i64;
+    let offset = start;
+    while (offset < end) {
+        const digit = text.byteAt(offset) - 48;
+        if (digit < 0 || digit > 9 || value < -922337203685477580i64
+            || (value === -922337203685477580i64 && digit > 7)) { throw -22; }
+        value = value * 10 - digit;
+        offset = offset + 1;
+    }
+    return 0 - value;
+}
+
+function readIdentifier(value: Bytes, allowReference: bool) -> i64 {
+    const text = decodeUtf8(value);
+    if (allowReference && text.byteLength() > 0 && text.byteAt(0) === 64) {
+        const index = strictDecimal(view text, 1);
+        if (index >= domHandleStride()) { throw -22; }
+        return -2 - index;
+    }
+    const id = strictDecimal(view text, 0);
+    if (allowReference && id < domHandleStride()) { throw -22; }
+    return id;
+}
+
+function member(view fields: HashMap<Bytes, Bytes>, name: Bytes) -> Bytes {
+    match fields.get(name) {
+        Some(value) { return value; }
+        None { throw -22; }
+    }
+    return Bytes("");
+}
+
+function optionalMember(view fields: HashMap<Bytes, Bytes>, name: Bytes, fallback: Bytes) -> Bytes {
+    match fields.get(name) {
+        Some(value) { return value; }
+        None { return fallback; }
+    }
+    return fallback;
+}
+
+function validName(value: Bytes) -> bool {
+    const text = decodeUtf8(value);
+    if (text.byteLength() === 0) { return false; }
+    let byte = 0;
+    while (byte < text.byteLength()) {
+        const character = text.byteAt(byte);
+        if (character < 128 && !((character >= 65 && character <= 90) || (character >= 97 && character <= 122)
+            || character === 95 || character === 58 || (byte > 0 && ((character >= 48 && character <= 57)
+            || character === 45 || character === 46)))) { return false; }
+        byte = byte + 1;
+    }
+    return true;
+}
+
+function nodeNamespace(space: Bytes) -> DomNamespace {
+    if (space === Bytes("html")) { return DomNamespace.Html; }
+    if (space === Bytes("svg")) { return DomNamespace.Svg; }
+    if (space === Bytes("mathml")) { return DomNamespace.MathMl; }
+    throw -22;
+}
+
+function placementReference(view fields: HashMap<Bytes, Bytes>) -> i64 {
+    const before = optionalMember(view fields, Bytes("before"), Bytes(""));
+    if (before === Bytes("")) { return -1; }
+    return readIdentifier(before, true);
+}
+
+function readCommand(use reader: JsonReader) -> DomJsonCommand {
+    if (!reader.isObjectStart()) { throw -22; }
+    const offset = reader.bytePosition();
+    const fields = new HashMap<Bytes, Bytes>(9);
+    while ((use reader).next() && !reader.isObjectEnd()) {
+        if (!reader.isName()) { throw -22; }
+        const field = reader.text();
+        const key = field.toBytes();
+        if (fields.get(key) !== Option<Bytes>.None || fields.length() >= 9 || !(use reader).next()) { throw -22; }
+        let value = Bytes("");
+        if (reader.isString()) {
+            const text = reader.text();
+            value = text.toBytes();
+            if (key === Bytes("before") && value === Bytes("")) { throw -22; }
+        } else if (key !== Bytes("before") || !reader.isNull()) { throw -22; }
+        (use fields).put(key, value);
+    }
+    if (!reader.isObjectEnd()) { throw -22; }
+    const op = member(view fields, Bytes("op"));
+    let operation = DomJsonOp.Remove;
+    let node = -1;
+    let parent = -1;
+    let before = -1;
+    let kind = Bytes("");
+    let space = Bytes("");
+    let name = Bytes("");
+    let value = Bytes("");
+    let publicId = Bytes("");
+    let systemId = Bytes("");
+    let expected = 0;
+    if (op === Bytes("insert")) {
+        operation = DomJsonOp.Insert;
+        parent = readIdentifier(member(view fields, Bytes("parent")), true);
+        before = placementReference(view fields);
+        kind = member(view fields, Bytes("kind"));
+        expected = 3;
+        if (fields.get(Bytes("before")) !== Option<Bytes>.None) { expected = expected + 1; }
+        if (kind === Bytes("element")) {
+            name = member(view fields, Bytes("name"));
+            space = optionalMember(view fields, Bytes("namespace"), Bytes("html"));
+            nodeNamespace(space);
+            if (!validName(name)) { throw -22; }
+            expected = expected + 1;
+            if (fields.get(Bytes("namespace")) !== Option<Bytes>.None) { expected = expected + 1; }
+        } else if (kind === Bytes("text") || kind === Bytes("comment")) {
+            value = member(view fields, Bytes("text"));
+            expected = expected + 1;
+        } else if (kind === Bytes("doctype")) {
+            name = member(view fields, Bytes("name"));
+            if (!validName(name)) { throw -22; }
+            publicId = optionalMember(view fields, Bytes("publicId"), Bytes(""));
+            systemId = optionalMember(view fields, Bytes("systemId"), Bytes(""));
+            expected = expected + 1;
+            if (fields.get(Bytes("publicId")) !== Option<Bytes>.None) { expected = expected + 1; }
+            if (fields.get(Bytes("systemId")) !== Option<Bytes>.None) { expected = expected + 1; }
+        } else { throw -22; }
+    } else {
+        node = readIdentifier(member(view fields, Bytes("id")), true);
+        expected = 2;
+        if (op === Bytes("move")) {
+            operation = DomJsonOp.Move;
+            parent = readIdentifier(member(view fields, Bytes("parent")), true);
+            before = placementReference(view fields);
+            expected = expected + 1;
+            if (fields.get(Bytes("before")) !== Option<Bytes>.None) { expected = expected + 1; }
+        } else if (op === Bytes("setText")) {
+            operation = DomJsonOp.SetText;
+            value = member(view fields, Bytes("text"));
+            expected = expected + 1;
+        } else if (op === Bytes("setAttribute") || op === Bytes("removeAttribute")) {
+            operation = DomJsonOp.RemoveAttribute;
+            name = member(view fields, Bytes("name"));
+            if (!validName(name)) { throw -22; }
+            expected = expected + 1;
+            if (op === Bytes("setAttribute")) {
+                operation = DomJsonOp.SetAttribute;
+                value = member(view fields, Bytes("value"));
+                expected = expected + 1;
+            }
+        } else if (op !== Bytes("remove")) { throw -22; }
+    }
+    if (fields.length() !== expected) { throw -22; }
+    return DomJsonCommand { op: operation, byte: offset, node: node, parent: parent, before: before,
+        kind: kind, space: space, name: name, value: value, publicId: publicId, systemId: systemId };
+}
+
+class DomJsonRequest {
+    commands: List<DomJsonCommand>;
+    epoch: i64;
+    revision: i64;
+    command: i64;
+    limit: i64;
+    bodySeen: bool;
+
+    init(limit: i64) {
+        self.commands = new List<DomJsonCommand>(limit);
+        self.epoch = -1;
+        self.revision = -1;
+        self.command = -1;
+        self.limit = limit;
+        self.bodySeen = false;
+    }
+
+    public method expectedEpoch(view self) -> i64 { return self.epoch; }
+    public method expectedRevision(view self) -> i64 { return self.revision; }
+    public method commandIndex(view self) -> i64 { return self.command; }
+    public method count(view self) -> i64 { return self.commands.length(); }
+    public method at(view self, index: i64) -> DomJsonCommand { return self.commands.at(index); }
+
+    method parseCommand(use self, use reader: JsonReader) io {
+        self.command = self.commands.length();
+        if (self.command >= self.limit) { throw -7; }
+        const command = readCommand(use reader);
+        (use self.commands).append(command);
+        self.command = -1;
+    }
+
+    public method parse(use self, use reader: JsonReader) io {
+        if (!(use reader).next() || !reader.isObjectStart()) { throw -22; }
+        while ((use reader).next() && !reader.isObjectEnd()) {
+            if (!reader.isName()) { throw -22; }
+            const member = reader.text();
+            const key = member.toBytes();
+            if (!(use reader).next()) { throw -22; }
+            if (key === Bytes("epoch") || key === Bytes("revision")) {
+                if (!reader.isString()) { throw -22; }
+                const value = reader.text();
+                const number = strictDecimal(view value, 0);
+                if (key === Bytes("epoch")) {
+                    if (self.epoch >= 0 || number === 0) { throw -22; }
+                    self.epoch = number;
+                } else {
+                    if (self.revision >= 0) { throw -22; }
+                    self.revision = number;
+                }
+            } else if (key === Bytes("command")) {
+                if (self.bodySeen) { throw -22; }
+                (use self).parseCommand(use reader);
+                self.bodySeen = true;
+            } else if (key === Bytes("operations")) {
+                if (self.bodySeen || !reader.isArrayStart()) { throw -22; }
+                while ((use reader).next() && !reader.isArrayEnd()) { (use self).parseCommand(use reader); }
+                if (!reader.isArrayEnd()) { throw -22; }
+                self.bodySeen = true;
+            } else { throw -22; }
+        }
+        if (!reader.isObjectEnd() || self.epoch < 0 || !self.bodySeen || self.commands.length() === 0) { throw -22; }
+        if ((use reader).next()) { throw -22; }
+    }
+}
+
+function result(status: DomJsonStatus, revision: i64, command: i64, offset: i64, error: i64) -> DomJsonResult {
+    const report = new DomJsonResult(status, revision, command, offset, error);
+    return give report;
+}
+
+function mutationStatus(error: i64) -> DomJsonStatus {
+    if (error === -116) { return DomJsonStatus.StaleNode; }
+    if (error === -40) { return DomJsonStatus.Cycle; }
+    if (error === -7 || error === -12 || error === -28 || error === -34 || error === -2101) { return DomJsonStatus.Capacity; }
+    return DomJsonStatus.Mutation;
+}
+
+export class DomJsonBinding {
+    staging: DomDocument;
+    inserted: I64List;
+    retired: I64List;
+    walk: I64List;
+    payload: Buffer<Byte>;
+    limit: i64;
+    inputLimit: i64;
+    committed: bool;
+
+    init(nodeCapacity: i64, attributeCapacity: i64, payloadCapacity: i64, commandLimit: i64, inputLimit: i64) {
+        if (commandLimit < 1 || commandLimit > domHandleStride() || nodeCapacity < 1 || nodeCapacity > domHandleStride()
+            || inputLimit < 1 || payloadCapacity < -1) { throw -22; }
+        self.staging = new DomDocument(nodeCapacity, attributeCapacity, payloadCapacity);
+        self.inserted = new I64List(0, commandLimit);
+        self.retired = new I64List(0, nodeCapacity);
+        self.walk = new I64List(0, nodeCapacity);
+        self.payload = Buffer.bytes(inputLimit);
+        self.limit = commandLimit;
+        self.inputLimit = inputLimit;
+        self.committed = false;
+    }
+
+    public method insertedId(view self, command: i64) -> i64 {
+        if (!self.committed || command < 0 || command >= self.inserted.length()) { return -1; }
+        return self.inserted.at(command);
+    }
+
+    public method retiredCount(view self) -> i64 {
+        if (!self.committed) { return 0; }
+        return self.retired.length();
+    }
+
+    public method retiredId(view self, index: i64) -> i64 {
+        if (index < 0 || index >= self.retiredCount()) { return -1; }
+        return self.retired.at(index);
+    }
+
+    method resolve(view self, id: i64) -> i64 {
+        let handle = id;
+        if (id <= -2) {
+            const prior = -2 - id;
+            if (prior >= self.inserted.length()) { throw -116; }
+            handle = self.inserted.at(prior);
+        }
+        return jsonSlot(view self.staging, handle);
+    }
+
+    method resolveBefore(view self, id: i64) -> i64 {
+        if (id === -1) { return -1; }
+        return self.resolve(id);
+    }
+
+    method copyPayload(use self, source: Bytes) {
+        clearBuffer(use self.payload);
+        appendBytes(use self.payload, source);
+    }
+
+    method insert(use self, command: DomJsonCommand) -> i64 {
+        const parent = self.resolve(command.parent);
+        const before = self.resolveBefore(command.before);
+        let node = -1;
+        if (command.kind === Bytes("element")) {
+            node = (use self.staging).createElement(nodeNamespace(command.space), command.name);
+        } else if (command.kind === Bytes("doctype")) {
+            node = (use self.staging).createDoctype(command.name, command.publicId, command.systemId);
+        } else if (command.kind === Bytes("comment")) {
+            if (self.staging.editPayloads()) {
+                node = (use self.staging).createComment(Bytes(""));
+                (use self).copyPayload(command.value);
+                (use self.staging).setCharacterDataFrom(node, use self.payload, 0, byteLength(command.value));
+            } else { node = (use self.staging).createComment(command.value); }
+        } else if (self.staging.editPayloads()) {
+            (use self).copyPayload(command.value);
+            node = (use self.staging).createTextFrom(use self.payload, 0, byteLength(command.value));
+        } else { node = (use self.staging).createText(command.value); }
+        (use self.staging).insertBefore(parent, node, before);
+        return domJsonHandle(view self.staging, node);
+    }
+
+    method move(use self, node: i64, parent: i64, before: i64) {
+        let ancestor = parent;
+        while (ancestor >= 0) {
+            if (ancestor === node) { throw -40; }
+            ancestor = self.staging.ownedParent(ancestor);
+        }
+        (use self.staging).insertBefore(parent, node, before);
+    }
+
+    method remove(use self, view original: DomDocument, node: i64) {
+        if (node === self.staging.root() || (self.staging.parent(node) < 0 && self.staging.ownedParent(node) >= 0)) { throw -22; }
+        if (!self.staging.recyclesSlots()) { throw -95; }
+        (use self.walk).append(node);
+        while (self.walk.length() > 0) {
+            const child = (use self.walk).pop();
+            if (original.slotGeneration(child) === self.staging.slotGeneration(child)) {
+                (use self.retired).append(domJsonHandle(view self.staging, child));
+            }
+            const template = self.staging.templateContent(child);
+            if (template >= 0) { (use self.walk).append(template); }
+            let descendant = self.staging.lastChild(child);
+            while (descendant >= 0) {
+                (use self.walk).append(descendant);
+                descendant = self.staging.previous(descendant);
+            }
+        }
+        (use self.staging).detach(node);
+        (use self.staging).reclaimDetached(node);
+    }
+
+    method execute(use self, view original: DomDocument, command: DomJsonCommand) -> i64 {
+        if (command.op === DomJsonOp.Insert) { return (use self).insert(command); }
+        const node = self.resolve(command.node);
+        if (command.op === DomJsonOp.Move) {
+            const parent = self.resolve(command.parent);
+            const before = self.resolveBefore(command.before);
+            (use self).move(node, parent, before);
+        } else if (command.op === DomJsonOp.Remove) {
+            (use self).remove(view original, node);
+        } else if (command.op === DomJsonOp.SetText) {
+            if (self.staging.editPayloads()) {
+                (use self).copyPayload(command.value);
+                (use self.staging).setCharacterDataFrom(node, use self.payload, 0, byteLength(command.value));
+            } else { (use self.staging).setCharacterData(node, command.value); }
+        } else if (command.op === DomJsonOp.SetAttribute) {
+            if (self.staging.editPayloads()) {
+                (use self).copyPayload(command.value);
+                (use self.staging).setAttributeFrom(node, command.name, use self.payload, 0, byteLength(command.value));
+            } else { (use self.staging).setAttribute(node, command.name, command.value); }
+        } else { (use self.staging).removeAttribute(node, command.name); }
+        return -1;
+    }
+
+    public method apply(use self, use document: DomDocument, epoch: i64, input: Bytes) -> DomJsonResult io {
+        self.committed = false;
+        (use self.inserted).clear();
+        (use self.retired).clear();
+        (use self.walk).clear();
+        const revision = document.styleRevision();
+        if (epoch <= 0) { return result(DomJsonStatus.StaleDocument, revision, -1, -1, -116); }
+        if (byteLength(input) > self.inputLimit) { return result(DomJsonStatus.Capacity, revision, -1, -1, -7); }
+        const source = new MemoryReader(input, 4096);
+        const reader = new JsonReader(give source, 4096, byteLength(input), 5);
+        const request = new DomJsonRequest(self.limit);
+        try { (use request).parse(use reader); }
+        catch (error) {
+            if (reader.errorByte() >= 0) {
+                let status = DomJsonStatus.Malformed;
+                if (error === -7) { status = DomJsonStatus.Capacity; }
+                return result(status, revision, request.commandIndex(), reader.errorByte(), error);
+            }
+            if (error === -7 || error === -12) {
+                return result(DomJsonStatus.Capacity, revision, request.commandIndex(), reader.bytePosition(), error);
+            }
+            return result(DomJsonStatus.InvalidCommand, revision, request.commandIndex(), reader.bytePosition(), error);
+        }
+        if (request.expectedEpoch() !== epoch
+            || (request.expectedRevision() >= 0 && request.expectedRevision() !== revision)) {
+            return result(DomJsonStatus.StaleDocument, revision, -1, -1, -116);
+        }
+        try { (use self.staging).copyTransactionState(view document); }
+        catch (error) { return result(mutationStatus(error), revision, -1, -1, error); }
+        let index = 0;
+        while (index < request.count()) {
+            const command = request.at(index);
+            try {
+                const inserted = (use self).execute(view document, command);
+                (use self.inserted).append(inserted);
+            } catch (error) { return result(mutationStatus(error), revision, index, command.byte, error); }
+            index = index + 1;
+        }
+        index = 0;
+        while (index < self.inserted.length()) {
+            const handle = self.inserted.at(index);
+            if (handle >= 0 && self.staging.slotGeneration(handle % domHandleStride()) !== handle / domHandleStride()) {
+                (use self.inserted).set(index, -1);
+            }
+            index = index + 1;
+        }
+        const applied = result(DomJsonStatus.Applied, self.staging.styleRevision(), -1, -1, 0);
+        // Copy preflights every lazy list before it writes any published row.
+        try { (use document).copyTransactionState(view self.staging); }
+        catch (error) { return result(mutationStatus(error), revision, -1, -1, error); }
+        self.committed = true;
+        return give applied;
+    }
+}

@@ -1,0 +1,205 @@
+import { appendBytes, freeze, openRead, readInto } from "std/bytes";
+import { Directory } from "std/directory";
+import { JsonWriter } from "std/json/writer";
+import { MemoryWriter } from "std/stream";
+import { StringBuilder, decodeUtf8 } from "std/string";
+import { AilaDomEventControl, AilaDomEventDocument, AilaDomEventHandler, DomEvent, DomJsonBinding, DomJsonStatus,
+    DomListenerOptions, HtmlDocument, domJsonHandle, writeDomJsonSnapshot } from "../src/lib.aila";
+
+function descriptorCount() -> i64 {
+    const fd = openRead(Bytes("/proc/self/fd"));
+    const directory = new Directory(give fd);
+    let count = 0;
+    while (true) {
+        const entry = (use directory).next();
+        if (!entry.present()) { return count; }
+        count = count + 1;
+    }
+    return count;
+}
+
+function digits(value: i64) -> Bytes {
+    const builder = new StringBuilder(20);
+    (use builder).appendI64(value);
+    const text = (give builder).finish();
+    return text.toBytes();
+}
+
+function ownerSnapshot(view owner: AilaDomEventDocument) -> Bytes {
+    const root = owner.root();
+    const sink = new MemoryWriter(0, 1);
+    const writer = new JsonWriter(give sink, 8192, 64);
+    owner.writeJsonSnapshot(view root, use writer);
+    const line = (use writer).finishBufferedLine();
+    return freeze(give line);
+}
+
+function callbackSnapshot(view document: HtmlDocument, epoch: i64) -> Bytes {
+    const sink = new MemoryWriter(0, 1);
+    const writer = new JsonWriter(give sink, 8192, 64);
+    writeDomJsonSnapshot(use writer, view document, epoch, domJsonHandle(view document, document.root()));
+    const line = (use writer).finishBufferedLine();
+    return freeze(give line);
+}
+
+function commandPacket(epoch: i64, oldId: i64, parent: i64, rejected: bool) -> Bytes {
+    const out = Buffer.bytes(512);
+    appendBytes(use out, Bytes("{\"epoch\":\""));
+    appendBytes(use out, digits(epoch));
+    appendBytes(use out, Bytes("\",\"operations\":[{\"op\":\"remove\",\"id\":\""));
+    appendBytes(use out, digits(oldId));
+    appendBytes(use out, Bytes("\"},{\"op\":\"insert\",\"kind\":\"element\",\"name\":\"button\",\"parent\":\""));
+    appendBytes(use out, digits(parent));
+    appendBytes(use out, Bytes("\"},{\"op\":\"setAttribute\",\"id\":\"@1\",\"name\":\"id\",\"value\":\"replacement\"}"));
+    if (rejected) {
+        appendBytes(use out, Bytes(",{\"op\":\"setText\",\"id\":\""));
+        appendBytes(use out, digits(oldId));
+        appendBytes(use out, Bytes("\",\"text\":\"stale\"}"));
+    }
+    appendBytes(use out, Bytes("]}"));
+    return freeze(give out);
+}
+
+function removal(epoch: i64, oldId: i64) -> Bytes {
+    const out = Buffer.bytes(128);
+    appendBytes(use out, Bytes("{\"epoch\":\""));
+    appendBytes(use out, digits(epoch));
+    appendBytes(use out, Bytes("\",\"command\":{\"op\":\"remove\",\"id\":\""));
+    appendBytes(use out, digits(oldId));
+    appendBytes(use out, Bytes("\"}}"));
+    return freeze(give out);
+}
+
+class JsonCallback {
+    binding: DomJsonBinding;
+    resource: File;
+    reject: bool;
+
+    init(reject: bool) {
+        self.binding = new DomJsonBinding(24, 16, -1, 8, 512);
+        self.resource = openRead(Bytes("/dev/null"));
+        self.reject = reject;
+    }
+
+    public method handle(use self, use doc: HtmlDocument, use control: AilaDomEventControl, use event: DomEvent) io {
+        const token = control.subscription();
+        const epoch = token.documentId();
+        const target = event.liveTarget(view doc);
+        const generation = doc.slotGeneration(target);
+        const id = domJsonHandle(view doc, target);
+        const parent = domJsonHandle(view doc, doc.parent(target));
+        const old = callbackSnapshot(view doc, epoch);
+        const reply = (use self.binding).apply(use doc, epoch, commandPacket(epoch, id, parent, self.reject));
+        if (self.reject) {
+            if (reply.status() !== DomJsonStatus.StaleNode || reply.command() !== 3 || reply.code() !== -116
+                || reply.cleanupCode() !== 0 || self.binding.retiredCount() !== 0
+                || event.liveTarget(view doc) !== target || callbackSnapshot(view doc, epoch) !== old) {
+                writeError("Rejected callback changed the document\n");
+                fail();
+            }
+        } else {
+            if (reply.status() !== DomJsonStatus.Applied || reply.code() !== 0 || reply.cleanupCode() !== 0
+                || self.binding.retiredCount() !== 2 || self.binding.retiredId(0) !== id
+                || self.binding.insertedId(1) !== domJsonHandle(view doc, target)
+                || event.liveTarget(view doc) >= 0 || doc.slotGeneration(target) === generation) {
+                writeError("Callback did not publish removal and slot reuse\n");
+                fail();
+            }
+        }
+        // Confirms the currently executing callback owns its resource until it returns.
+        const buffer = Buffer.bytes(1);
+        if (readInto(use self.resource, use buffer, 1) !== 0) { fail(); }
+        (use event).preventDefault();
+    }
+}
+impl AilaDomEventHandler for JsonCallback;
+
+class Observer {
+    resource: File;
+    forbidden: bool;
+    calls: i64;
+
+    init(forbidden: bool) {
+        self.resource = openRead(Bytes("/dev/null"));
+        self.forbidden = forbidden;
+        self.calls = 0;
+    }
+
+    public method handle(use self, use doc: HtmlDocument, use control: AilaDomEventControl, use event: DomEvent) io {
+        if (self.forbidden) { writeError("Retired-generation callback ran\n"); fail(); }
+        self.calls = self.calls + 1;
+        const buffer = Buffer.bytes(1);
+        if (readInto(use self.resource, use buffer, 1) !== 0) { fail(); }
+        (use doc).setAttribute(event.currentTarget(), Bytes("data-observed"), digits(self.calls));
+    }
+}
+impl AilaDomEventHandler for Observer;
+
+const baseline = descriptorCount();
+const markup = Bytes("<!doctype html><main><button id=target>Go</button></main>");
+const doc = new AilaDomEventDocument(17, markup, 24, 16, 5);
+const other = new AilaDomEventDocument(17, markup, 24, 16, 2);
+const target = doc.select(Bytes("#target"));
+const foreign = other.select(Bytes("#target"));
+const options = new DomListenerOptions(false, false, false);
+const first = new JsonCallback(true);
+const rejectedToken = (use doc).register(view target, Bytes("reject"), give first, view options);
+const failureObserver = new Observer(false);
+const stillLive = (use doc).register(view target, Bytes("reject"), give failureObserver, view options);
+const second = new JsonCallback(false);
+const appliedToken = (use doc).register(view target, Bytes("apply"), give second, view options);
+const skipped = new Observer(true);
+const skippedToken = (use doc).register(view target, Bytes("apply"), give skipped, view options);
+const otherObserver = new Observer(false);
+const otherToken = (use other).register(view foreign, Bytes("observe"), give otherObserver, view options);
+const external = new DomJsonBinding(24, 16, -1, 8, 512);
+
+if (doc.jsonEpoch() === other.jsonEpoch() || doc.jsonId(view target) !== other.jsonId(view foreign)
+    || descriptorCount() !== baseline + 5) { fail(); }
+const foreignOld = ownerSnapshot(view other);
+const crossed = (use other).applyJson(use external, removal(doc.jsonEpoch(), doc.jsonId(view target)));
+if (crossed.status() !== DomJsonStatus.StaleDocument || crossed.cleanupCode() !== 0
+    || ownerSnapshot(view other) !== foreignOld || external.retiredCount() !== 0) { fail(); }
+const foreignSnapshot = decodeUtf8(foreignOld);
+const header = Buffer.bytes(64);
+appendBytes(use header, Bytes("{\"epoch\":\""));
+appendBytes(use header, digits(other.jsonEpoch()));
+appendBytes(use header, Bytes("\",\"revision\":"));
+const epochText = decodeUtf8(freeze(give header));
+if (foreignSnapshot.find(view epochText, 0) !== 0) { fail(); }
+
+const reject = new DomEvent(Bytes("reject"), true, true);
+if ((use doc).dispatch(view target, use reject) || !reject.defaultPrevented() || (use doc).takeCallbackFailure() !== 0
+    || !doc.valid(view target) || doc.attribute(view target, Bytes("data-observed")) !== Option<Bytes>.Some(Bytes("1"))
+    || descriptorCount() !== baseline + 5) { fail(); }
+
+const observe = new DomEvent(Bytes("observe"), true, true);
+if (!(use other).dispatch(view foreign, use observe)
+    || other.attribute(view foreign, Bytes("data-observed")) !== Option<Bytes>.Some(Bytes("1"))) { fail(); }
+
+const commit = new DomEvent(Bytes("apply"), true, true);
+if ((use doc).dispatch(view target, use commit) || !commit.defaultPrevented() || (use doc).takeCallbackFailure() !== 0
+    || doc.valid(view target)) { fail(); }
+if (descriptorCount() !== baseline + 1 || (use doc).remove(view rejectedToken) || (use doc).remove(view stillLive)
+    || (use doc).remove(view appliedToken) || (use doc).remove(view skippedToken)) {
+    writeError("Successful JSON callback left old-generation subscriptions or resources installed\n");
+    fail();
+}
+const replacement = doc.select(Bytes("#replacement"));
+if (!doc.valid(view replacement) || replacement.slot() !== target.slot()
+    || replacement.generation() === target.generation()) { fail(); }
+(use doc).close();
+if (!(use other).dispatch(view foreign, use observe) || !other.valid(view foreign)
+    || other.attribute(view foreign, Bytes("data-observed")) !== Option<Bytes>.Some(Bytes("2"))) { fail(); }
+
+const externalReply = (use other).applyJson(use external, removal(other.jsonEpoch(), other.jsonId(view foreign)));
+if (externalReply.status() !== DomJsonStatus.Applied || externalReply.code() !== 0 || externalReply.cleanupCode() !== 0
+    || external.retiredCount() !== 2 || other.valid(view foreign) || (use other).remove(view otherToken)
+    || descriptorCount() !== baseline) { fail(); }
+(use other).close();
+const closed = (use other).applyJson(use external, Bytes("invalid JSON"));
+if (closed.status() !== DomJsonStatus.StaleDocument || closed.cleanupCode() !== 0 || external.retiredCount() !== 0) { fail(); }
+try {
+    const after = ownerSnapshot(view other);
+    fail();
+} catch (error) { if (error !== -116) { fail(); } }
