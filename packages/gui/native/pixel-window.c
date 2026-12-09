@@ -151,7 +151,7 @@ static struct {
     uint32_t width, height, id;
     uint16_t scale_top, scale_bottom;
     uint32_t device_scale;
-    int presented;
+    int accept_resize;
     int trace_presentation;
     int trace_memory;
     int32_t press_root_x, press_root_y;
@@ -427,7 +427,6 @@ static int64_t present_gpu(const uint8_t *packet, size_t length)
     gpu->width = width;
     gpu->height = height;
     gpu->fresh = 1;
-    session.presented = 1;
     gpu_api.show(gpu->area);
     gpu_api.queue_render(gpu->area);
     return 0;
@@ -489,7 +488,7 @@ static void on_resize(GtkWidget *window, void *allocation, void *data)
         return;
     }
     session.device_scale = (uint32_t)device_scale;
-    if (session.presented) {
+    if (session.accept_resize) {
         session.width = width * session.device_scale;
         session.height = height * session.device_scale;
     }
@@ -861,6 +860,8 @@ static int64_t open_window(const uint8_t *input, size_t count,
     session.device_scale = (uint32_t)device_scale;
     session.width = (uint32_t)(width * session.device_scale);
     session.height = (uint32_t)(height * session.device_scale);
+    // Ignore GTK bootstrap allocations, but accept a real resize before the first frame.
+    session.accept_resize = 1;
     return encode_window_open(output, capacity, session.id, session.device_scale, session.width, session.height, scale);
 }
 
@@ -894,7 +895,6 @@ static int64_t present_window(const uint8_t *input, size_t count)
     api.object_unref(frame);
     if (session.gpu.area) release_gpu();
     api.widget_queue_draw(session.image);
-    session.presented = 1;
     if (session.trace_presentation) {
         fprintf(stderr, "AILA_GUI_CPU_PRESENT %u %u\n", width, height);
         fprintf(stderr, "AILA_GUI_PRESENT %u %u\n", width, height);
