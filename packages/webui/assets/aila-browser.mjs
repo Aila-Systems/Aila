@@ -7,6 +7,99 @@ export async function loadAilaModule(url, imports = {}) {
     return instance.exports;
 }
 
+const windowSelector = "main[data-aila-window]";
+const maxI64 = (1n << 63n) - 1n;
+const cellBytes = 8;
+
+function windowBindingNumber(value, minimum, name, id) {
+    if (typeof value !== "string" || !/^(0|[1-9][0-9]{0,18})$/.test(value)) {
+        throw new Error(`Invalid Aila window ${name} on ${id}`);
+    }
+    const number = BigInt(value);
+    if (number < minimum || number > maxI64) {
+        throw new Error(`Invalid Aila window ${name} on ${id}`);
+    }
+    return number;
+}
+
+function windowOutput(exports) {
+    const { memory, ailaWindowOutputStart, ailaWindowOutputCapacity, ailaWindowClick } = exports;
+    if (!(memory instanceof WebAssembly.Memory) || typeof ailaWindowOutputStart !== "function"
+        || typeof ailaWindowOutputCapacity !== "function" || typeof ailaWindowClick !== "function") {
+        throw new Error("Incomplete Aila window Wasm exports");
+    }
+    const start = ailaWindowOutputStart();
+    const capacity = ailaWindowOutputCapacity();
+    const cells = BigInt(Math.floor(memory.buffer.byteLength / cellBytes));
+    if (typeof start !== "bigint" || typeof capacity !== "bigint" || start < 0n || capacity < 0n
+        || start + capacity + 1n > cells) {
+        throw new Error("Invalid Aila window output range");
+    }
+    const offset = Number(start) * cellBytes;
+    const length = (Number(capacity) + 1) * cellBytes;
+    return { ailaWindowClick, capacity, view: () => new DataView(memory.buffer, offset, length) };
+}
+
+function readWindowLabel(view, capacity, id) {
+    const size = view.getBigInt64(0, true);
+    if (size < 0n || size > capacity) throw new Error(`Invalid Aila window label length on ${id}`);
+    let label = "";
+    const end = (Number(size) + 1) * cellBytes;
+    for (let offset = cellBytes; offset < end; offset += cellBytes) {
+        const scalar = view.getBigInt64(offset, true);
+        if (scalar <= 0n || scalar > 0x10ffffn || (scalar >= 0xd800n && scalar <= 0xdfffn)) {
+            throw new Error(`Invalid Aila window character on ${id}`);
+        }
+        label += String.fromCodePoint(Number(scalar));
+    }
+    return label;
+}
+
+export function attachAilaWindow(root, exports) {
+    if (!root.matches(windowSelector)) throw new Error("Invalid Aila window element");
+
+    const ids = new Set();
+    for (const element of [root, ...root.querySelectorAll("[id]")]) {
+        if (element.closest(windowSelector) !== root) continue;
+        const id = element.id;
+        if (!id || /[\t\n\f\r ]/.test(id) || ids.has(id)) throw new Error(`Invalid Aila window DOM id ${id}`);
+        ids.add(id);
+    }
+
+    const controls = new Set();
+    const bindings = new Map();
+    for (const button of root.querySelectorAll("[data-aila-click], [data-aila-control]")) {
+        if (button.closest(windowSelector) !== root) continue;
+        if (!button.matches("button") || !button.id) throw new Error("Invalid Aila window button");
+        const command = windowBindingNumber(button.dataset.ailaClick, 1n, "command", button.id);
+        const control = windowBindingNumber(button.dataset.ailaControl, 0n, "control", button.id);
+        if (controls.has(control)) throw new Error(`Duplicate Aila window control on ${button.id}`);
+        controls.add(control);
+        bindings.set(button, { command, control });
+    }
+
+    const output = windowOutput(exports);
+    const states = new Map();
+    const listeners = new AbortController();
+    root.addEventListener("click", (event) => {
+        const button = event.target instanceof Element ? event.target.closest("button") : null;
+        const binding = bindings.get(button);
+        if (!binding || button.closest(windowSelector) !== root || button.matches(":disabled")) return;
+        event.preventDefault();
+        const { command, control } = binding;
+        // A successful call must write a length, including for an empty label.
+        output.view().setBigInt64(0, -1n, true);
+        const next = output.ailaWindowClick(command, control, states.get(command) ?? 0n);
+        if (typeof next !== "bigint" || next < 0n || next > maxI64) {
+            throw new Error(`Aila window click failed on ${button.id}: ${next}`);
+        }
+        const label = readWindowLabel(output.view(), output.capacity, button.id);
+        button.textContent = label;
+        states.set(command, next);
+    }, { signal: listeners.signal });
+    return () => listeners.abort();
+}
+
 export function attachAilaActions(root, exports) {
     const listeners = new AbortController();
     const outputs = new Map();
@@ -126,6 +219,15 @@ export function attachAilaForms(root, exports) {
 if (typeof document !== "undefined" && document.documentElement.dataset.ailaModule) {
     const root = document.documentElement;
     const exports = await loadAilaModule(root.dataset.ailaModule);
+    const closeWindows = [];
+    try {
+        for (const element of root.querySelectorAll(windowSelector)) {
+            closeWindows.push(attachAilaWindow(element, exports));
+        }
+    } catch (error) {
+        for (const close of closeWindows) close();
+        throw error;
+    }
     const closeActions = attachAilaActions(root, exports);
     const closeThemes = attachAilaThemes(root, exports);
     const closeForms = attachAilaForms(root, exports);
@@ -141,6 +243,7 @@ if (typeof document !== "undefined" && document.documentElement.dataset.ailaModu
     const closeCountries = await countries?.attachAilaCountries(root, exports, mdiController, popupController);
     window.addEventListener("pagehide", (event) => {
         if (event.persisted) return;
+        for (const close of closeWindows) close();
         closeActions();
         closeThemes();
         closeForms();
