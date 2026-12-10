@@ -2,10 +2,10 @@ import { BinaryWriter } from "std/binary";
 import { bufferI64, bufferLength, clearBuffer } from "std/bytes";
 import { I64List } from "std/collections";
 import { Writer, writeAll } from "std/stream";
-import { GpuFrameCommands, PixelFrame, PixelRegion, Scene, SceneBudget, SceneRasterizer, colorRgba } from "graphics";
+import { GpuFrameCommands, PixelFrame, PixelRegion, Scene, SceneBudget, SceneRasterizer, SceneKind, PaintKind, colorRgba } from "graphics";
 import { WindowFrame } from "gui";
-import { AilaDomDocumentVisitor, CssCascadedStyle, CssColorKind, CssComputedStyles, CssSheetStyles, CssStyleTracker,
-    HtmlDocument, LayoutSnapshotIdentity, WebBlockLayout, WebBoxKind, WebFixedTableTextEdits, WebFontMeasurer, WebInlineLines, WebOverflowMode,
+import { AilaDomDocumentVisitor, CssCascadedStyle, CssColorKind, CssComputedStyles, CssSelectorTarget, CssSheetStyles, CssStyleTracker,
+    DomKind, HtmlDocument, LayoutSnapshotIdentity, WebBlockLayout, WebBoxKind, WebFixedTableTextEdits, WebFontMeasurer, WebInlineLines, WebOverflowMode,
     WebPaintFrameWriter, WebPaintGpuFrameWriter, WebScenePainter,
     fixedTextControlValuePreservesLayout, parseCssColor, parseStyleSheet, querySelector, webPaintDamage, webSingleLineTextChange,
     writeIdentifiedLayoutSnapshot } from "web-engine";
@@ -25,6 +25,7 @@ function desktopColor(value: Bytes, fallback: i64) -> i64 {
 
 record RasterViewport { width: i64; height: i64; scaleTop: i64; scaleBottom: i64; }
 record ScrollDamage { slot: i64; left: i64; top: i64; right: i64; bottom: i64; }
+record ScrollUpdate { port: i64; tableChanged: bool; reuseViewport: bool; }
 record TableScrollPosition { slot: i64; x: f64; y: f64; }
 
 function pixelEdge(value: f64, scale: f64, extent: i64, trailing: bool) -> i64 {
@@ -49,13 +50,33 @@ function redrawScene(use rasterizer: SceneRasterizer, view scene: Scene, view pr
     return new PixelRegion(0, 0, frame.width(), frame.height());
 }
 
-function drawRetainingScene(use rasterizer: SceneRasterizer, view scene: Scene, use previous: Scene,
-    use frame: PixelFrame, viewport: RasterViewport, ready: bool) -> PixelRegion {
-    const damage = redrawScene(use rasterizer, view scene, view previous, use frame, viewport, ready);
+function rememberScene(view scene: Scene, use previous: Scene) {
     const budget = new SceneBudget();
     (use budget).include(view scene);
     budget.resetScene(use previous);
     (use previous).append(view scene);
+}
+
+// Full covered pixels are safe to translate, including a one-pixel
+// crop at the right or bottom edge of the native client.
+function rasterViewportCovers(logical: i64, physical: i64, top: i64, bottom: i64) -> bool {
+    const covered = logical * top / bottom;
+    return physical <= covered && physical >= covered - 1;
+}
+
+function opaqueViewportColor(view scene: Scene, width: i64, height: i64) -> i64 {
+    if (scene.length() === 0 || scene.kind(0) !== SceneKind.FillRect
+        || scene.x(0) !== 0 || scene.y(0) !== 0 || scene.width(0) !== width * 65536
+        || scene.height(0) !== height * 65536) { return -1; }
+    const paint = scene.paint(0);
+    if (scene.paintKind(paint) !== PaintKind.Solid || scene.paintColor(paint) % 256 !== 255) { return -1; }
+    return scene.paintColor(paint);
+}
+
+function drawRetainingScene(use rasterizer: SceneRasterizer, view scene: Scene, use previous: Scene,
+    use frame: PixelFrame, viewport: RasterViewport, ready: bool) -> PixelRegion {
+    const damage = redrawScene(use rasterizer, view scene, view previous, use frame, viewport, ready);
+    rememberScene(view scene, use previous);
     return give damage;
 }
 
@@ -74,6 +95,7 @@ export class DemoSurface {
     frameDirty: bool;
     frameGeometryUnchanged: bool;
     scrollDamage: Option<ScrollDamage>;
+    viewportScrollRows: i64;
     cursorChanged: bool;
     frameBar: i64;
     frameInk: i64;
@@ -124,6 +146,7 @@ export class DemoSurface {
         self.frameDirty = true;
         self.frameGeometryUnchanged = false;
         self.scrollDamage = Option<ScrollDamage>.None;
+        self.viewportScrollRows = 0;
         self.cursorChanged = false;
         self.frameBar = colorRgba(34, 52, 72, 255);
         self.frameInk = colorRgba(250, 252, 251, 255);
@@ -538,15 +561,63 @@ export class DemoSurface {
         (use self.fonts).endLayoutFontFrame();
     }
 
-    method update(use self, view document: HtmlDocument, scrollPort: i64, tableChanged: bool,
+    method generatedContentCanPaint(view self, node: i64, target: CssSelectorTarget) -> bool {
+        const visibility = self.styles.targetPropertyValue(node, target, Bytes("visibility"));
+        if (visibility === Bytes("hidden") || visibility === Bytes("collapse")) { return false; }
+        const content = self.styles.targetPropertyValue(node, target, Bytes("content"));
+        return content !== Bytes("") && content !== Bytes("none") && content !== Bytes("normal");
+    }
+
+    method visibleFixedSubtree(view self, view document: HtmlDocument, anchor: i64) -> bool {
+        let node = anchor;
+        while (node >= 0) {
+            if (document.kind(node) === DomKind.Element) {
+                const visibility = self.styles.propertyValue(node, Bytes("visibility"));
+                // A boxless element can still own visible inline and generated content.
+                if (visibility !== Bytes("hidden") && visibility !== Bytes("collapse")
+                    || self.generatedContentCanPaint(node, CssSelectorTarget.Before)
+                    || self.generatedContentCanPaint(node, CssSelectorTarget.After)) { return true; }
+            }
+            node = document.nextWithin(anchor, node, true);
+        }
+        return false;
+    }
+
+    method viewportAnchorsTranslate(use self, view document: HtmlDocument, before: f64, after: f64) -> bool {
+        // A canvas background image lives in viewport coordinates.
+        const root = self.layout.snapshotPage().root;
+        const body = querySelector(view document, document.root(), Bytes("body"));
+        if (root < 0 || self.styles.propertyValue(root, Bytes("background-image")) !== Bytes("none")
+            || body >= 0 && self.styles.propertyValue(body, Bytes("background-image")) !== Bytes("none")) { return false; }
+        let node = 0;
+        while (node < document.count()) {
+            const box = self.layout.box(node);
+            if (box.kind !== WebBoxKind.None && box.viewportFixed
+                && self.visibleFixedSubtree(view document, node)) { return false; }
+            if (box.kind === WebBoxKind.Block && box.stickyIndex >= 0) {
+                const end = self.layout.viewportBox(view document, node);
+                (use self.layout).setViewportScrollOffset(0.0, before);
+                const start = self.layout.viewportBox(view document, node);
+                (use self.layout).setViewportScrollOffset(0.0, after);
+                if (start.x !== end.x || start.y - end.y !== after - before) { return false; }
+            }
+            node = node + 1;
+        }
+        return true;
+    }
+
+    method update(use self, view document: HtmlDocument, update: ScrollUpdate,
         scale: f64, chrome: i64, pixelWidth: i64, pixelHeight: i64) io {
+        self.viewportScrollRows = 0;
         self.frameGeometryUnchanged = true;
         self.scrollDamage = Option<ScrollDamage>.None;
-        let scope = scrollPort;
+        let scope = update.port;
+        let reuse = update.reuseViewport && !self.cursorChanged && self.cursor.node() < 0 && self.jumpTarget < 0;
         if (self.cursorChanged) { scope = -1; }
         self.cursorChanged = false;
         const contentRevision = document.layoutContentRevision();
         if (self.layoutDirty || self.revision !== document.styleRevision() || self.contentRevision !== contentRevision) {
+            reuse = false;
             scope = -1;
             const changes = (use self.tracker).restyleSheetForLayout(use self.styles, use self.cascade,
                 view document, view self.sources, self.width, false);
@@ -572,6 +643,7 @@ export class DemoSurface {
                     f64(self.nestedScroll.at(port + 2)));
                 const current = self.layout.scrollOffset(node);
                 if (previous.x !== current.x || previous.y !== current.y) {
+                    reuse = false;
                     self.frameGeometryUnchanged = false;
                     if (node === scope) { portMoved = true; }
                     else { scope = -1; }
@@ -586,7 +658,19 @@ export class DemoSurface {
                 self.frameGeometryUnchanged = false;
                 scope = -1;
             }
-            if ((portMoved || tableChanged) && scope >= 0) {
+            if (reuse && previousOffset.x === 0.0 && currentOffset.x === 0.0) {
+                const delta = currentOffset.y - previousOffset.y;
+                const pixels = delta * scale;
+                if (delta !== 0.0 && pixels > 0.0 - f64(pixelHeight) && pixels < f64(pixelHeight)) {
+                    const rows = fixedFormCoordinate(pixels) / 65536;
+                    const cssRows = fixedFormCoordinate(delta) / 65536;
+                    if (delta === f64(cssRows) && pixels === f64(rows)
+                        && (use self).viewportAnchorsTranslate(view document, previousOffset.y, currentOffset.y)) {
+                        self.viewportScrollRows = rows;
+                    }
+                }
+            }
+            if ((portMoved || update.tableChanged) && scope >= 0) {
                 self.scrollDamage = (view self).damageForScroll(view document, scope, scale, chrome, pixelWidth, pixelHeight);
             }
             (use self.scene).reset(1024, 1024, 1024, 256, 4096, 256);
@@ -623,7 +707,8 @@ export class DemoSurface {
     }
 
     public method visit(use self, view document: HtmlDocument) io {
-        (use self).update(view document, -1, false, 1.0, 0, self.width, self.height);
+        const request = ScrollUpdate { port: -1, tableChanged: false, reuseViewport: false };
+        (use self).update(view document, request, 1.0, 0, self.width, self.height);
     }
 
     public method visitTableScroll(use self, view document: HtmlDocument, tableChanged: bool, scaleTop: i64, scaleBottom: i64,
@@ -631,7 +716,14 @@ export class DemoSurface {
         // This path is paired with the catalog's clipped, fixed table and a
         // CSS-neutral scrollbar value. Other documents use the full scene.
         const port = querySelector(view document, document.root(), Bytes("#data-viewport"));
-        (use self).update(view document, port, tableChanged, f64(scaleTop) / f64(scaleBottom), chrome, pixelWidth, pixelHeight);
+        const request = ScrollUpdate { port: port, tableChanged: tableChanged, reuseViewport: false };
+        (use self).update(view document, request, f64(scaleTop) / f64(scaleBottom), chrome, pixelWidth, pixelHeight);
+    }
+
+    public method visitViewportScroll(use self, view document: HtmlDocument,
+        scaleTop: i64, scaleBottom: i64, pixelWidth: i64, pixelHeight: i64) io {
+        const request = ScrollUpdate { port: -1, tableChanged: false, reuseViewport: true };
+        (use self).update(view document, request, f64(scaleTop) / f64(scaleBottom), 0, pixelWidth, pixelHeight);
     }
 
     public method tableScrollComposed(view self) -> bool { return self.scrollDamage !== Option<ScrollDamage>.None; }
@@ -654,6 +746,31 @@ export class DemoSurface {
         scaleTop: i64, scaleBottom: i64, ready: bool) -> PixelRegion io {
         const viewport = RasterViewport { width: self.width, height: self.height, scaleTop: scaleTop, scaleBottom: scaleBottom };
         return drawRetainingScene(use self.rasterizer, view self.scene, use previous, use frame, viewport, ready);
+    }
+
+    public method redrawViewportScroll(use self, use frame: PixelFrame, use previous: Scene,
+        scaleTop: i64, scaleBottom: i64) -> bool io {
+        const delta = self.viewportScrollRows;
+        const width = frame.width();
+        const height = frame.height();
+        if (delta === 0 || frame.hasTextCaret() || self.scene.textCaretCommand() >= 0
+            || previous.textCaretCommand() >= 0 || !rasterViewportCovers(self.width, width, scaleTop, scaleBottom)
+            || !rasterViewportCovers(self.height, height, scaleTop, scaleBottom)) { return false; }
+        const color = opaqueViewportColor(view self.scene, self.width, self.height);
+        if (color < 0 || color !== opaqueViewportColor(view previous, self.width, self.height)) { return false; }
+        let top = 0;
+        let bottom = 0 - delta;
+        if (delta > 0) {
+            (use frame).moveRows(0, width, delta, 0, height - delta);
+            top = height - delta;
+            bottom = height;
+        } else {
+            (use frame).moveRows(0, width, 0, 0 - delta, height + delta);
+        }
+        const stripe = new PixelRegion(0, top, width, bottom);
+        (use self.rasterizer).drawRegion(view self.scene, use frame, self.width, self.height, scaleTop, scaleBottom, view stripe);
+        rememberScene(view self.scene, use previous);
+        return true;
     }
 
     method prepareFramed(use self, use chrome: WindowFrame) io {
