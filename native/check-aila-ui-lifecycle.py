@@ -84,9 +84,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cycles", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--max-private-growth-kib", type=int,
+                        help="Fail if Private_Dirty grows above this limit after warmup")
     args = parser.parse_args()
     if args.warmup < 1 or args.cycles < 1:
         parser.error("--cycles and --warmup must be positive")
+    if args.max_private_growth_kib is not None and args.max_private_growth_kib < 0:
+        parser.error("--max-private-growth-kib must be non-negative")
 
     parent = ROOT / "target/aila-ui-work"
     parent.mkdir(parents=True, exist_ok=True)
@@ -117,6 +121,12 @@ def main():
     for key in ("rss_kib", "pss_kib", "anonymous_kib", "private_dirty_kib"):
         peak = max(row[key] for row in measured)
         print(f"{key}: warmed {baseline[key]}, final {measured[-1][key]}, peak {peak}")
+    if args.max_private_growth_kib is not None:
+        peak = max(row["private_dirty_kib"] for row in measured)
+        growth = max(0, peak - baseline["private_dirty_kib"])
+        if growth > args.max_private_growth_kib:
+            raise SystemExit(f"Private_Dirty grew {growth} KiB after warmup. Limit {args.max_private_growth_kib} KiB")
+        print(f"PASS Private_Dirty peak growth {growth} KiB, limit {args.max_private_growth_kib} KiB")
 
 
 if __name__ == "__main__":
