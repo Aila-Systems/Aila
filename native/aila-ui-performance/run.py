@@ -120,6 +120,7 @@ def arguments():
                                      description="Measure correctly displayed catalog frames in isolated GTK and Chromium windows.")
     parser.add_argument("--ref", help="Build and use a Git snapshot instead of the working tree")
     parser.add_argument("--host", choices=("both", "gtk", "browser"), default="both")
+    parser.add_argument("--launch", action="store_true", help="Measure fresh and repeat catalogue process launches only")
     parser.add_argument("--samples", type=positive_int, default=5, help="timed trials per scenario, default 5")
     parser.add_argument("--scale", type=int, choices=(100, 150, 200), default=200,
                         help="physical output scale for the same catalog, default 200")
@@ -131,6 +132,8 @@ def arguments():
     args = parser.parse_args()
     if args.host == "browser" and (args.gtk_program or args.reference):
         parser.error("--gtk-program and --reference apply to GTK")
+    if args.launch and args.reference:
+        parser.error("--launch calibrates its own initial-frame images and cannot use --reference")
     for field in ("gtk_program", "reference"):
         path = getattr(args, field)
         if path:
@@ -157,7 +160,7 @@ def main():
         "gtk_program": str(gtk_program) if args.host != "browser" else None,
         "server": str(server) if args.host != "gtk" else None, "wasm": str(wasm) if wasm else None,
         "reference": str(args.reference) if args.reference else None, "browser": args.browser,
-        "scale": scale, "output_physical": output,
+        "scale": scale, "output_physical": output, "launch": args.launch,
     }
     config_path = work / "run.json"
     config_path.write_text(json.dumps(config, indent=2) + "\n")

@@ -6,7 +6,9 @@ import math
 import os
 from pathlib import Path
 import re
+import select
 import signal
+import statistics
 import subprocess
 import sys
 import time
@@ -58,9 +60,11 @@ def window(title):
 
 
 @contextmanager
-def process(args, log, **kwargs):
+def process(args, log, *, capture_stdout=False, **kwargs):
     with log.open("wb") as stream:
-        child = subprocess.Popen(args, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True, **kwargs)
+        stdout = subprocess.PIPE if capture_stdout else stream
+        stderr = stream if capture_stdout else subprocess.STDOUT
+        child = subprocess.Popen(args, stdout=stdout, stderr=stderr, start_new_session=True, **kwargs)
         try:
             yield child
         finally:
@@ -784,26 +788,243 @@ def load_browser_helpers():
     return helpers
 
 
+def catalog_url(log):
+    match = re.search(r"^http://127\.0\.0\.1:[0-9]+/$", log.read_text(), re.M)
+    return match.group() if match else None
+
+
+def browser_args(bench, config, url, profile):
+    return [config["browser"], "--ozone-platform=x11", f"--force-device-scale-factor={bench.scale:g}",
+            "--no-proxy-server", "--no-first-run", "--disable-background-networking",
+            "--remote-debugging-port=0", f"--user-data-dir={profile}", f"--app={url}"]
+
+
 def run_browser(bench, config):
     helpers = load_browser_helpers()
     server_log = bench.output / "server.log"
     with process([config["server"], "--web", config["wasm"]], server_log, cwd=config["source"]):
-        def local_url():
-            match = re.search(r"^http://127\.0\.0\.1:[0-9]+/$", server_log.read_text(), re.M)
-            return match.group() if match else None
-
-        url = wait_for(local_url, "local catalog URL")
+        url = wait_for(lambda: catalog_url(server_log), "local catalog URL")
         profile = bench.output / "chromium-profile"
         chrome = bench.output / "chromium.log"
-        command_line = [
-            config["browser"], "--ozone-platform=x11", f"--force-device-scale-factor={bench.scale:g}",
-            "--no-proxy-server", "--no-first-run", "--disable-background-networking",
-            "--remote-debugging-port=0", f"--user-data-dir={profile}", f"--app={url}",
-        ]
-        with process(command_line, chrome) as app, closing(helpers.debug_socket(profile)) as socket:
+        with process(browser_args(bench, config, url, profile), chrome) as app, closing(helpers.debug_socket(profile)) as socket:
             page = helpers.DevTools(socket)
             page.expect("true", "document.documentElement.dataset.ailaReady")
             return bench.measure_host(app, "browser", chrome, config["samples"], page)
+
+
+@contextmanager
+def catalogue_listener(config, log):
+    started = time.monotonic()
+    with process([config["server"], "--web", config["wasm"]], log,
+                 capture_stdout=True, cwd=config["source"]) as server, server.stdout:
+        readable, _, _ = select.select([server.stdout], [], [], 10)
+        if not readable:
+            raise RuntimeError(f"Timeout waiting for catalog listener, see {log}")
+        url = server.stdout.readline().decode("ascii").strip()
+        ready_ms = (time.monotonic() - started) * 1000
+        if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/", url):
+            raise RuntimeError(f"Invalid catalog listener announcement {url!r}, see {log}")
+        yield url, ready_ms
+
+
+def initial_frame(bench, geometry):
+    x, y, width, height = geometry
+    x, y = bench.coords(x, y)
+    return bench.outer.image(x, y, width, height)
+
+
+def catalogue_launch(bench, config, host, name, reference=None, url=None, profile=None, browser_size=(680, 740)):
+    wait_for(lambda: not window("Aila UI"), "previous catalog window to close")
+    bench.outer.pointer(*bench.coords(bench.output_size[0] - 4, bench.output_size[1] - 4))
+    log = bench.output / f"{name}.log"
+    environment = None
+    if host == "gtk":
+        window_mode = "--window-150" if bench.scale == 1.5 else "--window"
+        args = [config["gtk_program"], window_mode]
+        environment = dict(os.environ, GDK_BACKEND="x11", GDK_SCALE=str(int(bench.scale)), AILA_GUI_TRACE_PRESENT="1")
+    else:
+        (profile / "DevToolsActivePort").unlink(missing_ok=True)
+        args = browser_args(bench, config, url, profile) + [
+            f"--window-size={browser_size[0]},{browser_size[1]}", "--window-position=64,64",
+        ]
+    boxes = tuple(bench.pixels(*box) for box in ((12.5, 14, 125, 29), (21, 154.5, 180, 64), (369, 556, 56, 45)))
+    if reference is not None:
+        expected = reference.tobytes()
+        probes = tuple(reference.crop((x, y, x + w, y + h)).tobytes() for x, y, w, h in boxes)
+
+    def size():
+        candidate = bench.inner.geometry(wid)
+        x, y, w, h = candidate
+        if not (x >= 0 and y >= 0 and x + w <= bench.output_size[0] and y + h <= bench.output_size[1]):
+            return None
+        return candidate
+
+    def title_window():
+        if app.poll() is not None:
+            raise RuntimeError(f"{name} exited with {app.returncode}, see {log}")
+        return window("Aila UI")
+
+    def matches():
+        candidate = size()
+        if candidate is None or candidate[2:] != reference.size:
+            return None
+        if not all(bench.patch(candidate, box).tobytes() == wanted for box, wanted in zip(boxes, probes)):
+            return None
+        image = initial_frame(bench, candidate)
+        if image.tobytes() == expected:
+            return candidate, image
+        return None
+
+    start = time.monotonic()
+    with process(args, log, cwd=config["source"], env=environment) as app:
+        spawned = time.monotonic()
+        wid = wait_for(title_window, f"{name} visible Aila UI window", interval=.005)
+        titled = time.monotonic()
+        geometry = wait_for(size, f"{name} visible client geometry")
+        if reference is not None:
+            try:
+                geometry, frame = wait_for(matches, f"{name} initial catalog pixels", interval=.005)
+            except RuntimeError as error:
+                if current := size():
+                    initial_frame(bench, current).save(bench.output / f"{name}-mismatch.png")
+                raise RuntimeError(f"{error}. Observed geometry {size()}, expected {reference.size}, see {log}") from error
+            visible = time.monotonic()
+            resources = proc_data(app.pid, host == "browser")
+
+        if host == "gtk":
+            def presented():
+                dimensions = f"AILA_GUI_PRESENT {geometry[2]} {geometry[3]}"
+                return dimensions in log.read_text().splitlines()
+            wait_for(presented, f"{name} native catalog presentation")
+        else:
+            helpers = load_browser_helpers()
+            with closing(helpers.debug_socket(profile)) as socket:
+                page = helpers.DevTools(socket)
+                page.expect(True, "document.readyState === 'complete' && document.documentElement.dataset.ailaReady === 'true'"
+                            " && document.getElementById('command-result')?.dataset.ailaState === '0'")
+                wait_for_browser_viewport(page, geometry, name, bench.scale)
+        verified = time.monotonic()
+        if reference is None:
+            def complete_frame():
+                candidate = size()
+                if candidate is None or candidate[2:] != geometry[2:]:
+                    return None
+                for box in boxes:
+                    darkest, lightest = bench.patch(candidate, box).convert("L").getextrema()
+                    if darkest >= 150 or lightest <= 210:
+                        return None
+                return initial_frame(bench, candidate)
+            previous = None
+            unchanged_since = None
+
+            def stable_frame():
+                nonlocal previous, unchanged_since
+                current = complete_frame()
+                if current is None:
+                    previous = None
+                    return None
+                pixels = current.tobytes()
+                now = time.monotonic()
+                if pixels != previous:
+                    previous = pixels
+                    unchanged_since = now
+                    return None
+                return current if now - unchanged_since >= .10 else None
+
+            try:
+                frame = wait_for(stable_frame, f"{name} stable title, controls and navigation")
+            except RuntimeError as error:
+                if current := size():
+                    initial_frame(bench, current).save(bench.output / f"{name}-mismatch.png")
+                raise RuntimeError(f"{error}. Observed geometry {size()}, see {log}") from error
+            frame.save(bench.output / f"{name}.png")
+            return frame, geometry
+        frame.save(bench.output / f"{name}.png")
+        return {"ms": (visible - start) * 1000, "spawn_ms": (spawned - start) * 1000,
+                "catalog_window_ms": (titled - start) * 1000, "verified_ms": (verified - start) * 1000,
+                "geometry": geometry, "cpu_ms": resources["cpu_s"] * 1000, "rss_mib": resources["rss_mib"],
+                "image": f"{name}.png", "log": log.name}
+
+
+def measure_launches(bench, config):
+    hosts = [host for host in ("gtk", "browser") if config["host"] in (host, "both")]
+    result = {"status": "partial", "scale": bench.scale, "requested_samples": config["samples"],
+              "timed_interval": "before process creation to reference-matched visible client pixels",
+              "fresh": "new GUI process and browser profile after untimed calibration, OS caches retained",
+              "repeat": "new GUI process after first launch, reusing Chromium profile and running server",
+              "server_ready": "before process creation to validated listener URL on stdout",
+              "hosts": {host: {"fresh": [], "repeat": []} for host in hosts}}
+    destination = bench.output / "launch.json"
+
+    def save():
+        destination.write_text(json.dumps(result, indent=2) + "\n")
+
+    references = {}
+    browser_size = (680, 740)
+    save()
+    for host in hosts:
+        entry = result["hosts"][host]
+        entry["reference"] = f"{host}-launch-reference.png"
+        if host == "gtk":
+            references[host], entry["initial_geometry"] = catalogue_launch(bench, config, host, "gtk-launch-reference")
+        else:
+            log = bench.output / "browser-launch-reference-server.log"
+            with catalogue_listener(config, log) as (url, _):
+                wanted = references["gtk"].size if "gtk" in references else bench.pixels(680, 740)
+                for attempt in range(3):
+                    profile = bench.output / f"launch-browser-reference-{attempt}"
+                    references[host], entry["initial_geometry"] = catalogue_launch(bench, config, host,
+                        "browser-launch-reference", url=url, profile=profile, browser_size=browser_size)
+                    if references[host].size == wanted or attempt == 2:
+                        break
+                    browser_size = tuple(round(requested * target / actual)
+                                         for requested, target, actual in zip(browser_size, wanted, references[host].size))
+                entry["requested_window_size"] = browser_size
+        save()
+
+    if len(hosts) == 2:
+        widths = [references[host].size[0] for host in hosts]
+        result["same_client_width"] = widths[0] == widths[1]
+        result["same_client_size"] = references["gtk"].size == references["browser"].size
+
+    for trial in range(1, config["samples"] + 1):
+        for host in hosts if trial % 2 else reversed(hosts):
+            entry = result["hosts"][host]
+            if host == "gtk":
+                for mode in ("fresh", "repeat"):
+                    entry[mode].append(catalogue_launch(bench, config, host, f"gtk-launch-{trial}-{mode}", references[host]))
+            else:
+                log = bench.output / f"browser-launch-{trial}-server.log"
+                with catalogue_listener(config, log) as (url, ready_ms):
+                    entry.setdefault("server_ready_ms", []).append(ready_ms)
+                    profile = bench.output / f"launch-browser-profile-{trial}"
+                    for mode in ("fresh", "repeat"):
+                        entry[mode].append(catalogue_launch(bench, config, host, f"browser-launch-{trial}-{mode}",
+                            references[host], url, profile, browser_size))
+            save()
+    distributions = {}
+    for host, entry in result["hosts"].items():
+        distributions[host] = {}
+        for mode in ("fresh", "repeat"):
+            latencies = sorted(sample["ms"] for sample in entry[mode])
+            p50 = statistics.median(latencies)
+            p95 = latencies[math.ceil(.95 * len(latencies)) - 1]
+            distributions[host][mode] = (p50, p95)
+            print(f"{host} {mode} visible p50/p95 {p50:.1f}/{p95:.1f} ms", flush=True)
+    if len(hosts) == 2:
+        result["comparison"] = {}
+        for mode in ("fresh", "repeat"):
+            p50, p95 = distributions["gtk"][mode]
+            browser_p50, browser_p95 = distributions["browser"][mode]
+            bounds = (.85 * browser_p50, .85 * browser_p95)
+            verdict = "INVALID"
+            if result["same_client_size"]:
+                verdict = "PASS" if p50 <= bounds[0] and p95 <= bounds[1] else "FAIL"
+            result["comparison"][mode] = {"status": verdict, "gtk_ms": (p50, p95), "limit_ms": bounds}
+            print(f"launch {mode} {verdict} {p50:.1f}/{p95:.1f} ms, limits {bounds[0]:.1f}/{bounds[1]:.1f}", flush=True)
+    result["status"] = "complete"
+    save()
+    return result
 
 
 def main():
@@ -811,6 +1032,11 @@ def main():
     output = Path(config["output"])
     reference = Path(config["reference"]) if config["reference"] else None
     bench = Bench(output, reference, config.get("scale", 2))
+    if config.get("launch"):
+        measure_launches(bench, config)
+        print("PASS verified visible catalog launches for all requested hosts", flush=True)
+        (output / "complete").touch()
+        return
     gtk_result = None
     if config["host"] in ("gtk", "both"):
         log = output / "gtk.trace"
