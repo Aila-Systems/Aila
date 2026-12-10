@@ -285,6 +285,8 @@ class Bench:
 
         def restored_pixels():
             geometry = self.inner.geometry(wid)
+            if geometry[2:] != initial[2:]:
+                return None
             return tuple(self.patch(geometry, box).tobytes() for box in boxes)
 
         if page is None:
@@ -292,7 +294,7 @@ class Bench:
         else:
             wait_for_browser_viewport(page, initial, "initial", self.scale)
         time.sleep(.20)
-        initial_frame = restored_pixels()
+        initial_frame = wait_for(restored_pixels, f"{host} initial pixels")
         self.inner.maximize(wid)
         geometry = wait_for(lambda: self.maximized_geometry(wid), f"{host} maximize")
         if page is None:
@@ -329,16 +331,12 @@ class Bench:
         else:
             expected = capture()
         samples = []
+        restore_samples = []
         for _ in range(count):
             previous = presentations() if page is None else 0
-            self.inner.maximize(wid, False)
-            wait_for(lambda: self.inner.geometry(wid)[2:] == initial[2:], f"{host} restored geometry")
-            if page is None:
-                wait_for(lambda: presentations() > previous, "new GTK restored presentation")
-            else:
-                wait_for_browser_viewport(page, initial, "restored", self.scale)
             try:
-                wait_for(lambda: restored_pixels() == initial_frame, f"{host} restored pixels")
+                restore_samples.append(self.measure(app, host == "browser", lambda: self.inner.maximize(wid, False),
+                                                    restored_pixels, lambda image: image == initial_frame, None))
             except RuntimeError:
                 self.capture(wid, f"{host}-restore-failure")
                 for index, (box, pixels) in enumerate(zip(boxes, initial_frame)):
@@ -347,13 +345,17 @@ class Bench:
                 if page is not None:
                     print(host, "restored CSS viewport", page.evaluate("[innerWidth, innerHeight, devicePixelRatio]"), flush=True)
                 raise
+            if page is None:
+                wait_for(lambda: presentations() > previous, "new GTK restored presentation")
+            else:
+                wait_for_browser_viewport(page, initial, "restored", self.scale)
             before = capture()
             assert before != expected, (host, "restore kept the maximized pixels")
             samples.append(self.measure(app, host == "browser", lambda: self.inner.maximize(wid),
                                         capture, lambda image: image == expected, before))
             assert self.inner.geometry(wid) == geometry
             time.sleep(.35)
-        return samples, geometry, row_top
+        return samples, restore_samples, geometry, row_top
 
     def click_at(self, wid, x, y):
         self.move(wid, x, y)
@@ -613,7 +615,7 @@ class Bench:
         wid = wait_for(lambda: window("Aila UI"), f"{host} window")
         self.start_window(wid)
         initial_geometry = self.inner.geometry(wid)
-        resized, geometry, row_top = self.maximize_samples(app, host, wid, count, logfile, page)
+        resized, restored, geometry, row_top = self.maximize_samples(app, host, wid, count, logfile, page)
         self.capture(wid, f"{host}-maximized")
         if page is not None:
             page.call("Performance.enable")
@@ -626,9 +628,10 @@ class Bench:
             result[key] = value
             destination.write_text(json.dumps(result, indent=2))
 
-        store("maximize", resized)
+        store("restore", restored)
         print(host, "maximized", initial_geometry, geometry, "idle", rest, flush=True)
         print(host, "maximize", [round(sample["ms"], 1) for sample in resized], flush=True)
+        print(host, "restore", [round(sample["ms"], 1) for sample in restored], flush=True)
         clicked = self.click_samples(app, host, wid, geometry, count, page)
         store("command", clicked)
         print(host, "command", [round(sample["ms"], 1) for sample in clicked], flush=True)

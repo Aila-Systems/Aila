@@ -6,8 +6,8 @@ from pathlib import Path
 import statistics
 
 
-CASES = ("maximize", "command", "table-click", "wheel", "wheel-burst")
-INTERACTION_CASES = ("popup-open", "popup-close")
+CASES = ("maximize", "restore", "command", "table-click", "wheel", "wheel-burst", "popup-open", "popup-close")
+OPTIONAL_CASES = ("restore", "popup-open", "popup-close")
 
 
 def summary(entry):
@@ -17,7 +17,7 @@ def summary(entry):
 
 def duplex(paths):
     entries = [(name, json.loads(path.read_text())) for name, path in paths]
-    cases = CASES + tuple(case for case in INTERACTION_CASES if any(case in entry for _, entry in entries))
+    cases = tuple(case for case in CASES if case not in OPTIONAL_CASES or any(case in entry for _, entry in entries))
     scales = {entry.get("scale", 2) for _, entry in entries}
     if len(scales) != 1:
         raise SystemExit(f"Cannot compare runs with different scales: {sorted(scales)}")
