@@ -36,6 +36,9 @@ function disposeQueue(use queue: JobQueue) {
 
 record PaintInteraction { focusRevision: i64; focus: i64; hover: i64; active: i64; indicator: bool; }
 record ScrollbarValue { node: i64; generation: i64; contentRevision: i64; position: i64; }
+record PaintUpdate { damage: bool; tableChanged: bool; }
+
+function fullPaintUpdate() -> PaintUpdate { return PaintUpdate { damage: false, tableChanged: false }; }
 
 function noScrollbarValue() -> ScrollbarValue {
     return ScrollbarValue { node: -1, generation: 0, contentRevision: 0, position: 0 };
@@ -140,6 +143,16 @@ function canRetainPaint(previous: PaintKey, next: PaintKey, value: ScrollbarValu
     return samePaintKey(previous, next) || advancesPaintStyle(previous, next) || advancesScrollbar(previous, next, value);
 }
 
+function advancesTableWindow(previous: PaintKey, next: PaintKey, value: ScrollbarValue) -> bool {
+    return value.node >= 0 && value.generation > 0 && value.position >= 0 && value.contentRevision === next.contentRevision
+        && previous.contentRevision > 0 && next.contentRevision > previous.contentRevision && next.revision > previous.revision
+        && samePaintViewport(previous, next);
+}
+
+function canAttemptRetainedPaint(previous: PaintKey, next: PaintKey, value: ScrollbarValue) -> bool {
+    return canRetainPaint(previous, next, value) || advancesTableWindow(previous, next, value);
+}
+
 function samePaintInteraction(left: PaintInteraction, right: PaintInteraction) -> bool {
     return left.focusRevision === right.focusRevision && left.focus === right.focus && left.hover === right.hover
         && left.active === right.active && left.indicator === right.indicator;
@@ -159,11 +172,22 @@ function readJobDocument(use input: LayoutInputReader, job: PaintJob) -> HtmlDoc
     return give document;
 }
 
+function sameLayoutIdentity(view previous: WorkerLayoutIdentity, view next: WorkerLayoutIdentity) -> bool {
+    if (previous.epoch() !== next.epoch() || previous.slotCount() !== next.slotCount()) { return false; }
+    let node = 0;
+    while (node < previous.slotCount()) {
+        if (previous.generation(node) !== next.generation(node)) { return false; }
+        node = node + 1;
+    }
+    return true;
+}
+
 class CatalogPaint {
     key: PaintKey;
     document: HtmlDocument;
     identity: WorkerLayoutIdentity;
     surface: DemoSurface;
+    css: Bytes;
     chrome: WindowFrame;
     pixels: PixelFrame;
     previousScene: Scene;
@@ -187,6 +211,7 @@ class CatalogPaint {
         const surface = new DemoSurface(css, document.count(), job.width, job.height);
         (use surface).attachFrameFonts(job.fontRequests, job.fontReplies);
         self.surface = give surface;
+        self.css = css;
         self.document = give document;
         const frame = new WindowFrame(chrome.title, job.width, chrome.height);
         if (chrome.height !== 0) {
@@ -210,25 +235,46 @@ class CatalogPaint {
         self.geometry = Buffer.bytes(geometryCapacity());
     }
 
-    public method checkRetained(use self, job: PaintJob, key: PaintKey) -> bool io {
-        if (job.input !== 0 || !canRetainPaint(self.key, key, job.scrollbar)
-            || !(use self.surface).retainedFontsAreCurrent()) {
-            throw -116;
+    method readTableWindow(use self, job: PaintJob) io {
+        const input = new LayoutInputReader(job.input, frameTimeout(), job.domBytes);
+        const next = readJobDocument(use input, job);
+        const css = (use input).readCss(job.cssBytes, layoutInputDomCapacity());
+        const generations = (use input).readIdentity(job.identityBytes, job.epoch, job.snapshotRevision, next.count());
+        const identity = new WorkerLayoutIdentity(job.epoch, job.revision, next.count(), generations);
+        if (css !== self.css || !sameLayoutIdentity(view self.identity, view identity)
+            || job.scrollbar.node >= identity.slotCount() || identity.generation(job.scrollbar.node) !== job.scrollbar.generation
+            || !(use self.surface).adoptTableWindow(view self.document, view next, job.scrollbar.node)) { throw -116; }
+        self.identity = give identity;
+        self.document = give next;
+    }
+
+    public method checkRetained(use self, job: PaintJob, key: PaintKey) -> PaintUpdate io {
+        if (!(use self.surface).retainedFontsAreCurrent()) { throw -116; }
+        const stableInteraction = samePaintInteraction(self.interaction, job.interaction);
+        const tableChanged = job.input !== 0;
+        let scrollbarOnly = false;
+        if (tableChanged) {
+            if (!stableInteraction || !advancesTableWindow(self.key, key, job.scrollbar)) { throw -116; }
+            (use self).readTableWindow(job);
+        } else {
+            if (!canRetainPaint(self.key, key, job.scrollbar)) { throw -116; }
+            scrollbarOnly = advancesScrollbar(self.key, key, job.scrollbar);
         }
-        const scrollbarOnly = advancesScrollbar(self.key, key, job.scrollbar);
         if (scrollbarOnly) {
             const value = job.scrollbar;
             if (!(use self.surface).applyScrollbarPosition(use self.document, value.node, value.generation, value.position)) {
                 throw -116;
             }
         }
-        const canDamageScroll = scrollbarOnly && !job.gpu && job.base > 0 && job.base === self.pixelRequest
-            && samePaintInteraction(self.interaction, job.interaction);
-        syncJobInteraction(use self.document, job);
-        (use self.identity).advanceRevision(job.revision);
+        const canDamageScroll = (scrollbarOnly || tableChanged) && !job.gpu && job.base > 0 && job.base === self.pixelRequest
+            && stableInteraction;
+        if (!tableChanged) {
+            syncJobInteraction(use self.document, job);
+            (use self.identity).advanceRevision(job.revision);
+        }
         self.interaction = job.interaction;
         self.key = key;
-        return canDamageScroll;
+        return PaintUpdate { damage: canDamageScroll, tableChanged: tableChanged };
     }
 
     method redrawCpu(use self, framed: bool, job: PaintJob) -> PixelRegion io {
@@ -268,13 +314,13 @@ class CatalogPaint {
         return (use self.surface).writeFrame(use self.cpuWriter, use output, use self.pixels, view self.identity, job.request);
     }
 
-    public method draw(use self, job: PaintJob, use packet: Buffer<Byte>, scrollOnly: bool) -> Publication io {
+    public method draw(use self, job: PaintJob, use packet: Buffer<Byte>, update: PaintUpdate) -> Publication io {
         (use self.surface).unpackFrameState(use packet, surfaceOffset());
         const framed = self.key.chrome.height !== 0;
-        if (scrollOnly) {
+        if (update.damage) {
             let chromeOffset = 0;
             if (framed) { chromeOffset = self.chrome.contentOffset(); }
-            (use self.surface).visitTableScroll(view self.document, job.scaleTop, job.scaleBottom,
+            (use self.surface).visitTableScroll(view self.document, update.tableChanged, job.scaleTop, job.scaleBottom,
                 chromeOffset, job.pixelWidth, job.pixelHeight);
         } else { (use self.surface).visit(view self.document); }
         const output = new WebPaintTransferWriter(job.output, job.outputLimit);
@@ -293,8 +339,8 @@ class CatalogPaint {
         }
         let geometryBytes = 0;
         let scroll = noScrollOffsetPatch();
-        const sameGeometry = self.patchWritten && job.base === self.lastGeometryRequest;
-        if (sameGeometry && scrollOnly) {
+        const sameGeometry = !update.tableChanged && self.patchWritten && job.base === self.lastGeometryRequest;
+        if (sameGeometry && update.damage) {
             match self.surface.tableScrollPosition() {
                 Some(position) { scroll = ScrollOffsetPatch { slot: position.slot, x: position.x, y: position.y }; }
                 None {}
@@ -344,7 +390,7 @@ function paintTask(bootstrap: i64) -> i64 {
     try {
         const chrome = readChrome(use packet, received);
         const paint = new CatalogPaint(job, chrome, false);
-        result = (use paint).draw(job, use packet, false);
+        result = (use paint).draw(job, use packet, fullPaintUpdate());
     } catch (error) { result = failedPublication(error); }
     completePaint(job, result);
     return result.frameBytes;
@@ -371,7 +417,7 @@ export function retainedCatalogTask(bootstrap: i64) -> i64 {
     try {
         const chrome = readChrome(use packet, received);
         const paint = new CatalogPaint(first, chrome, true);
-        const result = (use paint).draw(first, use packet, false);
+        const result = (use paint).draw(first, use packet, fullPaintUpdate());
         completePaint(first, result);
         completed = true;
         let frames = 1;
@@ -382,8 +428,8 @@ export function retainedCatalogTask(bootstrap: i64) -> i64 {
             let next = failedPublication(-5);
             try {
                 const nextKey = paintKey(job, readChrome(use packet, received));
-                const scrollOnly = (use paint).checkRetained(job, nextKey);
-                next = (use paint).draw(job, use packet, scrollOnly);
+                const update = (use paint).checkRetained(job, nextKey);
+                next = (use paint).draw(job, use packet, update);
             } catch (error) { next = failedPublication(error); }
             completePaint(job, next);
             if (next.frameBytes < 0) { return 0; }
@@ -722,12 +768,12 @@ class CatalogFrameWorker {
         self.retryOneShot = false;
         clearBuffer(use self.result);
         const key = (view self).currentKey();
-        if (self.retainedFrames > 0 && !canRetainPaint(self.retainedKey, key, self.scrollbar)) {
+        if (self.retainedFrames > 0 && !canAttemptRetainedPaint(self.retainedKey, key, self.scrollbar)) {
             self.retentionRenewal = true;
         }
         // A single publication can be a transient resize or document state.
         // Wait for a compatible request before keeping its buffers alive.
-        const keep = self.retainedFrames > 0 || canRetainPaint(self.acceptedKey, key, self.scrollbar);
+        const keep = self.retainedFrames > 0 || canAttemptRetainedPaint(self.acceptedKey, key, self.scrollbar);
         let frameBytes = 0;
         if (self.retentionActive && !self.retentionRenewal && keep) {
             frameBytes = (use self).drawRetained(id, output, limit, gpu, key);
