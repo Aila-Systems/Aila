@@ -37,13 +37,27 @@ function disposeQueue(use queue: JobQueue) {
 
 record PaintInteraction { focusRevision: i64; focus: i64; hover: i64; active: i64; indicator: bool; }
 record ScrollbarValue { node: i64; generation: i64; contentRevision: i64; position: i64; }
-record PresentationEdit { node: i64; generation: i64; contentRevision: i64; value: Bytes; visibility: bool; }
+enum PresentationKind { Text, Visibility, TableSummary }
+record PresentationEdit { node: i64; generation: i64; contentRevision: i64; value: Bytes; kind: PresentationKind; }
 record PaintUpdate { damage: bool; tableChanged: bool; textChanged: bool; }
 
 function fullPaintUpdate() -> PaintUpdate { return PaintUpdate { damage: false, tableChanged: false, textChanged: false }; }
 
 function noPresentationEdit() -> PresentationEdit {
-    return PresentationEdit { node: -1, generation: 0, contentRevision: 0, value: Bytes(""), visibility: false };
+    return PresentationEdit { node: -1, generation: 0, contentRevision: 0, value: Bytes(""), kind: PresentationKind.Text };
+}
+
+function presentationKind(number: i64) -> PresentationKind {
+    if (number === 0) { return PresentationKind.Text; }
+    if (number === 1) { return PresentationKind.Visibility; }
+    if (number === 2) { return PresentationKind.TableSummary; }
+    throw -74;
+}
+
+function presentationNumber(kind: PresentationKind) -> i64 {
+    if (kind === PresentationKind.Text) { return 0; }
+    if (kind === PresentationKind.Visibility) { return 1; }
+    return 2;
 }
 
 function noScrollbarValue() -> ScrollbarValue {
@@ -70,13 +84,12 @@ function readPaintJob(use packet: Buffer<Byte>) -> PaintJob {
     const node = bufferI64(use packet, 248);
     const generation = bufferI64(use packet, 256);
     const length = bufferI64(use packet, 264);
-    const visibility = bufferI64(use packet, 272);
+    const kind = presentationKind(bufferI64(use packet, 272));
     const title = bufferI64(use packet, chromeOffset() + 16);
     if (title < 0 || title > titleCapacity() || length < 0 || length > presentationCapacity()
-        || visibility < 0 || visibility > 1
         || titleOffset() + title + length !== bufferLength(use packet)) { throw -74; }
     const presentation = PresentationEdit { node: node, generation: generation, contentRevision: bufferI64(use packet, 128),
-        value: bufferBytes(use packet, titleOffset() + title, length), visibility: visibility === 1 };
+        value: bufferBytes(use packet, titleOffset() + title, length), kind: kind };
     return PaintJob { input: bufferI64(use packet, 0), domBytes: bufferI64(use packet, 8),
         cssBytes: bufferI64(use packet, 16), identityBytes: bufferI64(use packet, 24), epoch: bufferI64(use packet, 32),
         revision: revision, contentRevision: bufferI64(use packet, 128), snapshotRevision: bufferI64(use packet, 168),
@@ -159,23 +172,29 @@ function canRetainPaint(previous: PaintKey, next: PaintKey, value: ScrollbarValu
     return samePaintKey(previous, next) || advancesPaintStyle(previous, next) || advancesScrollbar(previous, next, value);
 }
 
-function advancesTableWindow(previous: PaintKey, next: PaintKey, value: ScrollbarValue) -> bool {
-    return value.node >= 0 && value.generation > 0 && value.position >= 0 && value.contentRevision === next.contentRevision
-        && previous.contentRevision > 0 && next.contentRevision > previous.contentRevision && next.revision > previous.revision
+function hasSummaryEdit(edit: PresentationEdit, revision: i64) -> bool {
+    return edit.kind === PresentationKind.TableSummary && edit.node >= 0 && edit.generation > 0
+        && edit.contentRevision === revision && byteLength(edit.value) > 0;
+}
+
+function advancesTableWindow(previous: PaintKey, next: PaintKey, value: ScrollbarValue, edit: PresentationEdit) -> bool {
+    const scrollbar = value.node >= 0 && value.generation > 0 && value.position >= 0 && value.contentRevision === next.contentRevision;
+    return (scrollbar || hasSummaryEdit(edit, next.contentRevision)) && previous.contentRevision > 0
+        && next.contentRevision > previous.contentRevision && next.revision > previous.revision
         && samePaintViewport(previous, next);
 }
 
-function presentationRevisions(edit: PresentationEdit) -> i64 { return 2 - i64(edit.visibility); }
+function presentationRevisions(edit: PresentationEdit) -> i64 { return 2 - i64(edit.kind === PresentationKind.Visibility); }
 
 function advancesPresentation(previous: PaintKey, next: PaintKey, edit: PresentationEdit) -> bool {
     const revisions = presentationRevisions(edit);
-    return edit.node >= 0 && edit.generation > 0 && edit.contentRevision === next.contentRevision
+    return edit.kind !== PresentationKind.TableSummary && edit.node >= 0 && edit.generation > 0 && edit.contentRevision === next.contentRevision
         && byteLength(edit.value) > 0 && previous.contentRevision > 0 && previous.contentRevision + revisions === next.contentRevision
         && next.revision >= previous.revision + revisions && samePaintViewport(previous, next);
 }
 
 function canAttemptRetainedPaint(previous: PaintKey, next: PaintKey, value: ScrollbarValue, edit: PresentationEdit) -> bool {
-    return canRetainPaint(previous, next, value) || advancesTableWindow(previous, next, value) || advancesPresentation(previous, next, edit);
+    return canRetainPaint(previous, next, value) || advancesTableWindow(previous, next, value, edit) || advancesPresentation(previous, next, edit);
 }
 
 function samePaintInteraction(left: PaintInteraction, right: PaintInteraction) -> bool {
@@ -260,15 +279,31 @@ class CatalogPaint {
         self.geometry = Buffer.bytes(geometryCapacity());
     }
 
-    method readTableWindow(use self, job: PaintJob) io {
+    method readTableWindow(use self, job: PaintJob, summaryChanged: bool) io {
         const input = new LayoutInputReader(job.input, frameTimeout(), job.domBytes);
         const next = readJobDocument(use input, job);
         const css = (use input).readCss(job.cssBytes, layoutInputDomCapacity());
         const generations = (use input).readIdentity(job.identityBytes, job.epoch, job.snapshotRevision, next.count());
         const identity = new WorkerLayoutIdentity(job.epoch, job.revision, next.count(), generations);
-        if (css !== self.css || !sameLayoutIdentity(view self.identity, view identity)
-            || job.scrollbar.node >= identity.slotCount() || identity.generation(job.scrollbar.node) !== job.scrollbar.generation
-            || !(use self.surface).adoptTableWindow(view self.document, view next, job.scrollbar.node)) { throw -116; }
+        if (css !== self.css || !sameLayoutIdentity(view self.identity, view identity)) { throw -116; }
+        let scrollbar = -1;
+        if (job.scrollbar.contentRevision === job.contentRevision && job.scrollbar.node >= 0) {
+            scrollbar = job.scrollbar.node;
+            if (scrollbar >= identity.slotCount() || identity.generation(scrollbar) !== job.scrollbar.generation) { throw -116; }
+        }
+        let summary = -1;
+        if (summaryChanged) {
+            const presentation = job.presentation;
+            summary = presentation.node;
+            if (summary >= identity.slotCount() || identity.generation(summary) !== presentation.generation
+                || next.text(summary) !== presentation.value) { throw -116; }
+            const contentChanges = job.contentRevision - self.key.contentRevision;
+            const interaction = job.interaction;
+            (use self.document).applyPaintInteraction(job.revision - contentChanges, interaction.focusRevision,
+                interaction.focus, interaction.hover, interaction.active, interaction.indicator, self.key.contentRevision);
+            if (!(use self.surface).retainInteractionLayout(view self.document)) { throw -116; }
+        }
+        if (!(use self.surface).adoptTableWindow(view self.document, view next, scrollbar, summary)) { throw -116; }
         self.identity = give identity;
         self.document = give next;
     }
@@ -279,17 +314,19 @@ class CatalogPaint {
         const tableChanged = job.input !== 0;
         const presentation = job.presentation;
         const presentationChanged = !tableChanged && advancesPresentation(self.key, key, presentation);
+        const summaryChanged = tableChanged && hasSummaryEdit(presentation, job.contentRevision);
         let scrollbarOnly = false;
         if (tableChanged) {
-            if (!stableInteraction || !advancesTableWindow(self.key, key, job.scrollbar)) { throw -116; }
-            (use self).readTableWindow(job);
+            if ((!stableInteraction && !summaryChanged)
+                || !advancesTableWindow(self.key, key, job.scrollbar, presentation)) { throw -116; }
+            (use self).readTableWindow(job, summaryChanged);
         } else if (presentationChanged) {
             const state = job.interaction;
             (use self.document).applyPaintInteraction(job.revision - presentationRevisions(presentation),
                 state.focusRevision, state.focus, state.hover, state.active,
                 state.indicator, self.key.contentRevision);
             let applied = false;
-            if (presentation.visibility) {
+            if (presentation.kind === PresentationKind.Visibility) {
                 applied = (use self.surface).applyModelessVisibility(use self.document, presentation.node,
                     presentation.generation, presentation.value);
             } else {
@@ -308,7 +345,7 @@ class CatalogPaint {
                 throw -116;
             }
         }
-        const canDamageScroll = (scrollbarOnly || tableChanged) && !job.gpu && job.base > 0 && job.base === self.pixelRequest
+        const canDamageScroll = (scrollbarOnly || tableChanged && !summaryChanged) && !job.gpu && job.base > 0 && job.base === self.pixelRequest
             && stableInteraction;
         if (!tableChanged) {
             syncJobInteraction(use self.document, job);
@@ -317,7 +354,7 @@ class CatalogPaint {
         self.interaction = job.interaction;
         self.key = key;
         return PaintUpdate { damage: canDamageScroll, tableChanged: tableChanged,
-            textChanged: presentationChanged && !presentation.visibility };
+            textChanged: presentationChanged && presentation.kind === PresentationKind.Text };
     }
 
     method redrawCpu(use self, framed: bool, job: PaintJob) -> PixelRegion io {
@@ -515,6 +552,7 @@ class CatalogFrameWorker {
     presentation: PresentationEdit;
     commandText: Bytes;
     modelessFlag: Bytes;
+    tableSummary: Bytes;
     width: i64;
     height: i64;
     pixelWidth: i64;
@@ -565,6 +603,7 @@ class CatalogFrameWorker {
         self.presentation = noPresentationEdit();
         self.commandText = Bytes("");
         self.modelessFlag = Bytes("");
+        self.tableSummary = Bytes("");
         self.width = 0;
         self.height = 0;
         self.pixelWidth = 0;
@@ -648,19 +687,28 @@ class CatalogFrameWorker {
         if (bufferLength(use self.surfaceState) !== catalogSurfaceStateBytes()) { throw -74; }
     }
 
-    method stagePresentationEdit(use self, view document: HtmlDocument, revision: i64) {
-        const label = querySelector(view document, document.root(), Bytes("#command-result"));
+    method stagePresentationText(use self, view document: HtmlDocument, selector: Bytes, previous: Bytes,
+        kind: PresentationKind, revision: i64) -> Bytes {
+        const label = querySelector(view document, document.root(), selector);
         if (label >= 0) {
             const node = document.firstChild(label);
             if (node >= 0) {
                 const text = document.text(node);
-                if (text !== self.commandText && byteLength(text) <= presentationCapacity()) {
+                if (text !== previous && byteLength(text) <= presentationCapacity()) {
                     self.presentation = PresentationEdit { node: node, generation: document.slotGeneration(node),
-                        contentRevision: revision, value: text, visibility: false };
+                        contentRevision: revision, value: text, kind: kind };
                 }
-                self.commandText = text;
+                return text;
             }
         }
+        return Bytes("");
+    }
+
+    method stagePresentationEdit(use self, view document: HtmlDocument, revision: i64) {
+        self.commandText = (use self).stagePresentationText(view document, Bytes("#command-result"), self.commandText,
+            PresentationKind.Text, revision);
+        self.tableSummary = (use self).stagePresentationText(view document, Bytes("#data-selection"), self.tableSummary,
+            PresentationKind.TableSummary, revision);
         const popup = querySelector(view document, document.root(), Bytes("#modeless-popup"));
         if (popup >= 0) {
             const attribute = document.findAttribute(popup, Bytes("data-open"));
@@ -668,7 +716,7 @@ class CatalogFrameWorker {
                 const value = document.attributeValue(attribute);
                 if (value !== self.modelessFlag && (value === Bytes("true") || value === Bytes("false"))) {
                     self.presentation = PresentationEdit { node: popup, generation: document.slotGeneration(popup),
-                        contentRevision: revision, value: value, visibility: true };
+                        contentRevision: revision, value: value, kind: PresentationKind.Visibility };
                 }
                 self.modelessFlag = value;
             }
@@ -757,7 +805,7 @@ class CatalogFrameWorker {
             (view self.binary).writeI64(use self.request, edit.node);
             (view self.binary).writeI64(use self.request, edit.generation);
             (view self.binary).writeI64(use self.request, byteLength(edit.value));
-            (view self.binary).writeI64(use self.request, i64(edit.visibility));
+            (view self.binary).writeI64(use self.request, presentationNumber(edit.kind));
         } else {
             (view self.binary).writeI64(use self.request, -1);
             (view self.binary).writeI64(use self.request, 0);
