@@ -18,6 +18,9 @@ def summary(entry):
 def duplex(paths):
     entries = [(name, json.loads(path.read_text())) for name, path in paths]
     cases = CASES + tuple(case for case in INTERACTION_CASES if any(case in entry for _, entry in entries))
+    scales = {entry.get("scale", 2) for _, entry in entries}
+    if len(scales) != 1:
+        raise SystemExit(f"Cannot compare runs with different scales: {sorted(scales)}")
     sizes = {tuple(entry["maximized_geometry"][2:]) for _, entry in entries}
     if len(sizes) != 1:
         raise SystemExit(f"Cannot compare runs with different maximized client sizes: {sorted(sizes)}")

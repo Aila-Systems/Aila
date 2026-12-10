@@ -17,9 +17,7 @@ from x11_surface import Display
 
 
 ROOT = Path(__file__).resolve().parents[2]
-OUTPUT_WIDTH = 3840
-OUTPUT_HEIGHT = 2160
-ROW_HEIGHT = 48
+ROW_HEIGHT_CSS = 24
 
 
 def command(*args, fail=True):
@@ -37,14 +35,21 @@ def wait_for(predicate, label, timeout=15, interval=.01):
     raise RuntimeError(f"Timeout waiting for {label}")
 
 
-def wait_for_browser_viewport(page, geometry, state):
+def wait_for_browser_viewport(page, geometry, state, expected_scale):
     width, height = geometry[2:]
+    viewport = "[innerWidth, innerHeight, devicePixelRatio]"
+    # Chromium can round a fractional output by one CSS pixel after resize.
+    tolerance = expected_scale if expected_scale % 1 else 1
 
     def matches():
-        css_width, css_height, scale = page.evaluate("[innerWidth, innerHeight, devicePixelRatio]")
-        return scale == 2 and abs(css_width * 2 - width) <= 1 and abs(css_height * 2 - height) <= 1
+        css_width, css_height, scale = page.evaluate(viewport)
+        return (scale == expected_scale and abs(css_width * scale - width) <= tolerance
+                and abs(css_height * scale - height) <= tolerance)
 
-    wait_for(matches, f"Chromium {state} viewport at 2×")
+    try:
+        wait_for(matches, f"Chromium {state} viewport at {expected_scale:g}×")
+    except RuntimeError as error:
+        raise RuntimeError(f"{error}. CSS viewport and scale {page.evaluate(viewport)}, X11 client {(width, height)}") from error
 
 
 def window(title):
@@ -102,8 +107,12 @@ def proc_data(pid, tree=False, include_pss=False):
     return result
 
 
-def glyphs(image):
-    mask = image.convert("L").point(lambda value: 255 if value < 110 else 0)
+def glyph_mask(image, threshold=110):
+    return image.convert("L").point(lambda value: 255 if value < threshold else 0)
+
+
+def glyphs(image, threshold=110):
+    mask = glyph_mask(image, threshold)
     segments = []
     start = None
     for x in range(mask.width + 1):
@@ -118,8 +127,8 @@ def glyphs(image):
     return segments
 
 
-def glyph_top(image):
-    return image.convert("L").point(lambda value: 255 if value < 110 else 0).getbbox()[1]
+def glyph_top(image, threshold=110):
+    return glyph_mask(image, threshold).getbbox()[1]
 
 
 def glyph_shape(pattern):
@@ -137,14 +146,23 @@ def recognize(pattern, alphabet, shapes):
 
 
 class Bench:
-    def __init__(self, output, reference=None):
+    def __init__(self, output, reference=None, scale=2):
         self.output = output
         self.reference = reference
+        self.scale = scale
+        self.output_size = self.pixels(1920, 1080)
+        self.row_height = self.pixel(ROW_HEIGHT_CSS)
         self.inner = Display(os.environ["DISPLAY"])
         self.outer = Display(os.environ["AILA_PARITY_OUTER_DISPLAY"])
         geometry = wait_for(lambda: next((geo for geo in map(self.outer.geometry, self.outer.children())
-                                          if geo[2:] == (OUTPUT_WIDTH, OUTPUT_HEIGHT)), None), "nested KWin output")
+                                          if geo[2:] == self.output_size), None), "nested KWin output")
         self.offset = geometry[:2]
+
+    def pixel(self, value):
+        return round(value * self.scale)
+
+    def pixels(self, *values):
+        return tuple(self.pixel(value) for value in values)
 
     def coords(self, x, y, window_id=None):
         if window_id is not None:
@@ -163,11 +181,15 @@ class Bench:
         return image
 
     def start_window(self, window_id):
+        width, height = self.pixels(680, 740)
+        # KWin can start Chromium vertically maximized on the 1080p output.
+        self.inner.maximize(window_id, False)
         command("xdotool", "windowactivate", "--sync", window_id)
-        command("xdotool", "windowsize", "--sync", window_id, 1360, 1480)
+        command("xdotool", "windowsize", "--sync", window_id, width, height)
         command("xdotool", "windowmove", window_id, 64, 64)
         time.sleep(1)
-        assert self.inner.geometry(window_id)[2:] == (1360, 1480), "initial client size"
+        actual = self.inner.geometry(window_id)[2:]
+        assert actual == (width, height), ("initial client size", (width, height), actual)
 
     def idle(self, app, tree, logfile, page=None):
         frames = lambda: sum(1 for line in logfile.read_text().splitlines() if line.startswith("AILA_GUI_PRESENT "))
@@ -218,7 +240,7 @@ class Bench:
 
     def maximized_geometry(self, wid):
         x, y, width, height = self.inner.geometry(wid)
-        if x == 0 and width == OUTPUT_WIDTH and y + height == OUTPUT_HEIGHT:
+        if x == 0 and (width, y + height) == self.output_size:
             return x, y, width, height
         return None
 
@@ -226,15 +248,16 @@ class Bench:
         # W7 paints the fixed header grey and the table body white. Verify
         # eight distinct glyphs in the first column before using the boundary.
         height = geometry[3]
-        raw = self.patch(geometry, (300, 0, 1, height)).tobytes()
+        raw = self.patch(geometry, (self.pixel(150), 0, 1, height)).tobytes()
         stripe = [raw[offset:offset + 3] for offset in range(0, len(raw), 3)]
         grey, white = bytes((240, 240, 240)), bytes((255, 255, 255))
-        for y in range(height // 2, height - 8 * ROW_HEIGHT + 1):
-            if stripe[y] != white or stripe[y - 1] == white or stripe[y - 6:y - 2] != [grey] * 4:
+        start, end = self.pixels(3, 1)
+        for y in range(height // 2, height - 8 * self.row_height + 1):
+            if stripe[y] != white or stripe[y - 1] == white or stripe[y - start:y - end] != [grey] * (start - end):
                 continue
             symbols = set()
-            for offset in range(0, 8 * ROW_HEIGHT, ROW_HEIGHT):
-                digits = glyphs(self.patch(geometry, (88, y + offset, 108, ROW_HEIGHT)))
+            for offset in range(0, 8 * self.row_height, self.row_height):
+                digits = glyphs(self.patch(geometry, (self.pixel(44), y + offset, self.pixel(54), self.row_height)))
                 if len(digits) != 1:
                     break
                 symbols.add(digits[0])
@@ -249,12 +272,16 @@ class Bench:
         def presentations():
             return logfile.read_text().splitlines().count(small_frame)
 
-        boxes = ((25, 28, 250, 58), (42, 309, 480, 128), (738, 1112, 360, 90))
+        boxes = ((12.5, 14, 125, 29), (21, 154.5, 240, 64), (369, 556, 180, 45))
         if page is not None:
             # Chromium can re-rasterize rounded corners during resize. Sample
             # the title, button interiors and status separately when restoring.
-            boxes = ((25, 28, 250, 58), (42, 309, 480, 42), (67, 368, 454, 33),
-                     (42, 409, 480, 28), (738, 1112, 360, 90))
+            # At fractional scales the adjacent controls can also shift by
+            # rounding, while the selected navigation row stays in place.
+            navigation_width = 56 if self.scale % 1 else 180
+            boxes = ((12.5, 14, 125, 29), (21, 154.5, 240, 21), (33.5, 184, 227, 16.5),
+                     (21, 204.5, 240, 14), (369, 556, navigation_width, 45))
+        boxes = tuple(self.pixels(*box) for box in boxes)
 
         def restored_pixels():
             geometry = self.inner.geometry(wid)
@@ -263,7 +290,7 @@ class Bench:
         if page is None:
             wait_for(presentations, "initial GTK presentation")
         else:
-            wait_for_browser_viewport(page, initial, "initial")
+            wait_for_browser_viewport(page, initial, "initial", self.scale)
         time.sleep(.20)
         initial_frame = restored_pixels()
         self.inner.maximize(wid)
@@ -271,17 +298,19 @@ class Bench:
         if page is None:
             frame = f"AILA_GUI_PRESENT {geometry[2]} {geometry[3]}"
             wait_for(lambda: frame in logfile.read_text().splitlines(), "full-size GTK presentation")
-            row_top = wait_for(lambda: self.gtk_table_top(geometry), "the visible GTK table at 2×")
+            row_top = wait_for(lambda: self.gtk_table_top(geometry), f"the visible GTK table at {self.scale:g}×")
         else:
-            wait_for_browser_viewport(page, geometry, "maximized")
+            wait_for_browser_viewport(page, geometry, "maximized", self.scale)
             row_top = round(page.evaluate(
                 "document.getElementById('sample-row-1').getBoundingClientRect().top * devicePixelRatio"
             ))
-            wait_for(lambda: len(glyphs(self.patch(geometry, (88, row_top, 108, ROW_HEIGHT)))) == 1,
-                     "the visible Chromium table at 2×")
+            table_patch = (self.pixel(44), row_top, self.pixel(54), self.row_height)
+            wait_for(lambda: len(glyphs(self.patch(geometry, table_patch))) == 1,
+                     f"the visible Chromium table at {self.scale:g}×")
         time.sleep(.30)
-        patches = ((1880, 410, 260, 100), (3690, geometry[3] - 162, 125, 100),
-                   (82, row_top - 44, 185, 140))
+        patches = (self.pixels(940, 205, 130, 50),
+                   (self.pixel(1845), geometry[3] - self.pixel(81), self.pixel(62.5), self.pixel(50)),
+                   (self.pixel(41), row_top - self.pixel(22), self.pixel(92.5), self.pixel(70)))
 
         def capture():
             return tuple(self.patch(geometry, box).tobytes() for box in patches)
@@ -307,8 +336,17 @@ class Bench:
             if page is None:
                 wait_for(lambda: presentations() > previous, "new GTK restored presentation")
             else:
-                wait_for_browser_viewport(page, initial, "restored")
-            wait_for(lambda: restored_pixels() == initial_frame, f"{host} restored pixels")
+                wait_for_browser_viewport(page, initial, "restored", self.scale)
+            try:
+                wait_for(lambda: restored_pixels() == initial_frame, f"{host} restored pixels")
+            except RuntimeError:
+                self.capture(wid, f"{host}-restore-failure")
+                for index, (box, pixels) in enumerate(zip(boxes, initial_frame)):
+                    Image.frombytes("RGB", box[2:], pixels).save(self.output / f"{host}-restore-expected-{index}.png")
+                    self.patch(self.inner.geometry(wid), box).save(self.output / f"{host}-restore-observed-{index}.png")
+                if page is not None:
+                    print(host, "restored CSS viewport", page.evaluate("[innerWidth, innerHeight, devicePixelRatio]"), flush=True)
+                raise
             before = capture()
             assert before != expected, (host, "restore kept the maximized pixels")
             samples.append(self.measure(app, host == "browser", lambda: self.inner.maximize(wid),
@@ -324,17 +362,17 @@ class Bench:
         time.sleep(.10)
 
     def click_samples(self, app, host, wid, geometry, count, page):
-        box = (56, 362, 310, 38)
+        box = self.pixels(28, 181, 155, 19)
         capture = lambda: self.patch(geometry, box).tobytes()
         ready = capture()
-        self.click_at(wid, 160, 328)
+        self.click_at(wid, *self.pixels(80, 164))
         self.outer.button(1, False)
         executed = wait_for(lambda: updated if (updated := capture()) != ready else None,
                             f"{host} first command")
         samples = []
         state = 1
         for _ in range(count):
-            self.click_at(wid, 160, 328)
+            self.click_at(wid, *self.pixels(80, 164))
             expected = ready if state else executed
             previous = executed if state else ready
             sample = self.measure(app, host == "browser", lambda: self.outer.button(1, False),
@@ -346,11 +384,11 @@ class Bench:
         return samples
 
     def popup_samples(self, app, host, wid, geometry, count, page):
-        # These client coordinates locate the W7 Windows link and the two
-        # buttons in the modeless dialog fixture at the benchmark viewport.
-        opener = (180, 1006)
-        closer = (3510, 267)
-        areas = ((3180, 127, 180, 31), (3180, 319, 320, 31))
+        # The Windows section scrolls to the bottom of the document. Its
+        # opener stays the same distance from the bottom of the client.
+        opener = (self.pixel(90), geometry[3] - self.pixel(563))
+        closer = self.pixels(1755, 133.5)
+        areas = (self.pixels(1590, 63.5, 90, 15.5), self.pixels(1590, 159.5, 160, 15.5))
         state = "document.getElementById('modeless-popup').dataset.open"
 
         def patches():
@@ -372,9 +410,25 @@ class Bench:
             for label, part in zip(("title", "status"), patches()):
                 part.save(self.output / f"{host}-popup-{name}-{label}.png")
 
-        title_box = (35, 22, 280, 52)
+        def visible_popup():
+            images = patches()
+            counts = tuple(len(glyphs(part)) for part in images)
+            if self.scale == 2:
+                return counts == (8, 15)
+            # At lower scales, hinting can split strokes into extra vertical
+            # groups. Check both rendered lines against their CSS text extents.
+            for image, count, minimum_groups, width in zip(images, counts, (7, 13), (60, 100.5)):
+                bounds = glyph_mask(image, 135).getbbox()
+                if bounds is None or count < minimum_groups:
+                    return False
+                left, top, right, bottom = bounds
+                if abs((right - left) / self.scale - width) > 4 or not 8 <= (bottom - top) / self.scale <= 14:
+                    return False
+            return True
+
+        title_box = self.pixels(17.5, 11, 140, 26)
         top = self.patch(geometry, title_box).tobytes()
-        self.click_at(wid, 557, 110)
+        self.click_at(wid, *self.pixels(278.5, 55))
         self.outer.button(1, False)
         wait_for(lambda: self.patch(geometry, title_box).tobytes() != top, f"{host} Windows section")
         wait_for(lambda: all(not glyphs(part) for part in patches()), f"{host} closed popup regions")
@@ -382,8 +436,13 @@ class Bench:
 
         self.click_at(wid, *opener)
         self.outer.button(1, False)
-        wait_for(lambda: tuple(len(glyphs(part)) for part in patches()) == (8, 15),
-                 f"{host} visible popup title and status")
+        try:
+            wait_for(visible_popup, f"{host} visible popup title and status")
+        except RuntimeError:
+            self.capture(wid, f"{host}-popup-failure")
+            evidence("failure")
+            print(host, "popup glyph groups", [len(glyphs(part)) for part in patches()], flush=True)
+            raise
         check_browser(True)
         opened = capture()
         evidence("open")
@@ -407,13 +466,14 @@ class Bench:
         return opening, closing
 
     def table_samples(self, app, host, wid, geometry, row_top, count, page):
-        x = 660
+        x = self.pixel(330)
         samples = []
-        selection = bytes((195, 227, 251)) * 16
-        background = bytes((255, 255, 255)) * 16
+        side = self.pixel(2)
+        selection = bytes((195, 227, 251)) * (side * side)
+        background = bytes((255, 255, 255)) * (side * side)
 
         def patch(row):
-            return (x + 80, row_top + (row - 1) * ROW_HEIGHT + 23, 4, 4)
+            return (x + self.pixel(40), row_top + (row - 1) * self.row_height + self.pixel(11.5), side, side)
 
         def capture():
             return tuple(self.patch(geometry, patch(row)).tobytes() for row in (2, 4))
@@ -422,13 +482,13 @@ class Bench:
             row = (2, 4)[index % 2]
             expected = (selection, background) if row == 2 else (background, selection)
             before = capture()
-            self.click_at(wid, x, row_top + (row - 1) * ROW_HEIGHT + ROW_HEIGHT // 2)
+            self.click_at(wid, x, row_top + (row - 1) * self.row_height + self.row_height // 2)
             samples.append(self.measure(app, host == "browser", lambda: self.outer.button(1, False),
                                         capture, lambda image: image == expected, before))
             if page is not None:
                 page.expect("true", f"document.getElementById('sample-row-{row}').getAttribute('aria-selected')")
         # Clear the coloured sampling rows by selecting row 8 before recording glyphs.
-        self.click_at(wid, x, row_top + 7 * ROW_HEIGHT + ROW_HEIGHT // 2)
+        self.click_at(wid, x, row_top + 7 * self.row_height + self.row_height // 2)
         self.outer.button(1, False)
         wait_for(lambda: capture() == (background, background), f"{host} row 8 selection")
         return samples
@@ -439,32 +499,40 @@ class Bench:
             page.next_id += 1
             page.socket.send(json.dumps({
                 "id": request_id, "method": "Input.dispatchMouseEvent",
-                "params": {"type": "mouseWheel", "x": x / 2, "y": y / 2,
+                "params": {"type": "mouseWheel", "x": x / self.scale, "y": y / self.scale,
                            "deltaX": 0, "deltaY": direction * 40, "buttons": 0}
             }))
             if interval and index + 1 < steps:
                 time.sleep(interval)
 
     def wheel_samples(self, app, host, wid, geometry, jitter, row_top, steps, count, page):
-        column = 88
-        table_x = 1220
-        table_y = row_top + 132
-        full_row = 1 + math.ceil(steps * 40 / 24)
-        shift = (24 * (full_row - 1) - steps * 40) * 2
-        initial_patch_box = (column, row_top, 108, 132)
-        evidence_box = (column, row_top + shift, 108, 96)
+        column, table_x, width, near_rows = self.pixels(44, 610, 54, 66)
+        table_y = row_top + near_rows
+        full_row = 1 + math.ceil(steps * 40 / ROW_HEIGHT_CSS)
+        shift = self.pixel(ROW_HEIGHT_CSS * (full_row - 1) - steps * 40)
+        initial_patch_box = (column, row_top, width, near_rows)
+        evidence_box = (column, row_top + shift, width, self.row_height * 2)
         initial = self.patch(geometry, initial_patch_box).tobytes()
         initial_evidence = self.patch(geometry, evidence_box).tobytes()
         alphabet = {}
         shapes = {}
         offsets = {}
+        # A lighter mask keeps antialiased digit strokes at smaller
+        # Chromium scales. Exclude the row boundary from that mask.
+        digits_are_small = page is not None and self.scale < 2
+        inset = self.pixel(1) if digits_are_small else 0
+        threshold = 175 if digits_are_small else 110
+
+        def inner_row(image, y=0):
+            return image.crop((0, y + inset, image.width, y + self.row_height - inset))
+
         for row in range(1, 9):
-            patch = self.patch(geometry, (column, row_top + (row - 1) * 48, 108, 48))
-            patterns = glyphs(patch)
+            patch = inner_row(self.patch(geometry, (column, row_top + (row - 1) * self.row_height, width, self.row_height)))
+            patterns = glyphs(patch, threshold)
             assert len(patterns) == 1, (host, row, [sizes for sizes, data in patterns])
             alphabet[patterns[0]] = str(row)
             shapes[str(row)] = glyph_shape(patterns[0])
-            offsets[str(row)] = glyph_top(patch)
+            offsets[str(row)] = glyph_top(patch, threshold)
         assert len(alphabet) == 8
         self.move(wid, table_x, table_y)
         time.sleep(.20)
@@ -473,8 +541,8 @@ class Bench:
             return self.patch(geometry, evidence_box)
 
         def observed_rows(image):
-            candidates = [image.crop((0, offset, image.width, offset + 48)) for offset in (0, 48)]
-            return ["".join(recognize(shape, alphabet, shapes) for shape in glyphs(row)) for row in candidates]
+            candidates = [inner_row(image, y) for y in (0, self.row_height)]
+            return ["".join(recognize(shape, alphabet, shapes) for shape in glyphs(row, threshold)) for row in candidates]
 
         expected = [str(full_row), str(full_row + 1)]
         expected_offsets = [min(offsets[digit] for digit in number) for number in expected]
@@ -482,7 +550,7 @@ class Bench:
         def exact_rows(image):
             if observed_rows(image) != expected:
                 return False
-            actual = [glyph_top(image.crop((0, y, image.width, y + 48))) for y in (0, 48)]
+            actual = [glyph_top(inner_row(image, y), threshold) for y in (0, self.row_height)]
             return all(abs(a - b) <= 1 for a, b in zip(actual, expected_offsets))
 
         def dispatch(direction):
@@ -550,7 +618,7 @@ class Bench:
         if page is not None:
             page.call("Performance.enable")
         rest = self.idle(app, page is not None, logfile, page)
-        result = {"initial_geometry": initial_geometry, "maximized_geometry": geometry,
+        result = {"scale": self.scale, "initial_geometry": initial_geometry, "maximized_geometry": geometry,
                   "idle": rest, "maximize": resized, "status": "partial"}
         destination = self.output / f"{host}.json"
 
@@ -605,7 +673,7 @@ def run_browser(bench, config):
         profile = bench.output / "chromium-profile"
         chrome = bench.output / "chromium.log"
         command_line = [
-            config["browser"], "--ozone-platform=x11", "--force-device-scale-factor=2",
+            config["browser"], "--ozone-platform=x11", f"--force-device-scale-factor={bench.scale:g}",
             "--no-proxy-server", "--no-first-run", "--disable-background-networking",
             "--remote-debugging-port=0", f"--user-data-dir={profile}", f"--app={url}",
         ]
@@ -619,12 +687,13 @@ def main():
     config = json.loads(Path(os.environ["AILA_UI_PERF_CONFIG"]).read_text())
     output = Path(config["output"])
     reference = Path(config["reference"]) if config["reference"] else None
-    bench = Bench(output, reference)
+    bench = Bench(output, reference, config.get("scale", 2))
     gtk_result = None
     if config["host"] in ("gtk", "both"):
         log = output / "gtk.trace"
-        environment = dict(os.environ, GDK_BACKEND="x11", GDK_SCALE="2", AILA_GUI_TRACE_PRESENT="1")
-        with process([config["gtk_program"], "--window"], log, cwd=config["source"], env=environment) as app:
+        environment = dict(os.environ, GDK_BACKEND="x11", GDK_SCALE=str(int(bench.scale)), AILA_GUI_TRACE_PRESENT="1")
+        window_mode = "--window-150" if bench.scale == 1.5 else "--window"
+        with process([config["gtk_program"], window_mode], log, cwd=config["source"], env=environment) as app:
             gtk_result = bench.measure_host(app, "gtk", log, config["samples"])
     if config["host"] in ("browser", "both"):
         browser_result = run_browser(bench, config)

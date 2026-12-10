@@ -14,7 +14,6 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 DEMO = "examples/aila-ui-demo"
-OUTPUT = ("3840", "2160")
 
 
 def fail(message, status=1):
@@ -90,7 +89,7 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def isolated_session(config_path, work, display):
+def isolated_session(config_path, work, display, output):
     local_env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE="1", AILA_UI_PERF_CONFIG=str(config_path))
     for directory in ("config", "cache", "data", "state"):
         folder = work / directory
@@ -98,14 +97,15 @@ def isolated_session(config_path, work, display):
         local_env[f"XDG_{directory.upper()}_HOME"] = str(folder)
 
     selection = ["-n", str(display)] if display else ["-a"]
+    width, height = output
     check = f'"{sys.executable}" -B "{HERE / "check.py"}"'
     kwin = [
-        "kwin_wayland", "--socket", "aila-wm-performance", "--width", OUTPUT[0], "--height", OUTPUT[1],
+        "kwin_wayland", "--socket", "aila-wm-performance", "--width", str(width), "--height", str(height),
         "--xwayland", "--no-lockscreen", "--no-kactivities", "--inputmethod", "/usr/bin/true",
         "--exit-with-session", check,
     ]
     command = [
-        "timeout", "360s", ROOT / "native/xvfb-gui.sh", *selection, "-s", "-screen 0 3970x2280x24",
+        "timeout", "360s", ROOT / "native/xvfb-gui.sh", *selection, "-s", f"-screen 0 {width + 130}x{height + 120}x24",
         "sh", "-c",
         'export QT_QPA_PLATFORM=xcb AILA_PARITY_OUTER_DISPLAY="$DISPLAY"; exec "$@" --x11-display "$DISPLAY"',
         "sh", *kwin,
@@ -117,10 +117,12 @@ def isolated_session(config_path, work, display):
 
 def arguments():
     parser = argparse.ArgumentParser(prog="native/check-aila-ui-performance.sh",
-                                     description="Measure correctly displayed 4K catalog frames in isolated GTK and Chromium windows.")
+                                     description="Measure correctly displayed catalog frames in isolated GTK and Chromium windows.")
     parser.add_argument("--ref", help="Build and use a Git snapshot instead of the working tree")
     parser.add_argument("--host", choices=("both", "gtk", "browser"), default="both")
     parser.add_argument("--samples", type=positive_int, default=5, help="timed trials per scenario, default 5")
+    parser.add_argument("--scale", type=int, choices=(100, 150, 200), default=200,
+                        help="physical output scale for the same catalog, default 200")
     parser.add_argument("--gtk-program", type=Path, help="Use this prebuilt GTK catalog binary")
     parser.add_argument("--reference", type=Path, help="Require sampled GTK pixels to match this control PNG")
     parser.add_argument("--browser", default=os.environ.get("AILA_CHROMIUM", "chromium-browser"))
@@ -148,18 +150,21 @@ def main():
     revision = git("rev-parse", "--verify", "--end-of-options", f"{args.ref or 'HEAD'}^{{commit}}")
     source = archive(revision, work) if args.ref else ROOT
     gtk_program, server, wasm = build(source, work, args.gtk_program, args.host)
+    scale = args.scale / 100
+    output = [1920 * args.scale // 100, 1080 * args.scale // 100]
     config = {
         "output": str(work), "source": str(source), "host": args.host, "samples": args.samples,
         "gtk_program": str(gtk_program) if args.host != "browser" else None,
         "server": str(server) if args.host != "gtk" else None, "wasm": str(wasm) if wasm else None,
         "reference": str(args.reference) if args.reference else None, "browser": args.browser,
+        "scale": scale, "output_physical": output,
     }
     config_path = work / "run.json"
     config_path.write_text(json.dumps(config, indent=2) + "\n")
     provenance = {
         "revision": revision, "working_tree": not bool(args.ref),
         "working_tree_status": git("status", "--short") if not args.ref else None,
-        "output_physical": list(map(int, OUTPUT)), "scale": 2, "software_renderer": True,
+        "output_physical": output, "scale": scale, "software_renderer": True,
         "gtk_sha256": sha256(gtk_program) if args.host != "browser" else None,
         "gtk_native_sha256": {file.name: sha256(file) for file in sorted(gtk_program.parent.glob("*.so"))}
         if args.host != "browser" else {},
@@ -169,7 +174,7 @@ def main():
         if args.host != "gtk" else None,
     }
     (work / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
-    outcome = isolated_session(config_path, work, args.display)
+    outcome = isolated_session(config_path, work, args.display, output)
     if outcome != 0 or not (work / "complete").is_file():
         fail(f"Aila UI performance run ended before all checks passed. See {work / 'compositor.log'}")
     print(f"PASS benchmark. See {work / 'compositor.log'}")
