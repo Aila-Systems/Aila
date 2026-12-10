@@ -15,6 +15,7 @@ import { DemoSurface, catalogSurfaceStateBytes } from "./surface.aila";
 
 function fontCapacity() -> i64 { return 131072; }
 function frameTimeout() -> i64 { return 15000; }
+function frameServiceBudget() -> i64 { return 2; }
 function hitCapacity() -> i64 { return 262144; }
 function geometryCapacity() -> i64 { return 1048576; }
 function titleCapacity() -> i64 { return 256; }
@@ -550,6 +551,7 @@ class CatalogFrameWorker {
     retentionRenewal: bool;
     retryOneShot: bool;
     retainedFrames: i64;
+    retainedDeadline: i64;
     retainedKey: PaintKey;
     acceptedKey: PaintKey;
     sendBootstrap: JobSender;
@@ -645,6 +647,7 @@ class CatalogFrameWorker {
         self.retentionBusy = false;
         self.retentionRenewal = false;
         self.retryOneShot = false;
+        self.retainedDeadline = 0;
         self.retainedFrames = 0;
         self.retainedKey = PaintKey { epoch: 0, revision: -1, contentRevision: 0, width: 0, height: 0, pixelWidth: 0, pixelHeight: 0,
             scaleTop: 1, scaleBottom: 1, chrome: FrameChrome { height: 0, menu: false, title: Bytes("") } };
@@ -684,6 +687,7 @@ class CatalogFrameWorker {
         (use self.sendRetained).rebindQueue((use self.retained).resetClosed());
         self.retentionBusy = false;
         self.retentionRenewal = false;
+        self.retainedDeadline = 0;
         self.retainedFrames = 0;
     }
 
@@ -875,25 +879,26 @@ class CatalogFrameWorker {
         if (edit.contentRevision === self.contentRevision) { appendBytes(use self.request, edit.value); }
     }
 
-    method waitForResult(use self) io {
-        const started = monotonicMillis();
-        checkStatus(started);
-        const deadline = checkedAddI64(started, frameTimeout());
+    method serviceUntil(use self, deadline: i64) -> bool io {
         while (true) {
             const revision = jobQueueRevision();
             const available = self.receiveCompletion.tryReceive(use self.result);
-            if (available === completionSize()) { return; }
+            if (available === completionSize()) { return true; }
             if (available !== -11) { checkStatus(available); throw -74; }
             const input = (use self.input).poll();
             const fonts = (use self.fonts).poll(8);
-            if (input === 0 && fonts === 0) {
-                if (!waitForJobQueueChange(revision, deadline)) { throw -110; }
-            } else {
-                const now = monotonicMillis();
-                checkStatus(now);
-                if (now >= deadline) { throw -110; }
-            }
+            const now = monotonicMillis();
+            checkStatus(now);
+            if (now >= deadline) { return false; }
+            if (input === 0 && fonts === 0 && !waitForJobQueueChange(revision, deadline)) { return false; }
         }
+        return false;
+    }
+
+    method waitForResult(use self) io {
+        const started = monotonicMillis();
+        checkStatus(started);
+        if (!(use self).serviceUntil(checkedAddI64(started, frameTimeout()))) { throw -110; }
     }
 
     method run(use self) -> i64 io {
@@ -921,13 +926,17 @@ class CatalogFrameWorker {
             && bufferI64(use self.result, 48) === self.epoch;
     }
 
-    method drawRetained(use self, id: i64, output: i64, limit: i64, gpu: bool, key: PaintKey) -> i64 io {
+    method sendRetainedFrame(use self, id: i64, output: i64, limit: i64, gpu: bool, key: PaintKey) io {
         const reuse = self.retainedFrames > 0 && (canRetainPaint(self.retainedKey, key, self.scrollbar)
             || advancesPresentation(self.retainedKey, key, self.presentation));
-        (use self).packRequest(id, output, limit, gpu, reuse);
-        checkStatus((use self.sendRetained).trySendFrom(use self.request));
+        try {
+            (use self).packRequest(id, output, limit, gpu, reuse);
+            checkStatus((use self.sendRetained).trySendFrom(use self.request));
+        } catch (reason) { (use self.input).reset(); throw reason; }
         self.retentionBusy = true;
-        (use self).waitForResult();
+    }
+
+    method finishRetainedFrame(use self, id: i64, key: PaintKey) -> i64 io {
         if (!(use self).resultMatches(id)) { throw -74; }
         // The worker has sealed this request or returned an error. It will
         // never access its input and output queues again.
@@ -944,6 +953,55 @@ class CatalogFrameWorker {
         self.retainedFrames = self.retainedFrames + 1;
         if (self.retainedFrames >= retainedFrameLimit()) { self.retentionRenewal = true; }
         return frameBytes;
+    }
+
+    method drawRetained(use self, id: i64, output: i64, limit: i64, gpu: bool, key: PaintKey) -> i64 io {
+        (use self).sendRetainedFrame(id, output, limit, gpu, key);
+        (use self).waitForResult();
+        return (use self).finishRetainedFrame(id, key);
+    }
+
+    public method asyncRetainedReady(view self) -> bool {
+        return !self.disposed && !self.retentionBusy && self.retentionActive && !self.retentionRenewal
+            && self.retainedFrames > 0 && canAttemptRetainedPaint(self.retainedKey, (view self).currentKey(),
+                self.scrollbar, self.presentation);
+    }
+
+    public method beginAsyncRetained(use self, id: i64, output: i64, limit: i64) io {
+        if (!self.asyncRetainedReady()) { throw -16; }
+        const started = monotonicMillis();
+        checkStatus(started);
+        self.retainedDeadline = checkedAddI64(started, frameTimeout());
+        self.retryOneShot = false;
+        clearBuffer(use self.result);
+        (use self).sendRetainedFrame(id, output, limit, false, (view self).currentKey());
+    }
+
+    method verifyPublication(use self, id: i64, limit: i64, gpu: bool, frameBytes: i64) -> i64 {
+        const geometry = bufferI64(use self.result, 24);
+        const scroll = f64FromBits(bufferI64(use self.result, 32));
+        const total = bufferI64(use self.result, 40);
+        const mode = bufferI64(use self.result, 56);
+        if (!(use self).resultMatches(id) || bufferI64(use self.result, 16) !== frameBytes
+            || frameBytes <= 0 || geometry < 0 || geometry > geometryCapacity() || total < frameBytes || total > limit
+            || geometry === 0 && (mode !== 0 || self.patchBase <= 0)
+            || total - frameBytes !== geometry || !validScroll(scroll) || mode < 0 || mode > i64(gpu)) { throw -74; }
+        return frameBytes;
+    }
+
+    // The owner preserves the staged request until a sealed completion or the worker joins.
+    public method pollAsyncRetained(use self, id: i64, limit: i64) -> i64 io {
+        if (!self.retentionBusy) { throw -9; }
+        const sliceStart = monotonicMillis();
+        checkStatus(sliceStart);
+        let sliceEnd = checkedAddI64(sliceStart, frameServiceBudget());
+        if (sliceEnd > self.retainedDeadline) { sliceEnd = self.retainedDeadline; }
+        if (!(use self).serviceUntil(sliceEnd)) {
+            if (sliceEnd === self.retainedDeadline) { throw -110; }
+            return -11;
+        }
+        const bytes = (use self).finishRetainedFrame(id, (view self).currentKey());
+        return (use self).verifyPublication(id, limit, false, bytes);
     }
 
     method drawOnce(use self, id: i64, output: i64, limit: i64, gpu: bool) -> i64 io {
@@ -972,15 +1030,7 @@ class CatalogFrameWorker {
         if (self.retentionActive && !self.retentionRenewal && keep) {
             frameBytes = (use self).drawRetained(id, output, limit, gpu, key);
         } else { frameBytes = (use self).drawOnce(id, output, limit, gpu); }
-        const geometry = bufferI64(use self.result, 24);
-        const scroll = f64FromBits(bufferI64(use self.result, 32));
-        const total = bufferI64(use self.result, 40);
-        const mode = bufferI64(use self.result, 56);
-        if (!(use self).resultMatches(id) || bufferI64(use self.result, 16) !== frameBytes
-            || frameBytes <= 0 || geometry < 0 || geometry > geometryCapacity() || total < frameBytes || total > limit
-            || geometry === 0 && (mode !== 0 || self.patchBase <= 0)
-            || total - frameBytes !== geometry || !validScroll(scroll) || mode < 0 || mode > i64(gpu)) { throw -74; }
-        return frameBytes;
+        return (use self).verifyPublication(id, limit, gpu, frameBytes);
     }
 
     public method geometryBytes(use self) -> i64 { return bufferI64(use self.result, 24); }
@@ -1022,6 +1072,7 @@ export class CatalogFrames {
     stagedScrollY: f64;
     stagedScrollOffset: ScrollOffsetPatch;
     scrollY: f64;
+    asyncLimit: i64;
 
     init(css: Bytes) {
         self.wire = new WebPaintTransfer(1);
@@ -1044,22 +1095,27 @@ export class CatalogFrames {
         self.stagedScrollY = 0.0;
         self.stagedScrollOffset = noScrollOffsetPatch();
         self.scrollY = 0.0;
+        self.asyncLimit = 0;
     }
 
     public method retainedQueue(view self) -> i64 { return self.worker.retainedQueue(); }
     public method retainedNeedsRenewal(view self) -> bool { return self.worker.retainedNeedsRenewal(); }
     public method beginRetained(use self) { (use self.worker).beginRetained(); }
     public method endRetained(use self) io { (use self.worker).endRetained(); }
-    public method resetRetainedAfterJoin(use self) io { (use self.worker).resetRetainedAfterJoin(); }
+    public method asyncPending(view self) -> bool { return self.asyncLimit > 0; }
     public method retireRetained(use self) { (use self.worker).retireRetained(); }
 
+    method requireIdle(view self) { if ((view self).asyncPending()) { throw -16; } }
+
     public method setChrome(use self, height: i64, title: Bytes, menu: bool) {
+        (view self).requireIdle();
         (use self.worker).setChrome(height, title, menu);
     }
 
     public method preferGpu(use self, gpu: bool) { self.wantGpu = gpu; }
 
     public method setPatchBase(use self, base: i64) {
+        (view self).requireIdle();
         self.patchBase = base;
         (use self.worker).setPatchBase(base);
     }
@@ -1079,11 +1135,13 @@ export class CatalogFrames {
 
     public method prepare(use self, view surface: DemoSurface, width: i64, height: i64, view pixels: PixelFrame,
         top: i64, bottom: i64) {
+        (view self).requireIdle();
         (use self.worker).setSurfaceState(view surface);
         (use self.worker).viewport(width, height, pixels.width(), pixels.height(), top, bottom);
     }
 
     public method visit(use self, view document: HtmlDocument) io {
+        (view self).requireIdle();
         self.nextRevision = -1;
         (use self.worker).stage(view document, self.css, 1);
         self.nextRevision = document.styleRevision();
@@ -1097,7 +1155,17 @@ export class CatalogFrames {
         self.stagedScrollOffset = noScrollOffsetPatch();
     }
 
+    public method resetRetainedAfterJoin(use self) io {
+        (use self.worker).resetRetainedAfterJoin();
+        if (self.asyncLimit > 0) {
+            (use self).discardStaged();
+            (use self.wire).resetAfterJoin();
+            self.asyncLimit = 0;
+        }
+    }
+
     public method stagedRequest(view self) -> i64 { return self.request; }
+    public method stagedRevision(view self) -> i64 { return self.nextRevision; }
     public method stagedUsesGpu(view self) -> bool { return self.stagedGpu; }
     public method stagedPatchBase(view self) -> i64 { return self.reader.stagedPatchBase(); }
     public method stagedPatchRegion(use self) -> PixelRegion { return (use self.reader).stagedPatchRegion(); }
@@ -1134,9 +1202,7 @@ export class CatalogFrames {
         self.scrollY = self.stagedScrollY;
     }
 
-    // The pixel destination belongs to the caller. Keep the current hit map
-    // and geometry active until the caller has presented the staging pixels.
-    public method draw(use self, use frame: PixelFrame, use commands: GpuFrameCommands) io {
+    method beginOutput(use self, view frame: PixelFrame) -> i64 io {
         (use self).discardStaged();
         self.request = checkedAddI64(self.request, 1);
         let frameLimit = webPaintFrameCapacity(frame.width() * frame.height() * 4, hitCapacity());
@@ -1151,6 +1217,72 @@ export class CatalogFrames {
             while (capacity < limit) { capacity = capacity * 2; }
             (use self.wire).reserve(capacity);
         }
+        return limit;
+    }
+
+    method stageOutput(use self, use frame: PixelFrame, use commands: GpuFrameCommands, frameBytes: i64) io {
+        (use self.wire).open((use self.worker).publicationLength());
+        self.stagedGpu = (use self.worker).publicationUsesGpu();
+        if (self.stagedGpu) {
+            (use commands).resize(frame.width(), frame.height());
+            (use self.gpuReader).stage(use self.wire, use commands, frameBytes, self.request, self.nextRevision, 1);
+        } else {
+            (use self.reader).stageForBase(use self.wire, use frame, frameBytes, self.request, self.nextRevision, 1, self.patchBase);
+        }
+        const geometry = (use self.worker).geometryBytes();
+        const scroll = (use self.worker).publicationOffsetPatch();
+        if (geometry > 0) {
+            if (scroll.slot !== -1) { throw -74; }
+            if (!(use self.layout).stageForDocument(use self.wire, geometry, self.request, self.nextRevision, 1)) { throw -74; }
+        } else {
+            if (self.reader.stagedPatchBase() !== self.patchBase || !self.layout.hasFrame()) { throw -74; }
+            if (scroll.slot < -1 || scroll.slot >= (use self.layout).count(LayoutSnapshotSection.Box)
+                || !(scroll.x >= -16384.0 && scroll.x <= 16384.0 && scroll.y >= -16384.0 && scroll.y <= 16384.0)) { throw -74; }
+            self.stagedReusesGeometry = true;
+            self.stagedScrollOffset = scroll;
+        }
+        (use self.wire).finish();
+        self.stagedScrollY = (use self.worker).publicationScroll();
+    }
+
+    public method beginAsync(use self, view frame: PixelFrame) -> bool io {
+        if (self.wantGpu || !self.worker.asyncRetainedReady()) { return false; }
+        const limit = (use self).beginOutput(view frame);
+        const output = (use self.wire).begin();
+        try { (use self.worker).beginAsyncRetained(self.request, output, limit); }
+        catch (reason) {
+            if (!self.worker.retainedInFlight()) { (use self.wire).resetAfterJoin(); }
+            throw reason;
+        }
+        self.asyncLimit = limit;
+        return true;
+    }
+
+    public method pollAsync(use self, use frame: PixelFrame, use commands: GpuFrameCommands) -> bool io {
+        if (self.asyncLimit === 0) { throw -9; }
+        try {
+            const frameBytes = (use self.worker).pollAsyncRetained(self.request, self.asyncLimit);
+            if (frameBytes === -11) { return false; }
+            (use self).stageOutput(use frame, use commands, frameBytes);
+        } catch (reason) {
+            (use self).discardStaged();
+            if (!self.worker.retainedInFlight()) {
+                (use self.wire).resetAfterJoin();
+                self.asyncLimit = 0;
+            }
+            throw reason;
+        }
+        (use self.wire).resetAfterJoin();
+        self.asyncLimit = 0;
+        return true;
+    }
+
+    public method retryAfterAsyncError(view self) -> bool { return self.worker.retryAfterRetainedError(); }
+
+    // Keep pixels, geometry and hit map staged until the accepted presentation.
+    public method draw(use self, use frame: PixelFrame, use commands: GpuFrameCommands) io {
+        (view self).requireIdle();
+        const limit = (use self).beginOutput(view frame);
         let output = (use self.wire).begin();
         try {
             let frameBytes = 0;
@@ -1161,28 +1293,7 @@ export class CatalogFrames {
                 output = (use self.wire).begin();
                 frameBytes = (use self.worker).draw(self.request, output, limit, self.wantGpu);
             }
-            (use self.wire).open((use self.worker).publicationLength());
-            self.stagedGpu = (use self.worker).publicationUsesGpu();
-            if (self.stagedGpu) {
-                (use commands).resize(frame.width(), frame.height());
-                (use self.gpuReader).stage(use self.wire, use commands, frameBytes, self.request, self.nextRevision, 1);
-            } else {
-                (use self.reader).stageForBase(use self.wire, use frame, frameBytes, self.request, self.nextRevision, 1, self.patchBase);
-            }
-            const geometry = (use self.worker).geometryBytes();
-            const scroll = (use self.worker).publicationOffsetPatch();
-            if (geometry > 0) {
-                if (scroll.slot !== -1) { throw -74; }
-                if (!(use self.layout).stageForDocument(use self.wire, geometry, self.request, self.nextRevision, 1)) { throw -74; }
-            } else {
-                if (self.reader.stagedPatchBase() !== self.patchBase || !self.layout.hasFrame()) { throw -74; }
-                if (scroll.slot < -1 || scroll.slot >= (use self.layout).count(LayoutSnapshotSection.Box)
-                    || !(scroll.x >= -16384.0 && scroll.x <= 16384.0 && scroll.y >= -16384.0 && scroll.y <= 16384.0)) { throw -74; }
-                self.stagedReusesGeometry = true;
-                self.stagedScrollOffset = scroll;
-            }
-            (use self.wire).finish();
-            self.stagedScrollY = (use self.worker).publicationScroll();
+            (use self).stageOutput(use frame, use commands, frameBytes);
         } catch (reason) {
             (use self).discardStaged();
             if (!self.worker.retainedInFlight()) { (use self.wire).resetAfterJoin(); }
