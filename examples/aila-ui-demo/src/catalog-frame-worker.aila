@@ -24,7 +24,7 @@ function surfaceOffset() -> i64 { return 288; }
 function chromeOffset() -> i64 { return surfaceOffset() + catalogSurfaceStateBytes(); }
 function titleOffset() -> i64 { return chromeOffset() + 24; }
 function bootstrapCapacity() -> i64 { return titleOffset() + titleCapacity() + presentationCapacity(); }
-function completionSize() -> i64 { return 88; }
+function completionSize() -> i64 { return 96; }
 // Joining releases temporary allocations used to compose the retained frames.
 function retainedFrameLimit() -> i64 { return 32; }
 function validScroll(value: f64) -> bool { return value >= 0.0 && value <= 9007199254740991.0; }
@@ -74,13 +74,14 @@ record PaintJob {
     epoch: i64; revision: i64; contentRevision: i64; request: i64; base: i64;
     snapshotRevision: i64; interaction: PaintInteraction; scrollbar: ScrollbarValue; presentation: PresentationEdit;
     width: i64; height: i64; pixelWidth: i64; pixelHeight: i64; scaleTop: i64; scaleBottom: i64;
-    output: i64; outputLimit: i64; gpu: bool; fontRequests: i64; fontReplies: i64; completion: i64;
+    output: i64; outputLimit: i64; gpu: bool; allowCpuScroll: bool; fontRequests: i64; fontReplies: i64; completion: i64;
 }
 
 function readPaintJob(use packet: Buffer<Byte>) -> PaintJob {
     const revision = bufferI64(use packet, 40);
     const indicator = bufferI64(use packet, 208);
-    if (indicator < 0 || indicator > 1) { throw -74; }
+    const modes = bufferI64(use packet, 120);
+    if (indicator < 0 || indicator > 1 || modes < 0 || modes > 3) { throw -74; }
     const interaction = PaintInteraction { focusRevision: bufferI64(use packet, 200),
         focus: bufferI64(use packet, 176), hover: bufferI64(use packet, 184), active: bufferI64(use packet, 192),
         indicator: indicator === 1 };
@@ -103,7 +104,8 @@ function readPaintJob(use packet: Buffer<Byte>) -> PaintJob {
         request: bufferI64(use packet, 48), base: bufferI64(use packet, 160), width: bufferI64(use packet, 56),
         height: bufferI64(use packet, 64), pixelWidth: bufferI64(use packet, 72), pixelHeight: bufferI64(use packet, 80),
         scaleTop: bufferI64(use packet, 88), scaleBottom: bufferI64(use packet, 96), output: bufferI64(use packet, 104),
-        outputLimit: bufferI64(use packet, 112), gpu: bufferI64(use packet, 120) === 1, fontRequests: bufferI64(use packet, 136),
+        outputLimit: bufferI64(use packet, 112), gpu: modes % 2 === 1, allowCpuScroll: modes >= 2,
+        fontRequests: bufferI64(use packet, 136),
         fontReplies: bufferI64(use packet, 144), completion: bufferI64(use packet, 152) };
 }
 
@@ -111,7 +113,9 @@ record ScrollOffsetPatch { slot: i64; x: f64; y: f64; }
 
 function noScrollOffsetPatch() -> ScrollOffsetPatch { return ScrollOffsetPatch { slot: -1, x: 0.0, y: 0.0 }; }
 
-record Publication { frameBytes: i64; geometryBytes: i64; scrollY: f64; scroll: ScrollOffsetPatch; totalBytes: i64; gpu: bool; }
+record Publication {
+    frameBytes: i64; geometryBytes: i64; scrollY: f64; scroll: ScrollOffsetPatch; totalBytes: i64; gpu: bool; cpuRows: i64;
+}
 
 function renderGpu(job: PaintJob, use surface: DemoSurface, use commands: GpuFrameCommands,
     use chrome: WindowFrame, framed: bool) -> bool {
@@ -252,6 +256,7 @@ class CatalogPaint {
     interaction: PaintInteraction;
     pixelRequest: i64;
     patchWritten: bool;
+    cpuRows: i64;
     lastGeometryRequest: i64;
     commands: GpuFrameCommands;
     cpuWriter: WebPaintFrameWriter;
@@ -284,6 +289,7 @@ class CatalogPaint {
         self.interaction = job.interaction;
         self.pixelRequest = 0;
         self.patchWritten = false;
+        self.cpuRows = 0;
         self.lastGeometryRequest = 0;
         self.commands = new GpuFrameCommands(job.pixelWidth, job.pixelHeight);
         self.cpuWriter = new WebPaintFrameWriter(hitCapacity());
@@ -384,6 +390,12 @@ class CatalogPaint {
         self.fullScene = true;
         if (ready && !framed && (use self.surface).redrawViewportScroll(use self.pixels, use self.previousScene,
             job.scaleTop, job.scaleBottom)) {
+            if (job.allowCpuScroll) {
+                const rows = self.surface.viewportScrollShift();
+                self.cpuRows = rows;
+                if (rows > 0) { return new PixelRegion(0, job.pixelHeight - rows, job.pixelWidth, job.pixelHeight); }
+                return new PixelRegion(0, 0, job.pixelWidth, 0 - rows);
+            }
             return new PixelRegion(0, 0, job.pixelWidth, job.pixelHeight);
         }
         if (framed) {
@@ -403,7 +415,7 @@ class CatalogPaint {
             const region = (use self).redrawCpu(framed, job);
             self.pixelRequest = job.request;
             const area = (region.right() - region.left()) * (region.bottom() - region.top());
-            if (base > 0 && base === job.base && area * 2 < job.pixelWidth * job.pixelHeight) {
+            if (base > 0 && base === job.base && (self.cpuRows !== 0 || area * 2 < job.pixelWidth * job.pixelHeight)) {
                 self.patchWritten = true;
                 return (use self.surface).writePatch(use self.cpuWriter, use output, use self.pixels,
                     view self.identity, job.request, base, view region);
@@ -430,6 +442,7 @@ class CatalogPaint {
         } else { (use self.surface).visit(view self.document); }
         const output = new WebPaintTransferWriter(job.output, job.outputLimit);
         self.patchWritten = false;
+        self.cpuRows = 0;
         let frameBytes = 0;
         let gpu: bool = false;
         if (job.gpu) {
@@ -458,13 +471,13 @@ class CatalogPaint {
         if (total !== frameBytes + geometryBytes) { throw -74; }
         self.lastGeometryRequest = job.request;
         return Publication { frameBytes: frameBytes, geometryBytes: geometryBytes,
-            scrollY: self.surface.frameScrollY(), scroll: scroll, totalBytes: total, gpu: gpu };
+            scrollY: self.surface.frameScrollY(), scroll: scroll, totalBytes: total, gpu: gpu, cpuRows: self.cpuRows };
     }
 }
 
 function failedPublication(error: i64) -> Publication {
     return Publication { frameBytes: error, geometryBytes: 0, scrollY: 0.0,
-        scroll: noScrollOffsetPatch(), totalBytes: 0, gpu: false };
+        scroll: noScrollOffsetPatch(), totalBytes: 0, gpu: false, cpuRows: 0 };
 }
 
 function completePaint(job: PaintJob, result: Publication) {
@@ -481,6 +494,7 @@ function completePaint(job: PaintJob, result: Publication) {
     binary.writeI64(use done, result.scroll.slot);
     binary.writeI64(use done, f64Bits(result.scroll.x));
     binary.writeI64(use done, f64Bits(result.scroll.y));
+    binary.writeI64(use done, result.cpuRows);
     const sender = new JobSender(job.completion, 1);
     checkStatus((use sender).trySendFrom(use done));
 }
@@ -597,6 +611,7 @@ class CatalogFrameWorker {
     frameMenu: i64;
     frameTitle: Bytes;
     patchBase: i64;
+    allowCpuScroll: bool;
     disposed: bool;
 
     init() {
@@ -654,6 +669,7 @@ class CatalogFrameWorker {
         self.frameMenu = 0;
         self.frameTitle = Bytes("");
         self.patchBase = 0;
+        self.allowCpuScroll = false;
         self.disposed = false;
         self.retentionActive = false;
         self.retentionBusy = false;
@@ -670,6 +686,7 @@ class CatalogFrameWorker {
 
     public method retainedQueue(view self) -> i64 { return self.retained.id(); }
     public method setPatchBase(use self, base: i64) { self.patchBase = base; }
+    public method allowCpuScroll(use self, enabled: bool) { self.allowCpuScroll = enabled; }
     public method setScrollbarValue(use self, value: ScrollbarValue) { self.scrollbar = value; }
     public method setControlBatch(use self, edit: PresentationEdit) { self.controlBatch = edit; }
     public method retainedNeedsRenewal(view self) -> bool { return self.retentionRenewal; }
@@ -863,7 +880,7 @@ class CatalogFrameWorker {
         (view self.binary).writeI64(use self.request, self.scaleBottom);
         (view self.binary).writeI64(use self.request, output);
         (view self.binary).writeI64(use self.request, limit);
-        (view self.binary).writeI64(use self.request, i64(gpu));
+        (view self.binary).writeI64(use self.request, i64(gpu) + 2 * i64(self.allowCpuScroll));
         (view self.binary).writeI64(use self.request, self.contentRevision);
         (view self.binary).writeI64(use self.request, self.fonts.requestId());
         (view self.binary).writeI64(use self.request, self.fonts.replyId());
@@ -1062,6 +1079,7 @@ class CatalogFrameWorker {
     public method publicationScroll(use self) -> f64 { return f64FromBits(bufferI64(use self.result, 32)); }
     public method publicationLength(use self) -> i64 { return bufferI64(use self.result, 40); }
     public method publicationUsesGpu(use self) -> bool { return bufferI64(use self.result, 56) === 1; }
+    public method publicationCpuRows(use self) -> i64 { return bufferI64(use self.result, 88); }
     public method publicationOffsetPatch(use self) -> ScrollOffsetPatch {
         return ScrollOffsetPatch { slot: bufferI64(use self.result, 64), x: f64FromBits(bufferI64(use self.result, 72)),
             y: f64FromBits(bufferI64(use self.result, 80)) };
@@ -1095,6 +1113,7 @@ export class CatalogFrames {
     wantGpu: bool;
     patchBase: i64;
     stagedScrollY: f64;
+    stagedCpuRows: i64;
     stagedScrollOffset: ScrollOffsetPatch;
     scrollY: f64;
     asyncLimit: i64;
@@ -1120,6 +1139,7 @@ export class CatalogFrames {
         self.wantGpu = false;
         self.patchBase = 0;
         self.stagedScrollY = 0.0;
+        self.stagedCpuRows = 0;
         self.stagedScrollOffset = noScrollOffsetPatch();
         self.scrollY = 0.0;
         self.asyncLimit = 0;
@@ -1179,6 +1199,7 @@ export class CatalogFrames {
         (use self.gpuReader).discardStaged();
         (use self.layout).discardStaged();
         self.stagedReusesGeometry = false;
+        self.stagedCpuRows = 0;
         self.stagedScrollOffset = noScrollOffsetPatch();
     }
 
@@ -1201,6 +1222,9 @@ export class CatalogFrames {
     }
 
     public method presentStagedPatch(use self, use target: PixelWindow) -> bool io {
+        if (self.stagedCpuRows !== 0) {
+            return (use self.reader).presentStagedScroll(use target, self.stagedCpuRows);
+        }
         return (use self.reader).presentStagedPatch(use target);
     }
 
@@ -1261,6 +1285,12 @@ export class CatalogFrames {
         }
         const geometry = (use self.worker).geometryBytes();
         const scroll = (use self.worker).publicationOffsetPatch();
+        const rows = (use self.worker).publicationCpuRows();
+        if (rows !== 0) {
+            const height = frame.height();
+            if (self.stagedGpu || geometry <= 0 || self.patchBase <= 0 || rows <= 0 - height || rows >= height
+                || self.reader.stagedPatchBase() !== self.patchBase) { throw -74; }
+        }
         if (geometry > 0) {
             if (scroll.slot !== -1) { throw -74; }
             if (!(use self.layout).stageForDocument(use self.wire, geometry, self.request, self.nextRevision, 1)) { throw -74; }
@@ -1273,10 +1303,16 @@ export class CatalogFrames {
         }
         (use self.wire).finish();
         self.stagedScrollY = (use self.worker).publicationScroll();
+        self.stagedCpuRows = rows;
     }
 
     public method beginAsync(use self, view frame: PixelFrame) -> bool io {
         if (self.wantGpu || !self.worker.asyncRetainedReady()) { return false; }
+        // This path is presented through PixelWindow. Synchronous draws also
+        // serve offscreen clients and the full-frame recovery path.
+        #[if target=linux]
+            (use self.worker).allowCpuScroll(true);
+        #[endif]
         const limit = (use self).beginOutput(view frame);
         const output = (use self.wire).begin();
         try { (use self.worker).beginAsyncRetained(self.request, output, limit); }
@@ -1312,6 +1348,7 @@ export class CatalogFrames {
     // Keep pixels, geometry and hit map staged until the accepted presentation.
     public method draw(use self, use frame: PixelFrame, use commands: GpuFrameCommands) io {
         (view self).requireIdle();
+        (use self.worker).allowCpuScroll(false);
         const limit = (use self).beginOutput(view frame);
         let output = (use self.wire).begin();
         try {

@@ -1147,11 +1147,8 @@ static uint32_t rgba_word(const uint8_t *pixel)
     return (uint32_t)pixel[0] << 24 | (uint32_t)pixel[1] << 16 | (uint32_t)pixel[2] << 8 | pixel[3];
 }
 
-static void write_cpu_pixels(cairo_surface_t *surface, const WindowRectangle area, const uint8_t *rgba)
+static void write_cpu_rows(unsigned char *pixels, int stride, WindowRectangle area, const uint8_t *rgba)
 {
-    api.surface_flush(surface);
-    unsigned char *pixels = api.surface_data(surface);
-    const int stride = api.surface_stride(surface);
     for (int y = 0; y < area.height; ++y) {
         uint32_t *target = (uint32_t *)(pixels + (size_t)(area.y + y) * stride) + area.x;
         for (int x = 0; x < area.width; ++x, rgba += 4) {
@@ -1162,6 +1159,12 @@ static void write_cpu_pixels(cairo_surface_t *surface, const WindowRectangle are
             target[x] = alpha << 24 | red << 16 | green << 8 | blue;
         }
     }
+}
+
+static void write_cpu_pixels(cairo_surface_t *surface, const WindowRectangle area, const uint8_t *rgba)
+{
+    api.surface_flush(surface);
+    write_cpu_rows(api.surface_data(surface), api.surface_stride(surface), area, rgba);
     api.surface_mark_dirty_rectangle(surface, area.x, area.y, area.width, area.height);
 }
 
@@ -1255,6 +1258,58 @@ static int64_t present_cpu_patch(WindowSession *session, const uint8_t *input, s
     uint8_t cursor[9] = { WINDOW_IME_CURSOR };
     memcpy(cursor + 1, caret, 8);
     return set_ime_cursor(session, cursor, sizeof(cursor));
+}
+
+static int64_t present_cpu_scroll(WindowSession *session, const uint8_t *input, size_t count)
+{
+    if (!session->window || session->destroyed) return -EBADF;
+    if (count < WINDOW_CPU_PATCH_HEADER) return -EINVAL;
+    const uint32_t width = get_u16(input + 1), height = get_u16(input + 3);
+    const WindowScale requested = { get_u16(input + 5), get_u16(input + 7) };
+    const uint64_t base = get_u64(input + 9), request = get_u64(input + 17);
+    const uint64_t encoded = get_u64(input + 25);
+    const int backward = encoded > INT64_MAX;
+    const uint64_t magnitude = backward ? 0u - encoded : encoded;
+    if (!width || !height || !requested.top || !requested.bottom || !base || request <= base
+        || request > INT64_MAX || magnitude == 0 || magnitude >= height || get_u32(input + 33) != 0
+        || count != WINDOW_CPU_PATCH_HEADER + (uint64_t)width * magnitude * 4u) return -EINVAL;
+
+    WindowCpu *cpu = &session->cpu;
+    const WindowScale current = window_scale(session->scale_top * session->device_scale, session->scale_bottom);
+    if (width != session->width || height != session->height || !same_window_scale(requested, current)
+        || !cpu->surface || cpu->request != base || request <= cpu->last_request
+        || cpu->width != width || cpu->height != height || cpu->scale != session->device_scale
+        || session->holding_frame || session->gpu.enabled || session->caret_visible) return -WINDOW_STALE_FRAME;
+
+    const uint32_t rows = (uint32_t)magnitude, overlap = height - rows;
+    const uint8_t *strip = input + WINDOW_CPU_PATCH_HEADER;
+    api.surface_flush(cpu->surface);
+    unsigned char *pixels = api.surface_data(cpu->surface);
+    const int stride = api.surface_stride(cpu->surface);
+    if (api.surface_status(cpu->surface) || !pixels || stride < (int)width * 4) return -EIO;
+    uint32_t background;
+    if (backward) {
+        uint32_t bottom;
+        memcpy(&bottom, pixels + (size_t)(overlap - 1) * stride + (width - 1) * 4u, sizeof(bottom));
+        if ((bottom >> 24) != 255u) return -WINDOW_STALE_FRAME;
+        background = bottom << 8 | 255u;
+        memmove(pixels + (size_t)rows * stride, pixels, (size_t)overlap * stride);
+    } else {
+        background = rgba_word(strip + ((size_t)width * rows - 1) * 4u);
+        memmove(pixels, pixels + (size_t)rows * stride, (size_t)overlap * stride);
+    }
+    const WindowRectangle stripe = { 0, backward ? 0 : (int)overlap, (int)width, (int)rows };
+    write_cpu_rows(pixels, stride, stripe, strip);
+    api.surface_mark_dirty_rectangle(cpu->surface, 0, 0, (int)width, (int)height);
+    cpu->request = request;
+    cpu->last_request = request;
+    finish_frame(session, background);
+    api.widget_queue_draw(session->image);
+    if (session->trace_presentation) {
+        fprintf(stderr, "AILA_GUI_CPU_SCROLL %u %u %d\n", width, height, backward ? -(int)rows : (int)rows);
+        fprintf(stderr, "AILA_GUI_PRESENT %u %u\n", width, height);
+    }
+    return 0;
 }
 
 static int64_t pump_window(WindowSession *session)
@@ -1474,6 +1529,7 @@ int64_t aila_bytes_v1(const uint8_t *input, size_t count,
     if (input[0] == WINDOW_PRESENT || input[0] == WINDOW_PRESENT_TRACKED_CPU)
         return present_window(session, input, count, input[0] == WINDOW_PRESENT_TRACKED_CPU);
     if (input[0] == WINDOW_PRESENT_CPU_PATCH) return present_cpu_patch(session, input, count);
+    if (input[0] == WINDOW_PRESENT_CPU_SCROLL) return present_cpu_scroll(session, input, count);
     if (input[0] == WINDOW_GPU_ENABLE && count == 1) return enable_gpu(session);
     if (input[0] == WINDOW_PRESENT_GPU) return present_gpu(session, input + 1, count - 1, 0, NULL);
     if (input[0] == WINDOW_PRESENT_TRACKED_GPU) {
