@@ -1,4 +1,5 @@
 import { appendByte, byteLength, clearBuffer } from "std/bytes";
+import { isqrt } from "std/u64";
 import { GuiRect } from "../geometry.aila";
 import { PixelFrame, RasterSurface } from "./frame.aila";
 import { GpuFrameCommands } from "./gpu-commands.aila";
@@ -389,6 +390,7 @@ class RasterArea {
     outerRadius: i64;
     innerRadius: i64;
     ringInset: i64;
+    roundedSamples: List<i64>;
     skippedPixels: ClipBox;
     projection: ClipBox;
     miter: AxialMiter;
@@ -406,6 +408,12 @@ class RasterArea {
         self.outerRadius = 0;
         self.innerRadius = 0;
         self.ringInset = 0;
+        self.roundedSamples = new List<i64> (16);
+        let sample = 0;
+        while (sample < 16) {
+            (use self.roundedSamples).append(0);
+            sample = sample + 1;
+        }
         self.skippedPixels = new ClipBox();
         self.projection = new ClipBox();
         self.miter = new AxialMiter();
@@ -478,6 +486,63 @@ class RasterArea {
         self.outerRadius = radius;
         self.innerRadius = maximum(0, radius - inset);
         self.ringInset = inset;
+    }
+
+    method setRoundedSampleSpan(use self, view clip: ClipStack, slot: i64, y: i64, inset: i64, radius: i64) {
+        const left = self.outerLeft + inset;
+        const top = self.outerTop + inset;
+        const right = self.outerRight - inset;
+        const bottom = self.outerBottom - inset;
+        let begin = 0;
+        let end = 0;
+        if (left < right && y >= top && y < bottom && y >= clip.worldTop() && y < clip.worldBottom()) {
+            let edgeLeft = left;
+            let edgeRight = right;
+            const dy = maximum(top + radius - y, y - (bottom - radius));
+            if (radius > 0 && dy > 0) {
+                const dx = i64(isqrt(u64(radius * radius - dy * dy)));
+                edgeLeft = left + radius - dx;
+                edgeRight = minimum(right, right - radius + dx + 1);
+            }
+            begin = firstSampleAt(maximum(clip.worldLeft(), edgeLeft), self.currentScale);
+            end = firstSampleAt(minimum(clip.worldRight(), edgeRight), self.currentScale);
+            end = maximum(begin, end);
+        }
+        (use self.roundedSamples).set(slot, begin);
+        (use self.roundedSamples).set(slot + 1, end);
+    }
+
+    // A circular corner has one horizontal interval on each sample row.
+    // Quantize its inclusive circle edge to the original 4x4 sample grid.
+    public method prepareRoundedSamples(use self, view clip: ClipStack, py: i64) {
+        const scale = self.currentScale;
+        let sub = 0;
+        while (sub < 4) {
+            const y = pixelSubsample(py, sub, scale.top, scale.bottom);
+            const slot = sub * 4;
+            (use self).setRoundedSampleSpan(view clip, slot, y, 0, self.outerRadius);
+            if (self.ringInset > 0) {
+                (use self).setRoundedSampleSpan(view clip, slot + 2, y, self.ringInset, self.innerRadius);
+            }
+            sub = sub + 1;
+        }
+    }
+
+    public method roundedCoverage(view self, x: i64) -> i64 {
+        let coverage = 0;
+        let slot = 0;
+        while (slot < 16) {
+            const left = self.roundedSamples.at(slot);
+            const right = self.roundedSamples.at(slot + 1);
+            coverage = coverage + samplesInPixel(x, left, right);
+            if (self.ringInset > 0) {
+                const innerLeft = maximum(left, self.roundedSamples.at(slot + 2));
+                const innerRight = minimum(right, self.roundedSamples.at(slot + 3));
+                coverage = coverage - samplesInPixel(x, innerLeft, innerRight);
+            }
+            slot = slot + 4;
+        }
+        return coverage;
     }
 
     public method holeInset(view self) -> i64 {
@@ -797,7 +862,7 @@ function roundedPixelCoverage(view area: RasterArea, view clip: ClipStack, scale
 // For screen-aligned geometry, only the corners and fractional-pixel edges
 // need subpixel samples. Full spans preserve the sampled paint exactly.
 function drawRoundedRect(view scene: Scene, command: i64, use frame: RasterSurface,
-    use area: RasterArea, view clip: ClipStack, transform: Affine) {
+    use area: RasterArea, view clip: ClipStack, transform: Affine, sampleSpans: bool) {
     const outerLeft = scene.x(command) + transform.x;
     const outerTop = scene.y(command) + transform.y;
     const outerRight = outerLeft + scene.width(command);
@@ -853,6 +918,7 @@ function drawRoundedRect(view scene: Scene, command: i64, use frame: RasterSurfa
         }
         let rowColor = 0;
         if (constantAlongRow) { rowColor = samplePaint(view scene, paint, 0, cy); }
+        let sampled = false;
         let px = pixelLeft;
         while (px < pixelRight) {
             if (px >= emptyLeft && px < emptyRight) {
@@ -868,6 +934,12 @@ function drawRoundedRect(view scene: Scene, command: i64, use frame: RasterSurfa
                     px = end;
                     continue;
                 }
+            } else if (sampleSpans) {
+                if (!sampled) {
+                    (use area).prepareRoundedSamples(view clip, py);
+                    sampled = true;
+                }
+                coverage = area.roundedCoverage(px);
             } else {
                 coverage = roundedPixelCoverage(view area, view clip, scale, px, py);
             }
@@ -2096,6 +2168,8 @@ export class SceneRasterizer {
         const right = self.area.damageRight();
         const bottom = self.area.damageBottom();
         if (left === right || top === bottom) { return; }
+        // A clipped patch may touch only a few edge samples of each shape.
+        const fullFrame = left === 0 && top === 0 && right === frame.width() && bottom === frame.height();
         (use frame).setTextCaret(0, 0, 0, 0);
         if (reset) { (use frame).clearRect(left, top, right, bottom); }
         (use self.clipStack).reset(logicalWidth, logicalHeight);
@@ -2128,7 +2202,7 @@ export class SceneRasterizer {
                 if (kind === SceneKind.StrokeRect) { (use self.stroke).prepare(view scene, index); }
                 if (kind === SceneKind.FillRoundedRect && isTranslation(transform) && self.clips.length() === 0
                     && translatedCenterIsValid(view scene, index, scale)) {
-                    drawRoundedRect(view scene, index, use frame, use self.area, view self.clipStack, transform);
+                    drawRoundedRect(view scene, index, use frame, use self.area, view self.clipStack, transform, fullFrame);
                 } else if (kind !== SceneKind.FillRoundedRect && isIdentity(transform) && !self.clipStack.isTransformed()) {
                     drawRect(view scene, index, use frame, view self.area, view self.clipStack, view self.stroke);
                 } else {
