@@ -14,6 +14,7 @@ import { GlyphPath, GlyphScanline, GlyphScanlines, flattenGlyph, flattenGlyphInt
 record ClipBounds { left: i64; top: i64; right: i64; bottom: i64; }
 record Affine { a: i64; b: i64; c: i64; d: i64; x: i64; y: i64; }
 record RasterScale { top: i64; bottom: i64; }
+record RasterViewport { width: i64; height: i64; scale: RasterScale; }
 record ClipRegion { bounds: ClipBounds; transform: Affine; determinant: i64; }
 
 function identity() -> Affine { return Affine { a: 65536, b: 0, c: 0, d: 65536, x: 0, y: 0 }; }
@@ -1981,9 +1982,46 @@ export class SceneRasterizer {
         (use self.clipStack).pop();
     }
 
+    // Command insertion or removal can desynchronise the two scene streams.
+    // Reconstruct the clip stack and measure each remaining drawing in its
+    // own scene so pixels from removed commands are included too.
+    method includeDrawingTail(use self, view scene: Scene, start: i64, view frame: PixelFrame,
+        viewport: RasterViewport, use text: TextDamage) io {
+        const scale = viewport.scale;
+        (use self).prepareTransforms(view scene, viewport.width, viewport.height, scale.top, scale.bottom,
+            frame.width(), frame.height());
+        if (start >= scene.length()) { return; }
+        (use self.clipStack).reset(viewport.width, viewport.height);
+        (use self.clips).clear();
+        let textReady = false;
+        let index = 0;
+        while (index < scene.length()) {
+            const kind = scene.kind(index);
+            const transform = self.transforms.at(index);
+            if (kind === SceneKind.PushClip) {
+                (use self).pushSceneClip(view scene, index, transform, scale);
+            } else if (kind === SceneKind.PopClip) {
+                (use self).popSceneClip();
+            } else if (index >= start && kind !== SceneKind.PushTransform && kind !== SceneKind.PopTransform) {
+                if (kind === SceneKind.DrawText) {
+                    if (!textReady) {
+                        (use self.area).begin(scale.top, scale.bottom, 0, 0, frame.width(), frame.height());
+                        (use self.scratch).beginMasks(scale.top, scale.bottom);
+                        textReady = true;
+                    }
+                    (use self.area).placeText(transform, view self.clipStack, view self.clips);
+                    (use self).drawText(view scene, index, use text);
+                } else {
+                    (use self).includeChangedDrawing(view scene, index, kind, transform, scale, view frame);
+                }
+            }
+            index = index + 1;
+        }
+    }
+
     method collectChangedBounds(use self, view previous: Scene, view scene: Scene, view frame: PixelFrame,
         logicalWidth: i64, logicalHeight: i64, scale: RasterScale) -> bool io {
-        if (!previous.ready() || previous.length() !== scene.length()
+        if (!previous.ready()
             || previous.runCount() > 0 && !(use self).retainedFontsAreCurrent()) { return false; }
         (use self.clipStack).reset(logicalWidth, logicalHeight);
         (use self.clips).clear();
@@ -1992,17 +2030,19 @@ export class SceneRasterizer {
         let textReady = false;
         const previousCaret = previous.textCaretCommand();
         const caret = scene.textCaretCommand();
+        const paired = minimum(previous.length(), scene.length());
+        const differentLength = previous.length() !== scene.length();
         let index = 0;
-        while (index < scene.length()) {
+        while (index < paired) {
             const kind = scene.kind(index);
-            if (kind !== previous.kind(index)) { return false; }
+            if (kind !== previous.kind(index)) { break; }
             if (kind === SceneKind.PushClip) {
-                if (!sameSceneBounds(view previous, view scene, index)) { return false; }
+                if (!sameSceneBounds(view previous, view scene, index)) { break; }
                 (use self).pushSceneClip(view scene, index, self.transforms.at(index), scale);
             } else if (kind === SceneKind.PopClip) {
                 (use self).popSceneClip();
             } else if (kind === SceneKind.PushTransform) {
-                if (!sameSceneTransform(view previous, view scene, index)) { return false; }
+                if (!sameSceneTransform(view previous, view scene, index)) { break; }
             } else if (kind !== SceneKind.PopTransform && (!sameSceneDrawing(view previous, view scene, index, kind)
                 || previousCaret !== caret && (index === previousCaret || index === caret))) {
                 const transform = self.transforms.at(index);
@@ -2021,6 +2061,13 @@ export class SceneRasterizer {
                 }
             }
             index = index + 1;
+        }
+        if (!differentLength && index !== paired) { return false; }
+        if (differentLength) {
+            if (index === 0 || index * 4 < paired) { return false; }
+            const viewport = RasterViewport { width: logicalWidth, height: logicalHeight, scale: scale };
+            (use self).includeDrawingTail(view previous, index, view frame, viewport, use text);
+            (use self).includeDrawingTail(view scene, index, view frame, viewport, use text);
         }
         text.includeIn(use self.changedBounds);
         return true;
