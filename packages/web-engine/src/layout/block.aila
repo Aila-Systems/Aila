@@ -2,7 +2,7 @@ import { byteAt, byteLength } from "std/bytes";
 import { StringBuilder } from "std/string";
 import { htmlSignedAttribute } from "../html/dimensions.aila";
 import { HtmlDirectionBoundary, htmlDirectionBoundary } from "../html/direction.aila";
-import { DomKind, DomNamespace, HtmlDocument, outerSvgElement } from "../dom/document.aila";
+import { DomKind, DomNamespace, DomTableWindowDiff, HtmlDocument, outerSvgElement } from "../dom/document.aila";
 import { htmlAsciiEqual, htmlOnlySpace } from "../html/input.aila";
 import { cssAspectRatio } from "../style/aspect-ratio.aila";
 import { CssSelectorTarget } from "../selectors/program.aila";
@@ -1815,11 +1815,27 @@ function appendOutsideListMarker(use lines: WebInlineLines, use text: WebTextMea
 }
 
 record FixedTableTextEdit { slot: i64; generation: i64; text: Bytes; }
+record FixedTableSnapshots { oldStyle: i64; oldContent: i64; newStyle: i64; newContent: i64; slots: i64; table: i64; }
+
+function tableMetadataValue(name: Bytes, value: Bytes) -> bool {
+    const length = byteLength(value);
+    if (name === Bytes("data-row")) { return length <= 64; }
+    if (length === 0 || length > 19 || (name === Bytes("aria-rowindex") && byteAt(value, 0) === 48)) { return false; }
+    let offset = 0;
+    while (offset < length) {
+        const digit = byteAt(value, offset);
+        if (digit < 48 || digit > 57) { return false; }
+        offset = offset + 1;
+    }
+    return true;
+}
 
 export class WebFixedTableTextEdits {
     edits: List<FixedTableTextEdit>;
     replacements: WebInlineLines;
     indices: List<i64>;
+    diff: DomTableWindowDiff;
+    snapshots: Option<FixedTableSnapshots>;
     capacity: i64;
 
     init(capacity: i64) {
@@ -1827,20 +1843,66 @@ export class WebFixedTableTextEdits {
         self.edits = new List<FixedTableTextEdit>(capacity);
         self.replacements = new WebInlineLines(capacity);
         self.indices = new List<i64>(capacity);
+        self.diff = new DomTableWindowDiff(capacity);
+        self.snapshots = Option<FixedTableSnapshots>.None;
         self.capacity = capacity;
     }
 
-    public method clear(use self) { (use self.edits).clear(); }
+    public method clear(use self) {
+        (use self.edits).clear();
+        (use self.diff).clear();
+        self.snapshots = Option<FixedTableSnapshots>.None;
+    }
 
     public method append(use self, slot: i64, generation: i64, text: Bytes) {
         const count = self.edits.length();
         if (slot < 0 || generation < 1 || (count > 0 && slot <= self.edits.at(count - 1).slot)) { throw -22; }
         if (count === self.capacity) { throw -28; }
         (use self.edits).append(FixedTableTextEdit { slot: slot, generation: generation, text: text });
+        self.snapshots = Option<FixedTableSnapshots>.None;
     }
 
     public method count(view self) -> i64 { return self.edits.length(); }
     public method edit(view self, index: i64) -> FixedTableTextEdit { return self.edits.at(index); }
+
+    public method collectSnapshot(use self, view previous: HtmlDocument, view next: HtmlDocument,
+        use sources: CssSheetStyles, table: i64, scrollbar: i64) -> bool {
+        (use self).clear();
+        if (previous.layoutContentRevision() <= 0 || next.layoutContentRevision() <= previous.layoutContentRevision()
+            || next.styleRevision() <= previous.styleRevision()
+            || !previous.diffTableWindow(view next, table, scrollbar, use self.diff)) { return false; }
+        let index = 0;
+        while (index < self.diff.attributeCount()) {
+            const change = self.diff.attribute(index);
+            if (!tableMetadataValue(change.name, change.value) || !(use sources).canChangeTableMetadata(change.name)) { return false; }
+            index = index + 1;
+        }
+        index = 0;
+        while (index < self.diff.textCount()) {
+            const change = self.diff.text(index);
+            (use self).append(change.node, change.generation, change.value);
+            index = index + 1;
+        }
+        self.snapshots = Option<FixedTableSnapshots>.Some(FixedTableSnapshots {
+            oldStyle: previous.styleRevision(), oldContent: previous.layoutContentRevision(),
+            newStyle: next.styleRevision(), newContent: next.layoutContentRevision(), slots: next.count(), table: table
+        });
+        return true;
+    }
+
+    public method snapshotTable(view self, view previous: HtmlDocument, view next: HtmlDocument) -> i64 {
+        match self.snapshots {
+            Some(pair) {
+                if (pair.oldStyle === previous.styleRevision() && pair.oldContent === previous.layoutContentRevision()
+                    && pair.newStyle === next.styleRevision() && pair.newContent === next.layoutContentRevision()
+                    && pair.slots === previous.count() && pair.slots === next.count()) { return pair.table; }
+            }
+            None {}
+        }
+        return -1;
+    }
+
+    public method metadataChanges(view self) -> i64 { return self.diff.attributeCount(); }
 
     public method begin(use self) {
         (use self.replacements).clear();
@@ -1857,6 +1919,14 @@ export class WebFixedTableTextEdits {
         while (index < self.count()) {
             const edit = self.edit(index);
             (use document).setCharacterData(edit.slot, edit.text);
+            (use lines).replaceRun(self.indices.at(index), self.replacements.fragment(index));
+            index = index + 1;
+        }
+    }
+
+    public method applyLines(view self, use lines: WebInlineLines) {
+        let index = 0;
+        while (index < self.count()) {
             (use lines).replaceRun(self.indices.at(index), self.replacements.fragment(index));
             index = index + 1;
         }
@@ -1992,6 +2062,7 @@ export class WebBlockLayout {
             || needsStyledInlineLayout(view document, view styles, cell, slot, -1)) { return -1; }
         const input = fixedCellInlineInput(view styles, cell, edit.text);
         const original = fixedCellInlineInput(view styles, cell, document.text(slot));
+        // Both forms must contain text, so this edit cannot change :empty.
         if (!input.valid || !original.valid || old.text !== original.text) { return -1; }
         (use candidate).clear();
         const area = inlineSpace(cell, bounds.x, old.y, bounds.width, true);
@@ -2008,12 +2079,8 @@ export class WebBlockLayout {
         return index;
     }
 
-    // Validate the entire batch before writing either the DOM or inline runs.
-    // The styles and viewport are those used to lay out the supplied DOM.
-    public method applyFixedTableText(use self, use document: HtmlDocument, view styles: CssComputedStyles,
-        use text: WebTextMeasurer, use lines: WebInlineLines, use edits: WebFixedTableTextEdits) -> bool io {
-        if (self.revision < 0 || self.revision !== document.styleRevision() || self.contentRevision <= 0
-            || self.contentRevision !== document.layoutContentRevision() || self.boxCount() !== document.count()) { return false; }
+    method stageTableText(view self, view document: HtmlDocument, view styles: CssComputedStyles,
+        use text: WebTextMeasurer, view lines: WebInlineLines, use edits: WebFixedTableTextEdits) -> bool io {
         (use edits).begin();
         if (edits.count() === 0) { return true; }
         const candidate = new WebInlineLines(2);
@@ -2024,6 +2091,16 @@ export class WebBlockLayout {
             (use edits).stage(run, view candidate);
             index = index + 1;
         }
+        return true;
+    }
+
+    // Validate the entire batch before writing either the DOM or inline runs.
+    // The styles and viewport are those used to lay out the supplied DOM.
+    public method applyFixedTableText(use self, use document: HtmlDocument, view styles: CssComputedStyles,
+        use text: WebTextMeasurer, use lines: WebInlineLines, use edits: WebFixedTableTextEdits) -> bool io {
+        if (self.revision < 0 || self.revision !== document.styleRevision() || self.contentRevision <= 0
+            || self.contentRevision !== document.layoutContentRevision() || self.boxCount() !== document.count()
+            || !self.stageTableText(view document, view styles, use text, view lines, use edits)) { return false; }
         edits.apply(use document, use lines);
         self.revision = document.styleRevision();
         self.contentRevision = document.layoutContentRevision();
@@ -2044,6 +2121,24 @@ export class WebBlockLayout {
             current = document.nextWithin(document.root(), current, true);
         }
         self.metadataInlinePermission = 1;
+        return true;
+    }
+
+    // Apply the plan to the same snapshots and stylesheet checked by
+    // collectSnapshot. The caller retains the original viewport and fonts.
+    public method adoptFixedTableSnapshot(use self, view previous: HtmlDocument, view next: HtmlDocument,
+        view styles: CssComputedStyles, use text: WebTextMeasurer, use lines: WebInlineLines,
+        use tracker: CssStyleTracker, use edits: WebFixedTableTextEdits) -> bool io {
+        const table = edits.snapshotTable(view previous, view next);
+        if (table < 0 || self.revision !== previous.styleRevision()
+            || self.contentRevision !== previous.layoutContentRevision() || self.boxCount() !== previous.count()
+            || !self.fixedTables.at(table) || !tracker.readyForMetadata(view previous)) { return false; }
+        if (edits.metadataChanges() > 0 && !(use self).inlineStylesPermitMetadata(view previous)) { return false; }
+        if (!self.stageTableText(view previous, view styles, use text, view lines, use edits)) { return false; }
+        (use tracker).acceptTableWindow(view previous, view next);
+        edits.applyLines(use lines);
+        self.revision = next.styleRevision();
+        self.contentRevision = next.layoutContentRevision();
         return true;
     }
 
