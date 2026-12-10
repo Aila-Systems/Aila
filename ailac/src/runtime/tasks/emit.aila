@@ -12,8 +12,9 @@ import { RuntimeCondition as Condition, RuntimeMachine, RuntimeRegister as Regis
 import { LinuxSystemCall } from "../linux/syscall_numbers.aila";
 import { emitDiscardError } from "./diagnostics.aila";
 import { TaskPlatform } from "./platform.aila";
-import { liveTasks, nextTaskHandle, taskContextField, taskHandleField, taskRowBytes, taskTable, taskTableEnd,
-    workerContext, workerEntry, workerFailed, workerResult, workerResultShape, workerShapeTable } from "./layout.aila";
+import { liveTasks, nextTaskHandle, sharedLockOwner, taskContextField, taskHandleField, taskRowBytes, taskTable, taskTableEnd,
+    workerContext, workerEntry, workerFailed, workerMainAffinity, workerOutputOwner,
+    workerResult, workerResultShape, workerShapeTable } from "./layout.aila";
 
 function tryAgain() -> i64 { return -11; }
 function invalidTask() -> i64 { return -22; }
@@ -81,8 +82,28 @@ export function emitUncaughtTaskExit(use code: MachineCode, view machine: Runtim
 
 // Owner holds the parent row, Next the fresh worker context. The caller
 // stacked the worker entry, the argument pointer and the argument count.
-function emitInitializeWorker(use code: MachineCode, view machine: RuntimeMachine, view platform: TaskPlatform) {
+function emitInitializeWorker(use code: MachineCode, view machine: RuntimeMachine, view platform: TaskPlatform, scoped: bool) {
     (view machine).store(use code, Register.Owner, Register.Next, workerContext());
+    if (scoped) {
+        const ownerMain = (use code).newLabel();
+        const affinityKnown = (use code).newLabel();
+        (view machine).load(use code, Register.Count, Register.State, workerContext());
+        (view machine).test(use code, Register.Count);
+        (view machine).branch(use code, Condition.Equal, ownerMain);
+        (view machine).load(use code, Register.Count, Register.State, workerMainAffinity());
+        (view machine).jump(use code, affinityKnown);
+        (use code).bind(ownerMain);
+        (view machine).immediate(use code, Register.Count, 1);
+        (use code).bind(affinityKnown);
+        (view machine).store(use code, Register.Count, Register.Next, workerMainAffinity());
+        const outputKnown = (use code).newLabel();
+        (view machine).load(use code, Register.Count, Register.State, workerOutputOwner());
+        (view machine).test(use code, Register.Count);
+        (view machine).branch(use code, Condition.NotEqual, outputKnown);
+        (view machine).move(use code, Register.Count, Register.State);
+        (use code).bind(outputKnown);
+        (view machine).store(use code, Register.Count, Register.Next, workerOutputOwner());
+    }
     (view machine).load(use code, Register.Count, Register.State, coreMemoryBase());
     (view machine).store(use code, Register.Count, Register.Next, coreMemoryBase());
     (view machine).load(use code, Register.Count, Register.State, initialArgumentsBase());
@@ -156,15 +177,26 @@ function emitStageValues(use code: MachineCode, view machine: RuntimeMachine, co
 }
 
 function emitSpawn(use code: MachineCode, view machine: RuntimeMachine, view platform: TaskPlatform, entries: i64,
-    finish: i64, copyValue: i64, initializeByteLiterals: i64) {
+    finish: i64, copyValue: i64, initializeByteLiterals: i64, scoped: bool) {
     const search = (use code).newLabel();
     const available = (use code).newLabel();
     const child = (use code).newLabel();
     const cloneFailed = (use code).newLabel();
     const mapFailed = (use code).newLabel();
     const raise = runtimeEntry(entries, RuntimeEntry.Throw);
-    (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskSpawn));
-    emitRequireMainThread(use code, view machine, entries);
+    let entry = RuntimeEntry.TaskSpawn;
+    if (scoped) { entry = RuntimeEntry.ScopeStart; }
+    (use code).bind(runtimeEntry(entries, entry));
+    if (scoped) {
+        const ready = (use code).newLabel();
+        (view machine).load(use code, Register.Count, Register.State, sharedLockOwner());
+        (view machine).test(use code, Register.Count);
+        (view machine).branch(use code, Condition.Equal, ready);
+        // A scope cannot wait for the process lock held by its suspended caller.
+        (view machine).immediate(use code, Register.Value, -16);
+        (view machine).jump(use code, raise);
+        (use code).bind(ready);
+    } else { emitRequireMainThread(use code, view machine, entries); }
     (view machine).address(use code, Register.Owner, Register.State, taskTable());
     (view machine).address(use code, Register.Next, Register.State, taskTableEnd());
     (use code).bind(search);
@@ -187,7 +219,7 @@ function emitSpawn(use code: MachineCode, view machine: RuntimeMachine, view pla
     (view machine).branch(use code, Condition.Negative, mapFailed);
     (view machine).move(use code, Register.Next, Register.Value);
     (view machine).store(use code, Register.Next, Register.Owner, taskContextField());
-    emitInitializeWorker(use code, view machine, view platform);
+    emitInitializeWorker(use code, view machine, view platform, scoped);
     if (initializeByteLiterals >= 0) {
         (view machine).push(use code, Register.Owner);
         (view machine).push(use code, Register.Next);
@@ -198,7 +230,8 @@ function emitSpawn(use code: MachineCode, view machine: RuntimeMachine, view pla
     }
     (view machine).peek(use code, Register.Temporary, 3);
     emitStageValues(use code, view machine, copyValue, cloneFailed);
-    (view platform).startWorker(use code, view machine, child);
+    if (scoped) { (view platform).startScope(use code, view machine, child); }
+    else { (view platform).startWorker(use code, view machine, child); }
     (view machine).test(use code, Register.Value);
     (view machine).branch(use code, Condition.Negative, cloneFailed);
 
@@ -502,8 +535,12 @@ function emitCollect(use code: MachineCode, view machine: RuntimeMachine, entrie
 }
 
 function emitJoin(use code: MachineCode, view machine: RuntimeMachine, entries: i64, collectResult: i64) {
+    const collect = (use code).newLabel();
     (use code).bind(runtimeEntry(entries, RuntimeEntry.TaskJoin));
     emitRequireMainThread(use code, view machine, entries);
+    (view machine).jump(use code, collect);
+    (use code).bind(runtimeEntry(entries, RuntimeEntry.ScopeJoin));
+    (use code).bind(collect);
     (view machine).call(use code, collectResult);
     (view machine).test(use code, Register.Argument);
     (view machine).branch(use code, Condition.Negative, runtimeEntry(entries, RuntimeEntry.BufferFailure));
@@ -545,7 +582,14 @@ export function emitTaskRuntime(use code: MachineCode, view machine: RuntimeMach
     const finish = (use code).newLabel();
     const copyValue = runtimeEntry(entries, RuntimeEntry.CopyArenaValue);
     const collectResult = (use code).newLabel();
-    emitSpawn(use code, view machine, view platform, entries, finish, copyValue, initializeByteLiterals);
+    emitSpawn(use code, view machine, view platform, entries, finish, copyValue, initializeByteLiterals, false);
+    if ((view platform).supportsScope()) {
+        emitSpawn(use code, view machine, view platform, entries, finish, copyValue, initializeByteLiterals, true);
+    } else {
+        (use code).bind(runtimeEntry(entries, RuntimeEntry.ScopeStart));
+        (view machine).immediate(use code, Register.Value, -38);
+        (view machine).jump(use code, runtimeEntry(entries, RuntimeEntry.Throw));
+    }
     emitWorkerExit(use code, view machine, view platform, entries, finish);
     const wait = (use code).newLabel();
     const dispose = (use code).newLabel();

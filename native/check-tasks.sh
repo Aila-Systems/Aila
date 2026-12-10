@@ -238,4 +238,23 @@ match spawn work(use buffer) {
 }
 AILA
 
-printf '%s\n' 'Checked spawn, ownership restoration, typed join and task cleanup verified.'
+cp ailac/tests/fixtures/task_scopes.aila "$work/safe/src/main.aila"
+for profile in '' --release; do
+    "$compiler" --manifest-path "$manifest" ${profile:+"$profile"} -o "$work/scopes"
+    (cd "$work/safe" && timeout 12 "$work/scopes") > "$work/scopes.out" 2> "$work/scopes.err"
+    printf '%s\n' 'scope stdout before failure' 'task scopes ok' | cmp - "$work/scopes.out"
+    printf '%s\n' 'scope stderr before failure' | cmp - "$work/scopes.err"
+done
+
+cat > "$work/scopes-target.aila" <<'AILA'
+function worker() -> i64 { return 73; }
+const answer = scope worker();
+AILA
+for target in x86_64-pc-windows-msvc aarch64-apple-darwin wasm32-unknown-unknown; do
+    status=0
+    "$compiler" --safe --check --target "$target" "$work/scopes-target.aila" > "$work/output" 2> "$work/error" || status=$?
+    [ "$status" = 2 ]
+    grep -Fq "TARGET007 the selected target does not support 'scope'" "$work/error"
+done
+
+printf '%s\n' 'Checked spawn, ownership restoration, typed join and synchronous task scopes verified.'
