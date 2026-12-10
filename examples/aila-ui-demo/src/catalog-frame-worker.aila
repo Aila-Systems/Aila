@@ -136,6 +136,11 @@ function canRetainPaint(previous: PaintKey, next: PaintKey, value: ScrollbarValu
     return samePaintKey(previous, next) || advancesPaintStyle(previous, next) || advancesScrollbar(previous, next, value);
 }
 
+function samePaintInteraction(left: PaintInteraction, right: PaintInteraction) -> bool {
+    return left.focusRevision === right.focusRevision && left.focus === right.focus && left.hover === right.hover
+        && left.active === right.active && left.indicator === right.indicator;
+}
+
 function syncJobInteraction(use document: HtmlDocument, job: PaintJob) {
     const state = job.interaction;
     (use document).applyPaintInteraction(job.revision, state.focusRevision, state.focus, state.hover, state.active,
@@ -158,7 +163,9 @@ class CatalogPaint {
     chrome: WindowFrame;
     pixels: PixelFrame;
     previousScene: Scene;
+    fullScene: bool;
     retainPixels: bool;
+    interaction: PaintInteraction;
     pixelRequest: i64;
     patchWritten: bool;
     lastGeometryRequest: i64;
@@ -187,7 +194,9 @@ class CatalogPaint {
         self.key = paintKey(job, chrome);
         self.pixels = new PixelFrame(1, 1);
         self.previousScene = new Scene(0, 0, 0, 0, 0, 0);
+        self.fullScene = false;
         self.retainPixels = retainPixels;
+        self.interaction = job.interaction;
         self.pixelRequest = 0;
         self.patchWritten = false;
         self.lastGeometryRequest = 0;
@@ -197,24 +206,34 @@ class CatalogPaint {
         self.geometry = Buffer.bytes(geometryCapacity());
     }
 
-    public method checkRetained(use self, job: PaintJob, key: PaintKey) io {
+    public method checkRetained(use self, job: PaintJob, key: PaintKey) -> bool io {
         if (job.input !== 0 || !canRetainPaint(self.key, key, job.scrollbar)
             || !(use self.surface).retainedFontsAreCurrent()) {
             throw -116;
         }
-        if (advancesScrollbar(self.key, key, job.scrollbar)) {
+        const scrollbarOnly = advancesScrollbar(self.key, key, job.scrollbar);
+        if (scrollbarOnly) {
             const value = job.scrollbar;
             if (!(use self.surface).applyScrollbarPosition(use self.document, value.node, value.generation, value.position)) {
                 throw -116;
             }
         }
+        const canDamageScroll = scrollbarOnly && !job.gpu && job.base > 0 && job.base === self.pixelRequest
+            && samePaintInteraction(self.interaction, job.interaction);
         syncJobInteraction(use self.document, job);
         (use self.identity).advanceRevision(job.revision);
+        self.interaction = job.interaction;
         self.key = key;
+        return canDamageScroll;
     }
 
     method redrawCpu(use self, framed: bool, job: PaintJob) -> PixelRegion io {
-        const ready = self.pixelRequest > 0;
+        if (self.surface.tableScrollComposed()) {
+            self.fullScene = false;
+            return (use self.surface).drawTableScroll(use self.pixels, job.scaleTop, job.scaleBottom, use self.chrome, framed);
+        }
+        const ready = self.pixelRequest > 0 && self.fullScene;
+        self.fullScene = true;
         if (framed) {
             return (use self.surface).drawFramedRetained(use self.pixels, use self.previousScene,
                 job.scaleTop, job.scaleBottom, ready, use self.chrome);
@@ -245,10 +264,13 @@ class CatalogPaint {
         return (use self.surface).writeFrame(use self.cpuWriter, use output, use self.pixels, view self.identity, job.request);
     }
 
-    public method draw(use self, job: PaintJob, use packet: Buffer<Byte>) -> Publication io {
+    public method draw(use self, job: PaintJob, use packet: Buffer<Byte>, scrollOnly: bool) -> Publication io {
         (use self.surface).unpackFrameState(use packet, surfaceOffset());
-        (use self.surface).visit(view self.document);
         const framed = self.key.chrome.height !== 0;
+        if (scrollOnly) {
+            (use self.surface).visitTableScroll(view self.document, job.scaleTop, job.scaleBottom,
+                self.key.chrome.height, job.pixelWidth, job.pixelHeight);
+        } else { (use self.surface).visit(view self.document); }
         const output = new WebPaintTransferWriter(job.output, job.outputLimit);
         self.patchWritten = false;
         let frameBytes = 0;
@@ -304,7 +326,7 @@ function paintTask(bootstrap: i64) -> i64 {
     try {
         const chrome = readChrome(use packet, received);
         const paint = new CatalogPaint(job, chrome, false);
-        result = (use paint).draw(job, use packet);
+        result = (use paint).draw(job, use packet, false);
     } catch (error) { result = failedPublication(error); }
     completePaint(job, result);
     return result.frameBytes;
@@ -331,7 +353,7 @@ export function retainedCatalogTask(bootstrap: i64) -> i64 {
     try {
         const chrome = readChrome(use packet, received);
         const paint = new CatalogPaint(first, chrome, true);
-        const result = (use paint).draw(first, use packet);
+        const result = (use paint).draw(first, use packet, false);
         completePaint(first, result);
         completed = true;
         let frames = 1;
@@ -342,8 +364,8 @@ export function retainedCatalogTask(bootstrap: i64) -> i64 {
             let next = failedPublication(-5);
             try {
                 const nextKey = paintKey(job, readChrome(use packet, received));
-                (use paint).checkRetained(job, nextKey);
-                next = (use paint).draw(job, use packet);
+                const scrollOnly = (use paint).checkRetained(job, nextKey);
+                next = (use paint).draw(job, use packet, scrollOnly);
             } catch (error) { next = failedPublication(error); }
             completePaint(job, next);
             if (next.frameBytes < 0) { return 0; }

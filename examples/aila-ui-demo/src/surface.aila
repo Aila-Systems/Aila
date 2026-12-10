@@ -5,9 +5,9 @@ import { Writer, writeAll } from "std/stream";
 import { GpuFrameCommands, PixelFrame, PixelRegion, Scene, SceneBudget, SceneRasterizer, colorRgba } from "graphics";
 import { WindowFrame } from "gui";
 import { AilaDomDocumentVisitor, CssCascadedStyle, CssColorKind, CssComputedStyles, CssSheetStyles, CssStyleTracker,
-    HtmlDocument, LayoutSnapshotIdentity, WebBlockLayout, WebBoxKind, WebFontMeasurer, WebInlineLines,
+    HtmlDocument, LayoutSnapshotIdentity, WebBlockLayout, WebBoxKind, WebFontMeasurer, WebInlineLines, WebOverflowMode,
     WebPaintFrameWriter, WebPaintGpuFrameWriter, WebScenePainter,
-    parseCssColor, parseStyleSheet, querySelector, writeIdentifiedLayoutSnapshot } from "web-engine";
+    parseCssColor, parseStyleSheet, querySelector, webPaintDamage, writeIdentifiedLayoutSnapshot } from "web-engine";
 import { FieldCursor } from "./form.aila";
 import { DemoFormView, fixedFormCoordinate } from "./form-view.aila";
 
@@ -23,6 +23,18 @@ function desktopColor(value: Bytes, fallback: i64) -> i64 {
 }
 
 record RasterViewport { width: i64; height: i64; scaleTop: i64; scaleBottom: i64; }
+record ScrollDamage { left: i64; top: i64; right: i64; bottom: i64; }
+
+function pixelEdge(value: f64, scale: f64, extent: i64, trailing: bool) -> i64 {
+    const position = value * scale;
+    if (position <= 0.0) { return 0; }
+    if (position >= f64(extent)) { return extent; }
+    let edge = fixedFormCoordinate(position) / 65536 - 1;
+    if (trailing) { edge = edge + 3; }
+    if (edge < 0) { return 0; }
+    if (edge > extent) { return extent; }
+    return edge;
+}
 
 function redrawScene(use rasterizer: SceneRasterizer, view scene: Scene, view previous: Scene,
     use frame: PixelFrame, viewport: RasterViewport, ready: bool) -> PixelRegion {
@@ -58,6 +70,8 @@ export class DemoSurface {
     framedScene: Scene;
     frameDirty: bool;
     frameGeometryUnchanged: bool;
+    scrollDamage: Option<ScrollDamage>;
+    cursorChanged: bool;
     frameBar: i64;
     frameInk: i64;
     frameButton: i64;
@@ -105,6 +119,8 @@ export class DemoSurface {
         self.framedScene = new Scene(0, 0, 0, 0, 0, 0);
         self.frameDirty = true;
         self.frameGeometryUnchanged = false;
+        self.scrollDamage = Option<ScrollDamage>.None;
+        self.cursorChanged = false;
         self.frameBar = colorRgba(34, 52, 72, 255);
         self.frameInk = colorRgba(250, 252, 251, 255);
         self.frameButton = colorRgba(51, 72, 92, 255);
@@ -287,6 +303,7 @@ export class DemoSurface {
             && self.cursor.first() === cursor.first() && self.cursor.last() === cursor.last()) { return; }
         (use self.painter).controlCaret(cursor.node(), cursor.offset(), cursor.first(), cursor.last());
         self.cursor = give cursor;
+        self.cursorChanged = true;
         self.dirty = true;
     }
 
@@ -401,10 +418,36 @@ export class DemoSurface {
         self.jumpTarget = -1;
     }
 
-    public method visit(use self, view document: HtmlDocument) io {
+    method damageForScroll(view self, view document: HtmlDocument, port: i64, scale: f64, chrome: i64,
+        pixelWidth: i64, pixelHeight: i64) -> Option<ScrollDamage> {
+        const box = self.layout.box(port);
+        if (box.kind !== WebBoxKind.Block || box.overflow.x !== WebOverflowMode.Scrollable
+            || box.overflow.y !== WebOverflowMode.Scrollable || port === self.layout.propagatedOverflowNode()) {
+            return Option<ScrollDamage>.None;
+        }
+        const rect = self.layout.viewportBox(view document, port);
+        if (rect.y + rect.height <= 0.0 || rect.y >= f64(self.height)
+            || rect.x + rect.width <= 0.0 || rect.x >= f64(self.width)) { return Option<ScrollDamage>.None; }
+        const left = pixelEdge(rect.x, scale, pixelWidth, false);
+        const top = pixelEdge(rect.y + f64(chrome), scale, pixelHeight, false);
+        const right = pixelEdge(rect.x + rect.width, scale, pixelWidth, true);
+        const bottom = pixelEdge(rect.y + rect.height + f64(chrome), scale, pixelHeight, true);
+        if (left >= right || top >= bottom || (right - left) * (bottom - top) * 2 >= pixelWidth * pixelHeight) {
+            return Option<ScrollDamage>.None;
+        }
+        return Option<ScrollDamage>.Some(ScrollDamage { left: left, top: top, right: right, bottom: bottom });
+    }
+
+    method update(use self, view document: HtmlDocument, scrollPort: i64, scale: f64, chrome: i64,
+        pixelWidth: i64, pixelHeight: i64) io {
         self.frameGeometryUnchanged = true;
+        self.scrollDamage = Option<ScrollDamage>.None;
+        let scope = scrollPort;
+        if (self.cursorChanged) { scope = -1; }
+        self.cursorChanged = false;
         const contentRevision = document.layoutContentRevision();
         if (self.layoutDirty || self.revision !== document.styleRevision() || self.contentRevision !== contentRevision) {
+            scope = -1;
             const changes = (use self.tracker).restyleSheetForLayout(use self.styles, use self.cascade,
                 view document, view self.sources, self.width, false);
             if (self.layoutDirty
@@ -421,6 +464,7 @@ export class DemoSurface {
         if (self.dirty) {
             const previousOffset = self.layout.viewportScrollOffset();
             (use self.layout).setViewportScrollOffset(0.0, self.scrollY);
+            let portMoved = false;
             let port = 0;
             while (port < self.nestedScroll.length()) {
                 const node = self.nestedScroll.at(port);
@@ -428,16 +472,36 @@ export class DemoSurface {
                 (use self.layout).setScrollOffset(node, f64(self.nestedScroll.at(port + 1)),
                     f64(self.nestedScroll.at(port + 2)));
                 const current = self.layout.scrollOffset(node);
-                if (previous.x !== current.x || previous.y !== current.y) { self.frameGeometryUnchanged = false; }
+                if (previous.x !== current.x || previous.y !== current.y) {
+                    self.frameGeometryUnchanged = false;
+                    if (node === scope) { portMoved = true; }
+                    else { scope = -1; }
+                }
                 port = port + 3;
             }
             self.scrollY = self.layout.viewportScrollOffset().y;
             (use self).applyJump(view document);
             const currentOffset = self.layout.viewportScrollOffset();
             self.scrollY = currentOffset.y;
-            if (previousOffset.x !== currentOffset.x || previousOffset.y !== currentOffset.y) { self.frameGeometryUnchanged = false; }
+            if (previousOffset.x !== currentOffset.x || previousOffset.y !== currentOffset.y) {
+                self.frameGeometryUnchanged = false;
+                scope = -1;
+            }
+            if (portMoved && scope >= 0) {
+                self.scrollDamage = (view self).damageForScroll(view document, scope, scale, chrome, pixelWidth, pixelHeight);
+            }
             (use self.scene).reset(1024, 1024, 1024, 256, 4096, 256);
-            (use self.painter).compose(use self.scene, use self.fonts, view document, view self.styles, view self.layout, view self.lines);
+            match self.scrollDamage {
+                Some(region) {
+                    const damage = webPaintDamage(f64(region.left) / scale, f64(region.top) / scale - f64(chrome),
+                        f64(region.right - region.left) / scale, f64(region.bottom - region.top) / scale);
+                    (use self.painter).composeDamage(use self.scene, use self.fonts, view document, view self.styles,
+                        view self.layout, view self.lines, damage);
+                }
+                None {
+                    (use self.painter).compose(use self.scene, use self.fonts, view document, view self.styles, view self.layout, view self.lines);
+                }
+            }
             (use self).updateFrameColors(view document);
             self.frameDirty = true;
             self.dirty = false;
@@ -458,6 +522,20 @@ export class DemoSurface {
             self.probing = false;
         }
     }
+
+    public method visit(use self, view document: HtmlDocument) io {
+        (use self).update(view document, -1, 1.0, 0, self.width, self.height);
+    }
+
+    public method visitTableScroll(use self, view document: HtmlDocument, scaleTop: i64, scaleBottom: i64,
+        chrome: i64, pixelWidth: i64, pixelHeight: i64) io {
+        // This path is paired with the catalog's clipped, fixed table and a
+        // CSS-neutral scrollbar value. Other documents use the full scene.
+        const port = querySelector(view document, document.root(), Bytes("#data-viewport"));
+        (use self).update(view document, port, f64(scaleTop) / f64(scaleBottom), chrome, pixelWidth, pixelHeight);
+    }
+
+    public method tableScrollComposed(view self) -> bool { return self.scrollDamage !== Option<ScrollDamage>.None; }
 
     public method draw(use self, use frame: PixelFrame, scaleTop: i64, scaleBottom: i64) io {
         (use self.rasterizer).drawInto(view self.scene, use frame, self.width, self.height, scaleTop, scaleBottom);
@@ -481,6 +559,24 @@ export class DemoSurface {
             (use self.framedScene).append(view self.scene);
             chrome.endContent(use self.framedScene, background);
             self.frameDirty = false;
+        }
+    }
+
+    public method drawTableScroll(use self, use frame: PixelFrame, scaleTop: i64, scaleBottom: i64,
+        use chrome: WindowFrame, framed: bool) -> PixelRegion io {
+        match self.scrollDamage {
+            Some(damage) {
+                const region = new PixelRegion(damage.left, damage.top, damage.right, damage.bottom);
+                if (framed) {
+                    (use self).prepareFramed(use chrome);
+                    (use self.rasterizer).drawRegion(view self.framedScene, use frame, self.width,
+                        self.height + chrome.contentOffset(), scaleTop, scaleBottom, view region);
+                } else {
+                    (use self.rasterizer).drawRegion(view self.scene, use frame, self.width, self.height, scaleTop, scaleBottom, view region);
+                }
+                return give region;
+            }
+            None { throw -22; }
         }
     }
 
