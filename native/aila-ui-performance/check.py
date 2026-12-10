@@ -508,9 +508,16 @@ class Bench:
                 time.sleep(interval)
 
     def page_wheel_samples(self, app, host, wid, geometry, count, page):
-        wheel_x, wheel_y = self.pixels(5, 335)
+        wheel_x, wheel_y = self.pixels(800, 150)
+        if page is not None:
+            wheel_x, wheel_y = self.pixels(*page.evaluate("""
+                (() => {
+                  const box = document.querySelector('#input h2').getBoundingClientRect();
+                  return [box.x + box.width / 2, box.y + box.height / 2];
+                })()
+            """))
         boxes = (self.pixels(24, 166, 230, 52), self.pixels(32, 309, 270, 100))
-        delta = self.pixel(40)
+        css_delta = 40
 
         def capture(offset=0):
             return tuple(self.patch(geometry, (x, y + offset, width, height)).tobytes()
@@ -523,32 +530,93 @@ class Bench:
                 self.browser_scroll(page, 1, direction, wheel_x, wheel_y, 0)
 
         self.move(wid, wheel_x, wheel_y)
+        self.outer.click()
         time.sleep(.20)
+        initial = capture()
+        expected = capture(self.pixel(css_delta))
+        assert initial != expected, (host, "page samples do not distinguish the calibrated scroll")
         if page is not None:
             page.expect(0, "window.scrollY")
-        initial = capture()
-        expected = capture(delta)
-        assert initial != expected, (host, "page samples do not distinguish a 40px scroll")
+            page.evaluate("""
+                addEventListener('wheel', event => { window.catalogWheelProbe = [event.deltaY, event.target.nodeName]; },
+                                 {capture: true, passive: true, once: true})
+            """)
+        dispatch(1)
+        try:
+            wait_for(lambda: capture() == expected, f"{host} page wheel calibration pixels")
+        except RuntimeError:
+            self.capture(wid, f"{host}-page-wheel-calibration-failure")
+            if page is not None:
+                print(host, "wheel calibration", page.evaluate("""
+                    [window.catalogWheelProbe ?? null, window.scrollY, document.scrollingElement.scrollHeight, innerHeight,
+                     getComputedStyle(document.scrollingElement).overflowY]
+                """), flush=True)
+            raise
+        if page is not None:
+            page.expect(css_delta, "window.scrollY")
+        dispatch(-1)
+        wait_for(lambda: capture() == initial, f"{host} reset after page wheel calibration")
+        if page is not None:
+            page.expect(0, "window.scrollY")
+        time.sleep(.35)
         samples = []
-        for _ in range(count):
+        for sample_index in range(count):
             try:
-                samples.append(self.measure(app, host == "browser", lambda: dispatch(1),
-                                            capture, lambda image: image == expected, initial))
+                sample = self.measure(app, host == "browser", lambda: dispatch(1),
+                                      capture, lambda image: image == expected, initial)
             except RuntimeError:
                 self.capture(wid, f"{host}-page-wheel-failure")
-                for index, (box, pixels, observed) in enumerate(zip(boxes, expected, capture())):
-                    Image.frombytes("RGB", box[2:], pixels).save(self.output / f"{host}-page-wheel-expected-{index}.png")
-                    Image.frombytes("RGB", box[2:], observed).save(self.output / f"{host}-page-wheel-observed-{index}.png")
+                for patch_index, (box, pixels, observed) in enumerate(zip(boxes, expected, capture())):
+                    Image.frombytes("RGB", box[2:], pixels).save(self.output / f"{host}-page-wheel-expected-{patch_index}.png")
+                    Image.frombytes("RGB", box[2:], observed).save(self.output / f"{host}-page-wheel-observed-{patch_index}.png")
                 if page is not None:
-                    print(host, "page wheel scrollY", page.evaluate("window.scrollY"), flush=True)
+                    print(host, "page wheel sample", sample_index + 1, "scrollY", page.evaluate("window.scrollY"), flush=True)
                 raise
             if page is not None:
-                page.expect(40, "window.scrollY")
+                page.expect(css_delta, "window.scrollY")
+            sample["scroll_css_px"] = css_delta
+            samples.append(sample)
             dispatch(-1)
             wait_for(lambda: capture() == initial, f"{host} reset after page wheel")
             if page is not None:
                 page.expect(0, "window.scrollY")
-            time.sleep(.18)
+            time.sleep(.35)
+        return samples
+
+    def theme_samples(self, app, host, wid, geometry, count, page):
+        boxes = (self.pixels(4, 195, 2, 2), self.pixels(23, 195, 2, 2))
+        themes = (("w10-dark", 220, ("1d1d1d", "272727")), ("w7", 40, ("f0f0f0", "ffffff")))
+        samples = ([], [])
+
+        def capture():
+            return tuple(self.patch(geometry, box).tobytes() for box in boxes)
+
+        for index in range(count + 1):
+            for result, (theme, x, colors) in zip(samples, themes):
+                expected = tuple(bytes.fromhex(color) * (box[2] * box[3]) for box, color in zip(boxes, colors))
+                point = self.pixels(x, 82)
+                if page is not None:
+                    point = self.pixels(*page.evaluate(f"""
+                        (() => {{
+                          const box = document.querySelector('[data-aila-theme-id="{theme}"]').getBoundingClientRect();
+                          return [box.x + box.width / 2, box.y + box.height / 2];
+                        }})()
+                    """))
+                self.click_at(wid, *point)
+                before = capture()
+                assert before != expected, (host, theme, "theme already active")
+                try:
+                    sample = self.measure(app, host == "browser", lambda: self.outer.button(1, False),
+                                          capture, lambda image: image == expected, before)
+                except RuntimeError:
+                    self.capture(wid, f"{host}-theme-{theme}-failure")
+                    print(host, "theme", theme, "sampled RGB", [pixels[:3].hex() for pixels in capture()], flush=True)
+                    raise
+                if page is not None:
+                    page.expect(theme, "document.documentElement.getAttribute('data-aila-theme')")
+                    page.expect("true", f"document.querySelector('[data-aila-theme-id=\"{theme}\"]').getAttribute('aria-pressed')")
+                if index > 0:
+                    result.append(sample)
         return samples
 
     def wheel_samples(self, app, host, wid, geometry, jitter, row_top, steps, count, page):
@@ -676,6 +744,9 @@ class Bench:
         print(host, "maximized", initial_geometry, geometry, "idle", rest, flush=True)
         print(host, "maximize", [round(sample["ms"], 1) for sample in resized], flush=True)
         print(host, "restore", [round(sample["ms"], 1) for sample in restored], flush=True)
+        page_wheel = self.page_wheel_samples(app, host, wid, geometry, count, page)
+        store("page-wheel", page_wheel)
+        print(host, "page wheel", [round(sample["ms"], 1) for sample in page_wheel], flush=True)
         clicked = self.click_samples(app, host, wid, geometry, count, page)
         store("command", clicked)
         print(host, "command", [round(sample["ms"], 1) for sample in clicked], flush=True)
@@ -690,9 +761,11 @@ class Bench:
         print(host, "table burst", [round(sample["ms"], 1) for sample in burst], flush=True)
         time.sleep(.65)
         store("idle-after", self.idle(app, page is not None, logfile, page))
-        page_wheel = self.page_wheel_samples(app, host, wid, geometry, count, page)
-        store("page-wheel", page_wheel)
-        print(host, "page wheel", [round(sample["ms"], 1) for sample in page_wheel], flush=True)
+        dark_theme, light_theme = self.theme_samples(app, host, wid, geometry, count, page)
+        store("theme-dark", dark_theme)
+        store("theme-light", light_theme)
+        print(host, "theme dark", [round(sample["ms"], 1) for sample in dark_theme], flush=True)
+        print(host, "theme light", [round(sample["ms"], 1) for sample in light_theme], flush=True)
         opening, closing = self.popup_samples(app, host, wid, geometry, count, page)
         store("popup-open", opening)
         store("popup-close", closing)

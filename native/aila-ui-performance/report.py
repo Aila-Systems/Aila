@@ -6,8 +6,9 @@ from pathlib import Path
 import statistics
 
 
-CASES = ("maximize", "restore", "command", "table-click", "wheel", "wheel-burst", "page-wheel", "popup-open", "popup-close")
-OPTIONAL_CASES = ("restore", "page-wheel", "popup-open", "popup-close")
+CASES = ("maximize", "restore", "command", "table-click", "wheel", "wheel-burst", "page-wheel",
+         "theme-dark", "theme-light", "popup-open", "popup-close")
+OPTIONAL_CASES = ("restore", "page-wheel", "theme-dark", "theme-light", "popup-open", "popup-close")
 
 
 def summary(entry):
@@ -48,6 +49,9 @@ def duplex(paths):
             first = statistics.median(sample["first_change_ms"] for sample in entry["wheel-burst"])
             remaining = statistics.median(sample["ms"] - sample["first_change_ms"] for sample in entry["wheel-burst"])
             print(f"wheel burst median first motion {first:.1f} ms, median remaining {remaining:.1f} ms")
+        distances = sorted({sample["scroll_css_px"] for sample in entry.get("page-wheel", ()) if "scroll_css_px" in sample})
+        if distances:
+            print("page wheel distance", ", ".join(f"{distance:g}" for distance in distances), "CSS px per detent")
 
     chrome = entries[1][1]
     for name, entry in entries[::2]:
