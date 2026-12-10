@@ -1032,6 +1032,16 @@ def main():
     output = Path(config["output"])
     reference = Path(config["reference"]) if config["reference"] else None
     bench = Bench(output, reference, config.get("scale", 2))
+    display = {"width": bench.output_size[0], "height": bench.output_size[1], "refresh_hz": None}
+    try:
+        modes = subprocess.run(["xrandr", "--current"], capture_output=True, text=True, timeout=2, check=True).stdout
+        refresh = re.search(r"\b([0-9]+(?:\.[0-9]+)?)\*", modes)
+        if refresh is not None:
+            display["refresh_hz"] = float(refresh.group(1))
+        (output / "display-modes.log").write_text(modes)
+    except (OSError, subprocess.SubprocessError) as error:
+        (output / "display-modes.log").write_text(f"{error}\n")
+    (output / "display.json").write_text(json.dumps(display, indent=2) + "\n")
     if config.get("launch"):
         measure_launches(bench, config)
         print("PASS verified visible catalog launches for all requested hosts", flush=True)
