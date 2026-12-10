@@ -22,7 +22,7 @@ function surfaceOffset() -> i64 { return 248; }
 function chromeOffset() -> i64 { return surfaceOffset() + catalogSurfaceStateBytes(); }
 function titleOffset() -> i64 { return chromeOffset() + 24; }
 function bootstrapCapacity() -> i64 { return titleOffset() + titleCapacity(); }
-function completionSize() -> i64 { return 64; }
+function completionSize() -> i64 { return 88; }
 // Joining releases temporary allocations used to compose the retained frames.
 function retainedFrameLimit() -> i64 { return 32; }
 function validScroll(value: f64) -> bool { return value >= 0.0 && value <= 9007199254740991.0; }
@@ -69,7 +69,11 @@ function readPaintJob(use packet: Buffer<Byte>) -> PaintJob {
         fontReplies: bufferI64(use packet, 144), completion: bufferI64(use packet, 152) };
 }
 
-record Publication { frameBytes: i64; geometryBytes: i64; scrollY: f64; totalBytes: i64; gpu: bool; }
+record ScrollOffsetPatch { slot: i64; x: f64; y: f64; }
+
+function noScrollOffsetPatch() -> ScrollOffsetPatch { return ScrollOffsetPatch { slot: -1, x: 0.0, y: 0.0 }; }
+
+record Publication { frameBytes: i64; geometryBytes: i64; scrollY: f64; scroll: ScrollOffsetPatch; totalBytes: i64; gpu: bool; }
 
 function renderGpu(job: PaintJob, use surface: DemoSurface, use commands: GpuFrameCommands,
     use chrome: WindowFrame, framed: bool) -> bool {
@@ -268,8 +272,10 @@ class CatalogPaint {
         (use self.surface).unpackFrameState(use packet, surfaceOffset());
         const framed = self.key.chrome.height !== 0;
         if (scrollOnly) {
+            let chromeOffset = 0;
+            if (framed) { chromeOffset = self.chrome.contentOffset(); }
             (use self.surface).visitTableScroll(view self.document, job.scaleTop, job.scaleBottom,
-                self.key.chrome.height, job.pixelWidth, job.pixelHeight);
+                chromeOffset, job.pixelWidth, job.pixelHeight);
         } else { (use self.surface).visit(view self.document); }
         const output = new WebPaintTransferWriter(job.output, job.outputLimit);
         self.patchWritten = false;
@@ -286,19 +292,28 @@ class CatalogPaint {
             frameBytes = (use self).writeCpu(use output, framed, job);
         }
         let geometryBytes = 0;
-        if (!self.patchWritten || job.base !== self.lastGeometryRequest || !self.surface.frameGeometryUnchanged()) {
+        let scroll = noScrollOffsetPatch();
+        const sameGeometry = self.patchWritten && job.base === self.lastGeometryRequest;
+        if (sameGeometry && scrollOnly) {
+            match self.surface.tableScrollPosition() {
+                Some(position) { scroll = ScrollOffsetPatch { slot: position.slot, x: position.x, y: position.y }; }
+                None {}
+            }
+        }
+        if (!sameGeometry || (scroll.slot < 0 && !self.surface.frameGeometryUnchanged())) {
             geometryBytes = self.surface.writeFrameGeometry(use output, use self.geometry, view self.identity, job.request);
         }
         const total = (use output).finish();
         if (total !== frameBytes + geometryBytes) { throw -74; }
         self.lastGeometryRequest = job.request;
         return Publication { frameBytes: frameBytes, geometryBytes: geometryBytes,
-            scrollY: self.surface.frameScrollY(), totalBytes: total, gpu: gpu };
+            scrollY: self.surface.frameScrollY(), scroll: scroll, totalBytes: total, gpu: gpu };
     }
 }
 
 function failedPublication(error: i64) -> Publication {
-    return Publication { frameBytes: error, geometryBytes: 0, scrollY: 0.0, totalBytes: 0, gpu: false };
+    return Publication { frameBytes: error, geometryBytes: 0, scrollY: 0.0,
+        scroll: noScrollOffsetPatch(), totalBytes: 0, gpu: false };
 }
 
 function completePaint(job: PaintJob, result: Publication) {
@@ -312,6 +327,9 @@ function completePaint(job: PaintJob, result: Publication) {
     binary.writeI64(use done, result.totalBytes);
     binary.writeI64(use done, job.epoch);
     binary.writeI64(use done, i64(result.gpu));
+    binary.writeI64(use done, result.scroll.slot);
+    binary.writeI64(use done, f64Bits(result.scroll.x));
+    binary.writeI64(use done, f64Bits(result.scroll.y));
     const sender = new JobSender(job.completion, 1);
     checkStatus((use sender).trySendFrom(use done));
 }
@@ -729,6 +747,10 @@ class CatalogFrameWorker {
     public method publicationScroll(use self) -> f64 { return f64FromBits(bufferI64(use self.result, 32)); }
     public method publicationLength(use self) -> i64 { return bufferI64(use self.result, 40); }
     public method publicationUsesGpu(use self) -> bool { return bufferI64(use self.result, 56) === 1; }
+    public method publicationOffsetPatch(use self) -> ScrollOffsetPatch {
+        return ScrollOffsetPatch { slot: bufferI64(use self.result, 64), x: f64FromBits(bufferI64(use self.result, 72)),
+            y: f64FromBits(bufferI64(use self.result, 80)) };
+    }
 
     public method dispose(use self) io {
         if (self.disposed) { return; }
@@ -754,9 +776,11 @@ export class CatalogFrames {
     stagedGpu: bool;
     stagedReusesGeometry: bool;
     publishedGpu: bool;
+    publishedReusesGeometry: bool;
     wantGpu: bool;
     patchBase: i64;
     stagedScrollY: f64;
+    stagedScrollOffset: ScrollOffsetPatch;
     scrollY: f64;
 
     init(css: Bytes) {
@@ -774,9 +798,11 @@ export class CatalogFrames {
         self.stagedGpu = false;
         self.stagedReusesGeometry = false;
         self.publishedGpu = false;
+        self.publishedReusesGeometry = false;
         self.wantGpu = false;
         self.patchBase = 0;
         self.stagedScrollY = 0.0;
+        self.stagedScrollOffset = noScrollOffsetPatch();
         self.scrollY = 0.0;
     }
 
@@ -819,6 +845,7 @@ export class CatalogFrames {
         (use self.gpuReader).discardStaged();
         (use self.layout).discardStaged();
         self.stagedReusesGeometry = false;
+        self.stagedScrollOffset = noScrollOffsetPatch();
     }
 
     public method stagedRequest(view self) -> i64 { return self.request; }
@@ -846,8 +873,12 @@ export class CatalogFrames {
         if (self.stagedGpu) { hitsReady = (use self.gpuReader).publishStaged(self.request, self.nextRevision, 1); }
         else { hitsReady = (use self.reader).publishStaged(self.request, self.nextRevision, 1); }
         if (!hitsReady || (!self.stagedReusesGeometry && !(use self.layout).publishStaged(self.request, self.nextRevision, 1))) { throw -74; }
+        self.publishedReusesGeometry = self.stagedReusesGeometry;
         self.stagedReusesGeometry = false;
         (use self.layout).setScrollOffset(-1, 0.0, self.stagedScrollY);
+        const scroll = self.stagedScrollOffset;
+        if (scroll.slot >= 0) { (use self.layout).setScrollOffset(scroll.slot, scroll.x, scroll.y); }
+        self.stagedScrollOffset = noScrollOffsetPatch();
         (use self.worker).acceptPublication();
         self.publishedRevision = self.nextRevision;
         self.publishedGpu = self.stagedGpu;
@@ -890,11 +921,16 @@ export class CatalogFrames {
                 (use self.reader).stageForBase(use self.wire, use frame, frameBytes, self.request, self.nextRevision, 1, self.patchBase);
             }
             const geometry = (use self.worker).geometryBytes();
+            const scroll = (use self.worker).publicationOffsetPatch();
             if (geometry > 0) {
+                if (scroll.slot !== -1) { throw -74; }
                 if (!(use self.layout).stageForDocument(use self.wire, geometry, self.request, self.nextRevision, 1)) { throw -74; }
             } else {
                 if (self.reader.stagedPatchBase() !== self.patchBase || !self.layout.hasFrame()) { throw -74; }
+                if (scroll.slot < -1 || scroll.slot >= (use self.layout).count(LayoutSnapshotSection.Box)
+                    || !(scroll.x >= -16384.0 && scroll.x <= 16384.0 && scroll.y >= -16384.0 && scroll.y <= 16384.0)) { throw -74; }
                 self.stagedReusesGeometry = true;
+                self.stagedScrollOffset = scroll;
             }
             (use self.wire).finish();
             self.stagedScrollY = (use self.worker).publicationScroll();
@@ -919,6 +955,7 @@ export class CatalogFrames {
     }
 
     public method boxField(use self, slot: i64, column: i64) -> f64 {
+        if (column === 32 || column === 33) { return (use self.layout).scrollOffset(slot, column - 32); }
         return f64FromBits((use self.layout).field(LayoutSnapshotSection.Box, slot, column));
     }
 
@@ -942,7 +979,11 @@ export class CatalogFrames {
         let overflowY = (use self).boxField(slot, 21) - height;
         if (overflowX < 0.0) { overflowX = 0.0; }
         if (overflowY < 0.0) { overflowY = 0.0; }
-        (use self.layout).setScrollOffset(slot, (use self).boxField(slot, 32), (use self).boxField(slot, 33));
+        if (!self.publishedReusesGeometry) {
+            const x = f64FromBits((use self.layout).field(LayoutSnapshotSection.Box, slot, 32));
+            const y = f64FromBits((use self.layout).field(LayoutSnapshotSection.Box, slot, 33));
+            (use self.layout).setScrollOffset(slot, x, y);
+        }
         (use surface).publishExternalBox(slot, fixedFormCoordinate(width) / 65536, fixedFormCoordinate(height) / 65536,
             fixedFormCoordinate(overflowX) / 65536, fixedFormCoordinate(overflowY) / 65536);
     }
