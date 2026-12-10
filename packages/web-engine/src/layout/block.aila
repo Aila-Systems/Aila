@@ -1,4 +1,5 @@
 import { byteAt, byteLength } from "std/bytes";
+import { I64List } from "std/collections";
 import { StringBuilder } from "std/string";
 import { htmlSignedAttribute } from "../html/dimensions.aila";
 import { HtmlDirectionBoundary, htmlDirectionBoundary } from "../html/direction.aila";
@@ -6,6 +7,7 @@ import { DomKind, DomNamespace, DomTableWindowDiff, HtmlDocument, outerSvgElemen
 import { htmlAsciiEqual, htmlOnlySpace } from "../html/input.aila";
 import { cssAspectRatio } from "../style/aspect-ratio.aila";
 import { CssSelectorTarget } from "../selectors/program.aila";
+import { CssCascadedStyle } from "../style/cascade.aila";
 import { CssComputedStyles } from "../style/computed.aila";
 import { CssSheetStyles, CssStyleTracker } from "../style/restyle.aila";
 import { cssMayReadAttributeValue } from "../style/sheet.aila";
@@ -1819,7 +1821,7 @@ record FixedTableSnapshots { oldStyle: i64; oldContent: i64; newStyle: i64; newC
 
 function tableMetadataValue(name: Bytes, value: Bytes) -> bool {
     const length = byteLength(value);
-    if (name === Bytes("data-row")) { return length <= 64; }
+    if (name === Bytes("data-row") || name === Bytes("aria-activedescendant")) { return length <= 64; }
     if (length === 0 || length > 19 || (name === Bytes("aria-rowindex") && byteAt(value, 0) === 48)) { return false; }
     let offset = 0;
     while (offset < length) {
@@ -1834,6 +1836,7 @@ export class WebFixedTableTextEdits {
     edits: List<FixedTableTextEdit>;
     replacements: WebInlineLines;
     indices: List<i64>;
+    selectionRows: I64List;
     diff: DomTableWindowDiff;
     snapshots: Option<FixedTableSnapshots>;
     capacity: i64;
@@ -1843,6 +1846,7 @@ export class WebFixedTableTextEdits {
         self.edits = new List<FixedTableTextEdit>(capacity);
         self.replacements = new WebInlineLines(capacity);
         self.indices = new List<i64>(capacity);
+        self.selectionRows = new I64List(capacity, capacity);
         self.diff = new DomTableWindowDiff(capacity);
         self.snapshots = Option<FixedTableSnapshots>.None;
         self.capacity = capacity;
@@ -1850,6 +1854,8 @@ export class WebFixedTableTextEdits {
 
     public method clear(use self) {
         (use self.edits).clear();
+        (use self.indices).clear();
+        (use self.selectionRows).clear();
         (use self.diff).clear();
         self.snapshots = Option<FixedTableSnapshots>.None;
     }
@@ -1874,7 +1880,11 @@ export class WebFixedTableTextEdits {
         let index = 0;
         while (index < self.diff.attributeCount()) {
             const change = self.diff.attribute(index);
-            if (!tableMetadataValue(change.name, change.value) || !(use sources).canChangeTableMetadata(change.name)) { return false; }
+            if (change.name === Bytes("aria-selected")) {
+                if (change.value !== Bytes("true") && change.value !== Bytes("false")) { return false; }
+                (use self.selectionRows).append(change.node);
+            } else if (!tableMetadataValue(change.name, change.value)
+                || !(use sources).canChangeTableMetadata(change.name)) { return false; }
             index = index + 1;
         }
         index = 0;
@@ -1903,6 +1913,17 @@ export class WebFixedTableTextEdits {
     }
 
     public method metadataChanges(view self) -> i64 { return self.diff.attributeCount(); }
+    public method selectionChanges(view self) -> i64 { return self.selectionRows.length(); }
+    public method stagedLinesReady(view self) -> bool { return self.indices.length() === self.edits.length(); }
+
+    public method restyleSnapshotSelection(view self, view previous: HtmlDocument, view next: HtmlDocument,
+        use styles: CssComputedStyles, use tracker: CssStyleTracker, view sources: CssSheetStyles) -> bool {
+        const table = self.snapshotTable(view previous, view next);
+        if (table < 0 || !self.stagedLinesReady() || self.selectionChanges() === 0) { return false; }
+        const cascade = new CssCascadedStyle(32);
+        return (use tracker).restyleFixedTableSelection(view previous, view next, use styles, use cascade,
+            view sources, table, view self.selectionRows);
+    }
 
     public method begin(use self) {
         (use self.replacements).clear();
@@ -2124,21 +2145,53 @@ export class WebBlockLayout {
         return true;
     }
 
+    method stageTableSnapshot(use self, view previous: HtmlDocument, view next: HtmlDocument,
+        view styles: CssComputedStyles, use text: WebTextMeasurer, use lines: WebInlineLines,
+        view tracker: CssStyleTracker, use edits: WebFixedTableTextEdits) -> i64 io {
+        const table = edits.snapshotTable(view previous, view next);
+        if (table < 0 || self.revision !== previous.styleRevision()
+            || self.contentRevision !== previous.layoutContentRevision() || self.boxCount() !== previous.count()
+            || !self.fixedTables.at(table) || !tracker.readyForMetadata(view previous)) { return -1; }
+        if (edits.metadataChanges() > 0 && !(use self).inlineStylesPermitMetadata(view previous)) { return -1; }
+        if (!self.stageTableText(view previous, view styles, use text, view lines, use edits)) { return -1; }
+        return table;
+    }
+
+    method installTableSnapshot(use self, view next: HtmlDocument, use lines: WebInlineLines, view edits: WebFixedTableTextEdits) {
+        edits.applyLines(use lines);
+        self.revision = next.styleRevision();
+        self.contentRevision = next.layoutContentRevision();
+    }
+
     // Apply the plan to the same snapshots and stylesheet checked by
     // collectSnapshot. The caller retains the original viewport and fonts.
     public method adoptFixedTableSnapshot(use self, view previous: HtmlDocument, view next: HtmlDocument,
         view styles: CssComputedStyles, use text: WebTextMeasurer, use lines: WebInlineLines,
         use tracker: CssStyleTracker, use edits: WebFixedTableTextEdits) -> bool io {
-        const table = edits.snapshotTable(view previous, view next);
-        if (table < 0 || self.revision !== previous.styleRevision()
-            || self.contentRevision !== previous.layoutContentRevision() || self.boxCount() !== previous.count()
-            || !self.fixedTables.at(table) || !tracker.readyForMetadata(view previous)) { return false; }
-        if (edits.metadataChanges() > 0 && !(use self).inlineStylesPermitMetadata(view previous)) { return false; }
-        if (!self.stageTableText(view previous, view styles, use text, view lines, use edits)) { return false; }
+        if (edits.selectionChanges() !== 0 || (use self).stageTableSnapshot(view previous, view next, view styles,
+            use text, use lines, view tracker, use edits) < 0) { return false; }
         (use tracker).acceptTableWindow(view previous, view next);
-        edits.applyLines(use lines);
-        self.revision = next.styleRevision();
-        self.contentRevision = next.layoutContentRevision();
+        (use self).installTableSnapshot(view next, use lines, view edits);
+        return true;
+    }
+
+    // Selected rows additionally need an ordinary CSS cascade before the
+    // staged lines can be published. A rejected cascade preserves old styles.
+    public method stageFixedTableSelection(use self, view previous: HtmlDocument, view next: HtmlDocument,
+        view styles: CssComputedStyles, use text: WebTextMeasurer, use lines: WebInlineLines,
+        view tracker: CssStyleTracker, use edits: WebFixedTableTextEdits) -> bool io {
+        return edits.selectionChanges() > 0 && (use self).stageTableSnapshot(view previous, view next,
+            view styles, use text, use lines, view tracker, use edits) >= 0;
+    }
+
+    public method publishFixedTableSelection(use self, view previous: HtmlDocument, view next: HtmlDocument,
+        use lines: WebInlineLines, view tracker: CssStyleTracker, view edits: WebFixedTableTextEdits) -> bool {
+        const table = edits.snapshotTable(view previous, view next);
+        if (table < 0 || edits.selectionChanges() === 0 || !edits.stagedLinesReady()
+            || self.boxCount() !== previous.count() || !self.fixedTables.at(table)
+            || self.revision !== previous.styleRevision() || self.contentRevision !== previous.layoutContentRevision()
+            || !tracker.readyForMetadata(view next)) { return false; }
+        (use self).installTableSnapshot(view next, use lines, view edits);
         return true;
     }
 
