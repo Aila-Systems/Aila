@@ -8,7 +8,7 @@ import { WindowFrame } from "gui";
 import { AilaDomDocumentVisitor, HtmlDocument, LayoutInputReader, LayoutSnapshotSection, LayoutWorkerInput, WebLayoutSnapshotReader,
     WebPaintFrameReader, WebPaintFrameWriter, WebPaintGpuFrameReader, WebPaintGpuFrameWriter,
     WebPaintTransfer, WebPaintTransferWriter, WorkerLayoutIdentity,
-    domHandleStride, domSnapshotLimits, layoutInputDomCapacity, layoutInputNodeLimit, readHtmlDocumentSnapshot,
+    domHandleStride, domSnapshotLimits, layoutInputDomCapacity, layoutInputNodeLimit, querySelector, readHtmlDocumentSnapshot,
     webPaintFrameCapacity, webPaintGpuFrameCapacity } from "web-engine";
 import { fixedFormCoordinate } from "./form-view.aila";
 import { DemoSurface, catalogSurfaceStateBytes } from "./surface.aila";
@@ -18,10 +18,11 @@ function frameTimeout() -> i64 { return 15000; }
 function hitCapacity() -> i64 { return 262144; }
 function geometryCapacity() -> i64 { return 1048576; }
 function titleCapacity() -> i64 { return 256; }
-function surfaceOffset() -> i64 { return 248; }
+function commandCapacity() -> i64 { return 128; }
+function surfaceOffset() -> i64 { return 272; }
 function chromeOffset() -> i64 { return surfaceOffset() + catalogSurfaceStateBytes(); }
 function titleOffset() -> i64 { return chromeOffset() + 24; }
-function bootstrapCapacity() -> i64 { return titleOffset() + titleCapacity(); }
+function bootstrapCapacity() -> i64 { return titleOffset() + titleCapacity() + commandCapacity(); }
 function completionSize() -> i64 { return 88; }
 // Joining releases temporary allocations used to compose the retained frames.
 function retainedFrameLimit() -> i64 { return 32; }
@@ -36,9 +37,14 @@ function disposeQueue(use queue: JobQueue) {
 
 record PaintInteraction { focusRevision: i64; focus: i64; hover: i64; active: i64; indicator: bool; }
 record ScrollbarValue { node: i64; generation: i64; contentRevision: i64; position: i64; }
-record PaintUpdate { damage: bool; tableChanged: bool; }
+record CommandText { node: i64; generation: i64; contentRevision: i64; text: Bytes; }
+record PaintUpdate { damage: bool; tableChanged: bool; textChanged: bool; }
 
-function fullPaintUpdate() -> PaintUpdate { return PaintUpdate { damage: false, tableChanged: false }; }
+function fullPaintUpdate() -> PaintUpdate { return PaintUpdate { damage: false, tableChanged: false, textChanged: false }; }
+
+function noCommandText() -> CommandText {
+    return CommandText { node: -1, generation: 0, contentRevision: 0, text: Bytes("") };
+}
 
 function noScrollbarValue() -> ScrollbarValue {
     return ScrollbarValue { node: -1, generation: 0, contentRevision: 0, position: 0 };
@@ -47,7 +53,7 @@ function noScrollbarValue() -> ScrollbarValue {
 record PaintJob {
     input: i64; domBytes: i64; cssBytes: i64; identityBytes: i64;
     epoch: i64; revision: i64; contentRevision: i64; request: i64; base: i64;
-    snapshotRevision: i64; interaction: PaintInteraction; scrollbar: ScrollbarValue;
+    snapshotRevision: i64; interaction: PaintInteraction; scrollbar: ScrollbarValue; command: CommandText;
     width: i64; height: i64; pixelWidth: i64; pixelHeight: i64; scaleTop: i64; scaleBottom: i64;
     output: i64; outputLimit: i64; gpu: bool; fontRequests: i64; fontReplies: i64; completion: i64;
 }
@@ -61,10 +67,18 @@ function readPaintJob(use packet: Buffer<Byte>) -> PaintJob {
         indicator: indicator === 1 };
     const scrollbar = ScrollbarValue { node: bufferI64(use packet, 216), generation: bufferI64(use packet, 224),
         contentRevision: bufferI64(use packet, 232), position: bufferI64(use packet, 240) };
+    const node = bufferI64(use packet, 248);
+    const generation = bufferI64(use packet, 256);
+    const length = bufferI64(use packet, 264);
+    const title = bufferI64(use packet, chromeOffset() + 16);
+    if (title < 0 || title > titleCapacity() || length < 0 || length > commandCapacity()
+        || titleOffset() + title + length !== bufferLength(use packet)) { throw -74; }
+    const command = CommandText { node: node, generation: generation, contentRevision: bufferI64(use packet, 128),
+        text: bufferBytes(use packet, titleOffset() + title, length) };
     return PaintJob { input: bufferI64(use packet, 0), domBytes: bufferI64(use packet, 8),
         cssBytes: bufferI64(use packet, 16), identityBytes: bufferI64(use packet, 24), epoch: bufferI64(use packet, 32),
         revision: revision, contentRevision: bufferI64(use packet, 128), snapshotRevision: bufferI64(use packet, 168),
-        interaction: interaction, scrollbar: scrollbar,
+        interaction: interaction, scrollbar: scrollbar, command: command,
         request: bufferI64(use packet, 48), base: bufferI64(use packet, 160), width: bufferI64(use packet, 56),
         height: bufferI64(use packet, 64), pixelWidth: bufferI64(use packet, 72), pixelHeight: bufferI64(use packet, 80),
         scaleTop: bufferI64(use packet, 88), scaleBottom: bufferI64(use packet, 96), output: bufferI64(use packet, 104),
@@ -100,7 +114,7 @@ function readChrome(use packet: Buffer<Byte>, received: i64) -> FrameChrome {
     const height = bufferI64(use packet, chromeOffset());
     const menu = bufferI64(use packet, chromeOffset() + 8);
     const titleLength = bufferI64(use packet, chromeOffset() + 16);
-    if (titleLength !== received - titleOffset() || height < 0 || menu < 0 || menu > 1
+    if (titleLength !== received - titleOffset() - bufferI64(use packet, 264) || height < 0 || menu < 0 || menu > 1
         || (height === 0 && (titleLength !== 0 || menu !== 0))
         || (height > 0 && titleLength === 0)) { throw -74; }
     return FrameChrome { height: height, menu: menu === 1, title: bufferBytes(use packet, titleOffset(), titleLength) };
@@ -149,8 +163,14 @@ function advancesTableWindow(previous: PaintKey, next: PaintKey, value: Scrollba
         && samePaintViewport(previous, next);
 }
 
-function canAttemptRetainedPaint(previous: PaintKey, next: PaintKey, value: ScrollbarValue) -> bool {
-    return canRetainPaint(previous, next, value) || advancesTableWindow(previous, next, value);
+function advancesCommand(previous: PaintKey, next: PaintKey, command: CommandText) -> bool {
+    return command.node >= 0 && command.generation > 0 && command.contentRevision === next.contentRevision
+        && byteLength(command.text) > 0 && previous.contentRevision > 0 && previous.contentRevision + 2 === next.contentRevision
+        && next.revision >= previous.revision + 2 && samePaintViewport(previous, next);
+}
+
+function canAttemptRetainedPaint(previous: PaintKey, next: PaintKey, value: ScrollbarValue, command: CommandText) -> bool {
+    return canRetainPaint(previous, next, value) || advancesTableWindow(previous, next, value) || advancesCommand(previous, next, command);
 }
 
 function samePaintInteraction(left: PaintInteraction, right: PaintInteraction) -> bool {
@@ -252,10 +272,19 @@ class CatalogPaint {
         if (!(use self.surface).retainedFontsAreCurrent()) { throw -116; }
         const stableInteraction = samePaintInteraction(self.interaction, job.interaction);
         const tableChanged = job.input !== 0;
+        const commandChanged = !tableChanged && advancesCommand(self.key, key, job.command);
         let scrollbarOnly = false;
         if (tableChanged) {
             if (!stableInteraction || !advancesTableWindow(self.key, key, job.scrollbar)) { throw -116; }
             (use self).readTableWindow(job);
+        } else if (commandChanged) {
+            const state = job.interaction;
+            (use self.document).applyPaintInteraction(job.revision - 2, state.focusRevision, state.focus, state.hover, state.active,
+                state.indicator, self.key.contentRevision);
+            const command = job.command;
+            if (!(use self.surface).applyCommandText(use self.document, command.node, command.generation, command.text)
+                || self.document.styleRevision() !== job.revision
+                || self.document.layoutContentRevision() !== job.contentRevision) { throw -116; }
         } else {
             if (!canRetainPaint(self.key, key, job.scrollbar)) { throw -116; }
             scrollbarOnly = advancesScrollbar(self.key, key, job.scrollbar);
@@ -274,7 +303,7 @@ class CatalogPaint {
         }
         self.interaction = job.interaction;
         self.key = key;
-        return PaintUpdate { damage: canDamageScroll, tableChanged: tableChanged };
+        return PaintUpdate { damage: canDamageScroll, tableChanged: tableChanged, textChanged: commandChanged };
     }
 
     method redrawCpu(use self, framed: bool, job: PaintJob) -> PixelRegion io {
@@ -339,7 +368,7 @@ class CatalogPaint {
         }
         let geometryBytes = 0;
         let scroll = noScrollOffsetPatch();
-        const sameGeometry = !update.tableChanged && self.patchWritten && job.base === self.lastGeometryRequest;
+        const sameGeometry = !update.tableChanged && !update.textChanged && self.patchWritten && job.base === self.lastGeometryRequest;
         if (sameGeometry && update.damage) {
             match self.surface.tableScrollPosition() {
                 Some(position) { scroll = ScrollOffsetPatch { slot: position.slot, x: position.x, y: position.y }; }
@@ -469,6 +498,7 @@ class CatalogFrameWorker {
     snapshotRevision: i64;
     interaction: PaintInteraction;
     scrollbar: ScrollbarValue;
+    command: CommandText;
     width: i64;
     height: i64;
     pixelWidth: i64;
@@ -516,6 +546,7 @@ class CatalogFrameWorker {
         self.snapshotRevision = -1;
         self.interaction = PaintInteraction { focusRevision: 0, focus: -1, hover: -1, active: -1, indicator: true };
         self.scrollbar = noScrollbarValue();
+        self.command = noCommandText();
         self.width = 0;
         self.height = 0;
         self.pixelWidth = 0;
@@ -607,6 +638,17 @@ class CatalogFrameWorker {
         // Focus, hover and active state travel separately in every request.
         if (self.snapshotRevision < 0 || self.epoch !== epoch || self.contentRevision !== contentRevision
             || (contentRevision === 0 && self.revision !== revision)) {
+            const label = querySelector(view document, document.root(), Bytes("#command-result"));
+            if (label >= 0) {
+                const node = document.firstChild(label);
+                if (node >= 0) {
+                    const value = document.text(node);
+                    if (value !== self.command.text && byteLength(value) <= commandCapacity()) {
+                        self.command = CommandText { node: node, generation: document.slotGeneration(node),
+                            contentRevision: contentRevision, text: value };
+                    }
+                }
+            }
             self.snapshotRevision = -1;
             (use self.input).stageLive(view document, css, epoch);
             self.snapshotRevision = revision;
@@ -675,11 +717,22 @@ class CatalogFrameWorker {
         (view self.binary).writeI64(use self.request, scrollbar.generation);
         (view self.binary).writeI64(use self.request, scrollbar.contentRevision);
         (view self.binary).writeI64(use self.request, scrollbar.position);
+        const command = self.command;
+        if (command.contentRevision === self.contentRevision) {
+            (view self.binary).writeI64(use self.request, command.node);
+            (view self.binary).writeI64(use self.request, command.generation);
+            (view self.binary).writeI64(use self.request, byteLength(command.text));
+        } else {
+            (view self.binary).writeI64(use self.request, -1);
+            (view self.binary).writeI64(use self.request, 0);
+            (view self.binary).writeI64(use self.request, 0);
+        }
         appendBufferRange(use self.request, use self.surfaceState, 0, catalogSurfaceStateBytes());
         (view self.binary).writeI64(use self.request, self.frameHeight);
         (view self.binary).writeI64(use self.request, self.frameMenu);
         (view self.binary).writeI64(use self.request, byteLength(self.frameTitle));
         appendBytes(use self.request, self.frameTitle);
+        if (command.contentRevision === self.contentRevision) { appendBytes(use self.request, command.text); }
     }
 
     method waitForResult(use self) io {
@@ -729,7 +782,8 @@ class CatalogFrameWorker {
     }
 
     method drawRetained(use self, id: i64, output: i64, limit: i64, gpu: bool, key: PaintKey) -> i64 io {
-        const reuse = self.retainedFrames > 0 && canRetainPaint(self.retainedKey, key, self.scrollbar);
+        const reuse = self.retainedFrames > 0 && (canRetainPaint(self.retainedKey, key, self.scrollbar)
+            || advancesCommand(self.retainedKey, key, self.command));
         (use self).packRequest(id, output, limit, gpu, reuse);
         checkStatus((use self.sendRetained).trySendFrom(use self.request));
         self.retentionBusy = true;
@@ -768,12 +822,12 @@ class CatalogFrameWorker {
         self.retryOneShot = false;
         clearBuffer(use self.result);
         const key = (view self).currentKey();
-        if (self.retainedFrames > 0 && !canAttemptRetainedPaint(self.retainedKey, key, self.scrollbar)) {
+        if (self.retainedFrames > 0 && !canAttemptRetainedPaint(self.retainedKey, key, self.scrollbar, self.command)) {
             self.retentionRenewal = true;
         }
         // A single publication can be a transient resize or document state.
         // Wait for a compatible request before keeping its buffers alive.
-        const keep = self.retainedFrames > 0 || canAttemptRetainedPaint(self.acceptedKey, key, self.scrollbar);
+        const keep = self.retainedFrames > 0 || canAttemptRetainedPaint(self.acceptedKey, key, self.scrollbar, self.command);
         let frameBytes = 0;
         if (self.retentionActive && !self.retentionRenewal && keep) {
             frameBytes = (use self).drawRetained(id, output, limit, gpu, key);
