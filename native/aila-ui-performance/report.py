@@ -7,6 +7,7 @@ import statistics
 
 
 CASES = ("maximize", "command", "table-click", "wheel", "wheel-burst")
+INTERACTION_CASES = ("popup-open", "popup-close")
 
 
 def summary(entry):
@@ -16,12 +17,13 @@ def summary(entry):
 
 def duplex(paths):
     entries = [(name, json.loads(path.read_text())) for name, path in paths]
+    cases = CASES + tuple(case for case in INTERACTION_CASES if any(case in entry for _, entry in entries))
     sizes = {tuple(entry["maximized_geometry"][2:]) for _, entry in entries}
     if len(sizes) != 1:
         raise SystemExit(f"Cannot compare runs with different maximized client sizes: {sorted(sizes)}")
     print("| Scenario | " + " | ".join(name for name, _ in entries) + " |")
     print("|" + "|".join("---" for _ in range(len(entries) + 1)) + "|")
-    for case in CASES:
+    for case in cases:
         cells = []
         for _, entry in entries:
             samples = entry.get(case) or []
@@ -48,7 +50,7 @@ def duplex(paths):
     for name, entry in entries[::2]:
         print()
         print(f"{name} vs 0.85 × Chromium p50/p95")
-        for case in CASES:
+        for case in cases:
             if entry.get(case) and chrome.get(case):
                 limits = [value * .85 for value in summary(chrome[case])]
                 values = summary(entry[case])

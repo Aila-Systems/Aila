@@ -286,7 +286,7 @@ class Bench:
         def capture():
             return tuple(self.patch(geometry, box).tobytes() for box in patches)
 
-        if self.reference:
+        if self.reference and page is None:
             with Image.open(self.reference) as opened:
                 reference = opened.convert("RGB")
             assert reference.size == geometry[2:], (reference.size, geometry)
@@ -344,6 +344,67 @@ class Bench:
                 page.expect(str(state), "document.getElementById('command-result').dataset.ailaState")
             samples.append(sample)
         return samples
+
+    def popup_samples(self, app, host, wid, geometry, count, page):
+        # These client coordinates locate the W7 Windows link and the two
+        # buttons in the modeless dialog fixture at the benchmark viewport.
+        opener = (180, 1006)
+        closer = (3510, 267)
+        areas = ((3180, 127, 180, 31), (3180, 319, 320, 31))
+        state = "document.getElementById('modeless-popup').dataset.open"
+
+        def patches():
+            return tuple(self.patch(geometry, box) for box in areas)
+
+        def capture():
+            return tuple(part.tobytes() for part in patches())
+
+        def check_browser(opened):
+            if page is not None:
+                page.expect("true" if opened else "false", state)
+                if opened:
+                    page.expect("Просмотр открыт", "document.querySelector('#modeless-popup [role=status]').textContent")
+                else:
+                    page.expect("Закрыто", "document.getElementById('popup-result').textContent")
+                    page.expect("open-modeless", "document.activeElement.id")
+
+        def evidence(name):
+            for label, part in zip(("title", "status"), patches()):
+                part.save(self.output / f"{host}-popup-{name}-{label}.png")
+
+        title_box = (35, 22, 280, 52)
+        top = self.patch(geometry, title_box).tobytes()
+        self.click_at(wid, 557, 110)
+        self.outer.button(1, False)
+        wait_for(lambda: self.patch(geometry, title_box).tobytes() != top, f"{host} Windows section")
+        wait_for(lambda: all(not glyphs(part) for part in patches()), f"{host} closed popup regions")
+        closed = capture()
+
+        self.click_at(wid, *opener)
+        self.outer.button(1, False)
+        wait_for(lambda: tuple(len(glyphs(part)) for part in patches()) == (8, 15),
+                 f"{host} visible popup title and status")
+        check_browser(True)
+        opened = capture()
+        evidence("open")
+
+        self.click_at(wid, *closer)
+        self.outer.button(1, False)
+        wait_for(lambda: capture() == closed, f"{host} popup warming close")
+        check_browser(False)
+        evidence("closed")
+
+        opening, closing = [], []
+        for _ in range(count):
+            for point, expected, is_open, samples in ((opener, opened, True, opening),
+                                                       (closer, closed, False, closing)):
+                self.click_at(wid, *point)
+                before = capture()
+                assert before != expected, (host, is_open, "popup already in expected state")
+                samples.append(self.measure(app, host == "browser", lambda: self.outer.button(1, False),
+                                            capture, lambda image: image == expected, before))
+                check_browser(is_open)
+        return opening, closing
 
     def table_samples(self, app, host, wid, geometry, row_top, count, page):
         x = 660
@@ -514,6 +575,11 @@ class Bench:
         print(host, "table burst", [round(sample["ms"], 1) for sample in burst], flush=True)
         time.sleep(.65)
         store("idle-after", self.idle(app, page is not None, logfile, page))
+        opening, closing = self.popup_samples(app, host, wid, geometry, count, page)
+        store("popup-open", opening)
+        store("popup-close", closing)
+        print(host, "popup open", [round(sample["ms"], 1) for sample in opening], flush=True)
+        print(host, "popup close", [round(sample["ms"], 1) for sample in closing], flush=True)
         store("status", "complete")
         return result
 
