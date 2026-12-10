@@ -6,8 +6,8 @@ from pathlib import Path
 import statistics
 
 
-CASES = ("maximize", "restore", "command", "table-click", "wheel", "wheel-burst", "popup-open", "popup-close")
-OPTIONAL_CASES = ("restore", "popup-open", "popup-close")
+CASES = ("maximize", "restore", "command", "table-click", "wheel", "wheel-burst", "page-wheel", "popup-open", "popup-close")
+OPTIONAL_CASES = ("restore", "page-wheel", "popup-open", "popup-close")
 
 
 def summary(entry):

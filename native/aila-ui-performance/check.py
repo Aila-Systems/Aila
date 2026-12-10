@@ -507,6 +507,50 @@ class Bench:
             if interval and index + 1 < steps:
                 time.sleep(interval)
 
+    def page_wheel_samples(self, app, host, wid, geometry, count, page):
+        wheel_x, wheel_y = self.pixels(5, 335)
+        boxes = (self.pixels(24, 166, 230, 52), self.pixels(32, 309, 270, 100))
+        delta = self.pixel(40)
+
+        def capture(offset=0):
+            return tuple(self.patch(geometry, (x, y + offset, width, height)).tobytes()
+                         for x, y, width, height in boxes)
+
+        def dispatch(direction):
+            if page is None:
+                self.outer.click(5 if direction > 0 else 4)
+            else:
+                self.browser_scroll(page, 1, direction, wheel_x, wheel_y, 0)
+
+        self.move(wid, wheel_x, wheel_y)
+        time.sleep(.20)
+        if page is not None:
+            page.expect(0, "window.scrollY")
+        initial = capture()
+        expected = capture(delta)
+        assert initial != expected, (host, "page samples do not distinguish a 40px scroll")
+        samples = []
+        for _ in range(count):
+            try:
+                samples.append(self.measure(app, host == "browser", lambda: dispatch(1),
+                                            capture, lambda image: image == expected, initial))
+            except RuntimeError:
+                self.capture(wid, f"{host}-page-wheel-failure")
+                for index, (box, pixels, observed) in enumerate(zip(boxes, expected, capture())):
+                    Image.frombytes("RGB", box[2:], pixels).save(self.output / f"{host}-page-wheel-expected-{index}.png")
+                    Image.frombytes("RGB", box[2:], observed).save(self.output / f"{host}-page-wheel-observed-{index}.png")
+                if page is not None:
+                    print(host, "page wheel scrollY", page.evaluate("window.scrollY"), flush=True)
+                raise
+            if page is not None:
+                page.expect(40, "window.scrollY")
+            dispatch(-1)
+            wait_for(lambda: capture() == initial, f"{host} reset after page wheel")
+            if page is not None:
+                page.expect(0, "window.scrollY")
+            time.sleep(.18)
+        return samples
+
     def wheel_samples(self, app, host, wid, geometry, jitter, row_top, steps, count, page):
         column, table_x, width, near_rows = self.pixels(44, 610, 54, 66)
         table_y = row_top + near_rows
@@ -646,6 +690,9 @@ class Bench:
         print(host, "table burst", [round(sample["ms"], 1) for sample in burst], flush=True)
         time.sleep(.65)
         store("idle-after", self.idle(app, page is not None, logfile, page))
+        page_wheel = self.page_wheel_samples(app, host, wid, geometry, count, page)
+        store("page-wheel", page_wheel)
+        print(host, "page wheel", [round(sample["ms"], 1) for sample in page_wheel], flush=True)
         opening, closing = self.popup_samples(app, host, wid, geometry, count, page)
         store("popup-open", opening)
         store("popup-close", closing)
